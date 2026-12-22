@@ -988,8 +988,7 @@ fn vt_submit(
             return true;
         },
         .steer => {
-            assert(model_prefix.len == 0);
-            return try native.queue_steer(user.input, user);
+            return try native.queue_steer(user.input, user, model_prefix);
         },
     }
 }
@@ -1083,17 +1082,25 @@ fn push_prompt_item(
 }
 
 fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
-    return from(context).queue_steer(input, null);
+    return from(context).queue_steer(input, null, "");
 }
 
-fn queue_steer(native: *Native, input: protocol.Input, user: ?seam.UserItem) Allocator.Error!bool {
+fn queue_steer(
+    native: *Native,
+    input: protocol.Input,
+    user: ?seam.UserItem,
+    model_prefix: []const u8,
+) Allocator.Error!bool {
     assert(native.running);
     native.lock();
     defer native.unlock();
     if (!native.accepting_steers) return false;
     if (input.images.len > 0 and !native.takes_images()) return false;
     if (native.steers.items.len >= STEERS_MAX) return false;
+    const owned_prefix = try native.gpa.dupe(u8, model_prefix);
+    errdefer native.gpa.free(owned_prefix);
     try native.add_steer(input, null, user, false);
+    native.steers.items[native.steers.items.len - 1].model_prefix = owned_prefix;
     native.steered.store(true, .release);
     return true;
 }
@@ -1706,8 +1713,11 @@ const Steer = struct {
     skill: ?types.SkillProvenance,
     user: ?Item,
     literal: bool,
+    /// Text that only the model sees, before the user's text.
+    model_prefix: []const u8 = "",
 
     fn deinit(steer: *Steer, gpa: Allocator) void {
+        gpa.free(steer.model_prefix);
         steer.owned.deinit(gpa);
         if (steer.user) |*item| item.free(gpa);
         if (steer.skill) |origin| gpa.free(origin.name);
@@ -2092,8 +2102,14 @@ fn take_steers(native: *Native) TurnError!void {
             var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
             defer mention_arena.deinit();
             const expanded = try native.expand_mentions(mention_arena.allocator(), input);
+            var model_input = expanded.input;
+            model_input.text = try std.mem.concat(
+                mention_arena.allocator(),
+                u8,
+                &.{ steer.model_prefix, model_input.text },
+            );
             // Each steer starts a user step, including a steer with no images.
-            try native.append_user_input(expanded.input);
+            try native.append_user_input(model_input);
             if (steer.user) |*item| {
                 item.user_input = try .init(native.gpa, expanded.input);
                 item.mention_original_bytes = expanded.original_bytes;

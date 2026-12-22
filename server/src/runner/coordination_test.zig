@@ -1838,6 +1838,30 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
     });
     defer main_coord.deinit();
 
+    const Refused = struct { args: []const u8, why: []const u8, contract: bool = true };
+    const call_text = "call: workflow.start{name=\"solo\"";
+    for ([_]Refused{
+        .{ .args = "{\"task\":\"x\",\"sync\":1}", .why = "undeclared argument \"sync\" (declared" },
+        .{ .args = "{}", .why = "missing required input \"task\"" },
+        .{
+            .args = "{\"task\":\"x\",\"effort\":\"most\"}",
+            .why = "effort must",
+            .contract = false,
+        },
+    }) |case| {
+        const call = try arena.print(
+            "{{\"action\":\"start\",\"name\":\"solo\",\"args\":{s}}}",
+            .{case.args},
+        );
+        const result = try main_coord.workflow_call(arena, call);
+        try testing.expect(result.failed);
+        try testing.expect(std.mem.find(u8, result.text, case.why) != null);
+        try testing.expectEqual(case.contract, std.mem.find(u8, result.text, call_text) != null);
+    }
+    try testing.expectEqual(0, host.scheduler.actor.entries.items.len);
+    const one = try main_coord.workflow_call(arena, "{\"action\":\"catalog\",\"match\":\"solo\"}");
+    try testing.expect(std.mem.find(u8, one.text, call_text) != null);
+
     const r_start = try call_with_host(
         &host,
         &main_coord,

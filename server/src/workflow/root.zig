@@ -9,6 +9,7 @@ pub const zon_workflow = @import("zon_workflow.zig");
 pub const return_format = @import("return_format.zig");
 pub const specializations = @import("specializations.zig");
 pub const prompt_chips = @import("prompt_chips.zig");
+pub const contract = @import("contract.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
 pub const WorkflowAction = enum { run, start, @"resume", patch, catalog };

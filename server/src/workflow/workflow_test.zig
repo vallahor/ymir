@@ -19,6 +19,8 @@ const project_workflows = @import("project_workflows.zig");
 const runtime = @import("runtime.zig");
 const zon_workflow = @import("zon_workflow.zig");
 const bundled = @import("bundled.zig");
+const contract = @import("contract.zig");
+const prompt_chips = @import("prompt_chips.zig");
 
 const Run = run_module.Run;
 
@@ -5921,6 +5923,37 @@ test "workflow zon: nested workflow.start and remote target dispatch hook" {
     }
     try testing.expect(found_child_wf);
 }
+test "workflow contract: the call in the chip directive starts each bundled workflow" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (bundled.ENTRIES) |entry| {
+        const chip = try arena.print("/workflow:{s} x", .{entry.name});
+        const directive = try prompt_chips.build_directive(arena, testing.io, "", "", chip);
+        errdefer std.debug.print("{s}\n", .{directive});
+        try testing.expect(directive.len <= 900);
+        const known = (try contract.Contract.parse(arena, entry.name, entry.source)) orelse
+            return error.TestUnexpectedResult;
+        const text = try known.render(arena);
+        try testing.expect(std.mem.find(u8, directive, text) != null);
+        _, const call = std.mem.cut(u8, text, "\ncall: ") orelse
+            return error.TestUnexpectedResult;
+
+        var rig = try Rig.init();
+        defer rig.deinit();
+        var s = rig.scheduler(16);
+        defer s.deinit();
+        const code = try arena.print("local r = {s}\nreturn r", .{call});
+        _ = try s.start(try make_workflow("yw_contract_par01", "sup:s1", "caller", code));
+        const child = for (s.actor.entries.items) |item| {
+            if (std.mem.eql(u8, item.run.parent, "yw_contract_par01")) break item.run;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(entry.name, child.workflow_name);
+        try testing.expect(child.state != .failed);
+    }
+}
+
 test "workflow project .zon starters: zig_lane, pr_review, ralph_loop validate and catalog" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -6584,6 +6617,40 @@ test "workflow stress: crash and reload from SQLite at every step preserves exac
     );
 }
 
+test "workflow adversarial: existing work is attacked first, with no build stage" {
+    const gpa = testing.allocator;
+    const source = bundled.lookup("adversarial") orelse return error.TestUnexpectedResult;
+    var compiled = try zon_workflow.parse_and_compile(gpa, source.source, source.name);
+    defer compiled.deinit(gpa);
+    const code = switch (compiled) {
+        .ok => |text| text,
+        .invalid => return error.TestUnexpectedResult,
+    };
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(16);
+    defer s.deinit();
+    var wf = try make_workflow("yw_adversary_par1", "session:s1", source.name, code);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"harden\",\"existing\":\"abc123\"}");
+    const root = try s.start(wf);
+    const attacker = s.actor.entries.items.len - 1;
+    try testing.expectEqual(run_module.TaskKind.review, s.actor.get(@intCast(attacker)).kind);
+    const task = s.actor.get(@intCast(attacker)).task;
+    try testing.expect(std.mem.find(u8, task, "harden") != null);
+    try testing.expect(std.mem.find(u8, task, "Existing work: abc123") != null);
+
+    try s.send(.{ .report = .{ .run = @intCast(attacker), .status = .issues } });
+    try s.send(.{ .turn_ended = .{ .run = @intCast(attacker), .end = .{
+        .done = "{\"summary\":\"broken\",\"verdict\":\"changes\"}",
+    } } });
+    rig.fake_clock.wall += 50;
+    try s.send(.tick);
+    const fixer = s.actor.entries.items.len - 1;
+    try testing.expect(fixer != attacker);
+    try testing.expectEqual(run_module.TaskKind.fix, s.actor.get(@intCast(fixer)).kind);
+    try testing.expect(s.actor.get(root).state.live());
+}
+
 test "workflow stress: all 15 bundled .zon workflows execute end-to-end without losing payloads" {
     const gpa = testing.allocator;
     try testing.expect(bundled.ENTRIES.len >= 15);
@@ -6643,7 +6710,13 @@ test "workflow stress: all 15 bundled .zon workflows execute end-to-end without 
 
         var wf = try make_workflow(wf_id, "session:s1", entry.name, lua_code);
         try wf.set(gpa, "cwd", cwd_path);
-        try wf.set(gpa, "workflow_args", args_json);
+        // The caller's model and effort reach each agent in every stage kind.
+        const chosen_json = try std.mem.concat(gpa, u8, &.{
+            args_json[0 .. args_json.len - 1],
+            ",\"model\":\"caller/model\",\"effort\":\"low\"}",
+        });
+        defer gpa.free(chosen_json);
+        try wf.set(gpa, "workflow_args", chosen_json);
         const wf_idx = try s.start(wf);
 
         // Drive all spawned children and any pending decide gates until root finishes (bounded).
@@ -6715,6 +6788,12 @@ test "workflow stress: all 15 bundled .zon workflows execute end-to-end without 
             }
         }
 
+        for (s.actor.entries.items) |*item| {
+            if (item.run.role == .workflow) continue;
+            errdefer std.debug.print("bundled {s}: {s}\n", .{ entry.name, item.run.task });
+            try testing.expectEqualStrings("caller/model", item.run.model);
+            try testing.expectEqual(.low, item.run.thinking.level_of());
+        }
         const final_run = s.actor.get(wf_idx);
         if (final_run.state != .done) {
             std.debug.print(

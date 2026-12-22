@@ -1454,19 +1454,24 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "workflow", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "action", "code", "name", "args", "inline", "idempotency_key", "source_revision",
+                "action", "code",            "name",            "args",
+                "inline", "idempotency_key", "source_revision", "model",
+                "effort", "models",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "action", "path", "name", "args", "inline", "idempotency_key", "source_revision",
+                "action", "path",            "name",            "args",
+                "inline", "idempotency_key", "source_revision", "model",
+                "effort", "models",
             },
             .required = &.{"path"},
         },
         .{
             .fields = &.{
-                "action", "name", "args", "inline", "idempotency_key", "source_revision",
+                "action", "name",   "args",   "inline", "idempotency_key", "source_revision",
+                "model",  "effort", "models",
             },
             .required = &.{"name"},
         },
@@ -1482,36 +1487,46 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "workflow.start", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "code", "name", "args", "inline", "idempotency_key", "source_revision",
+                "code",  "name",   "args",   "inline", "idempotency_key", "source_revision",
+                "model", "effort", "models",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "path", "name", "args", "inline", "idempotency_key", "source_revision",
+                "path",  "name",   "args",   "inline", "idempotency_key", "source_revision",
+                "model", "effort", "models",
             },
             .required = &.{"path"},
         },
         .{
-            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
+            .fields = &.{
+                "name",  "args",   "inline", "idempotency_key", "source_revision",
+                "model", "effort", "models",
+            },
             .required = &.{"name"},
         },
     } } },
     .{ "workflow.run", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "code", "name", "args", "inline", "idempotency_key", "source_revision",
+                "code",  "name",   "args",   "inline", "idempotency_key", "source_revision",
+                "model", "effort", "models",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "path", "name", "args", "inline", "idempotency_key", "source_revision",
+                "path",  "name",   "args",   "inline", "idempotency_key", "source_revision",
+                "model", "effort", "models",
             },
             .required = &.{"path"},
         },
         .{
-            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
+            .fields = &.{
+                "name",  "args",   "inline", "idempotency_key", "source_revision",
+                "model", "effort", "models",
+            },
             .required = &.{"name"},
         },
     } } },
