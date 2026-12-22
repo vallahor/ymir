@@ -623,8 +623,16 @@ const Checker = struct {
                 if (args.len == 0) return .unknown;
                 const arg0 = self.strip_paren(args[0]);
                 const arg1: NodeId = if (args.len >= 2) self.strip_paren(args[1]) else 0;
-                const multi_group = arg0 != 0 and arg1 != 0 and
-                    self.tree.full(arg0).kind == .table and self.tree.full(arg1).kind == .table;
+                // A second argument that is no literal (`cols`) can hold the aggregations or the
+                // order. After a list, which names no aggregation, it holds the aggregations.
+                const two = arg0 != 0 and arg1 != 0;
+                const open = two and switch (self.tree.full(arg1).kind) {
+                    .table, .string, .nil => false,
+                    else => true,
+                };
+                if (open and self.has_named_entry(self.tree.full(arg0))) return .unknown;
+                const multi_group = two and self.tree.full(arg0).kind == .table and
+                    (open or self.tree.full(arg1).kind == .table);
                 const ungrouped = arg0 != 0 and self.tree.full(arg0).kind == .table and !multi_group;
                 const grp_id: NodeId = if (ungrouped) 0 else arg0;
                 const spec_id: NodeId = if (ungrouped) arg0 else arg1;
@@ -676,6 +684,12 @@ const Checker = struct {
         }
     }
 
+    fn has_named_entry(self: *Checker, node: ast_module.Full) bool {
+        if (node.kind != .table) return false;
+        for (self.tree.span_ids(node.list2)) |kid| if (kid != 0) return true;
+        return false;
+    }
+
     fn derive_agg_schema(
         self: *Checker,
         base: RowSchema,
@@ -690,6 +704,21 @@ const Checker = struct {
             const gn = self.tree.full(gcur);
             if (gn.kind == .function) {
                 try out.append(self.arena, .{ .name = "key", .ty = .any });
+            } else if (self.has_named_entry(gn)) {
+                const gkeys = self.tree.span_ids(gn.list2);
+                const gvals = self.tree.span_ids(gn.list);
+                for (gvals, gkeys) |vid, kid| {
+                    const col = self.literal_str(vid);
+                    const name = (if (kid != 0) self.literal_str(kid) else col) orelse return .unknown;
+                    const cdef = if (col) |c|
+                        if (do_report)
+                            try self.check_col_exists(base, c, "agg", line)
+                        else
+                            base.find_col(c)
+                    else
+                        null;
+                    try out.append(self.arena, .{ .name = name, .ty = if (cdef) |c| c.ty else .any });
+                }
             } else if (try self.literal_str_list(grp_id)) |gcols| {
                 for (gcols) |gc| {
                     const cdef = if (do_report)
@@ -698,15 +727,6 @@ const Checker = struct {
                         base.find_col(gc);
                     try out.append(self.arena, .{ .name = gc, .ty = if (cdef) |c| c.ty else .any });
                 }
-            } else if (gn.kind == .table) {
-                // Support `{alias = fn}` named function group.
-                const gkeys = self.tree.span_ids(gn.list2);
-                const gvals = self.tree.span_ids(gn.list);
-                if (gkeys.len == 1 and gvals.len == 1 and gkeys[0] != 0) {
-                    if (self.literal_str(gkeys[0])) |alias| {
-                        try out.append(self.arena, .{ .name = alias, .ty = .any });
-                    } else return .unknown;
-                } else return .unknown;
             } else if (gn.kind != .nil) {
                 return .unknown;
             }
@@ -1005,9 +1025,6 @@ const Checker = struct {
 
 fn suggest_filter_op(bad: []const u8) ?[]const u8 {
     const Aliases = [_]struct { []const u8, []const u8 }{
-        .{ "eq", "direct value {col = val}" },
-        .{ "neq", "ne" },
-        .{ "not_eq", "ne" },
         .{ "greater", "gt" },
         .{ "greater_than", "gt" },
         .{ "less", "lt" },

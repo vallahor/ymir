@@ -198,6 +198,9 @@ fn check_paths(
                         report.rel(file, cwd), count,
                     });
                 },
+                .not_checked => |why| try writer.print(arena, "format {s}: not checked ({s})\n", .{
+                    report.rel(file, cwd), why,
+                }),
                 .failed => |failure| {
                     try writer.print(arena, "format {s}: {s}", .{ report.rel(file, cwd), failure.text });
                     return result(arena, writer.items, failure.outcome, true, structured);
@@ -571,6 +574,8 @@ fn changed(
 
 const Formatted = union(enum) {
     changed: usize,
+    /// The formatter did not run, and why. The checker still runs on the file.
+    not_checked: []const u8,
     failed: struct { text: []const u8, outcome: Outcome = .failed },
 };
 
@@ -596,7 +601,10 @@ fn format_file(
         else => return .{ .failed = .{ .text = @errorName(err) } },
     };
     const stdin = if (checker.format_stdin) current else "";
-    if (stdin.len > Child.STDIN_MAX) return .{ .failed = .{ .text = "formatter input is too large" } };
+    if (stdin.len > Child.STDIN_MAX) return .{ .not_checked = try arena.print(
+        "the file has {d} bytes, over the {d} bytes a formatter takes",
+        .{ stdin.len, Child.STDIN_MAX },
+    ) };
     if (std.mem.findScalar(u8, stdin, 0) != null) return .{ .failed = .{ .text = "formatter input contains a NUL byte" } };
     const output = try check.exec_input(
         arena,

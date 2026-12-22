@@ -18,7 +18,7 @@ pub const CLASSES_MAX = std.math.maxInt(u8);
 pub const LOOKAROUNDS_MAX = 64;
 pub const LOOKAROUND_DEPTH_MAX = 8;
 /// Default cell budget for lookaround sub-evaluations within one `run` call.
-pub const LOOKAROUND_CELLS_MAX = 32 << 20;
+pub const LOOKAROUND_CELLS_MAX = 256 << 20;
 /// The optimizer runs until a pass changes nothing; this bound only stops a pass loop that would
 /// never end.
 const OPTIMIZE_PASSES_MAX = 1 << 16;
@@ -2031,21 +2031,17 @@ pub const Program = struct {
     one_pass: ?onepass.OnePass = null,
 };
 /// Facts of a compiled program for the fast paths of run. Both are exact: they only leave out
-/// work that cannot change the run's result, its stop or its count of capture copies.
+/// work that cannot change the run's result or its stop.
 pub const Facts = struct {
     /// The mode the program was compiled for (the literal's encoding depends on it).
     unicode: bool = true,
     /// A pure literal program (wait, Save 0, Byte or code_point opcodes, Save 1, Match): its text
     /// as the subject holds it (UTF-8 in unicode mode); empty: not one.
     literal: []const u8 = "",
-    /// The bytes of the literal's first code point in the subject.
-    literal_first_len: u8 = 0,
     /// The text of the Byte or code_point opcodes right after Save 0, when it has two bytes or more
     /// and its first code point is the one the opening wait opcode waits for: every match starts
     /// with it. Empty: NONE.
     prefix: []const u8 = "",
-    /// The bytes of the prefix's first code point in the subject.
-    prefix_first_len: u8 = 0,
     /// A program that opens with a wait opcode: the first bytes of the positions whose code point
     /// can pass the wait (a superset).
     skip: Skip = .{},
@@ -2688,7 +2684,6 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
     }
     const lit_start_pc = pc;
     var text: std.ArrayList(u8) = .empty;
-    var first_len: usize = 0;
     // bounded: pc grows each pass
     while (pc < code.len) {
         const op: Opcode = @fromBackingInt(code[pc]);
@@ -2709,14 +2704,12 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
             if (r <= 0 or r > 0xFF) return facts;
             try text.append(arena, @intCast(r));
         }
-        if (first_len == 0) first_len = text.items.len;
         pc += op_size(op);
     }
     if (text.items.len >= 2 and
         wait_code_point(code, op0) == first_code_point(code, lit_start_pc))
     {
         facts.prefix = text.items;
-        facts.prefix_first_len = @intCast(first_len);
     }
     if (text.items.len == 0) return facts;
     if (p.no_capture) {
@@ -2727,9 +2720,7 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
             Opcode.match,
         )) return facts;
     }
-    assert(first_len > 0 and first_len <= 4);
     facts.literal = text.items;
-    facts.literal_first_len = @intCast(first_len);
     return facts;
 }
 
@@ -3018,10 +3009,10 @@ pub const Machine = struct {
     lookaround_cells: usize = 0,
     /// Maximum cells lookaround sub-evaluations may spend in one run.
     lookaround_cell_budget: usize = LOOKAROUND_CELLS_MAX,
-    /// The bytes of capture copies one run may take.
+    /// The live capture copies when saves was full: reclaim_saves moves them here and swaps.
+    saves_live: std.ArrayList(Saved) = .empty,
+    /// The capture copies one run may hold at a time.
     save_budget: usize,
-    /// The capture copies of the starts the prefix skip left out: they count in the budget.
-    saves_skipped: usize = 0,
     over: bool = false,
     /// The run's subject and position state.
     string_pointer: usize = 0,
@@ -3078,6 +3069,7 @@ pub const Machine = struct {
         for (m.sub_machines) |*sm| sm.deinit(gpa);
         if (m.sub_machines.len > 0) gpa.free(m.sub_machines);
         m.saves.deinit(gpa);
+        m.saves_live.deinit(gpa);
         m.stack.deinit(gpa);
         m.bt_scratch.deinit(gpa);
         m.* = undefined;
@@ -3134,13 +3126,40 @@ fn push_next(m: *Machine, pc: usize, saved: u32) void {
 }
 
 fn new_save(gpa: Allocator, m: *Machine, from: u32) error{ OutOfMemory, Over }!u32 {
-    if (m.saves.items.len + m.saves_skipped >= m.save_budget) {
+    if (m.saves.items.len >= m.save_budget) {
         m.over = true;
         return error.Over;
     }
     const copy = m.saves.items[from];
     try m.saves.append(gpa, copy);
     return @intCast(m.saves.items.len - 1);
+}
+
+/// The most capture copies one frame can hold: one for each live thread and one for each opcode
+/// the frame passes. A budget under this bound fails the run before it starts, so the fast paths
+/// and the plain VM stop at the same limit.
+fn frame_saves_max(p: *const Program) usize {
+    return 2 * p.ops + 2;
+}
+
+/// The capture copies a run collects before reclaim_saves drops the dead ones.
+const SAVES_RECLAIM_MIN = 1024;
+
+/// Keeps only the capture copies of the live threads when the next frame could pass the bound:
+/// the memory of a run follows the program, not the length of the subject.
+fn reclaim_saves(gpa: Allocator, m: *Machine, p: *const Program) Allocator.Error!void {
+    const frame_max = frame_saves_max(p);
+    assert(m.save_budget >= frame_max);
+    const bound = @min(m.save_budget, @max(SAVES_RECLAIM_MIN, 2 * frame_max));
+    if (m.saves.items.len + p.ops < bound) return;
+    m.saves_live.clearRetainingCapacity();
+    try m.saves_live.ensureTotalCapacity(gpa, m.top);
+    for (m.threads[0..m.top]) |*t| {
+        const kept: u32 = @intCast(m.saves_live.items.len);
+        m.saves_live.appendAssumeCapacity(m.saves.items[t.saved]);
+        t.saved = kept;
+    }
+    std.mem.swap(std.ArrayList(Saved), &m.saves, &m.saves_live);
 }
 
 /// Decodes the code point immediately preceding byte offset `sp` (`sp > 0`).
@@ -3176,7 +3195,7 @@ fn sub_new_save(
     sub: *SubMachine,
     from: u32,
 ) error{ OutOfMemory, Over }!u32 {
-    if (m.saves.items.len + m.saves_skipped + sub.saves.items.len >= m.save_budget) {
+    if (sub.saves.items.len >= m.save_budget) {
         m.over = true;
         return error.Over;
     }
@@ -3316,10 +3335,6 @@ fn eval_lookaround(
     sub.stack.clearRetainingCapacity();
     sub.top = 0;
     next_gen(sub.busy_gen, &sub.gen);
-    if (m.saves.items.len + m.saves_skipped >= m.save_budget) {
-        m.over = true;
-        return error.Over;
-    }
     try sub.saves.append(gpa, @splat(-1));
     const init_left = if (sp > 0) decode_prev(memory, sp, unicode).r else 0;
     const init_right = if (sp < memory.len) decode_at(memory, sp, unicode).r else 0;
@@ -3625,17 +3640,22 @@ pub fn run(
     unicode: bool,
 ) error{ OutOfMemory, Over }!RunResult {
     assert(p.facts.unicode == unicode);
-    if (p.facts.literal.len > 0) return run_literal(m, p, memory, pos);
-    const high_budget = p.no_capture or m.save_budget > memory.len * 4 + p.ops + 64;
-    if (pos == 0 and high_budget) {
+    try check_budget(m, p);
+    if (p.facts.literal.len > 0) return run_literal(p, memory, pos);
+    if (pos == 0) {
         if (p.one_pass) |*op| {
             if (onepass.run(op, p.no_capture, memory)) |r| return r;
         }
     }
-    if (high_budget and bitstate.eligible(p, memory.len, pos)) {
+    if (bitstate.eligible(p, memory.len, pos)) {
         if (try bitstate.run(gpa, &m.bt_scratch, p, memory, pos, unicode)) |r| return r;
     }
     return run_pike(gpa, m, p, memory, pos, unicode, true);
+}
+
+fn check_budget(m: *Machine, p: *const Program) error{Over}!void {
+    m.over = m.save_budget < frame_saves_max(p);
+    if (m.over) return error.Over;
 }
 
 /// Exported helpers for `bitstate.zig` and `onepass.zig`.
@@ -3672,9 +3692,8 @@ fn run_pike(
     var result: RunResult = .{ .stop = pos };
     m.saves.clearRetainingCapacity();
     m.stack.clearRetainingCapacity();
-    m.saves_skipped = 0;
     m.lookaround_cells = 0;
-    m.over = false;
+    try check_budget(m, p);
     m.top = 0;
     m.string_pointer = pos;
     m.current_code_point = if (pos == 0) 0 else decode_prev(memory, pos, unicode).r;
@@ -3690,10 +3709,6 @@ fn run_pike(
         m.next_code_point_size = 1;
     }
     next_gen(m.busy_gen, &m.gen);
-    if (m.save_budget == 0) {
-        m.over = true;
-        return error.Over;
-    }
     try m.saves.append(gpa, @splat(-1));
     try add_thread(gpa, m, p, memory, unicode, 0, 0);
     std.mem.swap([]Thread, &m.threads, &m.next_threads);
@@ -3701,12 +3716,11 @@ fn run_pike(
     // bounded: one frame per code point of the subject
     while (true) {
         if (skip and p.facts.skip.on and m.top == 1 and m.threads[0].pc == 0) {
-            try skip_quiet_frames(m, p, memory, unicode);
-        } else if (skip and p.facts.multi.enabled and m.top == 1 and m.threads[0].pc == 5 and
-            (p.no_capture or m.save_budget > memory.len * 4 + p.ops + 64))
-        {
+            skip_quiet_frames(m, p, memory, unicode);
+        } else if (skip and p.facts.multi.enabled and m.top == 1 and m.threads[0].pc == 5) {
             skip_quiet_frames_multi(m, p, memory, unicode);
         }
+        try reclaim_saves(gpa, m, p);
         next_gen(m.busy_gen, &m.gen);
         assert(m.string_pointer <= memory.len);
         const current = m.next_code_point;
@@ -3834,19 +3848,17 @@ fn run_pike(
 /// read). A frame whose next code point cannot pass the wait only re-queues the wait, so the run
 /// moves to the frame before the next position whose first byte is in the skip set (or before
 /// the end). In unicode mode the frame must be on a code point start: then every later frame is.
-/// With a prefix the run moves to the next position that starts with it; the positions left
-/// out whose code point is the prefix's first start a thread each that dies inside the prefix after
-/// one capture copy (Save 0): saves_skipped counts these copies against the budget.
+/// With a prefix the run moves to the next position that starts with it.
 fn skip_quiet_frames(
     m: *Machine,
     p: *const Program,
     memory: []const u8,
     unicode: bool,
-) error{Over}!void {
+) void {
     const at = m.string_pointer;
     if (at + 1 >= memory.len) return;
     if (unicode and is_continuation(memory[at])) return;
-    const q = if (p.facts.prefix.len > 0) try skip_to_prefix(m, p, memory, at + 1) else skip_find(
+    const q = if (p.facts.prefix.len > 0) skip_to_prefix(p, memory, at + 1) else skip_find(
         &p.facts.skip,
         memory,
         at + 1,
@@ -3909,29 +3921,13 @@ fn skip_quiet_frames_multi(
     m.next_code_point = d.r;
     m.next_code_point_size = d.size;
 }
-/// The first position >= from that starts with the prefix (memory.len: NONE); counts the
-/// starts of the prefix's first code point before it in saves_skipped. error.Over: the copies of
-/// these starts pass the budget, as they would in the plain run.
-fn skip_to_prefix(
-    m: *Machine,
-    p: *const Program,
-    memory: []const u8,
-    from: usize,
-) error{Over}!usize {
+/// The first position >= from that starts with the prefix (memory.len: none).
+fn skip_to_prefix(p: *const Program, memory: []const u8, from: usize) usize {
     const prefix = p.facts.prefix;
-    const first = prefix[0..p.facts.prefix_first_len];
     var i = from;
     // bounded: i grows each pass
     while (skip_find(&p.facts.skip, memory, i)) |s| {
-        const rest = memory[s..];
-        if (std.mem.startsWith(u8, rest, prefix)) return s;
-        if (!p.no_capture and std.mem.startsWith(u8, rest, first)) {
-            m.saves_skipped += 1;
-            if (m.saves.items.len + m.saves_skipped > m.save_budget) {
-                m.over = true;
-                return error.Over;
-            }
-        }
+        if (std.mem.startsWith(u8, memory[s..], prefix)) return s;
         i = s + 1;
     }
     return memory.len;
@@ -3985,46 +3981,19 @@ fn find_literal(hay: []const u8, from: usize, needle: []const u8) ?usize {
     return null;
 }
 
-/// A pure literal program without the VM. The VM's run: the wait thread starts a thread at
-/// each position whose code point is the literal's first, each with one capture copy (Save 0),
-/// until the leftmost match; the match takes one more (Save 1) and is the first thread of its
+/// A pure literal program without the VM. In the VM's run the match is the first thread of its
 /// frame, so the run stops at the match end; with no match the wait thread lives to the end.
-fn run_literal(
-    m: *Machine,
-    p: *const Program,
-    memory: []const u8,
-    pos: usize,
-) error{Over}!RunResult {
+fn run_literal(p: *const Program, memory: []const u8, pos: usize) RunResult {
     assert(pos <= memory.len);
     const literal = p.facts.literal;
-    m.over = false;
-    if (m.save_budget == 0) {
-        m.over = true;
-        return error.Over;
-    }
     var result: RunResult = .{ .stop = memory.len };
-    const found = find_literal(memory, pos, literal);
-    var copies: usize = 0;
-    var starts_end = memory.len; // the threads started before this byte: one copy each
-    if (found) |a| {
+    if (find_literal(memory, pos, literal)) |a| {
         result.matched = true;
         if (!p.no_capture) {
             result.saved[0] = @intCast(a);
             result.saved[1] = @intCast(a + literal.len);
         }
         result.stop = a + literal.len;
-        copies = if (p.no_capture) 0 else 1;
-        starts_end = @min(result.stop + p.facts.literal_first_len, memory.len);
-    }
-    if (!p.no_capture) {
-        // the copies can reach the budget only on a long stretch: count the starts there
-        if (starts_end - pos + copies >= m.save_budget) {
-            copies += std.mem.count(u8, memory[pos..starts_end], literal[0..p.facts.literal_first_len]);
-        }
-        if (copies >= m.save_budget) {
-            m.over = true;
-            return error.Over;
-        }
     }
     return result;
 }
@@ -4269,7 +4238,7 @@ fn expect_same_run(m: *Machine, p: *const Program, s: []const u8, pos: usize, un
         try testing.expect(g.stop >= pos and g.stop <= s.len);
     } else |e| {
         try testing.expectError(e, pike_skip);
-        if (m.save_budget <= s.len * 4 + p.ops + 64) try testing.expectError(e, got);
+        try testing.expectError(e, got);
     }
 }
 
@@ -4426,6 +4395,13 @@ fn golden_pattern(rng: std.Random, gpa: Allocator, out: *std.ArrayList(u8)) Allo
 /// A digest of a compile's whole result: the error, or the code, the class data, the counts
 /// and the facts.
 fn program_digest(result: Error!Program) u64 {
+    const first_len = struct {
+        /// The bytes of the text's first code point; 0 for an empty text.
+        fn of(text: []const u8, unicode: bool) u8 {
+            if (text.len == 0) return 0;
+            return if (unicode) std.unicode.utf8ByteSequenceLength(text[0]) catch 0 else 1;
+        }
+    }.of;
     var h: std.hash.Wyhash = .init(0);
     const p = result catch |e| {
         h.update(@errorName(e));
@@ -4443,8 +4419,8 @@ fn program_digest(result: Error!Program) u64 {
     h.update(
         &.{
             @intFromBool(f.unicode),
-            f.literal_first_len,
-            f.prefix_first_len,
+            first_len(f.literal, f.unicode),
+            first_len(f.prefix, f.unicode),
             @intFromBool(f.skip.on),
             f.skip.ranges,
         },

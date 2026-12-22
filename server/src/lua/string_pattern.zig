@@ -111,9 +111,11 @@ fn re_call(
         .s = s,
     };
     try eval.check_stop(ev, 0);
+    var scratch = ev.take_scratch();
+    defer ev.give_scratch(&scratch);
     var res: call.Result = .{};
     var diagnostics: call.Diagnostics = .{};
-    call.run(ev.arena, req, &res, &diagnostics) catch |err| switch (err) {
+    call.run(scratch.allocator(), req, &res, &diagnostics) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| return eval.throw(
             ev,
@@ -396,7 +398,9 @@ fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]
         const opts: regex.ExecOptions = .{
             .hash_comments = regex.hash_comments_enabled(pat_str, flag_str),
         };
-        if (regex.extract_group_names(ev.arena, pat_str, flag_str, opts)) |gm| {
+        var scratch = ev.take_scratch();
+        defer ev.give_scratch(&scratch);
+        if (regex.extract_group_names(scratch.allocator(), pat_str, flag_str, opts)) |gm| {
             group_names = gm.names;
             has_named = gm.has_named;
         } else |_| {}

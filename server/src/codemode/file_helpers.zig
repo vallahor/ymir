@@ -45,10 +45,11 @@ pub const Kind = enum(u2) { code, comment, string };
 const KIND_NAMES = [_][]const u8{ "code", "comment", "string" };
 
 /// A file read: its exact bytes, or binary (left as it is), or why it cannot be read (`folder`:
-/// the path names a folder).
+/// the path names a folder; `image`: the file is an image).
 pub const Read = struct {
     content: []const u8 = "",
     binary: bool = false,
+    image: bool = false,
     folder: bool = false,
     err: []const u8 = "",
 };

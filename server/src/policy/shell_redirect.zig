@@ -7,6 +7,7 @@
 //! `harness/shell_hints.zig` share one typed vocabulary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const shell_tokens = @import("shell_tokens.zig");
@@ -282,6 +283,8 @@ pub const GuardContext = struct {
     cwd: []const u8 = "",
     home: []const u8 = "",
     io: ?std.Io = null,
+    /// The project folder: a program file below it is the project's own, whatever its name.
+    root: []const u8 = "",
 };
 
 /// One leaf command segment produced by unwrapping `sh -c` / `bash -c` / `zsh -c` / `env -S`.
@@ -679,9 +682,14 @@ fn check_env_lock_at(
 /// Legitimate build/test/project-script commands (`zig build`, `cargo`, `npm`, `make`,
 /// `./zig-out/bin/...`, `./scripts/...`, `go test`, pipelines headed by a build/test binary,
 /// or commands with file output redirections) always return `null`.
-pub fn check_redirect(arena: Allocator, command: []const u8) Allocator.Error!?RedirectHit {
+/// So does a program file of the project named like a system tool (`./target/debug/rg`).
+pub fn check_redirect(
+    arena: Allocator,
+    command: []const u8,
+    ctx: GuardContext,
+) Allocator.Error!?RedirectHit {
     if (command.len == 0 or command.len > COMMAND_BYTES_MAX) return null;
-    const unwrapped = try unwrap_detailed(arena, command, "", "");
+    const unwrapped = try unwrap_detailed(arena, command, ctx.cwd, ctx.home);
     if (unwrapped.truncated or unwrapped.segments.len == 0) return null;
 
     var first: ?Redirect = null;
@@ -693,6 +701,7 @@ pub fn check_redirect(arena: Allocator, command: []const u8) Allocator.Error!?Re
     for (unwrapped.segments) |seg| {
         if (seg.unwrapped) any_unwrapped = true;
         const redir = classify_segment_redirect(seg, unwrapped.segments.len) orelse return null;
+        if (try is_project_program(arena, seg, ctx)) return null;
         if (first == null) first = redir;
         const tag = redir.target();
         if (!seen.contains(tag)) {
@@ -708,6 +717,27 @@ pub fn check_redirect(arena: Allocator, command: []const u8) Allocator.Error!?Re
         .target_len = target_len,
         .unwrapped = any_unwrapped,
     };
+}
+
+/// Whether the segment runs a file of the project by its path, after links are followed.
+fn is_project_program(arena: Allocator, seg: Segment, ctx: GuardContext) Allocator.Error!bool {
+    const word = seg.words[0];
+    const io = ctx.io orelse return false;
+    if (std.mem.findScalar(u8, word, '/') == null) return false;
+    if (!std.fs.path.isAbsolute(ctx.root)) return false;
+    if (!std.fs.path.isAbsolute(seg.dir) and !std.fs.path.isAbsolute(word)) return false;
+    const path = try std.fs.path.resolveAlloc(arena, &.{ seg.dir, word });
+    const cwd = std.Io.Dir.cwd();
+    const program = cwd.realPathFileAlloc(io, path, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false, // No such program: the name decides.
+    };
+    const root = cwd.realPathFileAlloc(io, ctx.root, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return program.len > root.len and std.mem.startsWith(u8, program, root) and
+        std.fs.path.isSep(program[root.len]);
 }
 
 fn unwrapped_any(segments: []const Segment) bool {
@@ -1794,7 +1824,7 @@ test "shell_redirect: a search of a binary file names grep{binary=true}" {
         "rg --text needle app.bin",
         "strings app.bin | grep needle",
     }) |command| {
-        const redirect = (try check_redirect(arena, command)) orelse
+        const redirect = (try check_redirect(arena, command, .{})) orelse
             return error.TestUnexpectedResult;
         const shown = try redirect.format_refusal(arena);
         testing.expect(std.mem.find(u8, shown, form) != null) catch |err| {
@@ -1805,7 +1835,7 @@ test "shell_redirect: a search of a binary file names grep{binary=true}" {
     }
     // A search at the end of a pipe does not permit the file read before it.
     for ([_][]const u8{ "cat src/foo.zig | grep -a bar", "cat app.bin | strings" }) |command| {
-        const redirect = (try check_redirect(arena, command)) orelse
+        const redirect = (try check_redirect(arena, command, .{})) orelse
             return error.TestUnexpectedResult;
         try testing.expectEqualStrings(
             "Refused pre-run: Use read{}/grep{pattern=\"re\", path=\"file\", binary=true} " ++
@@ -1814,7 +1844,7 @@ test "shell_redirect: a search of a binary file names grep{binary=true}" {
         );
     }
     // `a` in the value of another option is not `-a`.
-    const plain = (try check_redirect(arena, "grep -ebar src/foo.zig")).?;
+    const plain = (try check_redirect(arena, "grep -ebar src/foo.zig", .{})).?;
     const shown = try plain.format_refusal(arena);
     try testing.expect(std.mem.find(u8, shown, "binary=true") == null);
     // A build output is not a file search.
@@ -1825,7 +1855,7 @@ test "shell_redirect: a search of a binary file names grep{binary=true}" {
         "rg --text --multiline 'a\\nb' x.bin",
     }) |cmd| {
         errdefer std.debug.print("refused: {s}\n", .{cmd});
-        try testing.expect(try check_redirect(arena, cmd) == null);
+        try testing.expect(try check_redirect(arena, cmd, .{}) == null);
     }
     // `-a` is the pattern here, not an option.
     try testing.expectEqual(BinarySearch.no, binary_search(.grep, &.{ "-e", "-a", "x.txt" }));
@@ -1902,7 +1932,7 @@ test "shell_redirect: redirects pure shell-outs and allows legitimate builds/tes
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const pipe_hit = (try check_redirect(arena, "bash -c 'cat src/foo.zig | grep bar'")).?;
+    const pipe_hit = (try check_redirect(arena, "bash -c 'cat src/foo.zig | grep bar'", .{})).?;
     try testing.expect(pipe_hit.unwrapped);
     try testing.expect(pipe_hit.has_target(.read));
     try testing.expect(pipe_hit.has_target(.grep));
@@ -1911,31 +1941,31 @@ test "shell_redirect: redirects pure shell-outs and allows legitimate builds/tes
         try pipe_hit.format_refusal(arena),
     );
 
-    const curl_hit = (try check_redirect(arena, "sh -c 'curl -s https://example.com'")).?;
+    const curl_hit = (try check_redirect(arena, "sh -c 'curl -s https://example.com'", .{})).?;
     try testing.expectEqual(RedirectTarget.http, curl_hit.first.target());
     try testing.expectEqualStrings(
         "Refused pre-run: Use http{} instead of run{}.",
         try curl_hit.format_refusal(arena),
     );
 
-    const ls_hit = (try check_redirect(arena, "sh -c 'ls -la'")).?;
+    const ls_hit = (try check_redirect(arena, "sh -c 'ls -la'", .{})).?;
     try testing.expectEqual(RedirectTarget.files, ls_hit.first.target());
     try testing.expectEqualStrings(
         "Refused pre-run: Use files{} instead of run{}.",
         try ls_hit.format_refusal(arena),
     );
 
-    const count_hit = (try check_redirect(arena, "grep -rc foo src")).?;
+    const count_hit = (try check_redirect(arena, "grep -rc foo src", .{})).?;
     try testing.expectEqualStrings(
         "Refused pre-run: Use grep{pattern=\"re\", path=\"dir\"}:agg(\"path\", {n=\"count\"}) " ++
             "instead of run{}.",
         try count_hit.format_refusal(arena),
     );
 
-    const git_hit = (try check_redirect(arena, "bash -c 'git status'")).?;
+    const git_hit = (try check_redirect(arena, "bash -c 'git status'", .{})).?;
     try testing.expectEqual(RedirectTarget.git, git_hit.first.target());
 
-    const py_hit = (try check_redirect(arena, "sh -c 'python3 -c \"print(1)\"'")).?;
+    const py_hit = (try check_redirect(arena, "sh -c 'python3 -c \"print(1)\"'", .{})).?;
     try testing.expectEqual(RedirectTarget.lua_inline, py_hit.first.target());
 
     // #1008 guardrail: legitimate builds, tests, binaries, scripts, and build-artifact redirects.
@@ -1960,8 +1990,32 @@ test "shell_redirect: redirects pure shell-outs and allows legitimate builds/tes
         "ls -R",
     };
     for (allowed) |cmd| {
-        try testing.expectEqual(@as(?RedirectHit, null), try check_redirect(arena, cmd));
+        try testing.expectEqual(@as(?RedirectHit, null), try check_redirect(arena, cmd, .{}));
     }
+}
+
+test "shell_redirect: a program file of the project runs, whatever system tool it is named as" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/out/rg", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rg", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, "root", arena);
+    const ctx: GuardContext = .{ .io = io, .root = root, .cwd = root };
+    try testing.expect(try check_redirect(arena, "./out/rg --version", ctx) == null);
+    try testing.expect(try check_redirect(arena, "cd out && ./rg x", ctx) == null);
+    // The system's tool by name, a file outside the project, and a path with no file.
+    for ([_][]const u8{ "rg x", "../rg x", "./gone/rg x", "/usr/bin/grep x a" }) |command| {
+        try testing.expect(try check_redirect(arena, command, ctx) != null);
+    }
+    // A link in the project to a program outside it is that program.
+    if (builtin.os.tag == .windows) return;
+    try tmp.dir.symLink(io, "../../rg", "root/out/grep", .{});
+    try testing.expect(try check_redirect(arena, "./out/grep x", ctx) != null);
 }
 
 test "shell_redirect: env lock keeps shell operands and outer flags, follows cd, and reads bodies" {

@@ -7616,9 +7616,9 @@ fn int_of(n: i128) Value {
     return value.int_value(std.math.cast(i64, n) orelse std.math.maxInt(i64));
 }
 
-/// stat{path=...}: {path, exists, kind, size, mtime_ns, is_dir, is_file, text} of the path
-/// itself (a link is not followed), after the read policy check. A missing path is
-/// exists=false; a refused path raises.
+/// stat{path=...}: {path, exists, found, kind, size, mtime_ns, is_dir, is_file, text} of the
+/// path itself (a link is not followed), after the read policy check. A missing path is
+/// exists=false (found is the same value); a refused path raises.
 fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const context = context_of(ev, f);
     const raw = try facts_path(ev, args, .stat);
@@ -7631,6 +7631,7 @@ fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         switch (e) {
             error.FileNotFound, error.NotDir => {
                 try put(ev, out, "exists", bool_value(false));
+                try put(ev, out, "found", bool_value(false));
                 try put_text(ev, out, "kind", "");
                 try put(ev, out, "size", int_of(0));
                 try put(ev, out, "mtime_ns", int_of(0));
@@ -7651,6 +7652,7 @@ fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         else => "other",
     };
     try put(ev, out, "exists", bool_value(true));
+    try put(ev, out, "found", bool_value(true));
     try put_text(ev, out, "kind", kind);
     try put(ev, out, "size", int_of(info.size));
     try put(ev, out, "mtime_ns", int_of(info.mtime.nanoseconds));

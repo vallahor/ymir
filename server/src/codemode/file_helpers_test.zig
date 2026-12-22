@@ -382,8 +382,8 @@ test "unified_edit: negative cases and atomic rollback write no files" {
             .needle = "unknown mode \"bogus\"",
         },
         .{
-            .json = "{\"find\":\"old\",\"with\":\"new\"}",
-            .needle = "missing target",
+            .json = "{\"find\":\"old\",\"with\":\"new\",\"expect\":2}",
+            .needle = "expected 2 replacements, found 3",
         },
         .{
             .json = "{\"steps\":[{\"find\":\"old\",\"with\":\"new\"}]}",

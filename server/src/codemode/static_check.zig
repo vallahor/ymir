@@ -863,7 +863,8 @@ fn bare_satisfies_required(bare: BareTool, key: []const u8) ?[]const u8 {
             else => null,
         } else null,
         .edit => if (std.meta.stringToEnum(BareEditField, key)) |ef| switch (ef) {
-            .file, .glob, .paths, .qid => "path",
+            // A replace-all without a target covers the files that grep{} searches.
+            .file, .glob, .paths, .qid, .find => "path",
             else => null,
         } else null,
         else => null,

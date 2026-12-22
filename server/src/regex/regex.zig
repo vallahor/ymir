@@ -3,8 +3,8 @@
 //! Each run is priced before it starts:
 //! - time: (bytes left + 1) x opcodes <= RUN_CELLS per run, and the cells of all runs in one
 //!   request <= CALL_CELLS, checked after each run;
-//! - memory: the VM copies a capture array at each Save it passes and frees nothing until the
-//!   run ends; past RUN_BYTES of copies the request fails with a limit error.
+//! - memory: the VM copies a capture array at each Save it passes and drops the dead copies
+//!   between frames; a program that needs over RUN_BYTES for one frame fails with a limit error.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -14,8 +14,8 @@ pub const prefilter = pike.prefilter;
 pub const PATTERN_MAX = 4096; // REGEX_PATTERN_MAX
 pub const GROUPS_MAX = pike.CAPTURE_GROUPS_MAX - 1;
 pub const DEPTH_MAX = 64; // REGEX_DEPTH_MAX: group nesting
-pub const RUN_CELLS = 32 << 20; // REGEX_RUN_CELLS
-pub const CALL_CELLS = 64 << 20; // REGEX_CALL_CELLS
+pub const RUN_CELLS = 256 << 20; // REGEX_RUN_CELLS
+pub const CALL_CELLS = 512 << 20; // REGEX_CALL_CELLS
 pub const RUN_BYTES = 192 << 20; // REGEX_RUN_BYTES
 pub const MATCHES_MAX = 10000; // REGEX_MATCHES_MAX
 pub const INTS_MAX = 60000; // REGEX_INTS_MAX
@@ -838,6 +838,21 @@ test "exec reports matches, groups and errors" {
     try testing.expect(meta.has_named);
     try testing.expectEqualStrings("tag", meta.names[1].?);
     try testing.expectEqualStrings("owner", meta.names[2].?);
+}
+
+test "regex: a small pattern with groups searches one long line" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(i64) = .empty;
+    defer out.deinit(gpa);
+    // A minified file is one line: the copies of dead threads must not add up.
+    const line = try gpa.alloc(u8, 2 << 20);
+    defer gpa.free(line);
+    for (line, 0..) |*byte, i| byte.* = "ab,"[i % 3];
+    @memcpy(line[line.len - 8 ..], "x=\"end\";");
+    const pattern = "(\\w+)=(\"([^\"]*)\"|'([^']*)');";
+    _ = try exec(gpa, line, pattern, "", 0, 10, &out, false, INTS_MAX, -1);
+    const end: i64 = @intCast(line.len);
+    try testing.expectEqualSlices(i64, &.{ end - 6, end - 1 }, out.items[4..6]);
 }
 
 test "regex: named captures work in byte mode and invalid flags fail" {

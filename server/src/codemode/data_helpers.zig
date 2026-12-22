@@ -911,6 +911,9 @@ pub const FilterOp = enum {
     match,
     not_match,
     ne,
+    not_eq,
+    neq,
+    eq,
     lt,
     le,
     lte,
@@ -1044,6 +1047,7 @@ pub const CompiledOp = union(enum) {
     match: MatchOp,
     not_match: MatchOp,
     ne: Value,
+    eq: Value,
     lt: Value,
     le: Value,
     gt: Value,
@@ -1164,7 +1168,8 @@ fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
             .not_like => .{ .not_like = try compile_str_or_list(ev, entry.v, raw_name) },
             .match => .{ .match = .{ .pat = entry.v } },
             .not_match => .{ .not_match = .{ .pat = entry.v } },
-            .ne => .{ .ne = entry.v },
+            .ne, .not_eq, .neq => .{ .ne = entry.v },
+            .eq => .{ .eq = entry.v },
             .lt => .{ .lt = entry.v },
             .le, .lte => .{ .le = entry.v },
             .gt => .{ .gt = entry.v },
@@ -1439,6 +1444,7 @@ fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
                 break :blk !try eval_compiled_regex(ev, value.as_str(&ev.o, got), m);
             },
             .ne => |v| !value.raw_equal(&ev.o, got, v),
+            .eq => |v| value.raw_equal(&ev.o, got, v),
             .lt => |v| eval_order(ev, .lt, got, v),
             .le => |v| eval_order(ev, .le, got, v),
             .gt => |v| eval_order(ev, .gt, got, v),
@@ -1484,6 +1490,7 @@ pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) E
             .match => |*m| try eval_compiled_regex(ev, line, m),
             .not_match => |*m| !try eval_compiled_regex(ev, line, m),
             .ne => |v| !(v.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, v))),
+            .eq => |v| v.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, v)),
             .lt => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) == .lt,
             .le => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) != .gt,
             .gt => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) == .gt,
@@ -3668,7 +3675,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
     const GroupCol = struct {
         name: []const u8,
-        key: Key,
+        from: Selector,
     };
     const GROUP_COLS_MAX: usize = 16;
     var multi_cols: std.ArrayList(GroupCol) = .empty;
@@ -3676,40 +3683,46 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var selector: ?Selector = null;
 
     if (multi_group) {
+        // Each entry is one group column: "col", alias = "col" or alias = fn.
         const gt = group_v.u.t;
-        const gn = value.raw_len(&ev.o, gt);
-        if (gn <= 0) {
-            // Support `{alias = fn}` named function group.
-            const e1 = value.table_next(&ev.o, gt, NIL);
-            const e2 = if (e1 != null and e1.?.k.kind != .nil) value.table_next(&ev.o, gt, e1.?.k) else null;
-            if (e1 != null and e1.?.k.kind == .string and e1.?.v.kind == .function and
-                (e2 == null or e2.?.k.kind == .nil))
-            {
-                const alias = value.as_str(&ev.o, e1.?.k);
-                if (alias.len == 0) {
-                    return usage_error(ev, args, 1, .agg, "a non-empty group alias like {month = fn}");
-                }
-                group_col_name = try ev.arena.dupe(u8, alias);
-                selector = .{ .func = e1.?.v };
-            } else {
-                return usage_error(ev, args, 1, .agg, "a non-empty list of group column names like {\"c1\", \"c2\"} or {alias = fn}");
-            }
-        } else {
-            if (gn > GROUP_COLS_MAX) {
+        const usage = "a non-empty table of group columns: \"col\", alias = \"col\" or alias = fn";
+        var gk = NIL;
+        for (0..GROUP_COLS_MAX + 1) |_| {
+            const entry = value.table_next(&ev.o, gt, gk) orelse break;
+            if (entry.k.kind == .nil) break;
+            gk = entry.k;
+            if (multi_cols.items.len == GROUP_COLS_MAX) {
                 return eval.throw_at_caller(ev, "agg: at most 16 group columns");
             }
-            var gi: i64 = 1;
-            while (gi <= gn) : (gi += 1) {
-                const gv = value.raw_get(&ev.o, gt, value.int_value(gi));
-                if (gv.kind != .string or value.as_str(&ev.o, gv).len == 0) {
-                    return usage_error(ev, args, 1, .agg, "a list of non-empty group column name strings");
-                }
-                const cname = try ev.arena.dupe(u8, value.as_str(&ev.o, gv));
-                try multi_cols.append(ev.arena, .{
-                    .name = cname,
-                    .key = try key_of(ev, .agg, gv),
-                });
+            const named = entry.k.kind == .string;
+            if (entry.v.kind != .string and !(named and entry.v.kind == .function)) {
+                return usage_error(ev, args, 1, .agg, usage);
             }
+            const name = value.as_str(&ev.o, if (named) entry.k else entry.v);
+            if (name.len == 0 or
+                (entry.v.kind == .string and value.as_str(&ev.o, entry.v).len == 0))
+            {
+                return usage_error(ev, args, 1, .agg, usage);
+            }
+            for (multi_cols.items) |col| if (std.mem.eql(u8, col.name, name)) {
+                return eval.throw_at_caller(
+                    ev,
+                    try ev.arena.print("agg: two group columns are named \"{s}\"", .{name}),
+                );
+            };
+            try multi_cols.append(ev.arena, .{
+                .name = try ev.arena.dupe(u8, name),
+                .from = if (entry.v.kind == .function)
+                    .{ .func = entry.v }
+                else
+                    .{ .key = try key_of(ev, .agg, entry.v) },
+            });
+        }
+        if (multi_cols.items.len == 0) return usage_error(ev, args, 1, .agg, usage);
+        if (multi_cols.items.len == 1 and multi_cols.items[0].from == .func) {
+            group_col_name = multi_cols.items[0].name;
+            selector = multi_cols.items[0].from;
+            multi_cols.clearRetainingCapacity();
         }
     } else {
         group_col_name = switch (group_v.kind) {
@@ -3799,7 +3812,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
                 composite_buf.clearRetainingCapacity();
                 const cw = &composite_buf.writer;
                 for (multi_cols.items, 0..) |gc, gi| {
-                    const raw_k = try field(ev, item, gc.key);
+                    const raw_k = try select(ev, gc.from, item, i);
                     if (raw_k.kind == .nil) {
                         cw.writeAll("N|") catch return error.OutOfMemory;
                     } else if (try stringify_group_key(ev, raw_k, "agg", i)) |key_str_val| {

@@ -84,13 +84,15 @@ fn pattern_run(ev: *Eval, op: cm_regex.PatternOp, args: []const Value) Error![]c
     var a: [4]cm_regex.PatternArg = undefined;
     for (&a, 0..) |*x, n| x.* = value_arg(ev, lib.arg(args, n));
     a[0] = value_arg(ev, first);
-    const c = try cm_regex.pattern_call(ev.arena, op, a);
+    var scratch = ev.take_scratch();
+    defer ev.give_scratch(&scratch);
+    const c = try cm_regex.pattern_call(scratch.allocator(), op, a);
     if (c.err) |e| {
         if (ev.unsupported) return error.LuaError;
         return if (c.at_caller and from_lua) eval.throw_at_caller(ev, e) else eval.throw(ev, e);
     }
     const out = try ev.arena.alloc(Value, c.r.n);
-    // A result slice is of the subject: in the byte store (not copied) or the arena.
+    // A result slice is of the subject: in the byte store (not copied) or the scratch.
     for (c.r.v[0..c.r.n], out) |v, *o| o.* = switch (v) {
         .nil => NIL,
         .int => |i| value.int_value(i),

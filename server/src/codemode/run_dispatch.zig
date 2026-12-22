@@ -353,6 +353,9 @@ pub fn classify_in_root(
     if (is_env_assignment(words[0])) {
         return .{ .shell_fallback = .{ .input = input, .reason = .env_assignment } };
     }
+    if (names_project_file(words[0], root)) {
+        return .{ .shell_fallback = .{ .input = input, .reason = .unsupported_command } };
+    }
     const bin = FAST_BINS.get(command_basename(words[0])) orelse {
         return .{ .shell_fallback = .{ .input = input, .reason = .unsupported_command } };
     };
@@ -375,6 +378,16 @@ pub fn classify_in_root(
     };
 }
 
+/// A program given by a path in the project (`./target/debug/rg`): only its name is a system
+/// tool's, so no native helper stands in for it.
+fn names_project_file(word: []const u8, root: ?[]const u8) bool {
+    if (std.mem.findScalar(u8, word, '/') == null) return false;
+    if (!std.fs.path.isAbsolute(word)) return true;
+    const folder = root orelse return false;
+    return folder.len > 0 and word.len > folder.len and
+        std.mem.startsWith(u8, word, folder) and word[folder.len] == '/';
+}
+
 /// Always-on `~/.ymir/env*` pre-run security floor lock for `run{}` (`cmd` or `argv`).
 pub fn check_env_lock(
     arena: Allocator,
@@ -391,10 +404,11 @@ pub fn check_env_lock(
 pub fn check_shell_redirect(
     arena: Allocator,
     fallback: ShellFallback,
+    ctx: GuardContext,
 ) Allocator.Error!?RedirectHit {
     if (fallback.reason == .outside_root) return null;
     const command = try input_to_command(arena, fallback.input);
-    return shell_redirect.check_redirect(arena, command);
+    return shell_redirect.check_redirect(arena, command, ctx);
 }
 
 /// Combined pre-run guard: checks the always-on `~/.ymir/env*` floor lock first, then the
@@ -408,7 +422,7 @@ pub fn pre_run_guard(
         return .{ .refuse = .{ .ymir_env_lock = hit } };
     }
     const command = try input_to_command(arena, input);
-    if (try shell_redirect.check_redirect(arena, command)) |hit| {
+    if (try shell_redirect.check_redirect(arena, command, ctx)) |hit| {
         return .{ .refuse = .{ .redirect = hit } };
     }
     return .allow;
@@ -1700,13 +1714,13 @@ test "run_dispatch: redirect guard skips outside-root fallbacks" {
     try std.testing.expectEqual(@as(?RedirectHit, null), try check_shell_redirect(arena, .{
         .input = .{ .command = "ls /tmp" },
         .reason = .outside_root,
-    }));
+    }, .{}));
     try std.testing.expect(try check_shell_redirect(arena, .{
         .input = .{ .command = "sh -c 'ls -la'" },
         .reason = .shell_syntax,
-    }) != null);
+    }, .{}) != null);
     try std.testing.expect(try check_shell_redirect(arena, .{
         .input = .{ .argv = &.{ "cat", "src/main.zig" } },
         .reason = .shell_syntax,
-    }) != null);
+    }, .{}) != null);
 }
