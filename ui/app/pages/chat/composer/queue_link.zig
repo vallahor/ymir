@@ -39,7 +39,6 @@ pub fn enqueue(app: *App, session: []const u8) Error!void {
 
 pub fn enqueue_text(app: *App, session: []const u8, body: []const u8) Error!void {
     const q = try app.queues.get(app.gpa, session);
-    if (q.hold.kind == .draft_send) return error.CheckDelivery;
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
 }
@@ -178,10 +177,7 @@ pub fn finish_turn_start(
             return true;
         }
         if (q) |local_q| {
-            local_q.hold.kind = if (pts.from_composer and err == error.Timeout)
-                .draft_send
-            else
-                .send;
+            local_q.hold.kind = .send;
             local_q.hold.bytes.clearRetainingCapacity();
             local_q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch |oom| switch (oom) {
                 error.OutOfMemory => {},
@@ -191,11 +187,6 @@ pub fn finish_turn_start(
             }
             if (pts.local_key != .none) {
                 if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
-            }
-            const restore_draft = pts.from_composer and err == error.Timeout and
-                is_current and app.composer.text().len == 0;
-            if (restore_draft) {
-                app.composer.set_text(body);
             }
         }
         return err;

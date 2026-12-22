@@ -6917,28 +6917,18 @@ pub const App = struct {
             }
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
-                    const same_draft = q.hold.kind == .draft_send and
-                        std.mem.eql(u8, q.hold.bytes.items, app.composer.text());
                     const hint = switch (q.hold.kind) {
                         .gap => "Queue history incomplete. Review last known text before sending",
                         .clear => "Clear unconfirmed. Unseen rows may be missing. " ++
                             "Review last known text",
                         .cancel => "Withdrawal unconfirmed. Check host history; recover saved text",
                         .send => "Delivery unconfirmed. Check host history; recover saved text",
-                        .draft_send => if (same_draft)
-                            "Delivery unconfirmed. Check host history; unlock draft"
-                        else
-                            "Delivery unconfirmed. Check host history; recover saved text",
                         .none => unreachable,
                     };
                     const key: titan.id.Key = .{ .text = session };
                     if (try queue_file.keyed_control(ctx, @src(), key, hint, "queue_review")) {
                         if (app.composer.editing == .none) {
-                            if (same_draft) {
-                                q.hold.bytes.clearRetainingCapacity();
-                            } else {
-                                app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
-                            }
+                            app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
                         ctx.refresh(@src());
