@@ -1173,7 +1173,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
         gpa,
         arena,
         tools_catalog,
-        "local r = db{from='strategies'}:where{kind='fix'}; return tostring(r.count)",
+        "local r = db{from='strategies'}:where{kind='fix'}; return r.count .. ''",
         options,
     );
     try testing.expectEqualStrings("1", filtered.text);

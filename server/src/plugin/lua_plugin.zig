@@ -815,7 +815,7 @@ test "lua plugin: a random seed set in one call does not reach the next" {
     defer arena.deinit();
     var plugin: LuaPlugin = undefined;
     const source = "return function() local n = math.random(0); math.randomseed(1); " ++
-        "return tostring(n) end";
+        "return n .. '' end";
     try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null, null);
     defer plugin.deinit();
     // A kept seed would give the second and the third call the same number.

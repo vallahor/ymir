@@ -10417,13 +10417,13 @@ test "runner coordination: procs{match} passes the field check of the procs quer
             .text = "no process holds no-such-command",
         },
         .{
-            .source = "return tostring(#procs{match='no-such-command'}.items)",
+            .source = "return #procs{match='no-such-command'}.items .. ''",
             .text = "0",
         },
         // The session has no row: rss_kb is a column of the table all the same.
         .{
-            .source = "return tostring(db{from='procs'}:where{rss_kb={gte=1}}" ++
-                ":order_by('-rss_kb'):count())",
+            .source = "return (db{from='procs'}:where{rss_kb={gte=1}}" ++
+                ":order_by('-rss_kb'):count()) .. ''",
             .text = "0",
         },
         // `match` is a field of procs{} only.
@@ -17607,7 +17607,8 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         break :filed try call_codemode(provider_tool, arena, &stop,
             \\local r = done{status="issues", red_green={"pkg.regression",
             \\  {name="pkg.recorded",package="pkg"}, "pkg.new", "pkg.other", "pkg.limit"}}
-            \\return tostring(r) .. '|' .. tostring((pcall(function() return r.git end))) .. '|' .. tostring(r.line:find(r.sha:sub(1, 8), 1, true) ~= nil)
+            \\local readable = pcall(function() return r.git end)
+            \\return r .. '|' .. readable .. '|' .. (r.line:find(r.sha:sub(1, 8), 1, true) ~= nil)
         );
     };
     errdefer std.debug.print("report receiver: {s}\n", .{report.text});
@@ -20325,12 +20326,14 @@ const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
         .want = "1 yw_a done 0.5 Plan seven",
     },
     .{
-        .code = "local r=db{from=\"runs\"}:where{[\"plan.title\"]={like=\"Plan%\"}}:select{\"id\"}; " ++
+        .code = "local r=db{from=\"runs\"}:where{[\"plan.title\"]={like=\"Plan%\"}}" ++
+            ":select{\"id\"}; " ++
             "text(#r.rows .. \" \" .. r.rows[1].id)",
         .want = "1 yw_a",
     },
     .{
-        .code = "local r=db{from=\"runs\"}:where{parent=\"yw_a\"}:select{\"id\",\"parent.name\"}; " ++
+        .code = "local r=db{from=\"runs\"}:where{parent=\"yw_a\"}" ++
+            ":select{\"id\",\"parent.name\"}; " ++
             "text(r.rows[1][\"parent.name\"])",
         .want = "p7-sup",
     },
@@ -20345,7 +20348,8 @@ const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
         .want = "done 1 running",
     },
     .{
-        .code = "local r=db{from=\"steps\"}:where{plan=7, state={[\"in\"]={\"done\",\"blocked\"}}}; " ++
+        .code = "local r=db{from=\"steps\"}:where{plan=7, " ++
+            "state={[\"in\"]={\"done\",\"blocked\"}}}; " ++
             "text(fmt(\"%d %s %s\", #r.rows, r.rows[1].state, r.rows[1].who))",
         .want = "1 done yw_a",
     },
@@ -20356,12 +20360,14 @@ const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
     },
     .{
         .code = "local r=db{from=\"messages\", of=\"s_one\"}" ++
-            ":order_by(\"n\"):select{\"n\",\"role\",\"tool\",\"error\",\"input\"}; text(fmt(\"%s " ++
+            ":order_by(\"n\"):select{\"n\",\"role\",\"tool\",\"error\",\"input\"}; " ++
+            "text(fmt(\"%s " ++
             "%d %s %s\", r.rows[1].role, r.rows[1].input, r.rows[2].tool, r.rows[2].error))",
         .want = "assistant 3 read 1",
     },
     .{
-        .code = "local r=db{from=\"runs\"}:limit(1):select{\"id\"}; text(tostring(r.more) .. \" \" " ++
+        .code = "local r=db{from=\"runs\"}:limit(1):select{\"id\"}; " ++
+            "text(r.more .. \" \" " ++
             ".. #r.rows)",
         .want = "true 1",
     },
@@ -20772,7 +20778,8 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"steps\"}:where{plan=9, who=\"yw_x\"}:select{\"plan\",\"who.task\"}" ++
+        .code = "text(db{from=\"steps\"}:where{plan=9, who=\"yw_x\"}" ++
+            ":select{\"plan\",\"who.task\"}" ++
             ".rows[1][\"who.task\"] or \"hidden\")",
         .want = "hidden",
     },
@@ -20901,12 +20908,13 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     },
     .{
         .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_x\", role=\"subagent\"}" ++
-            ":select{\"run\",\"at\"}; text(r.count .. \" \" .. tostring(r.rows[1].at))",
+            ":select{\"run\",\"at\"}; text(r.count .. \" \" .. (r.rows[1].at or \"nil\"))",
         .want = "1 nil",
     },
     .{
-        .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_a\"}:select{\"run\",\"at\"}; " ++
-            "text(tostring(r.rows[1].at ~= nil))",
+        .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_a\"}" ++
+            ":select{\"run\",\"at\"}; " ++
+            "text((r.rows[1].at ~= nil) .. \"\")",
         .want = "true",
     },
     .{
@@ -20927,7 +20935,7 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_x\", role=\"subagent\"}" ++
             ":select{\"run\",\"role\",\"state\",\"step\",\"run.task\"}; text(r.rows[1].role .. " ++
             "\" \" .. r.rows[1].state .. \" \" .. r.rows[1].step .. \" \" .. " ++
-            "tostring(r.rows[1][\"run.task\"]))",
+            "(r.rows[1][\"run.task\"] or \"nil\"))",
         .want = "subagent running 1 nil",
     },
     .{

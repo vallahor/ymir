@@ -1484,7 +1484,15 @@ pub const Store = struct {
             switch (step.method) {
                 .where, .filter, .having => {
                     if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
-                        if (try try_push_where_rich(self, ev, fields, step.args[0], !is_db_src, !source_spec.is_grep and !is_db_src, is_db_src)) {
+                        if (try try_push_where_rich(
+                            self,
+                            ev,
+                            fields,
+                            step.args[0],
+                            !is_db_src,
+                            !source_spec.is_grep and !is_db_src,
+                            is_db_src,
+                        )) {
                             ok = true;
                         }
                     }
@@ -1622,7 +1630,8 @@ pub const Store = struct {
                 switch (s.method) {
                     .count => {
                         const pred_ok = s.args.len == 0 or s.args[0].kind == .nil or
-                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false, is_db_src));
+                            (!has_limit and !has_agg and
+                                try try_push_where_table(ev, fields, s.args[0], false, is_db_src));
                         if (pred_ok and !has_limit and !has_agg) {
                             try value.raw_set_str(&ev.o, ev.arena, fields, "select", NIL);
                             const agg_t = try value.new_table(&ev.o, ev.arena, 1, .object);
@@ -1650,7 +1659,8 @@ pub const Store = struct {
                     },
                     .first, .any, .none => {
                         const pred_ok = s.args.len == 0 or s.args[0].kind == .nil or
-                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false, is_db_src));
+                            (!has_limit and !has_agg and
+                                try try_push_where_table(ev, fields, s.args[0], false, is_db_src));
                         if (pred_ok and !has_limit) {
                             try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(1));
                             adapt = switch (s.method) {

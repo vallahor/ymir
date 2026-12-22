@@ -2812,12 +2812,12 @@ test "subagents tools: query on two session trees: neither caller reads the othe
         // plan_runs: a run of another session has no at.
         .{
             .code = "local r=db{from='plan_runs'}:where{plan=9, run='yw_x', role='subagent'}" ++
-                ":select{'run','at'}; text(r.count .. ' ' .. tostring(r.rows[1].at))",
+                ":select{'run','at'}; text(r.count .. ' ' .. (r.rows[1].at or 'nil'))",
             .want = "1 nil",
         },
         .{
             .code = "local r=db{from='plan_runs'}:where{plan=9, run='yw_a'}:select{'run','at'}; " ++
-                "text(tostring(r.rows[1].at ~= nil))",
+                "text((r.rows[1].at ~= nil) .. '')",
             .want = "true",
         },
         // The shared plan 9: visible, the other session's run as minimal rows only.
@@ -4308,7 +4308,7 @@ test "orch-role b5: specialty=review reads back role and real prompt role" {
     // N10: workflow.cancel does not mutate the caller's table.
     const cancel_code = try std.fmt.allocPrint(
         arena,
-        "local t = {{id='{s}'}}; pcall(workflow.cancel, t); return tostring(t.cancel)",
+        "local t = {{id='{s}'}}; pcall(workflow.cancel, t); return t.cancel or 'nil'",
         .{spec_row.id},
     );
     const cancel_res = try rig.go(cancel_code);
