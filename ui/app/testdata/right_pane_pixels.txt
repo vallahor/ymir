@@ -163,7 +163,7 @@ scissor_end 0,0 0x0
 popup_shadow 996,840 380x36 z=5
 rectangle 996,840 380x36 z=5 color=surface radius=card tag=toast
 scissor_start 1012,850 168x16 z=5
-text 1012,850 232x16 z=5 role=ui color=text "Only 15.0 GB left on the disk"
+text 1012,850 168x16 z=5 role=ui color=text "Only 15.0 GB left on…"
 scissor_end 0,0 0x0
 text 1192,850 136x16 z=5 role=ui color=accent "See what takes it"
 text 1342,850 16x16 z=5 role=ui color=faint "×" icon=close
