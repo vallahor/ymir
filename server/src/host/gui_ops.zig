@@ -1151,10 +1151,18 @@ pub const StorageCleanupResult = struct {
     wal_reclaimed_bytes: i64 = 0,
     databases_compacted: u32 = 0,
     vacuumed: u32 = 0,
+    /// Session and run databases that keep their WAL: a live writer, another reader, a failed
+    /// checkpoint, or a round that reached its limit first.
+    databases_live: u32 = 0,
+    databases_busy: u32 = 0,
+    databases_failed: u32 = 0,
+    databases_left: u32 = 0,
 };
 
 /// Reclaims SQLite WAL and freelist space for one database kind (`project.db` under `project_root`,
 /// or global `ymir.db` / `planner.db` under `state_root`), returning reclaimed byte deltas.
+/// `session` and `run_session` are one bounded round over the ended ones of the project: it can
+/// take seconds, so call it off the loop thread.
 pub fn reclaim_database_space(
     io: std.Io,
     arena: std.mem.Allocator,
@@ -1183,7 +1191,9 @@ pub fn reclaim_database_space(
                 return result;
             add_reclaim(io, arena, .planner, db_path, options, &result);
         },
-        .session, .run_session, .host, .mcp, .plugins => {},
+        .session => add_folds(io, arena, project_root, .sessions, &result),
+        .run_session => add_folds(io, arena, project_root, .runs, &result),
+        .host, .mcp, .plugins => {},
     }
     return result;
 }
@@ -1197,12 +1207,16 @@ pub fn cleanup_storage(
     options: store.ReclaimOptions,
 ) StorageCleanupResult {
     var total: StorageCleanupResult = .{};
-    for ([_]store.Kind{ .project, .ymir, .planner }) |kind| {
+    for ([_]store.Kind{ .project, .ymir, .planner, .session, .run_session }) |kind| {
         const one = reclaim_database_space(io, arena, kind, project_root, state_root, options);
         total.reclaimed_bytes +|= one.reclaimed_bytes;
         total.wal_reclaimed_bytes +|= one.wal_reclaimed_bytes;
         total.databases_compacted +|= one.databases_compacted;
         total.vacuumed +|= one.vacuumed;
+        total.databases_live +|= one.databases_live;
+        total.databases_busy +|= one.databases_busy;
+        total.databases_failed +|= one.databases_failed;
+        total.databases_left +|= one.databases_left;
     }
     return total;
 }
@@ -1223,6 +1237,28 @@ fn add_reclaim(
     out.wal_reclaimed_bytes +|= @intCast(@min(wal_delta, @as(u64, std.math.maxInt(i64))));
     if (one.vacuumed) out.vacuumed += 1;
 }
+
+/// One round of WAL folds over the ended runs or sessions of the project.
+fn add_folds(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    project_root: []const u8,
+    folder: session_module.fold.Folder,
+    out: *StorageCleanupResult,
+) void {
+    if (project_root.len == 0) return;
+    const report = session_module.fold.fold_folder(arena, io, project_root, folder, .{}) catch |err|
+        return std.log.warn("gui_ops: the {t} were not folded: {t}", .{ folder, err });
+    const bytes_max: u64 = std.math.maxInt(i64);
+    out.reclaimed_bytes +|= @intCast(@min(report.reclaimed(), bytes_max));
+    out.wal_reclaimed_bytes +|= @intCast(@min(report.wal_before -| report.wal_after, bytes_max));
+    out.databases_compacted +|= report.folded;
+    out.databases_live +|= report.live;
+    out.databases_busy +|= report.busy;
+    out.databases_failed +|= report.failed;
+    out.databases_left +|= report.left;
+}
+
 fn dir_bytes_bounded(io: std.Io, arena: std.mem.Allocator, root_path: []const u8) i64 {
     var total: i64 = 0;
     var entries_seen: usize = 0;

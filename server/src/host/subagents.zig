@@ -1635,6 +1635,7 @@ fn finish(h: *Host, proc: *Proc) void {
     if (!project.open) return;
     // A run that ended may leave a tree: the next sweep checks at once.
     project.cleaner.kick();
+    host.wal_fold.submit(h, proc.project, .runs, proc.id());
     const index = project.scheduler.actor.find(proc.id()) orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
     defer arena_state.deinit();

@@ -18,6 +18,7 @@ const protocol = @import("../wire/protocol.zig");
 const frame = @import("../wire/frame.zig");
 const paths = @import("../platform/paths.zig");
 pub const lock = @import("lock.zig");
+pub const fold = @import("fold.zig");
 const subagent_info = @import("../subagent/info.zig");
 const highlight = @import("../syntax/highlight.zig");
 
@@ -209,12 +210,18 @@ pub const Writer = struct {
         writer.last_seq = try seq_max(writer.db);
     }
 
-    /// Writes the last appends, releases the writer lock and frees everything.
+    /// Writes the last appends, folds the WAL, releases the writer lock and frees everything.
     pub fn close(writer: *Writer) void {
         if (writer.batch_seq != null) writer.rollback_batch();
         for (&writer.statements.values) |*slot| {
             if (slot.*) |*statement| statement.finalize();
         }
+        // The last close alone leaves the WAL while a reader has the file open. A WAL that
+        // stays is not an error of the session: its rows are safe, and a later fold takes it.
+        _ = fold.truncate_wal(writer.db) catch |err| failed: {
+            std.log.warn("session: the WAL was not folded at the close: {t}", .{err});
+            break :failed false;
+        };
         writer.db.close();
         writer.writer_lock.release();
         writer.gpa.free(writer.title);

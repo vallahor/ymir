@@ -321,6 +321,8 @@ fn read_row_usage(db: sqlite.Db, row_n: i64) sqlite.Error!?SavedAnswer {
         \\  THEN json_extract(data, '$.role') = 'assistant'
         \\  AND json_type(data, '$.usage') = 'object' ELSE 0 END
     );
+    // An open statement at its row keeps a read open, and SQLite then folds no WAL.
+    defer stmt.finalize();
     try stmt.bind_int(1, row_n);
     if (!try stmt.step()) return null;
     var buf: [4096]u8 = undefined;
@@ -818,4 +820,30 @@ test "message log: incremental usage totals accumulate and recompute when cleare
     try testing.expectEqual(@as(i64, 20), recomputed.cache_read);
     try testing.expectEqual(@as(i64, 3), recomputed.cache_write);
     try testing.expectEqual(@as(i64, 4), (try read_usage_totals(db)).?.last_n);
+}
+
+test "message log: a stored answer leaves no open read, so the WAL stays small" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try arena.printSentinel("{s}/session.db", .{folder}, 0);
+    var db = try sqlite.Db.open(path, .read_write_create);
+    defer db.close();
+    try db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 8");
+    try db.exec(
+        "CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, " ++
+            "author TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);",
+    );
+    try db.exec(schema.in_place.agent_message.sql);
+    var message_log: MessageLog = .{ .db = db };
+    const answer = "{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":10}}";
+    for (0..200) |_| _ = (try message_log.insert(1, answer, 100)) orelse return error.NotStored;
+    // A read that stays open refuses each checkpoint of its connection (SQLITE_LOCKED): the WAL
+    // then keeps about 3 pages of each append.
+    const wal = try tmp.dir.statFile(testing.io, "session.db-wal", .{});
+    try testing.expect(wal.size < 64 * 4096);
+    try db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
 }
