@@ -15142,6 +15142,10 @@ test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim,
     try expect_has(coord.last(), "\"name\":{\"match\":\"(?i)^New\"}");
     try r.go("return symbols{path='src', match='new|old'}", o);
     try expect_has(coord.last(), "\"name\":{\"icontains\":[\"new\",\"old\"]}");
+    // One that does not compile is an error, not a result with no rows.
+    try r.go("return symbols{path='src', match='new('}", o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "match=\"new(\" is not a valid regular expression");
 
     // 2. Dead-plan elimination + scalar count pushdown: base is never materialized; count pushed to agg!
     coord.calls = 0;
