@@ -289,6 +289,35 @@ test "dep_graph: callers multi-callee prefilter and where contains without over-
     try testing.expectEqualStrings("gamma_prefix_call", sub.rows[0].get("callee").?.string);
 }
 
+test "dep_graph: a path list reads each root once and nothing else" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b/sub", "c" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        const name = try std.fmt.allocPrint(arena, "{s}/m.zig", .{dir});
+        try write_file(io, tmp.dir, name, "const std = @import(\"std\");\n");
+    }
+
+    const Case = struct { []const u8, usize };
+    for ([_]Case{
+        .{ "{\"from\":\"imports\",\"path\":[\"a\",\"b\"]}", 2 },
+        .{ "{\"from\":\"imports\",\"path\":[\"a\",\"b/sub/m.zig\"],\"glob\":\"*.zig\"}", 2 },
+        .{ "{\"from\":\"imports\",\"path\":[\"b\",\"b/sub\"]}", 1 },
+        .{ "{\"from\":\"imports\",\"path\":[\"a\",\"b\",\"c\"]}", 3 },
+    }) |case| {
+        errdefer std.debug.print("request: {s}\n", .{case[0]});
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});
+        const res = try dep_graph.execute_json(io, arena, tmp.dir, request, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(case[1], res.total);
+    }
+}
+
 test "dep_graph: callers and imports on grammar-less language report enclosing and fallback" {
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

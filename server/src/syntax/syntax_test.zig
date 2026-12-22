@@ -122,11 +122,11 @@ test "syntax builtin zig: a struct constant and its method" {
     );
 }
 
-test "syntax builtin zig: a struct constant is a variable, as its declaration node says" {
+test "syntax builtin zig: a struct constant is a struct, as its value says" {
     try expect_def(
         .zig,
         "const Point = struct {\n    x: u32,\n};\n",
-        .{ .name = "Point", .kind = .variable, .first = 1, .last = 3 },
+        .{ .name = "Point", .kind = .@"struct", .first = 1, .last = 3 },
     );
 }
 

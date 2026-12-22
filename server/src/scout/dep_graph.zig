@@ -9,11 +9,13 @@ const Io = std.Io;
 const JsonValue = std.json.Value;
 const universal = @import("../syntax/universal.zig");
 const ts = @import("../syntax/ts.zig");
-const line_finder = @import("line_finder.zig");
 const Stop = @import("../search/stop.zig");
 const file_query = @import("file_query.zig");
 const query_next = @import("query_next.zig");
 const repo_query = @import("repo_query.zig");
+const grammars = @import("../syntax/grammars.zig");
+const Finder = @import("finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 pub const CellValue = file_query.CellValue;
 pub const Row = file_query.Row;
@@ -49,6 +51,8 @@ pub fn is_graph_table(name: []const u8) bool {
 pub const QueryRequest = struct {
     table: GraphTable,
     path: []const u8 = ".",
+    /// The folders, files or globs of a `path` list. When non-empty, `path` is not read.
+    roots: []const []const u8 = &.{},
     /// Explicit repo-relative file list (e.g. from `qid` pipelining). When non-empty, skips walk.
     files: []const []const u8 = &.{},
     glob: []const u8 = "",
@@ -102,6 +106,10 @@ pub fn execute_json(
         (if (v == .string and v.string.len > 0) v.string else ".")
     else
         ".";
+    const roots = if (obj.get("path")) |v|
+        (if (v == .array) try file_query.parse_string_array(arena, v) else &.{})
+    else
+        &.{};
     var files = try file_query.parse_string_array(arena, obj.get("files"));
     if (files.len == 0) {
         files = try file_query.parse_string_array(arena, obj.get("paths"));
@@ -152,6 +160,7 @@ pub fn execute_json(
     return execute(io, arena, root_dir, .{
         .table = table,
         .path = path_spec,
+        .roots = roots,
         .files = files,
         .glob = glob_pat,
         .lang = lang_filter,
@@ -210,27 +219,14 @@ pub fn execute(
     } else if (prefilter.needles.len > 1) {
         disc_bounds.contains_any = prefilter.needles;
     }
-    const walk_path = try combine_path_and_glob(arena, req.path, req.glob, req.files.len > 0);
-    const discovered = try file_query.discover_files(
-        io,
-        arena,
-        root_dir,
-        walk_path,
-        req.files,
-        null,
-        disc_bounds,
-    );
+    const discovered = if (req.files.len == 0 and req.roots.len > 0)
+        try discover_roots(io, arena, root_dir, req, disc_bounds)
+    else
+        try discover_path(io, arena, root_dir, req, req.path, disc_bounds);
     if (discovered.error_text.len > 0) {
         return file_query.fail_result(discovered.error_text);
     }
-
-    const filtered_files = try filter_discovered_files(
-        arena,
-        discovered.files,
-        if (req.files.len > 0 or std.mem.findAny(u8, req.path, "*?[") != null) req.glob else "",
-        req.lang,
-    );
-
+    const filtered_files = discovered.files;
     var raw_rows: std.ArrayList(Row) = .empty;
     var scan_truncated = discovered.truncated;
     var fallback_files: usize = 0;
@@ -585,6 +581,9 @@ fn extract_calls_parallel(
 ) Allocator.Error![]CallsFallbackResult {
     const results = try arena.alloc(CallsFallbackResult, files.len);
     for (results) |*r| r.* = .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
+    var tree_finder: TreeFinder = .{ .io = io };
+    defer tree_finder.deinit();
+    const finder = tree_finder.finder();
     const workers = graph_worker_count(files.len);
     if (workers <= 1) {
         var parser: universal.ReusedParser = .{};
@@ -593,6 +592,7 @@ fn extract_calls_parallel(
             if (needles.len > 0 and !content_has_any(file.content, needles)) continue;
             results[idx] = try extract_calls_with_parser(
                 arena,
+                finder,
                 &parser,
                 file.path,
                 file.content,
@@ -604,6 +604,7 @@ fn extract_calls_parallel(
     }
     var next: std.atomic.Value(usize) = .init(0);
     const Ctx = struct {
+        finder: Finder,
         files: []const file_query.DiscoveredFile,
         results: []CallsFallbackResult,
         arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
@@ -623,6 +624,7 @@ fn extract_calls_parallel(
                 if (ctx.needles.len > 0 and !content_has_any(f.content, ctx.needles)) continue;
                 ctx.results[idx] = extract_calls_with_parser(
                     w_arena,
+                    ctx.finder,
                     &parser,
                     f.path,
                     f.content,
@@ -633,6 +635,7 @@ fn extract_calls_parallel(
         }
     };
     var ctx: Ctx = .{
+        .finder = finder,
         .files = files,
         .results = results,
         .arenas = worker_arenas,
@@ -651,6 +654,7 @@ fn extract_calls_parallel(
 
 fn extract_calls_with_parser(
     arena: Allocator,
+    finder: Finder,
     parser: *universal.ReusedParser,
     path: []const u8,
     source: []const u8,
@@ -669,8 +673,15 @@ fn extract_calls_with_parser(
     if (info.builtin) |builtin| {
         if (parser.parse(builtin, bounded, stop)) |tree| {
             defer ts.ts_tree_delete(tree);
-            var lf: line_finder.LineFinder = .{};
-            const defs = (try lf.finder().defs(arena, path, bounded)) orelse &.{};
+            // The definitions that calls{} uses, so both give a call the same `enclosing`.
+            const defs = (try TreeFinder.defs_from_tree(
+                finder,
+                arena,
+                path,
+                bounded,
+                tree,
+                grammars.builtin_grammar(builtin).language,
+            )) orelse &.{};
             return .{
                 .rows = try universal.extract_calls_filtered(
                     arena,
@@ -707,6 +718,64 @@ const CalleePrefilter = struct {
     exact_for_ast: bool = false,
 };
 
+/// The files of one path spec that pass the glob and the language of the request.
+fn discover_path(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    req: QueryRequest,
+    path_spec: []const u8,
+    bounds: Bounds,
+) Allocator.Error!file_query.DiscoveryResult {
+    // A glob on a file filters it; it does not name files below it.
+    const has_files = req.files.len > 0 or
+        (req.glob.len > 0 and is_regular_file(io, root_dir, path_spec));
+    const walk_path = try combine_path_and_glob(arena, path_spec, req.glob, has_files);
+    var found = try file_query.discover_files(
+        io,
+        arena,
+        root_dir,
+        walk_path,
+        req.files,
+        null,
+        bounds,
+    );
+    if (found.error_text.len > 0) return found;
+    const has_own_glob = std.mem.findAny(u8, path_spec, "*?[") != null;
+    const glob_pat = if (has_files or has_own_glob) req.glob else "";
+    found.files = try filter_discovered_files(arena, found.files, glob_pat, req.lang);
+    return found;
+}
+
+/// The files of every root of the request, each file once. The roots share the bounds.
+fn discover_roots(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    req: QueryRequest,
+    bounds: Bounds,
+) Allocator.Error!file_query.DiscoveryResult {
+    var files: std.ArrayList(file_query.DiscoveredFile) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
+    var left = bounds;
+    var truncated = false;
+    for (req.roots) |root| {
+        if (left.files_max == 0 or left.total_bytes_max == 0) {
+            truncated = true;
+            break;
+        }
+        const found = try discover_path(io, arena, root_dir, req, root, left);
+        if (found.error_text.len > 0) return found;
+        truncated = truncated or found.truncated;
+        for (found.files) |file| {
+            if ((try seen.getOrPut(arena, file.path)).found_existing) continue;
+            try files.append(arena, file);
+            left.files_max -|= 1;
+            left.total_bytes_max -|= file.content.len;
+        }
+    }
+    return .{ .files = files.items, .truncated = truncated };
+}
 fn combine_path_and_glob(
     arena: Allocator,
     path_spec: []const u8,
@@ -858,8 +927,9 @@ fn callee_matches(actual: []const u8, wanted: []const u8) bool {
     // Match qualified calls like `obj.foo` or `ns::foo` when searching for `foo`.
     if (std.mem.findAny(u8, wanted, ".:") == null and actual.len > wanted.len) {
         if (std.mem.endsWith(u8, actual, wanted)) {
-            const sep = actual[actual.len - wanted.len - 1];
-            if (sep == '.' or sep == ':') return true;
+            const before = actual[0 .. actual.len - wanted.len];
+            const sep = before[before.len - 1];
+            if (sep == '.' or sep == ':' or std.mem.endsWith(u8, before, "->")) return true;
         }
     }
     return false;

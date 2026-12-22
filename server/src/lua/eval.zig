@@ -270,6 +270,8 @@ pub const Eval = struct {
     on_force_lazy: ?*const fn (ev: *Eval, target: TableId) Error!void = null,
     on_force_values: ?*const fn (ev: *Eval, values: []const Value) Error!void = null,
     on_force_all_lazy: ?*const fn (ev: *Eval) Error!void = null,
+    /// A lazy result is made only to be printed, so its first rows are enough.
+    lazy_shows: bool = false,
     on_lazy_distinct_keys: ?*const fn (ev: *Eval, target: TableId, key: []const u8) Error!?TableId = null,
     lazy_created: u32 = 0,
     lazy_store: ?*anyopaque = null,

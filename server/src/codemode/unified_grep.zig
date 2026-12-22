@@ -38,6 +38,8 @@ pub const MAX_RESULTS_CAP: u32 = 2000;
 /// Default Lua `.rows` working-set cap when `limit`/`max` is omitted (`.text` stays bounded to
 /// `context_budget.query_default_rows` and `query_inline_bytes`).
 pub const LUA_DEFAULT_ROWS: u32 = 4096;
+/// The longest JSON text of the rows that a scan gives to a script.
+pub const DETAILS_MAX_MIB: u32 = 64;
 /// Maximum results scanned internally when aggregating (`group`/`agg`) or draining `:all()`.
 pub const AGG_SCAN_CAP: u32 = 50_000;
 /// Maximum `exclude` glob patterns in one request.

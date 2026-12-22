@@ -451,6 +451,64 @@ test "repo_query: agg, having, formats, where operators, and queries batching" {
     }
 }
 
+test "repo_query: a guessed row obeys where, a computed count and a row count" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "ios/App.swift",
+        \\public func bootApp() {
+        \\    launchEngine(1)
+        \\}
+        \\public func stopApp() {
+        \\    launchEngine(2)
+        \\}
+    );
+    const kept = try run_repo_query(&fx.scout, arena,
+        \\{"from":"symbols","path":"ios","where":{"name":"bootApp"}}
+    , true);
+    try std.testing.expect(std.mem.find(u8, kept.details_json, "bootApp") != null);
+    try std.testing.expect(std.mem.find(u8, kept.details_json, "stopApp") == null);
+    const calls = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"ios","where":{"callee":"absent"}}
+    , true);
+    errdefer std.debug.print("{s}\n", .{calls.details_json});
+    try std.testing.expect(std.mem.find(u8, calls.details_json, "\"rows\":[]") != null);
+}
+
+test "repo_query: a call names the function that holds it, for each grammar" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const files = [_][2][]const u8{
+        .{ "poly/a.c", "void holder(struct buf *b) { b->go(1); }\n" },
+        .{
+            "poly/b.cpp",
+            "struct S { int n; };\nint holder(S *s) { int t = 0; t += s->go(); return t; }\n",
+        },
+        .{ "poly/c.cs", "class C {\n  int holder() { int x = go(); return x; }\n}\n" },
+        .{ "poly/d.php", "<?php\nclass C { function holder() { return $this->go(); } }\n" },
+        .{ "poly/e.js", "const o = 1;\nfunction holder() {\n  const x = go();\n  return x;\n}\n" },
+        .{ "poly/f.java", "class C {\n  int holder() { int x = go(); return x; }\n}\n" },
+        .{ "poly/g.lua", "local M = {}\nM.holder = function()\n  return go()\nend\n" },
+    };
+    for (files) |file| try TestFixture.write_file(fx.tmp.dir, file[0], file[1]);
+    const calls = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"poly","where":{"leaf":"go"},"select":["path","enclosing"]}
+    , true);
+    errdefer std.debug.print("{s}\n", .{calls.details_json});
+    var held: u32 = 0;
+    var at: usize = 0;
+    while (std.mem.findPos(u8, calls.details_json, at, "holder\"")) |found| {
+        at = found + 1;
+        held += 1;
+    }
+    try std.testing.expectEqual(files.len, held);
+}
+
 test "repo_query: grammar-less and uninstalled-grammar fallback and install hint" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

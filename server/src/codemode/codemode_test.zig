@@ -14621,6 +14621,62 @@ test "codemode: grep working set avoids default display truncation, grep:all() d
     );
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("a", r.result.text);
+    // A script that reads the rows of a cut raw result gets the note too.
+    try r.go("local s = symbols{path=\"src\"}\nreturn #s.rows", o2);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "returned 2 of 50 rows (more=true)");
+
+    // 4. A parse_files callback that returns an empty table adds no row.
+    try r.go(
+        \\local none = ({"init.lua"}):parse_files(function() return {} end)
+        \\local one = ({"init.lua"}):parse_files(function() return {n = 1} end)
+        \\return none:count() .. "|" .. one:count()
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("0|1", r.result.text);
+
+    // 5. read{} takes a lazy list of paths that nothing has read yet.
+    try r.go(
+        \\local paths = grep{pattern="alias_1 ", glob="*.lua"}:pluck("path")
+        \\return read{path=paths}.items[1].path
+    , o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "init.lua");
+
+    // 6. The content of a tail, a slice or a match read is raw: only the text has the line tags.
+    try r.go(
+        \\local t = read{path="init.lua", tail=1}
+        \\local s = read{path="init.lua", lines={1, 2}}
+        \\local raw = t.content == t.lines[1] and not t.content:contains("\t")
+        \\return raw and s.content == s.lines[1] .. "\n" .. s.lines[2] and t.text:contains("#")
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("true", r.result.text);
+
+    // 7. A map from index_by or group_by answers the value of the column; its keys stay strings.
+    try r.go(
+        \\local rows = {{n = 7, s = "a"}, {n = 8, s = "b"}}
+        \\local by = rows:index_by("n")
+        \\local g = rows:group_by("n")
+        \\return by[7].s .. by["7"].s .. #g[8] .. (by[9] == nil and "nil" or "row")
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("aa1nil", r.result.text);
+    // The map is still plain data: it has the helpers, a JSON form and a place in the store.
+    try r.go(
+        \\local by = ({{n = 7, s = "a"}}):index_by("n", "s")
+        \\store("by", by)
+        \\return json.encode(by) .. #by:entries() .. load("by")["7"]
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("{\"7\":\"a\"}1a", r.result.text);
+
+    // 8. The groups of re.find_all are a list when the pattern has no names.
+    try r.go(
+        \\return json.encode(re.find_all("a=1 b=2", "([a-z])=([0-9])"))
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("[[\"a\",\"1\"],[\"b\",\"2\"]]", r.result.text);
 }
 
 test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim, effect barrier, and try" {

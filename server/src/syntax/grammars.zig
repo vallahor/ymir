@@ -208,7 +208,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
     },
     .tsx = .{
         .language = tree_sitter_tsx,
-        .outline = "",
+        .outline = @embedFile("queries/typescript/outline.scm"),
         .extensions = &.{"tsx"},
         .highlights = @embedFile("grammar_tsx_highlights"),
     },
@@ -853,10 +853,12 @@ pub fn kind_of_node_type(node_type: []const u8) DefKind {
         "init_declaration",
     ) or
         std.mem.eql(u8, node_type, "deinit_declaration")) return .method;
-    if (has(node_type, "enum_constant") or has(node_type, "enum_entry") or has(
-        node_type,
-        "enum_member",
-    )) return .constant;
+    // One member of an enumeration; the names of its node differ by grammar.
+    for ([_][]const u8{
+        "enum_constant", "enum_entry", "enum_member", "enum_variant", "enum_case", "enumerator",
+    }) |member| {
+        if (has(node_type, member)) return .constant;
+    }
     if (has(node_type, "function") or has(node_type, "procedure") or has(
         node_type,
         "subroutine",

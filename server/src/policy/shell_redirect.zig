@@ -127,6 +127,7 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
 pub const RedirectTarget = enum(u8) {
     read,
     grep,
+    grep_count,
     grep_binary,
     files,
     git,
@@ -145,6 +146,7 @@ pub const RedirectTarget = enum(u8) {
 pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
     .read = "read{}",
     .grep = "grep{}",
+    .grep_count = "grep{pattern=\"re\", path=\"dir\"}:agg(\"path\", {n=\"count\"})",
     .grep_binary = "grep{pattern=\"re\", path=\"file\", binary=true}",
     .files = "files{}",
     .git = "git{args={...}}",
@@ -160,6 +162,7 @@ pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
 pub const Redirect = union(RedirectTarget) {
     read: ShellCommand,
     grep: ShellCommand,
+    grep_count: ShellCommand,
     grep_binary: ShellCommand,
     files: ShellCommand,
     git: ShellCommand,
@@ -1249,6 +1252,19 @@ fn heredoc_dir(entries: []const HeredocDir, redirect_start: u32) ?[]const u8 {
     return null;
 }
 
+/// Whether a grep command prints counts, not lines: `-c`, `-rc`, `--count`.
+fn counts_lines(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (is_end_opts(arg)) return false;
+        if (std.mem.eql(u8, arg, "--count")) return true;
+        if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') continue;
+        // The letters after a flag that takes a value are the value (`-tc` is a file type).
+        const end = std.mem.findAny(u8, arg, "efgmtABCT") orelse arg.len;
+        if (std.mem.findScalar(u8, arg[0..end], 'c') != null) return true;
+    }
+    return false;
+}
+
 fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
     if (seg.words.len == 0) return null;
     // #1008 guardrail: file output redirections (`>`, `>>`) write artifacts; never refuse.
@@ -1262,7 +1278,7 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
         .tail => if (has_tail_follow(args)) null else .{ .read = .tail },
         .less, .more, .wc => .{ .read = cmd },
         .grep, .egrep, .fgrep, .rg => switch (binary_search(cmd, args)) {
-            .no => .{ .grep = cmd },
+            .no => if (counts_lines(args)) .{ .grep_count = cmd } else .{ .grep = cmd },
             .yes => if (seg.piped_from_prev) null else .{ .grep_binary = cmd },
             .no_form => null,
         },
@@ -1900,6 +1916,13 @@ test "shell_redirect: redirects pure shell-outs and allows legitimate builds/tes
     try testing.expectEqualStrings(
         "Refused pre-run: Use files{} instead of run{}.",
         try ls_hit.format_refusal(arena),
+    );
+
+    const count_hit = (try check_redirect(arena, "grep -rc foo src")).?;
+    try testing.expectEqualStrings(
+        "Refused pre-run: Use grep{pattern=\"re\", path=\"dir\"}:agg(\"path\", {n=\"count\"}) " ++
+            "instead of run{}.",
+        try count_hit.format_refusal(arena),
     );
 
     const git_hit = (try check_redirect(arena, "bash -c 'git status'")).?;

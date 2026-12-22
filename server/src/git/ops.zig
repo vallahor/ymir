@@ -4632,7 +4632,9 @@ pub fn classify_args(arena: Allocator, args: []const []const u8) Allocator.Error
         }
         if (flags_end == args.len and std.mem.eql(u8, arg, "--")) flags_end = index;
     }
-    for (args[0..flags_end]) |arg| {
+    for (args[0..flags_end], 0..) |arg, index| {
+        // After `grep`, `-c` is `--count`; before a subcommand it sets git config.
+        if (index > 0 and std.mem.eql(u8, args[0], "grep") and std.mem.eql(u8, arg, "-c")) continue;
         if (blocked_flag(arg)) |blocked| {
             return .{ .err = try blocked_flag_text(arena, "git", arg, blocked) };
         }
@@ -5596,6 +5598,7 @@ test "git ops: classify_args takes no lower risk from a flag value, a group or a
         .{ .args = &.{ "diff", "main..topic" }, .risk = .read_only },
         .{ .args = &.{ "diff", "--text", "HEAD~2..HEAD", "--", "src/a.zig" }, .risk = .read_only },
         .{ .args = &.{ "grep", "-n", "-e", "open", "--", "src" }, .risk = .read_only },
+        .{ .args = &.{ "grep", "-c", "open", "--", "src" }, .risk = .read_only },
         .{ .args = &.{ "blame", "-L", "1,5", "a.zig" }, .risk = .read_only },
         .{ .args = &.{ "log", "--text", "-p" }, .risk = .read_only },
         // A digit in a group of short flags does not hide the letters after it.

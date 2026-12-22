@@ -149,7 +149,7 @@ const JSON_DEPTH_MAX: u32 = 32;
 const CSV_COLS_MAX: usize = 256;
 pub const REDACTED_VALUE: []const u8 = "[REDACTED]";
 /// Maximum rows returned to Lua scripts when `_rows_limit` decouples Lua from `.text`.
-pub const LUA_ROWS_MAX: u32 = 4096;
+pub const LUA_ROWS_MAX: u32 = 65_536;
 
 pub const QueryRequest = struct {
     table: FileTable,

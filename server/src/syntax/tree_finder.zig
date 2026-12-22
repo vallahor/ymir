@@ -543,6 +543,60 @@ test "syntax finder: a declaration has the kind of the type or function that it 
                 .{ "s", .variable },  .{ "n", .variable }, .{ "i", .variable },
             },
         },
+        .{
+            .path = "a.go",
+            .data = "package a\ntype S struct{ x int }\ntype I interface{ Run() }\ntype N int\n",
+            .want = &.{ .{ "S", .@"struct" }, .{ "I", .interface }, .{ "N", .type } },
+        },
+        .{
+            .path = "a.c",
+            .data = "struct b { int n; char *p; int d[4]; };\nenum e { ONE };\n" ++
+                "int f(struct u *x) { return 0; }\n",
+            .want = &.{
+                .{ "b", .@"struct" }, .{ "n", .variable }, .{ "p", .variable },
+                .{ "d", .variable },  .{ "e", .@"enum" },  .{ "ONE", .constant },
+                .{ "f", .function },
+            },
+        },
+        .{
+            .path = "a.cs",
+            .data = "namespace App;\nstruct P { public int X; }\nrecord R(int A);\n" ++
+                "enum E { One }\nclass C { const int Max = 3; }\n",
+            .want = &.{
+                .{ "App", .module },   .{ "P", .@"struct" }, .{ "X", .variable },
+                .{ "R", .@"struct" },  .{ "E", .@"enum" },   .{ "One", .constant },
+                .{ "Max", .variable },
+            },
+        },
+        .{
+            .path = "a.php",
+            .data = "<?php\nnamespace App;\nconst MAX = 3;\nenum E { case One; }\n",
+            .want = &.{
+                .{ "App", .module },
+                .{ "MAX", .constant },
+                .{ "E", .@"enum" },
+                .{ "One", .constant },
+            },
+        },
+        .{
+            .path = "a.lua",
+            .data = "local M = {}\nM.run = function() end\nlocal go = function() end\n",
+            .want = &.{ .{ "M.run", .function }, .{ "go", .function } },
+        },
+        .{
+            .path = "a.odin",
+            .data = "package a\nE :: enum { One }\nS :: struct { x: int }\n",
+            .want = &.{ .{ "E", .@"enum" }, .{ "One", .constant }, .{ "S", .@"struct" } },
+        },
+        .{
+            .path = "a.tsx",
+            .data = "interface I { a: number }\nenum E { One }\nclass C { run() {} }\n" ++
+                "const App = () => <div>{1}</div>;\n",
+            .want = &.{
+                .{ "I", .interface },  .{ "E", .@"enum" }, .{ "C", .class }, .{ "run", .method },
+                .{ "App", .function },
+            },
+        },
     };
     for (cases) |case| {
         const defs = (try source_finder.defs(arena, case.path, case.data)) orelse
@@ -1134,7 +1188,10 @@ fn item_of(
         node = parent;
     }
     const own = if (ts.ts_node_named_child_count(node) == 0) declaration_of(node) else node;
-    const kind = try kind_of(arena, kinds, own, parsed.values);
+    const declared = try kind_of(arena, kinds, own, parsed.values);
+    // A bare name inside an enumeration is one of its members, not the enumeration.
+    const member = declared == .@"enum" and !ts.ts_node_eq(own, node);
+    const kind: DefKind = if (member) .constant else declared;
     // Decorators and `export` belong to the item: its range takes them, and so does its
     // signature when no climb gave it another declaration.
     node = wrapper(node);
@@ -1419,6 +1476,15 @@ fn held_kind(
     declaration: ts.Node,
     kind: DefKind,
 ) Allocator.Error!DefKind {
+    if (kind == .type) {
+        const child = ts.ts_node_child_by_field_name(declaration, "type", "type".len);
+        if (ts.ts_node_is_null(child)) return kind;
+        const named = try kinds.of(arena, child);
+        return switch (named) {
+            .@"struct", .@"enum", .@"union", .interface => named,
+            else => kind,
+        };
+    }
     if (kind != .constant and kind != .variable) return kind;
     if (std.mem.find(u8, ts.kind(declaration), "field") != null) return kind;
     const held = for ([_][]const u8{ "value", "right" }) |field| {

@@ -899,7 +899,9 @@ const Checker = struct {
                             )
                         else
                             try self.arena.print(
-                                "{s}: unknown filter operator \"{s}\" on \"{s}\" (valid: ne, gt, ge, lt, le, between, null, in, not_in, contains, icontains, prefix, suffix, match)",
+                                "{s}: unknown filter operator \"{s}\" on \"{s}\" (valid: " ++
+                                    "ne, gt, ge, lt, le, between, null, in, not_in, contains, " ++
+                                    "icontains, prefix, suffix, match, not_match)",
                                 .{ method, op_name, col.name },
                             );
                         try self.report(line, msg);

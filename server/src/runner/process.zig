@@ -11838,13 +11838,14 @@ test "runner process: transcript refuses fractional limits and table filters wit
     rig.coordination.coordinator.session_db = path;
     var output: [2]CoordinationRig.Output = undefined;
     try rig.run_scripts(&.{
-        \\for _, a in ipairs({{limit=10.5}, {last=2.5}, {limit=2.0}, {role=5}, {role=true},
+        \\local cases = {{limit=10.5}, {last=2.5}, {limit=2.0}, {role=5}, {role=true},
         \\  {tool={}},
         \\  {grep=1}, {grep={"a"}}, {role="user", limit=1.5}, {grep=true}, {limit=-1.5},
-        \\  {last=0.5}, {limit=0}, {last=0}, {limit=-1}, {from={}}}) do
+        \\  {last=0.5}, {limit=0}, {last=0}, {limit=-1}, {from={}}}
+        \\cases:each(function(a)
         \\  local ok, e = pcall(function() return transcript(a) end)
         \\  text(tostring(ok) .. " | " .. (type(e) == "table" and tostring(e.text) or tostring(e)))
-        \\end
+        \\end)
         ,
         "text(transcript{role={}})",
     }, &output);

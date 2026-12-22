@@ -41,7 +41,7 @@ pub const MAX_CHAIN_DEPTH: u32 = 32;
 pub const MAX_BATCH_SIZE: usize = 16;
 const WALK_DEPTH_MAX: u32 = 32;
 pub const LUA_AGG_ROWS_MAX: i64 = 65_536;
-const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 16_384;
+const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 65_536;
 
 pub const ExecResult = struct {
     text: []const u8,
@@ -706,7 +706,7 @@ pub const Store = struct {
         const res = try cbs.exec(ev, source_spec.helper, encoded);
         if (res.failed or res.details_json.len == 0) return null;
         const prev_mib = ev.json_text_max_mib;
-        ev.json_text_max_mib = @max(prev_mib, 8);
+        ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
         defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         if (decoded.kind != .table) return null;
@@ -752,7 +752,9 @@ pub const Store = struct {
                 const first_e = value.table_next(&ev.o, key_src.u.t, NIL) orelse return false;
                 if (first_e.k.kind != .string or first_e.v.kind != .string) return false;
                 // Only push single-key join maps here; multi-key maps fall back to Lua hash join.
-                if (value.table_next(&ev.o, key_src.u.t, first_e.k) != null) return false;
+                const second_e = value.table_next(&ev.o, key_src.u.t, first_e.k) orelse
+                    return false;
+                if (second_e.k.kind != .nil) return false;
                 lk_v = first_e.k;
                 rk_v = first_e.v;
             } else return false;
@@ -774,9 +776,10 @@ pub const Store = struct {
         var keys: std.ArrayList(Value) = .empty;
 
         if (eval.is_lazy_table(ev, rhs_v.u.t)) {
-            var rhs_complete = false;
-            const rows_t = try self.materialize_distinct_keys_inner(ev, rhs_v.u.t, rk, &rhs_complete) orelse return false;
-            if (!rhs_complete) return false;
+            // Rows of a scan that left files out are the same rows for a join in Lua, and the scan
+            // has its own note, so a partial key list is pushed down too.
+            const rows_t = try self.materialize_distinct_keys_inner(ev, rhs_v.u.t, rk, null) orelse
+                return false;
             const n = value.raw_len(&ev.o, rows_t);
             if (n > @as(i64, @intCast(SEMI_JOIN_PUSHDOWN_KEYS_MAX))) return false;
             var ri: i64 = 1;
@@ -935,7 +938,7 @@ pub const Store = struct {
             }
             const decoded = if (res.details_json.len > 0) blk: {
                 const prev_mib = ev.json_text_max_mib;
-                ev.json_text_max_mib = @max(prev_mib, 8);
+                ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
                 defer ev.json_text_max_mib = prev_mib;
                 break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
             } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
@@ -964,7 +967,7 @@ pub const Store = struct {
             return;
         }
         const prev_mib = ev.json_text_max_mib;
-        ev.json_text_max_mib = @max(prev_mib, 8);
+        ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
         defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, batch_res.details_json));
         const q_arr = if (decoded.kind == .table)
@@ -1098,7 +1101,7 @@ pub const Store = struct {
         }
         const decoded = if (res.details_json.len > 0) blk: {
             const prev_mib = ev.json_text_max_mib;
-            ev.json_text_max_mib = @max(prev_mib, 8);
+            ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
             defer ev.json_text_max_mib = prev_mib;
             break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
@@ -1245,8 +1248,12 @@ pub const Store = struct {
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
-                if (!is_raw or has_post) {
-                    const warn_more = has_post and !target.explicit_limit;
+                const has_limit = target.explicit_limit or target.source.had_explicit_limit;
+                // A raw result that is only printed shows its own cut; a script that reads its
+                // rows does not see it.
+                const script_reads = is_raw and !ev.lazy_shows and !has_limit;
+                if (!is_raw or has_post or script_reads) {
+                    const warn_more = script_reads or (has_post and !target.explicit_limit);
                     try note_fn(ev, decoded.u.t, target.source.fields_table, target.source.helper, warn_more, is_raw);
                 }
             }
@@ -1680,7 +1687,9 @@ pub const Store = struct {
         const has_lua_post = (pushed < steps.len) or (rem_sink != null);
         const is_db_src = source_spec.is_sql or source_spec.helper == .db;
         if (!explicit_limit) {
-            const row_cap: i64 = if (has_agg or has_lua_post) LUA_AGG_ROWS_MAX else unified_grep.LUA_DEFAULT_ROWS;
+            // The script reads every row; a value that is only printed needs the first ones.
+            const reads_all = has_agg or has_lua_post or adapt == .pluck or !ev.lazy_shows;
+            const row_cap: i64 = if (reads_all) LUA_AGG_ROWS_MAX else unified_grep.LUA_DEFAULT_ROWS;
             try value.raw_set_str(&ev.o, ev.arena, fields, "_rows_limit", value.int_value(row_cap));
             if (is_db_src and has_lua_post and value.raw_get_str(&ev.o, fields, "limit").kind == .nil) {
                 try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(@min(LUA_AGG_ROWS_MAX, 2000)));
@@ -1840,7 +1849,7 @@ fn deep_copy_into(ev: *Eval, dst: TableId, src: TableId, depth: u32) LuaFailure!
         ev.o.tables.items(.soft_error)[@backingInt(dst)] = true;
     }
     var k = NIL;
-    for (0..256) |_| {
+    while (true) {
         const e = value.table_next(&ev.o, src, k) orelse break;
         if (e.k.kind == .nil) break;
         const val = if (e.v.kind == .table) blk: {
@@ -2792,7 +2801,11 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     const text = value.as_str(&ev.o, source);
     return lib.ret1(ev, switch (column) {
         .in_test => value.bool_value(repo_query.is_test_path(text)),
-        .@"pub" => value.bool_value(repo_query.is_public_text(text)),
+        .@"pub" => value.bool_value(repo_query.is_public(
+            row_string(ev, row.u.t, "path"),
+            row_string(ev, row.u.t, "name"),
+            text,
+        )),
         .is_external => value.bool_value(repo_query.is_external_callee(text)),
         .resolved_path => try value.str_copy(
             &ev.o,
@@ -2808,6 +2821,12 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
             repo_query.split_callee_parts(text).receiver,
         ),
     });
+}
+
+/// The string in the field `key` of a row, or "".
+fn row_string(ev: *Eval, row: TableId, key: []const u8) []const u8 {
+    const cell = value.raw_get_str(&ev.o, row, key);
+    return if (cell.kind == .string) value.as_str(&ev.o, cell) else "";
 }
 
 fn rows_of(ev: *const Eval, decoded: Value) ?TableId {
