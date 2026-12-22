@@ -168,7 +168,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         look = badge_file.chip_look(ctx, options.disabled);
     }
     if (options.tone != .neutral and !options.disabled) {
-        look.look.text = badge_file.tone_color(options.tone);
+        look.look.text = badge_file.tone_ink(options.tone);
         look.look.border = badge_file.tone_color(options.tone);
     }
     const pad_x: metrics.Space = if (ctx.metrics.unit == .cell and !options.removable)

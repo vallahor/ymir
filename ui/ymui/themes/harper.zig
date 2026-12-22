@@ -59,6 +59,9 @@ pub const HARPER: themes.Preset = .{
         .line_number_active = hex("#b196c6"),
         .line_active_bg = hex("#184669"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#f8b63f"), // function gold
     }),
     .code = themes.code_colors(.{

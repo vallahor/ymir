@@ -42,7 +42,7 @@ pub fn message(bytes: []const u8) Element {
 /// The action button of a card, by its label.
 pub fn action(ctx: *const Context, name: []const u8, label: []const u8) Element {
     if (ctx.metrics.unit == .cell) return elements.Button.new(name).tag(name).label(label);
-    return pixel_button(name).accessible_label(label).text_color(.accent)
+    return pixel_button(name).accessible_label(label).text_color(.accent_text)
         .hover(.{ .text = .strong }).child(elements.text(label).whitespace_nowrap());
 }
 
@@ -50,7 +50,7 @@ pub fn action(ctx: *const Context, name: []const u8, label: []const u8) Element 
 pub fn close(ctx: *const Context, name: []const u8) Element {
     if (ctx.metrics.unit == .cell) return IconButton.new(name, .close).tag(name);
     return pixel_button(name).accessible_label("Close").w(.{ .fixed = ctx.metrics.line })
-        .text_color(.faint).hover(.{ .text = .text }).child(close_glyph());
+        .text_color(.faint_text).hover(.{ .text = .text }).child(close_glyph());
 }
 
 fn pixel_button(name: []const u8) Element {

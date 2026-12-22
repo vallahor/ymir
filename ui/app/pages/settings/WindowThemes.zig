@@ -240,9 +240,11 @@ fn apply_overrides(
     theme: *Theme,
     overrides: *const std.EnumArray(presets.UiRole, ?Rgba),
 ) void {
+    const follows = titan.themes.follows_accent(&theme.colors);
     for (std.enums.values(presets.UiRole)) |role| {
         if (overrides.get(role)) |color| role.apply(theme, color);
     }
+    if (follows or overrides.get(.accent) != null) titan.themes.follow_accent(&theme.colors);
     if (theme.source == .rgb) {
         const muted = theme.rgba(.muted);
         const danger = theme.rgba(.danger);
@@ -359,6 +361,7 @@ fn adjust(theme: *Theme, percent: i32) void {
     if (theme.source == .terminal or percent == 100) return;
     const pct = std.math.clamp(percent, 50, 200);
     const surface = theme.rgba(.surface);
+    const follows = titan.themes.follows_accent(&theme.colors);
     for ([_]titan.command.ColorToken{
         .text,         .strong, .muted, .faint_text, .faint,    .border,
         .border_focus, .focus,  .tool,  .off,        .splitter, .pane_border,
@@ -374,6 +377,7 @@ fn adjust(theme: *Theme, percent: i32) void {
             )));
         }
     }
+    if (follows) titan.themes.follow_accent(&theme.colors);
 }
 
 /// Swap in a complete directory scan; a failed file keeps its last good value.
@@ -515,6 +519,9 @@ fn parse(
             else => return error.InvalidTheme,
         }
     }
+    // A file that names an accent has not the accent text, ink and pressed fill of its base.
+    const follows = titan.themes.follows_accent(&entry.palette.colors);
+    var own_accent = false;
     inline for (.{ Part.interface, Part.code }, .{ "ui", "code" }) |part, key| {
         if (value.object.get(key)) |section| {
             if (section != .object) return error.InvalidTheme;
@@ -532,6 +539,7 @@ fn parse(
                 };
                 if (part == .interface) {
                     mapped.apply(&entry.palette, color);
+                    if (mapped == .accent) own_accent = true;
                 } else {
                     entry.palette.code.set(mapped, color);
                 }
@@ -539,6 +547,7 @@ fn parse(
             entry.parts.insert(part);
         }
     }
+    if (follows or own_accent) titan.themes.follow_accent(&entry.palette.colors);
     // The file's own muted and danger colors make its danger_text, as a preset's do.
     if (entry.palette.source == .rgb) {
         const muted = entry.palette.rgba(.muted);

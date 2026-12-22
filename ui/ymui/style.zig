@@ -131,6 +131,14 @@ pub const StyleId = enum(u8) {
     card,
 };
 
+/// The text token of these looks paints a knob, not text: text contrast is no rule for them.
+pub fn paints_knob(id: StyleId) bool {
+    return switch (id) {
+        .toggle_track_look, .slider => true,
+        else => false,
+    };
+}
+
 /// Button visual variants mapped to `StyleId`.
 pub const ButtonVariant = enum(u8) {
     /// The main action: the accent fill.
@@ -192,9 +200,9 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     },
     .tinted = .{
         .looks = looks(.{
-            .normal = .{ .fill = .accent, .text = .strong },
+            .normal = .{ .fill = .accent, .text = .accent_ink },
             .hover = .{ .border = .strong },
-            .active = .{ .fill = .focus },
+            .active = .{ .fill = .accent_active },
             .focus = .{ .border = .strong },
             // Keep the tint low and the label readable when the primary action is off.
             .disabled = .{ .fill = .selection, .text = .text },
@@ -206,7 +214,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .normal = .{ .text = .muted },
             .hover = .{ .text = .strong },
             .active = .{ .text = .text },
-            .on = .{ .text = .accent },
+            .on = .{ .text = .accent_text },
             .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
         }),
@@ -304,7 +312,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     },
     .link = .{
         .looks = looks(.{
-            .normal = .{ .text = .accent },
+            .normal = .{ .text = .accent_text },
             .hover = .{ .text = .strong },
             .active = .{ .text = .text },
             .focus = .{ .text = .strong, .border = .focus },
@@ -315,7 +323,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         .looks = looks(.{
             .normal = .{ .fill = .surface, .text = .strong, .border = .border },
             .hover = .{ .border = .muted },
-            .on = .{ .fill = .accent, .border = .accent },
+            .on = .{ .fill = .accent, .text = .accent_ink, .border = .accent },
             .focus = .{ .border = .focus },
             .invalid = .{ .border = .danger },
             .disabled = .{ .fill = .raised, .text = .faint, .border = .border },
@@ -505,14 +513,14 @@ test "ymui style: the renderer receives each control state without a focus fill"
         .{
             .id = .tinted,
             .states = .{ .active = true },
-            .fill = .focus,
-            .text = .strong,
+            .fill = .accent_active,
+            .text = .accent_ink,
             .radius = .round,
         },
         .{
             .id = .transparent,
             .states = .{ .on = true },
-            .text = .accent,
+            .text = .accent_text,
             .radius = .none,
         },
         .{

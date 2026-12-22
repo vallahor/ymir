@@ -1034,7 +1034,7 @@ pub const ProfilerView = struct {
                 sidebar.fit_text(ctx, .small, view.model.lane_name(index), room, &cut),
                 .{
                     .role = .small,
-                    .color = if (index == 0) .accent else .strong,
+                    .color = if (index == 0) .accent_text else .strong,
                     .wrap = .none,
                 },
             );
