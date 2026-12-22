@@ -665,6 +665,52 @@ test "reconnect receiver: a late prompt reply confirms the message and the queue
     try testing.expectEqual(.none, q.hold.kind);
 }
 
+test "reconnect receiver: the user leaves the wait for a prompt and the text is not sent again" {
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
+    const arena = s.arena.allocator();
+    const draft_bytes = try s.draft();
+    defer gpa.free(draft_bytes);
+    s.client.config.timeout_ms = 50;
+    const late = s.client.next_id;
+    try s.view.press_key(.enter, .{});
+    _ = try s.view.settle(s.ctx, &s.app);
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expect(s.ctx.find_tag("prompt_leave_wait") == null);
+    try io.sleep(.fromMilliseconds(65), .awake);
+    _ = try link.drain_async(&s.app, &s.client, arena, PROJECT);
+    s.client.config.timeout_ms = 2000;
+    _ = try s.view.settle(s.ctx, &s.app);
+    // The host is silent for this prompt only: the user stops the wait.
+    try s.view.click_tag(s.ctx, "prompt_leave_wait");
+    _ = try s.view.settle(s.ctx, &s.app);
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expect(!s.app.has_pending_turn_start("root"));
+    try testing.expectEqualStrings(draft_bytes, s.app.composer.text());
+    // One request went: the read of the history. A send before its reply sends no prompt.
+    try testing.expectEqual(late + 2, s.client.next_id);
+    s.app.ask(.{ .submit = .steer });
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expectEqual(late + 2, s.client.next_id);
+    try testing.expectEqualStrings(draft_bytes, s.app.composer.text());
+    try testing.expectEqualStrings(link.HISTORY_CHECK, s.app.composer.notice());
+    // The history arrives: the user sees it and can send.
+    try write_reply(s.peer.?, late + 1, "{\"last_seq\":8,\"snapshot\":{\"snapshot_seq\":8," ++
+        "\"session\":{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":8},\"items\":[]}}");
+    try settle_open_in(&s.app, &s.client, arena, PROJECT);
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    try testing.expect(!q.needs_snapshot);
+    try testing.expectEqualStrings(draft_bytes, s.app.composer.text());
+    try testing.expect(!s.app.has_pending_turn_start("root"));
+    s.app.ask(.{ .submit = .steer });
+    try link.perform(&s.app, &s.client, arena, PROJECT);
+    try testing.expect(s.app.has_pending_turn_start("root"));
+}
+
 // no reference test: git grep -Ei 'test.*(host.loss|cold.connect)' a0301b53d -- src/gui
 test "reconnect receiver: an absent host leaves the draft drawable" {
     var s: Screen = undefined;

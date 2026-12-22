@@ -156,6 +156,8 @@ pub const Intent = union(enum) {
     /// Resend the user prompt at this row index for a failed turn without modifying the draft.
     retry_turn: u32,
     queue_action: queue_file.Action,
+    /// Stop the wait for a late `turn/start` reply and give the prompt text back.
+    leave_late_prompt,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
     /// Interrupt a turn running in a specific session (current or background).
@@ -526,6 +528,8 @@ pub const PendingTurnStart = struct {
     mode: wire.TurnMode = .queue,
     from_composer: bool = true,
     local_key: queue_file.Key = .none,
+    /// The reply is past its first deadline: the user can stop the wait.
+    late: bool = false,
     wire_text: std.ArrayList(u8) = .empty,
     raw_text: std.ArrayList(u8) = .empty,
 
@@ -6663,7 +6667,11 @@ pub const App = struct {
             false;
         const room = center.timeline_lines -| center.flow_lines;
         const available = room / 2;
-        const recover_lines: u16 = @intFromBool(restore and available > 0);
+        const late: ?*const PendingTurnStart = if (app.pending_turn_start) |*pts|
+            if (pts.late) pts else null
+        else
+            null;
+        const recover_lines: u16 = @intFromBool((restore or late != null) and available > 0);
         const budget = available - recover_lines;
         const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
@@ -6860,7 +6868,8 @@ pub const App = struct {
             .pipeline = &app.images,
             .images_folded = app.client_settings.images_folded,
         };
-        const has_queue_block = steer_lines > 0 or (local != null and (queue_lines > 0 or recover_lines > 0));
+        const has_queue_block = steer_lines > 0 or recover_lines > 0 or
+            (local != null and queue_lines > 0);
         var queue_row: ?elements.Tree = null;
         var queue_column: ?elements.Tree = null;
         if (pixels and has_queue_block) {
@@ -6915,7 +6924,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 } else app.ask(.{ .queue_action = picked });
             }
-            if (recover_lines != 0) {
+            if (recover_lines != 0 and late == null) {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
                         .gap => "Queue history incomplete. Review last known text before sending",
@@ -6955,6 +6964,15 @@ pub const App = struct {
                     .kind = .send,
                 } });
         }
+        if (recover_lines != 0) if (late) |pts| {
+            const hint = if (std.mem.eql(u8, pts.session.text(), session))
+                "No answer for the prompt yet. Stop the wait and put its text in the draft"
+            else
+                "No answer for a prompt of another session. Stop the wait and keep its text";
+            const key: titan.id.Key = .{ .text = session };
+            if (try queue_file.keyed_control(ctx, @src(), key, hint, "prompt_leave_wait"))
+                app.ask(.leave_late_prompt);
+        };
         if (queue_column) |box| box.end(ctx);
         if (queue_row) |box| box.end(ctx);
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;

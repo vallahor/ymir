@@ -289,6 +289,8 @@ pub const Composer = struct {
     notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
     notice_len: u32 = 0,
     notice_level: NoticeLevel = .info,
+    /// The notice says that the host does not answer; its answer clears the notice.
+    notice_host_silent: bool = false,
     notice_policy: NoticePolicy = .default,
     /// Non-blocking streaming prompt suggestion shown as ghost text.
     suggestion_bytes: [SUGGESTION_BYTES_MAX]u8 = undefined,
@@ -1358,10 +1360,12 @@ pub const Composer = struct {
         };
         composer.notice_len = @intCast(markdown.clip_utf8(w.buffered(), NOTICE_BYTES_MAX).len);
         composer.notice_level = level;
+        composer.notice_host_silent = false;
     }
 
     pub fn clear_notice(composer: *Composer) void {
         composer.notice_len = 0;
+        composer.notice_host_silent = false;
     }
 
     pub fn clear_failure_notice(composer: *Composer) void {

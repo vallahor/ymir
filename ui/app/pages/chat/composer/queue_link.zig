@@ -228,6 +228,9 @@ pub fn finish_turn_start(
             app.timeline.remove_pending_user();
         };
     }
+    // The row that `mark_late` made; the host's own item shows the steer.
+    if (is_current and pts.late and pts.mode == .steer and pts.local_key == .none)
+        app.timeline.remove_pending_user();
     if (pts.mode == .steer and started.queued) {
         if (q) |local_q| try record_steer(app, local_q, pts.wire_text.items, body);
     }
@@ -238,6 +241,43 @@ pub fn finish_turn_start(
     }
     if (pts.from_composer) app.btw.mark_asked(session, pts.wire_text.items);
     return true;
+}
+
+/// The reply of the `turn/start` in flight is past its deadline. The prompt text stays in the
+/// timeline, the session is not blocked, and the user can stop the wait.
+pub fn mark_late(app: *App, arena: Allocator) void {
+    const pts = &(app.pending_turn_start orelse return);
+    if (pts.late) return;
+    pts.late = true;
+    const current = app.current() orelse return;
+    if (!std.mem.eql(u8, current, pts.session.text())) return;
+    app.prompt_wait = false;
+    // A steer has no row before the host accepts it.
+    if (pts.mode != .steer or pts.local_key != .none) return;
+    app.timeline.set_pending_user(arena, pts.wire_text.items, &.{}) catch |err| {
+        std.log.debug("timeline: late steer has no row: {t}", .{err});
+    };
+}
+
+/// Stops the wait for a late `turn/start` on the user's order. The host can still accept the
+/// prompt: the text goes to the hold, and the session sends nothing before a new snapshot
+/// shows its history. Gives the session of the prompt, null when no late prompt waits.
+pub fn leave_late_prompt(app: *App, client: *Client, arena: Allocator) Error!?[]const u8 {
+    const pts = &(app.pending_turn_start orelse return null);
+    if (!pts.late) return null;
+    const session = try arena.dupe(u8, pts.session.text());
+    const q = try app.queues.get(app.gpa, session);
+    try q.hold.bytes.ensureTotalCapacity(app.gpa, pts.raw_text.items.len);
+    client.cancel_async_id(pts.request_id);
+    q.needs_snapshot = true;
+    q.due = false;
+    freeze_pending_turn_start(app);
+    const current = app.current() orelse return session;
+    if (std.mem.eql(u8, current, session) and app.composer.editing == .none) {
+        app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
+        if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
+    }
+    return session;
 }
 
 /// Converts an in-flight async `turn/start` into an uncertain delivery hold when the link drops.

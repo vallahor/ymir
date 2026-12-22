@@ -5712,6 +5712,128 @@ test "link: a repeated open of a session waits for its late first subscribe" {
     try testing.expectEqualStrings("", app.composer.notice());
 }
 
+/// A connected client whose host never answers by itself.
+const SilentHost = struct {
+    host: FakeHost,
+    client: Client,
+    peer: std.Io.net.Stream,
+    app: App,
+
+    fn init(s: *SilentHost, timeout_ms: u32) !void {
+        s.host = try .init(testing.io);
+        errdefer s.host.deinit(testing.io);
+        s.client = try .init(testing.allocator, testing.io, .{
+            .name = "silent-host",
+            .timeout_ms = timeout_ms,
+        });
+        errdefer s.client.deinit();
+        try s.client.connect(s.host.path());
+        s.client.served.insert(.@"session/subscribe");
+        s.peer = try s.host.server.accept(testing.io);
+        s.app = .init(testing.allocator);
+    }
+
+    fn deinit(s: *SilentHost) void {
+        s.app.deinit();
+        s.peer.close(testing.io);
+        s.client.deinit();
+        s.host.deinit(testing.io);
+    }
+};
+
+test "link: a late prompt past a fixed deadline does not hold the other replies" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(2000);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.client.deadline = .{ .deadline = .now(testing.io, .awake) };
+    _ = try s.client.begin_async(.turn_start, .@"turn/start", .{
+        .session = "s_1",
+        .input = .{ .text = "hello" },
+    }, .{ .tag = "s_1" });
+    const settings = try s.client.begin_async(.settings_read, .@"settings/read", .{
+        .session = "s_1",
+    }, .{ .tag = "s_1" });
+    var writer = s.peer.writer(testing.io, &.{});
+    try writer.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"settings\":[]}}}}\n",
+        .{settings},
+    );
+    const handle = s.client.wait_handle() orelse return error.NotConnected;
+    _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+    _ = try link.drain_async(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expect(!s.client.has_async_tag(.settings_read, "s_1"));
+    try testing.expect(s.client.has_async_tag(.turn_start, "s_1"));
+    // The wait is a real one: the slot is not at its deadline again at once.
+    try testing.expect(s.client.peek_async() == null);
+    try testing.expectEqualStrings(link.HOST_SILENT, s.app.composer.notice());
+}
+
+test "link: a blocking open that times out keeps the subscribe of another session" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(30);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.app.set_sessions(&.{
+        .{ .id = "s_x", .status = .idle },
+        .{ .id = "s_y", .status = .idle },
+    });
+    try link.open_sidebar(&s.app, &s.client, arena, "s_y");
+    // A row of a subagent opens its parent session with a blocking subscribe.
+    s.app.side.pending = try subagent_tabs.RunId.from("run-a");
+    s.app.intent = .{ .open = s.app.find_session("s_x") orelse return error.MissingSession };
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expect(s.client.has_async_tag(.session_subscribe, "s_x"));
+    try testing.expect(s.client.has_async_tag(.session_subscribe, "s_y"));
+}
+
+test "link: late subscribes of sessions that nobody shows free their slots" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(10);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.app.set_current("s_0");
+    for (0..ymir_client.client.ASYNC_SLOTS_MAX) |i| {
+        const id = try arena.print("s_{d}", .{i});
+        _ = try s.client.begin_warm_subscribe(.{ .session = id });
+    }
+    const params: ymir_client.wire.Params(.@"settings/read") = .{ .session = "s_0" };
+    try testing.expectError(
+        error.Backlog,
+        s.client.begin_async(.settings_read, .@"settings/read", params, .{ .tag = "s_0" }),
+    );
+    try testing.io.sleep(.fromMilliseconds(15), .awake);
+    _ = try link.drain_async(&s.app, &s.client, arena, .{ .root = "/repo" });
+    // Only the session on the screen still waits, and its wait has a limit too.
+    try testing.expect(s.client.has_async_tag(.warm_delta_sync, "s_0"));
+    try testing.expect(!s.client.has_async_tag(.warm_delta_sync, "s_1"));
+    for (0..link.LATE_EXTENSIONS_MAX) |_| {
+        try testing.io.sleep(.fromMilliseconds(15), .awake);
+        _ = try link.drain_async(&s.app, &s.client, arena, .{ .root = "/repo" });
+    }
+    try testing.expect(!s.client.has_async_tag(.warm_delta_sync, "s_0"));
+    try testing.expectEqualStrings(link.HOST_GAVE_UP, s.app.composer.notice());
+    _ = try s.client.begin_async(.settings_read, .@"settings/read", params, .{ .tag = "s_0" });
+}
+
 test "link: refused async submit removes optimistic user message and restores draft" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

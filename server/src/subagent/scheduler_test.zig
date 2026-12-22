@@ -1223,6 +1223,10 @@ test "subagents scheduler: a tick under a held project.db lock waits once, not o
     try other.exec("BEGIN IMMEDIATE");
     const started: std.Io.Timestamp = .now(testing.io, .awake);
     try s.send(.tick);
+    // One row met the lock and the tick stopped there: it did not wait again for each run.
+    var unsaved: u32 = 0;
+    for (runs) |run| unsaved += @intFromBool(s.actor.entries.items[run].unsaved);
+    try testing.expectEqual(1, unsaved);
     // A run whose write failed gets more usage: the event does not wait for the lock again.
     for (runs) |run| {
         try s.send(.{ .usage = .{ .run = run, .call = .{ .input = 3, .calls = 1 } } });
@@ -1239,6 +1243,45 @@ test "subagents scheduler: a tick under a held project.db lock waits once, not o
     for ([_][]const u8{ "yw_a", "yw_b", "yw_c", "yw_d" }) |id| {
         try testing.expectEqual(@as(i64, 6), try row_input(rig.t.db, id));
     }
+}
+
+test "subagents scheduler: row writes under a held lock wait the full time once" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    var s = rig.scheduler();
+    defer s.deinit();
+    const runs = [_]u32{
+        try s.start(try new_run("yw_a", "sup:s1", false)),
+        try s.start(try new_run("yw_b", "sup:s1", false)),
+        try s.start(try new_run("yw_c", "sup:s1", false)),
+        try s.start(try new_run("yw_d", "sup:s1", false)),
+    };
+    s.busy_ms = 600;
+    try s.db.busy_timeout(s.busy_ms);
+    var path_buf: [256]u8 = undefined;
+    const db_path = try std.mem.printSentinel(
+        &path_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&rig.t.tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var other = try store.open(.project, db_path, .read_write, &refusal);
+    defer other.close();
+    try other.exec("BEGIN IMMEDIATE");
+    const started: std.Io.Timestamp = .now(testing.io, .awake);
+    for (runs) |run| try testing.expectError(error.Busy, s.persist(run));
+    const blocked_ms = started.untilNow(testing.io, .awake).toMilliseconds();
+    try other.exec("ROLLBACK");
+    // 600 + 3 * 50 ms; one full wait for each run is 2400 ms.
+    try testing.expect(blocked_ms < 2 * @as(i64, s.busy_ms));
+    try testing.expect(s.lock_held);
+    // Nothing is lost, and the next lock gets the full wait again.
+    try s.send(.tick);
+    for (runs) |run| try testing.expect(!s.actor.entries.items[run].unsaved);
+    try testing.expect(!s.lock_held);
 }
 
 /// A ring callback that reads the row of the run as its end notice wakes the parent.

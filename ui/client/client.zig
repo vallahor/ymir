@@ -31,6 +31,8 @@ pub const SESSION_ID_BYTES_MAX: u32 = 64;
 /// Maximum concurrent non-blocking RPCs tracked in `Client.async_slots`.
 pub const ASYNC_SLOTS_MAX: usize = 32;
 const ASYNC_TAG_BYTES_MAX: usize = 128;
+/// One more wait for a late reply when the config sets no timeout.
+const EXTENSION_MS_DEFAULT: u32 = 30_000;
 
 /// Closed set of non-blocking async RPC categories multiplexed by `Client`.
 pub const AsyncKind = enum(u8) {
@@ -93,6 +95,7 @@ pub const AsyncSlotView = struct {
     aux: []const u8,
     aux_i64: i64,
     aux_u8: u8,
+    extensions: u8,
 };
 
 const AsyncSlot = struct {
@@ -109,6 +112,8 @@ const AsyncSlot = struct {
     aux_len: u8 = 0,
     aux_i64: i64 = 0,
     aux_u8: u8 = 0,
+    /// How many times `extend_async` moved the deadline.
+    extensions: u8 = 0,
 
     fn tag(slot: *const AsyncSlot) []const u8 {
         return slot.tag_buf[0..slot.tag_len];
@@ -127,6 +132,7 @@ const AsyncSlot = struct {
         slot.aux_len = 0;
         slot.aux_i64 = 0;
         slot.aux_u8 = 0;
+        slot.extensions = 0;
         slot.line.clearRetainingCapacity();
     }
 };
@@ -934,10 +940,35 @@ pub const Client = struct {
         }
     }
 
-    /// Gives a request without a reply one more `timeout_ms`: its late reply still counts.
+    /// Gives a request without a reply one more `config.timeout_ms`: its late reply still
+    /// counts. `client.deadline` can be in the past here, and then the slot would never wait.
     pub fn extend_async(client: *Client, id: i64) void {
+        const timeout: Io.Timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(if (client.config.timeout_ms == 0)
+                EXTENSION_MS_DEFAULT
+            else
+                client.config.timeout_ms),
+            .clock = .awake,
+        } };
         for (&client.async_slots) |*slot| {
-            if (slot.active and slot.id == id) slot.deadline = client.deadline_from_now();
+            if (!slot.active or slot.id != id) continue;
+            slot.deadline = timeout.toDeadline(client.io);
+            slot.extensions +|= 1;
+        }
+    }
+
+    /// True while a request is past its first deadline and has no reply.
+    pub fn has_late_async(client: *const Client) bool {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and !slot.received and slot.extensions > 0) return true;
+        }
+        return false;
+    }
+
+    pub fn cancel_async_tag(client: *Client, kind: AsyncKind, tag: []const u8) void {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.kind == kind and std.mem.eql(u8, slot.tag(), tag))
+                slot.reset();
         }
     }
 
@@ -1072,6 +1103,7 @@ pub const Client = struct {
             .aux = slot.aux(),
             .aux_i64 = slot.aux_i64,
             .aux_u8 = slot.aux_u8,
+            .extensions = slot.extensions,
         };
     }
 

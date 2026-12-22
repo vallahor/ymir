@@ -707,6 +707,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .open,
         .fork_session,
         .restart_session,
+        .leave_late_prompt,
         .create,
         .open_hub,
         .start_chat,
@@ -784,6 +785,7 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .held_continue, .continue_command => "Continue session",
         .retry_turn => "Retry message",
         .queue_action => "Update queue",
+        .leave_late_prompt => "Stop the wait",
         .interrupt => "Stop run",
         .stop_turn => "Stop turn",
         .respond => "Send response",
@@ -1025,32 +1027,71 @@ fn open_or_wait(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
         error.Timeout => {
             show_host_silent(app);
             // The blocking subscribe replaced these at the host.
-            client.cancel_async(.session_subscribe);
+            cancel_subscribes(client, id);
             try open_sidebar(app, client, arena, id);
         },
         else => |rest| return rest,
     };
 }
 
-pub const HOST_SILENT = "The server does not answer. Trying again…";
+/// Drops the subscribes of `id` in flight: a newer one of the same session replaces them.
+fn cancel_subscribes(client: *Client, id: []const u8) void {
+    client.cancel_async_tag(.session_subscribe, id);
+    client.cancel_async_tag(.warm_delta_sync, id);
+}
+
+pub const HOST_SILENT = "No answer from the server yet. Waiting for its answer…";
+pub const HOST_GAVE_UP = "The server gave no answer. Open the session again to read it.";
+pub const HISTORY_CHECK = "Reading the session history. " ++
+    "Send the prompt again only if it is not there.";
+/// How many times a late reply that is not a prompt's gets one more `timeout_ms`.
+pub const LATE_EXTENSIONS_MAX: u8 = 4;
 
 fn show_host_silent(app: *App) void {
     if (host_silent_shown(app)) return;
     std.log.warn("link: the host does not answer; its late replies still count", .{});
     app.composer.set_notice(.failure, HOST_SILENT, .{});
+    app.composer.notice_host_silent = true;
 }
 
 fn host_silent_shown(app: *const App) bool {
-    return std.mem.eql(u8, app.composer.notice(), HOST_SILENT);
+    return app.composer.notice_host_silent;
 }
 
 /// The requests that keep their slot after the deadline. A prompt must not be lost or sent
-/// twice, and the queue needs its snapshot: only the late reply gives both.
-fn late_reply_counts(kind: ymir_client.client.AsyncKind) bool {
+/// twice: it waits until the reply or `leave_late_prompt`. The others wait up to
+/// `LATE_EXTENSIONS_MAX`, and a subscribe only while its session is wanted.
+fn waits_for_late_reply(
+    app: *App,
+    kind: ymir_client.client.AsyncKind,
+    session: []const u8,
+    extensions: u8,
+) bool {
     return switch (kind) {
-        .turn_start, .session_subscribe, .warm_delta_sync, .queue_list => true,
+        .turn_start => true,
+        .queue_list => extensions < LATE_EXTENSIONS_MAX,
+        .session_subscribe, .warm_delta_sync => extensions < LATE_EXTENSIONS_MAX and
+            subscribe_wanted(app, session),
         else => false,
     };
+}
+
+fn subscribe_wanted(app: *App, id: []const u8) bool {
+    if (opening_wanted(app, id)) return true;
+    if (app.current()) |current| if (std.mem.eql(u8, current, id)) return true;
+    const keep = @import("../state/session_views.zig").RELEASE_KEEP;
+    return kept_subscribed(app, id, keep);
+}
+
+/// A send was refused because the session history was not read again: reads it now, so that
+/// the user is not left without a way to send.
+fn check_history(app: *App, client: *Client, arena: Allocator, err: Error) Error!void {
+    if (err != error.CheckDelivery) return err;
+    const q = app.local_queue() orelse return err;
+    if (!q.needs_snapshot) return err;
+    const id = try arena.dupe(u8, app.current() orelse return err);
+    try open_sidebar(app, client, arena, id);
+    app.composer.set_notice(.info, HISTORY_CHECK, .{});
 }
 
 /// Opens `id` from the sidebar. On a warm cache hit, restores the cached timeline immediately
@@ -1125,6 +1166,8 @@ fn open_warm(
     }
     app.subagents_refresh_due = true;
 
+    // Quick switches between the same sessions keep one slot for each session.
+    client.cancel_async_tag(.warm_delta_sync, id);
     _ = try client.begin_warm_subscribe(.{
         .session = id,
         .after_seq = if (restored_seq > 0) restored_seq else null,
@@ -1919,7 +1962,8 @@ fn perform_intent(
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
         .open_worktree => |index| try open_start_worktree(app, client, arena, index),
-        .submit => |mode| try submit(app, client, arena, project, mode),
+        .submit => |mode| submit(app, client, arena, project, mode) catch |err|
+            try check_history(app, client, arena, err),
         .send_prompt => try send_prompt(app, client, arena, project),
         .compact => if (app.current()) |id| try compact(client, arena, id),
         .btw => |which| _ = try btw_open(app, client, arena, which),
@@ -1943,7 +1987,17 @@ fn perform_intent(
                 }
             }
         },
-        .queue_action => |action| try queue_link.act(app, client, arena, action),
+        .queue_action => |action| queue_link.act(app, client, arena, action) catch |err|
+            try check_history(app, client, arena, err),
+        .leave_late_prompt => {
+            const session = try queue_link.leave_late_prompt(app, client, arena) orelse return;
+            // A subscribe from before the prompt cannot show it.
+            cancel_subscribes(client, session);
+            const current = app.current() orelse return;
+            if (!std.mem.eql(u8, current, session)) return;
+            try open_sidebar(app, client, arena, session);
+            app.composer.set_notice(.info, HISTORY_CHECK, .{});
+        },
         .interrupt => try interrupt(app, client, arena),
         .stop_turn => |index| try stop_turn_at(app, client, arena, index),
         .respond => |answer| try respond(app, client, arena, answer),
@@ -6470,6 +6524,8 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
         }
     }
     var changed = false;
+    // The notice stays while a request is late: a reply to another one does not end its wait.
+    defer if (host_silent_shown(app) and !client.has_late_async()) app.composer.clear_notice();
     var guard: usize = 0;
     while (guard < ymir_client.client.ASYNC_SLOTS_MAX) : (guard += 1) {
         const view = client.peek_async() orelse break;
@@ -6483,13 +6539,27 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
         @memcpy(aux_buf[0..aux_len], view.aux[0..aux_len]);
         const aux = aux_buf[0..aux_len];
 
-        if (!view.timed_out) {
-            if (host_silent_shown(app)) app.composer.clear_notice();
-        } else if (late_reply_counts(view.kind)) {
-            client.extend_async(view.id);
-            show_host_silent(app);
+        if (view.timed_out) {
             changed = true;
-            continue;
+            if (waits_for_late_reply(app, view.kind, tag, view.extensions)) {
+                client.extend_async(view.id);
+                if (view.kind == .turn_start) queue_link.mark_late(app, arena);
+                show_host_silent(app);
+                continue;
+            }
+            switch (view.kind) {
+                .session_subscribe, .warm_delta_sync => if (!subscribe_wanted(app, tag)) {
+                    // The host can still make this subscription: it must not keep it.
+                    client.cancel_async_id(view.id);
+                    _ = try client.unsubscribe(tag);
+                    continue;
+                } else if (view.kind == .warm_delta_sync) {
+                    client.cancel_async_id(view.id);
+                    app.composer.set_notice(.failure, HOST_GAVE_UP, .{});
+                    continue;
+                },
+                else => {},
+            }
         }
         switch (view.kind) {
             .subagent_diff => {

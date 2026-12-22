@@ -81,6 +81,11 @@ slot_lookup_opens: u32 = 0,
 trees_arena: std.heap.ArenaAllocator,
 /// Wall time of the last planner.db check for tree limits (`PLAN_CHECK_MS`).
 plans_at_ms: i64 = 0,
+/// How long the connection waits for a held project.db lock, except in a short save.
+busy_ms: u31 = store.BUSY_TIMEOUT_MS,
+/// The last row write met a held lock. Until a write succeeds, each next one waits
+/// `TICK_BUSY_MS`: the host loop waits the full time once for a lock, not once per run.
+lock_held: bool = false,
 /// Active yielded inline stages keyed by workflow run id. Owned by `gpa`.
 inline_stages: std.ArrayList(ActiveInlineStage) = .empty,
 /// Solo actor bindings for `inline_background` workflows. Owned by `gpa`.
@@ -947,8 +952,11 @@ const SaveScope = enum { due, all };
 /// mark and the answer (and logs nothing more): the next tick tries again. A tick stops at a
 /// held lock: each later row would wait for the same lock while no client gets a reply.
 fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) void {
-    if (scope == .due) scheduler.busy_wait_set(TICK_BUSY_MS);
-    defer if (scope == .due) scheduler.busy_wait_set(store.BUSY_TIMEOUT_MS);
+    // The last save of a closing host waits the full time for each row: no later tick comes.
+    const wait: SaveWait = switch (scope) {
+        .due => .short,
+        .all => .full,
+    };
     const now_ms = scheduler.clock.wall_ms();
     for (0..scheduler.actor.entries.items.len) |i| {
         const entry = &scheduler.actor.entries.items[i];
@@ -957,7 +965,7 @@ fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) void {
             .all => true,
         };
         if (!entry.unsaved and entry.answer_unsaved == null and !waits) continue;
-        scheduler.persist(@intCast(i)) catch |err| switch (err) {
+        scheduler.persist_within(@intCast(i), wait) catch |err| switch (err) {
             error.Busy => if (scope == .due) return,
             else => {},
         };
@@ -1608,7 +1616,16 @@ fn release_claims(scheduler: *Scheduler, index: u32) Error!void {
 /// the run unsaved, with one log line until a write reaches project.db again; the caller
 /// gets the error.
 pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
+    return scheduler.persist_within(index, if (scheduler.lock_held) .short else .full);
+}
+
+/// How long one row write waits for a held lock: `TICK_BUSY_MS` or `busy_ms`.
+const SaveWait = enum { short, full };
+
+fn persist_within(scheduler: *Scheduler, index: u32, wait: SaveWait) Error!void {
     assert(index < scheduler.actor.entries.items.len);
+    if (wait == .short) scheduler.busy_wait_set(TICK_BUSY_MS);
+    defer if (wait == .short) scheduler.busy_wait_set(scheduler.busy_ms);
     const entry = &scheduler.actor.entries.items[index];
     if (entry.answer_unsaved) |answer| assert(answer.len <= ANSWER_KEPT_BYTES_MAX);
     scheduler.status_refresh(index);
@@ -1625,8 +1642,10 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
             .{ entry.run.id, entry.run.state, err },
         );
         entry.unsaved = true;
+        if (err == error.Busy) scheduler.lock_held = true;
         return err;
     };
+    scheduler.lock_held = false;
     entry.unsaved = false;
     entry.dirty = false;
     entry.saved_ms = scheduler.clock.wall_ms();

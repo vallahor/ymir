@@ -142,6 +142,11 @@ pub fn submit(
         .run = run_job,
         .context = job,
         .token = host.token(.vcs_op, slot, next_gen, 0),
+        // A slow git must not hold the threads of the other requests.
+        .class = switch (kind) {
+            .vcs_status, .vcs_diff, .git_panel, .git_action => .background,
+            .fs_exists, .grammars_status => .request,
+        },
     }) catch {
         release_slot(job);
         return host.reply_overloaded(h, ref, id, "cannot queue read-only query");
