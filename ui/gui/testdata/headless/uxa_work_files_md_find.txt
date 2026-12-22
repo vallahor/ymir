@@ -1,0 +1,15 @@
+# WORK-03: Cmd+F after a press in a markdown preview must search the file.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key cmd+shift+e
+wait "=README.md"
+click "=README.md"
+wait "Title here"
+click "Title here"
+wait 200
+key cmd+f
+wait 300
+shot build/headless-shots/uxa_work_files_md_find.png
+expect "Find in file"
+quit

@@ -1,0 +1,11 @@
+# WORK-10: an image file must show a preview.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key cmd+shift+e
+wait "=README.md"
+click "=logo.png"
+wait 800
+shot build/headless-shots/uxa_work_files_image.png
+expect-not "Binary file"
+quit

@@ -1919,8 +1919,9 @@ fn real_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
 
 /// The fixtures that also need a host for the Files panel.
 const FILES_HOST = [_][]const u8{
-    "files_tree", "themes_diff",   "files_chip",    "files_inset", "files_view", "wave1_files_btns",
-    "md_mermaid", "mention_paths", "mention_chips",
+    "files_tree",          "themes_diff",          "files_chip",             "files_inset",        "files_view",           "wave1_files_btns",
+    "md_mermaid",          "mention_paths",        "mention_chips",          "uxa_work_files",     "uxa_work_files_arrow", "uxa_work_files_esc",
+    "uxa_work_files_long", "uxa_work_files_image", "uxa_work_files_md_find", "uxa_work_tab_label",
 };
 
 fn needs_files_host(name: []const u8) bool {

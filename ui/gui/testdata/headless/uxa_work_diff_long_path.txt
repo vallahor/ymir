@@ -1,0 +1,25 @@
+# WORK-01: a long path pushes Copy path, Open and Viewed out of the file header.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+type "edit"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "edit", "arguments": {"path": "src/foo.zig"}},{"type": "toolCall", "id": "t2", "name": "edit", "arguments": {"path": "src/a/very/long/folder/path/that/does/not/fit/in/the/pane/header/component_registry_generated.zig"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "edit", "args": {"path": "src/foo.zig"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/src/foo.zig\n+++ b/src/foo.zig\n@@ -1,4 +1,5 @@\n ctx a\n-old line one\n-old line two\n+new line one\n+new line two\n+new line three\n ctx b\n"}}, "isError": false}
+agent {"type": "tool_execution_start", "toolCallId": "t2", "toolName": "edit", "args": {"path": "src/a/very/long/folder/path/that/does/not/fit/in/the/pane/header/component_registry_generated.zig"}}
+agent {"type": "tool_execution_end", "toolCallId": "t2", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/src/a/very/long/folder/path/that/does/not/fit/in/the/pane/header/component_registry_generated.zig\n+++ b/src/a/very/long/folder/path/that/does/not/fit/in/the/pane/header/component_registry_generated.zig\n@@ -1,2 +1,2 @@\n const a = 1;\n-const old = 2;\n+const new = 2;\n"}}, "isError": false}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+click "=Changes"
+wait 500
+click "=All recorded edits"
+wait 600
+shot build/headless-shots/uxa_work_diff_long_path.png
+expect "<File>" #2
+quit

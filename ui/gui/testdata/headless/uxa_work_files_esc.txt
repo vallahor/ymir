@@ -1,0 +1,14 @@
+# WORK-12: Escape in the filter must clear it.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key cmd+shift+e
+wait "=README.md"
+click "Filter files"
+type "zzz"
+wait "No matching files"
+key esc
+wait 300
+shot build/headless-shots/uxa_work_files_esc.png
+expect-not "No matching files"
+quit

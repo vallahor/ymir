@@ -1,0 +1,35 @@
+# Terminal page: find, shell exit and the limit of three terminals.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key ctrl+`
+wait "ymir$" 10000
+type "seq 1 200"
+key enter
+wait "=200" 10000
+key cmd+f
+wait "Find in terminal"
+type "199"
+wait "1/1"
+shot build/headless-shots/uxa_work_terminal_find.png
+key esc
+wait-gone "1/1"
+type "exit 3"
+key enter
+wait "=Shell exited (3)" 10000
+shot build/headless-shots/uxa_work_terminal_exited.png
+audit-frame
+click "<Plus>"
+wait 200
+click "=Terminal"
+wait "=Terminal 2"
+click "<Plus>"
+wait 200
+click "=Terminal"
+wait "=Terminal 3"
+click "<Plus>"
+wait 200
+click "=Terminal"
+wait "Close a terminal before opening another"
+shot build/headless-shots/uxa_work_terminal_limit.png
+quit

@@ -1,0 +1,35 @@
+# Files page: tree, markdown and binary previews, find and a narrow window.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key cmd+shift+e
+wait "=README.md"
+shot build/headless-shots/uxa_work_files_tree.png
+audit-frame
+audit-hover-sweep
+click "=README.md"
+wait "Title here"
+shot build/headless-shots/uxa_work_files_markdown.png
+click "=Files"
+wait "=logo.png"
+click "=logo.png"
+wait "Binary file"
+shot build/headless-shots/uxa_work_files_binary.png
+click "=Files"
+wait "=src"
+click "=src"
+wait "=main.txt"
+click "=main.txt"
+wait "line 3 of main"
+key cmd+f
+wait "Find in file"
+type "line 5"
+wait "1/11"
+shot build/headless-shots/uxa_work_files_find.png
+key esc
+wait-gone "1/11"
+size 800 600
+wait 400
+shot build/headless-shots/uxa_work_files_narrow.png
+audit-frame
+quit

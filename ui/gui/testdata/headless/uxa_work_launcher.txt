@@ -1,0 +1,21 @@
+# Work pages without a project host: each launcher entry opens its page.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+key cmd+shift+e
+wait 1500
+shot build/headless-shots/uxa_work_launcher_files.png
+click "<Plus>"
+wait 300
+expect "=Terminal"
+shot build/headless-shots/uxa_work_launcher_menu.png
+key p
+wait "=No plan yet"
+shot build/headless-shots/uxa_work_launcher_plan.png
+click "<Plus>"
+wait 200
+key d
+wait "No recorded patches."
+shot build/headless-shots/uxa_work_launcher_diff.png
+audit-frame
+quit
