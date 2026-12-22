@@ -845,6 +845,7 @@ fn has_number_word(text: []const u8, number: []const u8) bool {
 
 /// A line of `text` gives the name its number. The number is between the name and the next
 /// name, or between the name and the one before. A line with no digit takes the next one too.
+/// The number of a list item or of a heading is not a count.
 fn has_count(
     arena: Allocator,
     text: []const u8,
@@ -855,11 +856,15 @@ fn has_count(
     const number = try arena.print("{d}", .{counts[index].count});
     var from: usize = 0;
     while (find_name(text, from, name)) |at| : (from = at + 1) {
-        var start = if (std.mem.findScalarLast(u8, text[0..at], '\n')) |line| line + 1 else 0;
-        var end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
+        const line = if (std.mem.findScalarLast(u8, text[0..at], '\n')) |feed| feed + 1 else 0;
+        const line_end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
+        var start = line + marker_len(text[line..at]);
+        var end = line_end;
+        var next = line_end;
         if (std.mem.findAny(u8, text[start..end], "0123456789") == null) {
-            const next = std.mem.findNonePos(u8, text, end, "\r\n ") orelse text.len;
+            next = std.mem.findNonePos(u8, text, end, "\r\n ") orelse text.len;
             end = std.mem.findScalarPos(u8, text, next, '\n') orelse text.len;
+            next += marker_len(text[next..end]);
         }
         for (counts, 0..) |other, other_index| {
             if (other_index == index) continue;
@@ -870,24 +875,54 @@ fn has_count(
                 if (other_at > at) break;
             }
         }
-        const sides = [_][]const u8{ text[start..at], text[at + name.len .. end] };
+        const sides = [_][]const u8{
+            text[start..at],
+            text[at + name.len .. @min(line_end, end)],
+            text[@min(next, end)..end],
+        };
         for (sides) |side|
             if (has_word(side, number) or has_number_word(side, number)) return true;
     }
     return false;
 }
 
-/// The start of `name` as a word that is not a folder of a longer path.
+/// The length of the list or heading marker that starts `line`, such as `2. ` or `## **2.** `.
+/// It is 0 when the marker has no number.
+fn marker_len(line: []const u8) usize {
+    const open = std.mem.findNone(u8, line, " \t#>*_-+") orelse return 0;
+    const close = std.mem.findNonePos(u8, line, open, "0123456789") orelse return 0;
+    if (close == open or close + 1 >= line.len) return 0;
+    const marked = switch (line[close]) {
+        '.', ')' => switch (line[close + 1]) {
+            ' ', '\t', '*', '_' => true,
+            else => false,
+        },
+        else => false,
+    };
+    return if (marked) close + 1 else 0;
+}
+
+/// The start of `name` as a word that is not a folder in the path of a file.
 fn find_name(text: []const u8, start: usize, name: []const u8) ?usize {
     var from = start;
     while (std.mem.findPos(u8, text, from, name)) |at| : (from = at + 1) {
         const end = at + name.len;
         const open = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
         const closed = end == text.len or !std.ascii.isAlphanumeric(text[end]);
-        if (open and closed and !(end < text.len and text[end] == '/')) return at;
+        if (open and closed and !is_file_path(text[end..])) return at;
     }
     return null;
 }
+
+/// `rest` continues a path down to a file name with an extension, such as `/table.go:33`.
+fn is_file_path(rest: []const u8) bool {
+    if (!std.mem.startsWith(u8, rest, "/")) return false;
+    const path = rest[0 .. std.mem.findAny(u8, rest, " \t\r\n:#*`'\"|,;()[]") orelse rest.len];
+    const file = path[std.mem.findScalarLast(u8, path, '/').? + 1 ..];
+    const dot = std.mem.findScalarLast(u8, file, '.') orelse return false;
+    return dot + 1 < file.len and std.ascii.isAlphanumeric(file[dot + 1]);
+}
+
 /// `word` is in `text` and is not a part of a longer word or number.
 fn has_word(text: []const u8, word: []const u8) bool {
     var from: usize = 0;
@@ -1413,6 +1448,8 @@ test "oss: a count belongs to its name" {
         "33 for `tableprinter.New`, 19 for `client.New` and two for `prompter.New`.",
         "**tableprinter**\n\n33 calls\n**client**\n19 calls\n**prompter**\ntwo calls",
         "1. tableprinter - **33** calls\n2. client - **19** calls\n3. prompter - **2** calls",
+        "internal/tableprinter/src: 33\n`shared/client/`: 19\n./internal/prompter/...: 2",
+        "## 1. tableprinter\n33 calls\n## 2. client\n19 calls\n## 3. prompter\n2 calls",
     };
     const wrong = [_][]const u8{
         "",
@@ -1421,6 +1458,9 @@ test "oss: a count belongs to its name" {
         "| tableprinter | 133 |\n| client | 19 |\n| prompter | 2 |",
         "tableprinter: 34\nclient: 19\nprompter: 2\ntableprinter/table.go:33",
         "tableprinter, client and prompter: 54 calls",
+        "1. tableprinter - 33 calls\n2. prompter - 3 calls\n3. client - 19 calls",
+        "## 1. tableprinter: 33\n## **2.** prompter: 3\n## 3. client: 19",
+        "tableprinter: 33\nclient: 19\nprompter\n2. Other packages: 3",
     };
     const arena = arena_state.allocator();
     for (right) |answer|
