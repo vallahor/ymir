@@ -44,6 +44,8 @@ const KEY_HINT_TINY = "/ cmds · ? help";
 const PROMPT_PLACEHOLDER = "Ask anything… (/ for commands)";
 /// The chat line while the snapshot of the session has not come.
 const LOADING_LINE = "Loading session…";
+/// The line below a turn that failed: the key that takes its prompt back.
+const SEND_AGAIN_LINE = "Up: edit the last prompt and send it again";
 
 fn hint_line_for_width(usable: u16) []const u8 {
     if (usable >= 79) return KEY_HINT_LINE;
@@ -237,6 +239,26 @@ pub const Lines = struct {
     fn row_text(lines: *const Lines, index: usize) []const u8 {
         const start = if (index > 0) lines.lines.items[index - 1].end else 0;
         return lines.output.writer.buffer[start..lines.lines.items[index].end];
+    }
+
+    /// Copies the rows `first` to `end` of another layout of the same width.
+    fn put_rows(lines: *Lines, from: *const Lines, first: usize, end: usize) !void {
+        assert(lines.column == 0);
+        assert(lines.width == from.width);
+        const arena = lines.output.allocator;
+        for (first..end) |index| {
+            try lines.output.writer.writeAll(from.row_text(index));
+            const cells_first = if (index > 0) from.lines.items[index - 1].cells_end else 0;
+            const row_cells = from.cells.items[cells_first..from.lines.items[index].cells_end];
+            for (row_cells) |cell| {
+                var copy = cell;
+                copy.text_start = @intCast(lines.cell_text.items.len);
+                const text = from.cell_text.items[cell.text_start..][0..cell.text_len];
+                try lines.cell_text.appendSlice(arena, text);
+                try lines.cells.append(arena, copy);
+            }
+            try lines.newline();
+        }
     }
 
     fn apply_style(lines: *Lines, style: Style) !void {
@@ -1058,6 +1080,7 @@ const ChatCacheKey = struct {
     subagent_session_hash: u64 = 0,
     subagent_session_len: u8 = 0,
     loading_session: bool = false,
+    turn_running: bool = false,
     notice_hash: u64 = 0,
     notice_len: usize = 0,
     request_hash: u64 = 0,
@@ -1534,6 +1557,14 @@ fn layout_chat(
             prev_parts = @intCast(emitted);
         }
     }
+    const failed_last = prev_kind == .agent_message and source.row(prev_item).state == .failed;
+    const own_chat = source == &app.timeline;
+    if (failed_last and own_chat and source.turn_status != .running) {
+        lines.key = .{ .item = count, .part = 0 };
+        if (lines.width > 4) try lines.put_spaces(2, .{});
+        try lines.put(SEND_AGAIN_LINE, lines.s_dim(), false);
+        try lines.newline();
+    }
     if (app.loading_session()) {
         if (lines.lines.items.len > 0) {
             lines.key = .{ .item = prev_item, .part = prev_parts };
@@ -1600,6 +1631,8 @@ fn draw_row(
                 const head = app.open_request();
                 if (head != null and std.mem.eql(u8, head.?.id, row.id)) return;
             }
+            // The failed answer below this notice says the same error.
+            if (std.meta.stringToEnum(wire.NoticeCode, row.title) == .retry_exhausted) return;
             try draw_notice_card(lines, row, body);
         },
         else => return,
@@ -3024,8 +3057,6 @@ fn layout_prompt(
     return cursor;
 }
 
-/// The rows of a request's title, reason or message text that a card shows.
-const REQUEST_TEXT_ROWS_MAX = 6;
 /// The options of a select card shown at one time.
 const REQUEST_OPTION_ROWS_MAX = 8;
 
@@ -3045,12 +3076,82 @@ fn approval_label(decision: wire.ApprovalDecision) []const u8 {
 fn put_request_text(lines: *Lines, text: []const u8, style: Style) !void {
     const bg = lines.palette.surface;
     var parts = std.mem.splitScalar(u8, text, '\n');
-    for (0..REQUEST_TEXT_ROWS_MAX) |_| {
-        const part = parts.next() orelse return;
+    while (parts.next()) |part| {
         try lines.put_spaces(2, .{ .bg = bg });
         try put_card_run(lines, part, style);
         try lines.fill_row(bg);
     }
+}
+
+/// The rows that the buttons of an approval fill: `layout_request` wraps them the same way.
+fn approval_rows(lines: *const Lines, head: *const App.OpenRequest) u32 {
+    const lead: u32 = if (lines.width > 4) 2 else 0;
+    var rows: u32 = 1;
+    var column: u32 = 0;
+    var decisions = head.decisions.iterator();
+    while (decisions.next()) |decision| {
+        const chip = lead + lines.measure(approval_label(decision));
+        const gap: u32 = if (column > 0) 2 else 0;
+        if (column > 0 and column + gap + chip > lines.width) {
+            rows += 1;
+            column = chip;
+        } else column += gap + chip;
+    }
+    return rows;
+}
+
+/// The rows of a card under its text: the choices, and the hint. A call that writes a file also
+/// has the row that counts its hidden lines.
+fn request_rows_below(lines: *const Lines, app: *const App, head: *const App.OpenRequest) u32 {
+    const hint_rows = 1;
+    const count_rows: u32 = @intFromBool(head.content.len > 0);
+    return hint_rows + switch (head.form()) {
+        .approval => approval_rows(lines, head) + count_rows,
+        .select => @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX) + count_rows,
+        .confirm => 1,
+        .input, .editor => @as(u32, @intCast(
+            std.mem.countScalar(u8, app.request_editor.text(), '\n'),
+        )) + 1,
+        .questions => unreachable,
+    };
+}
+
+/// The text of a card in at most `rows_max` rows. A longer text shows a part, and its last row
+/// says which part and the keys that move it, so that the user can read all of it.
+fn put_request_window(
+    lines: *Lines,
+    text: *const Lines,
+    app: *App,
+    form: App.RequestForm,
+    rows_max: u32,
+) !void {
+    const count: u32 = @intCast(text.lines.items.len);
+    app.request_text_rows = 0;
+    if (count <= rows_max) return lines.put_rows(text, 0, count);
+    if (rows_max == 0) return;
+    const shown = rows_max - 1;
+    var buffer: [96]u8 = undefined;
+    const mark = if (shown == 0)
+        std.mem.print(&buffer, "… {d} rows do not fit: use a taller window", .{count}) catch
+            unreachable
+    else mark: {
+        app.request_scroll = @min(app.request_scroll, count - shown);
+        app.request_text_rows = shown;
+        const first = app.request_scroll;
+        try lines.put_rows(text, first, first + shown);
+        const keys: []const u8 = switch (form) {
+            .approval, .confirm => "Up/Down, PgUp/PgDn",
+            .select, .input, .editor, .questions => "PgUp/PgDn",
+        };
+        break :mark std.mem.print(&buffer, "… rows {d}-{d} of {d} · {s}: read the rest", .{
+            first + 1, first + shown, count, keys,
+        }) catch unreachable;
+    };
+    const bg = lines.palette.surface;
+    const bold: cells.Mods = .{ .bold = true };
+    try lines.put_spaces(2, .{ .bg = bg });
+    try put_ellipsized(lines, mark, .{ .fg = lines.palette.warning, .bg = bg, .mods = bold });
+    try lines.fill_row(bg);
 }
 
 /// Text on a card row: a wrapped row starts at column 2, on the card surface.
@@ -3093,7 +3194,7 @@ fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u1
 /// The card of the oldest open request, above the editor. Returns the cursor of an input.
 fn layout_request(
     lines: *Lines,
-    app: *const App,
+    app: *App,
     head: *const App.OpenRequest,
     hits: ?*hit.HitMap,
     rows_max: u16,
@@ -3120,14 +3221,19 @@ fn layout_request(
     const bold: cells.Mods = .{ .bold = true };
     const label_style: Style = .{ .fg = lines.palette.warning, .bg = bg, .mods = bold };
     try lines.put_rule(label, label_style, .{ .fg = lines.palette.border_focus, .bg = bg }, bg);
+    const arena = lines.output.allocator;
+    var text = Lines.init(arena, lines.width, lines.method, lines.depth, lines.palette);
     if (head.title.len > 0) {
         const title_style: Style = .{ .fg = lines.palette.strong, .bg = bg, .mods = bold };
-        try put_request_text(lines, head.title, title_style);
+        try put_request_text(&text, head.title, title_style);
     }
     if (head.reason.len > 0 and !std.mem.eql(u8, head.reason, head.message)) {
-        try put_request_text(lines, head.reason, text_style);
+        try put_request_text(&text, head.reason, text_style);
     }
-    if (head.message.len > 0) try put_request_text(lines, head.message, text_style);
+    if (head.message.len > 0) try put_request_text(&text, head.message, text_style);
+    const used: u32 = @intCast(lines.lines.items.len);
+    const text_rows_max = rows_max -| used -| request_rows_below(lines, app, head);
+    try put_request_window(lines, &text, app, form, text_rows_max);
     try put_request_content(lines, head, rows_max);
     var cursor: ?Position = null;
     const chosen_style: Style = .{
@@ -3518,12 +3624,14 @@ fn line_one(text: []const u8) []const u8 {
 }
 
 /// The clock of a running turn, on the awake clock: the rule shows its activity.
-const Running = struct { started_ms: i64, now_ms: i64 };
+const Running = struct { started_ms: i64, now_ms: i64, retry: ?timeline.Retry };
 
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
     running: ?Running,
+    /// The next try to reach a lost host; 0 while the link is up.
+    link_try: u32,
     overflow_lines: usize,
     scroll_offset: u32,
 ) !void {
@@ -3531,10 +3639,19 @@ fn layout_editor_rule(
     const rule_style: Style = .{ .fg = border_color };
     var label_buf: [activity.LABEL_BYTES_MAX + 48]u8 = undefined;
     var lw: Writer = .fixed(&label_buf);
-    if (running) |turn| {
+    if (link_try > 0) {
+        buf_print(&lw, "Disconnected, try {d}", .{link_try});
+    } else if (running) |turn| {
         var act_buf: [activity.LABEL_BYTES_MAX]u8 = undefined;
-        buf_write(&lw, activity.label(&act_buf, turn.started_ms, turn.now_ms, overflow_lines));
-    } else if (overflow_lines > 0) {
+        buf_write(&lw, activity.label(
+            &act_buf,
+            turn.started_ms,
+            turn.now_ms,
+            turn.retry,
+        ));
+    }
+    if (overflow_lines > 0) {
+        if (lw.end > 0) buf_write(&lw, " · ");
         buf_print(&lw, "↑ {d} more", .{overflow_lines});
     }
     if (scroll_offset > 0) {
@@ -3542,7 +3659,9 @@ fn layout_editor_rule(
         buf_print(&lw, "↑ {d} lines · End", .{scroll_offset});
     }
     const label = lw.buffered();
-    const label_style: Style = if (running != null)
+    const label_style: Style = if (link_try > 0)
+        .{ .fg = lines.palette.warning, .mods = .{ .bold = true } }
+    else if (running != null)
         .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
     else if (scroll_offset > 0)
         .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }
@@ -5365,7 +5484,7 @@ fn footer_two_line(lines: *Lines, app: *const App, hits: ?*hit.HitMap) !void {
     if (tools_all) buf_write(&cw, "[tools:all]  ");
     if (sub_badge.len > 0) buf_print(&cw, "{s}  ", .{sub_badge});
     buf_write(&cw, mode_text);
-    if (app.busy) buf_write(&cw, "  running");
+    if (app.busy and app.link_try == 0) buf_write(&cw, "  running");
     const chips_width = lines.measure(cw.buffered());
     const show_chips = inner_right > margin + chips_width + 4;
     const left_cap: u16 = if (show_chips) inner_right - chips_width - 2 else inner_right;
@@ -5853,6 +5972,7 @@ pub fn draw(
             .subagent_session_hash = sub_key.hash,
             .subagent_session_len = sub_key.len,
             .loading_session = app.loading_session(),
+            .turn_running = source.turn_status == .running,
             .notice_hash = std.hash.Wyhash.hash(0, notice_text),
             .notice_len = notice_text.len,
             .request_hash = if (app.open_request()) |head| std.hash.Wyhash.hash(0, head.id) else 0,
@@ -5920,13 +6040,20 @@ pub fn draw(
             const overflow = prompt.lines.items.len -| prompt_rows;
             var top_rule = Lines.init(arena, width, method, depth, pal);
             const running: ?Running = if (app.turn_started_ms) |started_ms|
-                .{ .started_ms = started_ms, .now_ms = awake_ms }
+                .{ .started_ms = started_ms, .now_ms = awake_ms, .retry = app.retry }
             else
                 null;
-            try layout_editor_rule(&top_rule, focused, running, overflow, app.page_offset);
+            try layout_editor_rule(
+                &top_rule,
+                focused,
+                running,
+                app.link_try,
+                overflow,
+                app.page_offset,
+            );
             paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&bottom_rule, focused, null, 0, 0);
+            try layout_editor_rule(&bottom_rule, focused, null, 0, 0, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
         if (prompt_rows > 0) {
