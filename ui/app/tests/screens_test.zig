@@ -100,14 +100,16 @@ test "app sidebar: a narrow pixel card keeps its allocated width" {
     const compose = try box_of(ctx, "side_new_session");
     try testing.expectEqual(card.width, body.width);
     try testing.expect(compose.x + compose.width <= card.x + card.width);
-    try testing.expect(std.mem.find(u8, t.recorded(), "\"Search\"") == null);
+    // The card keeps its least width, so its search field has a name.
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Search\"") != null);
 
     t.frame_metrics = pixels_narrow;
     _ = try t.settle(ctx, &app);
     const clipped_card = try box_of(ctx, "sidebar_card");
     const toolbar = try box_of(ctx, "side_search_row");
     try testing.expectEqual(clipped_card.width, (try box_of(ctx, "sidebar")).width);
-    try testing.expect(toolbar.width > clipped_card.width);
+    // The least width holds the whole toolbar: nothing is clipped.
+    try testing.expect(toolbar.width <= clipped_card.width);
     try testing.expectEqual(
         titan.IconButton.DEFAULT_SIDE,
         (try box_of(ctx, "side_new_session")).width,
@@ -875,6 +877,32 @@ test "app frame: three cards, breadcrumb and toggles" {
     try testing.expect(ctx.find_tag("right_card") != null);
 }
 
+test "app frame: Shift+Tab enters the title strip and the tabs, Tab goes on to the sidebar" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    app.focus = .composer;
+    var steps: u32 = 0;
+    while (ctx.focus != ctx.find_tag("toggle_side").?) : (steps += 1) {
+        try testing.expect(steps < 32);
+        try t.press_key(.tab, .{ .shift = true });
+        _ = try t.settle(ctx, &app);
+    }
+    try testing.expectEqual(.chrome, app.focus);
+    steps = 0;
+    while (app.focus == .chrome) : (steps += 1) {
+        try testing.expect(steps < 32);
+        try t.press_key(.tab, .{});
+        _ = try t.settle(ctx, &app);
+    }
+    try testing.expectEqual(.sidebar, app.focus);
+}
+
 test "app frame: a narrow window hides the right pane, a toggle shows it for now" {
     var app: App = undefined;
     try frame_app(&app);
@@ -885,8 +913,8 @@ test "app frame: a narrow window hides the right pane, a toggle shows it for now
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("right_card") == null);
-    // The sidebar gives way so that the center keeps 640.
-    try testing.expectEqual(180, (try box_of(ctx, "sidebar_card")).width);
+    // The sidebar gives way for the center, and stops at its least width.
+    try testing.expectEqual(208, (try box_of(ctx, "sidebar_card")).width);
     try t.push(command_key('d'));
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("right_card") != null);
@@ -1525,11 +1553,11 @@ fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     // line's code takes the same x (`git grep -n add_bar a0301b53d -- src/gui`: no chat sign)
     if (frame_metrics.unit == .pixel) {
         const signs = [_][]const u8{
-            "text 208,240 8x16 role=mono color=danger \"-\"\n",
-            "text 224,240 112x16 role=mono color=text \"const b = one;\"\n",
-            "text 208,261.5 8x16 role=mono color=success \"+\"\n",
-            "text 224,261.5 112x16 role=mono color=text \"const b = two;\"\n",
-            "text 224,218.5 96x16 role=mono color=text \"const a = 0;\"\n",
+            "text 256,240 8x16 role=mono color=danger \"-\"\n",
+            "text 272,240 112x16 role=mono color=text \"const b = one;\"\n",
+            "text 256,261.5 8x16 role=mono color=success \"+\"\n",
+            "text 272,261.5 112x16 role=mono color=text \"const b = two;\"\n",
+            "text 272,218.5 96x16 role=mono color=text \"const a = 0;\"\n",
         };
         for (signs) |sign| try testing.expect(std.mem.find(u8, t.recorded(), sign) != null);
     }
@@ -1825,7 +1853,7 @@ test "app timeline: long messages wrap at the width and again after a resize, in
 }
 
 test "app timeline: long messages wrap at the width and again after a resize, in pixels" {
-    const wide: Metrics = .pixels(.{ .width = 760, .height = 800 }, 1);
+    const wide: Metrics = .pixels(.{ .width = 808, .height = 800 }, 1);
     const narrow: Metrics = .pixels(.{ .width = 400, .height = 800 }, 1);
     try wrap_frames("timeline_wrap_pixels.txt", "timeline_wrap_narrow_pixels.txt", wide, narrow);
 }
