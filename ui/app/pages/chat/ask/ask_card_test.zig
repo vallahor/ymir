@@ -561,7 +561,8 @@ test "ask card: arrow reveals clipped option and SQL preview emits keyword token
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 640 }, 1);
+    // Low enough that the second option has no room above the buttons.
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 440 }, 1);
     try screen.apply(LONG_SQL);
 
     try testing.expect(screen.shows("CREATE"));
@@ -851,4 +852,64 @@ test "ask card: plain string options render and submit without panicking" {
         "{\"answers\":[{\"picked\":[0],\"text\":\"\"}]}",
         try screen.value(),
     );
+}
+
+/// Three options with a sentence of description each, a reason and a recommendation, on the
+/// first of two questions: the longest card of an everyday question.
+const THREE = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+    "\"request\":\"r_three\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+    "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":" ++
+    "\\\"Which cache should the parser use for the tokens of a file?\\\"," ++
+    "\\\"context\\\":\\\"The choice sets the memory limit of each session.\\\"," ++
+    "\\\"recommendation\\\":\\\"it holds **one** copy of each file\\\",\\\"options\\\":[" ++
+    "{\\\"label\\\":\\\"Shared cache\\\",\\\"recommended\\\":true,\\\"description\\\":" ++
+    "\\\"All sessions read one cache; the host frees the oldest file when it is full.\\\"}," ++
+    "{\\\"label\\\":\\\"Cache per session\\\",\\\"description\\\":" ++
+    "\\\"Each session keeps its own tokens; two sessions on one file hold them twice.\\\"}," ++
+    "{\\\"label\\\":\\\"No cache\\\",\\\"description\\\":" ++
+    "\\\"The parser reads the file again for each request; it uses the least memory.\\\"}" ++
+    "],\\\"allow_other\\\":true},{\\\"question\\\":\\\"Second?\\\"," ++
+    "\\\"options\\\":[{\\\"label\\\":\\\"b\\\"}]}]}\",\"options\":[\"Shared cache\"]}}";
+
+fn rect_of(screen: *const Screen, tag: []const u8) !titan.Rect {
+    const id = screen.ctx.find_tag(tag) orelse return error.TagNotFound;
+    return screen.ctx.box_of(id) orelse error.TagNotFound;
+}
+
+test "ask card: a small window shows all three options above the buttons" {
+    for ([_]Metrics{
+        pixels,
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+    }) |metrics| {
+        var screen: Screen = .{};
+        try screen.init();
+        defer screen.deinit();
+        screen.t.frame_metrics = metrics;
+        try screen.apply(THREE);
+        const view = try rect_of(&screen, "ask_body");
+        const footer = try rect_of(&screen, "ask_footer");
+        try testing.expect(view.y + view.height <= footer.y);
+        var rows: u32 = 0;
+        var last_bottom: f32 = view.y;
+        for (screen.ctx.tags.items) |item| {
+            const tag = screen.ctx.event_text(item.tag);
+            const row_tag = std.mem.eql(u8, tag, "ask_option") or
+                std.mem.eql(u8, tag, "ask_other");
+            if (!row_tag) continue;
+            const row = screen.ctx.box_of(item.id) orelse return error.TagNotFound;
+            rows += 1;
+            try testing.expect(row.y >= last_bottom);
+            last_bottom = row.y + row.height;
+        }
+        // Three options and Other, all in the part of the body that shows.
+        try testing.expectEqual(4, rows);
+        try testing.expect(last_bottom <= view.y + view.height);
+        // No empty band under the last row, and the card stays below the tabs.
+        try testing.expect(view.y + view.height - last_bottom <= 8);
+        const card = try rect_of(&screen, "ask_card");
+        const timeline = try rect_of(&screen, "timeline");
+        try testing.expect(card.y >= timeline.y);
+        try testing.expect(screen.shows("Recommended: Shared cache"));
+        try testing.expect(!screen.shows("**"));
+    }
 }
