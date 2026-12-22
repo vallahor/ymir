@@ -1,4 +1,4 @@
-# The sidebar lists the open session; Tab goes from the composer to the sidebar, the timeline and back.
+# The sidebar lists the open session; Tab goes from the composer to its footer, the sidebar, the timeline and back.
 size 1400 900
 # The sidebar header reads the launch folder's name; the breadcrumb draws it first, so it is match #2.
 wait "=work" #2
@@ -10,9 +10,14 @@ expect-y "<Pyramid>" 1 "=New session" 2 4
 expect-indent "<Pyramid>" 1 "=New session" 2 8
 # The row is in the launch folder's group: its status shows in the icon, not as a word.
 expect-not "=idle"
+# Tab visits the four controls of the prompt footer (CHAT-05) first.
 key tab
 key tab
 key tab
-type "typed after three tabs"
-wait "typed after three tabs"
+key tab
+key tab
+key tab
+key tab
+type "typed after the tabs"
+wait "typed after the tabs"
 quit
