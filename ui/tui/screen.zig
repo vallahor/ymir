@@ -239,6 +239,26 @@ pub const Lines = struct {
         return lines.output.writer.buffer[start..lines.lines.items[index].end];
     }
 
+    /// Copies the rows `first` to `end` of another layout of the same width.
+    fn put_rows(lines: *Lines, from: *const Lines, first: usize, end: usize) !void {
+        assert(lines.column == 0);
+        assert(lines.width == from.width);
+        const arena = lines.output.allocator;
+        for (first..end) |index| {
+            try lines.output.writer.writeAll(from.row_text(index));
+            const cells_first = if (index > 0) from.lines.items[index - 1].cells_end else 0;
+            const row_cells = from.cells.items[cells_first..from.lines.items[index].cells_end];
+            for (row_cells) |cell| {
+                var copy = cell;
+                copy.text_start = @intCast(lines.cell_text.items.len);
+                const text = from.cell_text.items[cell.text_start..][0..cell.text_len];
+                try lines.cell_text.appendSlice(arena, text);
+                try lines.cells.append(arena, copy);
+            }
+            try lines.newline();
+        }
+    }
+
     fn apply_style(lines: *Lines, style: Style) !void {
         if (style.eql(lines.last_raw_style)) return;
         lines.last_raw_style = style;
@@ -3024,8 +3044,6 @@ fn layout_prompt(
     return cursor;
 }
 
-/// The rows of a request's title, reason or message text that a card shows.
-const REQUEST_TEXT_ROWS_MAX = 6;
 /// The options of a select card shown at one time.
 const REQUEST_OPTION_ROWS_MAX = 8;
 
@@ -3045,12 +3063,82 @@ fn approval_label(decision: wire.ApprovalDecision) []const u8 {
 fn put_request_text(lines: *Lines, text: []const u8, style: Style) !void {
     const bg = lines.palette.surface;
     var parts = std.mem.splitScalar(u8, text, '\n');
-    for (0..REQUEST_TEXT_ROWS_MAX) |_| {
-        const part = parts.next() orelse return;
+    while (parts.next()) |part| {
         try lines.put_spaces(2, .{ .bg = bg });
         try put_card_run(lines, part, style);
         try lines.fill_row(bg);
     }
+}
+
+/// The rows that the buttons of an approval fill: `layout_request` wraps them the same way.
+fn approval_rows(lines: *const Lines, head: *const App.OpenRequest) u32 {
+    const lead: u32 = if (lines.width > 4) 2 else 0;
+    var rows: u32 = 1;
+    var column: u32 = 0;
+    var decisions = head.decisions.iterator();
+    while (decisions.next()) |decision| {
+        const chip = lead + lines.measure(approval_label(decision));
+        const gap: u32 = if (column > 0) 2 else 0;
+        if (column > 0 and column + gap + chip > lines.width) {
+            rows += 1;
+            column = chip;
+        } else column += gap + chip;
+    }
+    return rows;
+}
+
+/// The rows of a card under its text: the choices, and the hint. A call that writes a file also
+/// has the row that counts its hidden lines.
+fn request_rows_below(lines: *const Lines, app: *const App, head: *const App.OpenRequest) u32 {
+    const hint_rows = 1;
+    const count_rows: u32 = @intFromBool(head.content.len > 0);
+    return hint_rows + switch (head.form()) {
+        .approval => approval_rows(lines, head) + count_rows,
+        .select => @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX) + count_rows,
+        .confirm => 1,
+        .input, .editor => @as(u32, @intCast(
+            std.mem.countScalar(u8, app.request_editor.text(), '\n'),
+        )) + 1,
+        .questions => unreachable,
+    };
+}
+
+/// The text of a card in at most `rows_max` rows. A longer text shows a part, and its last row
+/// says which part and the keys that move it, so that the user can read all of it.
+fn put_request_window(
+    lines: *Lines,
+    text: *const Lines,
+    app: *App,
+    form: App.RequestForm,
+    rows_max: u32,
+) !void {
+    const count: u32 = @intCast(text.lines.items.len);
+    app.request_text_rows = 0;
+    if (count <= rows_max) return lines.put_rows(text, 0, count);
+    if (rows_max == 0) return;
+    const shown = rows_max - 1;
+    var buffer: [96]u8 = undefined;
+    const mark = if (shown == 0)
+        std.mem.print(&buffer, "… {d} rows do not fit: use a taller window", .{count}) catch
+            unreachable
+    else mark: {
+        app.request_scroll = @min(app.request_scroll, count - shown);
+        app.request_text_rows = shown;
+        const first = app.request_scroll;
+        try lines.put_rows(text, first, first + shown);
+        const keys: []const u8 = switch (form) {
+            .approval, .confirm => "Up/Down, PgUp/PgDn",
+            .select, .input, .editor, .questions => "PgUp/PgDn",
+        };
+        break :mark std.mem.print(&buffer, "… rows {d}-{d} of {d} · {s}: read the rest", .{
+            first + 1, first + shown, count, keys,
+        }) catch unreachable;
+    };
+    const bg = lines.palette.surface;
+    const bold: cells.Mods = .{ .bold = true };
+    try lines.put_spaces(2, .{ .bg = bg });
+    try put_ellipsized(lines, mark, .{ .fg = lines.palette.warning, .bg = bg, .mods = bold });
+    try lines.fill_row(bg);
 }
 
 /// Text on a card row: a wrapped row starts at column 2, on the card surface.
@@ -3093,7 +3181,7 @@ fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u1
 /// The card of the oldest open request, above the editor. Returns the cursor of an input.
 fn layout_request(
     lines: *Lines,
-    app: *const App,
+    app: *App,
     head: *const App.OpenRequest,
     hits: ?*hit.HitMap,
     rows_max: u16,
@@ -3120,14 +3208,19 @@ fn layout_request(
     const bold: cells.Mods = .{ .bold = true };
     const label_style: Style = .{ .fg = lines.palette.warning, .bg = bg, .mods = bold };
     try lines.put_rule(label, label_style, .{ .fg = lines.palette.border_focus, .bg = bg }, bg);
+    const arena = lines.output.allocator;
+    var text = Lines.init(arena, lines.width, lines.method, lines.depth, lines.palette);
     if (head.title.len > 0) {
         const title_style: Style = .{ .fg = lines.palette.strong, .bg = bg, .mods = bold };
-        try put_request_text(lines, head.title, title_style);
+        try put_request_text(&text, head.title, title_style);
     }
     if (head.reason.len > 0 and !std.mem.eql(u8, head.reason, head.message)) {
-        try put_request_text(lines, head.reason, text_style);
+        try put_request_text(&text, head.reason, text_style);
     }
-    if (head.message.len > 0) try put_request_text(lines, head.message, text_style);
+    if (head.message.len > 0) try put_request_text(&text, head.message, text_style);
+    const used: u32 = @intCast(lines.lines.items.len);
+    const text_rows_max = rows_max -| used -| request_rows_below(lines, app, head);
+    try put_request_window(lines, &text, app, form, text_rows_max);
     try put_request_content(lines, head, rows_max);
     var cursor: ?Position = null;
     const chosen_style: Style = .{

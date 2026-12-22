@@ -334,6 +334,10 @@ request_count: u8 = 0,
 request_choice: u32 = 0,
 /// The question that the card of an `ask_user` request shows.
 request_question: u32 = 0,
+/// The first row that shows of a card text that is longer than its rows.
+request_scroll: u32 = 0,
+/// The rows of that text in the last frame; 0 when the whole text shows.
+request_text_rows: u32 = 0,
 /// The text of an input or editor dialog, or of the user's own answer to a question.
 request_editor: Editor = .{},
 /// Waiting on an external browser/provider login flow initiated by `/login`.
@@ -1400,6 +1404,8 @@ fn clear_requests(app: *App) void {
 fn focus_request(app: *App) void {
     app.request_choice = 0;
     app.request_question = 0;
+    app.request_scroll = 0;
+    app.request_text_rows = 0;
     app.request_editor = .{};
     app.hover = null;
     const head = app.open_request() orelse return;
@@ -1622,6 +1628,26 @@ fn answer_dialog(app: *App, client: *Client, arena: Allocator, value: ?wire.Valu
     try app.answer_request(client, arena, .{ .object = object });
 }
 
+/// Moves the text of a card that is longer than its rows. True when the key moved it.
+fn scroll_request(app: *App, form: RequestForm, key: event.Key) bool {
+    // The next frame limits the offset to the last part of the text.
+    const page = app.request_text_rows;
+    if (page == 0) return false;
+    const by_row = form == .approval or form == .confirm;
+    switch (key.code) {
+        .page_up => app.request_scroll -|= page,
+        .page_down => app.request_scroll +|= page,
+        .up => if (by_row) {
+            app.request_scroll -|= 1;
+        } else return false,
+        .down => if (by_row) {
+            app.request_scroll +|= 1;
+        } else return false,
+        else => return false,
+    }
+    return true;
+}
+
 fn request_input(
     app: *App,
     client: *Client,
@@ -1633,6 +1659,7 @@ fn request_input(
     const count = head.choice_count();
     const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
     const form = head.form();
+    if (app.scroll_request(form, key)) return;
     switch (form) {
         .approval => switch (key.code) {
             .escape => {

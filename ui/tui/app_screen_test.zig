@@ -3794,6 +3794,47 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
     try rig.quit();
 }
+
+/// A command of about 1500 bytes: it starts with FIRST and ends with LAST.
+const LONG_COMMAND = "FIRST " ++ LONG_WORDS ++ LONG_WORDS ++ LONG_WORDS ++ LONG_WORDS ++ " LAST";
+const LONG_WORDS = LONG_PART ++ LONG_PART ++ LONG_PART ++ LONG_PART ++ LONG_PART ++ LONG_PART;
+const LONG_PART = "zig build test -Dfilter=name -Dui=both && git status --short; ";
+
+test "tui request approval: a long command keeps the buttons and the keys, and scrolls" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    for ([_]u16{ 24, 15 }) |rows| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .rows = rows });
+        defer rig.deinit();
+        try rig.ask("request/approval", "r1", "\"kind\":\"command\"," ++
+            "\"title\":\"Run a command\",\"reason\":\"" ++ LONG_COMMAND ++ "\"," ++
+            "\"available_decisions\":[\"once\",\"deny\",\"cancel\"]");
+        const buttons = "▸ [y] Allow once    [n] Deny    [Esc] Cancel";
+        const keys = "Enter: choose  Left/Right: move  Esc: cancel";
+        try rig.wait_for(keys);
+        try rig.wait_for(buttons);
+        try rig.wait_for("FIRST zig build");
+        try rig.wait_for("Approve command");
+        try rig.wait_for("… rows 1-");
+        try rig.wait_for("Up/Down, PgUp/PgDn: read the rest");
+        try write_all(rig.pty.master, "\x1b[B");
+        try rig.wait_for("… rows 2-");
+        try write_all(rig.pty.master, "\x1b[A");
+        try rig.wait_for("… rows 1-");
+        for (0..8) |_| try write_all(rig.pty.master, "\x1b[6~");
+        try rig.wait_for(" LAST");
+        try rig.wait_for(buttons);
+        try rig.wait_for(keys);
+        // The offset stops at the end: one page up moves the text at once.
+        try write_all(rig.pty.master, "\x1b[5~");
+        try rig.wait_gone(" LAST");
+        try write_all(rig.pty.master, "y");
+        try rig.expect_respond("r1", .{ .decision = "once" });
+        try rig.wait_gone("Allow once");
+        try rig.quit();
+    }
+}
 /// Rows 18 to 21 after Ctrl+G: the editor appended to the prompt file.
 const EDITOR_GRID =
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
