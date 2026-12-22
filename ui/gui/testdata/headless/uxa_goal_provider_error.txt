@@ -1,0 +1,23 @@
+# Goal: a refused server says why and keeps the typed text; Escape goes back, not out of Settings.
+size 900 800
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Providers"
+wait "=Add a provider"
+wheel "=Anthropic" -60
+wait "Custom URL"
+click "Custom URL"
+wait "=Base URL"
+click "=ollama"
+type "local"
+click "=http://localhost:11434/v1"
+type "http://127.0.0.1:9/v1"
+click "=Test & save"
+wait "The provider refused it" 15000
+audit-frame
+expect "http://127.0.0.1:9/v1"
+key escape
+settle
+expect "Search settings"
+quit

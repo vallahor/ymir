@@ -1345,7 +1345,7 @@ test "prompt footer: explain unavailable controls and distinguish queue, stop an
     try expect_tip(&screen, "send", "Send prompt");
     app.timeline.turn_status = .running;
     try screen.settle();
-    try expect_tip(&screen, "send", "Queue prompt for the running turn");
+    try expect_tip(&screen, "send", "Queue prompt for the running turn · Esc stops the turn");
     const hint = "\"Enter queues · ⌘Enter steers\" tag=prompt_hint";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), hint) != null);
     try screen.t.click_tag(screen.ctx, "send");

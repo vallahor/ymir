@@ -1,0 +1,26 @@
+# Goal: start in a worktree with the keyboard; an empty name keeps the form, and Escape stops a
+# start that does not end. The draft stays.
+size 1000 800
+wait "Send a prompt to start"
+click "<Square_Pen>"
+wait "Start chat"
+settle
+click "Ask anything"
+type "draft for a worktree"
+settle
+click "=Start worktree"
+wait "Branch name"
+settle
+key enter
+settle
+expect "Branch name"
+expect "=Create"
+type "bad name.."
+key enter
+wait "Creating worktree"
+audit-frame
+expect "draft for a worktree"
+key escape
+wait-gone "Creating worktree"
+expect "draft for a worktree"
+quit

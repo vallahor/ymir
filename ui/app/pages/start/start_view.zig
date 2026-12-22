@@ -810,6 +810,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         .tag("worktree_branch")
         .label("Worktree branch name")
         .placeholder("Branch name (e.g. feat/my-change)")
+        .placeholder_focused(true)
         .enter(.submit)
         .height(.{ .fixed = ctx.metrics.control_height(.medium) })
         .disabled(prompt.busy)

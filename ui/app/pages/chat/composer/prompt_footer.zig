@@ -37,7 +37,7 @@ pub const Submission = enum(u8) {
         return switch (state) {
             .empty => "Type a prompt to send it",
             .send => "Send prompt",
-            .queue => "Queue prompt for the running turn",
+            .queue => "Queue prompt for the running turn · Esc stops the turn",
             .stop => "Stop",
         };
     }
