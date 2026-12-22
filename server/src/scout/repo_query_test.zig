@@ -3738,6 +3738,56 @@ test "repo_query: generated and grammar-less files give the same rows alone and 
     }
 }
 
+test "repo_query: a batch reads files up to the limit of the scoped budget" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    var large: std.ArrayList(u8) = .empty;
+    try large.appendSlice(arena, "pub fn target() void {}\nfn user() void {\n    target();\n}\n");
+    while (large.items.len <= 300 * 1024) try large.appendSlice(arena, "// A line of text.\n");
+    try TestFixture.write_file(fx.tmp.dir, "lib/large.zig", large.items);
+    try TestFixture.write_file(fx.tmp.dir, "lib/small.zig", "fn other() void {}\n");
+    const defs = "{\"from\":\"symbols\",\"path\":\"lib\",\"where\":{\"name\":\"target\"}}";
+    const refs = "{\"from\":\"refs\",\"path\":\"lib\",\"where\":{\"name\":\"target\"}," ++
+        "\"group\":\"path\",\"agg\":{\"n\":\"count\"}}";
+    const calls = "{\"from\":\"calls\",\"path\":\"lib\",\"where\":{\"leaf\":\"target\"}}";
+    // With a search library a worker of the batch, not its caller, reads the files.
+    const library = std.testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => test_options.fake_fff,
+        else => return err,
+    };
+    var searcher: Searcher = .init(std.testing.allocator, std.testing.io, fx.root_path);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .fff, .rg = "", .fff = .{ .override = library } });
+    const opts: repo_query.RunOptions = .{ .searcher = &searcher };
+    // The limit with no budget is 256 KiB: the file is left out, and the result says so.
+    const cut = try run_repo_query_with_options(&fx.scout, arena, defs, true, opts);
+    errdefer std.debug.print("{s}\n", .{cut.details_json});
+    try std.testing.expect(std.mem.find(u8, cut.details_json, "\"files_unread\":1") != null);
+    const guard = context_budget.WindowGuard.enter(1_048_576);
+    defer guard.exit();
+    const batch = try run_repo_query_with_options(
+        &fx.scout,
+        arena,
+        "{\"queries\":[" ++ defs ++ "," ++ refs ++ "," ++ calls ++ "]}",
+        true,
+        opts,
+    );
+    errdefer std.debug.print("{s}\n", .{batch.details_json});
+    try std.testing.expect(!batch.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, batch.details_json, .{});
+    for ([_][]const u8{ defs, refs, calls }, 0..) |query, index| {
+        const alone = try run_repo_query_with_options(&fx.scout, arena, query, true, opts);
+        errdefer std.debug.print("{s}\n", .{alone.details_json});
+        const single = try std.json.parseFromSliceLeaky(JsonValue, arena, alone.details_json, .{});
+        try std.testing.expectEqual(1, single.object.get("rows").?.array.items.len);
+        const got = parsed.object.get("queries").?.array.items[index];
+        try std.testing.expectEqual(1, got.object.get("rows").?.array.items.len);
+    }
+}
+
 test "repo_query: an exported TypeScript constant is pub" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

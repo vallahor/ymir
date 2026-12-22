@@ -1793,10 +1793,14 @@ fn run_batch_parallel(
         outcomes: []QueryOutcome,
         arenas: *[BATCH_QUERIES_MAX]std.heap.ArenaAllocator,
         opts: RunOptions,
+        /// The caller's budget, which holds the scan limits: it is local to a thread.
+        budget_inputs: context_budget.BudgetInputs,
         oom: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This(), idx: usize) void {
             if (ctx.oom.load(.acquire)) return;
+            const guard = context_budget.WindowGuard.enter_with_budget(ctx.budget_inputs);
+            defer guard.exit();
             var empty_refs: std.hash_map.String([]Row) = .empty;
             var outcome = execute_single(
                 ctx.scout,
@@ -1823,6 +1827,7 @@ fn run_batch_parallel(
         .outcomes = outcomes,
         .arenas = query_arenas,
         .opts = opts,
+        .budget_inputs = context_budget.active_inputs(),
     };
     var qgroup: std.Io.Group = .init;
     defer qgroup.cancel(scout.io);
@@ -10076,7 +10081,9 @@ fn try_fff_prefilter_sources(
         if (tree.kind(cand.rel_path) != .file) continue;
         if (sources.items.len >= bounds.entries_max) return .fallback;
         const read = try tree.read(arena, cand.rel_path, bounds.file_bytes_max);
-        if (read.missing or read.refused or read.too_big) continue;
+        // The native walk reports a file over the limit; a skip here would lose it silently.
+        if (read.too_big) return .fallback;
+        if (read.missing or read.refused) continue;
         // Never silently truncate prefiltered sources with `partial = false`; fall back to the
         // paginated native walk when `source_bytes_max` would be exceeded.
         if (total_bytes + read.data.len > bounds.source_bytes_max) return .fallback;
