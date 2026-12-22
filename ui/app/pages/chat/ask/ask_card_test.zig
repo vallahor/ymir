@@ -97,11 +97,16 @@ const Screen = struct {
     }
 
     fn apply(screen: *Screen, line: []const u8) !void {
+        try screen.feed(line);
+        try screen.settle();
+    }
+
+    /// Takes the event of `line` and draws nothing yet.
+    fn feed(screen: *Screen, line: []const u8) !void {
         const arena = screen.arena.allocator();
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         const event = try std.json.parseFromSliceLeaky(wire.Event, arena, line, options);
         _ = try screen.app.timeline.apply(arena, event);
-        try screen.settle();
     }
 
     /// The `value` of `request/respond` for the answer the frame asked for.
@@ -561,7 +566,8 @@ test "ask card: arrow reveals clipped option and SQL preview emits keyword token
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 640 }, 1);
+    // Low enough that the second option has no room above the buttons.
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 440 }, 1);
     try screen.apply(LONG_SQL);
 
     try testing.expect(screen.shows("CREATE"));
@@ -851,4 +857,134 @@ test "ask card: plain string options render and submit without panicking" {
         "{\"answers\":[{\"picked\":[0],\"text\":\"\"}]}",
         try screen.value(),
     );
+}
+
+/// Three options with a sentence of description each, a reason and a recommendation, on the
+/// first of two questions: the longest card of an everyday question.
+const THREE = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+    "\"request\":\"r_three\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+    "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":" ++
+    "\\\"Which cache should the parser use for the tokens of a file?\\\"," ++
+    "\\\"context\\\":\\\"The choice sets the memory limit of each session.\\\"," ++
+    "\\\"recommendation\\\":\\\"it holds **one** copy of each file\\\",\\\"options\\\":[" ++
+    "{\\\"label\\\":\\\"Shared cache\\\",\\\"recommended\\\":true,\\\"description\\\":" ++
+    "\\\"All sessions read one cache; the host frees the oldest file when it is full.\\\"}," ++
+    "{\\\"label\\\":\\\"Cache per session\\\",\\\"description\\\":" ++
+    "\\\"Each session keeps its own tokens; two sessions on one file hold them twice.\\\"}," ++
+    "{\\\"label\\\":\\\"No cache\\\",\\\"description\\\":" ++
+    "\\\"The parser reads the file again for each request; it uses the least memory.\\\"}" ++
+    "],\\\"allow_other\\\":true},{\\\"question\\\":\\\"Second?\\\"," ++
+    "\\\"options\\\":[{\\\"label\\\":\\\"b\\\"}]}]}\",\"options\":[\"Shared cache\"]}}";
+
+fn rect_of(screen: *const Screen, tag: []const u8) !titan.Rect {
+    const id = screen.ctx.find_tag(tag) orelse return error.TagNotFound;
+    return screen.ctx.box_of(id) orelse error.TagNotFound;
+}
+
+test "ask card: a small window shows all three options above the buttons" {
+    for ([_]Metrics{
+        pixels,
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+    }) |metrics| {
+        var screen: Screen = .{};
+        try screen.init();
+        defer screen.deinit();
+        screen.t.frame_metrics = metrics;
+        try screen.apply(THREE);
+        const view = try rect_of(&screen, "ask_body");
+        const footer = try rect_of(&screen, "ask_footer");
+        try testing.expect(view.y + view.height <= footer.y);
+        var rows: u32 = 0;
+        var last_bottom: f32 = view.y;
+        for (screen.ctx.tags.items) |item| {
+            const tag = screen.ctx.event_text(item.tag);
+            const row_tag = std.mem.eql(u8, tag, "ask_option") or
+                std.mem.eql(u8, tag, "ask_other");
+            if (!row_tag) continue;
+            const row = screen.ctx.box_of(item.id) orelse return error.TagNotFound;
+            rows += 1;
+            try testing.expect(row.y >= last_bottom);
+            last_bottom = row.y + row.height;
+        }
+        // Three options and Other, all in the part of the body that shows.
+        try testing.expectEqual(4, rows);
+        try testing.expect(last_bottom <= view.y + view.height);
+        // No empty band under the last row, and the card stays below the tabs.
+        try testing.expect(view.y + view.height - last_bottom <= 8);
+        const card = try rect_of(&screen, "ask_card");
+        const timeline = try rect_of(&screen, "timeline");
+        try testing.expect(card.y >= timeline.y);
+        try testing.expect(screen.shows("Recommended: Shared cache"));
+        try testing.expect(!screen.shows("**"));
+    }
+}
+
+test "ask card: the note keeps globs, dunder names and code; only paired bold marks go" {
+    const GLOBS = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_globs\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"What to skip?\\\"," ++
+        "\\\"context\\\":\\\"Skip src/**/*.zig, lib/**/*.c and __init__.py in **each** run.\\\"," ++
+        "\\\"recommendation\\\":\\\"**`a ** b`** and 2**8 stay, **kwargs too\\\"," ++
+        "\\\"options\\\":[{\\\"label\\\":\\\"**/*.zig and __main__\\\"," ++
+        "\\\"recommended\\\":true},{\\\"label\\\":\\\"None\\\"}]}]}\"," ++
+        "\"options\":[\"None\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(GLOBS);
+    try testing.expectEqualStrings(
+        "Skip src/**/*.zig, lib/**/*.c and __init__.py in each run.\n\n" ++
+            "Recommended: **/*.zig and __main__ — `a ** b` and 2**8 stay, **kwargs too",
+        screen.app.card.ask.notes[0],
+    );
+    try testing.expect(screen.shows("src/**/*.zig"));
+    try testing.expect(screen.shows("__init__.py"));
+}
+
+/// Draws until the window rests. Each painted card has the box `before` or the box at rest: no
+/// frame shows a height between them.
+fn expect_one_step(screen: *Screen, before: ?titan.Rect) !void {
+    var boxes: [16]titan.Rect = undefined;
+    var count: usize = 0;
+    while (true) {
+        const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        if (rect_of(screen, "ask_card")) |box| {
+            if (count == boxes.len) return error.NotSettled;
+            boxes[count] = box;
+            count += 1;
+        } else |_| {}
+        if (frame.refresh == null) break;
+    }
+    try testing.expect(count > 0);
+    const rest = boxes[count - 1];
+    for (boxes[0..count]) |box| {
+        if (before) |old| if (std.meta.eql(old, box)) continue;
+        try testing.expectEqual(rest, box);
+    }
+}
+
+test "ask card: the first painted frame of a question has its final height" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.feed(THREE);
+    try expect_one_step(&screen, null);
+    const first = try rect_of(&screen, "ask_card");
+    // An unanswered question has no next one.
+    try screen.t.type_char('1');
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "ask_next");
+    try expect_one_step(&screen, first);
+    const second = try rect_of(&screen, "ask_card");
+    try testing.expect(second.height < first.height);
+    try screen.t.click_tag(screen.ctx, "ask_prev");
+    try expect_one_step(&screen, second);
+    try testing.expectEqual(first, try rect_of(&screen, "ask_card"));
+    // The dot of the first question, from the second.
+    try screen.t.click_tag(screen.ctx, "ask_next");
+    try screen.settle();
+    try testing.expectEqual(1, screen.app.card.ask.cur);
+    try screen.t.click_tag(screen.ctx, "ask_dot");
+    try expect_one_step(&screen, second);
+    try testing.expectEqual(first, try rect_of(&screen, "ask_card"));
 }

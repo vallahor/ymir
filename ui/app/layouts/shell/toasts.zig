@@ -19,7 +19,7 @@ const Element = elements.Element;
 const Window = elements.Window;
 const div = elements.div;
 const ToastCard = titan.components.ToastCard;
-const ToastHost = titan.components.ToastHost;
+const CutLabel = titan.components.CutLabel;
 
 /// The toasts that show at once: a new one drops the oldest.
 pub const TOAST_MAX: u32 = 4;
@@ -534,21 +534,28 @@ const ErrorMessage = struct {
     }
 };
 
+/// The width that a card leaves for its text, beside its button (none if empty) and its close.
+fn text_room(ctx: *const Context, width: f32, button: []const u8) f32 {
+    const metrics = ctx.metrics;
+    // The two paddings of the card (`ToastCard`), and the close.
+    const edges = 2 * metrics.gap(.xl) + metrics.line;
+    if (button.len == 0) return @max(0, width - edges - metrics.gap(.xl));
+    const label = ctx.measure.?.label(.{ .role = .ui }, button);
+    return @max(0, width - edges - 2 * metrics.gap(.lg) - metrics.text_width(label.width));
+}
+
 /// Wraps a failure to the width of its card, and makes the card tall enough for its lines.
 fn error_card(ctx: *Context, card: *const Card, height: *f32, button: []const u8) ErrorMessage {
     const metrics = ctx.metrics;
     const measure = ctx.measure.?;
     const label = measure.label(.{ .role = .ui }, button);
-    const controls = metrics.text_width(label.width) + metrics.line;
-    // Two card paddings (`ToastCard`), and the gaps before the button and the close.
-    const sides = 2 * (metrics.gap(.xl) + metrics.gap(.lg));
     const padding = 2 * metrics.gap(.md);
     const count_float: f32 = @floatFromInt(card.count);
     const room = @max(0, metrics.size.height - card.lift_y - 2 * metrics.gap(.xxl) -
         (count_float - 1) * metrics.gap(.md));
     const rows = @floor((room / count_float - padding) / label.height);
     const limit: u8 = @intFromFloat(std.math.clamp(rows, 1, ERROR_LINES_MAX));
-    var message: ErrorMessage = .{ .width = @max(0, card.width - sides - controls) };
+    var message: ErrorMessage = .{ .width = text_room(ctx, card.width, button) };
     message.wrap(ctx, card.toast.text(), limit);
     const line_count: f32 = @floatFromInt(message.count);
     height.* = @max(height.*, label.height * line_count + padding);
@@ -573,6 +580,27 @@ pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
     return base;
 }
 
+/// Opens the stack at the right edge with its last card on `base_y`, and tells whether the
+/// pointer is on it. The box of the stack takes the pointer, so it ends at `base_y`: a control
+/// below it stays usable. Pair with `ctx.layer_pop()`.
+fn open_stack(ctx: *Context, base_y: f32) Error!bool {
+    const pixel = ctx.metrics.unit == .pixel;
+    const stack_id = try ctx.make_id(@src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var frame = try tree.begin(ctx, div().at(@src()).anchored().left(0).top(0).layer(.toast)
+        .pointer_passthrough().justify_end().items_end()
+        .w(.{ .fixed = ctx.metrics.size.width })
+        .h(.{ .fixed = if (pixel) base_y else ctx.metrics.size.height }));
+    errdefer frame.end(ctx);
+    const box = div().with_id(stack_id).tag("toasts").flex_col().gap(.md);
+    const stack = try frame.begin(ctx, if (pixel) box.p(.xxl).pb(.none) else box.p(.sm));
+    errdefer stack.end(ctx);
+    try ctx.layer_push(.toast, stack_id, 2, false, .except_scroll);
+    const last = ctx.box_of(stack_id) orelse return false;
+    return ctx.hovered(.{ .id = stack_id, .box = last, .layer = .toast });
+}
+
 /// The pointer over the stack holds its toasts, even on the frame when their time runs out.
 pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const now = ctx.now_ms;
@@ -582,13 +610,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const default_base = ctx.metrics.size.height - ctx.metrics.gap(if (pixel) .xxl else .xl);
     const base_y = if (pixel) stack_base_y(ctx, toast_w) else default_base;
     const lift_y = if (pixel and base_y < default_base) default_base - base_y else 0;
-    // The stack's padding is its space from the frame's edges.
-    const stack = try ToastHost.new()
-        .tag("toasts")
-        .placement(.bottom_right)
-        .padding(if (pixel) .xxl else .sm)
-        .begin(ctx, @src());
-    const held = stack.held;
+    const held = try open_stack(ctx, base_y);
     var index = toasts.count;
     while (index > 0) {
         index -= 1;
@@ -625,8 +647,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             },
         }
     }
-    try titan.components.Gap.put_h(ctx, @src(), lift_y);
-    ToastHost.end(ctx);
+    ctx.layer_pop();
     if (undo_at) |at| {
         action = toasts.undo_toast(at);
         ctx.refresh(@src());
@@ -645,6 +666,8 @@ const Card = struct {
     width: f32,
     lift_y: f32,
     pressed: Press = .none,
+    /// The text that fits in one line, until the frame has it.
+    line_buffer: [CutLabel.LINE_BYTES_MAX]u8 = undefined,
 
     const Press = enum(u32) { none, button, close };
 
@@ -656,32 +679,47 @@ const Card = struct {
             .success => .success,
             .info, .disk, .undo => .border_focus,
         };
+        const button: []const u8 = switch (toast.kind) {
+            .failure => "Copy",
+            .success => "Copy path",
+            .disk => "See what takes it",
+            .undo => "Undo (⌘Z)",
+            .info => "",
+        };
         const box = ToastCard.new(ctx, border).key(card.at);
-        if (ctx.metrics.unit == .pixel and toast.kind == .failure) {
+        var cut = false;
+        if (ctx.metrics.unit == .cell) {
+            _ = box.child(ToastCard.message(toast.text()));
+        } else if (toast.kind == .failure) {
             var height = ToastCard.height(ctx);
-            const column = error_card(ctx, card, &height, "Copy").column();
+            const column = error_card(ctx, card, &height, button).column();
             _ = box.child(column).h(.{ .fixed = height });
-        } else _ = box.child(ToastCard.message(toast.text()));
-        if (toast.kind == .failure or toast.kind == .info) {
+        } else {
+            const room = text_room(ctx, card.width, button);
+            const line = CutLabel.cut_end(ctx, .ui, toast.text(), room, &card.line_buffer);
+            cut = line.cut;
+            _ = box.child(ToastCard.message(line.text));
+        }
+        if (cut or toast.kind == .failure or toast.kind == .info) {
             _ = box.tooltip_with(toast.text(), .{ .side = .above });
         }
         switch (toast.kind) {
             .failure => _ = box.child(
-                titan.Clipboard.action(toast.text(), "Copy").tag("toast_button"),
+                titan.Clipboard.action(toast.text(), button).tag("toast_button"),
             ),
             .success => _ = box.child(
-                titan.Clipboard.action(toast.text(), "Copy path").tag("toast_button"),
+                titan.Clipboard.action(toast.text(), button).tag("toast_button"),
             ),
             .disk => {
                 const listener = cx.listener_with(press, @backingInt(Press.button));
                 _ = box.child(
-                    ToastCard.action(ctx, "toast_button", "See what takes it").on_click(listener),
+                    ToastCard.action(ctx, "toast_button", button).on_click(listener),
                 );
             },
             .undo => {
                 const listener = cx.listener_with(press, @backingInt(Press.button));
                 _ = box.child(
-                    ToastCard.action(ctx, "toast_button", "Undo (⌘Z)").on_click(listener),
+                    ToastCard.action(ctx, "toast_button", button).on_click(listener),
                 );
             },
             .info => {},
