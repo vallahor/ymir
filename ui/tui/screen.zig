@@ -3325,25 +3325,52 @@ fn put_ellipsized(lines: *Lines, text: []const u8, style: Style) !void {
     try lines.put("…", style, false);
 }
 
+/// The rows that `put_card_run` fills with a text, counted to one past the limit, and the bytes
+/// of the text that leave a cell for `…` in the last row of the limit.
+const CardFit = struct { rows: u32, cut: usize };
+
+/// Wraps `text` as `put_card_run` does after its two spaces, without drawing it.
+fn card_fit(lines: *const Lines, text: []const u8, rows_max: u32) CardFit {
+    const indent: u32 = 2;
+    assert(rows_max > 0);
+    // The question parser makes spaces of tabs, and the segmenter does not count a tab.
+    assert(std.mem.findScalar(u8, text, '\t') == null);
+    const wrap_width: u32 = lines.width -| lines.right_pad;
+    var fit: CardFit = .{ .rows = 1, .cut = 0 };
+    var column = indent;
+    var segmenter: cells.Segmenter = .{ .text = text, .method = lines.method };
+    for (0..text.len) |_| {
+        const grapheme = segmenter.next() orelse break;
+        if (grapheme.width > wrap_width -| indent) continue;
+        if (column + grapheme.width > wrap_width) {
+            fit.rows += 1;
+            if (fit.rows > rows_max) break;
+            column = indent;
+        }
+        column += grapheme.width;
+        if (fit.rows < rows_max or column < wrap_width) fit.cut = segmenter.position;
+    }
+    return fit;
+}
+
 /// Wrapped card text in at most `rows_max` rows; a cut text ends with `…`.
 fn put_card_rows(lines: *Lines, text: []const u8, style: Style, rows_max: u32) !void {
     const bg = lines.palette.surface;
-    const width: u32 = @max(1, lines.width -| 2);
     var left = rows_max;
     var parts = std.mem.splitScalar(u8, std.mem.trim(u8, text, " \r\n"), '\n');
     while (left > 0) {
         const part = parts.next() orelse return;
-        const rows = @max(1, std.math.divCeil(u32, lines.measure(part), width) catch unreachable);
-        const fits = rows < left or (rows == left and parts.peek() == null);
+        const fit = card_fit(lines, part, left);
+        const fits = fit.rows < left or (fit.rows == left and parts.peek() == null);
         try lines.put_spaces(2, .{ .bg = bg });
         if (fits) {
             try put_card_run(lines, part, style);
         } else {
-            try put_card_run(lines, markdown.clip_utf8(part, left * width - 1), style);
+            try put_card_run(lines, part[0..fit.cut], style);
             try lines.put("…", style, false);
         }
         try lines.fill_row(bg);
-        left -|= rows;
+        left -|= fit.rows;
     }
 }
 

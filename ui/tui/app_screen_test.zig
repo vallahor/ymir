@@ -3220,6 +3220,75 @@ test "tui request question: one card for each question, one reply for all" {
     }
 }
 
+/// A question of 3 options whose texts are `question` and `context`.
+fn ask_long(rig: *RequestRig, question: []const u8, context: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    const fields = try std.mem.print(
+        &buffer,
+        \\"kind":"select","options":[],"title":"ymir.ask_user {{\"questions\":[{{
+    ++
+        \\\"question\":\"{s}\",\"context\":\"{s}\",
+    ++
+        \\\"options\":[\"SQLite\",\"Postgres\",\"Memory\"]}}]}}"
+    ,
+        .{ question, context },
+    );
+    try rig.ask("request/dialog", "q1", fields);
+}
+
+test "tui request question: a long text gives way to the answers and the keys" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const long_ascii: [1000]u8 = @splat('w');
+    const wide_glyphs: [500][3]u8 = @splat("漢".*);
+    const long_wide: []const u8 = @ptrCast(&wide_glyphs);
+    const Case = struct {
+        rows: u16,
+        question: []const u8,
+        context: []const u8 = "",
+        /// The rows between the rule of the card and its first answer.
+        text_rows: u16,
+        /// The end of a text that was cut.
+        cut: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .rows = 24,
+            .question = "Which store?",
+            .context = &long_ascii,
+            .text_rows = 1 + 3,
+            .cut = "w…",
+        },
+        .{ .rows = 15, .question = long_ascii[0..240], .text_rows = 2, .cut = "w…" },
+        .{ .rows = 24, .question = long_wide, .text_rows = 11, .cut = "漢…" },
+        // Two full rows of 78 columns: nothing to cut.
+        .{ .rows = 15, .question = long_ascii[0..156], .text_rows = 2, .cut = null },
+    };
+    for (cases) |case| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .rows = case.rows });
+        defer rig.deinit();
+        const terminal = &rig.screen.terminal;
+
+        try ask_long(&rig, case.question, case.context);
+        try rig.wait_for("Esc: cancel");
+        const rule = vt_find_ascii(terminal, "Question") orelse return error.MissingRule;
+        const labels = [_][]const u8{ "SQLite", "Postgres", "Memory", "You decide", "Up/Down: move" };
+        for (labels, 1..) |label, below| {
+            const at = vt_find_ascii(terminal, label) orelse return error.MissingRow;
+            try testing.expectEqual(rule.y + case.text_rows + below, at.y);
+        }
+        const text = try terminal.plainString(testing.allocator);
+        defer testing.allocator.free(text);
+        if (case.cut) |end| {
+            try testing.expect(std.mem.find(u8, text, end) != null);
+        } else try testing.expect(std.mem.find(u8, text, "w…") == null);
+        try write_all(rig.pty.master, "\x1b");
+        try rig.expect_respond("q1", .cancelled);
+        try rig.quit();
+    }
+}
+
 test "tui request resolved: another client's answer drops the card" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
