@@ -8321,7 +8321,7 @@ fn draw_output_box(
         const prev = view.line_at(first - 1);
         break :blk prev.row != row.index or (prev.kind != .output and prev.kind != .no_output);
     };
-    _ = try kit.Card.new().key(.{ .number = row.index }).tag("tool_output").variant(.filled)
+    _ = try kit.Card.new().key(.{ .number = row.index }).tag("tool_output").variant(.inset)
         .padding(.none).gap(.none).width(.{ .fixed = width }).begin(ctx, @src());
     const card = ctx.scope.getLast();
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
@@ -11546,7 +11546,7 @@ fn draw_card(
     const scale = rich_scale(ctx);
     const pad = if (pixels) 12 * scale else 1;
     const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
-    _ = try kit.Card.new().key(.{ .number = first }).tag("turn_card").variant(.filled)
+    _ = try kit.Card.new().key(.{ .number = first }).tag("turn_card").variant(.inset_framed)
         .padding(.none).gap(.none).begin(ctx, @src());
     defer kit.Card.end(ctx);
     view.selection.add_skip(ctx.scope.getLast());

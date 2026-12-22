@@ -301,7 +301,8 @@ fn detail_bar(
             .trailing_icon = .arrow_right,
         })) state.browse(detail.repo, detail.pull.number);
     };
-    if (payload == null) try titan.spacer(ctx, @src(), .none);
+    const has_detail = if (payload) |answer| answer == .detail else false;
+    if (!has_detail) try titan.spacer(ctx, @src(), .none);
     try refresh(state, ctx, .{ .detail = state.selected.? });
     first_bar.end(ctx);
     if (source != .none) return .none;

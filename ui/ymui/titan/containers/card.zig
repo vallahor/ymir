@@ -21,6 +21,10 @@ pub const Variant = enum(u8) {
     elevated,
     /// A raised fill with no frame and no shadow, for a block inside a page or a list.
     filled,
+    /// The fill of the theme's title band with no frame, for output inside a conversation.
+    inset,
+    /// An inset card with a thin frame in pixels.
+    inset_framed,
     /// A passive frame with a thin border and the group radius.
     group,
 };
@@ -149,9 +153,16 @@ pub fn begin(card: Card, ctx: *Context, src: Source) Error!bool {
     const pixel = ctx.metrics.unit == .pixel;
     const states = hit.states(false, options.disabled);
     var look = element.resolve(ctx, .card, .md, states);
-    if (options.variant == .elevated or options.variant == .filled) {
-        look.look.fill = .raised;
-        if (pixel) look.border = .none;
+    switch (options.variant) {
+        .outlined, .group => {},
+        .elevated, .filled => {
+            look.look.fill = .raised;
+            if (pixel) look.border = .none;
+        },
+        .inset, .inset_framed => {
+            look.look.fill = ctx.options.theme.title_fill;
+            if (!pixel or options.variant == .inset) look.border = .none;
+        },
     }
     if (options.clickable) {
         if (hit.pressed) look.look.fill = .selection;

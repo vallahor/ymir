@@ -2387,6 +2387,7 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
     if (try DialogHeader.show(ctx, @src(), dlg.label.get(), .{
         .title_tag = "usage_model_dialog_title",
         .close_tag = "usage_model_dialog_close",
+        .close_label = "Close model details",
     })) {
         dlg.deinit();
         ctx.refresh(@src());
@@ -2553,6 +2554,7 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *titan.Context) Error!void {
 
     if (try DialogHeader.show(ctx, @src(), "Model prices", .{
         .close_tag = "usage_overrides_close",
+        .close_label = "Close model prices",
     })) {
         page.overrides_open = false;
         ctx.refresh(@src());

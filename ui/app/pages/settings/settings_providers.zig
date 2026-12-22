@@ -67,7 +67,6 @@ const CUSTOM_MODELS_NOTE = "Model ids, comma separated";
 const VERIFIED_SAVED = "Checked and saved";
 /// The open page asks for the list again this often.
 pub const PROV_CHECK_MS: u64 = 60_000;
-/// The key field's width: the settings value field's 240 by 1.4.
 const NOTE_BYTES_MAX = 512;
 /// The longest sign-in page URL that the page opens.
 pub const URL_BYTES_MAX = 2048;

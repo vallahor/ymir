@@ -233,6 +233,7 @@ fn draw_actions(ctx: *Context, options: Options, size: metrics.ControlSize) Erro
         .tag = options.second_tag,
         .variant = .subtle,
         .size = size,
+        .disabled = options.disabled,
         .tab_index = options.tab_index,
     })) picked = .second;
     return picked;

@@ -476,6 +476,8 @@ pub const RenameState = struct {
     target: ?subagents.RunId = null,
     bytes: [app_file.TITLE_BYTES_MAX]u8 = undefined,
     name: kit.TextField.TextBuffer = .{ .bytes = &.{} },
+    original: [app_file.TITLE_BYTES_MAX]u8 = undefined,
+    original_len: u32 = 0,
 
     pub fn active_for(self: *const RenameState, session_id: []const u8) bool {
         const t = self.target orelse return false;
@@ -495,6 +497,13 @@ pub const RenameState = struct {
     pub fn set_text(self: *RenameState, value: []const u8) void {
         const clipped = sidebar_card.clip_grapheme_safe(value, self.bytes.len);
         self.buffer().set(clipped) catch unreachable;
+        @memcpy(self.original[0..clipped.len], clipped);
+        self.original_len = @intCast(clipped.len);
+    }
+
+    /// The user changed the text that the field opened with.
+    pub fn edited(self: *const RenameState) bool {
+        return !std.mem.eql(u8, self.text(), self.original[0..self.original_len]);
     }
 };
 
@@ -2412,6 +2421,10 @@ fn draw_waiting_section(
     var consumed = pill_h;
 
     if (app.side.waiting_expanded) {
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
+        const rows = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_col().w(.grow).pt(.menu_row_gap).gap(.menu_row_gap));
+        defer rows.end(ctx);
         const shown_max: usize = @min(list.slice().len, 6);
         var tag_buf: [32]u8 = undefined;
         var text_buf: [TEXT_BYTES_MAX]u8 = undefined;
@@ -2442,7 +2455,7 @@ fn draw_waiting_section(
                 jump_to_waiting_item(app, item);
                 ctx.refresh(@src());
             }
-            consumed += ctx.metrics.control_height(.medium);
+            consumed += row_gap + ctx.metrics.control_height(.medium);
         }
     }
     if (gap_h > 0) {
@@ -3709,7 +3722,6 @@ fn side_rename_field(
     app: *App,
     ctx: *Context,
     session_id: []const u8,
-    old: []const u8,
 ) Error!void {
     const rename = &app.side.rename;
     switch (try kit.RenameField.show(ctx, @src(), rename.buffer(), .{
@@ -3720,8 +3732,9 @@ fn side_rename_field(
     })) {
         .editing => {},
         .commit => {
-            // A press elsewhere with no change must not fix an automatic title.
-            if (!std.mem.eql(u8, rename.text(), old)) {
+            // A press elsewhere with no change must not fix an automatic title, also when that
+            // title changed while the field was open.
+            if (rename.edited()) {
                 _ = session_rename(app, ctx, session_id, rename.text());
             }
             rename_end(app, ctx);
@@ -4069,7 +4082,7 @@ fn draw_session_body(
     const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
 
     if (renaming) {
-        try side_rename_field(app, ctx, session_id, title_or_id);
+        try side_rename_field(app, ctx, session_id);
     } else {
         const strong = cursor or selected or status == .unread or hit.hovered;
         const title = elements.text(shown).text_role(.medium)

@@ -1758,11 +1758,12 @@ pub fn draw(
         }
     }
     if (self.policy_log_error_len > 0) {
-        _ = try EmptyState.failure("Cannot read the policy audit log")
+        const retry = try EmptyState.failure("Cannot read the policy audit log")
             .description(self.policy_log_error_buf[0..self.policy_log_error_len])
             .variant(.compact)
             .tag("access_policy_log_error")
             .show(ctx, @src());
+        if (retry and edit == null) edit = .refresh_policy_log;
     } else if (has_session and self.policy_log_loaded and self.policy_log_len == 0) {
         _ = try EmptyState.new("No policy audit events recorded for this session")
             .variant(.compact)

@@ -512,7 +512,7 @@ pub const ProfilerView = struct {
             switch (view.tab) {
                 .tools => try view.draw_table(ctx, sizes, .tools),
                 .runs => try view.draw_table(ctx, sizes, .runs),
-                .audit => try view.draw_audit(ctx, sizes, narrow),
+                .audit => try view.draw_audit(ctx, sizes, size.width),
             }
         }
         if (view.tab == .audit) return;
@@ -770,7 +770,8 @@ pub const ProfilerView = struct {
             },
             .none, .pan => {},
         }
-        if (view.drag == .none and ctx.pointer_in(area)) {
+        const strip_target = ctx.target_of(canvas.id) orelse return;
+        if (view.drag == .none and ctx.hovered(strip_target)) {
             const at = ctx.pointer_tracked(area);
             const turn = view.turn_at(area, at.x) orelse return;
             try view.draw_tip(ctx, at, .{ .zone = .{
@@ -822,7 +823,8 @@ pub const ProfilerView = struct {
             nav.end(ctx);
             view.nav = nav_id;
             const area = ctx.box_of(nav_id) orelse return;
-            if (view.drag != .none or !ctx.pointer_in(area)) return;
+            const target = ctx.target_of(nav_id) orelse return;
+            if (view.drag != .none or !ctx.hovered(target)) return;
             const at = ctx.pointer_tracked(area);
             try view.draw_tip(ctx, at, view.zone_at(ctx, at));
         }
@@ -1391,12 +1393,19 @@ pub const ProfilerView = struct {
 
     /// Per run, all runs first: the tokens, the cache hit, the context from first to last, its
     /// mean growth and the cache breaks. Under the table, each break with its cause.
+    /// The width that shows every column of `AUDIT`, with room for the name of a run.
+    fn cells_width(ctx: *const Context) f32 {
+        var width = ctx.metrics.control_width(.medium);
+        for (AUDIT) |column| width += ctx.metrics.px(column.width, column.width / 8);
+        return width;
+    }
     fn draw_audit(
         view: *ProfilerView,
         ctx: *Context,
         sizes: Sizes,
-        narrow: bool,
+        width: f32,
     ) Error!void {
+        const narrow = width < cells_width(ctx);
         const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("profiler_audit_body").w(.grow).h(.grow).min_w(0));
         defer box.end(ctx);

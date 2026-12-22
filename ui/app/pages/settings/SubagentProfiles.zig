@@ -85,6 +85,8 @@ filter_owner: u64 = 0,
 filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
 filter_len: u32 = 0,
 renaming: bool = false,
+/// The press that ended the rename is on the Rename button: its click does not open it again.
+rename_press: bool = false,
 deleting: bool = false,
 name_bytes: [NAME_BYTES_MAX]u8 = undefined,
 name_len: u32 = 0,
@@ -351,7 +353,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         .tag = "subagent_profile_rename",
         .variant = .secondary,
     })) {
-        profiles.renaming = !profiles.renaming;
+        profiles.renaming = !profiles.renaming and !profiles.rename_press;
         profiles.deleting = false;
         if (profiles.renaming) {
             const current = config.profiles.items[selected].name;
@@ -361,6 +363,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         }
         ctx.refresh(@src());
     }
+    profiles.rename_press = profiles.rename_press and rename_held(ctx);
     if (config.profiles.items.len > 1) {
         var pill_buf: [PILL_BYTES_MAX]u8 = undefined;
         var ask_buf: [PILL_BYTES_MAX + 32]u8 = undefined;
@@ -392,6 +395,10 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     }
 }
 
+fn rename_held(ctx: *const Context) bool {
+    const button = ctx.find_tag("subagent_profile_rename") orelse return false;
+    return ctx.capture == button;
+}
 fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const config = &profiles.config;
     const selected = @backingInt(profiles.selected);
@@ -418,6 +425,7 @@ fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         .cancel => {},
     }
     profiles.renaming = false;
+    profiles.rename_press = rename_held(ctx);
     ctx.refresh(@src());
 }
 

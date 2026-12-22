@@ -91,6 +91,8 @@ pub fn show(
     field.look.tag = options.input_tag;
     field.look.accessible_label = options.label;
     field.look.placeholder = options.label;
+    // The bar opens with the focus in the field.
+    field.look.placeholder_focused = true;
     field.look.focus = options.focus;
     field.look.tab_index = options.tab_index;
     const input = try field.show(ctx, input_src);

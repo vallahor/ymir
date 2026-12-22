@@ -78,6 +78,13 @@ pub const Result = struct {
     /// An action of a row. The list stays open.
     action: ?struct { item: u32, index: u8 } = null,
     closed: ?Popover.CloseCause = null,
+    /// The Retry button of a failed state. The list stays open.
+    retry: bool = false,
+};
+const Cursor = struct {
+    at: ?u32 = null,
+    /// The last frame had items.
+    listed: bool = false,
 };
 
 /// Draws the list while `open`. Call it also when closed: it then gives the focus back to
@@ -112,12 +119,14 @@ pub fn show(
         .height(height)
         .begin(ctx, src, anchor, open);
     const card_id = card.card orelse return .{ .closed = card.closed };
-    const cursor = try ctx.state(?u32, id_file.make(card_id, @src(), .none), 0, null);
-    if (card.opened) cursor.* = first_cursor(items);
+    const cursor = try ctx.state(Cursor, id_file.make(card_id, @src(), .none), 0, .{});
+    // The items can come after the list opened, and they can go away while it is open.
+    if (card.opened or !cursor.listed) cursor.at = first_cursor(items);
+    cursor.listed = items.len > 0;
     var result: Result = if (items.len == 0)
         try draw_state(ctx, options.state)
     else
-        try draw_items(ctx, items, cursor, rows_shown, row_height);
+        try draw_items(ctx, items, &cursor.at, rows_shown, row_height);
     if (result.picked != null) {
         open.* = false;
         ctx.refresh(src);
@@ -141,7 +150,9 @@ fn draw_state(ctx: *Context, state: State) Error!Result {
     switch (state) {
         .loading => |text| try LoadingRow.show(ctx, @src(), text, .{}),
         .empty => |text| _ = try EmptyState.new(text).variant(.compact).show(ctx, @src()),
-        .failed => |text| _ = try EmptyState.failure(text).variant(.compact).show(ctx, @src()),
+        .failed => |text| return .{
+            .retry = try EmptyState.failure(text).variant(.compact).show(ctx, @src()),
+        },
     }
     return .{};
 }

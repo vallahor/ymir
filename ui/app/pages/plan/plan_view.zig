@@ -685,21 +685,30 @@ pub fn progress(p: Plan, step_filter: u32, subagent: []const u8) Progress {
 
 /// Reference: src/gui/app_plan_progress.odin:8.
 pub fn progress_text(gpa: Allocator, maybe_plan: ?Plan) Error![]u8 {
-    const p = maybe_plan orelse return gpa.dupe(u8, "Progress unknown");
+    var buffer: [HEAD_BYTES_MAX]u8 = undefined;
+    return gpa.dupe(u8, progress_print(&buffer, maybe_plan));
+}
+
+/// A line of the plan header: the counts fit, a longer title is shown without its number.
+const HEAD_BYTES_MAX = 512;
+
+fn progress_print(buffer: *[HEAD_BYTES_MAX]u8, maybe_plan: ?Plan) []const u8 {
+    const p = maybe_plan orelse return "Progress unknown";
     const v = progress(p, 0, "");
     const prefix: []const u8 = switch (v.state) {
         .unknown => "Unknown · ",
         .replaced => "Replaced · ",
         .incomplete, .complete => "",
     };
-    return gpa.print(
+    return std.mem.print(
+        buffer,
         "{s}Done {d} · Skipped {d} · Blocked {d} · Remaining {d} · " ++
             "Review pending {d} · Review failed {d}",
         .{
             prefix,      v.completed,      v.skipped,       v.blocked,
             v.remaining, v.review_pending, v.review_failed,
         },
-    );
+    ) catch unreachable;
 }
 
 /// Reference: src/gui/app_plan_progress.odin:50.
@@ -1105,8 +1114,8 @@ pub fn draw(
     };
 
     var action: DrawAction = .none;
-    const prog = try progress_text(gpa, plan);
-    defer gpa.free(prog);
+    var progress_bytes: [HEAD_BYTES_MAX]u8 = undefined;
+    const prog = progress_print(&progress_bytes, plan);
 
     // Header bar: "P3 · Title", "open · Done ...", Copy, Export.
     const header_id = try ctx.make_id(@src(), .none);
@@ -1114,10 +1123,12 @@ pub fn draw(
     const header = try header_tree.begin_free(ctx, div().with_id(header_id).tag("plan_header")
         .w(.grow).p(.md).gap(.sm).items_center());
     {
-        const title = try gpa.print("P{d} · {s}", .{ plan.id, plan.title });
-        defer gpa.free(title);
-        const state = try gpa.print("{s} · {s}", .{ plan_state_text(plan.state), prog });
-        defer gpa.free(state);
+        var title_bytes: [HEAD_BYTES_MAX]u8 = undefined;
+        const title = std.mem.print(&title_bytes, "P{d} · {s}", .{ plan.id, plan.title }) catch
+            plan.title;
+        var state_bytes: [HEAD_BYTES_MAX]u8 = undefined;
+        const state_name = plan_state_text(plan.state);
+        const state = std.mem.print(&state_bytes, "{s} · {s}", .{ state_name, prog }) catch prog;
         var title_tree = elements.open(ctx);
         const column = try title_tree.begin_free(ctx, div().at(@src()).flex_col()
             .flex_1().min_w(0).gap(.xs));

@@ -626,15 +626,14 @@ fn draw_member_row(
     const status_tone = member_status_tone(state);
     const failed = state == .failed or state == .died;
 
-    var tree = elements.open(ctx);
-    defer tree.close();
-    var member_box = try tree.begin(ctx, div().at(@src()).key(tabs.view_keys[member_idx])
-        .tag(row_tag).flex_col().w(.grow));
-    defer member_box.end(ctx);
     const row = try kit.ListRow.begin(ctx, @src(), .{
+        .key = .{ .number = tabs.view_keys[member_idx] },
+        .tag = row_tag,
         .lead = .{ .icon = .{ .icon = role_icon, .color = icon_color } },
         .title = display_title,
         .detail = model_text,
+        .note = detail,
+        .note_color = if (failed) .danger else .muted,
     });
     var trailing = elements.open(ctx);
     try trailing.lower(ctx, kit.Badge.new(state.caption(), status_tone).key(1));
@@ -643,16 +642,7 @@ fn draw_member_row(
             .whitespace_nowrap());
     }
     trailing.close();
-    const clicked = try kit.ListRow.end(ctx, row);
-    if (detail.len > 0) {
-        const line = try member_box.begin(ctx, div().w(.grow).px(.md));
-        defer line.end(ctx);
-        try kit.CutLabel.show(ctx, @src(), detail, .{
-            .role = .small,
-            .color = if (failed) .danger else .muted,
-        });
-    }
-    return clicked;
+    return kit.ListRow.end(ctx, row);
 }
 
 fn member_display_title(

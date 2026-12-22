@@ -108,7 +108,11 @@ pub fn progress_bar(
 /// A mark that floats over the track, so it does not move the fill. A space before it takes
 /// `at` of the track without the mark, so it stays inside the track at every width.
 fn tick_mark(ctx: *Context, at: f32, track: Track) Error!void {
-    const mark = ctx.metrics.px(2, 1);
+    // On a thin track a wide mark hides the end of the fill beside it.
+    const mark: f32 = switch (track) {
+        .thin => @floatFromInt(ctx.metrics.border(.hairline)),
+        .medium => ctx.metrics.px(2, 1),
+    };
     const height: element.Sizing = .{ .fixed = track.height(&ctx.metrics) };
     var declaration = element.box_declaration(ctx, .{
         .width = .{ .percent = 1 },

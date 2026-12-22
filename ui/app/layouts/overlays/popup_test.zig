@@ -1968,15 +1968,15 @@ test "status More: a loaded skill has a Remove button when the server serves ski
     const ctx = screen.ctx;
     const row = ctx.box_of(ctx.find_tag("skill_selected").?).?;
     const button = ctx.box_of(ctx.find_tag("skill_remove").?).?;
-    // A 20 px outlined button, 8 px before the row's right end and centered in it.
-    try testing.expectEqual(20, button.height);
+    // A compact outlined button, 8 px before the row's right end and centered in it.
+    try testing.expectEqual(ctx.metrics.control_height(.compact), button.height);
     try testing.expectEqual(row.x + row.width - 8, button.x + button.width);
-    try testing.expectEqual(row.y + 4, button.y);
+    try testing.expectEqual(row.y + (row.height - button.height) / 2, button.y);
     const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     var outlined = false;
     for (frame.commands) |cmd| {
         if (cmd.kind != .border or !std.meta.eql(cmd.box, button)) continue;
-        try testing.expectEqual(ctx.metrics.radius(.inner), cmd.kind.border.radius);
+        try testing.expectEqual(ctx.metrics.radius(.round), cmd.kind.border.radius);
         outlined = true;
     }
     try testing.expect(outlined);
@@ -2100,7 +2100,15 @@ test "status More: bare Tab cycles through panes without stopping on the ellipsi
     try more_screen(&screen, pixels, &MORE_COMMANDS);
     defer screen.deinit();
     try testing.expect(screen.ctx.find_tag("status_more") != null);
-    for ([_]app_file.Pane{ .sidebar, .timeline, .composer }) |pane| {
+    // The controls of the prompt footer come first (CHAT-05).
+    for (0..8) |_| {
+        try screen.t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+        if (screen.app.focus != .composer) break;
+    } else return error.FooterKeepsTab;
+    try testing.expectEqual(app_file.Pane.sidebar, screen.app.focus);
+    for ([_]app_file.Pane{ .timeline, .composer }) |pane| {
         try screen.t.press_key(.tab, .{});
         try screen.settle();
         try testing.expectEqual(pane, screen.app.focus);

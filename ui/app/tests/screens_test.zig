@@ -1037,12 +1037,12 @@ fn expect_empty_panel_ink(
         .text => |ink| {
             if (!track.contains(command.box.center())) continue;
             try testing.expectEqualStrings("Send a prompt to start", frame.bytes(ink.text));
-            try testing.expectEqual(theme.rgba(.muted), ink.color);
+            try testing.expectEqual(theme.rgba(.strong), ink.color);
             const indent = (track.width - command.box.width) / 2;
             try testing.expect(indent > 0);
             try testing.expectApproxEqAbs(track.x + indent, command.box.x, 0.5);
-            const text_inset = (frame.metrics.line - command.box.height) / 2;
-            try testing.expectEqual(track.y + 40 + text_inset, command.box.y);
+            const top = track.y + 40 + frame.metrics.gap(.md);
+            try testing.expectEqual(top, command.box.y);
             hints += 1;
         },
         .rectangle => |fill| {
