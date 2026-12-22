@@ -446,10 +446,11 @@ test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
 test "oneshot: past --max-cost the run cancels each live subagent of its session" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    // Each model call starts a subagent via codemode and costs US$ 0.6. A subagent's model calls
-    // get the same stream, so a subagent never ends by itself: only a cancel ends it.
+    // Each model call starts a workflow of one subagent via codemode and costs US$ 0.6. A
+    // subagent's model calls get the same stream, so a subagent never ends by itself: only a
+    // cancel ends it. The wait gives the workflow the time to start its subagent.
     const call =
-        \\{\"code\":\"subagent.code{task='wait',name='w',accept={'a cancel'},query_skip='a test'}\"}
+        \\{\"code\":\"workflow.start{code=[[local c=subagent.code{task='wait',name='w',query_skip='a test'} return wait{runs={c.run}}]]} wait{mail=true,seconds=3}\"}
     ;
     const head = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",";
     var replay: Replay = .{};

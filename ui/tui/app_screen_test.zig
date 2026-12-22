@@ -3720,8 +3720,9 @@ test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.c
     try rig.quit();
 }
 
-/// The popup row of `/na`: the one built-in that matches, chosen.
-const SLASH_NAME_GRID = "> /name       Rename the session: /name <title>\n";
+/// The first popup row of `/na`, chosen. The fuzzy match also lists `/thinking-display`, the
+/// longest name shown, and it sets the width of the name column.
+const SLASH_NAME_GRID = "> /name              Rename the session: /name <title>\n";
 /// The popup row of `/relo`: the server command only; the TUI has no `/reload`.
 const SLASH_RELOAD_GRID = "> /reload_settings  read settings and skills again\n";
 const SLASH_SESSION_NOTICE = "Session s_req · 0 turns · 85000 context tokens · $0.13";

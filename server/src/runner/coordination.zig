@@ -20325,14 +20325,12 @@ const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
         .want = "1 yw_a done 0.5 Plan seven",
     },
     .{
-        .code =
-            "local r=db{from=\"runs\"}:where{[\"plan.title\"]={like=\"Plan%\"}}:select{\"id\"}; " ++
+        .code = "local r=db{from=\"runs\"}:where{[\"plan.title\"]={like=\"Plan%\"}}:select{\"id\"}; " ++
             "text(#r.rows .. \" \" .. r.rows[1].id)",
         .want = "1 yw_a",
     },
     .{
-        .code =
-            "local r=db{from=\"runs\"}:where{parent=\"yw_a\"}:select{\"id\",\"parent.name\"}; " ++
+        .code = "local r=db{from=\"runs\"}:where{parent=\"yw_a\"}:select{\"id\",\"parent.name\"}; " ++
             "text(r.rows[1][\"parent.name\"])",
         .want = "p7-sup",
     },
@@ -20347,8 +20345,7 @@ const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
         .want = "done 1 running",
     },
     .{
-        .code =
-            "local r=db{from=\"steps\"}:where{plan=7, state={[\"in\"]={\"done\",\"blocked\"}}}; " ++
+        .code = "local r=db{from=\"steps\"}:where{plan=7, state={[\"in\"]={\"done\",\"blocked\"}}}; " ++
             "text(fmt(\"%d %s %s\", #r.rows, r.rows[1].state, r.rows[1].who))",
         .want = "1 done yw_a",
     },
@@ -20364,8 +20361,7 @@ const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
         .want = "assistant 3 read 1",
     },
     .{
-        .code =
-            "local r=db{from=\"runs\"}:limit(1):select{\"id\"}; text(tostring(r.more) .. \" \" " ++
+        .code = "local r=db{from=\"runs\"}:limit(1):select{\"id\"}; text(tostring(r.more) .. \" \" " ++
             ".. #r.rows)",
         .want = "true 1",
     },
@@ -20776,8 +20772,7 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .want = "0",
     },
     .{
-        .code =
-            "text(db{from=\"steps\"}:where{plan=9, who=\"yw_x\"}:select{\"plan\",\"who.task\"}" ++
+        .code = "text(db{from=\"steps\"}:where{plan=9, who=\"yw_x\"}:select{\"plan\",\"who.task\"}" ++
             ".rows[1][\"who.task\"] or \"hidden\")",
         .want = "hidden",
     },
@@ -20910,8 +20905,7 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .want = "1 nil",
     },
     .{
-        .code =
-            "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_a\"}:select{\"run\",\"at\"}; " ++
+        .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_a\"}:select{\"run\",\"at\"}; " ++
             "text(tostring(r.rows[1].at ~= nil))",
         .want = "true",
     },
