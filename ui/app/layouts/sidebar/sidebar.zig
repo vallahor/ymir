@@ -14,6 +14,7 @@ const ask_file = @import("../../pages/chat/ask/ask.zig");
 const markdown = titan.markdown;
 const subagents = @import("../../pages/chat/subagents/subagent_tabs.zig");
 const subagent_activity = @import("../../pages/chat/subagents/subagent_activity.zig");
+const Anchors = @import("Anchors.zig");
 const sidebar_card = @import("sidebar_card.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 
@@ -619,7 +620,9 @@ pub const Side = struct {
     subagent_page_count: u32 = 0,
     pending: ?subagents.RunId = null,
     wheeled: bool = false,
-    revealed: u32 = 0,
+    /// The session that the last frame selected: an update can move its index.
+    revealed: Anchors.Key = .none,
+    anchors: Anchors = .{},
     forest_cache: SubagentForestCache = .{},
     hover_card: HoverCard = .{},
     /// Hover/click popover for multi-issue/PR/subagent association chips.
@@ -3265,6 +3268,50 @@ const RowClip = extern struct {
     const CLIP_NONE = std.math.floatMax(f32);
 };
 
+/// The identity of a line; `none` for a line that names no session and no group.
+fn anchor_key(app: *const App, item: Item) Anchors.Key {
+    return switch (item.line) {
+        .session => |session| .of(.session, app.session_id(session.index)),
+        .project => |head| .of(.project, app.side.projects[head.project].cwd.get()),
+        .loose => .of(.loose, ""),
+        else => .none,
+    };
+}
+
+/// Lines came, went or moved since the last frame: scroll so that the lines in view stay where
+/// they were. The top of the list stays the top, and a place that the app set since is kept.
+fn keep_place(app: *App, sizes: Sizes, pixels: bool) void {
+    const side = &app.side;
+    const anchors = &side.anchors;
+    const items = side.lines();
+    if (anchors.count == 0 or (anchors.first == 0 and anchors.first_px == 0)) return;
+    if (side.first != anchors.first or side.first_px != anchors.first_px) return;
+    for (anchors.keys[0..anchors.count], anchors.rows[0..anchors.count]) |key, row| {
+        if (row >= items.len or anchor_key(app, items[row]) != key) break;
+    } else return;
+    var found: [Anchors.COUNT_MAX]?Anchors.Found = @splat(null);
+    var last: Anchors.Key = .none;
+    var last_slot: ?usize = null;
+    for (items, 0..) |item, row| {
+        const key = anchor_key(app, item);
+        if (key == .none) continue;
+        if (last_slot) |slot| found[slot].?.after = key;
+        last_slot = anchors.slot_of(key);
+        if (last_slot) |slot| found[slot] = .{ .row = @intCast(row), .before = last };
+        last = key;
+    }
+    const slot = anchors.kept(&found) orelse return;
+    var row = found[slot].?.row;
+    var above = anchors.tops[slot];
+    while (above > 0 and row > 0) {
+        row -= 1;
+        above -= line_height(sizes, items[row]);
+    }
+    if (!pixels and above < 0) row += 1;
+    side.first = row;
+    side.first_px = if (pixels) @max(0, -above) else 0;
+}
+
 /// The first line in view and its pixels above the list: the wheel over the list moves it (by
 /// pixels in a window, by lines in a terminal), and the cursor's row stays in view until the
 /// wheel moves the list.
@@ -3278,8 +3325,13 @@ fn scroll_first(
     const side = &app.side;
     const items = side.lines();
     const pixels = ctx.metrics.unit == .pixel;
-    if (side.revealed != app.selected) side.wheeled = false;
-    side.revealed = app.selected;
+    const selected: Anchors.Key = if (app.selected < app.sessions.items.len)
+        .of(.session, app.session_id(app.selected))
+    else
+        .none;
+    if (side.revealed != .none and side.revealed != selected) side.wheeled = false;
+    side.revealed = selected;
+    keep_place(app, sizes, pixels);
     var lines: i64 = 0;
     var delta: f32 = 0;
     if (ctx.target_of(id)) |target| {
@@ -3368,9 +3420,22 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
     const list = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag("sessions")
         .flex_col().w(.grow).h(.{ .fixed = frame.height }).overflow_hidden()
         .child_offset(0, y - card_lead));
+    const anchors = &app.side.anchors;
+    anchors.* = .{ .first = first, .first_px = top.px };
     var card: ?elements.Tree = null;
     for (items[first..], first..) |item, at| {
         if (y >= frame.height) break;
+        const key = if (anchors.count < Anchors.COUNT_MAX) anchor_key(app, item) else .none;
+        if (key != .none) {
+            if (anchors.count == 0) {
+                var before = at;
+                while (before > 0 and anchors.before == .none) {
+                    before -= 1;
+                    anchors.before = anchor_key(app, items[before]);
+                }
+            }
+            anchors.add(key, @intCast(at), y);
+        }
         const height = line_height(sizes, item);
         const clip: RowClip = .of(y, height, frame.height);
         y += height;
@@ -5805,6 +5870,7 @@ test "sidebar: an RFC 3339 time in UTC to seconds, another form to null" {
 
 test {
     _ = @import("sidebar_child_test.zig");
+    _ = Anchors;
 }
 
 // reference: src/gui/app_sidebar.odin:191 (age_short)
