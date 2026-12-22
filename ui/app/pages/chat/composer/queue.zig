@@ -755,8 +755,7 @@ pub const Queue = struct {
         var tree = elements.open(ctx);
         defer tree.close();
         var row = try tree.begin(ctx, div().with_id(row_id).w(.grow)
-            // The inset of the timeline column, so a sent prompt keeps the right edge.
-            .h(.{ .fixed = bubble_h }).pr(.xl).justify_end());
+            .h(.{ .fixed = bubble_h }).justify_end());
         const box_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 4 * ROWS_MAX });
         const box = try row.begin(ctx, div().with_id(box_id).tag("queue_bubble").flex_col()
             .max_w(max_w).h(.{ .fixed = bubble_h }).border(.thin)
@@ -868,13 +867,14 @@ pub const Queue = struct {
             count += 1;
         }
         if (count == 0) return 0;
+        const room = @max(0, q.width - ctx.metrics.gap(.xl));
         const height = try pipeline.draw_row(
             thumbs.gpa,
             ctx,
             scope,
             srcs[0..count],
             false,
-            q.width,
+            room,
             QUEUE_THUMB_H,
         );
         if (!emit) return height;
@@ -889,7 +889,7 @@ pub const Queue = struct {
             scope,
             srcs[0..count],
             true,
-            q.width,
+            room,
             QUEUE_THUMB_H,
         );
         thumbs_box.end(ctx);
@@ -988,8 +988,9 @@ pub const Queue = struct {
         const clip_box = try clip_tree.begin_free(ctx, div().with_id(clip_id).w(.grow)
             .h(.{ .fixed = view_h }).overflow_hidden().child_offset(0, -q.box_scroll));
         var content_tree = elements.open(ctx);
+        // The inset of the timeline column, so a sent and a queued prompt share the right edge.
         const content = try content_tree.begin_free(ctx, div().at(@src()).flex_col().w(.grow)
-            .h(.{ .fixed = content_h }));
+            .h(.{ .fixed = content_h }).pr(.xl));
         try Gap.put_h(ctx, @src(), 8 * scale);
         var action: ?Action = null;
         var y_pos: f32 = 8 * scale;
@@ -1013,7 +1014,7 @@ pub const Queue = struct {
                     _ = try timeline_layout.draw_image_chips(
                         ctx,
                         srcs[0..chip_count],
-                        @max(0, q.width),
+                        @max(0, q.width - ctx.metrics.gap(.xl)),
                     );
                 }
                 chips.end(ctx);
