@@ -30,7 +30,7 @@ pub const Item = enum(u8) {
         return switch (item) {
             .sidebar => "Explorer",
             .chat => "Chat",
-            .views => "Diff",
+            .views => "Git",
             .files => "Files",
             .file => "File",
             .plan => "Plan",

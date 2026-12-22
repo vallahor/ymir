@@ -135,6 +135,8 @@ pub const Panels = struct {
     narrow: std.EnumArray(Side, bool) = .initFill(false),
     /// Shown anyway: toggled on while the width hides it; cleared once it fits.
     forced: std.EnumArray(Side, bool) = .initFill(false),
+    /// The side that the user showed last: it stays when the width cannot hold both.
+    latest: Side = .right,
 
     grab_width: f32 = 0,
     /// The right pane is expanded over the chat area (not persisted across restarts).
@@ -186,7 +188,8 @@ pub const Panels = struct {
 
     /// Sets the sides the frame's `width` is too narrow for: the right pane goes when the
     /// center would get less than `center_narrow` beside it and the narrowest sidebar, the
-    /// sidebar when the center would beside it alone.
+    /// sidebar when the center would beside it alone. Two sides that the width cannot hold
+    /// together do not share it: the side that the user showed last stays.
     pub fn fit(panels: *Panels, sizes: Sizes, width: f32) void {
         const left_room = sizes.sidebar_min + sizes.center_narrow + 4 * sizes.gap;
         panels.narrow.set(.left, !panels.hidden.get(.left) and width < left_room);
@@ -195,6 +198,12 @@ pub const Panels = struct {
         panels.narrow.set(.right, !panels.hidden.get(.right) and width < right_room);
         for (std.enums.values(Side)) |each| {
             if (!panels.narrow.get(each)) panels.forced.set(each, false);
+        }
+        const both = sizes.sidebar_min + sizes.center_keep + sizes.right_min + 5 * sizes.gap;
+        if (width < both and panels.drawn(.left) and panels.drawn(.right)) {
+            const yields: Side = if (panels.latest == .left) .right else .left;
+            panels.narrow.set(yields, true);
+            panels.forced.set(yields, false);
         }
     }
 
@@ -219,6 +228,7 @@ pub const Panels = struct {
             panels.hidden.set(side, !panels.hidden.get(side));
             panels.forced.set(side, !panels.hidden.get(side));
         }
+        if (!before) panels.latest = side;
         assert(panels.shown(side) != before);
     }
 
@@ -227,6 +237,7 @@ pub const Panels = struct {
         const changed = panels.hidden.get(.right);
         if (changed) panels.hidden.set(.right, false);
         panels.forced.set(.right, true);
+        panels.latest = .right;
         return changed;
     }
 
@@ -262,9 +273,9 @@ pub const Widths = struct {
     right: f32 = 0,
 };
 
-/// The cards' widths in a frame of `width`: the sidebar gives way so that the center keeps
-/// `center_min` and `center_keep` beside the right pane; the right pane is at least
-/// `right_min` wide and leaves the center `center_keep`.
+/// The cards' widths in a frame of `width`: a side that shows is at least `sidebar_min` or
+/// `right_min` wide, and it gives way above that so that the center keeps `center_min`. When
+/// the center would get less than `center_keep` beside a side, that side takes its place.
 pub fn widths(sizes: Sizes, panels: *const Panels, width: f32) Widths {
     const gap = sizes.gap;
     const area = @max(0, width - 2 * gap);
@@ -274,14 +285,22 @@ pub fn widths(sizes: Sizes, panels: *const Panels, width: f32) Widths {
     var body_width = area;
     if (panels.drawn(.left)) {
         const keep = sizes.center_keep + if (show_right) sizes.right_min else 0;
-        const side_max = @max(0, @min(width - sizes.center_min, area - 2 * gap - keep));
-        const side_min = @min(sizes.sidebar_min, side_max);
-        result.sidebar = std.math.clamp(sizes.sidebar, side_min, side_max);
+        const side_max = @max(
+            sizes.sidebar_min,
+            @min(width - sizes.center_min, area - 2 * gap - keep),
+        );
+        result.sidebar = std.math.clamp(sizes.sidebar, sizes.sidebar_min, side_max);
+        if (!show_right and area - result.sidebar - gap < sizes.center_keep) {
+            result.sidebar = area;
+        }
         body_x += result.sidebar + gap;
         body_width = @max(0, body_width - result.sidebar - gap);
     }
     result.center = body_width;
-    if (show_right) {
+    if (show_right and body_width < sizes.center_keep + sizes.right_min + gap) {
+        result.right = body_width;
+        result.center = 0;
+    } else if (show_right) {
         const right_edge = body_x + body_width;
         const wanted = @max(sizes.right, sizes.right_min);
         const low = body_x + sizes.center_keep;
@@ -866,6 +885,17 @@ pub fn tiles_text(stats: *const DebugStats, buf: []u8) []const u8 {
     ) catch buf[0..0];
 }
 
+/// Outlines `pane` while the keyboard has it: a pane has no widget that shows the focus.
+pub fn draw_focus_ring(ctx: *Context, pane: titan.Id) Error!void {
+    const box = ctx.box_of(pane) orelse return;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag("pane_focus").anchored().pointer_passthrough()
+        .left(box.x).top(box.y).w(.{ .fixed = box.width }).h(.{ .fixed = box.height })
+        .border(if (ctx.metrics.unit == .pixel) .thin else .none).border_color(.border_focus)
+        .overlay_border().rounded(.card));
+}
+
 /// Draws the F1 debug overlay with tile-cache stats and frame-reason breakdown.
 pub fn draw_debug(ctx: *Context, stats: *const DebugStats) Error!void {
     var fbuf: [256]u8 = undefined;
@@ -932,10 +962,27 @@ test "frame layout: the cards' widths at 1400 and at 820 pixels" {
     try std.testing.expectEqual(1400 - 4 * 2 - 256 - 540, wide.center);
     panels.fit(sizes, 820);
     const narrow = widths(sizes, &panels, 820);
-    // The sidebar gives way to keep the center 640 wide.
-    try std.testing.expectEqual(820 - 640, narrow.sidebar);
+    // The sidebar gives way for the center, and stops at its least width.
+    try std.testing.expectEqual(208, narrow.sidebar);
     try std.testing.expectEqual(0, narrow.right);
-    try std.testing.expectEqual(820 - 3 * 2 - 180, narrow.center);
+    try std.testing.expectEqual(820 - 3 * 2 - 208, narrow.center);
+}
+
+test "frame layout: a side that shows has its least width at every window width" {
+    const sizes = Sizes.PIXELS;
+    for ([_]Side{ .left, .right }) |side| {
+        var width: f32 = 380;
+        while (width <= 1400) : (width += 5) {
+            var panels: Panels = .{};
+            panels.fit(sizes, width);
+            if (!panels.shown(side)) panels.toggle(side);
+            const cards = widths(sizes, &panels, width);
+            const shown = if (side == .left) cards.sidebar else cards.right;
+            const least = if (side == .left) sizes.sidebar_min else sizes.right_min;
+            try std.testing.expect(shown >= least);
+            try std.testing.expect(cards.center == 0 or cards.center >= sizes.center_keep);
+        }
+    }
 }
 
 test "frame layout: the cell sizes keep the sidebar from 100 columns and the right pane from 145" {

@@ -8,8 +8,16 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const Testing = titan.testing.Testing;
 
-const first: client.wire.SubagentInfo = .{ .session = "w_first", .state = "queued" };
-const second: client.wire.SubagentInfo = .{ .session = "w_second", .state = "running" };
+const first: client.wire.SubagentInfo = .{
+    .session = "w_first",
+    .state = "queued",
+    .name = "First task",
+};
+const second: client.wire.SubagentInfo = .{
+    .session = "w_second",
+    .state = "running",
+    .name = "Second task",
+};
 
 const Screen = struct {
     app: App,
@@ -66,7 +74,7 @@ test "subagent breadcrumb: pick the second subagent and return to Main without m
     defer arena.deinit();
     const update = try std.json.parseFromSliceLeaky(client.wire.Event, arena.allocator(),
         \\{"session":"root","seq":2,"type":"subagent.updated",
-        \\ "data":{"session":"w_second","state":"running"}}
+        \\ "data":{"session":"w_second","state":"running","name":"Second task"}}
     , .{});
     const change = try link.apply(&s.app, arena.allocator(), .{ .event = update });
     try testing.expectEqual(.applied, change);
@@ -86,7 +94,7 @@ test "subagent breadcrumb: pick the second subagent and return to Main without m
     try s.click("crumb_pick_w_second");
     const active = s.app.active_subagent_tab() orelse return error.NoSubagentTab;
     try testing.expectEqualStrings(second.session, s.app.subagent_tab_id(active));
-    try s.expect_text("\"w_second\" tag=crumb_owner");
+    try s.expect_text("\"Second task\" tag=crumb_owner");
     // The active subagent tab is a notebook tab in tab_active (lesson 170).
     try s.expect_text("color=tab_active radius=round tag=subagent_tab_0");
     try testing.expect(s.ctx.find_tag("subagent_bar_back") != null);
@@ -141,7 +149,7 @@ test "subagent breadcrumb: keyboard traversal opens the menu and selects the hig
     try s.settle();
     const active = s.app.active_subagent_tab() orelse return error.NoSubagentTab;
     try testing.expectEqualStrings(second.session, s.app.subagent_tab_id(active));
-    try s.expect_text("\"w_second\" tag=crumb_owner");
+    try s.expect_text("\"Second task\" tag=crumb_owner");
     // Opening a subagent asks for its read-only view and nothing else.
     try testing.expectEqual(.subagent_read, s.app.take_intent());
 }
@@ -224,7 +232,7 @@ test "subagent breadcrumb: a reordered roster does not give a captured press to 
         first.session,
         s.app.subagent_tab_id(s.app.active_subagent_tab().?),
     );
-    try s.expect_text("\"w_first\" tag=crumb_owner");
+    try s.expect_text("\"First task\" tag=crumb_owner");
 }
 fn inside(rect: titan.metrics.Rect, point: titan.metrics.Point) bool {
     return point.x >= rect.x and point.x < rect.x + rect.width and

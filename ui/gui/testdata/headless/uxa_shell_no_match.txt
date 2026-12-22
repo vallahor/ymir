@@ -1,0 +1,14 @@
+# SHELL-19 (D8): an empty result names the next action.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+p
+wait "Commands"
+type "zzzzqq"
+wait "No matches"
+expect "Type fewer letters"
+key esc
+wait-gone "No matches"
+key cmd+k
+wait "Actions"
+type "zzzzqq"
+wait "No match: type fewer letters"

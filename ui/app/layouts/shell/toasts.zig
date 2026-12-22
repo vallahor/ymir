@@ -77,12 +77,18 @@ pub const UndoKind = enum(u8) {
     unhide_session,
     untrash_session,
     reopen_session,
+    restore_layout,
     info,
     open_storage,
 
     pub fn is_undoable(kind: UndoKind) bool {
         return switch (kind) {
-            .unhide_project, .unhide_session, .untrash_session, .reopen_session => true,
+            .unhide_project,
+            .unhide_session,
+            .untrash_session,
+            .reopen_session,
+            .restore_layout,
+            => true,
             .none, .info, .open_storage => false,
         };
     }
@@ -148,6 +154,8 @@ pub const Action = union(enum) {
     unhide_session: ShortBuf,
     untrash_session: struct { dest: ShortBuf, orig: ShortBuf },
     reopen_session: struct { path: ShortBuf, cwd: ShortBuf },
+    /// The dock tree that a layout command replaced.
+    restore_layout,
 };
 
 pub const Toasts = struct {
@@ -328,6 +336,7 @@ pub const Toasts = struct {
             .unhide_session => .{ .unhide_session = toast.arg },
             .untrash_session => .{ .untrash_session = .{ .dest = toast.arg, .orig = toast.cwd } },
             .reopen_session => .{ .reopen_session = .{ .path = toast.arg, .cwd = toast.cwd } },
+            .restore_layout => .restore_layout,
             .open_storage => .open_storage,
         };
         toasts.remove(index);
