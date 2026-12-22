@@ -9743,10 +9743,10 @@ test "workflow chip: a user's prompt, steer or queued prompt gives the directive
             "\"mode\":\"steer\",\"input\":{\"text\":\"now /workflow:adversarial\"}}}");
         // A subagent's brief, and the text of another session, that quote a chip.
         try runner.handle_line(request ++ "4" ++ params ++
-            "\"mode\":\"steer\",\"input\":{\"text\":\"say \\\"x /workflow:debate\\\"\"}," ++
+            "\"mode\":\"steer\",\"input\":{\"text\":\"say \\\"x /workflow:debate now\\\"\"}," ++
             "\"author\":{\"id\":\"s_b\",\"name\":\"\",\"via\":\"session:s_b\"}}}");
         try runner.handle_line(request ++ "5" ++ params ++
-            "\"mode\":\"queue\",\"input\":{\"text\":\"brief \\\"y /workflow:pipeline\\\"\"}," ++
+            "\"mode\":\"queue\",\"input\":{\"text\":\"brief \\\"y /workflow:pipeline now\\\"\"}," ++
             "\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
         var steps: u32 = 0;
         while (runner.busy() and steps < 10_000) : (steps += 1) {
