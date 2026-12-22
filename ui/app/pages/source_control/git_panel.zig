@@ -290,7 +290,6 @@ pub const Strings = struct {
     pub const refresh = "Refresh";
     pub const history = "History";
     pub const no_commits = "No commits";
-    pub const show_more = "Show more…";
     pub const cherry_pick = "Cherry-pick";
     pub const revert = "Revert";
     pub const reset_soft = "Reset soft";
@@ -1005,12 +1004,15 @@ pub const Panel = struct {
         defer toolbar.end(ctx);
 
         const br = if (panel.branch_len > 0) panel.branch() else if (panel.is_jj) "@" else "HEAD";
-        _ = try titan.Button.draw(ctx, @src(), br, .{
+        if (try titan.Button.draw(ctx, @src(), br, .{
             .tag = "git_branch_chip",
             .icon = .git_branch,
             .variant = .subtle,
             .size = .compact,
-        });
+        })) {
+            panel.set_tab(.branches);
+            ctx.refresh(@src());
+        }
 
         if (panel.ahead > 0 or panel.behind > 0) {
             var ab_buf: [32]u8 = undefined;
@@ -2144,10 +2146,14 @@ pub const Panel = struct {
         }
 
         if (panel.has_more_commits) {
-            _ = try titan.Button.draw(ctx, @src(), Strings.show_more, .{
+            var more_buf: [64]u8 = undefined;
+            const more = std.mem.print(&more_buf, "Only the newest {d} commits are listed", .{
+                panel.commits.items.len,
+            }) catch unreachable;
+            _ = try titan.label(ctx, @src(), more, .{
                 .tag = "git_commits_more",
-                .variant = .subtle,
-                .size = .compact,
+                .color = .muted,
+                .role = .small,
             });
         }
     }
