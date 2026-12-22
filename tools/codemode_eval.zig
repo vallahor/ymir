@@ -352,10 +352,16 @@ const USAGE =
     \\                             (oss: folder of the clones, default: ~/.cache/ymir-oss; each
     \\                             run resets the clones; a folder with other files is refused)
     \\  --model SPEC               Model spec (default: claude-subscription/claude-sonnet-5-5)
+    \\                             (oss: more than one with commas between them)
     \\  --thinking LEVEL           Thinking effort: low|medium|high|xhigh (default: low)
     \\  --bin PATH                 Path to ymir-server binary (default: ./zig-out/bin/ymir-server)
+    \\  --bin-b PATH               oss: a second server, arm B; for each task and model the arms
+    \\                             run one after the other, and the first arm changes
+    \\  --state DIR                oss: a prepared state folder; each arm uses a copy of it
+    \\                             (DIR-a, DIR-b), not the state of the user (needed by --bin-b)
     \\  --out DIR                  Output dir for logs (default: .ymir/local/runs/codemode-eval)
-    \\  --repeats N                Repeat each replay or edit task N times (1..10, default: 1)
+    \\                             (oss: a run that is in DIR/oss.jsonl does not run again)
+    \\  --repeats N                Repeat each replay, edit or oss task N times (1..10, default: 1)
     \\  --verify-graders           Verify replay and oss graders fail on base commits (no LLM calls)
     \\
 ;
@@ -897,6 +903,8 @@ pub fn main(init: std.process.Init) !u8 {
     var model: []const u8 = "claude-subscription/claude-sonnet-5-5";
     var thinking: []const u8 = "low";
     var bin_path: []const u8 = "./zig-out/bin/ymir-server";
+    var bin_b_path: ?[]const u8 = null;
+    var state_path: ?[]const u8 = null;
     var out_dir: []const u8 = ".ymir/local/runs/codemode-eval";
     var repeats: u32 = 1;
     var verify_graders = false;
@@ -932,6 +940,12 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, a, "--bin") and i + 1 < args.len) {
             i += 1;
             bin_path = args[i];
+        } else if (std.mem.eql(u8, a, "--bin-b") and i + 1 < args.len) {
+            i += 1;
+            bin_b_path = args[i];
+        } else if (std.mem.eql(u8, a, "--state") and i + 1 < args.len) {
+            i += 1;
+            state_path = args[i];
         } else if (std.mem.eql(u8, a, "--out") and i + 1 < args.len) {
             i += 1;
             out_dir = args[i];
@@ -957,6 +971,10 @@ pub fn main(init: std.process.Init) !u8 {
     if (!do_list and !do_stats and suite_arg == null and task_arg == null) {
         try out.writeAll(USAGE);
         return 0;
+    }
+    if (bin_b_path != null and state_path == null) {
+        try err.writeAll("--bin-b needs --state\n");
+        return 2;
     }
 
     if (do_stats) {
@@ -990,13 +1008,19 @@ pub fn main(init: std.process.Init) !u8 {
             .model = model,
             .thinking = thinking,
             .bin_path = bin_path,
+            .bin_b_path = bin_b_path,
+            .state_path = state_path,
+            .environ = init.environ_map,
             .out_dir = out_dir,
             .root = dir_override orelse try arena.print("{s}/.cache/ymir-oss", .{home}),
             .repeats = repeats,
             .verify_graders = verify_graders,
         });
-        try out.print("Summary: {d}/{d} passed\n", .{ tally.passed, tally.ran });
-        return if (tally.passed == tally.ran) 0 else 1;
+        try out.print("Summary: {d}/{d} passed, {d} kept from before, {d} with no answer\n", .{
+            tally.passed, tally.ran, tally.kept, tally.failed,
+        });
+        if (tally.failed > 0) try out.writeAll("Run the same command again to continue.\n");
+        return if (tally.passed == tally.ran and tally.failed == 0) 0 else 1;
     }
     var ran: u32 = 0;
     var passed: u32 = 0;
