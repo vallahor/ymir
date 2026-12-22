@@ -14836,8 +14836,20 @@ test "codemode: grep working set avoids default display truncation, grep:all() d
 
 test "codemode lazy collections: a join, a function and an unused map read complete rows" {
     const TwoSources = struct {
-        const Query = struct { from: []const u8 };
-        const Request = struct { from: []const u8 = "", queries: []const Query = &.{} };
+        const Query = struct {
+            from: []const u8 = "",
+            agg: ?std.json.Value = null,
+            where: ?std.json.Value = null,
+        };
+        const Request = struct {
+            from: []const u8 = "",
+            agg: ?std.json.Value = null,
+            where: ?std.json.Value = null,
+            queries: []const Query = &.{},
+        };
+        const NO_ROWS = "{\"rows\":[],\"count\":0,\"total\":0,\"more\":false}";
+        const REFS_BY_PATH = "{\"rows\":[{\"path\":\"a.zig\",\"places\":1}," ++
+            "{\"path\":\"b.zig\",\"places\":2}],\"count\":2,\"total\":2,\"more\":false}";
         const DEFS = "{\"rows\":[{\"path\":\"a.zig\",\"name\":\"f\",\"line\":1,\"end_line\":5}," ++
             "{\"path\":\"b.zig\",\"name\":\"g\",\"line\":8,\"end_line\":12}]," ++
             "\"count\":2,\"total\":2,\"more\":false}";
@@ -14848,9 +14860,15 @@ test "codemode lazy collections: a join, a function and an unused map read compl
         const CUT_CALLS = "{\"rows\":[{\"path\":\"a.zig\",\"leaf\":\"f\",\"line\":3}]," ++
             "\"count\":1,\"total\":70000,\"more\":true}";
 
-        fn details(from: []const u8) []const u8 {
-            if (std.mem.eql(u8, from, "refs")) return REFS;
-            return if (std.mem.eql(u8, from, "calls")) CUT_CALLS else DEFS;
+        /// The rows of a query. A filter with an empty list of keys has none, as in a real scan.
+        fn details(a: std.mem.Allocator, query: Query) std.mem.Allocator.Error![]const u8 {
+            if (query.where) |where| {
+                const text = try std.json.Stringify.valueAlloc(a, where, .{});
+                if (std.mem.find(u8, text, "\"one_of\":[]") != null) return NO_ROWS;
+            }
+            if (std.mem.eql(u8, query.from, "refs"))
+                return if (query.agg != null) REFS_BY_PATH else REFS;
+            return if (std.mem.eql(u8, query.from, "calls")) CUT_CALLS else DEFS;
         }
 
         fn call(
@@ -14866,14 +14884,18 @@ test "codemode lazy collections: a join, a function and an unused map read compl
             }) catch return .{ .text = "bad request", .details_json = "", .failed = true };
             if (request.queries.len == 0) return .{
                 .text = "summary: rows\n",
-                .details_json = try a.dupe(u8, details(request.from)),
+                .details_json = try a.dupe(u8, try details(a, .{
+                    .from = request.from,
+                    .agg = request.agg,
+                    .where = request.where,
+                })),
             };
             var out: std.ArrayList(u8) = .empty;
             var text: std.ArrayList(u8) = .empty;
             try out.appendSlice(a, "{\"queries\":[");
             for (request.queries, 1..) |query, number| {
                 if (number > 1) try out.append(a, ',');
-                try out.appendSlice(a, details(query.from));
+                try out.appendSlice(a, try details(a, query));
                 try text.appendSlice(a, try a.print("=== q{d} ===\nsummary: rows\n", .{number}));
             }
             try out.appendSlice(a, "]}");
@@ -14887,35 +14909,48 @@ test "codemode lazy collections: a join, a function and an unused map read compl
     var o = r.opts();
     o.coordination = .{ .context = &unused, .call = TwoSources.call };
     const sources =
-        \\local defs = symbols{kind="defs", path="."}
         \\local refs = symbols{kind="refs", path="."}
         \\
     ;
-    // The joined collection is read only by the result, with its two sources still not read.
+    // The joined collection is read only by the result, with its two sources still not read. The
+    // right side is in the shared scan of refs (defs) or has a scan of its own (imports).
     const joins = [_][]const u8{
-        \\local list = refs:inner_join(defs, {on={path="path", enclosing="name"}, prefix="def_"})
-        \\  :where(function(r) return r.line >= r.def_line end):agg("path", {places="count"}, "path")
-        \\return {list=list}
+        \\return {list=refs:inner_join(right, {on="path", prefix="r_"})
+        \\  :agg("path", {places="count"}, "path")}
         ,
-        \\local places = refs:where(function(r) return r.line > 0 end):agg("path", {places="count"})
-        \\return {list=defs:left_join(places, {on="path"}):select{"path", "places"}}
+        \\return {list=refs:inner_join(right, {on={path="path", enclosing="name"}, prefix="r_"})
+        \\  :where(function(r) return r.line >= r.r_line end)
+        \\  :agg("path", {places="count"}, "path")}
         ,
-        \\local by_path = defs:group_by("path")
-        \\local list = refs:extend{class=function(r) return by_path[r.path][1].name end}
-        \\  :agg({"path", "class"}, {places="count"}, "path")
+        \\return {list=refs:where{path={one_of=right:pluck("path")}}
+        \\  :inner_join(right, {on="path", prefix="r_"}):agg("path", {places="count"}, "path")}
+        ,
+        \\local by_path = right:group_by("path")
+        \\local list = refs:extend{class=function(r)
+        \\  local f = by_path[r.path]:where(function(d) return d.line <= r.line end):max_by("line")
+        \\  return f and f.name
+        \\end}:agg({"path", "class"}, {places="count"}, "path")
         \\return {n=list:count(), list=list:select{"path", "places"}}
         ,
     };
-    for (joins) |script| {
-        const code = try testing.allocator.print("{s}{s}", .{ sources, script });
-        defer testing.allocator.free(code);
-        try r.go(code, o);
-        errdefer std.debug.print("{s}\n{s}\n", .{ script, r.result.text });
-        try testing.expect(!r.result.failed);
-        try expect_has(r.result.text, "{path,places}:");
-        try expect_has(r.result.text, "a.zig,1");
-        try expect_has(r.result.text, "b.zig,2");
+    var wrong: u32 = 0;
+    for ([_][]const u8{ "defs", "imports" }) |right| {
+        for (joins) |script| {
+            const code = try testing.allocator.print(
+                "local right = symbols{{kind=\"{s}\", path=\".\"}}\n{s}{s}",
+                .{ right, sources, script },
+            );
+            defer testing.allocator.free(code);
+            try r.go(code, o);
+            const complete = !r.result.failed and
+                std.mem.find(u8, r.result.text, "a.zig,1") != null and
+                std.mem.find(u8, r.result.text, "b.zig,2") != null;
+            if (complete) continue;
+            std.debug.print("WRONG\n{s}\n{s}\n", .{ code, r.result.text });
+            wrong += 1;
+        }
     }
+    try testing.expectEqual(0, wrong);
 
     // A map that nothing reads still runs its function.
     try r.go(sources ++
@@ -14936,6 +14971,42 @@ test "codemode lazy collections: a join, a function and an unused map read compl
         \\return symbols{kind="calls", path="."}:limit(1):where(function(r) return r.leaf == "f" end)
     , o);
     try testing.expect(!r.result.failed);
+}
+
+test "codemode lazy collections: files joined with counts of grep have the count column" {
+    const FileRows = struct {
+        fn call(
+            _: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            return .{ .text = "summary: rows\n", .details_json = try a.dupe(
+                u8,
+                "{\"rows\":[{\"path\":\"a.txt\"},{\"path\":\"b.zig\"},{\"path\":\"deep/one/c.txt\"}]," ++
+                    "\"count\":3,\"total\":3,\"more\":false}",
+            ) };
+        }
+    };
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var unused: u8 = 0;
+    tree.session.codemode.coordination = .{ .context = &unused, .call = FileRows.call };
+    const result = try tree.run(
+        \\local hits = grep{pattern="alpha", icase=true}:agg("path", {n="count"})
+        \\local rows = files{}:where{ext={ne="md"}}:left_join(hits, {on="path"})
+        \\return {list=rows:select{"path", "n"}}
+    );
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    for ([_][]const u8{ "a.txt", "b.zig", "deep/one/c.txt" }, [_]u8{ 2, 1, 1 }) |path, count| {
+        var buffer: [32]u8 = undefined;
+        const by_count = try std.mem.print(&buffer, "{d},{s}", .{ count, path });
+        try expect_has(result.text, by_count);
+    }
 }
 
 test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim, effect barrier, and try" {
