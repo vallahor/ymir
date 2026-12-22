@@ -16,6 +16,7 @@ const model_match = @import("model_match.zig");
 const theme = @import("theme.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
+const ask = client_file.ask;
 const Timeline = client_file.timeline.Timeline;
 const Allocator = std.mem.Allocator;
 const App = @This();
@@ -104,6 +105,11 @@ const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
 pub const OPEN_REQUESTS_MAX = 16;
 /// The options of a select dialog that the TUI keeps; the rest are cut.
 const REQUEST_OPTIONS_MAX = 256;
+/// The first lines of the content a call wants to write that its approval card keeps.
+const REQUEST_CONTENT_LINES_MAX = 6;
+/// The last chat rows that are searched for the call an approval is about.
+const REQUEST_CALL_ROWS_MAX = 64;
+const LONG_ANSWER_NOTICE = "Answer is too long";
 const HOST_CLOSING_NOTICE = "Host is shutting down";
 const LINK_LOST_NOTICE = "Host link lost; reconnecting (try {d} of {d})";
 const LINK_GONE_NOTICE = "Host link lost; no reply after {d} tries";
@@ -131,7 +137,35 @@ const setting_names: std.EnumArray(Setting, []const u8) = .init(.{
 });
 
 /// How a request card takes its answer.
-pub const RequestForm = enum { approval, select, confirm, input, editor };
+pub const RequestForm = enum { approval, select, questions, confirm, input, editor };
+
+/// One row that the choice marks on the card of an `ask_user` question.
+pub const AskRow = union(enum) {
+    option: u32,
+    number,
+    /// The user's own text.
+    other,
+    /// The model decides.
+    decide,
+};
+
+pub fn ask_row_count(q: ask.Question) u32 {
+    return ask_listed(q) + @intFromBool(q.allow_other) + 1;
+}
+
+pub fn ask_row(q: ask.Question, draft: *const ask.Draft, index: u32) AskRow {
+    const listed = ask_listed(q);
+    if (index < listed) return switch (q.kind) {
+        .number => .number,
+        .rank => .{ .option = draft.order[index] },
+        .choice, .confirm, .text => .{ .option = index },
+    };
+    return if (q.allow_other and index == listed) .other else .decide;
+}
+
+fn ask_listed(q: ask.Question) u32 {
+    return if (q.kind == .number) 1 else @intCast(q.options.len);
+}
 
 /// A copy of an open `wire.Request`: its text lives in its own arena until the answer.
 pub const OpenRequest = struct {
@@ -144,11 +178,48 @@ pub const OpenRequest = struct {
     options: []const []const u8,
     default_text: []const u8,
     decisions: std.EnumSet(wire.ApprovalDecision),
+    /// The chat row of the tool call that waits for this answer; "" when it is not known.
+    call: []const u8 = "",
+    /// The first lines of the content that the call writes, and the number of lines after them.
+    content: []const []const u8 = &.{},
+    content_more: u32 = 0,
+    /// The questions of an `ask_user` call, with one draft answer for each.
+    questions: []const ask.Question = &.{},
+    drafts: []ask.Draft = &.{},
+
+    /// The place of question `at` among the questions that show now.
+    pub fn question_place(request: *const OpenRequest, at: u32) struct { number: u32, count: u32 } {
+        var number: u32 = 0;
+        var count: u32 = 0;
+        for (0..request.questions.len) |index| {
+            if (!ask.visible(request.questions, request.drafts, index)) continue;
+            count += 1;
+            if (index <= at) number = count;
+        }
+        return .{ .number = number, .count = count };
+    }
+
+    /// The nearest question that shows before or after `at`.
+    fn question_beside(request: *const OpenRequest, at: u32, side: enum { before, after }) ?u32 {
+        var index = at;
+        for (0..request.questions.len) |_| {
+            switch (side) {
+                .before => if (index == 0) return null else {
+                    index -= 1;
+                },
+                .after => if (index + 1 >= request.questions.len) return null else {
+                    index += 1;
+                },
+            }
+            if (ask.visible(request.questions, request.drafts, index)) return index;
+        }
+        return null;
+    }
 
     pub fn form(request: *const OpenRequest) RequestForm {
         return switch (request.kind) {
             .tool, .command, .file_change => .approval,
-            .select => .select,
+            .select => if (request.questions.len > 0) .questions else .select,
             .confirm => .confirm,
             .input => .input,
             .editor => .editor,
@@ -171,7 +242,7 @@ pub const OpenRequest = struct {
             .approval => @intCast(request.decisions.count()),
             .select => @intCast(request.options.len),
             .confirm => 2,
-            .input, .editor => 0,
+            .questions, .input, .editor => 0,
         };
     }
 };
@@ -261,7 +332,9 @@ requests: [OPEN_REQUESTS_MAX]OpenRequest = undefined,
 request_count: u8 = 0,
 /// The chosen decision, option or yes/no of the oldest open request.
 request_choice: u32 = 0,
-/// The text of an input or editor dialog.
+/// The question that the card of an `ask_user` request shows.
+request_question: u32 = 0,
+/// The text of an input or editor dialog, or of the user's own answer to a question.
 request_editor: Editor = .{},
 /// Waiting on an external browser/provider login flow initiated by `/login`.
 login_pending: bool = false,
@@ -361,7 +434,7 @@ pub fn blocked_kind(app: *const App) ?renderer.BlockedKind {
     if (app.open_request()) |head| {
         return switch (head.form()) {
             .approval => .permission,
-            .select, .confirm, .input, .editor => .question,
+            .select, .questions, .confirm, .input, .editor => .question,
         };
     }
     if (app.login_pending) return .login;
@@ -1241,10 +1314,69 @@ fn push_request(app: *App, request: wire.Request) Error!bool {
         else => "",
     };
     for (request.available_decisions) |decision| entry.decisions.insert(decision);
+    if (request.kind == .select and std.mem.startsWith(u8, request.title, ask.TITLE)) {
+        // A title that is no valid question keeps its text on a plain card.
+        if (try ask.parse(arena, request.title)) |questions| {
+            entry.questions = questions;
+            entry.drafts = try arena.alloc(ask.Draft, questions.len);
+            for (questions, entry.drafts) |q, *draft| draft.* = try ask.draft_init(arena, q);
+        }
+    } else try app.keep_call(&entry);
     app.requests[app.request_count] = entry;
     app.request_count += 1;
     if (app.request_count == 1) app.focus_request();
     return true;
+}
+
+/// Finds the tool call that `entry` asks about and keeps the first lines that it writes.
+fn keep_call(app: *App, entry: *OpenRequest) Error!void {
+    const rows = app.timeline.row_count();
+    for (0..@min(rows, REQUEST_CALL_ROWS_MAX)) |back| {
+        const row = app.timeline.row(rows - 1 - @as(u32, @intCast(back)));
+        if (row.kind != .tool_call or row.subject.len == 0) continue;
+        if (row.state != .pending and row.state != .running) continue;
+        if (!asks_about(entry, row.subject)) continue;
+        const arena = entry.arena.allocator();
+        entry.call = try arena.dupe(u8, row.id);
+        var scratch: std.heap.ArenaAllocator = .init(app.gpa);
+        defer scratch.deinit();
+        const args = std.json.parseFromSliceLeaky(
+            struct { content: []const u8 = "" },
+            scratch.allocator(),
+            row.extra,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The call of another tool: it has no text content to show.
+            else => return,
+        };
+        const content = std.mem.trimEnd(u8, args.content, "\r\n");
+        if (content.len == 0) return;
+        const total = std.mem.countScalar(u8, content, '\n') + 1;
+        const kept = try arena.alloc([]const u8, @min(total, REQUEST_CONTENT_LINES_MAX));
+        var parts = std.mem.splitScalar(u8, content, '\n');
+        for (kept) |*line| {
+            const part = std.mem.trimEnd(u8, parts.next() orelse "", "\r");
+            line.* = try std.mem.replaceOwned(u8, arena, part, "\t", "    ");
+        }
+        entry.content = kept;
+        entry.content_more = @intCast(total - kept.len);
+        return;
+    }
+}
+
+/// An approval names its call in the message; a policy question names it on a title line.
+fn asks_about(entry: *const OpenRequest, subject: []const u8) bool {
+    return switch (entry.kind) {
+        .tool, .command, .file_change => std.mem.eql(u8, entry.message, subject),
+        .select => {
+            const heading = std.mem.find(u8, entry.title, "\n\n") orelse return false;
+            const named = entry.title[heading + 2 ..];
+            if (!std.mem.startsWith(u8, named, subject)) return false;
+            return named.len == subject.len or named[subject.len] == '\n';
+        },
+        .confirm, .input, .editor => false,
+    };
 }
 
 fn remove_request(app: *App, id: []const u8) void {
@@ -1267,6 +1399,7 @@ fn clear_requests(app: *App) void {
 /// Sets the choice and the text of the card for the oldest open request.
 fn focus_request(app: *App) void {
     app.request_choice = 0;
+    app.request_question = 0;
     app.request_editor = .{};
     app.hover = null;
     const head = app.open_request() orelse return;
@@ -1277,10 +1410,184 @@ fn focus_request(app: *App) void {
                 break;
             }
         },
+        .questions => app.focus_question(0),
         .input, .editor => _ = app.request_editor.prefill(head.default_text),
         .approval, .confirm => {},
     }
 }
+
+/// Shows question `index` with its draft answer; the choice marks the row of that answer.
+fn focus_question(app: *App, index: u32) void {
+    const head = app.open_request() orelse return;
+    const q = head.questions[index];
+    const draft = &head.drafts[index];
+    app.request_question = index;
+    app.request_editor = .{};
+    _ = app.request_editor.prefill(draft.text());
+    app.hover = null;
+    app.request_choice = 0;
+    const answer: std.meta.Tag(AskRow) = if (draft.delegated)
+        .decide
+    else if (ask.custom(q, draft).len > 0)
+        .other
+    else
+        .option;
+    for (0..ask_row_count(q)) |at| {
+        const marked = switch (ask_row(q, draft, @intCast(at))) {
+            .option => |option| answer == .option and ask.is_picked(draft, option),
+            .number => false,
+            .other => answer == .other,
+            .decide => answer == .decide,
+        };
+        if (!marked) continue;
+        app.request_choice = @intCast(at);
+        return;
+    }
+}
+
+/// Opens the next question; after the last one it sends all the answers in one reply.
+fn finish_question(app: *App, client: *Client, arena: Allocator) Error!void {
+    const head = app.open_request() orelse return;
+    if (head.question_beside(app.request_question, .after)) |next| return app.focus_question(next);
+    for (head.questions, head.drafts, 0..) |q, *draft, index| {
+        if (!ask.visible(head.questions, head.drafts, index) or ask.answered(q, draft)) continue;
+        app.set_notice("Answer this question first");
+        return app.focus_question(@intCast(index));
+    }
+    const text = try ask.reply(arena, head.questions, head.drafts);
+    try app.answer_dialog(client, arena, .{ .string = text });
+}
+
+/// Takes the marked row as the answer: Enter, or a click on the row.
+fn choose_ask_row(app: *App, client: *Client, arena: Allocator) Error!void {
+    const head = app.open_request() orelse return;
+    const q = head.questions[app.request_question];
+    const draft = &head.drafts[app.request_question];
+    switch (ask_row(q, draft, app.request_choice)) {
+        .option => |option| if (q.kind == .rank) {
+            draft.delegated = false;
+        } else if (!q.multi) {
+            _ = ask.toggle(q, draft, option);
+        } else if (!ask.answered(q, draft)) {
+            // Only Space and a click check an option of several.
+            app.set_notice("Check an option first");
+            return;
+        },
+        .number => {
+            draft.delegated = false;
+            draft.text_len = 0;
+        },
+        .other => if (ask.custom(q, draft).len == 0) {
+            app.set_notice("Type an answer first");
+            return;
+        },
+        .decide => {
+            @memset(draft.picked, false);
+            draft.text_len = 0;
+            draft.delegated = true;
+        },
+    }
+    try app.finish_question(client, arena);
+}
+
+/// A click answers with its row; it only checks an option of several, and only opens a text.
+fn click_ask_row(app: *App, client: *Client, arena: Allocator, index: u32) Error!void {
+    const head = app.open_request() orelse return;
+    const q = head.questions[app.request_question];
+    const draft = &head.drafts[app.request_question];
+    if (index >= ask_row_count(q)) return;
+    app.request_choice = index;
+    switch (ask_row(q, draft, index)) {
+        .option => |option| if (q.kind == .rank) return else if (q.multi) {
+            _ = ask.toggle(q, draft, option);
+            app.request_editor = .{};
+            return;
+        },
+        .number, .other => return,
+        .decide => {},
+    }
+    try app.choose_ask_row(client, arena);
+}
+
+/// Copies the typed answer to its draft; a text over the limit goes back to the draft's text.
+fn keep_typed_answer(app: *App) void {
+    const head = app.open_request() orelse return;
+    const draft = &head.drafts[app.request_question];
+    const text = app.request_editor.text();
+    if (text.len > draft.text_bytes.len) {
+        app.request_editor = .{};
+        _ = app.request_editor.prefill(draft.text());
+        app.set_notice(LONG_ANSWER_NOTICE);
+        return;
+    }
+    @memcpy(draft.text_bytes[0..text.len], text);
+    draft.text_len = @intCast(text.len);
+    ask.typed(head.questions[app.request_question], draft);
+}
+
+fn question_input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    key: event.Key,
+    events: *const event.EventList,
+) Error!void {
+    const head = app.open_request() orelse return;
+    const q = head.questions[app.request_question];
+    const draft = &head.drafts[app.request_question];
+    const row = ask_row(q, draft, app.request_choice);
+    switch (key.code) {
+        .escape => return app.answer_dialog(client, arena, null),
+        .up => app.request_choice -|= 1,
+        .down => app.request_choice = @min(app.request_choice + 1, ask_row_count(q) - 1),
+        .tab => {
+            const beside = head.question_beside(
+                app.request_question,
+                if (key.mods.shift) .before else .after,
+            );
+            if (beside) |index| app.focus_question(index);
+        },
+        .enter => return app.choose_ask_row(client, arena),
+        else => switch (row) {
+            .option => |option| switch (key.code) {
+                .left, .right => if (q.kind == .rank) {
+                    const from = app.request_choice;
+                    const to = if (key.code == .left)
+                        from -| 1
+                    else
+                        @min(from + 1, ask_listed(q) - 1);
+                    ask.move(draft, from, to);
+                    draft.delegated = false;
+                    app.request_choice = to;
+                },
+                .codepoint => if (key.codepoint == ' ' and q.kind != .rank) {
+                    _ = ask.toggle(q, draft, option);
+                    app.request_editor = .{};
+                },
+                else => {},
+            },
+            .number => switch (key.code) {
+                .left, .right => {
+                    ask.step(q, draft, if (key.code == .left) -1 else 1);
+                    draft.delegated = false;
+                },
+                else => {},
+            },
+            .other => {
+                if (Editor.Action.of(key)) |action| {
+                    app.request_editor.apply(&app.kill_ring, action);
+                } else if (key.code == .codepoint and key.text.len > 0 and
+                    !app.request_editor.insert(events.text(key.text), .typed))
+                {
+                    app.set_notice(LONG_ANSWER_NOTICE);
+                }
+                app.keep_typed_answer();
+            },
+            .decide => {},
+        },
+    }
+}
+
 /// Sends the answer of the oldest open request and closes its card.
 fn answer_request(app: *App, client: *Client, arena: Allocator, decision: wire.Value) Error!void {
     const head = app.open_request() orelse return;
@@ -1364,6 +1671,7 @@ fn request_input(
             },
             else => {},
         },
+        .questions => try app.question_input(client, arena, key, events),
         .confirm => switch (key.code) {
             .escape => try app.answer_dialog(client, arena, null),
             .left, .right, .tab => app.request_choice = 1 - @min(app.request_choice, 1),
@@ -1382,11 +1690,11 @@ fn request_input(
                 .escape => try app.answer_dialog(client, arena, null),
                 .enter => if (form == .input or key.mods.alt or key.mods.ctrl) {
                     try app.answer_dialog(client, arena, .{ .string = editor.text() });
-                } else if (!editor.insert("\n", .typed)) app.set_notice("Answer is too long"),
+                } else if (!editor.insert("\n", .typed)) app.set_notice(LONG_ANSWER_NOTICE),
                 .codepoint => if (key.text.len > 0 and
                     !editor.insert(events.text(key.text), .typed))
                 {
-                    app.set_notice("Answer is too long");
+                    app.set_notice(LONG_ANSWER_NOTICE);
                 },
                 .up => _ = editor.move_line(.up),
                 .down => _ = editor.move_line(.down),
@@ -2288,7 +2596,17 @@ pub fn input(
             } else if (app.open_request()) |head| {
                 switch (head.form()) {
                     .input, .editor => if (!app.request_editor.insert(pasted, .block)) {
-                        app.set_notice("Answer is too long");
+                        app.set_notice(LONG_ANSWER_NOTICE);
+                    },
+                    .questions => {
+                        const q = head.questions[app.request_question];
+                        const draft = &head.drafts[app.request_question];
+                        if (ask_row(q, draft, app.request_choice) == .other) {
+                            if (!app.request_editor.insert(pasted, .block)) {
+                                app.set_notice(LONG_ANSWER_NOTICE);
+                            }
+                            app.keep_typed_answer();
+                        }
                     },
                     .approval, .select, .confirm => {},
                 }
@@ -2322,7 +2640,9 @@ pub fn input(
                         if (head.decisions.contains(.cancel)) .cancel else .deny;
                     try app.answer_approval(client, arena, fallback);
                 },
-                .select, .confirm, .input, .editor => try app.answer_dialog(client, arena, null),
+                .select, .questions, .confirm, .input, .editor => {
+                    try app.answer_dialog(client, arena, null);
+                },
             }
             return .stay;
         }
@@ -3160,10 +3480,14 @@ fn handle_wheel(
         }
     }
     if (app.open_request()) |head| {
-        if (head.form() == .select) {
+        const form = head.form();
+        if (form == .select or form == .questions) {
             if (hit_target) |target| {
                 if (target == .select_option) {
-                    const count = head.choice_count();
+                    const count = if (form == .questions)
+                        ask_row_count(head.questions[app.request_question])
+                    else
+                        head.choice_count();
                     if (count > 0) {
                         const step_u32: u32 = @intCast(raw_steps);
                         if (dir < 0) {
@@ -3281,6 +3605,8 @@ fn handle_mouse(
                 if (head.form() == .select and idx < head.options.len) {
                     app.request_choice = idx;
                     try app.answer_dialog(client, arena, .{ .string = head.options[idx] });
+                } else if (head.form() == .questions) {
+                    try app.click_ask_row(client, arena, idx);
                 }
             },
             .confirm_choice => |yes| {

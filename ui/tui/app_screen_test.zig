@@ -2918,7 +2918,7 @@ const REQUEST_APPROVAL_GRID =
     "── Approve command ─" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     "  Run zig build\n" ++
     "  The agent runs a build\n" ++
-    "  [y] Allow once  [n] Deny  [Esc] Cancel\n" ++
+    "▸ [y] Allow once    [n] Deny    [Esc] Cancel\n" ++
     "  Enter: choose  Left/Right: move  Esc: cancel\n" ++
     "\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
@@ -2970,17 +2970,17 @@ test "tui request dialog select: arrows and Enter choose, Esc cancels" {
         "\"kind\":\"select\",\"title\":\"Pick a color\"," ++
         "\"options\":[\"red\",\"green\",\"blue\"],\"default\":\"green\"";
     try rig.ask("request/dialog", "d1", fields);
-    try rig.wait_for("> green");
+    try rig.wait_for("▸ green");
     try write_all(rig.pty.master, "\x1b[B");
-    try rig.wait_for("> blue");
+    try rig.wait_for("▸ blue");
     try write_all(rig.pty.master, "\r");
     try rig.expect_respond("d1", .{ .text = "blue" });
     try rig.wait_gone("Pick a color");
 
     try rig.ask("request/dialog", "d2", fields);
-    try rig.wait_for("> green");
+    try rig.wait_for("▸ green");
     try write_all(rig.pty.master, "\x1b[A");
-    try rig.wait_for("> red");
+    try rig.wait_for("▸ red");
     try write_all(rig.pty.master, "\x1b");
     try rig.expect_respond("d2", .cancelled);
     try rig.wait_gone("Pick a color");
@@ -3026,6 +3026,341 @@ test "tui request dialog input: typed text and Enter answer, default text kept" 
     try write_all(rig.pty.master, "\r");
     try rig.expect_respond("i1", .{ .text = "feat/cards" });
     try rig.wait_gone("Branch name");
+    try rig.quit();
+}
+
+/// A `write` call that waits for its approval, and the request that names its path.
+const WRITE_ITEM_EVENT =
+    \\{"jsonrpc":"2.0","method":"event","params":{"session":"
+++ REQUEST_SESSION ++
+    \\","seq":2,"type":"item.started","data":{"id":"t_w","kind":"tool_call","status":"running",
+++
+    \\"data":{"tool":"write","args":{"path":"docs/notes.txt",
+++
+    \\"content":"line one\nline two\n\tline three\nline four\nline five\nline six\nline seven\n
+++
+    \\line eight\n"},"x-ymir/pending":true,"x-ymir/call_id":"c1"}}}}
+++ "\n";
+const WRITE_REQUEST_EVENT =
+    \\{"jsonrpc":"2.0","method":"event","params":{"session":"
+++ REQUEST_SESSION ++
+    \\","seq":3,"type":"request.opened","data":{"request":"w1","session":"
+++ REQUEST_SESSION ++
+    \\","kind":"file_change","title":"Allow write?","reason":"docs/notes.txt",
+++
+    \\"message":"docs/notes.txt","available_decisions":["once","session","deny","cancel"]}}}
+++ "\n";
+
+test "tui request write approval: one path row, the first content lines, a marked choice" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    for ([_][2]u16{ .{ 80, 24 }, .{ 120, 40 } }) |size| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .cols = size[0], .rows = size[1] });
+        defer rig.deinit();
+        const terminal = &rig.screen.terminal;
+
+        try send(rig.peer, WRITE_ITEM_EVENT);
+        try send(rig.peer, WRITE_REQUEST_EVENT);
+        try rig.wait_for("[y] Allow once");
+        try testing.expectEqual(1, vt_count_ascii(terminal, "docs/notes.txt"));
+        for ([_][]const u8{ "line one", "line two", "line three", "line six" }) |line| {
+            try testing.expectEqual(1, vt_count_ascii(terminal, line));
+        }
+        try testing.expectEqual(0, vt_count_ascii(terminal, "line seven"));
+        try rig.wait_for("2 more lines");
+        try rig.wait_for("▸ [y] Allow once");
+        try testing.expect(vt_find_ascii(terminal, "[n] Deny") != null);
+        try write_all(rig.pty.master, "\x1b[C\x1b[C");
+        try rig.wait_for("▸ [n] Deny");
+        try write_all(rig.pty.master, "\r");
+        try rig.expect_respond("w1", .{ .decision = "deny" });
+        try rig.wait_gone("[n] Deny");
+        try rig.quit();
+    }
+}
+
+test "tui request write approval: the card of a policy rule shows the same content" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const terminal = &rig.screen.terminal;
+
+    try send(rig.peer, WRITE_ITEM_EVENT);
+    try rig.wait_for("docs/notes.txt");
+    try rig.ask(
+        "request/dialog",
+        "w2",
+        \\"kind":"select","title":"Allow write?\n\ndocs/notes.txt\n\nrule: ask for writes",
+        ++
+            \\"options":["Allow once","Allow for this session","Always in this project","Deny"]
+        ,
+    );
+    try rig.wait_for("▸ Allow once");
+    try testing.expectEqual(1, vt_count_ascii(terminal, "docs/notes.txt"));
+    try testing.expectEqual(1, vt_count_ascii(terminal, "line one"));
+    try write_all(rig.pty.master, "\x1b[B\x1b[B\x1b[B\r");
+    try rig.expect_respond("w2", .{ .text = "Deny" });
+    try rig.wait_gone("Allow once");
+    try rig.wait_for("docs/notes.txt");
+    try rig.quit();
+}
+
+test "tui request question: a title that is no valid question shows as it is" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    try rig.ask(
+        "request/dialog",
+        "q3",
+        \\"kind":"select","options":["yes","no"],"title":"ymir.ask_user not a question"
+        ,
+    );
+    try rig.wait_for("ymir.ask_user not a question");
+    try rig.wait_for("▸ yes");
+    try write_all(rig.pty.master, "\x1b[B\r");
+    try rig.expect_respond("q3", .{ .text = "no" });
+    try rig.wait_gone("ymir.ask_user");
+    try rig.quit();
+}
+
+test "tui notice: the access control block of the model is not drawn" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    for ([_][2]u16{ .{ 80, 24 }, .{ 120, 40 } }) |size| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .cols = size[0], .rows = size[1] });
+        defer rig.deinit();
+        try send(rig.peer,
+            \\{"jsonrpc":"2.0","method":"event","params":{"session":"
+        ++ REQUEST_SESSION ++
+            \\","seq":2,"type":"item.completed","data":{"id":"n_a","kind":"notice",
+        ++
+            \\"status":"completed","data":{"level":"info",
+        ++
+            \\"text":"[ymir access]\n<access_control>\naccess{policy,default}:\n  on,
+        ++
+            \\ask\n</access_control>\n"}}}}
+        ++ "\n");
+        try rig.wait_for("[ymir access]");
+        try testing.expectEqual(0, vt_count_ascii(&rig.screen.terminal, "access_control"));
+        try testing.expectEqual(0, vt_count_ascii(&rig.screen.terminal, "on,ask"));
+        try rig.wait_for("Access controls are on. /access shows them.");
+        try rig.quit();
+    }
+}
+
+/// Three questions of one `ask_user` call: options, several options, a typed answer.
+const ASK_FIELDS =
+    \\"kind":"select","options":[],"title":"ymir.ask_user {\"questions\":[{\"header\":\"Store\",
+++
+    \\\"question\":\"Which store?\",\"options\":[{\"label\":\"SQLite\",
+++
+    \\\"description\":\"One file\"},{\"label\":\"Postgres\",\"description\":\"A server\"},
+++
+    \\{\"label\":\"Memory\"}]},{\"question\":\"Which checks?\",\"multi\":true,\"options\":[\"unit\",
+++
+    \\\"smoke\"]},{\"question\":\"Any note?\",\"kind\":\"text\"}]}"
+;
+
+test "tui request question: one card for each question, one reply for all" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    for ([_][2]u16{ .{ 80, 24 }, .{ 120, 40 } }) |size| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .cols = size[0], .rows = size[1] });
+        defer rig.deinit();
+        const terminal = &rig.screen.terminal;
+
+        try rig.ask("request/dialog", "q1", ASK_FIELDS);
+        try rig.wait_for("SQLite");
+        try testing.expectEqual(0, vt_count_ascii(terminal, "ymir.ask_user"));
+        try testing.expectEqual(0, vt_count_ascii(terminal, "{"));
+        try rig.wait_for("Question 1 of 3");
+        try rig.wait_for("▸ ( ) SQLite  One file");
+        const first = vt_find_ascii(terminal, "SQLite").?;
+        for ([_][]const u8{ "Postgres", "Memory" }, 1..) |label, below| {
+            const at = vt_find_ascii(terminal, label) orelse return error.MissingOption;
+            try testing.expectEqual(first.x, at.x);
+            try testing.expectEqual(first.y + below, at.y);
+        }
+
+        // Enter picks the marked option and opens the next question.
+        try write_all(rig.pty.master, "\x1b[B\r");
+        try rig.wait_for("Question 2 of 3");
+        // Space checks an option; Enter goes on.
+        try write_all(rig.pty.master, " \x1b[B ");
+        try rig.wait_for("▸ [x] smoke");
+        try write_all(rig.pty.master, "\r");
+        try rig.wait_for("Question 3 of 3");
+        try write_all(rig.pty.master, "keep it");
+        try rig.wait_for("keep it");
+        // Shift+Tab goes back, Tab goes forward, and the answers stay.
+        try write_all(rig.pty.master, "\x1b[Z\x1b[Z");
+        try rig.wait_for("▸ (x) Postgres");
+        try write_all(rig.pty.master, "\t\t");
+        try rig.wait_for("keep it");
+        try write_all(rig.pty.master, "\r");
+        try rig.expect_respond("q1", .{ .text = "{\"answers\":[" ++
+            "{\"picked\":[1],\"text\":\"\"},{\"picked\":[0,1],\"text\":\"\"}," ++
+            "{\"picked\":[],\"text\":\"keep it\"}]}" });
+        try rig.wait_gone("Question 3 of 3");
+
+        try rig.ask("request/dialog", "q2", ASK_FIELDS);
+        try rig.wait_for("Question 1 of 3");
+        try write_all(rig.pty.master, "\x1b");
+        try rig.expect_respond("q2", .cancelled);
+        try rig.wait_gone("Question 1 of 3");
+        try rig.quit();
+    }
+}
+
+/// A question of 3 options whose texts are `question` and `context`.
+fn ask_long(rig: *RequestRig, question: []const u8, context: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    const fields = try std.mem.print(
+        &buffer,
+        \\"kind":"select","options":[],"title":"ymir.ask_user {{\"questions\":[{{
+    ++
+        \\\"question\":\"{s}\",\"context\":\"{s}\",
+    ++
+        \\\"options\":[\"SQLite\",\"Postgres\",\"Memory\"]}}]}}"
+    ,
+        .{ question, context },
+    );
+    try rig.ask("request/dialog", "q1", fields);
+}
+
+test "tui request question: a long text gives way to the answers and the keys" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const long_ascii: [1000]u8 = @splat('w');
+    const wide_glyphs: [500][3]u8 = @splat("漢".*);
+    const long_wide: []const u8 = @ptrCast(&wide_glyphs);
+    const Case = struct {
+        rows: u16,
+        question: []const u8,
+        context: []const u8 = "",
+        /// The rows between the rule of the card and its first answer.
+        text_rows: u16,
+        /// The end of a text that was cut.
+        cut: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .rows = 24,
+            .question = "Which store?",
+            .context = &long_ascii,
+            .text_rows = 1 + 3,
+            .cut = "w…",
+        },
+        .{ .rows = 15, .question = long_ascii[0..240], .text_rows = 2, .cut = "w…" },
+        .{ .rows = 24, .question = long_wide, .text_rows = 11, .cut = "漢…" },
+        // Two full rows of 78 columns: nothing to cut.
+        .{ .rows = 15, .question = long_ascii[0..156], .text_rows = 2, .cut = null },
+    };
+    for (cases) |case| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .rows = case.rows });
+        defer rig.deinit();
+        const terminal = &rig.screen.terminal;
+
+        try ask_long(&rig, case.question, case.context);
+        try rig.wait_for("Esc: cancel");
+        const rule = vt_find_ascii(terminal, "Question") orelse return error.MissingRule;
+        const labels = [_][]const u8{
+            "SQLite",
+            "Postgres",
+            "Memory",
+            "You decide",
+            "Up/Down: move",
+        };
+        for (labels, 1..) |label, below| {
+            const at = vt_find_ascii(terminal, label) orelse return error.MissingRow;
+            try testing.expectEqual(rule.y + case.text_rows + below, at.y);
+        }
+        const text = try terminal.plainString(testing.allocator);
+        defer testing.allocator.free(text);
+        if (case.cut) |end| {
+            try testing.expect(std.mem.find(u8, text, end) != null);
+        } else try testing.expect(std.mem.find(u8, text, "w…") == null);
+        try write_all(rig.pty.master, "\x1b");
+        try rig.expect_respond("q1", .cancelled);
+        try rig.quit();
+    }
+}
+
+test "tui request question: the marks in a name stay in the question and the context" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const question = "Delete __init__.py and src/**/*.zig?";
+    const context = "`rm` takes `a__b.py`, **not** 2**8 files.";
+    for ([_][2]u16{ .{ 80, 24 }, .{ 120, 40 } }) |size| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .cols = size[0], .rows = size[1] });
+        defer rig.deinit();
+        const terminal = &rig.screen.terminal;
+
+        try ask_long(&rig, question, context);
+        try rig.wait_for("Esc: cancel");
+        try testing.expectEqual(1, vt_count_ascii(terminal, question));
+        try testing.expectEqual(1, vt_count_ascii(terminal, context));
+        try write_all(rig.pty.master, "\x1b");
+        try rig.expect_respond("q1", .cancelled);
+        try rig.quit();
+    }
+}
+
+test "tui request question: Enter checks no option of several" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const checks =
+        \\{\"question\":\"Which checks?\",\"multi\":true,\"options\":[
+    ++
+        \\{\"label\":\"unit\",\"recommended\":true},\"smoke\"]}
+    ;
+    const open = "\"kind\":\"select\",\"options\":[]," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[";
+
+    // The user unchecks the recommended option: Enter keeps the card open and says why.
+    try rig.ask("request/dialog", "q1", open ++ checks ++ "]}\"");
+    try rig.wait_for("▸ [x] unit");
+    try write_all(rig.pty.master, " ");
+    try rig.wait_for("▸ [ ] unit");
+    try write_all(rig.pty.master, "\r");
+    try rig.wait_for("Check an option first");
+    try rig.wait_for("▸ [ ] unit");
+    try write_all(rig.pty.master, "\x1b[B ");
+    try rig.wait_for("▸ [x] smoke");
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("q1", .{
+        .text = "{\"answers\":[{\"picked\":[1],\"text\":\"\"}]}",
+    });
+    try rig.wait_gone("Which checks?");
+
+    // "You decide" stays the answer when Enter leaves the question from another row.
+    const note = ",{\\\"question\\\":\\\"Any note?\\\",\\\"kind\\\":\\\"text\\\"}";
+    try rig.ask("request/dialog", "q2", open ++ checks ++ note ++ "]}\"");
+    try rig.wait_for("Question 1 of 2");
+    try write_all(rig.pty.master, "\x1b[B\x1b[B\r");
+    try rig.wait_for("Question 2 of 2");
+    try write_all(rig.pty.master, "\x1b[Z");
+    try rig.wait_for("▸ (x) You decide");
+    try write_all(rig.pty.master, "\x1b[A\r");
+    try rig.wait_for("Question 2 of 2");
+    try write_all(rig.pty.master, "\x1b[Z");
+    try rig.wait_for("▸ (x) You decide");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.expect_respond("q2", .cancelled);
+    try rig.wait_gone("Question 1 of 2");
     try rig.quit();
 }
 
