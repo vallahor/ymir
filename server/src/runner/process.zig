@@ -12884,7 +12884,7 @@ test "runner process: a subagent records a plan decision, reads prior answers an
     defer empty.deinit();
     const none = try empty.run("local _, none = pcall(decision, {what='use sqlite', " ++
         "why='one file', evidence='docs/a.md:3'}) return none");
-    const none_shown = std.mem.cut(u8, none.text, "\ntrace[");
+    const none_shown = std.mem.cut(u8, none.text, "\n\ntrace[");
     try testing.expectEqualStrings(
         "plan: this project has no open plan (create one).",
         if (none_shown) |parts| parts[0] else none.text,
