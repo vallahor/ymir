@@ -10,11 +10,16 @@ expect-y "<Pyramid>" 1 "=New session" 2 4
 expect-indent "<Pyramid>" 1 "=New session" 2 8
 # The row is in the launch folder's group: its status shows in the icon, not as a word.
 expect-not "=idle"
-# Tab visits the four controls of the prompt footer (CHAT-05) first.
+# Tab visits the controls of the prompt footer (CHAT-05) first.
 key tab
+expect-focus "@button:Add attachments"
 key tab
+expect-focus "@button:Model"
 key tab
+expect-focus "@button:Access"
 key tab
+expect-focus "@button:Start recording"
+# The sidebar, the timeline and the composer: a pane has no element of its own to name.
 key tab
 key tab
 key tab

@@ -15,6 +15,7 @@ key enter
 settle
 expect "Branch name"
 expect "=Create"
+expect-not "Creating"
 type "bad name.."
 key enter
 wait "Creating worktree"
@@ -22,5 +23,10 @@ audit-frame
 expect "draft for a worktree"
 key escape
 wait-gone "Creating worktree"
+# The cancel is local to the client: the form can start again and no prompt goes to an agent.
+expect-not "Creating"
+expect "bad name.."
+expect "=Create"
+agent-expect-not prompt
 expect "draft for a worktree"
 quit

@@ -225,6 +225,39 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     return hit.fired();
 }
 
+/// A faint small text in the height of its row, with no frame: an action that sits in a line of
+/// content. It reads `key`, `tag`, `disabled`, `tab` and `tab_index` of `options`.
+pub fn draw_inline(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    options: Options,
+) Error!bool {
+    assert(text.len > 0);
+    const hit = try interaction_of(ctx, src, options.key, options.interaction, .{
+        .tab = if (options.tab) .stop else null,
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
+    try element.box_open(ctx, hit.id, .{
+        .tag = options.tag,
+        .semantic = .button,
+        .accessible_label = text,
+        .height = .grow,
+        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
+        .align_y = .center,
+    });
+    _ = try element.label(ctx, src, text, .{
+        .role = .small,
+        .color = if (options.disabled)
+            .faint
+        else if (hit.hovered) .text else .faint_text,
+        .wrap = .none,
+    });
+    ctx.close();
+    return hit.fired();
+}
+
 /// The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
 /// give. A disabled button takes none.
 pub fn interaction_of(

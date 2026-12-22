@@ -43,6 +43,7 @@ const Options = struct {
     clickable: bool = false,
     padding: metrics.Space = .md,
     gap: metrics.Space = .sm,
+    clip_x: bool = false,
 };
 
 pub fn new() Card {
@@ -121,6 +122,13 @@ pub fn width(card: Card, value: element.Sizing) Card {
     return next;
 }
 
+/// Cuts a child that is wider than the card at the card edge, for text that does not wrap.
+pub fn clip_x(card: Card, value: bool) Card {
+    var next = card;
+    next.options.clip_x = value;
+    return next;
+}
+
 /// Opens the card column and draws the title. Returns true when a clickable card fires.
 /// Close with `end`.
 pub fn begin(card: Card, ctx: *Context, src: Source) Error!bool {
@@ -138,6 +146,7 @@ pub fn begin(card: Card, ctx: *Context, src: Source) Error!bool {
             .radius = .group,
             .padding = options.padding,
             .gap = options.gap,
+            .clip_x = options.clip_x,
             .overlay_border = true,
         });
         if (options.title.len > 0) {
@@ -177,6 +186,7 @@ pub fn begin(card: Card, ctx: *Context, src: Source) Error!bool {
         .width = options.width,
         .padding = options.padding,
         .gap = options.gap,
+        .clip_x = options.clip_x,
         .overlay_border = true,
         .popup_shadow = pixel and options.variant == .elevated,
     });

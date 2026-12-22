@@ -138,6 +138,8 @@ const assert = std.debug.assert;
 pub const LINES_MAX: u32 = 1 << 20;
 /// The bytes of one drawn line; a longer line shows its start.
 pub const LINE_BYTES_MAX: u32 = 1024;
+/// The drawn lines of one frame that tell how far their sideways scroll goes.
+const WIDE_LINES_MAX: u32 = 128;
 /// The block lines a closed tool row shows (an edit's diff); Enter shows the rest.
 pub const BLOCK_LINES_COLLAPSED: u32 = 8;
 /// The patch lines a closed tool row shows; Enter shows the rest.
@@ -2525,7 +2527,7 @@ pub const View = struct {
 
     /// Puts the cursor on `row` (a press); another row starts at the left again.
     fn point(view: *View, row: u32) void {
-        if (view.cursor != row) {
+        if (view.shift_row() != row) {
             view.shift = 0;
             view.shift_px = 0;
             view.shift_remainder = 0;
@@ -6758,7 +6760,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .pixel => titan.scroll.snap_pixel(view.shift_px, ctx.metrics.density),
     };
     const mono_column = ctx.text_size(.mono, " ").width;
-    var wide_line = false;
+    var wide_lines: u32 = 0;
     var wheel_row: ?u32 = null;
     view.fold_target_count = 0;
     const selecting_or_mouse = view.selection.anchor != null or ctx.pointer_down or blk: {
@@ -7301,8 +7303,20 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             } else false;
             if (!cells and View.shiftable(line)) {
                 const lead = lead_width(ctx, line, row);
-                const bytes: f32 = @floatFromInt(clip(view_part_of(view, line, row)).len);
-                wide_line = wide_line or lead + bytes * mono_column > width;
+                const part_text = clip(view_part_of(view, line, row));
+                const bytes: f32 = @floatFromInt(part_text.len);
+                if (lead + bytes * mono_column > width and wide_lines < WIDE_LINES_MAX) {
+                    // The sideways wheel shows the rest of this line, to its own end.
+                    const text_width = ctx.text_size(block_role(line.kind), part_text).width;
+                    const shift_px = if (view.shifted(line)) view.shift_px else 0;
+                    ctx.record_scroll(.{
+                        .id = row_id,
+                        .wheel_id = .none,
+                        .can_left = shift_px > 0,
+                        .can_right = lead + text_width - width > shift_px,
+                    });
+                    wide_lines += 1;
+                }
                 if (sideways != 0) if (ctx.target_of(row_id)) |target| {
                     if (ctx.hovered(target)) wheel_row = line.row;
                 };
@@ -7432,13 +7446,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (wheel_row) |row| view.wheel_to(row);
         view.wheel_sideways(ctx, sideways);
     }
-    // The sideways wheel shows the rest of a line that is wider than the list.
-    if (wide_line) ctx.record_scroll(.{
-        .id = window.id,
-        .wheel_id = .none,
-        .can_left = view.shift_px > 0,
-        .can_right = true,
-    });
     // A drag held past an edge scrolls on with no new motion, until the list ends.
     const edge = view.selection.edge;
     if ((edge < 0 and window.first > 0) or (edge > 0 and window.end < count)) {
@@ -8164,6 +8171,7 @@ fn draw_fence(
             sideways.* = 0;
         }
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, kept);
+        record_sideways(ctx, card, kept.*);
         scroll = kept.*;
     }
 
@@ -8368,7 +8376,7 @@ fn draw_output_box(
         break :blk prev.row != row.index or (prev.kind != .output and prev.kind != .no_output);
     };
     _ = try kit.Card.new().key(.{ .number = row.index }).tag("tool_output").variant(.inset)
-        .padding(.none).gap(.none).width(.{ .fixed = width }).begin(ctx, @src());
+        .padding(.none).gap(.none).width(.{ .fixed = width }).clip_x(true).begin(ctx, @src());
     const card = ctx.scope.getLast();
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
@@ -8404,6 +8412,7 @@ fn draw_output_box(
             sideways.* = 0;
         }
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, scroll);
+        record_sideways(ctx, card, scroll.*);
     }
     const offset: f32 = if (sideways_scroll) |scroll| scroll.offset else 0;
     // Clip tall output text inside the right padding so unwrapped lines stay clear of output_vbar.
@@ -8600,6 +8609,16 @@ fn overlay(scroll: markdown.CodeScroll) kit.OverlayBar {
         .view_width = scroll.view_width,
         .content_width = scroll.content_width,
     };
+}
+
+/// Tells how far the text of `card` scrolls sideways; the card itself routes the wheel.
+fn record_sideways(ctx: *Context, card: titan.Id, scroll: markdown.CodeScroll) void {
+    ctx.record_scroll(.{
+        .id = card,
+        .wheel_id = .none,
+        .can_left = scroll.offset > 0,
+        .can_right = scroll.offset < scroll.max_offset(),
+    });
 }
 
 /// A drag of the sideways bar's thumb `id` moves `scroll`; a press on it starts no selection.
@@ -11219,10 +11238,8 @@ fn draw_line(
         .output_bar => {
             try tree.lower(ctx, div().w(.grow).h(.grow));
             const wrap = view.out_wraps(line.row, draw_options.wrap_lines);
-            if (try titan.Button.draw(ctx, @src(), if (wrap) "No wrap" else "Wrap", .{
+            if (try titan.Button.draw_inline(ctx, @src(), if (wrap) "No wrap" else "Wrap", .{
                 .tag = "output_wrap",
-                .variant = .subtle,
-                .size = .compact,
                 .tab = false,
             })) {
                 view.toggle_output_wrap(line.row, draw_options.wrap_lines);
@@ -11231,10 +11248,8 @@ fn draw_line(
             if (line.len > 0) {
                 const full = view.tool_out_full(line.row);
                 const caption = if (full) "Show less" else "Show all";
-                if (try titan.Button.draw(ctx, @src(), caption, .{
+                if (try titan.Button.draw_inline(ctx, @src(), caption, .{
                     .tag = "output_all",
-                    .variant = .subtle,
-                    .size = .compact,
                     .tab = false,
                 })) {
                     view.toggle_script(line.row, .output_full);
@@ -11269,10 +11284,8 @@ fn draw_line(
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             const shown = view.input_executed.isSet(line.row);
             const caption = if (shown) "Show the script" else "Show as executed";
-            if (try titan.Button.draw(ctx, @src(), caption, .{
+            if (try titan.Button.draw_inline(ctx, @src(), caption, .{
                 .tag = "tool_executed",
-                .variant = .subtle,
-                .size = .compact,
                 .tab = false,
             })) {
                 view.toggle_script(line.row, .input_executed);
@@ -11613,7 +11626,7 @@ fn draw_card(
     const pad = if (pixels) 12 * scale else 1;
     const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
     _ = try kit.Card.new().key(.{ .number = first }).tag("turn_card").variant(.inset_framed)
-        .padding(.none).gap(.none).begin(ctx, @src());
+        .padding(.none).gap(.none).clip_x(true).begin(ctx, @src());
     defer kit.Card.end(ctx);
     view.selection.add_skip(ctx.scope.getLast());
     var i = first;

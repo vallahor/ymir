@@ -17,7 +17,7 @@ settle
 key down
 key enter
 wait-gone "Second?"
-agent-expect extension_ui_response "[1]"
+agent-expect extension_ui_response "[{\\\"picked\\\":[1],\\\"text\\\":\\\"\\\"},{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}]"
 type "after the answer"
 settle
 expect "=after the answer"

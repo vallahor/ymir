@@ -511,6 +511,29 @@ test "app slash menu: the word after / filters; Up and Down wrap; a new word put
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
+test "app slash menu: Tab completes with the list open and does not go to the prompt footer" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.composer.image_io = testing.io;
+    try app.palette.fill(gpa, .{ .commands = &.{.{ .name = "review" }} }, .{}, &.{});
+    try screen.t.type_char('/');
+    try screen.t.write_text("rev");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    const before = screen.ctx.focus;
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/review ", app.composer.text());
+    try testing.expect(!app.menu.active);
+    try testing.expectEqual(before, screen.ctx.focus);
+    // With the list closed the next Tab goes to the first control of the footer.
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqual(screen.ctx.find_tag("attach").?, screen.ctx.focus);
+}
+
 test "app slash menu: Tab and Enter complete the command without sending it" {
     var screen: Screen = .{};
     try screen.init(cells);

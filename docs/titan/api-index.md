@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3521 entries.
+3523 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3015)
+## titan (3017)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -814,24 +814,25 @@ titan.containers.Tab.action | fn | ui/ymui/titan/containers/Tab.zig:123 | fn act
 titan.containers.Tab.outline | fn | ui/ymui/titan/containers/Tab.zig:130 | fn outline(ctx: *const Context) bool | The theme draws the notebook outline: its `tab_outline` color has alpha.
 titan.containers.Tab.chrome | fn | ui/ymui/titan/containers/Tab.zig:135 | fn chrome(sizes: Sizes) f32 | The width of a tab with an icon and a × but no label: what a label leaves to the rest.
 titan.containers.card.Variant | enum | ui/ymui/titan/containers/card.zig:19 | const Variant = enum(u8) { outlined, elevated, filled, inset, inset_framed, group }
-titan.containers.card.new | fn | ui/ymui/titan/containers/card.zig:48 | fn new() Card
-titan.containers.card.key | fn | ui/ymui/titan/containers/card.zig:52 | fn key(card: Card, value: Key) Card
-titan.containers.card.tag | fn | ui/ymui/titan/containers/card.zig:58 | fn tag(card: Card, value: []const u8) Card
-titan.containers.card.title | fn | ui/ymui/titan/containers/card.zig:65 | fn title(card: Card, value: []const u8) Card | A bold title above the body.
-titan.containers.card.variant | fn | ui/ymui/titan/containers/card.zig:71 | fn variant(card: Card, value: Variant) Card
-titan.containers.card.clickable | fn | ui/ymui/titan/containers/card.zig:79 | fn clickable(card: Card, value: bool) Card | The card is one focus stop that fires on click, Enter and Space. Put only passive
-titan.containers.card.disabled | fn | ui/ymui/titan/containers/card.zig:85 | fn disabled(card: Card, value: bool) Card
-titan.containers.card.tab_index | fn | ui/ymui/titan/containers/card.zig:91 | fn tab_index(card: Card, value: u16) Card
-titan.containers.card.accessible_label | fn | ui/ymui/titan/containers/card.zig:98 | fn accessible_label(card: Card, value: []const u8) Card | The name for assistive technology; the default is the title.
-titan.containers.card.padding | fn | ui/ymui/titan/containers/card.zig:105 | fn padding(card: Card, value: metrics.Space) Card | The inset on all four sides; the default is `md`.
-titan.containers.card.gap | fn | ui/ymui/titan/containers/card.zig:112 | fn gap(card: Card, value: metrics.Space) Card | The space between the title and the parts of the body; the default is `sm`.
-titan.containers.card.width | fn | ui/ymui/titan/containers/card.zig:118 | fn width(card: Card, value: element.Sizing) Card
-titan.containers.card.begin | fn | ui/ymui/titan/containers/card.zig:126 | fn begin(card: Card, ctx: *Context, src: Source) Error!bool | Opens the card column and draws the title. Returns true when a clickable card fires.
-titan.containers.card.end | fn | ui/ymui/titan/containers/card.zig:193 | fn end(ctx: *Context) void | Closes the card.
-titan.containers.card.body_begin | fn | ui/ymui/titan/containers/card.zig:198 | fn body_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a body column when the body needs its own tag, padding or alignment.
-titan.containers.card.body_end | fn | ui/ymui/titan/containers/card.zig:204 | fn body_end(ctx: *Context) void
-titan.containers.card.footer_begin | fn | ui/ymui/titan/containers/card.zig:209 | fn footer_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a footer row after the body. Its children may be labels or controls.
-titan.containers.card.footer_end | fn | ui/ymui/titan/containers/card.zig:215 | fn footer_end(ctx: *Context) void
+titan.containers.card.new | fn | ui/ymui/titan/containers/card.zig:49 | fn new() Card
+titan.containers.card.key | fn | ui/ymui/titan/containers/card.zig:53 | fn key(card: Card, value: Key) Card
+titan.containers.card.tag | fn | ui/ymui/titan/containers/card.zig:59 | fn tag(card: Card, value: []const u8) Card
+titan.containers.card.title | fn | ui/ymui/titan/containers/card.zig:66 | fn title(card: Card, value: []const u8) Card | A bold title above the body.
+titan.containers.card.variant | fn | ui/ymui/titan/containers/card.zig:72 | fn variant(card: Card, value: Variant) Card
+titan.containers.card.clickable | fn | ui/ymui/titan/containers/card.zig:80 | fn clickable(card: Card, value: bool) Card | The card is one focus stop that fires on click, Enter and Space. Put only passive
+titan.containers.card.disabled | fn | ui/ymui/titan/containers/card.zig:86 | fn disabled(card: Card, value: bool) Card
+titan.containers.card.tab_index | fn | ui/ymui/titan/containers/card.zig:92 | fn tab_index(card: Card, value: u16) Card
+titan.containers.card.accessible_label | fn | ui/ymui/titan/containers/card.zig:99 | fn accessible_label(card: Card, value: []const u8) Card | The name for assistive technology; the default is the title.
+titan.containers.card.padding | fn | ui/ymui/titan/containers/card.zig:106 | fn padding(card: Card, value: metrics.Space) Card | The inset on all four sides; the default is `md`.
+titan.containers.card.gap | fn | ui/ymui/titan/containers/card.zig:113 | fn gap(card: Card, value: metrics.Space) Card | The space between the title and the parts of the body; the default is `sm`.
+titan.containers.card.width | fn | ui/ymui/titan/containers/card.zig:119 | fn width(card: Card, value: element.Sizing) Card
+titan.containers.card.clip_x | fn | ui/ymui/titan/containers/card.zig:126 | fn clip_x(card: Card, value: bool) Card | Cuts a child that is wider than the card at the card edge, for text that does not wrap.
+titan.containers.card.begin | fn | ui/ymui/titan/containers/card.zig:134 | fn begin(card: Card, ctx: *Context, src: Source) Error!bool | Opens the card column and draws the title. Returns true when a clickable card fires.
+titan.containers.card.end | fn | ui/ymui/titan/containers/card.zig:203 | fn end(ctx: *Context) void | Closes the card.
+titan.containers.card.body_begin | fn | ui/ymui/titan/containers/card.zig:208 | fn body_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a body column when the body needs its own tag, padding or alignment.
+titan.containers.card.body_end | fn | ui/ymui/titan/containers/card.zig:214 | fn body_end(ctx: *Context) void
+titan.containers.card.footer_begin | fn | ui/ymui/titan/containers/card.zig:219 | fn footer_begin(ctx: *Context, src: Source, options: element.BoxOptions) Error!void | Opens a footer row after the body. Its children may be labels or controls.
+titan.containers.card.footer_end | fn | ui/ymui/titan/containers/card.zig:225 | fn footer_end(ctx: *Context) void
 titan.containers.carousel.SLIDES_MAX | const | ui/ymui/titan/containers/carousel.zig:15 | const SLIDES_MAX = 64
 titan.containers.carousel.PER_VIEW_MAX | const | ui/ymui/titan/containers/carousel.zig:16 | const PER_VIEW_MAX = 8
 titan.containers.carousel.Options | struct | ui/ymui/titan/containers/carousel.zig:19 | const Options = struct { key, tag, disabled, tab_index, orientation, per_view, loop, dots, swipe, transition_ms, viewport_tag, size, width, height, accessibl...
@@ -1757,7 +1758,8 @@ titan.controls.kit_button.danger | fn | ui/ymui/titan/controls/kit_button.zig:92
 titan.controls.kit_button.link | fn | ui/ymui/titan/controls/kit_button.zig:96 | fn link(name: []const u8) Element
 titan.controls.kit_button.wide | fn | ui/ymui/titan/controls/kit_button.zig:131 | fn wide(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | `draw` with the wide inset.
 titan.controls.kit_button.draw | fn | ui/ymui/titan/controls/kit_button.zig:139 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A button with a text, in the height of its size. True on a click (a left press and its
-titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:230 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
+titan.controls.kit_button.draw_inline | fn | ui/ymui/titan/controls/kit_button.zig:230 | fn draw_inline(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A faint small text in the height of its row, with no frame: an action that sits in a line of
+titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:263 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
 titan.controls.kit_toggle.LabelPlacement | enum | ui/ymui/titan/controls/kit_toggle.zig:22 | const LabelPlacement = enum(u8) { before, after }
 titan.controls.kit_toggle.Options | struct | ui/ymui/titan/controls/kit_toggle.zig:24 | const Options = struct { key, tag, disabled, tab_index, label_placement, size, hint }
 titan.controls.kit_toggle.new | fn | ui/ymui/titan/controls/kit_toggle.zig:35 | fn new(name: []const u8) Element
@@ -2472,9 +2474,9 @@ titan.overlays.popover.scrollable | fn | ui/ymui/titan/overlays/popover.zig:175 
 titan.overlays.popover.hover_card | fn | ui/ymui/titan/overlays/popover.zig:182 | fn hover_card(popover: Popover, delays: HoverDelays) Popover | Open after the pointer rests on the anchor; close after it leaves the anchor and card.
 titan.overlays.popover.begin | fn | ui/ymui/titan/overlays/popover.zig:190 | fn begin(popover: Popover, ctx: *Context, src: SourceLocation, anchor: Id, open: *bool) Error!Result | `anchor` is the id of a box or control. If `result.card` is non-null, call `result.end(ctx)`.
 titan.overlays.popover.element | fn | ui/ymui/titan/overlays/popover.zig:216 | fn element(popover: Popover, name: []const u8, open: *bool, trigger_el: elements.Element) elements.Element | The popover as a view element named `name`, anchored to `trigger_el`. Its children are
-titan.overlays.popover.popup_layer | fn | ui/ymui/titan/overlays/popover.zig:675 | fn popup_layer(ctx: *const Context) layer.Layer | The next existing layer over a modal is the tooltip priority. Use it to keep an anchored
-titan.overlays.popover.position | fn | ui/ymui/titan/overlays/popover.zig:680 | fn position(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side) metrics.Point | Place a known-size card at a box. Flip when the other side fits, then clamp to the frame.
-titan.overlays.popover.position_aligned | fn | ui/ymui/titan/overlays/popover.zig:692 | fn position_aligned(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side, alignment: Align) metrics.Point | Place a known-size card at a box with cross-axis alignment (`start` or `end`).
+titan.overlays.popover.popup_layer | fn | ui/ymui/titan/overlays/popover.zig:680 | fn popup_layer(ctx: *const Context) layer.Layer | The next existing layer over a modal is the tooltip priority. Use it to keep an anchored
+titan.overlays.popover.position | fn | ui/ymui/titan/overlays/popover.zig:685 | fn position(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side) metrics.Point | Place a known-size card at a box. Flip when the other side fits, then clamp to the frame.
+titan.overlays.popover.position_aligned | fn | ui/ymui/titan/overlays/popover.zig:697 | fn position_aligned(frame: metrics.Size, anchor: metrics.Rect, size: metrics.Size, preferred: Side, alignment: Align) metrics.Point | Place a known-size card at a box with cross-axis alignment (`start` or `end`).
 titan.overlays.popover_list.Error | alias | ui/ymui/titan/overlays/popover_list.zig:23 | const Error = List.Error
 titan.overlays.popover_list.ITEMS_MAX | const | ui/ymui/titan/overlays/popover_list.zig:24 | const ITEMS_MAX = 256
 titan.overlays.popover_list.Kind | enum | ui/ymui/titan/overlays/popover_list.zig:27 | const Kind = enum { choice, heading, rule }

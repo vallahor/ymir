@@ -677,7 +677,7 @@ fn draw_script_preview(
     const shown = if (script_long and !expanded) folded_script_preview(script) else script;
 
     _ = try kit.Card.new().tag("workflow_script_preview").padding(.sm).gap(.xs)
-        .begin(ctx, @src());
+        .clip_x(true).begin(ctx, @src());
     defer kit.Card.end(ctx);
     var box = elements.open(ctx);
     defer box.close();

@@ -574,7 +574,7 @@ pub const Context = struct {
     window: elements.Window,
 
     pub const SETTINGS_ROWS_MAX: u8 = 16;
-    pub const SCROLL_CLAIMS_MAX: usize = 64;
+    pub const SCROLL_CLAIMS_MAX: usize = 192;
 
     pub const ScrollEntry = struct {
         id: Id,

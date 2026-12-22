@@ -357,6 +357,7 @@ fn chip(which: Control, label: []const u8, width: f32, color: ColorToken) Elemen
     // when a three-byte ellipsis replaces the last one or two characters.
     const cut = visible.ptr != label.ptr;
     const box = control(which, width, if (cut) label else "").text_role(.small).text_color(color)
+        .accessible_label(if (which == .model) "Model" else "Access")
         .hover(HOVER).child(elements.fmt_text("{s}", .{visible}).whitespace_nowrap());
     return if (pixels) box.px(.md).rounded(.group) else box.justify_center().rounded(.pill);
 }

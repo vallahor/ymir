@@ -351,10 +351,9 @@ const Lint = struct {
         var at = start;
         for (0..DEPTH_MAX) |_| {
             const declared = lint.ctx.ids.get(at) orelse break;
-            if (declared.clip_x or declared.clip_y) {
-                if (lint.ctx.box_of(at)) |box| {
-                    lint.cut(&clip, box, declared.clip_x, declared.clip_y, at);
-                }
+            // A row with no clip can scroll its own content under the clip of its list.
+            if (lint.ctx.box_of(at)) |box| {
+                lint.cut(&clip, box, declared.clip_x, declared.clip_y, at);
             }
             at = declared.clip_parent;
         }

@@ -4125,3 +4125,63 @@ test "app timeline: live queued count propagates to scroll-to-end pill and toolt
         try toolbar_tip(&t, ctx, &app, "scroll_to_end"),
     );
 }
+
+/// Fails when a text or an icon in `card` draws past its right edge. The clip of the list around
+/// the card does not count: it is at the card edge only while the card fills the list.
+fn expect_ink_inside(result: titan.Frame, card: titan.metrics.Rect) !void {
+    var clips: [16]f32 = undefined;
+    var depth: usize = 0;
+    var seen: u32 = 0;
+    for (result.commands) |cmd| {
+        switch (cmd.kind) {
+            .scissor_start => |axes| {
+                const outer = if (depth > 0) clips[depth - 1] else std.math.inf(f32);
+                try testing.expect(depth < clips.len);
+                const right = cmd.box.x + cmd.box.width;
+                const inside = axes.horizontal and cmd.box.y >= card.y;
+                clips[depth] = if (inside) @min(outer, right) else outer;
+                depth += 1;
+            },
+            .scissor_end => depth -= 1,
+            .text => {
+                if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+                const edge = if (depth > 0) clips[depth - 1] else std.math.inf(f32);
+                const ink = @min(cmd.box.x + cmd.box.width, edge);
+                try testing.expect(ink <= card.x + card.width + 0.01);
+                seen += 1;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(seen > 0);
+}
+
+test "app timeline: a 300-character output line with wrap off draws no ink past the card edge" {
+    const long: [300]u8 = @splat('x');
+    const json = "{\"snapshot_seq\":1,\"session\":{\"id\":\"s_beta\",\"status\":\"idle\"," ++
+        "\"last_seq\":1},\"items\":[{\"id\":\"i_1\",\"kind\":\"tool_call\"," ++
+        "\"status\":\"completed\",\"data\":{\"tool\":\"bash\"," ++
+        "\"args\":{\"command\":\"make\"},\"output\":\"" ++ long ++ "\"}}]}";
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, .{
+        .ignore_unknown_fields = true,
+    });
+    try app.timeline.load(arena, snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 800, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    app.view.toggle_group(0);
+    app.view.set_open(0, true);
+    _ = try t.settle(ctx, &app);
+    const result = try titan.renderer.run_frame(ctx, &t, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "xxxxxxxx") != null);
+    const id = ctx.find_tag("tool_output") orelse return error.MissingCard;
+    try expect_ink_inside(result, ctx.box_of(id) orelse return error.MissingCard);
+}

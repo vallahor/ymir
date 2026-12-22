@@ -562,6 +562,11 @@ fn open_popover_body(
 /// Focus on the card itself moves to its first child stop, also when the children come later.
 /// Focus on a child that is gone (the last item, a Retry button) returns to the card.
 fn finalize_focus(ctx: *Context, state: *State, card_id: Id, stops_start: u32) void {
+    // A press on the card that no element in it took: the focus stays where it is.
+    const before = ctx.focus;
+    if (ctx.target_of(card_id)) |target| {
+        if (ctx.take_focus(target)) ctx.focus = before;
+    }
     if (ctx.focus != .none and ctx.focus == state.inner_focus and !ctx.ids.contains(ctx.focus)) {
         ctx.focus = card_id;
         ctx.refresh(@src());
