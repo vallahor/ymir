@@ -1,7 +1,10 @@
 # A real GUI receiver frame, with the no-model failure delivered by the scripted agent.
 size 1280 800
 wait "Send a prompt to start"
+key cmd+,
+settle
 agent {"type":"response","command":"set_model","success":false,"error":"No model is set.\nTo choose one: click the model chip under the prompt,\nor press ⌘K (Ctrl+K), type model, press Enter.\nOr set the model setting or YMIR_MODEL to provider/id.\nNo provider key is set. Set one in Settings → Providers,\nor export one, such as ANTHROPIC_API_KEY, and start the host again."}
+key escape
 wait "=No model is set." #2
 expect "To choose one: click the model"
 expect "the prompt,"
@@ -22,7 +25,10 @@ advance 8000
 wait-gone "=Copied"
 # Paragraphs beyond the height budget display an ellipsis but stay in the clipboard.
 size 320 240
+key cmd+,
+settle
 agent {"type":"response","command":"set_model","success":false,"error":"First error line\nSecond\nThird\nFourth\nFifth\nSixth\nSeventh\nEighth\nNinth\nTenth\nEleventh\nTwelfth\nThirteenth\nFinal overflow line"}
+key escape
 wait "=First error line" #2
 expect "=…"
 expect-gap "=First error line" "=…" 190 2 1

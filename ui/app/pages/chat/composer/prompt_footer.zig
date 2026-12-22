@@ -72,12 +72,7 @@ fn chip_widths(metrics: *const titan.Metrics, card: f32, advances: Widths) Width
     }
     const scale = d / 28;
     const inset: f32 = @floatFromInt(metrics.space(.md));
-    const gaps = comptime total: {
-        var sum: u8 = 0;
-        for (std.enums.values(Gap)) |item| sum += @backingInt(item);
-        break :total sum;
-    };
-    const room = card - 3 * d - gaps * scale - 2 * inset;
+    const room = controls_room(metrics, card);
     const extra = metrics.pixel_padding(2);
     const model = 2 * inset + @min(264 * scale, advances.model + extra);
     const access = 2 * inset + @min(264 * scale, advances.access + extra);
@@ -87,6 +82,18 @@ fn chip_widths(metrics: *const titan.Metrics, card: f32, advances: Widths) Width
         .model = @max(40 * scale, ratio * model),
         .access = @max(40 * scale, ratio * access),
     };
+}
+
+/// The room that the model chip, the hint and the access chip share, in pixels.
+fn controls_room(metrics: *const titan.Metrics, card: f32) f32 {
+    const d = diameter(metrics);
+    const inset: f32 = @floatFromInt(metrics.space(.md));
+    const gaps = comptime total: {
+        var sum: u8 = 0;
+        for (std.enums.values(Gap)) |item| sum += @backingInt(item);
+        break :total sum;
+    };
+    return card - 3 * d - gaps * (d / 28) - 2 * inset;
 }
 
 pub fn draw(
@@ -152,11 +159,17 @@ pub fn draw(
             .model = ctx.text_size(.small, model).width,
             .access = ctx.text_size(.small, access).width,
         });
+        const hint = if (recalled)
+            "Esc restores draft"
+        else if (submission == .queue) "Enter queues · ⌘Enter steers" else "";
+        // A hint that does not fit is not drawn: a fragment tells nothing.
+        const hint_room = controls_room(&ctx.metrics, width) - widths.model - widths.access;
+        const hint_fits = pixels and ctx.text_size(.small, hint).width <= hint_room;
         var footer: Footer = .{
             .submission = submission,
             .voice = voice,
             .width = width,
-            .recalled = recalled,
+            .hint = if (hint_fits) hint else "",
             .stopping = stopping,
             .attach = attach_open != null,
             .model = model,
@@ -184,7 +197,8 @@ const Footer = struct {
     voice: VoiceHud,
     width: f32,
     submission: Submission,
-    recalled: bool,
+    /// The text between the chips; empty: none.
+    hint: []const u8,
     stopping: bool,
     /// Attachments can be added: the paperclip opens the attach menu.
     attach: bool,
@@ -250,11 +264,8 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
             .text_role(.small).text_color(.muted).whitespace_nowrap());
         _ = row.child(div().w_full().items_center()
             .overflow_x_hidden().child(status));
-    } else if (pixels and (footer.recalled or submission == .queue)) {
-        // The hint can shrink to nothing. It must not push either chip or the send target.
-        const queue_hint = "Enter queues · ⌘Enter steers";
-        const hint = if (footer.recalled) "Esc restores draft" else queue_hint;
-        _ = row.child(div().w_full().overflow_x_hidden().child(elements.text(hint)
+    } else if (footer.hint.len > 0) {
+        _ = row.child(div().w_full().overflow_x_hidden().child(elements.text(footer.hint)
             .tag("prompt_hint").text_role(.small).text_color(.faint_text).whitespace_nowrap()));
     } else _ = row.child(div().w_full().h_full());
     if (pixels) _ = row.child(gap(.hint_access, scale));
@@ -265,6 +276,7 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         const cancel_btn = div().id("voice_cancel").tag("voice_cancel").semantic(.button)
             .w(.{ .fixed = d }).h_full().items_center().justify_center()
             .rounded(.pill).text_color(.muted).hover(HOVER)
+            .accessible_label("Cancel dictation")
             .tooltip_with("Cancel dictation · Esc", .{ .side = .above })
             .on_click(cx.listener_with(pick, @backingInt(Action.mic_cancel)))
             .child(elements.text("×").text_role(.small).whitespace_nowrap());
@@ -319,7 +331,7 @@ fn control(which: Control, width: f32, tip: []const u8) Element {
 
 /// A round target with a centered glyph: attach, mic, send and stop.
 fn glyph(which: Control, icon: Icon, d: f32, tip: []const u8) Element {
-    return control(which, d, tip).justify_center().rounded(.pill)
+    return control(which, d, tip).accessible_label(tip).justify_center().rounded(.pill)
         .child(elements.text(icon.glyph()).icon(icon).whitespace_nowrap());
 }
 

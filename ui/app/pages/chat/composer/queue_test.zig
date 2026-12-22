@@ -384,7 +384,9 @@ test "queue controls: a long queued line keeps the dashed bubble inside the pane
         try t.expect(edge.box.x >= list.x);
         try t.expect(edge.box.x + edge.box.width <= list.x + list.width);
         try t.expect(edge.box.width <= list.width * 0.8 + 0.5);
-        try t.expectEqual(list.x + list.width, edge.box.x + edge.box.width);
+        // The right edge of the timeline column, which a sent prompt also has.
+        const column_right = list.x + list.width - 16 * density;
+        try t.expectEqual(column_right, edge.box.x + edge.box.width);
     }
 }
 
@@ -464,10 +466,12 @@ test "queue controls: a queued prompt with images shows chips above its bubble" 
         try t.expectEqual(@as(usize, 2), drawn.len);
         const first = drawn[0].box;
         const second = drawn[1].box;
-        // Order: left-to-right "image 1", "image 2", right-aligned to the pane edge, 6*S apart.
+        // Order: left-to-right "image 1", "image 2", right-aligned to the timeline column, 6*S
+        // apart.
         try t.expect(first.x + first.width < second.x);
         try t.expectApproxEqAbs(6 * density, second.x - (first.x + first.width), 0.5);
-        try t.expectApproxEqAbs(list.x + list.width, second.x + second.width, 0.5);
+        const column_right = list.x + list.width - 16 * density;
+        try t.expectApproxEqAbs(column_right, second.x + second.width, 0.5);
         try t.expectApproxEqAbs(bubble.x + bubble.width, second.x + second.width, 0.5);
         try t.expectEqual(first.y, second.y);
         try t.expectEqual(first.height, second.height);
@@ -508,7 +512,8 @@ test "queue controls: a queued prompt with images only draws chips and no bubble
         try t.expectEqual(@as(usize, 2), drawn.len);
         const gap = drawn[1].box.x - (drawn[0].box.x + drawn[0].box.width);
         try t.expectApproxEqAbs(6 * density, gap, 0.5);
-        try t.expectApproxEqAbs(list.x + list.width, drawn[1].box.x + drawn[1].box.width, 0.5);
+        const column_right = list.x + list.width - 16 * density;
+        try t.expectApproxEqAbs(column_right, drawn[1].box.x + drawn[1].box.width, 0.5);
         try t.expectEqual(null, try recorded_box(&s, "border ", "tag=queue_bubble"));
         try t.expectEqual(null, s.ctx.find_tag("queue_bubble"));
         const send = try bubble_box(&s, "queue_send");
@@ -1552,7 +1557,8 @@ test "queue bubble: action row draws only the reference Send now, Edit and Remov
         try t.expect(label.x + label.width <= send.x + send.width);
         try t.expect(send.x + send.width < edit.x);
         try t.expect(edit.x + edit.width < remove.x);
-        try t.expectApproxEqAbs(list.x + list.width, remove.x + remove.width, 0.5);
+        const column_right = list.x + list.width - 16 * density;
+        try t.expectApproxEqAbs(column_right, remove.x + remove.width, 0.5);
         try t.expectEqual(titan.IconButton.side_of(&s.ctx.metrics, .default), edit.height);
         try t.expectEqual(edit.height, remove.height);
         // Only the Remove button draws an X inside the queue list at rest.

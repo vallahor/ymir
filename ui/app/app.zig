@@ -98,7 +98,11 @@ pub const SessionsError = Allocator.Error || error{
 pub const SessionKind = enum { existing, created };
 
 /// The pane that takes the keys.
-pub const Pane = enum(u8) { sidebar, timeline, composer, diff_view };
+/// `chrome` is the title strip, the tabs and the status row: Tab walks their controls.
+pub const Pane = enum(u8) { sidebar, timeline, composer, diff_view, chrome };
+
+/// The chrome controls that one Tab walk can reach.
+const CHROME_STOPS_MAX = 48;
 
 /// Where a popup shows: `modal` floats it over the frame in a layer; `flow` puts it in the
 /// frame's flow above the composer, and the timeline gives it the lines.
@@ -595,8 +599,12 @@ pub const App = struct {
     panels: frame_layout.Panels = .{},
     /// Where each panel docks: the tree that the cards row draws.
     dock: dock_file.Tree = .default,
+    /// The dock tree before the last Reset or Load layout: Undo in its notice takes it back.
+    dock_undo: dock_file.Tree = .default,
     /// The areas of the tree's nodes in the last frame: the drop targets of a dragged tab.
     dock_placed: frame_layout.Placed = .{},
+    /// A side had the room of the chat card in the last frame (a narrow window).
+    chat_covered: bool = false,
     /// The split ratio at the start of a dock divider drag.
     dock_grab_ratio: f32 = 0.5,
     /// The handle that drags each panel (a tab, or the sidebar's top edge), by its id.
@@ -730,6 +738,11 @@ pub const App = struct {
     launcher_button: titan.Id = .none,
     launcher_menu: titan.Id = .none,
     pane_ids: std.EnumArray(Pane, titan.Id) = .initFill(.none),
+    /// The chrome controls of the last frame, in the Tab order.
+    chrome_stops: [CHROME_STOPS_MAX]titan.Id = @splat(.none),
+    chrome_stop_count: u8 = 0,
+    /// The pane that had the keys when the open overlay took them; null: no overlay is open.
+    overlay_pane: ?Pane = null,
     /// The theme the context has; null: the app set none yet.
     contrast: i32 = 100,
     window_themes: @import("pages/settings/WindowThemes.zig") = .{},
@@ -3830,6 +3843,10 @@ pub const App = struct {
     pub fn apply_toast_action(app: *App, ctx: *Context, action: toasts_file.Action) void {
         switch (action) {
             .none => return,
+            .restore_layout => {
+                app.dock_set(app.dock_undo);
+                ctx.refresh(@src());
+            },
             .open_storage => {
                 app.settings_window.open_page(.storage);
                 ctx.refresh(@src());
@@ -4023,6 +4040,8 @@ pub const App = struct {
     /// A popup takes the keys before the panes: the card and the navigation take them all; the
     /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
+        app.settle_overlay_focus(ctx);
+        defer app.settle_overlay_focus(ctx);
         const frame_metrics = &ctx.metrics;
         if (frame_metrics.unit == .pixel) {
             if (app.window_themes.editor.save_pending) {
@@ -4100,8 +4119,7 @@ pub const App = struct {
         }
         const had_card = app.card.request().len > 0 and !app.card.answered;
         const composer_typing_allowed = app.focus == .composer and !subagent_view and
-            !app.quit_dialog.open and !app.cleanup.open and !app.layout_dialog.open and
-            !app.profiler.open;
+            !app.dialog_open();
         if (composer_typing_allowed and !had_card) {
             app.card.note_typing(ctx, true);
         }
@@ -4357,10 +4375,13 @@ pub const App = struct {
             app.diff.launcher == .closed)
         {
             app.terminal_shortcut(ctx);
-            if (app.focus == .diff_view and app.terminals.selected != null and
-                app.panels.shown(.right) and !app.composer.image_preview.shown)
+            if (app.terminals.selected != null and app.panels.shown(.right) and
+                !app.composer.image_preview.shown)
             {
-                try app.terminals.input(ctx, app.gpa);
+                if (app.focus == .diff_view)
+                    try app.terminals.input(ctx, app.gpa)
+                else
+                    app.terminals.take_wheel(ctx);
             }
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
@@ -4448,8 +4469,14 @@ pub const App = struct {
             if (!blocked and app.focus == .diff_view and app.panels.shown(.right) and
                 app.terminals.selected == null)
             {
-                if (app.files_source_active(ctx)) {
+                if (app.files_active() and app.files.open_len > 0 and
+                    app.files.preview == .ready)
+                {
                     app.files.find.open_keys(ctx);
+                    // The bar searches the source text: a rendered preview turns to it.
+                    if (app.files.find.focus and !app.files.showing_source(ctx)) {
+                        app.files.markdown.mode = .source;
+                    }
                 } else if (app.diff.surface == .diff) {
                     app.diff.find.open_keys(ctx);
                     if (!app.diff.find.shown and ctx.focus == .none) {
@@ -4563,6 +4590,7 @@ pub const App = struct {
             ctx.refresh(@src());
         }
         app.dock_placed = placed;
+        app.settle_covered_chat(ctx);
         const chat = placed.item_rect(&app.dock, .chat, diff_view.Sizes.of(frame_metrics).strip);
         const cards_height = chat.height;
         const pixels = frame_metrics.unit == .pixel;
@@ -4596,7 +4624,7 @@ pub const App = struct {
             sizes,
             app.crumbs(project_entries),
             &app.panels,
-            &app.subagents,
+            app,
             &app.crumb_menu,
             &app.title_drag,
         )) {
@@ -4686,7 +4714,9 @@ pub const App = struct {
         try app.draw_quick_switcher(ctx);
         const toast_action = try toasts_file.draw(&app.toasts, ctx);
         app.apply_toast_action(ctx, toast_action);
-        try app.end_session.draw(ctx);
+        const end_id = app.end_session.session_bytes[0..app.end_session.session_len];
+        const end_name = if (app.find_session(end_id)) |index| app.session_title(index) else end_id;
+        try app.end_session.draw(ctx, end_name);
         if (app.end_session.take()) |taken| {
             app.end_taken = taken;
             app.ask(.end_session);
@@ -4743,7 +4773,12 @@ pub const App = struct {
         if (app.rebuild.tick(&app.composer, ctx.now_ms)) |wake_ms| ctx.wake_at(wake_ms, @src());
         try sidebar.sidebar_post(app, ctx);
         if (app.debug_overlay) try frame_layout.draw_debug(ctx, &app.debug_stats);
+        if (app.focus == .timeline and ctx.tabs.visible and !app.dialog_open()) {
+            try frame_layout.draw_focus_ring(ctx, app.pane_ids.get(.timeline));
+        }
         frame_layout.frame_end(ctx);
+        // A sidebar that covers the chat goes when the user opens a session from it.
+        if (app.intent == .open and chat.width <= 0) app.panels.forced.set(.left, false);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
@@ -4752,6 +4787,8 @@ pub const App = struct {
         } else if (app.view.last_outer != .none) {
             app.pane_ids.set(.timeline, app.view.last_outer);
         }
+        app.collect_chrome_stops(ctx);
+
         if (chat.width <= 0 or status_lines == 0 or app.active_subagent_tab() != null) {
             app.status.usage_popover.dismiss(&app.status.usage);
             if (app.status.more.card != .none) app.skills.close();
@@ -4814,7 +4851,11 @@ pub const App = struct {
                 ctx.focus = .none;
                 app.toggle_skills(ctx);
             },
-            .closed => app.skills.close(),
+            .closed => {
+                app.skills.close();
+                // As the model and Auto menus: the closed menu gives the keys to the prompt.
+                if (app.status.more.focused(ctx)) ctx.focus = .none;
+            },
             .subscription => app.open_subscription_settings(ctx),
             .profiler => app.open_profiler(ctx),
             .none => {},
@@ -5504,6 +5545,7 @@ pub const App = struct {
         else
             .none;
         try app.files.draw(app.gpa, ctx, width, .{
+            .images = &app.images,
             .font = app.code_font,
             .focused = app.focus == .diff_view,
             .composer = ctx.find_tag("prompt_card") orelse .none,
@@ -5728,6 +5770,7 @@ pub const App = struct {
                     .tag("diff_view").flex_col().size_full());
                 defer view.end(ctx);
                 const opts: @TypeOf(app.files).Options = .{
+                    .images = &app.images,
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
                     .composer = ctx.find_tag("prompt_card") orelse .none,
@@ -6664,21 +6707,10 @@ pub const App = struct {
                 var hasher = std.hash.Wyhash.init(0);
                 for (kinds, 0..) |kind, row_idx| {
                     if (masked_n >= masked_buf.len) break;
-                    const body_slice = app.timeline.store.items[bodies[row_idx].start..][0..bodies[row_idx].len];
                     const should_mask = switch (kind) {
                         .request => switch (details[row_idx].request.kind) {
                             .tool, .command, .file_change => false,
                             .select, .confirm, .input, .editor => app.popup_style == .modal,
-                        },
-                        .notice => details[row_idx].notice.level == .@"error" and blk: {
-                            if (app.toasts.is_dismissed_error(body_slice)) break :blk true;
-                            var err_buf: [512]u8 = undefined;
-                            const condensed = timeline_layout.condense_error_notice(
-                                body_slice,
-                                &err_buf,
-                            );
-                            break :blk condensed.has_details and
-                                app.toasts.is_dismissed_error(condensed.summary);
                         },
                         else => false,
                     };
@@ -7009,12 +7041,9 @@ pub const App = struct {
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
-            .focused = !app.files.finder_shown and !app.view.find.shown and
-                app.focus == .composer and !app.layout_dialog.open and
-                !app.settings_window.shown and !app.usage_page.shown and !app.profiler.open and
-                !app.diff.body.comment_open and
-                !app.files.body.comment_open and !app.status.more.focused(ctx) and
-                app.status.more.card == .none and
+            .focused = app.focus == .composer and !app.dialog_open() and
+                !app.view.find.shown and !app.diff.body.comment_open and
+                !app.files.body.comment_open and
                 (popup == .none or (above and popup != .palette) or
                     (popup == .card and !app.card.armed and !app.card.ask.active() and
                         card_row != null and
@@ -7238,6 +7267,93 @@ pub const App = struct {
         return app.side.ctx_menu.open or app.side.target_menu.open or app.view.ctx_menu.open or
             app.subagent_view.ctx_menu.open or app.files.menu != null or
             app.diff.launcher == .subagent;
+    }
+
+    /// A window, a dialog or the More menu is open: it owns the keys.
+    fn dialog_open(app: *const App) bool {
+        return app.settings_window.shown or app.usage_page.shown or app.profiler.open or
+            app.layout_dialog.open or app.quit_dialog.open or app.cleanup.open or
+            app.end_session.open or app.quick_switcher.shown or app.files.finder_shown or
+            app.status.more.card != .none;
+    }
+
+    /// Whether the open session draws its timeline where the user can read it.
+    pub fn chat_in_view(app: *const App) bool {
+        return !app.chat_covered and !app.panel_maxed and !app.dialog_open() and
+            app.active_subagent_tab() == null;
+    }
+
+    /// The one rule for the keys of an overlay (a dialog, a menu or a popup). It has them while
+    /// it is open. When the last one closes, the panel gets them back if it had them, else the
+    /// prompt: the sidebar, the timeline and the chrome take no text, and the press that opened
+    /// the overlay possibly moved the focus there. An action that moved the focus itself wins.
+    fn settle_overlay_focus(app: *App, ctx: *Context) void {
+        const open = app.dialog_open() or app.palette.shown or app.skills.shown or
+            app.diff.launcher != .closed or app.crumb_menu.anchor != .none or
+            app.context_menu_open();
+        const before = app.overlay_pane orelse {
+            if (open) app.overlay_pane = app.focus;
+            return;
+        };
+        if (open) return;
+        app.overlay_pane = null;
+        if (app.focus != before or before == .diff_view) return;
+        // Copy and Quote read a selection of the timeline while the timeline has the keys. A side
+        // that covers the chat keeps them.
+        if (before == .timeline and app.view.selection.anchor != null) return;
+        if (app.chat_covered) return;
+        app.focus = .composer;
+        ctx.refresh(@src());
+    }
+
+    /// The keys go to what the user sees. A side that takes the room of the chat card also takes
+    /// its keys; an action that then gives the keys to the chat shows the chat again.
+    fn settle_covered_chat(app: *App, ctx: *Context) void {
+        const was_covered = app.chat_covered;
+        app.chat_covered = app.dock_placed.cards.center <= 0 and !app.panel_maxed;
+        if (!app.chat_covered) return;
+        if (app.focus != .composer and app.focus != .timeline) return;
+        if (was_covered) {
+            app.panels.toggle(if (app.panels.drawn(.right)) .right else .left);
+        } else {
+            app.focus = if (app.panels.drawn(.right)) .diff_view else .sidebar;
+        }
+        ctx.refresh(@src());
+    }
+
+    /// The tab stops outside the timeline, the prompt and the right panel.
+    fn collect_chrome_stops(app: *App, ctx: *const Context) void {
+        app.chrome_stop_count = 0;
+        if (ctx.metrics.unit != .pixel or ctx.tabs.trap_count > 0) return;
+        const prompt = ctx.find_tag("prompt") orelse .none;
+        for (ctx.tabs.stops.items) |stop| {
+            if (app.chrome_stop_count == CHROME_STOPS_MAX) return;
+            const box = ctx.box_of(stop.id) orelse continue;
+            const center: titan.metrics.Point = .{
+                .x = box.x + box.width / 2,
+                .y = box.y + box.height / 2,
+            };
+            if (stop.id == prompt) continue;
+            const chips = app.composer.chip_targets[0..app.composer.chip_target_count];
+            const chip = for (chips) |target| {
+                if (target.id == stop.id) break true;
+            } else false;
+            if (chip) continue;
+            const in_pane = for ([_]Pane{ .timeline, .diff_view }) |pane| {
+                const pane_box = ctx.box_of(app.pane_ids.get(pane)) orelse continue;
+                if (pane_box.contains(center)) break true;
+            } else false;
+            if (in_pane) continue;
+            app.chrome_stops[app.chrome_stop_count] = stop.id;
+            app.chrome_stop_count += 1;
+        }
+    }
+
+    /// The chrome control after `from`; null: the walk is at its end.
+    fn next_chrome_stop(app: *const App, from: titan.Id) ?titan.Id {
+        const stops = app.chrome_stops[0..app.chrome_stop_count];
+        const at = std.mem.findScalar(titan.Id, stops, from) orelse return null;
+        return if (at + 1 < stops.len) stops[at + 1] else null;
     }
 
     /// The `/` menu's keys, before the composer's.
@@ -7986,15 +8102,16 @@ pub const App = struct {
                 app.layout_dialog.begin();
                 ctx.refresh(@src());
             },
-            .reset_layout, .load_layout, .delete_layout => {
+            .reset_layout, .load_layout => {
                 app.pending_dock_command = hook;
-                const label: []const u8 = switch (hook) {
-                    .reset_layout => "Reset layout",
-                    .load_layout => "Loaded layout",
-                    .delete_layout => "Deleted layout",
-                    else => unreachable,
-                };
-                app.toasts.push(.info, label, ctx.now_ms +| toasts_file.ERROR_MS);
+                app.dock_undo = app.dock;
+                const label = if (hook == .reset_layout) "Reset layout" else "Loaded layout";
+                app.toasts.push_undo(label, .restore_layout, "", "", 0, ctx.now_ms);
+                ctx.refresh(@src());
+            },
+            .delete_layout => {
+                app.pending_dock_command = hook;
+                app.toasts.push(.info, "Deleted layout", ctx.now_ms +| toasts_file.ERROR_MS);
                 ctx.refresh(@src());
             },
         }
@@ -8649,11 +8766,14 @@ pub const App = struct {
         return app.dock.nodes[@backingInt(place.leaf)].leaf.active == place.slot;
     }
 
-    fn files_source_active(app: *const App, ctx: *const Context) bool {
-        const on_files = app.diff.surface == .files or
+    fn files_active(app: *const App) bool {
+        return app.diff.surface == .files or
             (app.diff.surface == .diff and app.diff.file_shown) or
             app.dock_item_shown(.files) or app.dock_item_shown(.file);
-        return on_files and app.files.showing_source(ctx);
+    }
+
+    fn files_source_active(app: *const App, ctx: *const Context) bool {
+        return app.files_active() and app.files.showing_source(ctx);
     }
 
     fn finish_files_frame(app: *App, ctx: *Context) Error!void {
@@ -8944,6 +9064,11 @@ pub const App = struct {
         if (app.focus == .diff_view and !app.panels.shown(.right)) app.focus = .composer;
         // A hidden sidebar gives its keys to the composer.
         if (!app.panels.shown(.left) and app.focus == .sidebar) app.focus = .composer;
+        // Shift+Tab moves the focus of the kit; the chrome gives the keys back when it loses it.
+        const stops = app.chrome_stops[0..app.chrome_stop_count];
+        if (std.mem.findScalar(titan.Id, stops, ctx.focus) != null) {
+            if (ctx.tabs.visible) app.focus = .chrome;
+        } else if (app.focus == .chrome) app.focus = .composer;
         const blocked = app.shortcuts_blocked();
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
@@ -8988,7 +9113,7 @@ pub const App = struct {
                     continue;
                 }
             }
-            if (key.code == .enter and ctx.tabs.visible and app.status.more.focused(ctx)) continue;
+            if (pane == .chrome and key.code != .tab) continue;
             if ((key.code == .enter or (key.code == .codepoint and key.codepoint == ' ')) and
                 app.composer.chip_focused(ctx)) continue;
             if (blocked) {
@@ -9025,12 +9150,16 @@ pub const App = struct {
                             @src(),
                         );
                     } else {
-                        if (app.composer.chip_focused(ctx) or
-                            app.status.more.focused(ctx))
-                        {
+                        // Shift+Tab enters the chrome; its last control goes on to the panes.
+                        const next = if (pane == .chrome) app.next_chrome_stop(ctx.focus) else null;
+                        if (next) |stop| {
+                            ctx.focus_from_keyboard(stop, @src());
+                        } else {
                             ctx.focus = .none;
+                            ctx.tabs.visible = true;
+                            app.focus = next_pane(pane, app.panels.shown(.left));
+                            ctx.refresh(@src());
                         }
-                        app.focus = next_pane(pane, app.panels.shown(.left));
                     }
                 },
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
@@ -9042,7 +9171,7 @@ pub const App = struct {
                     } else if (app.diff.body.selection) |selection| {
                         try selection.copy(&app.diff.rows, ctx);
                     },
-                    .composer => unreachable,
+                    .composer, .chrome => unreachable,
                 },
             }
         }
@@ -9119,12 +9248,12 @@ fn signal_label(buffer: []u8, sig: i64) []const u8 {
 }
 
 /// Tab goes from the sidebar to the timeline, to the composer, and back to the sidebar when it
-/// shows.
+/// shows; the chrome, which Shift+Tab enters, goes on to the sidebar.
 fn next_pane(pane: Pane, show_sidebar: bool) Pane {
     return switch (pane) {
         .sidebar => .timeline,
         .timeline => .composer,
-        .composer, .diff_view => if (show_sidebar) .sidebar else .timeline,
+        .composer, .diff_view, .chrome => if (show_sidebar) .sidebar else .timeline,
     };
 }
 
@@ -9140,7 +9269,7 @@ pub fn command_of(key: titan.event.Key, pane: Pane) ?KeyCommand {
     if (pane == .timeline and key.code == .down and key.mods.is_command()) return .follow;
     if (!key.mods.is_none()) return null;
     if (key.code == .tab) return .switch_pane;
-    if (pane == .composer or pane == .diff_view) return null;
+    if (pane == .composer or pane == .diff_view or pane == .chrome) return null;
     return switch (key.code) {
         .up => .up,
         .down => .down,
@@ -9155,7 +9284,7 @@ pub fn command_of(key: titan.event.Key, pane: Pane) ?KeyCommand {
                 ' ' => .enter,
                 else => null,
             },
-            .composer, .diff_view => null,
+            .composer, .diff_view, .chrome => null,
         },
         else => null,
     };

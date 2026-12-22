@@ -1017,29 +1017,31 @@ pub fn draw_steps(
             .faint_text
         else
             .text;
-        const head = div().w(.grow).gap(.sm).items_start()
+        // The title and the lines below it share one column beside the icon.
+        const column = div().flex_col().w(.grow).min_w(0).gap(.xs)
+            .child(elements.fmt_text("{d}. {s}", .{ s.n, s.title }).text_color(title_color));
+        const row = div().key(step_idx).w(.grow).gap(.sm).items_start()
             .child(elements.text(si.icon.glyph()).icon(si.icon).text_color(si.color)
                 .whitespace_nowrap())
-            .child(elements.fmt_text("{d}. {s}", .{ s.n, s.title }).text_color(title_color));
-        const column = div().flex_col().key(step_idx).w(.grow).gap(.xs).child(head);
+            .child(column);
 
         const meta = try step_meta_line(gpa, p, s, compact);
         defer gpa.free(meta);
         if (meta.len > 0) {
-            _ = column.child(div().w(.grow).pl(.lg).child(elements.text(meta)
-                .text_role(.small).text_color(.faint_text).whitespace_nowrap()));
+            _ = column.child(elements.text(meta)
+                .text_role(.small).text_color(.faint_text).whitespace_nowrap());
         }
         if (!compact and s.summary.len > 0) {
-            _ = column.child(div().w(.grow).pl(.lg).child(elements.text(s.summary)
-                .text_role(.small).text_color(.muted)));
+            _ = column.child(elements.text(s.summary)
+                .text_role(.small).text_color(.muted));
         }
         if (s.brief.len > 0) {
-            const brief = div().w(.grow).pl(if (compact) .lg else .xl).gap(.sm);
+            const brief = div().w(.grow).gap(.sm);
             if (!compact) _ = brief.child(Rule.v(if (ctx.metrics.unit == .pixel) 2 else 1));
             _ = column.child(brief.child(elements.text(s.brief).text_role(.small)
                 .text_color(.muted)));
         }
-        try tree.lower(ctx, column);
+        try tree.lower(ctx, row);
     }
 }
 
@@ -1145,9 +1147,15 @@ pub fn draw(
     // Hairline border under header bar.
     try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
 
-    const content_h = estimate_body_height(ctx, plan, view.others.items.len);
+    const body_id = try ctx.make_id(@src(), .{ .number = @bitCast(plan.id) });
+    const root_rect = ctx.box_of(root);
+    // The body wraps to the pane: its height is the height that it had when it was drawn.
+    const content_h = if (ctx.box_of(body_id)) |rect| rect.height else height: {
+        ctx.refresh(@src());
+        break :height if (root_rect) |rect| rect.height else ctx.metrics.size.height;
+    };
     const pane_w = @max(1, width);
-    const root_h = if (ctx.box_of(root)) |rect| rect.height else ctx.metrics.size.height;
+    const root_h = if (root_rect) |rect| rect.height else ctx.metrics.size.height;
     const hdr_h = if (ctx.box_of(header_id)) |rect| rect.height else ctx.metrics.line * 3;
     const scroll_h = @max(1, root_h - hdr_h - 1);
     const bar_w = if (content_h > scroll_h) titan.ScrollArea.bar_thickness(ctx) else 0;
@@ -1163,8 +1171,7 @@ pub fn draw(
     const guidance = try progress_guidance(gpa, plan, 0, "");
     defer gpa.free(guidance);
     var body_tree = elements.open(ctx);
-    const body = div().flex_col().w(.grow).p(.md).gap(.md)
-        .child(elements.text(prog).text_role(.small))
+    const body = div().with_id(body_id).tag("plan_body").flex_col().w(.grow).p(.md).gap(.md)
         .child(elements.text(guidance).text_role(.small).text_color(.muted));
     if (plan.summary.len > 0) {
         _ = body.child(elements.text(plan.summary).text_role(.small).text_color(.muted));
@@ -1203,19 +1210,6 @@ pub fn draw(
         }
     }
     return action;
-}
-
-fn estimate_body_height(ctx: *const Context, p: Plan, others_count: usize) f32 {
-    const line = ctx.metrics.line;
-    var rows: f32 = 4;
-    if (p.summary.len > 0) rows += 2;
-    for (p.steps) |s| {
-        rows += 2.2;
-        if (s.summary.len > 0) rows += 1.5;
-        if (s.brief.len > 0) rows += 1.5;
-    }
-    if (others_count > 0) rows += 1.5 + @as(f32, @floatFromInt(others_count)) * 1.6;
-    return rows * line + 4 * line;
 }
 
 const PLAN_SUMMARY_CLIP_MAX: usize = 120;

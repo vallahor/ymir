@@ -9788,6 +9788,7 @@ fn message_footer(
         .feedback = .beside_after,
         .gap = .md,
     });
+    if (!user) try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
     if (!user) {
         if (timeline) |tl| {
             const span = turn_span(tl, row.index);
@@ -9814,7 +9815,6 @@ fn message_footer(
             }
         }
     }
-    if (!user) try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
     var entry_buf: [32]u8 = undefined;
     const entry_id = if (row.id.len > 0)
         row.id
@@ -10611,7 +10611,12 @@ fn draw_line(
                     row.detail.notice.level == .warning or
                     row.detail.notice.level == .@"error";
                 if (condensed.has_details) {
-                    const summary = elements.text(clip(condensed.summary)).text_color(.danger);
+                    // One line that leaves room for the close button; Details has the whole text.
+                    const reserve = ctx.metrics.line + ctx.metrics.gap(.lg);
+                    var fit_buffer: [err_buf.len + 3]u8 = undefined;
+                    const text = clip(condensed.summary);
+                    const shown = fit_room(ctx, row_id, reserve, .ui, text, &fit_buffer);
+                    const summary = elements.text(shown).text_color(.danger);
                     try tree.lower(ctx, summary.whitespace_nowrap());
                 } else {
                     // A notice is its text alone (reference: src/agent/adapter.odin:186-190);
@@ -10622,7 +10627,26 @@ fn draw_line(
                         .@"error" => .danger,
                     };
                     const text = clip(if (part.len > 0) part else row.title);
-                    try tree.lower(ctx, elements.text(text).text_color(color).whitespace_nowrap());
+                    const reserve = if (dismissible)
+                        ctx.metrics.line + ctx.metrics.gap(.lg)
+                    else
+                        0;
+                    const text_id = try ctx.make_id(@src(), .{ .number = row.index });
+                    var fit_buffer: [LINE_BYTES_MAX + 3]u8 = undefined;
+                    const shown = fit_room(ctx, row_id, reserve, .ui, text, &fit_buffer);
+                    const is_cut = shown.len != text.len;
+                    var notice = elements.text(shown).text_color(color).whitespace_nowrap();
+                    // A cut notice gives its whole text on hover.
+                    if (is_cut) {
+                        const hit = try titan.element.interact(ctx, @src(), text_id, .{
+                            .tab = null,
+                        });
+                        notice = div().with_id(text_id).hit(hit).child(notice);
+                    }
+                    try tree.lower(ctx, notice);
+                    if (is_cut) {
+                        try titan.Tooltip.new(text_id).text(text).side(.above).show(ctx);
+                    }
                 }
                 if (dismissible) {
                     const dismiss_id = try ctx.make_id(@src(), .{ .number = row.index });
@@ -11811,12 +11835,17 @@ fn draw_mermaid_block(
     defer card_scope.end(ctx);
     const copy_key: titan.id.Key = .{ .number = (@as(u64, row.index) << 32) | key.start };
     {
-        var hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .key(copy_key.number).w(.grow).h(.{ .fixed = header_h })
-            .pl(.md).pr(.md).gap(.sm).items_center());
+        // The builders need an open tree; the buttons below need it closed.
+        const hdr = hdr: {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            break :hdr try tree.begin(ctx, div().at(@src())
+                .key(copy_key.number).w(.grow).h(.{ .fixed = header_h })
+                .pl(.md).pr(.md).gap(.sm).items_center()
+                .child(file_icon(fence_icon("mermaid")))
+                .child(small_text(elements.text("mermaid"), .muted)));
+        };
         defer hdr.end(ctx);
-        try hdr.lower(ctx, file_icon(fence_icon("mermaid")));
-        try hdr.lower(ctx, small_text(elements.text("mermaid"), .muted));
         try titan.spacer(ctx, @src(), copy_key);
         if (try titan.Button.draw(ctx, @src(), "Show source", .{
             .key = copy_key,
@@ -11833,6 +11862,7 @@ fn draw_mermaid_block(
             .key = copy_key,
             .tag = "copy_mermaid",
             .look = .plain_icon,
+            .side = ctx.metrics.line,
             .icon_size = .small,
             .feedback = .beside_before,
         });

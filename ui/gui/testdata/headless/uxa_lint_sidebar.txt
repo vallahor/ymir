@@ -1,0 +1,5 @@
+# Layout lint of the main window with sessions in the sidebar.
+size 1400 900
+wait "alpha one"
+expect-layout sizes
+quit

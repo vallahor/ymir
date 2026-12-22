@@ -54,19 +54,9 @@ tabs_follow: 2026-11-22 real-resource: center tabs: the reference runner's tabs-
 tabs_order: 2026-12-03 product-defect: subagents fixture runs; fails at line 9: item 2 is not right of the one before (54 <= 54)
 tabs_scroll: 2026-12-03 product-defect: a subagent tab opens on a click and can be pinned, but the tab strip does not scroll with the wheel and a new tab past the right edge stays out of view; the script waits for tabs that opened on their own: does not draw "Task number 7 for the strip" #2 (line 10)
 tabs_scroll_reverse: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
-terminal_select: 2026-12-04 product-defect: word and drag copy pass; wheel scrollback leaves "=200" visible (line 21)
 themes_targino_source: 2026-12-05 product-defect: expect-fill runs; fails at line 15: pixel (1640,1470) #121112, want #191319 (Appearance Interface theme menu draws around x=923..1026 y=436..685, not 820 735); right pane also has no Files view (line 24)
 tool_output: 2026-11-22 product-defect: drawn 1 times, want none (line 16)
 tooltip: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
-uxa_chat_ask_narrow: 2026-12-22 product-defect: CHAT-02 (docs/design/gui-audit/chat.md): Submit answers is outside the ask card (line 19)
-uxa_chat_bubble_edges: 2026-12-22 product-defect: CHAT-08: the right edges of a sent and a queued prompt differ by 17 px (line 13)
-uxa_chat_error_twice: 2026-12-22 product-defect: CHAT-07: one failed turn draws its error in the timeline and in a notice (line 13)
-uxa_chat_exit_queue: 2026-12-22 product-defect: CHAT-10: a queued prompt is not drawn after the agent exits (line 10)
-uxa_chat_home_enter: 2026-12-22 product-defect: CHAT-09: Enter does not start the chat on the start page (line 13)
-uxa_chat_home_focus: 2026-12-22 product-defect: CHAT-03: the start page opens without focus in its prompt (line 10)
-uxa_chat_image_alt: 2026-12-22 product-defect: CHAT-06: a Markdown image leaves a stray "!" (line 12)
-uxa_chat_mermaid: 2026-12-22 product-defect: CHAT-01: a mermaid block in a reply stops the app
-uxa_chat_more_focus: 2026-12-22 product-defect: CHAT-04: Escape from the More menu does not give the keys back to the prompt (line 13)
 uxa_chat_tab_order: 2026-12-22 product-defect: CHAT-05: Tab does not reach the prompt footer (line 37)
 usage_gpt: 2026-11-22 real-resource: needs host state: usage
 usage_gpt_error: 2026-11-22 real-resource: needs host state: usage
@@ -86,45 +76,40 @@ subagent_role_metadata: 2026-12-03 product-defect: subagents fixture runs; fails
 subagent_shared_diff_source: 2026-12-03 product-defect: subagents fixture runs; fails at line 4: not drawn: "Shared fixture Main" #1; the sidebar row draws "Shared fixture M…" at 1700 px: the row has the "▾ 2" fold of the host's background roster before the session opens, where the reference lists subagents only under an open session (side_subagents, src/gui/app_sidebar.odin:380; nw needs find_open, :740); needs a user decision on background rosters (HF3)
 subagent_stats: 2026-12-03 product-defect: the sidebar hover card shows "claude-sonnet-4-6:high · reported $0.42 · 12k in / 1.1k out" with no ctx, and the status row draws "{model}" as raw text: does not draw "claude-sonnet-4-6 · reported $0.42 · ctx 8%" (line 22)
 subagents_cleanup: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed subagent" (line 25)
-uxa_work_diff_long_path: 2026-12-22 product-defect: WORK-01: a long path pushes the header buttons out of the pane
-uxa_work_diff_tooltip: 2026-12-22 product-defect: WORK-13: the Open button of a diff file header has no tooltip
-uxa_work_files_arrow: 2026-12-22 product-defect: WORK-09: Down does not move the selection of the Files filter
-uxa_work_files_esc: 2026-12-22 product-defect: WORK-12: Escape does not clear the Files filter
-uxa_work_files_image: 2026-12-22 product-defect: WORK-10: Files has no image preview
-uxa_work_files_long: 2026-12-22 product-defect: WORK-07: the Files filter results do not scroll
-uxa_work_files_md_find: 2026-12-22 product-defect: WORK-03: Cmd+F in a markdown preview opens the find of the chat
-uxa_work_plan_twice: 2026-12-22 product-defect: WORK-11: the Plan page shows its counts two times
-uxa_work_tab_label: 2026-12-22 product-defect: WORK-08: the Git tab gets the name Diff when Plan opens
-uxa_work_term_find_click: 2026-12-22 product-defect: WORK-04: a click with the find bar open selects one row too low
-uxa_work_term_history: 2026-12-22 product-defect: WORK-06: terminal find does not search earlier output
-uxa_work_term_scroll: 2026-12-22 product-defect: WORK-05: the wheel does not scroll the terminal
 wrap_lines: 2026-12-03 product-defect: a selection drag held at the right edge of a tool output does not scroll the box: the clipboard ends at the visible edge (line 57)
 ymir_subagent_model: 2026-12-03 product-defect: the subagent's Change model… menu lists the models but has no "provider/id" footer with Apply: does not draw "openai/gpt-5" (line 16)
-uxa_shell_switcher_focus: 2026-12-22 product-defect: SHELL-01 Cmd+P text goes to the composer (docs/design/gui-audit/shell.md)
-uxa_shell_narrow_toggle: 2026-12-22 product-defect: SHELL-02 the left panel button does nothing at 600 px (docs/design/gui-audit/shell.md)
-uxa_shell_narrow_sidebar: 2026-12-22 product-defect: SHELL-03 the sidebar is about 94 px wide at 740 px (docs/design/gui-audit/shell.md)
-uxa_shell_notice_clip: 2026-12-22 product-defect: SHELL-04 a long error hides its close button (docs/design/gui-audit/shell.md)
-uxa_shell_switcher_clip: 2026-12-22 product-defect: SHELL-05 the switcher is taller than a small window (docs/design/gui-audit/shell.md)
-uxa_shell_return_usage: 2026-12-22 product-defect: SHELL-06 no focus return from Usage (docs/design/gui-audit/shell.md)
-uxa_shell_end_title: 2026-12-22 product-defect: SHELL-08 the End session dialog shows the session id (docs/design/gui-audit/shell.md)
-uxa_shell_switcher_jump: 2026-12-22 product-defect: SHELL-09 the search field moves while the user types (docs/design/gui-audit/shell.md)
-uxa_shell_switcher_columns: 2026-12-22 product-defect: SHELL-10 result titles do not align (docs/design/gui-audit/shell.md)
-uxa_shell_panel_tips: 2026-12-22 product-defect: SHELL-12 the panel buttons have no tooltip (docs/design/gui-audit/shell.md)
-uxa_shell_crumb_id: 2026-12-22 product-defect: SHELL-13 the breadcrumb shows a subagent id (docs/design/gui-audit/shell.md)
-uxa_shell_shortcut_order: 2026-12-22 product-defect: SHELL-14 one shortcut has another sign order (docs/design/gui-audit/shell.md)
-
-uxa_settings_thinking_project: 2026-12-22 product-defect: SETTINGS-01 (docs/design/gui-audit/settings.md): a project Thinking level is lost when Settings closes: "=low" is not drawn after the reopen (line 19)
-uxa_settings_status_escape: 2026-12-22 product-defect: SETTINGS-02 (docs/design/gui-audit/settings.md): Escape in the status format field closes Settings (line 14)
-uxa_settings_security_escape: 2026-12-22 product-defect: SETTINGS-02 (docs/design/gui-audit/settings.md): Escape in the policy rule field closes Settings (line 14)
-uxa_settings_rename_escape: 2026-12-22 product-defect: SETTINGS-03 (docs/design/gui-audit/settings.md): Escape in the profile rename closes Settings, not the rename (line 15)
-uxa_settings_delete_escape: 2026-12-22 product-defect: SETTINGS-03 (docs/design/gui-audit/settings.md): Escape with an armed profile Delete closes Settings (line 16)
-uxa_settings_status_slash: 2026-12-22 product-defect: SETTINGS-04 (docs/design/gui-audit/settings.md): a "/" typed in the status format field moves the focus to the search field (line 13)
-uxa_settings_security_slash: 2026-12-22 product-defect: SETTINGS-04 (docs/design/gui-audit/settings.md): a "/" typed in the policy rule field moves the focus to the search field (line 13)
-uxa_settings_status_insert: 2026-12-22 product-defect: SETTINGS-05 (docs/design/gui-audit/settings.md): a click on a status bar field does not insert it (line 16)
-uxa_settings_storage_delete: 2026-12-22 product-defect: SETTINGS-06 (docs/design/gui-audit/settings.md): Delete of pasted texts removes the files with no confirm (line 7)
-uxa_settings_usage_tab_keys: 2026-12-22 product-defect: SETTINGS-07 (docs/design/gui-audit/settings.md): Enter on a focused Usage tab does nothing (line 13)
-uxa_settings_restore_start_at: 2026-12-22 product-defect: SETTINGS-08 (docs/design/gui-audit/settings.md): Restore defaults ignores "Start at" (line 13)
-uxa_settings_restore_full_res: 2026-12-22 product-defect: SETTINGS-08 (docs/design/gui-audit/settings.md): Restore defaults ignores "Keep full-resolution images" (line 13)
-uxa_settings_narrow_tooltip: 2026-12-22 product-defect: SETTINGS-09 (docs/design/gui-audit/settings.md): the icon-only page list has no tooltip (line 11)
-uxa_settings_rail_height: 2026-12-22 product-defect: SETTINGS-10 (docs/design/gui-audit/settings.md): "About" is out of view at 1400x900 (line 6)
->>>>>>> ymir/yw_de916741f33c0f65
+uxa_lint_chat: 2026-12-22 product-defect: LINT-01/02/17 (docs/design/gui-audit/lint.md): layout faults (line 11)
+uxa_lint_chat_ask: 2026-12-22 product-defect: LINT-03/15 (docs/design/gui-audit/lint.md): layout faults (line 7)
+uxa_lint_diff: 2026-12-22 product-defect: LINT-01/02/08/09/16/17 (docs/design/gui-audit/lint.md): layout faults (line 22)
+uxa_lint_diff_tree: 2026-12-22 product-defect: LINT-01/02/08/09/10/16/17 (docs/design/gui-audit/lint.md): layout faults (line 24)
+uxa_lint_files: 2026-12-22 product-defect: LINT-01/02 (docs/design/gui-audit/lint.md): layout faults (line 6)
+uxa_lint_files_markdown: 2026-12-22 product-defect: LINT-01/02 (docs/design/gui-audit/lint.md): layout faults (line 8)
+uxa_lint_git: 2026-12-22 product-defect: LINT-01/02/03 (docs/design/gui-audit/lint.md): layout faults (line 6)
+uxa_lint_palette: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 6)
+uxa_lint_plan: 2026-12-22 product-defect: LINT-01/02/03/11 (docs/design/gui-audit/lint.md): layout faults (line 8)
+uxa_lint_profiler: 2026-12-22 product-defect: LINT-01/03/12/13/14 (docs/design/gui-audit/lint.md): layout faults (line 6)
+uxa_lint_profiler_runs: 2026-12-22 product-defect: LINT-01/03/12/13/14 (docs/design/gui-audit/lint.md): layout faults (line 8)
+uxa_lint_settings_about: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 5)
+uxa_lint_settings_advanced: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 5)
+uxa_lint_settings_appearance: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_chat: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_code_checks: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_context: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_general: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_github: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_keyboard: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_models: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_plugins: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_projects: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_providers: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_security: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_skills: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_status_bar: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_storage: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_subagents: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_settings_voice: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_sidebar: 2026-12-22 product-defect: LINT-01/02 (docs/design/gui-audit/lint.md): layout faults (line 4)
+uxa_lint_sidebar_menu: 2026-12-22 product-defect: LINT-01/02/03 (docs/design/gui-audit/lint.md): layout faults (line 6)
+uxa_lint_start: 2026-12-22 product-defect: LINT-01 (docs/design/gui-audit/lint.md): layout faults (line 6)
+uxa_lint_switcher: 2026-12-22 product-defect: LINT-01/03 (docs/design/gui-audit/lint.md): layout faults (line 6)
+uxa_lint_usage: 2026-12-22 product-defect: LINT-01/02/03 (docs/design/gui-audit/lint.md): layout faults (line 8)

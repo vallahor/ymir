@@ -22,14 +22,6 @@ pub const YmirDS = struct {
         tokens.ControlSize,
         StatusCardPart,
     );
-    pub const ActionRowVariant = enum(u8) { standard, compact };
-    pub const ActionRowPart = enum(u8) { root, body, title, subtitle, trailing };
-    pub const ActionRowRecipe = titan.Recipe(
-        ExtraColorRole,
-        ActionRowVariant,
-        tokens.ControlSize,
-        ActionRowPart,
-    );
 
     pub fn derive_extra_colors(core: *const tokens.CompiledTheme) std.EnumArray(
         ExtraColorRole,
@@ -89,38 +81,6 @@ pub const YmirDS = struct {
             r.base.set(.actions, .{ .gap = .{ .token = .sm }, .layout = .{ .direction = .row } });
             r.variants.getPtr(.attention).set(.root, .{
                 .border_color = .{ .extra = .status_warn },
-            });
-            return r;
-        }
-        pub fn action_row() ActionRowRecipe {
-            var r: ActionRowRecipe = .{};
-            r.base.set(.root, .{
-                .fill = .{ .core = .surface },
-                .border = .thin,
-                .border_color = .{ .core = .border_default },
-                .radius = .md,
-                .pad_x = .{ .token = .md },
-                .pad_y = .{ .token = .sm },
-                .gap = .{ .token = .sm },
-                .layout = .{ .direction = .row, .align_items = .center },
-            });
-            r.base.set(.body, .{
-                .gap = .{ .token = .xs },
-                .layout = .{ .direction = .column },
-            });
-            r.base.set(.title, .{ .type_role = .label_strong, .text_color = .{ .core = .ink } });
-            r.base.set(.subtitle, .{
-                .type_role = .caption,
-                .text_color = .{ .core = .ink_muted },
-            });
-            r.base.set(.trailing, .{
-                .gap = .{ .token = .xs },
-                .layout = .{ .direction = .row, .align_items = .center },
-            });
-            r.variants.getPtr(.compact).set(.root, .{
-                .pad_x = .{ .token = .sm },
-                .pad_y = .{ .token = .xs },
-                .radius = .sm,
             });
             return r;
         }

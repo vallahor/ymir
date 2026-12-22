@@ -11,8 +11,8 @@ expect "done · merged · clean · idle"
 expect "busy · merged · uncommitted changes"
 expect "=in use"
 click "Remove 1 finished"
-wait "Remove the finished worktrees (1,"
-click "=Remove" #1
+wait "Remove the finished worktrees?"
+click "=Remove" #2
 wait "Worktrees removed: 1" 5000
 wait-gone "launch-done" 5000
 expect "launch-busy"

@@ -14,7 +14,7 @@ const IconButton = @import("../controls/icon_button.zig");
 /// The card width in pixels: 380 at the 20 point line, less where the frame is narrower.
 pub fn width(ctx: *const Context) f32 {
     const scale = ctx.metrics.line / 20;
-    const available = @max(0, ctx.metrics.size.width - 2 * ctx.metrics.gap(.xl));
+    const available = @max(0, ctx.metrics.size.width - 2 * ctx.metrics.gap(.xxl));
     return @min(380 * scale, available);
 }
 
@@ -30,7 +30,7 @@ pub fn new(ctx: *const Context, border: command.ColorToken) Element {
     if (ctx.metrics.unit == .cell) return box.w(.{ .fixed = 40 }).p(.sm).rounded(.round);
     const theme = &ctx.options.theme;
     const override = if (border == .success) theme.notice_success_border else null;
-    return box.w(.{ .fixed = width(ctx) }).h(.{ .fixed = height(ctx) }).px(.lg)
+    return box.w(.{ .fixed = width(ctx) }).h(.{ .fixed = height(ctx) }).px(.xl)
         .border_rgba(override).overlay_border().popup_shadow().rounded(.card);
 }
 

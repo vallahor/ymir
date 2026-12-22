@@ -1125,7 +1125,7 @@ test "right pane: one tab strip holds Diff and terminal tabs with no Views label
     try std.testing.expect(ctx.find_tag("diff_toolbar") != null);
 
     // No "Views" label on the dock item itself.
-    try std.testing.expectEqualStrings("Diff", dock.Item.views.label());
+    try std.testing.expectEqualStrings("Git", dock.Item.views.label());
 }
 
 test "dock panel toggle: header panel buttons hide and restore right Diff and left Search" {

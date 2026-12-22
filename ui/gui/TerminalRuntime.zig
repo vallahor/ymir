@@ -163,12 +163,13 @@ fn receive(
     }
     const updated = process.poll_output(0);
     if (!dirty and !updated and !input_lost and process.end == null) return false;
-    const screen = try process.screen_text(gpa);
+    const screen = try process.history_text(gpa);
     if (tab.screen) |old| {
         if (!std.mem.eql(u8, screen, old)) tab.clear_selection();
         gpa.free(old);
     }
     tab.screen = screen;
+    tab.history = process.history_lines();
     const cursor = &process.terminal.screens.active.cursor;
     tab.cursor = .{ .column = cursor.x, .row = cursor.y };
     tab.input_lost = tab.input_lost or input_lost;

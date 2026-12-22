@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const titan = @import("titan");
+const IconButton = titan.components.IconButton;
 const ymir_client = @import("ymir_client");
 const ask = @import("ask.zig");
 const ask_refs = @import("ask_refs.zig");
@@ -68,6 +69,8 @@ const TEXT_CANCEL = "Cancel";
 const TEXT_ATTACH_UNREADABLE = "cannot read {s}";
 /// The dot's tip; `questions.len` is at most `ask.QUESTIONS_MAX`, so the text fits in 64 bytes.
 const TEXT_OF = "Question {d} of {d}";
+const TEXT_MOVE_UP = "Move up";
+const TEXT_MOVE_DOWN = "Move down";
 const TEXT_REF_YOU = "You";
 const TEXT_REF_AGENT = "Assistant";
 const TEXT_REF_GO = "Click to go there";
@@ -881,7 +884,7 @@ pub const AskCard = struct {
             try draw_fades(ctx, card.body_scroll, body_cap, content_h, width, scale, cells);
         }
         wrap.end(ctx);
-        if (try card.draw_footer(ctx, q)) |footer| outcome = footer;
+        if (try card.draw_footer(ctx, q, width)) |footer| outcome = footer;
         card_box.end(ctx);
         return outcome;
     }
@@ -1075,6 +1078,17 @@ pub const AskCard = struct {
         }
         try titan.spacer(ctx, @src(), .none);
         if (card.questions.len > 1) {
+            var step_bytes: [64]u8 = undefined;
+            const step = std.mem.print(&step_bytes, TEXT_OF, .{
+                card.cur + 1,
+                card.questions.len,
+            }) catch unreachable;
+            _ = try titan.label(ctx, @src(), step, .{
+                .tag = "ask_step",
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
             for (0..card.questions.len) |index| {
                 const shown = ask.visible(card.questions, card.drafts, index);
                 const color: titan.command.ColorToken = if (index == card.cur)
@@ -1596,12 +1610,24 @@ pub const AskCard = struct {
             }
         }
         if (q.kind == .rank) {
-            if (try titan.Button.wide(ctx, @src(), "↑", .{ .key = row_key, .size = .compact })) {
+            if (try IconButton.button(ctx, @src(), .arrow_up, .{
+                .key = row_key,
+                .tag = "ask_rank_up",
+                .size = .compact,
+                .tooltip_text = TEXT_MOVE_UP,
+                .tooltip_options = .{ .side = .above },
+            })) {
                 ask.move(draft, position, position -| 1);
                 card.hi = index;
                 card.sync_shown();
             }
-            if (try titan.Button.wide(ctx, @src(), "↓", .{ .key = row_key, .size = .compact })) {
+            if (try IconButton.button(ctx, @src(), .arrow_down, .{
+                .key = row_key,
+                .tag = "ask_rank_down",
+                .size = .compact,
+                .tooltip_text = TEXT_MOVE_DOWN,
+                .tooltip_options = .{ .side = .above },
+            })) {
                 ask.move(draft, position, @min(position + 1, q.options.len - 1));
                 card.hi = index;
                 card.sync_shown();
@@ -1734,12 +1760,30 @@ pub const AskCard = struct {
         return if (typed.submitted) card.primary() else null;
     }
 
+    /// The width of `labels` as wide buttons in one row, with the gap after each.
+    fn buttons_width(ctx: *const Context, labels: []const []const u8) f32 {
+        const inset = 2 * ctx.metrics.gap(.lg) + ctx.metrics.gap(.sm);
+        var width: f32 = 0;
+        for (labels) |label| width += ctx.text_size(.ui, label).width + inset;
+        return width;
+    }
+
     /// Remember (a question with a key), then Cancel, You decide, Previous and the primary
-    /// button.
-    fn draw_footer(card: *AskCard, ctx: *Context, q: ask.Question) Error!?Outcome {
+    /// button, in one row; when `width` is too narrow, the step buttons go in a second row.
+    fn draw_footer(card: *AskCard, ctx: *Context, q: ask.Question, width: f32) Error!?Outcome {
         const draft = &card.drafts[card.cur];
+        const back = card.next_visible(-1);
+        const last = card.next_visible(1) == card.cur;
+        const label = if (!last)
+            TEXT_NEXT
+        else if (card.questions.len > 1) TEXT_SUBMIT_ALL else TEXT_SUBMIT;
+        const needed = buttons_width(ctx, &.{ TEXT_CANCEL, TEXT_DECIDE, label }) +
+            (if (back != card.cur) buttons_width(ctx, &.{TEXT_PREVIOUS}) else 0) +
+            // The check box is about one line wide: its inset here covers its gaps.
+            (if (q.key.len > 0) buttons_width(ctx, &.{TEXT_REMEMBER}) + ctx.metrics.line else 0);
+        const split = needed > width;
         var footer_tree = elements.open(ctx);
-        const footer = try footer_tree.begin_free(ctx, div().at(@src()).tag("ask_footer")
+        var footer = try footer_tree.begin_free(ctx, div().at(@src()).tag("ask_footer")
             .w(.grow).gap(.sm).items_center());
         if (q.key.len > 0) {
             const remember = &draft.remember;
@@ -1763,15 +1807,17 @@ pub const AskCard = struct {
             .text(TEXT_DECIDE_TIP)
             .side(.above)
             .show(ctx);
-        const back = card.next_visible(-1);
+        if (split) {
+            footer.end(ctx);
+            var step_tree = elements.open(ctx);
+            footer = try step_tree.begin_free(ctx, div().at(@src()).tag("ask_footer_steps")
+                .w(.grow).gap(.sm).items_center());
+            try titan.spacer(ctx, @src(), .none);
+        }
         if (back != card.cur) {
             const options: titan.Button.Options = .{ .tag = "ask_prev" };
             if (try titan.Button.wide(ctx, @src(), TEXT_PREVIOUS, options)) card.go_to(back);
         }
-        const last = card.next_visible(1) == card.cur;
-        const label = if (!last)
-            TEXT_NEXT
-        else if (card.questions.len > 1) TEXT_SUBMIT_ALL else TEXT_SUBMIT;
         const can = ask.answered(q, &card.drafts[card.cur]);
         const primary_options: titan.Button.Options = .{
             .tag = "ask_next",

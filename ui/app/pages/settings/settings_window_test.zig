@@ -1860,6 +1860,31 @@ test "Settings text controls: Storage requests new sizes when Refresh sizes fire
     try testing.expect(s.shows("Measuring"));
 }
 
+test "settings storage: Remove on a worktree asks first and Escape keeps it" {
+    const StoragePage = @import("StoragePage.zig");
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const page = &s.app.storage_page;
+    s.app.settings_window.open_page(.storage);
+    page.state = .{ .ready = .{ .state = .{ .bytes = 0 }, .pastes = .missing } };
+    page.set_worktrees(&.{
+        .init("run_1", "/tmp/w1", "w1", 1024, false, true, 0, false),
+    });
+    try s.settle();
+    var runs: [StoragePage.WORKTREES_MAX][]const u8 = undefined;
+    try s.click("wt_rm_0");
+    try testing.expectEqual(0, page.take_cleanup_runs(&runs).len);
+    try s.press(.escape);
+    try testing.expect(!s.has("storage_confirm") and s.has("settings_window"));
+    try testing.expectEqual(0, page.take_cleanup_runs(&runs).len);
+    try s.click("wt_rm_0");
+    try s.click("storage_confirm_yes");
+    const queued = page.take_cleanup_runs(&runs);
+    try testing.expectEqual(1, queued.len);
+    try testing.expectEqualStrings("run_1", queued[0]);
+}
+
 // reference: src/gui/app_storage.odin:105 (page_storage), sizes by src/gui/app_files.odin:233
 // (size_text); EN strings src/i18n/i18n.odin:2382-2390.
 test "settings storage: the page note, Sessions and Pasted texts with Show and Delete" {
@@ -1890,6 +1915,8 @@ test "settings storage: the page note, Sessions and Pasted texts with Show and D
     try s.click("storage_show_sessions");
     try testing.expectEqual(.sessions, s.app.storage_page.take_show().?);
     try s.click("storage_delete");
+    try testing.expect(!s.app.storage_page.take_drop());
+    try s.click("storage_confirm_yes");
     try testing.expect(s.app.storage_page.take_drop());
     s.app.storage_page.state = .{ .ready = .{ .state = .{ .bytes = 0 }, .pastes = .missing } };
     try s.settle();

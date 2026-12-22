@@ -24,7 +24,11 @@ pub const shimmer = @import("shimmer.zig");
 pub const shimmer_label = @import("shimmer_label.zig");
 pub const spinner = @import("spinner.zig");
 pub const progress = @import("progress.zig");
+pub const cut_label = @import("cut_label.zig");
 pub const empty_state = @import("empty_state.zig");
+pub const loading_row = @import("loading_row.zig");
+pub const stat_tile = @import("stat_tile.zig");
+pub const status_dot = @import("status_dot.zig");
 pub const message = @import("message.zig");
 pub const message_scroller = @import("message_scroller.zig");
 pub const bubble = @import("bubble.zig");
@@ -48,5 +52,6 @@ test {
     _ = @import("progress_test.zig");
     _ = @import("shimmer_test.zig");
     _ = @import("skeleton_test.zig");
+    _ = @import("status_parts_test.zig");
     _ = @import("tag_test.zig");
 }

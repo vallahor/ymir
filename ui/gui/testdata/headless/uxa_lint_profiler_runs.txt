@@ -1,0 +1,9 @@
+# Layout lint of the Runs table of the profiler.
+size 1400 900
+wait "Send a prompt to start"
+profile-reply uxa_work_profiler.json
+wait "=Profiler"
+click "=Runs"
+settle
+expect-layout sizes
+quit

@@ -40,6 +40,7 @@ test {
     _ = @import("data_table_test.zig");
     _ = @import("description_list_test.zig");
     _ = @import("grid_layout_test.zig");
+    _ = @import("list_row_test.zig");
     _ = @import("pagination_test.zig");
     _ = @import("questionnaire_test.zig");
     _ = @import("table_test.zig");

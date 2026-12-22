@@ -402,6 +402,16 @@ const PosixProcess = struct {
         return p.terminal.plainString(gpa) catch return error.OutOfMemory;
     }
 
+    /// The lines that left the screen, then the lines of the screen; the caller frees it.
+    pub fn history_text(p: *PosixProcess, gpa: Allocator) Allocator.Error![]const u8 {
+        return p.terminal.screens.active.dumpStringAlloc(gpa, .{});
+    }
+
+    /// The count of lines in `history_text` that are above the screen.
+    pub fn history_lines(p: *const PosixProcess) u32 {
+        return @intCast(p.terminal.screens.active.scrollback.items.len);
+    }
+
     /// Waits up to `timeout_ms` until `needle` is on the screen (`.shown`) or not (`.gone`).
     /// `.ended` when the program ended before.
     pub fn wait_text(

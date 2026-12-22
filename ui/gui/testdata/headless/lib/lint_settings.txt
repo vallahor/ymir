@@ -1,0 +1,15 @@
+# Shared by the `uxa_lint_settings_*` scripts (this folder is not run on its own).
+# open_settings: opens Settings in a window that shows all but the end of its page rail.
+def open_settings
+size 1400 1400
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+end
+# lint_page PAGE: opens the settings page and checks its layout at each size of the sweep.
+def lint_page
+click "=$1"
+wait "=$1" #2
+size 1400 900
+expect-layout sizes
+end

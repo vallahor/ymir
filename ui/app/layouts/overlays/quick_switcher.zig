@@ -539,6 +539,21 @@ pub const QuickSwitcher = struct {
     /// Draws the floating Quick Switcher modal and returns any confirmed action.
     pub fn draw(switcher: *QuickSwitcher, app: *const App, ctx: *Context) Error!Action {
         const scale = ctx.metrics.control_height(.medium) / 28;
+        const row_height = ctx.metrics.control_height(.medium);
+        const row_step = row_height + ctx.metrics.gap(.xs);
+        const header_h = ctx.text_size(.ui, " ").height + HEADER_PAD * scale;
+        const tabs_h = ctx.metrics.control_height(.compact) + 2 * ctx.metrics.gap(.xs);
+        const footer_h = ctx.text_size(.small, " ").height + ctx.metrics.gap(.xs);
+        const list_pad = ctx.metrics.gap(.menu_hover_inset);
+        const rows_room = ctx.metrics.size.height - 2 * MODAL_MARGIN * scale - header_h - tabs_h -
+            footer_h - 2 * list_pad;
+        // The list keeps its height for every result count: the dialog is centered, so a list
+        // that shrinks would move the search field.
+        const rows_fit: usize = @intFromFloat(std.math.clamp(
+            @floor(rows_room / row_step),
+            1,
+            @as(f32, RESULTS_SHOWN_MAX),
+        ));
         const width = @max(
             MODAL_MIN_WIDTH * scale,
             @min(MODAL_WIDTH * scale, ctx.metrics.size.width - MODAL_MARGIN * scale),
@@ -556,9 +571,6 @@ pub const QuickSwitcher = struct {
         };
         switcher.card_id = card_id;
         defer modal.end(ctx);
-
-        const row_height = ctx.metrics.control_height(.medium);
-        const header_h = ctx.text_size(.ui, " ").height + HEADER_PAD * scale;
 
         // Top search bar.
         var bar_tree = elements.open(ctx);
@@ -640,23 +652,34 @@ pub const QuickSwitcher = struct {
         var list_col = try list_tree.begin(ctx, div().at(@src()).tag("qs_results").flex_col()
             .w(.grow).p(.menu_hover_inset).gap(.xs));
         defer list_col.end(ctx);
+        const rows_h = @as(f32, @floatFromInt(rows_fit)) * row_step - ctx.metrics.gap(.xs);
+        var rows = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("qs_rows")
+            .flex_col().w(.grow).h(.{ .fixed = rows_h }).gap(.xs));
 
         if (items.len == 0) {
-            const empty_msg: []const u8 = if (parsed.category == .files and app.current() == null)
-                "Open a session to search workspace files"
+            const empty = if (parsed.category == .files and app.current() == null)
+                kit.EmptyState.new("Open a session to search workspace files")
             else if (parsed.category == .files and files_count(app) == 0)
-                "Loading workspace files…"
+                kit.EmptyState.new("Loading workspace files…")
             else
-                "No matches";
-            const empty_el = div().w(.grow).h(.{ .fixed = row_height }).px(.md).items_center()
-                .child(elements.text(empty_msg).text_role(.small).text_color(.faint));
-            try list_col.lower(ctx, empty_el);
+                kit.EmptyState.new("No matches")
+                    .description("Type fewer letters, or > to search the commands.");
+            _ = try empty.show(ctx, @src());
         } else {
-            const shown_n = @min(items.len, RESULTS_SHOWN_MAX);
+            const shown_n = @min(items.len, rows_fit);
             const cur: usize = switcher.cursor;
             const win_start: usize = if (cur >= shown_n) cur + 1 - shown_n else 0;
             const win_end: usize = @min(items.len, win_start + shown_n);
             switcher.reveal = false;
+
+            // One badge column and one trailing edge for every row (D3).
+            const badge_pad = 2 * ctx.metrics.gap(.text_pad);
+            var badge_w: f32 = 0;
+            for (std.enums.values(ItemKind)) |kind| {
+                badge_w = @max(badge_w, ctx.text_size(.small, kind.badge()).width + badge_pad);
+            }
+            const gap = ctx.metrics.gap(.sm);
+            const text_room = width - 2 * list_pad - 2 * gap - badge_w - 4 * gap;
 
             for (win_start..win_end) |idx| {
                 const item = &items[idx];
@@ -667,28 +690,51 @@ pub const QuickSwitcher = struct {
                 const selected = idx == switcher.cursor;
                 var row_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
                 const row_tag = std.mem.print(&row_tag_buf, "qs_row_{d}", .{idx}) catch "qs_row";
-                try list_col.lower(ctx, div().with_id(id).hit(hit).tag(row_tag).semantic(.button)
+                const status = item.status_text();
+                const room = @max(0, text_room - ctx.text_size(.small, status).width);
+                var label_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+                var detail_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+                const label = sidebar.fit_text(ctx, .ui, item.label, room, &label_buf);
+                const detail_room = room - ctx.text_size(.ui, label).width;
+                const detail = if (detail_room > badge_w)
+                    sidebar.fit_text(ctx, .small, item.detail(), detail_room, &detail_buf)
+                else
+                    "";
+                try rows.lower(ctx, div().with_id(id).hit(hit).tag(row_tag).semantic(.button)
                     .w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm).items_center()
                     .bg(if (selected) .selection else if (hit.hovered) .hover else .none)
                     .rounded(.card)
-                    .child(div().px(.text_pad).py(.xs).bg(.raised).rounded(.card)
+                    .child(div().w(.{ .fixed = badge_w }).justify_center().py(.xs)
+                        .bg(.raised).rounded(.card)
                         .child(elements.text(item.kind.badge()).text_role(.small)
                         .text_color(item.kind.color()).whitespace_nowrap()))
-                    .child(elements.text(item.label).text_role(.ui)
+                    .child(elements.text(label).text_role(.ui)
                         .text_color(if (selected) .strong else .text).whitespace_nowrap())
-                    .child(if (item.detail().len > 0)
-                        elements.text(item.detail()).text_role(.small).text_color(.muted)
+                    .child(if (detail.len > 0)
+                        elements.text(detail).text_role(.small).text_color(.muted)
                             .whitespace_nowrap()
                     else
                         .none)
                     .child(div().flex_1())
-                    .child(if (item.status_text().len > 0)
-                    elements.text(item.status_text()).text_role(.small)
+                    .child(if (status.len > 0)
+                    elements.text(status).text_role(.small)
                         .text_color(item.status_color).whitespace_nowrap()
                 else
                     .none));
+                if (hit.hovered and (label.len < item.label.len or
+                    detail.len < item.detail().len))
+                {
+                    var tip_buf: [2 * DETAIL_BYTES_MAX + sidebar.TEXT_BYTES_MAX]u8 = undefined;
+                    const tip = std.mem.print(&tip_buf, "{s}\n{s}", .{
+                        item.label,
+                        item.detail(),
+                    }) catch item.label;
+                    try titan.Tooltip.new(id).text(tip).show(ctx);
+                }
             }
         }
+
+        rows.end(ctx);
 
         // Footer hint row.
         const hint = "↑↓ navigate · ↵ open · Tab category · > commands · Esc close";

@@ -449,8 +449,8 @@ test "app pointer: a Copy that the clipboard refuses shows a notice" {
     try testing.expectEqualStrings(toasts_file.COPY_REFUSED, screen.app.toasts.list[0].text());
     // The notice is the toast card at the bottom right, as the other toasts.
     const notice = try screen.box("toast");
-    try testing.expectEqual(1200 - 16, notice.x + notice.width);
-    try testing.expect(notice.y + notice.height <= 700 - 16);
+    try testing.expectEqual(1200 - 24, notice.x + notice.width);
+    try testing.expect(notice.y + notice.height <= 700 - 24);
     // The next copy that goes shows no second notice.
     screen.t.clipboard_refuse = false;
     try click_held(&screen, "copy_message");

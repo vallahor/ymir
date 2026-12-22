@@ -7,6 +7,7 @@ const div = elements.div;
 const kit = titan.components;
 const frame_layout = @import("../../layouts/shell/frame_layout.zig");
 const SourceTarget = titan.markdown.SourceTarget;
+const ImagePipeline = @import("../../services/ImagePipeline.zig");
 const MarkdownPreview = @import("../chat/timeline/MarkdownPreview.zig");
 const DiffView = @import("../diff/diff_view.zig").DiffView;
 const DiffFind = @import("../diff/diff_find.zig");
@@ -44,6 +45,8 @@ filter: Query = .{},
 finder: Query = .{},
 finder_shown: bool = false,
 finder_id: titan.Id = .none,
+/// The control that had the focus when the finder opened.
+finder_opener: titan.Id = .none,
 drag: ?Drag = null,
 open_len: u16 = 0,
 open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
@@ -80,12 +83,18 @@ const PATH_BYTES_MAX = 60 * 1024;
 pub const SOURCE_BYTES_MAX = 64 << 10;
 const LINE_BYTES_MAX = 4096;
 const VISIBLE_ROWS_MAX = 128;
+/// The rows of the finder dialog: it stays inside the smallest window.
+const FINDER_ROWS_MAX = 12;
 const REVEAL_MS = 800;
 const Path = Tree.File;
 const Drag = struct { owner: titan.Id, origin: titan.event.Point, moved: bool = false };
 const Query = struct {
     bytes: [palette.FILTER_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
+    /// The field of the last frame: Up and Down in it move `cursor`.
+    field: titan.Id = .none,
+    /// The match that Enter opens.
+    cursor: u32 = 0,
 
     fn text(query: *const Query) []const u8 {
         return query.bytes[0..query.len];
@@ -98,16 +107,37 @@ const Query = struct {
         placeholder: []const u8,
         focus: ?bool,
     ) Error!titan.TextField.Result {
+        query.step(ctx);
         var buffer: titan.TextField.TextBuffer = .{ .bytes = &query.bytes, .len = query.len };
         const result = try titan.TextField.new(.none).value(&buffer)
             .tag(tag)
             .label(placeholder)
             .placeholder(placeholder)
             .placeholder_focused(true)
+            .escape(.clear)
             .focus(focus)
             .show(ctx, @src());
+        query.field = result.id;
         query.len = buffer.len;
+        if (result.changed) query.cursor = 0;
         return result;
+    }
+
+    /// Up and Down in the focused field. `draw_matches` keeps the cursor in the results.
+    fn step(query: *Query, ctx: *titan.Context) void {
+        if (query.field == .none or ctx.focus != query.field) return;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (!key.mods.is_none()) continue;
+            switch (key.code) {
+                .up => query.cursor -|= 1,
+                .down => query.cursor +|= 1,
+                else => continue,
+            }
+            ctx.handle(event, @src());
+            ctx.refresh(@src());
+        }
     }
 };
 const Error = titan.context.Error;
@@ -442,6 +472,8 @@ pub const Options = struct {
     root: []const u8 = "",
     wrap_lines: bool = false,
     has_dialog: bool = false,
+    /// Loads the picture of an open image file; null: the page names the file size only.
+    images: ?*ImagePipeline = null,
 };
 
 /// Human-readable byte size (`src/gui/app_files.odin:233`).
@@ -469,7 +501,6 @@ fn draw_tree(files: *Files, ctx: *titan.Context, pane: titan.Id, options: Option
             .side = titan.IconButton.side_of(&ctx.metrics, .default),
             .tag = "files_refresh",
             .tooltip_text = "Refresh",
-            .tab = false,
         })
     else
         try titan.Button.wide(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
@@ -477,11 +508,20 @@ fn draw_tree(files: *Files, ctx: *titan.Context, pane: titan.Id, options: Option
     if (refresh) {
         files.menu = null;
         files.result = .loading;
+        // The keys go to the new list, not to the button again.
+        ctx.focus = .none;
         ctx.refresh(@src());
         return;
     }
+    const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
+    const row_max = if (ctx.metrics.unit == .cell) 1 else height;
+    // Use the pane, not the old list: a short result must not cap the next one.
+    const pane_height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
+    const filter_height = if (ctx.box_of(controls)) |box| box.height else ctx.metrics.line * 2;
+    const room = pane_height - filter_height - 2 * ctx.metrics.gap(.sm) - ctx.metrics.gap(.xs);
+    const rows: u16 = @intFromFloat(@max(1, @min(Tree.NODES_MAX, @floor(room / row_max))));
     if (files.filter.len != 0) {
-        return files.draw_matches(ctx, files.filter.text(), typed.submitted, false, options);
+        return files.draw_matches(ctx, &files.filter, typed, rows, options);
     }
     var buffer: [Tree.NODES_MAX]Tree.Id = undefined;
     const visible = files.tree.visible(&buffer);
@@ -492,45 +532,69 @@ fn draw_tree(files: *Files, ctx: *titan.Context, pane: titan.Id, options: Option
     if (options.focused and !typed.focused and files.menu == null and !files.finder_shown) {
         files.tree_keys(ctx, visible);
     }
-    const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
-    const row_max = if (ctx.metrics.unit == .cell) 1 else height;
-    // Use the pane, not the old list: a short result must not cap the next one.
-    const pane_height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
-    const filter_height = if (ctx.box_of(controls)) |box| box.height else ctx.metrics.line * 2;
-    const room = pane_height - filter_height - 2 * ctx.metrics.gap(.sm) - ctx.metrics.gap(.xs);
-    const rows: u16 = @intFromFloat(@max(1, @min(Tree.NODES_MAX, @floor(room / row_max))));
     const selected = if (files.selected) |id| std.mem.findScalar(Tree.Id, visible, id) else null;
-    const window = try titan.scroll.scroll_list_begin(ctx, @src(), @intCast(visible.len), .{
+    const clicked = try files.draw_rows(ctx, .{ .tree = visible }, .{
         .row_height = row_max,
         .rows = rows,
         .reveal = if (selected) |i| @intCast(i) else null,
-    });
+    }, options);
+    if (clicked) |i| files.activate(ctx, visible[i]);
+}
+
+const Rows = union(enum) { tree: []const Tree.Id, matches: []const Match };
+
+/// Draws the rows in view of the tree or of the matches. The result is the clicked row.
+fn draw_rows(
+    files: *Files,
+    ctx: *titan.Context,
+    rows: Rows,
+    list: titan.scroll.ScrollListOptions,
+    options: Options,
+) Error!?u32 {
+    const count: u32 = switch (rows) {
+        inline else => |items| @intCast(items.len),
+    };
+    const window = try titan.scroll.scroll_list_begin(ctx, @src(), count, list);
     defer titan.scroll.scroll_list_end(ctx);
-    for (visible[window.first..window.end]) |id| {
-        const node = files.tree.at(id);
-        const name = files.bytes[node.start..node.end];
-        const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
-        const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow));
-        defer row.end(ctx);
-        if (node.depth != 0) {
-            const indent = @as(f32, @floatFromInt(node.depth)) * ctx.metrics.line / 2;
-            try kit.Gap.put_w(ctx, @src(), indent);
-        }
-        switch (node.kind) {
-            .folder => |expanded| if (try titan.list_item(ctx, @src(), name, .{
-                .tag = "files_folder",
-                .height = TREE_ROW_HEIGHT,
-                .selected = files.selected == id,
-                .icon = titan.components.Chevron.icon_of(expanded),
-            })) files.activate(ctx, id),
-            .file => {
-                if (try files.draw_path(ctx, node.file, name, "", files.selected == id, options)) {
-                    files.selected = id;
-                    files.activate(ctx, id);
-                }
+    var clicked: ?u32 = null;
+    for (window.first..window.end) |at| {
+        const i: u32 = @intCast(at);
+        const hit = switch (rows) {
+            .tree => |ids| try files.draw_node(ctx, ids[i], options),
+            .matches => |matches| hit: {
+                const index = matches[i].index;
+                const name = files.path(index);
+                const base = std.fs.path.basenamePosix(name);
+                const folder = std.fs.path.dirnamePosix(name) orelse "";
+                const selected = list.reveal == i;
+                break :hit try files.draw_path(ctx, index, base, folder, selected, options);
             },
-        }
+        };
+        if (hit) clicked = i;
     }
+    return clicked;
+}
+
+fn draw_node(files: *Files, ctx: *titan.Context, id: Tree.Id, options: Options) Error!bool {
+    const node = files.tree.at(id);
+    const name = files.bytes[node.start..node.end];
+    const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow));
+    defer row.end(ctx);
+    if (node.depth != 0) {
+        const indent = @as(f32, @floatFromInt(node.depth)) * ctx.metrics.line / 2;
+        try kit.Gap.put_w(ctx, @src(), indent);
+    }
+    const selected = files.selected == id;
+    return switch (node.kind) {
+        .folder => |expanded| titan.list_item(ctx, @src(), name, .{
+            .tag = "files_folder",
+            .height = TREE_ROW_HEIGHT,
+            .selected = selected,
+            .icon = titan.components.Chevron.icon_of(expanded),
+        }),
+        .file => files.draw_path(ctx, node.file, name, "", selected, options),
+    };
 }
 
 fn activate(files: *Files, ctx: *titan.Context, id: Tree.Id) void {
@@ -588,9 +652,10 @@ const Match = struct { index: Path, score: i32 };
 fn draw_matches(
     files: *Files,
     ctx: *titan.Context,
-    query: []const u8,
-    submitted: bool,
-    finder: bool,
+    query: *Query,
+    typed: titan.TextField.Result,
+    /// The most rows in view; the list scrolls through the other matches.
+    rows_max: u16,
     options: Options,
 ) Error!void {
     if (files.result == .loading) {
@@ -603,7 +668,7 @@ fn draw_matches(
     for (0..files.result.ready) |i| {
         const index: Path = @fromBackingInt(@as(u32, @intCast(i)));
         const path_text = files.path(index);
-        const found = palette.fuzzy_match(path_text, query, &runs) orelse continue;
+        const found = palette.fuzzy_match(path_text, query.text(), &runs) orelse continue;
         const score = palette.match_score(path_text, found);
         matches.appendAssumeCapacity(.{ .index = index, .score = score });
     }
@@ -622,29 +687,35 @@ fn draw_matches(
             .action_tag("files_clear_filter")
             .show(ctx, @src()))
         {
-            if (finder) files.finder.len = 0 else files.filter.len = 0;
+            query.len = 0;
             ctx.refresh(@src());
         }
+        return;
     }
-    for (matches.items, 0..) |match, i| {
-        const index = match.index;
-        const name = files.path(index);
-        const base = std.fs.path.basenamePosix(name);
-        const folder = std.fs.path.dirnamePosix(name) orelse "";
-        const clicked = try files.draw_path(ctx, index, base, folder, i == 0, options);
-        if (clicked or (submitted and i == 0)) {
-            if (files.open(.{ .path = name })) {
-                files.opened_this_frame = true;
-                if (finder) files.close_finder(ctx);
-                ctx.refresh(@src());
-            }
-            return;
-        }
-    }
+    const count: u32 = @intCast(matches.items.len);
+    query.cursor = @min(query.cursor, count - 1);
+    const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
+    const clicked = try files.draw_rows(ctx, .{ .matches = matches.items }, .{
+        .tag = "files_matches",
+        .row_height = if (ctx.metrics.unit == .cell) 1 else height,
+        .rows = @intCast(@min(rows_max, count)),
+        .reveal = query.cursor,
+        .force_reveal = typed.changed,
+    }, options);
+    const opened = clicked orelse if (typed.submitted) query.cursor else return;
+    files.open_match(ctx, query, matches.items[opened].index);
+}
+
+fn open_match(files: *Files, ctx: *titan.Context, query: *const Query, index: Path) void {
+    if (!files.open(.{ .path = files.path(index) })) return;
+    files.opened_this_frame = true;
+    if (query == &files.finder) files.close_finder(ctx);
+    ctx.refresh(@src());
 }
 
 pub fn open_finder(files: *Files, ctx: *titan.Context) void {
-    files.finder.len = 0;
+    if (!files.finder_shown) files.finder_opener = ctx.focus;
+    files.finder = .{};
     files.finder_shown = true;
     files.finder_id = .none;
     files.menu = null;
@@ -653,7 +724,8 @@ pub fn open_finder(files: *Files, ctx: *titan.Context) void {
 
 fn close_finder(files: *Files, ctx: *titan.Context) void {
     files.finder_shown = false;
-    ctx.focus = .none;
+    ctx.focus = files.finder_opener;
+    files.finder_opener = .none;
     ctx.refresh(@src());
 }
 
@@ -691,7 +763,7 @@ pub fn draw_finder(files: *Files, ctx: *titan.Context) Error!void {
     defer titan.Overlay.end(ctx);
     _ = try titan.label(ctx, @src(), "Files", .{ .color = .strong });
     const typed = try files.finder.input(ctx, "files_find", "Find project files", true);
-    try files.draw_matches(ctx, files.finder.text(), typed.submitted, true, .{
+    try files.draw_matches(ctx, &files.finder, typed, FINDER_ROWS_MAX, .{
         .font = 0,
         .focused = false,
         .composer = .none,
@@ -821,7 +893,6 @@ fn draw_preview(
             .side = btn_size,
             .tag = "copy_path",
             .tooltip_text = "Copy path",
-            .tab = false,
         })) {
             try ctx.copy(name);
             ctx.refresh(@src());
@@ -836,6 +907,7 @@ fn draw_preview(
         .loading => _ = try titan.label(ctx, @src(), "Loading file…", .{}),
         .unavailable => _ = try titan.label(ctx, @src(), "Cannot read file", .{}),
         .binary => |size| {
+            if (try files.draw_image(gpa, ctx, width, options)) return;
             var size_buf: [32]u8 = undefined;
             var buffer: [64]u8 = undefined;
             const message = std.mem.print(
@@ -873,6 +945,47 @@ fn draw_preview(
             try files.draw_lines(ctx, font);
         },
     }
+}
+
+/// Draws the open file as a picture. False: it is not an image, or it cannot be decoded.
+fn draw_image(
+    files: *const Files,
+    gpa: std.mem.Allocator,
+    ctx: *titan.Context,
+    width: f32,
+    options: Options,
+) Error!bool {
+    const pipeline = options.images orelse return false;
+    const name = files.open_path() orelse return false;
+    if (ctx.metrics.unit != .pixel or !ImagePipeline.is_image_path(name)) return false;
+    var src_buf: [ImagePipeline.SRC_BYTES_MAX]u8 = undefined;
+    const src = std.mem.print(&src_buf, "{s}/{s}", .{ options.root, name }) catch return false;
+    const entry = pipeline.get(gpa, src, ctx.now_ms) catch |err| switch (err) {
+        error.OutOfMemory => return false,
+    };
+    if (entry.source == null and !entry.loading) return false;
+    const view = try ctx.make_id(@src(), .none);
+    const room = if (ctx.box_of(view)) |box| box.height else room: {
+        ctx.refresh(@src());
+        break :room ctx.metrics.size.height / 2;
+    };
+    const box = try elements.open(ctx).begin_and_close(ctx, div().with_id(view)
+        .size_full().overflow_hidden());
+    defer box.end(ctx);
+    const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+    _ = try titan.image(ctx, @src(), .{
+        .tag = "file_image",
+        .width = @max(1, width - 2 * padding),
+        .height = @max(1, room),
+        .source = entry.source,
+        .source_size = if (entry.width > 0 and entry.height > 0) .{
+            .width = @floatFromInt(entry.width),
+            .height = @floatFromInt(entry.height),
+        } else null,
+        .loading = entry.loading,
+        .alt = name,
+    });
+    return true;
 }
 
 fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
@@ -1968,4 +2081,38 @@ test "files view: matching identifiers highlight whole-word occurrences and skip
     try testing.expectEqual(@as(?[]const u8, null), selected_identifier(&files));
     const frame_multi = try titan.renderer.run_frame(ctx, &t, &screen);
     try testing.expectEqual(@as(u32, 0), count_ident_match_cmds(frame_multi));
+}
+test "files view: the finder gives the focus back to the control that had it" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    defer t.deinit();
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{ "README.md", "src/main.zig" });
+    const Screen = struct {
+        files: *Files,
+        opener: titan.Id = .none,
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
+            _ = try titan.Button.draw(c, @src(), "Opener", .{ .tag = "opener" });
+            self.opener = c.find_tag("opener") orelse .none;
+            try self.files.draw_finder(c);
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(screen.opener != .none);
+    ctx.focus = screen.opener;
+    files.open_finder(ctx);
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.focus != screen.opener);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!files.finder_shown);
+    try testing.expectEqual(screen.opener, ctx.focus);
 }

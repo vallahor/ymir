@@ -310,6 +310,8 @@ pub const Icon = enum(u8) {
     chart_no_axes_column,
     /// Two stacked isometric planes (workflow role); added by `zig build icon_glyphs`.
     layers_2,
+    /// A horizontal stroke (zoom out); added by `zig build icon_glyphs`.
+    minus,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -324,6 +326,7 @@ pub const Icon = enum(u8) {
             .diamond,
             .layers_2,
             .plus,
+            .minus,
             .expand,
             => 14,
             else => 16,
@@ -416,6 +419,7 @@ pub const Icon = enum(u8) {
             .close => "×",
             .menu => "≡",
             .plus => "+",
+            .minus => "−",
             .check => "✓",
             .search => "⌕",
             .chevron_left => "‹",

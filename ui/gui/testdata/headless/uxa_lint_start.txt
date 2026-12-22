@@ -1,0 +1,7 @@
+# Layout lint of the start page.
+size 1400 900
+wait "Send a prompt to start"
+click "<Square_Pen>"
+wait "Start chat"
+expect-layout sizes
+quit

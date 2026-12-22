@@ -4131,11 +4131,7 @@ fn expect_message_footer(frame_state: *MarkdownFrame, time: []const u8, user: bo
             try testing.expectApproxEqAbs(button.center().y, cmd.box.center().y, 0.5);
         } else if (std.mem.eql(u8, result.bytes(cmd.kind.text.text), time)) {
             time_count += 1;
-            const anchor = if (!user) blk: {
-                const md_id = ctx.find_tag("copy_turn_md") orelse break :blk button;
-                break :blk ctx.box_of(md_id) orelse button;
-            } else button;
-            const left, const right = if (user) .{ cmd.box, anchor } else .{ anchor, cmd.box };
+            const left, const right = if (user) .{ cmd.box, button } else .{ button, cmd.box };
             const gap = right.x - (left.x + left.width);
             try testing.expectApproxEqAbs(@as(f32, 8), gap, 0.5);
             try testing.expectApproxEqAbs(button.center().y, cmd.box.center().y, 0.5);

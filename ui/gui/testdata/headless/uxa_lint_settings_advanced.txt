@@ -1,0 +1,6 @@
+# Layout lint of Settings > Advanced.
+include lib/lint_settings.txt
+call open_settings
+wheel "=GitHub" -15
+call lint_page "Advanced"
+quit

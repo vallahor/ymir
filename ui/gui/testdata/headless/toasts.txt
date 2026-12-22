@@ -1,6 +1,10 @@
 # Error toasts (bottom right): Copy, ✕, hide after a while; Settings → Recent errors keeps them. Contrast stepper.
 wait "Send a prompt to start"
+# A toast is only for an error that the open chat does not show: Settings covers the chat.
+key cmd+,
+settle
 agent {"type":"response","command":"set_model","success":false,"error":"model not found: foo"}
+key escape
 wait "model not found: foo"
 expect "Copy"
 shot build/headless-shots/toasts-toast.png
@@ -9,12 +13,18 @@ expect "=Copied"
 shot build/headless-shots/toasts-toast2.png 1000 650 400 250
 # The Diff tab's ✕ and the error strip's ✕ draw before the toast's ✕: the toast's is match #3.
 click "<X>" #3
-wait-gone "model not found: foo"
+wait-gone "=Copied"
+# The chat keeps its line.
+expect "model not found: foo"
+key cmd+,
+settle
 agent {"type":"response","command":"set_model","success":false,"error":"second failure"}
+key escape
 wait "second failure"
+expect "=Copy"
 move 400 300
 advance 8000 # the toast runs out
-wait-gone "second failure" 12000
+wait-gone "=Copy" 12000
 shot build/headless-shots/toasts-toast_x.png 1000 650 400 250
 # Settings: Contrast steps by 10 %; both errors under Recent errors (newest first)
 click "<Oct_Gear>"

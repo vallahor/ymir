@@ -896,8 +896,11 @@ pub const Translator = struct {
         w: *std.Io.Writer,
     ) Error!void {
         const line: Line = .{ .w = w, .session = session, .list = list, .translator = translator };
-        if (translator.turn_open) try translator.close_turn(line, "failed", .{});
-        try line.session_status("idle");
+        // As the host: one status event ends the open turn, with no `turn.completed` before it.
+        translator.turn_open = false;
+        try line.begin(.@"status.updated", null);
+        try w.print("{{\"busy\":false,\"x-ymir/exit\":{{\"code\":{d}}}}}", .{code});
+        try line.end();
         var buffer: [NOTICE_BYTES_MAX]u8 = undefined;
         var text: std.Io.Writer = .fixed(&buffer);
         // A longer notice keeps what fits.

@@ -118,9 +118,6 @@ pub const Plugins = struct {
     path_len: u32 = 0,
     message_bytes: [MESSAGE_BYTES_MAX]u8 = undefined,
     message_len: u8 = 0,
-    /// The folder field's id from the last frame: while it has the focus, Settings leaves its
-    /// keys to it ("/" does not go to the search field).
-    field: titan.Id = .none,
     /// The scope of the next trust, enable or disable: "This project" or "All projects".
     scope: wire.PluginScope = .project,
     /// The call the page asked for, once.
@@ -298,7 +295,6 @@ fn install_row(ctx: *titan.Context, plugins: *Plugins) Error!bool {
         .disabled(plugins.asked)
         .show(ctx, @src());
     plugins.path_len = buffer.len;
-    plugins.field = typed.id;
     if (try titan.Button.wide(ctx, @src(), "Choose…", .{
         .tag = "plugin_choose",
         .disabled = plugins.asked,
