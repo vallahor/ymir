@@ -719,7 +719,8 @@ test "reconnect receiver: the user leaves the wait for a prompt and the text is 
     _ = try s.view.settle(s.ctx, &s.app);
     try link.perform(&s.app, &s.client, arena, PROJECT);
     try write_reply(s.peer.?, s.client.next_id - 1, "{\"last_seq\":8,\"snapshot\":" ++
-        "{\"snapshot_seq\":8,\"session\":{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":8},\"items\":[]}}");
+        "{\"snapshot_seq\":8,\"session\":" ++
+        "{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":8},\"items\":[]}}");
     try settle_open_in(&s.app, &s.client, arena, PROJECT);
     try s.app.timeline.set_pending_user(arena, DRAFT ++ " [Image #1]", &.{});
     try s.app.timeline.confirm_pending_user("accepted");
