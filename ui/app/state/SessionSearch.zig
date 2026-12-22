@@ -53,27 +53,13 @@ pub fn start(search: *SessionSearch) void {
     search.failed = false;
 }
 
-const SEARCHING_TEXT = "Searching all sessions…";
-const FAILED_TEXT = "Could not search all sessions";
-const UNSUPPORTED_TEXT = "Only the loaded sessions: this host has no session search";
-
 /// What a picker tells of the search beside its rows; null: nothing to tell.
 pub fn status_text(search: *const SessionSearch) ?[]const u8 {
     return switch (search.state) {
-        .waiting, .loading => SEARCHING_TEXT,
-        .failed => FAILED_TEXT,
-        .unsupported => UNSUPPORTED_TEXT,
+        .waiting, .loading => "Searching all sessions…",
+        .failed => "Could not search all sessions",
+        .unsupported => "Only the loaded sessions: this host has no session search",
         .idle, .done => null,
-    };
-}
-
-/// The heading `name` of a picker's rows with the status after it.
-pub fn heading(search: *const SessionSearch, comptime name: []const u8) []const u8 {
-    return switch (search.state) {
-        .waiting, .loading => name ++ " · " ++ SEARCHING_TEXT,
-        .failed => name ++ " · " ++ FAILED_TEXT,
-        .unsupported => name ++ " · " ++ UNSUPPORTED_TEXT,
-        .idle, .done => name,
     };
 }
 

@@ -31,6 +31,7 @@ const mention_file = @import("pages/chat/composer/mention.zig");
 const slash_menu_file = @import("pages/chat/composer/slash_menu.zig");
 const skills_menu_file = @import("pages/chat/composer/skills_menu.zig");
 const grammar_card_file = @import("layouts/overlays/grammar_card.zig");
+const SessionSearch = @import("state/SessionSearch.zig");
 const state_file = @import("state/state.zig");
 const shortcuts = @import("state/shortcuts.zig");
 const status_file = @import("layouts/status/status.zig");
@@ -564,7 +565,7 @@ pub const App = struct {
     usage_page: @import("pages/usage/UsagePage.zig") = .{},
     start_worktree: start_view.WorktreePrompt = .{},
     quick_switcher: quick_switcher_file.QuickSwitcher = .{},
-    session_search: @import("state/SessionSearch.zig") = .{},
+    session_search: SessionSearch = .{},
     tz_offset_s: ?i64 = null,
     local_time: bool = false,
     masked_hash: u64 = 0,
@@ -8110,7 +8111,9 @@ pub const App = struct {
             "";
         const search = &app.session_search;
         if (search.set_query(query, ctx.now_ms)) ctx.refresh(@src());
-        if (search.state == .waiting) ctx.wake_at(search.due_ms, @src());
+        // Without a link the text waits: the frame clock must not spin on a past time.
+        if (search.state == .waiting)
+            ctx.wake_at(@max(search.due_ms, ctx.now_ms + SessionSearch.DELAY_MS), @src());
     }
 
     fn draw_quick_switcher(app: *App, ctx: *Context) Error!void {

@@ -2181,7 +2181,7 @@ pub const Palette = struct {
         defer column.end(ctx);
         if (listing.count() == 0) {
             const empty = search.status_text() orelse NO_MATCH_TEXT;
-            try command_heading(ctx, @src(), empty, row_height);
+            try command_heading(ctx, @src(), empty, null, row_height);
             return null;
         }
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(listing.count() - 1)));
@@ -2207,18 +2207,14 @@ pub const Palette = struct {
         var picked: ?Row = null;
         for (window.first..window.end) |line_index| {
             if (line_index == 0 and listing.sessions.len > 0) {
-                const heading = if (palette.filter_len == 0)
-                    "Recent"
-                else
-                    search.heading("Sessions");
-                try command_heading(ctx, @src(), heading, row_height);
+                const recent = palette.filter_len == 0;
+                const heading = if (recent) "Recent" else "Sessions";
+                const status = if (recent) null else search.status_text();
+                try command_heading(ctx, @src(), heading, status, row_height);
             } else if (line_index == section) {
                 // Without session rows this is the first heading: it tells of the search.
-                const heading = if (listing.sessions.len == 0)
-                    search.heading(ACTIONS_HEADING)
-                else
-                    ACTIONS_HEADING;
-                try command_heading(ctx, @src(), heading, row_height);
+                const status = if (listing.sessions.len == 0) search.status_text() else null;
+                try command_heading(ctx, @src(), ACTIONS_HEADING, status, row_height);
             } else {
                 const index = line_index - 1 - @intFromBool(line_index > section and section > 0);
                 var line: CommandRow = .{
@@ -2610,12 +2606,18 @@ fn command_heading(
     ctx: *Context,
     comptime src: std.lang.SourceLocation,
     text: []const u8,
+    status: ?[]const u8,
     height: f32,
 ) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
     const label = elements.text(text).text_role(.small).text_color(.muted).whitespace_nowrap();
-    try tree.lower(ctx, TextLine.new(label, height).px(.row_gap).at(src));
+    const line = TextLine.new(label, height).px(.row_gap).at(src);
+    const told = status orelse return tree.lower(ctx, line);
+    const note = elements.text(told).text_role(.small).text_color(.muted).whitespace_nowrap();
+    try tree.lower(ctx, div().flex_row().w(.grow)
+        .child(line.w(.fit))
+        .child(TextLine.new(note, height).px(.row_gap).overflow_x_hidden()));
 }
 
 fn draw_match(
