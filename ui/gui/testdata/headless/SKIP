@@ -58,14 +58,9 @@ terminal_select: 2026-12-04 product-defect: word and drag copy pass; wheel scrol
 themes_targino_source: 2026-12-05 product-defect: expect-fill runs; fails at line 15: pixel (1640,1470) #121112, want #191319 (Appearance Interface theme menu draws around x=923..1026 y=436..685, not 820 735); right pane also has no Files view (line 24)
 tool_output: 2026-11-22 product-defect: drawn 1 times, want none (line 16)
 tooltip: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
-uxa_chat_ask_narrow: 2026-12-22 product-defect: CHAT-02 (docs/design/gui-audit/chat.md): Submit answers is outside the ask card (line 19)
-uxa_chat_bubble_edges: 2026-12-22 product-defect: CHAT-08: the right edges of a sent and a queued prompt differ by 17 px (line 13)
 uxa_chat_error_twice: 2026-12-22 product-defect: CHAT-07: one failed turn draws its error in the timeline and in a notice (line 13)
 uxa_chat_exit_queue: 2026-12-22 product-defect: CHAT-10: a queued prompt is not drawn after the agent exits (line 10)
-uxa_chat_home_enter: 2026-12-22 product-defect: CHAT-09: Enter does not start the chat on the start page (line 13)
-uxa_chat_home_focus: 2026-12-22 product-defect: CHAT-03: the start page opens without focus in its prompt (line 10)
 uxa_chat_image_alt: 2026-12-22 product-defect: CHAT-06: a Markdown image leaves a stray "!" (line 12)
-uxa_chat_mermaid: 2026-12-22 product-defect: CHAT-01: a mermaid block in a reply stops the app
 uxa_chat_more_focus: 2026-12-22 product-defect: CHAT-04: Escape from the More menu does not give the keys back to the prompt (line 13)
 uxa_chat_tab_order: 2026-12-22 product-defect: CHAT-05: Tab does not reach the prompt footer (line 37)
 usage_gpt: 2026-11-22 real-resource: needs host state: usage
@@ -103,7 +98,6 @@ ymir_subagent_model: 2026-12-03 product-defect: the subagent's Change model… m
 uxa_shell_switcher_focus: 2026-12-22 product-defect: SHELL-01 Cmd+P text goes to the composer (docs/design/gui-audit/shell.md)
 uxa_shell_narrow_toggle: 2026-12-22 product-defect: SHELL-02 the left panel button does nothing at 600 px (docs/design/gui-audit/shell.md)
 uxa_shell_narrow_sidebar: 2026-12-22 product-defect: SHELL-03 the sidebar is about 94 px wide at 740 px (docs/design/gui-audit/shell.md)
-uxa_shell_notice_clip: 2026-12-22 product-defect: SHELL-04 a long error hides its close button (docs/design/gui-audit/shell.md)
 uxa_shell_switcher_clip: 2026-12-22 product-defect: SHELL-05 the switcher is taller than a small window (docs/design/gui-audit/shell.md)
 uxa_shell_return_usage: 2026-12-22 product-defect: SHELL-06 no focus return from Usage (docs/design/gui-audit/shell.md)
 uxa_shell_end_title: 2026-12-22 product-defect: SHELL-08 the End session dialog shows the session id (docs/design/gui-audit/shell.md)
@@ -127,4 +121,3 @@ uxa_settings_restore_start_at: 2026-12-22 product-defect: SETTINGS-08 (docs/desi
 uxa_settings_restore_full_res: 2026-12-22 product-defect: SETTINGS-08 (docs/design/gui-audit/settings.md): Restore defaults ignores "Keep full-resolution images" (line 13)
 uxa_settings_narrow_tooltip: 2026-12-22 product-defect: SETTINGS-09 (docs/design/gui-audit/settings.md): the icon-only page list has no tooltip (line 11)
 uxa_settings_rail_height: 2026-12-22 product-defect: SETTINGS-10 (docs/design/gui-audit/settings.md): "About" is out of view at 1400x900 (line 6)
->>>>>>> ymir/yw_de916741f33c0f65
