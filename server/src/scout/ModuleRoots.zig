@@ -41,6 +41,10 @@ pub fn load(arena: Allocator, tree: Tree) Allocator.Error!ModuleRoots {
 /// needs more than `STEPS_MAX` names no module.
 pub fn parse(arena: Allocator, source: []const u8) Allocator.Error!ModuleRoots {
     var scan: Scan = .{ .text = try arena.dupeSentinel(u8, source, 0) };
+    return parse_scan(arena, &scan);
+}
+
+fn parse_scan(arena: Allocator, scan: *Scan) Allocator.Error!ModuleRoots {
     var tokenizer: std.zig.Tokenizer = .init(scan.text);
     while (true) {
         const token = tokenizer.next();
@@ -55,6 +59,7 @@ pub fn parse(arena: Allocator, source: []const u8) Allocator.Error!ModuleRoots {
     for (0..scan.tokens.items.len) |at| {
         const bound = scan.binding(at) orelse continue;
         const named = scan.root_of_value(bound.start, scan.value_end(bound.start));
+        scan.steps += named.len;
         if (scan.steps > STEPS_MAX) return .{};
         const root = try join_confined_rel(arena, "", named) orelse "";
         const entry = try modules.roots.getOrPut(arena, bound.name);
@@ -77,7 +82,8 @@ const Scan = struct {
     text: [:0]const u8,
     tokens: std.ArrayList(Token) = .empty,
     decls: std.ArrayList(Decl) = .empty,
-    /// One loop adds at most one file of steps, so `parse` compares it after each token.
+    /// One lookup of a name adds at most one step for each declaration. `root_of_value`
+    /// compares it before each lookup and `parse_scan` after each value.
     steps: u64 = 0,
 
     fn is(scan: *const Scan, at: usize, tag: Token.Tag) bool {
@@ -174,6 +180,7 @@ const Scan = struct {
             .r_paren, .r_brace, .r_bracket => depth -|= 1,
             .identifier => {
                 if (depth > ROOT_DEPTH_MAX) continue;
+                if (scan.steps > STEPS_MAX) return "";
                 if (scan.is_word(at, "root_source_file") and scan.is(at + 1, .equal) and
                     at >= start + 2 and scan.is(at - 1, .period) and !scan.is(at - 2, .identifier))
                 {
@@ -263,13 +270,29 @@ test "module roots: a build file that costs too many steps names no module" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Each `const` reads to the end of the run: the cost is the square of the count.
-    var source: std.ArrayList(u8) = .empty;
-    for (0..8_000) |_| try source.appendSlice(arena, "const a ");
-    try source.appendSlice(arena,
+    const late =
         \\;
         \\app.addImport("late", b.createModule(.{ .root_source_file = b.path("late.zig") }));
-    );
-    const modules = try parse(arena, source.items);
-    try std.testing.expectEqualStrings("", modules.root_of("late"));
+    ;
+    // Each `const` reads to the end of the run: the cost is the square of the count.
+    var chain: std.ArrayList(u8) = .empty;
+    for (0..8_000) |_| try chain.appendSlice(arena, "const a ");
+    // One value with many calls, and each call reads all the declarations.
+    var calls: std.ArrayList(u8) = .empty;
+    for (0..8_000) |_| try calls.appendSlice(arena, "var a=0;");
+    try calls.appendSlice(arena, "var q=");
+    for (0..8_000) |_| try calls.appendSlice(arena, "createModule(x)");
+    // One long path that many names copy.
+    var copies: std.ArrayList(u8) = .empty;
+    try copies.appendSlice(arena, "const a = b.createModule(.{ .root_source_file = b.path(\"");
+    try copies.appendNTimes(arena, 'p', 100_000);
+    try copies.appendSlice(arena, "\") });");
+    for (0..200) |_| try copies.appendSlice(arena, "app.addImport(\"p\", a);");
+    for ([_]*std.ArrayList(u8){ &chain, &calls, &copies }) |source| {
+        try source.appendSlice(arena, late);
+        var scan: Scan = .{ .text = try arena.dupeSentinel(u8, source.items, 0) };
+        const modules = try parse_scan(arena, &scan);
+        try std.testing.expectEqualStrings("", modules.root_of("late"));
+        try std.testing.expect(scan.steps <= STEPS_MAX + source.items.len);
+    }
 }
