@@ -2419,7 +2419,7 @@ const Runner = struct {
                 return .{ .command = .get_commands };
             },
             // An open asks the host for the session's history.
-            .open, .restart_session => {
+            .open, .restart_session, .leave_late_prompt => {
                 try runner.log_sent(.get_messages, "{\"type\":\"get_messages\"}");
                 return .{ .command = .get_messages };
             },
@@ -2700,6 +2700,8 @@ const Runner = struct {
         switch (intent) {
             .none,
             .fork_session,
+            // The scripted host has no `turn/start` reply that comes late.
+            .leave_late_prompt,
             .grammars_status,
             .grammars_install,
             .grammars_never,
