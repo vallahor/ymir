@@ -552,7 +552,19 @@ pub const Store = struct {
         }
 
         var targets: std.ArrayList(CompiledTarget) = .empty;
-        for (expanded.items) |pid| self.plans.items[pid - 1].state = .queued;
+        var queued: std.ArrayList(u32) = .empty;
+        try queued.ensureTotalCapacity(ev.arena, expanded.items.len);
+        // After an error, a plan of this call that did not run waits for the next read or effect
+        // again. A plan that an outer call queued stays in the work list of that call.
+        errdefer for (queued.items) |pid| {
+            const plan = &self.plans.items[pid - 1];
+            if (plan.state == .queued) plan.state = .pending;
+        };
+        for (expanded.items) |pid| {
+            const plan = &self.plans.items[pid - 1];
+            if (plan.state == .pending) queued.appendAssumeCapacity(pid);
+            plan.state = .queued;
+        }
         for (expanded.items) |pid| {
             // A plan compiled before it can have read this one.
             if (self.plans.items[pid - 1].state != .queued) continue;

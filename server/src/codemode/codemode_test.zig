@@ -14999,6 +14999,27 @@ test "codemode lazy collections: a join, a function and an unused map read compl
     , o);
     try testing.expect(r.result.failed);
     try expect_has(r.result.text, "1 of 69995 rows were read");
+
+    // A caught error in one collection leaves the others of its shared scan to the next effect,
+    // which reads them before it executes: once in the failed scan and once for write{}.
+    agg_reads = 0;
+    try r.go(sources ++
+        \\local places = refs:agg("path", {places="count"})
+        \\local tries = 0
+        \\local function fail_once(row)
+        \\  tries = tries + 1
+        \\  if tries == 1 then error("stop") end
+        \\  return tries
+        \\end
+        \\local ok = pcall(function()
+        \\  return symbols{kind="defs", path="."}:extend{x=fail_once}
+        \\end)
+        \\write{path="out.txt", content="hi"}
+        \\return ok
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("false", r.result.text);
+    try testing.expectEqual(2, agg_reads);
 }
 
 test "codemode lazy collections: files joined with counts of grep have the count column" {
