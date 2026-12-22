@@ -98,8 +98,16 @@ pub const Callbacks = struct {
 
 pub const PlanState = enum(u8) {
     pending,
-    forcing,
+    /// In the work list of a `materialize_plan_ids`; a read of its table before its turn does it.
+    queued,
+    /// Its steps are being compiled or run; a read of its table now is a read of itself.
+    running,
     materialized,
+
+    /// The table of the plan has no rows yet, and a read can make them.
+    fn is_open(state: PlanState) bool {
+        return state == .pending or state == .queued;
+    }
 };
 
 pub const ChainMethod = enum {
@@ -225,6 +233,8 @@ const CompiledTarget = struct {
     wrap_grep_collection: bool = false,
     wrap_sql_collection: bool = false,
     explicit_limit: bool = false,
+    /// Rows that the source skips before the ones it returns.
+    offset: i64 = 0,
 };
 
 pub const Store = struct {
@@ -359,7 +369,7 @@ pub const Store = struct {
             plan_id = self.partial_plans.get(tbl) orelse return NIL;
         } else {
             const plan = self.get(plan_id) orelse return NIL;
-            if (plan.state != .pending) return NIL;
+            if (!plan.state.is_open()) return NIL;
         }
         if (std.meta.stringToEnum(ChainMethod, name)) |cm| {
             if (!self.can_add()) return NIL;
@@ -419,7 +429,7 @@ pub const Store = struct {
         const plan_id = ev.o.tables.items(.lazy_plan)[@backingInt(target)];
         if (plan_id == 0) return;
         const p = self.get(plan_id) orelse return;
-        if (p.state != .pending) return;
+        if (p.state == .materialized) return;
 
         // Materialize target + any pending repo-batchable terminal agg leaves in one shared scan!
         var ids: std.ArrayList(u32) = .empty;
@@ -457,15 +467,20 @@ pub const Store = struct {
 
     fn append_plan_with_join_deps(
         self: *Store,
-        ev: *const Eval,
+        ev: *Eval,
         pid: u32,
         depth: u32,
         added: *std.hash_map.Auto(u32, void),
         out: *std.ArrayList(u32),
-    ) Allocator.Error!void {
+    ) LuaFailure!void {
         if (depth >= WALK_DEPTH_MAX or added.contains(pid)) return;
         const p = self.get(pid) orelse return;
-        if (p.state != .pending) return;
+        if (p.state == .running) return eval.throw(
+            ev,
+            "a function of this collection reads the rows that it makes (they are not ready): " ++
+                "keep its values in another table",
+        );
+        if (p.state == .materialized) return;
         try added.put(ev.arena, pid, {});
 
         // Collect pending lazy RHS plans of joins and set combinators BEFORE this LHS plan
@@ -498,12 +513,12 @@ pub const Store = struct {
 
     fn is_pushable_distinct_rhs(self: *Store, ev: *const Eval, rhs_tbl: TableId) bool {
         const rhs_pid = ev.o.tables.items(.lazy_plan)[@backingInt(rhs_tbl)];
-        if (rhs_pid == 0) return false;
+        const rhs_plan = self.get(rhs_pid) orelse return false;
+        if (!rhs_plan.state.is_open()) return false;
         var cur_id = rhs_pid;
         var hops: u32 = 0;
         while (hops < MAX_CHAIN_DEPTH) : (hops += 1) {
             const p = self.get(cur_id) orelse return false;
-            if (p.state != .pending) return false;
             switch (p.kind) {
                 .source => |s| return !s.is_grep and !s.is_sql and (s.helper == .files or s.helper == .symbols) and !s.had_explicit_limit,
                 .chain => |c| {
@@ -537,11 +552,26 @@ pub const Store = struct {
         }
 
         var targets: std.ArrayList(CompiledTarget) = .empty;
+        var queued: std.ArrayList(u32) = .empty;
+        try queued.ensureTotalCapacity(ev.arena, expanded.items.len);
+        // After an error, a plan of this call that did not run waits for the next read or effect
+        // again. A plan that an outer call queued stays in the work list of that call.
+        errdefer for (queued.items) |pid| {
+            const plan = &self.plans.items[pid - 1];
+            if (plan.state == .queued) plan.state = .pending;
+        };
         for (expanded.items) |pid| {
-            const p = self.get(pid) orelse continue;
-            if (p.state != .pending) continue;
-            p.state = .forcing;
+            const plan = &self.plans.items[pid - 1];
+            if (plan.state == .pending) queued.appendAssumeCapacity(pid);
+            plan.state = .queued;
+        }
+        for (expanded.items) |pid| {
+            // A plan compiled before it can have read this one.
+            if (self.plans.items[pid - 1].state != .queued) continue;
+            self.plans.items[pid - 1].state = .running;
+            errdefer self.plans.items[pid - 1].state = .pending;
             const ct = try self.compile_plan(ev, pid, null);
+            self.plans.items[pid - 1].state = .queued;
             try targets.append(ev.arena, ct);
         }
         var sink_idx: ?usize = null;
@@ -559,6 +589,7 @@ pub const Store = struct {
         var batch_indices: std.ArrayList(usize) = .empty;
         var single_indices: std.ArrayList(usize) = .empty;
         for (targets.items, 0..) |*t, idx| {
+            if (!self.is_due(t)) continue;
             if (t.batchable) {
                 try batch_indices.append(ev.arena, idx);
             } else {
@@ -637,7 +668,7 @@ pub const Store = struct {
         const plan_id = ev.o.tables.items(.lazy_plan)[@backingInt(target)];
         if (plan_id == 0) return null;
         const plan = self.get(plan_id) orelse return null;
-        if (plan.state != .pending) return null;
+        if (!plan.state.is_open()) return null;
         const cbs = self.callbacks orelse return null;
 
         var steps_rev: std.ArrayList(ChainStep) = .empty;
@@ -647,7 +678,6 @@ pub const Store = struct {
             if (hops >= MAX_CHAIN_DEPTH) return null;
             hops += 1;
             const p = self.get(cur_id) orelse return null;
-            if (p.state != .pending) return null;
             switch (p.kind) {
                 .source => |s| break s,
                 .chain => |c| {
@@ -1001,6 +1031,7 @@ pub const Store = struct {
         cbs: Callbacks,
         target: *CompiledTarget,
     ) LuaFailure!void {
+        if (!self.is_due(target)) return;
         if (target.root_id != 0) {
             if (self.failed_roots.get(target.root_id)) |cached_err| {
                 try self.fail_target_soft(ev, target, cached_err);
@@ -1114,12 +1145,24 @@ pub const Store = struct {
         }
         try self.finish_target(ev, cbs, target, decoded, res.text);
     }
+    /// False for a target whose table got its rows since it was compiled: a function or a join of
+    /// another target of the same list read it first.
+    fn is_due(self: *Store, target: *const CompiledTarget) bool {
+        const plan = self.get(target.plan_id) orelse return true;
+        return plan.state == .queued;
+    }
+
+    fn set_state(self: *Store, target: *const CompiledTarget, state: PlanState) void {
+        if (self.get(target.plan_id)) |plan| plan.state = state;
+    }
+
     fn fail_target_soft(
         self: *Store,
         ev: *Eval,
         target: *CompiledTarget,
         err_msg: []const u8,
     ) LuaFailure!void {
+        if (!self.is_due(target)) return;
         if (target.target_table == .none) {
             target.sink_result = if (target.sink) |s| switch (s.method) {
                 .count, .sum => value.int_value(0),
@@ -1138,12 +1181,40 @@ pub const Store = struct {
         if (self.get(target.plan_id)) |p| p.state = .materialized;
     }
 
+    /// Refuses a Lua function over rows that the row limit cut: its result would look complete.
+    fn refuse_cut_input(
+        ev: *Eval,
+        target: *const CompiledTarget,
+        rows: TableId,
+    ) LuaFailure!void {
+        if (target.explicit_limit or target.source.had_explicit_limit) return;
+        if (target.source.is_sql or target.source.helper == .db) return;
+        var reads_rows = if (target.sink) |sink| takes_function(ev, sink.args) else false;
+        for (target.post_steps) |step| reads_rows = reads_rows or takes_function(ev, step.args);
+        const count = value.raw_get_str(&ev.o, rows, "count");
+        const total = value.raw_get_str(&ev.o, rows, "total");
+        if (!reads_rows or count.kind != .int or total.kind != .int) return;
+        // `total` counts the rows before the offset too; the script asked to skip those.
+        const wanted = total.u.i -| target.offset;
+        if (wanted <= count.u.i) return;
+        return eval.throw(ev, try ev.arena.print(
+            "{s}{{}}: a function step needs every row, but {d} of {d} rows were read " ++
+                "(the row limit). Next step: narrow path= or glob=, or put " ++
+                ":where{{col=value}} before the function.",
+            .{ @tagName(target.source.helper), count.u.i, wanted },
+        ));
+    }
+
     fn finish_grep_target(
         self: *Store,
         ev: *Eval,
         target: *CompiledTarget,
         grep_val: Value,
     ) LuaFailure!void {
+        assert(self.is_due(target));
+        self.set_state(target, .running);
+        errdefer self.set_state(target, .pending);
+        if (grep_val.kind == .table) try refuse_cut_input(ev, target, grep_val.u.t);
         var cur: Value = grep_val;
         const orig_totals: Value = if (grep_val.kind == .table)
             value.raw_get_str(&ev.o, grep_val.u.t, "totals")
@@ -1221,6 +1292,9 @@ pub const Store = struct {
         decoded: Value,
         raw_text: []const u8,
     ) LuaFailure!void {
+        if (!self.is_due(target)) return;
+        self.set_state(target, .running);
+        errdefer self.set_state(target, .pending);
         var text = raw_text;
         if (target.source.noted_note.len > 0 and text.len > 0) {
             text = try std.mem.concat(ev.arena, u8, &.{ text, "\n", target.source.noted_note });
@@ -1245,6 +1319,7 @@ pub const Store = struct {
                 try value.raw_set_str(&ev.o, ev.arena, decoded.u.t, "text", try value.str_copy(&ev.o, ev.arena, text));
                 _ = helpers.text_result(ev, decoded.u.t);
             }
+            try refuse_cut_input(ev, target, decoded.u.t);
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
@@ -1710,6 +1785,7 @@ pub const Store = struct {
                 try helpers.normalize_defs_where_kind(ev, fields);
             }
         }
+        const offset = value.raw_get_str(&ev.o, fields, "offset");
         const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
         const target_tbl: TableId = if (sink != null)
             .none
@@ -1730,6 +1806,7 @@ pub const Store = struct {
             .sink = rem_sink,
             .batchable = source_spec.is_repo_batchable,
             .explicit_limit = explicit_limit,
+            .offset = if (offset.kind == .int) offset.u.i else 0,
         };
     }
 };
@@ -1770,7 +1847,22 @@ fn lua_lazy_chain(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     ev.o.tables.items(.lazy_plan)[@backingInt(child_tbl)] = child_id;
     ev.lazy_created += 1;
     ev.lazy_pending += 1;
+    // A function of the script runs in the call that takes it, once: it can write a variable of
+    // the script, and it can read one that a later statement changes.
+    if (takes_function(ev, rest)) try store.force_table(ev, child_tbl);
     return lib.ret1(ev, value.table_value(child_tbl));
+}
+
+/// True for a function among the arguments of a chain step, also as a column of a table argument.
+fn takes_function(ev: *const Eval, args: []const Value) bool {
+    for (args) |arg| {
+        if (arg.kind == .function) return true;
+        if (arg.kind != .table) continue;
+        for (ev.o.tables.items(.vals)[@backingInt(arg.u.t)].items) |column| {
+            if (column.kind == .function) return true;
+        }
+    }
+    return false;
 }
 
 fn lua_lazy_sink(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {

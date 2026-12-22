@@ -1275,8 +1275,26 @@ fn item_signature(
         if (std.mem.endsWith(u8, text, ",")) text = text[0 .. text.len - 1];
     }
     var out: MetadataText = .{};
+    out.append(try export_prefix(arena, data, declaration));
     out.append(text);
     return out.finish(arena);
+}
+
+/// `export const ` for a declarator of an exported JS or TS variable: the outline item is the
+/// declarator, and its signature must show the export as the one of a function does.
+fn export_prefix(
+    arena: Allocator,
+    data: []const u8,
+    declarator: ts.Node,
+) Allocator.Error![]const u8 {
+    if (!std.mem.eql(u8, ts.kind(declarator), "variable_declarator")) return "";
+    const list = ts.ts_node_parent(declarator);
+    if (ts.ts_node_is_null(list)) return "";
+    const statement = ts.ts_node_parent(list);
+    if (ts.ts_node_is_null(statement)) return "";
+    if (!std.mem.eql(u8, ts.kind(statement), "export_statement")) return "";
+    const keyword: CaptureSpan = .of(ts.ts_node_child(list, 0));
+    return arena.print("export {s} ", .{data[keyword.start..keyword.end]});
 }
 
 /// Find the first body node after the name when the grammar has no `body` field.

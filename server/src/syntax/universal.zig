@@ -48,6 +48,8 @@ pub const ImportKind = enum {
     import,
     export_from,
     require,
+    /// `import("x")` of JS and TS, where the file is loaded when the call runs.
+    dynamic,
     use,
     include,
     using,
@@ -2181,7 +2183,7 @@ fn extract_import_node(
     const import_kind = std.meta.stringToEnum(ImportNodeKind, kind) orelse return null;
     const start_line = ts.ts_node_start_point(node).row + 1;
     const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
-    const RequireCallee = enum { require, require_relative };
+    const RequireCallee = enum { import, require, require_relative };
     switch (builtin) {
         .zig => {
             if (import_kind != .builtin_function) return null;
@@ -2276,7 +2278,12 @@ fn extract_import_node(
             }
             if (import_kind == .call_expression) {
                 const callee = callee_of(node, kind, source) orelse return null;
-                if (std.meta.stringToEnum(RequireCallee, callee) != .require) return null;
+                const known = std.meta.stringToEnum(RequireCallee, callee) orelse return null;
+                const callee_kind: ImportKind = switch (known) {
+                    .import => .dynamic,
+                    .require => .require,
+                    .require_relative => return null,
+                };
                 const target = try first_string_child(arena, node, source) orelse return null;
                 return .{
                     .path = path,
@@ -2284,7 +2291,7 @@ fn extract_import_node(
                     .target = target,
                     .alias = "",
                     .text = line_txt,
-                    .kind = .require,
+                    .kind = callee_kind,
                 };
             }
             return null;
@@ -2353,7 +2360,8 @@ fn extract_import_node(
         .ruby => {
             if (import_kind != .call) return null;
             const callee = callee_of(node, kind, source) orelse return null;
-            if (std.meta.stringToEnum(RequireCallee, callee) == null) return null;
+            const callee_kind = std.meta.stringToEnum(RequireCallee, callee) orelse return null;
+            if (callee_kind == .import) return null;
             const target = try first_string_child(arena, node, source) orelse return null;
             return .{
                 .path = path,
@@ -3477,6 +3485,17 @@ pub fn fallback_extract_comments(
     return rows.items;
 }
 
+/// The target of the first `import("x")` of a line; in Go that text is a static import.
+fn fallback_dynamic_import(path: []const u8, line: []const u8) ?[]const u8 {
+    if (std.mem.endsWith(u8, path, ".go")) return null;
+    const call = "import(";
+    const start = std.mem.find(u8, line, call) orelse return null;
+    if (start > 0 and is_fallback_ident_byte(line[start - 1])) return null;
+    const argument = std.mem.trimStart(u8, line[start + call.len ..], " \t");
+    const literal = extract_quoted_literal(argument) orelse return null;
+    return if (literal.open_idx == 0 and literal.value.len > 0) literal.value else null;
+}
+
 pub fn fallback_extract_imports(
     arena: Allocator,
     path: []const u8,
@@ -3590,6 +3609,19 @@ pub fn fallback_extract_imports(
                     });
                 }
             }
+            continue;
+        }
+
+        // TS/JS: import("...") in an expression
+        if (fallback_dynamic_import(path, line)) |target| {
+            try rows.append(arena, .{
+                .path = path,
+                .line = line_num,
+                .target = target,
+                .alias = "",
+                .text = line,
+                .kind = .dynamic,
+            });
             continue;
         }
 

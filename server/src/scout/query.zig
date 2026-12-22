@@ -49,7 +49,7 @@ const UNSEARCHED_MAX: u32 = 8;
 const HEAD_LINES_MAX: u32 = 160;
 const EXCERPT_BYTES_MAX: u32 = 480;
 /// A file with a zero byte in its first bytes is binary: listed, never searched.
-const BINARY_PROBE_BYTES: u32 = 8000;
+const BINARY_PROBE_BYTES = tree_module.BINARY_PROBE_BYTES;
 /// The rendered bytes of one packet at most.
 pub const PACKET_BYTES_MAX: u32 = 24 * 1024;
 /// Default per-file syntax parse cap for unscaled directory scans (scales via `ContextBudget`).
@@ -690,6 +690,8 @@ const Scan = struct {
     generated: @import("inventory_rules.zig").Generated = .{},
     path_prefix: []const u8 = "",
     path_filter: ?PathFilter = null,
+    /// Files with a generated-code banner stay: a query for exact rows must not lose them.
+    keep_generated: bool = false,
 
     fn expired(scan: *const Scan) bool {
         const started = scan.started orelse return false;
@@ -1070,7 +1072,8 @@ fn commit_read(
     const probe = read.data[0..@min(read.data.len, BINARY_PROBE_BYTES)];
     if (std.mem.findScalar(u8, probe, 0) != null) return .retain;
     // The banner is measured source, not a filename heuristic. Charge its read before omitting it.
-    if (try scan.generated.detect(scan.arena, source.path, read.data)) return .generated;
+    if (!scan.keep_generated and
+        try scan.generated.detect(scan.arena, source.path, read.data)) return .generated;
     source.data = if (read.data.len == 0)
         ""
     else if (copy_into_arena)
@@ -1308,6 +1311,7 @@ pub fn collect_sources_filtered(
         .scan_left = bounds.scan_bytes_max,
         .path_prefix = path_prefix,
         .path_filter = path_filter,
+        .keep_generated = true,
     };
     const dummy = [_]Query{.{
         .id = "q",

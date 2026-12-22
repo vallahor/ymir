@@ -9459,6 +9459,74 @@ test "codemode edit: unified edit separates string expect from count and takes a
     try expect_has(fail_res.text, "fail-ok");
 }
 
+test "codemode edit: a glob selects the files that grep searches, never an ignored one" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const dir = tree.tmp.dir;
+    try dir.createDirPath(io, ".git");
+    for ([_][]const u8{ "src/deep", "src/build", "src/.hidden", "other" }) |folder| {
+        try dir.createDirPath(io, folder);
+    }
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+    const kept = [_][]const u8{ "src/keep.txt", "src/deep/keep.txt" };
+    const left_out = [_][]const u8{ "src/build/out.txt", "src/.hidden/state.txt", "other/o.txt" };
+    for (kept ++ left_out) |path| {
+        try dir.writeFile(io, .{ .sub_path = path, .data = "old_name\n" });
+    }
+    // Every spelling gives the files of grep{} with the same path and glob, dry and written.
+    const same = try tree.run(
+        \\local out = {}
+        \\for _, t in ipairs{
+        \\  {glob="**/*.txt"}, {glob="*.txt"},
+        \\  {glob="src/**/*.txt"}, {glob="src/**/*.txt,!*/deep/*"},
+        \\  {path="src", glob="*.txt"}, {path="src", glob="**/*.txt"},
+        \\  {path={"src", "other"}, glob="*.txt"},
+        \\} do
+        \\  local want = grep{pattern="old_name", path=t.path, glob=t.glob}.paths
+        \\  local got = edit{path=t.path, glob=t.glob, find="old_name", with="new_name", dry=true}
+        \\  table.sort(want)
+        \\  table.sort(got.changed_paths)
+        \\  local a, b = table.concat(want, " "), table.concat(got.changed_paths, " ")
+        \\  out[#out + 1] = (a == b and #want > 0) and "same" or (a .. " / " .. b)
+        \\end
+        \\return table.concat(out, " ")
+    );
+    errdefer std.debug.print("{s}\n", .{same.text});
+    try testing.expect(!same.is_error);
+    try expect_has(same.text, "same same same same same same same");
+
+    const edited = try tree.run(
+        \\edit{path='src', glob='**/*.txt', find='old_name', with='new_name'}
+    );
+    try testing.expect(!edited.is_error);
+    var buffer: [64]u8 = undefined;
+    for (kept) |path| {
+        try testing.expectEqualStrings("new_name\n", try dir.readFile(io, path, &buffer));
+    }
+    for (left_out) |path| {
+        try testing.expectEqualStrings("old_name\n", try dir.readFile(io, path, &buffer));
+    }
+    // A glob with no pattern in it does not stand for every file.
+    const empty = try tree.run("return edit{glob=' , ', find='old_name', with='new_name'}");
+    try testing.expect(empty.is_error);
+
+    // An absolute folder, also below an ignored one, selects what grep{} selects there.
+    const arena = tree.memory.allocator();
+    const inner = try arena.print("{s}/src/build", .{
+        try tree.tmp.dir.realPathFileAlloc(io, ".", arena),
+    });
+    const absolute = try tree.run(try arena.print(
+        \\local want = #grep{{pattern="old_name", path="{s}", glob="**/*.txt"}}.paths
+        \\local got = edit{{path="{s}", glob="**/*.txt", find="old_name", with="x", dry=true}}
+        \\return want .. "=" .. got.files_changed
+    , .{ inner, inner }));
+    errdefer std.debug.print("{s}\n", .{absolute.text});
+    try testing.expect(!absolute.is_error);
+    try expect_has(absolute.text, "1=1");
+}
+
 test "codemode edit: a folder selects the files that grep searches" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -14760,6 +14828,236 @@ test "codemode: grep working set avoids default display truncation, grep:all() d
     try testing.expectEqualStrings("[[\"a\",\"1\"],[\"b\",\"2\"]]", r.result.text);
 }
 
+test "codemode lazy collections: a join, a function and an unused map read complete rows" {
+    const TwoSources = struct {
+        const Query = struct {
+            from: []const u8 = "",
+            agg: ?std.json.Value = null,
+            where: ?std.json.Value = null,
+        };
+        const Request = struct {
+            from: []const u8 = "",
+            agg: ?std.json.Value = null,
+            where: ?std.json.Value = null,
+            queries: []const Query = &.{},
+        };
+        const NO_ROWS = "{\"rows\":[],\"count\":0,\"total\":0,\"more\":false}";
+        const REFS_BY_PATH = "{\"rows\":[{\"path\":\"a.zig\",\"places\":1}," ++
+            "{\"path\":\"b.zig\",\"places\":2}],\"count\":2,\"total\":2,\"more\":false}";
+        const DEFS = "{\"rows\":[{\"path\":\"a.zig\",\"name\":\"f\",\"line\":1,\"end_line\":5}," ++
+            "{\"path\":\"b.zig\",\"name\":\"g\",\"line\":8,\"end_line\":12}]," ++
+            "\"count\":2,\"total\":2,\"more\":false}";
+        const REFS = "{\"rows\":[{\"path\":\"a.zig\",\"enclosing\":\"f\",\"line\":3}," ++
+            "{\"path\":\"b.zig\",\"enclosing\":\"g\",\"line\":9}," ++
+            "{\"path\":\"b.zig\",\"enclosing\":\"g\",\"line\":10}]," ++
+            "\"count\":3,\"total\":3,\"more\":false}";
+        const CUT_CALLS = "{\"rows\":[{\"path\":\"a.zig\",\"leaf\":\"f\",\"line\":3}]," ++
+            "\"count\":1,\"total\":70000,\"more\":true}";
+
+        /// The rows of a query. A filter with an empty list of keys has none, as in a real scan.
+        fn details(a: std.mem.Allocator, query: Query) std.mem.Allocator.Error![]const u8 {
+            if (query.where) |where| {
+                const text = try std.json.Stringify.valueAlloc(a, where, .{});
+                if (std.mem.find(u8, text, "\"one_of\":[]") != null) return NO_ROWS;
+            }
+            if (std.mem.eql(u8, query.from, "refs"))
+                return if (query.agg != null) REFS_BY_PATH else REFS;
+            return if (std.mem.eql(u8, query.from, "calls")) CUT_CALLS else DEFS;
+        }
+
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const agg_reads: *u32 = @ptrCast(@alignCast(context));
+            const request = std.json.parseFromSliceLeaky(Request, a, args_json, .{
+                .ignore_unknown_fields = true,
+            }) catch return .{ .text = "bad request", .details_json = "", .failed = true };
+            if (request.agg != null) agg_reads.* += 1;
+            if (request.queries.len == 0) return .{
+                .text = "summary: rows\n",
+                .details_json = try a.dupe(u8, try details(a, .{
+                    .from = request.from,
+                    .agg = request.agg,
+                    .where = request.where,
+                })),
+            };
+            var out: std.ArrayList(u8) = .empty;
+            var text: std.ArrayList(u8) = .empty;
+            try out.appendSlice(a, "{\"queries\":[");
+            for (request.queries, 1..) |query, number| {
+                if (query.agg != null) agg_reads.* += 1;
+                if (number > 1) try out.append(a, ',');
+                try out.appendSlice(a, try details(a, query));
+                try text.appendSlice(a, try a.print("=== q{d} ===\nsummary: rows\n", .{number}));
+            }
+            try out.appendSlice(a, "]}");
+            return .{ .text = text.items, .details_json = out.items };
+        }
+    };
+    var agg_reads: u32 = 0;
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &agg_reads, .call = TwoSources.call };
+    const sources =
+        \\local refs = symbols{kind="refs", path="."}
+        \\
+    ;
+    // The joined collection is read only by the result, with its two sources still not read. The
+    // right side is in the shared scan of refs (defs) or has a scan of its own (imports).
+    const joins = [_][]const u8{
+        \\return {list=refs:inner_join(right, {on="path", prefix="r_"})
+        \\  :agg("path", {places="count"}, "path")}
+        ,
+        \\return {list=refs:inner_join(right, {on={path="path", enclosing="name"}, prefix="r_"})
+        \\  :where(function(r) return r.line >= r.r_line end)
+        \\  :agg("path", {places="count"}, "path")}
+        ,
+        \\return {list=refs:where{path={one_of=right:pluck("path")}}
+        \\  :inner_join(right, {on="path", prefix="r_"}):agg("path", {places="count"}, "path")}
+        ,
+        \\local by_path = right:group_by("path")
+        \\local list = refs:extend{class=function(r)
+        \\  local f = by_path[r.path]:where(function(d) return d.line <= r.line end):max_by("line")
+        \\  return f and f.name
+        \\end}:agg({"path", "class"}, {places="count"}, "path")
+        \\return {n=list:count(), list=list:select{"path", "places"}}
+        ,
+        \\local by_path = right:where{kind="fn"}:group_by("path")
+        \\local list = refs:where{enclosing={ne=""}}:extend{class=function(r)
+        \\  local f = (by_path[r.path] or {}):where(function(d) return d.line <= r.line end)
+        \\    :max_by("line")
+        \\  return f and f.name
+        \\end}:agg({"path"}, {places="count"}, "path")
+        \\return {n=list:count(), list=list}
+        ,
+        \\local by_path = right:where{kind="fn"}:group_by("path")
+        \\local list = refs:where{enclosing={ne=""}}:extend{class=function(r)
+        \\  local f = (by_path[r.path] or {}):where(function(d) return d.line <= r.line end)
+        \\    :max_by("line")
+        \\  return f and f.name
+        \\end}:agg({"path", "enclosing"}, {places="count"}, "-places")
+        \\return {n=list:count(), list=list:map(function(r) return r.path .. "," .. r.places end)}
+        ,
+        \\local list = refs:extend{class=function(r) return right:count() end}
+        \\  :agg({"path"}, {places="count"}, "path")
+        \\return {n=list:count(), list=list}
+        ,
+    };
+    var wrong: u32 = 0;
+    for ([_][]const u8{ "defs", "imports" }) |right| {
+        for (joins) |script| {
+            const code = try testing.allocator.print(
+                "local right = symbols{{kind=\"{s}\", path=\".\"}}\n{s}{s}",
+                .{ right, sources, script },
+            );
+            defer testing.allocator.free(code);
+            try r.go(code, o);
+            const complete = !r.result.failed and
+                std.mem.find(u8, r.result.text, "a.zig,1") != null and
+                std.mem.find(u8, r.result.text, "b.zig,2") != null;
+            if (complete) continue;
+            std.debug.print("WRONG\n{s}\n{s}\n", .{ code, r.result.text });
+            wrong += 1;
+        }
+    }
+    try testing.expectEqual(0, wrong);
+
+    // A map that nothing reads still runs its function.
+    try r.go(sources ++
+        \\local seen = 0
+        \\refs:map(function(r) seen = seen + 1 return r end)
+        \\return "seen " .. seen
+    , o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "seen 3");
+
+    // A function over rows that the row limit cut is refused; an explicit limit asks for the cut.
+    try r.go(
+        \\return symbols{kind="calls", path="."}:where(function(r) return r.leaf == "f" end):count()
+    , o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "1 of 70000 rows were read");
+    try r.go(
+        \\return symbols{kind="calls", path="."}:limit(1)
+        \\  :where(function(r) return r.leaf == "f" end)
+    , o);
+    try testing.expect(!r.result.failed);
+    // The rows that an offset skips are not cut rows.
+    try r.go(
+        \\return symbols{kind="calls", path="."}:offset(69999):map(function(r) return r.leaf end)
+    , o);
+    try testing.expect(!r.result.failed);
+    try r.go(
+        \\return symbols{kind="calls", path="."}:offset(5):map(function(r) return r.leaf end)
+    , o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "1 of 69995 rows were read");
+
+    // A caught error in one collection leaves the others of its shared scan to the next effect,
+    // which reads them before it executes: once in the failed scan and once for write{}.
+    agg_reads = 0;
+    try r.go(sources ++
+        \\local places = refs:agg("path", {places="count"})
+        \\local tries = 0
+        \\local function fail_once(row)
+        \\  tries = tries + 1
+        \\  if tries == 1 then error("stop") end
+        \\  return tries
+        \\end
+        \\local ok = pcall(function()
+        \\  return symbols{kind="defs", path="."}:extend{x=fail_once}
+        \\end)
+        \\write{path="out.txt", content="hi"}
+        \\return ok
+    , o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("false", r.result.text);
+    try testing.expectEqual(2, agg_reads);
+}
+
+test "codemode lazy collections: files joined with counts of grep have the count column" {
+    const FileRows = struct {
+        fn call(
+            _: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            return .{ .text = "summary: rows\n", .details_json = try a.dupe(
+                u8,
+                "{\"rows\":[{\"path\":\"a.txt\"},{\"path\":\"b.zig\"}," ++
+                    "{\"path\":\"deep/one/c.txt\"}],\"count\":3,\"total\":3,\"more\":false}",
+            ) };
+        }
+    };
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var unused: u8 = 0;
+    tree.session.codemode.coordination = .{ .context = &unused, .call = FileRows.call };
+    const result = try tree.run(
+        \\local hits = grep{pattern="alpha", icase=true}:agg("path", {n="count"})
+        \\local rows = files{}:where{ext={ne="md"}}:left_join(hits, {on="path"})
+        \\return {list=rows:select{"path", "n"}}
+    );
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    for ([_][]const u8{ "a.txt", "b.zig", "deep/one/c.txt" }, [_]u8{ 2, 1, 1 }) |path, count| {
+        var buffer: [32]u8 = undefined;
+        const by_count = try std.mem.print(&buffer, "{d},{s}", .{ count, path });
+        try expect_has(result.text, by_count);
+    }
+}
+
 test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim, effect barrier, and try" {
     const LazyCoord = struct {
         calls: u32 = 0,
@@ -14839,6 +15137,15 @@ test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim,
     try testing.expect(std.mem.find(u8, coord.last(), "\"bytes\":\"sum(bytes)\"") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "zig: 5") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "all: 9") != null);
+    // A match= that only a regular expression can mean is one, without its letter case.
+    try r.go("return symbols{path='src', match='^New'}", o);
+    try expect_has(coord.last(), "\"name\":{\"match\":\"(?i)^New\"}");
+    try r.go("return symbols{path='src', match='new|old'}", o);
+    try expect_has(coord.last(), "\"name\":{\"icontains\":[\"new\",\"old\"]}");
+    // One that does not compile is an error, not a result with no rows.
+    try r.go("return symbols{path='src', match='new('}", o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "match=\"new(\" is not a valid regular expression");
 
     // 2. Dead-plan elimination + scalar count pushdown: base is never materialized; count pushed to agg!
     coord.calls = 0;

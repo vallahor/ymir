@@ -75,9 +75,10 @@ pub const EditMode = enum {
     steps,
 };
 
-/// Multi-file target selector: glob pattern(s), explicit path list, or query `qid` handle.
+/// Multi-file target selector: folders with glob pattern(s), explicit path list, or query `qid`
+/// handle.
 pub const TargetSpec = union(enum) {
-    glob: []const []const u8,
+    glob: struct { folders: []const []const u8, patterns: []const []const u8 },
     paths: []const []const u8,
     qid: []const u8,
 };
@@ -672,26 +673,27 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
         return .{ .ok = .{ .qid = s } };
     }
     if (glob_val) |gv| {
-        const prefix_dir: []const u8 = if (path_plus_glob) blk: {
-            const ps = string_of(path_val.?) orelse "";
-            const trimmed = std.mem.trimEnd(u8, ps, "/");
-            if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".")) break :blk "";
-            break :blk trimmed;
-        } else "";
+        var folders: std.ArrayList([]const u8) = .empty;
+        const root: JsonValue = .{ .string = "." };
+        const given = path_val orelse root;
+        const items: []const JsonValue = if (given == .array) given.array.items else &.{given};
+        for (items) |item| {
+            const folder = string_of(item) orelse "";
+            if (folder.len > 0) try folders.append(arena, folder);
+        }
+        if (folders.items.len == 0 or folders.items.len != items.len) {
+            return .{ .err = "Error: edit{}: path beside glob must be a non-empty folder or a " ++
+                "list of folders.\nNext step: pass path=\"src\", glob=\"*.zig\"." };
+        }
         var patterns: std.ArrayList([]const u8) = .empty;
-        const append_scoped = struct {
-            fn add(a: Allocator, out: *std.ArrayList([]const u8), dir: []const u8, raw_pat: []const u8) Allocator.Error!void {
-                var it: repo_query.GlobPatterns = .{ .rest = raw_pat };
-                while (it.next()) |p| {
-                    const has_slash = std.mem.findScalar(u8, p, '/') != null;
-                    const deep = if (dir.len == 0 or has_slash)
-                        p
-                    else if (p[0] == '!')
-                        try a.print("!**/{s}", .{p[1..]})
-                    else
-                        try a.print("**/{s}", .{p});
-                    try out.append(a, try repo_query.glob_pattern_in(a, dir, deep));
-                }
+        const append_patterns = struct {
+            fn add(
+                a: Allocator,
+                out: *std.ArrayList([]const u8),
+                text: []const u8,
+            ) Allocator.Error!void {
+                var it: repo_query.GlobPatterns = .{ .rest = text };
+                while (it.next()) |pattern| try out.append(a, pattern);
             }
         }.add;
         switch (gv) {
@@ -700,7 +702,7 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
                     return .{ .err = "Error: edit{}: glob pattern must not be empty.\n" ++
                         "Next step: pass a glob such as glob=\"src/**/*.zig\"." };
                 }
-                try append_scoped(arena, &patterns, prefix_dir, s);
+                try append_patterns(arena, &patterns, s);
             },
             .array => |arr| {
                 if (arr.items.len == 0) {
@@ -717,7 +719,7 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
                             .{i},
                         ) };
                     }
-                    try append_scoped(arena, &patterns, prefix_dir, item.string);
+                    try append_patterns(arena, &patterns, item.string);
                 }
             },
             else => {
@@ -725,7 +727,15 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
                     "Next step: pass glob=\"src/**/*.zig\" or glob={\"src/**/*.zig\"}." };
             },
         }
-        return .{ .ok = .{ .glob = patterns.items } };
+        // No pattern means every file to the scan.
+        if (patterns.items.len == 0) {
+            return .{ .err = "Error: edit{}: glob pattern must not be empty.\n" ++
+                "Next step: pass a glob such as glob=\"src/**/*.zig\"." };
+        }
+        return .{ .ok = .{ .glob = .{
+            .folders = folders.items,
+            .patterns = patterns.items,
+        } } };
     }
     const pv = paths_val.?;
     switch (pv) {
@@ -1096,47 +1106,9 @@ fn normalize_path_key(path: []const u8) []const u8 {
     return key;
 }
 
-fn glob_matches_slice(pat: []const u8, s: []const u8) bool {
-    var pi: usize = 0;
-    var si: usize = 0;
-    var star_pi: ?usize = null;
-    var star_si: usize = 0;
-    while (si < s.len) {
-        if (pi < pat.len and (pat[pi] == '?' or pat[pi] == s[si])) {
-            pi += 1;
-            si += 1;
-        } else if (pi < pat.len and pat[pi] == '*') {
-            star_pi = pi;
-            star_si = si;
-            pi += 1;
-        } else if (star_pi) |sp| {
-            pi = sp + 1;
-            star_si += 1;
-            si = star_si;
-        } else {
-            return false;
-        }
-    }
-    while (pi < pat.len and pat[pi] == '*') : (pi += 1) {}
-    return pi == pat.len;
-}
-
-fn glob_matches_path(pat: []const u8, path: []const u8) bool {
-    if (glob_matches_slice(pat, path)) return true;
-    // Also match `dir/**/*.ext` against direct children `dir/foo.ext`.
-    if (std.mem.find(u8, pat, "/**/")) |idx| {
-        const prefix = pat[0..idx];
-        const suffix = pat[idx + 4 ..];
-        if (std.mem.startsWith(u8, path, prefix) and path.len > prefix.len and path[prefix.len] == '/') {
-            if (glob_matches_slice(suffix, path[prefix.len + 1 ..])) return true;
-        }
-    }
-    return false;
-}
-
 /// The files a folder target stands for: those that grep{path=folder} searches.
 fn folder_targets(arena: Allocator, files: Files, folder: []const u8) Failure!ResolvedTargets {
-    const found = try files.list_folder(arena, folder, file_helpers.FILES_MAX);
+    const found = try files.list(arena, &.{folder}, "", file_helpers.FILES_MAX);
     if (found.err.len > 0) {
         return .{ .err = try arena.print(
             "Error: edit{{}}: cannot list \"{s}\": {s}. No file was written.\n" ++
@@ -1160,11 +1132,10 @@ fn resolve_targets(
     spec: TargetSpec,
 ) Failure!ResolvedTargets {
     var raw: std.ArrayList([]const u8) = .empty;
-    var excludes: std.ArrayList([]const u8) = .empty;
     switch (spec) {
-        .glob => |patterns| {
-            var plain: std.ArrayList([]const u8) = .empty;
-            for (patterns) |pattern| {
+        .glob => |scope| {
+            for (scope.folders) |folder| for (scope.patterns) |given| {
+                const pattern = try repo_query.glob_pattern_in(arena, folder, given);
                 const bytes = std.mem.cutPrefix(u8, pattern, "!") orelse pattern;
                 if (bytes.len > GLOB_BYTES_MAX) {
                     return .{ .err = try arena.print(
@@ -1182,30 +1153,25 @@ fn resolve_targets(
                         .{ pattern, why },
                     ) };
                 }
-                if (pattern.len > 0 and pattern[0] == '!') {
-                    try excludes.append(arena, pattern[1..]);
-                } else {
-                    try plain.appendSlice(arena, try repo_query.expand_glob(arena, pattern));
-                }
+            };
+            const globs = try std.mem.join(arena, ",", scope.patterns);
+            const found = try files.list(arena, scope.folders, globs, file_helpers.FILES_MAX);
+            if (found.err.len > 0) {
+                return .{ .err = try arena.print(
+                    "Error: edit{{}}: cannot list glob \"{s}\": {s}. No file was written.\n" ++
+                        "Next step: check the glob pattern or pass explicit paths={{...}}.",
+                    .{ globs, found.err },
+                ) };
             }
-            for (plain.items) |pattern| {
-                const found = try files.find(arena, pattern, file_helpers.FILES_MAX);
-                if (found.err.len > 0) {
-                    return .{ .err = try arena.print(
-                        "Error: edit{{}}: find \"{s}\" failed: {s}.\n" ++
-                            "Next step: check the glob pattern or pass explicit paths={{...}}.",
-                        .{ pattern, found.err },
-                    ) };
-                }
-                if (found.truncated) {
-                    return .{ .err = try arena.print(
-                        "Error: edit{{}}: glob \"{s}\" matches over {d} files.\n" ++
-                            "Next step: narrow the glob pattern or pass explicit paths={{...}}.",
-                        .{ pattern, file_helpers.FILES_MAX },
-                    ) };
-                }
-                try raw.appendSlice(arena, found.paths);
+            if (found.truncated) {
+                return .{ .err = try arena.print(
+                    "Error: edit{{}}: glob \"{s}\" matches over {d} files. " ++
+                        "No file was written.\n" ++
+                        "Next step: narrow the glob pattern or pass explicit paths={{...}}.",
+                    .{ globs, file_helpers.FILES_MAX },
+                ) };
             }
+            try raw.appendSlice(arena, found.paths);
         },
         .paths => |paths| try raw.appendSlice(arena, paths),
         .qid => |qid| {
@@ -1236,14 +1202,6 @@ fn resolve_targets(
             return .{ .err = "Error: edit{}: empty path in target list.\n" ++
                 "Next step: pass non-empty relative paths inside the workspace." };
         }
-        var excluded = false;
-        for (excludes.items) |ex| {
-            if (glob_matches_path(ex, path) or repo_query.glob_match(ex, path)) {
-                excluded = true;
-                break;
-            }
-        }
-        if (excluded) continue;
         const key = normalize_path_key(path);
         const gop = try seen.getOrPut(arena, key);
         if (!gop.found_existing) try dedup.append(arena, path);
@@ -2467,8 +2425,7 @@ const MockFiles = struct {
             .context = self,
             .vtable = &.{
                 .read = mock_read,
-                .find = mock_find,
-                .list_folder = mock_list_folder,
+                .list = mock_list,
                 .resolve_qid = mock_resolve_qid,
                 .write = mock_write,
             },
@@ -2486,29 +2443,25 @@ const MockFiles = struct {
         }
         return .{ .err = "not found" };
     }
-    fn mock_find(
+    fn mock_list(
         ctx: *anyopaque,
         arena: Allocator,
-        _: []const u8,
+        folders: []const []const u8,
+        globs: []const u8,
         _: u32,
     ) Failure!file_helpers.Found {
         const self: *MockFiles = @ptrCast(@alignCast(ctx));
-        const paths = try arena.alloc([]const u8, self.entries.len);
-        for (self.entries, paths) |e, *out| out.* = e.path;
-        return .{ .paths = paths };
-    }
-
-    fn mock_list_folder(
-        ctx: *anyopaque,
-        arena: Allocator,
-        folder: []const u8,
-        _: u32,
-    ) Failure!file_helpers.Found {
-        const self: *MockFiles = @ptrCast(@alignCast(ctx));
+        const scoped = try repo_query.scope_glob(arena, folders, globs);
         var paths: std.ArrayList([]const u8) = .empty;
         for (self.entries) |e| {
-            const rest = std.mem.cutPrefix(u8, e.path, folder) orelse continue;
-            if (rest.len > 0 and rest[0] == '/') try paths.append(arena, e.path);
+            if (globs.len > 0 and !repo_query.glob_match(scoped, e.path)) continue;
+            for (folders) |folder| {
+                const rest = std.mem.cutPrefix(u8, e.path, folder) orelse "";
+                const inside = std.mem.startsWith(u8, rest, "/");
+                if (!inside and !std.mem.eql(u8, folder, ".")) continue;
+                try paths.append(arena, e.path);
+                break;
+            }
         }
         return .{ .paths = paths.items };
     }
@@ -2727,8 +2680,9 @@ test "unified_edit: a glob over the byte limit is an error, not an empty scope" 
     for ([_]Case{
         .{ .glob = &.{&at_limit}, .ok = true },
         .{ .glob = &.{&over}, .ok = false },
-        // The folder counts: the matcher gets the joined pattern.
-        .{ .path = "src", .glob = &.{&at_limit}, .ok = false },
+        // The folder counts for a pattern with a folder: the matcher gets the joined pattern.
+        .{ .path = "src", .glob = &.{&at_limit}, .ok = true },
+        .{ .path = "src", .glob = &.{"a/" ++ at_limit[2..]}, .ok = false },
         // A dropped exclusion would edit the files it keeps out.
         .{ .glob = &.{ "src/*.zig", "!" ++ over }, .ok = false },
     }) |case| {
