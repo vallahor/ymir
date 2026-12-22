@@ -1166,8 +1166,6 @@ fn open_warm(
     }
     app.subagents_refresh_due = true;
 
-    // Quick switches between the same sessions keep one slot for each session.
-    client.cancel_async_tag(.warm_delta_sync, id);
     _ = try client.begin_warm_subscribe(.{
         .session = id,
         .after_seq = if (restored_seq > 0) restored_seq else null,
@@ -6525,7 +6523,9 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
     }
     var changed = false;
     // The notice stays while a request is late: a reply to another one does not end its wait.
-    defer if (host_silent_shown(app) and !client.has_late_async()) app.composer.clear_notice();
+    // An open after a blocking read without an answer waits too, before it is late itself.
+    defer if (host_silent_shown(app) and app.opening == null and !client.has_late_async())
+        app.composer.clear_notice();
     var guard: usize = 0;
     while (guard < ymir_client.client.ASYNC_SLOTS_MAX) : (guard += 1) {
         const view = client.peek_async() orelse break;

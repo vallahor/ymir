@@ -1245,43 +1245,12 @@ test "subagents scheduler: a tick under a held project.db lock waits once, not o
     }
 }
 
-test "subagents scheduler: row writes under a held lock wait the full time once" {
-    var rig = try Rig.init();
-    defer rig.deinit();
-    testing.log_level = .err;
-    defer testing.log_level = .warn;
-    var s = rig.scheduler();
-    defer s.deinit();
-    const runs = [_]u32{
-        try s.start(try new_run("yw_a", "sup:s1", false)),
-        try s.start(try new_run("yw_b", "sup:s1", false)),
-        try s.start(try new_run("yw_c", "sup:s1", false)),
-        try s.start(try new_run("yw_d", "sup:s1", false)),
-    };
-    s.busy_ms = 600;
-    try s.db.busy_timeout(s.busy_ms);
-    var path_buf: [256]u8 = undefined;
-    const db_path = try std.mem.printSentinel(
-        &path_buf,
-        ".zig-cache/tmp/{s}/project.db",
-        .{&rig.t.tmp.sub_path},
-        0,
-    );
-    var refusal: store.Refusal = .{};
-    var other = try store.open(.project, db_path, .read_write, &refusal);
-    defer other.close();
-    try other.exec("BEGIN IMMEDIATE");
-    const started: std.Io.Timestamp = .now(testing.io, .awake);
-    for (runs) |run| try testing.expectError(error.Busy, s.persist(run));
-    const blocked_ms = started.untilNow(testing.io, .awake).toMilliseconds();
-    try other.exec("ROLLBACK");
-    // 600 + 3 * 50 ms; one full wait for each run is 2400 ms.
-    try testing.expect(blocked_ms < 2 * @as(i64, s.busy_ms));
-    try testing.expect(s.lock_held);
-    // Nothing is lost, and the next lock gets the full wait again.
-    try s.send(.tick);
-    for (runs) |run| try testing.expect(!s.actor.entries.items[run].unsaved);
-    try testing.expect(!s.lock_held);
+/// Ends the write transaction of another connection after `wait_ms`.
+fn release_lock(other: *Db, wait_ms: i64) void {
+    testing.io.sleep(.fromMilliseconds(wait_ms), .awake) catch |err|
+        std.debug.panic("the lock holder did not sleep: {t}", .{err});
+    other.exec("ROLLBACK") catch |err|
+        std.debug.panic("the lock holder did not roll back: {t}", .{err});
 }
 
 /// A ring callback that reads the row of the run as its end notice wakes the parent.
@@ -1319,6 +1288,46 @@ test "subagents scheduler: a change of state is on the row before its end notice
     try testing.expectEqual(@as(?run_module.State, .done), seen.state);
     try testing.expectEqual(@as(i64, 3), seen.input);
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+
+test "subagents scheduler: an end after a tick under a held lock is on the row before its notice" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    var seen: RowAtNotice = .{ .db = rig.t.db, .id = "yw_c" };
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .ring = .{ .context = &seen, .ring_fn = RowAtNotice.ring },
+    });
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 3, .calls = 1 } } });
+    rig.fake_clock.wall += SAVE_EVERY_MS;
+    var path_buf: [256]u8 = undefined;
+    const db_path = try std.mem.printSentinel(
+        &path_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&rig.t.tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var other = try store.open(.project, db_path, .read_write, &refusal);
+    defer other.close();
+    try other.exec("BEGIN IMMEDIATE");
+    // The tick meets the lock first and stops after its short wait.
+    try s.send(.tick);
+    try testing.expect(s.actor.entries.items[c].unsaved);
+    // The run ends while the lock is held: its row waits the full time, then the notice goes.
+    var holder = try testing.io.concurrent(release_lock, .{ &other, 150 });
+    defer holder.await(testing.io);
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "c",
+    } } } });
+    try testing.expectEqual(@as(?run_module.State, .failed), seen.state);
+    try testing.expectEqual(@as(i64, 3), seen.input);
 }
 
 /// The answer on the row of run `id`.

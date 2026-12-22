@@ -65,6 +65,47 @@ pub fn save_local(app: *App) Error!void {
     app.composer.end_edit();
 }
 
+/// The hash of the id of the last prompt of the open session, and if that prompt begins with
+/// `text` (the host can add the content of a mention). Zero: not open, or no prompt.
+fn last_prompt(app: *const App, session: []const u8, text: []const u8) struct {
+    row: u64 = 0,
+    same_text: bool = false,
+} {
+    const open = app.current() orelse return .{};
+    if (!std.mem.eql(u8, open, session)) return .{};
+    var left = app.timeline.row_count();
+    while (left > 0) {
+        left -= 1;
+        const row = app.timeline.row(left);
+        if (row.kind != .user_message or row.automatic) continue;
+        return .{
+            .row = std.hash.Wyhash.hash(0, row.id),
+            .same_text = std.mem.startsWith(u8, row.body, text),
+        };
+    }
+    return .{};
+}
+
+/// Gives a prompt that the user sends again the request id of its first send, unless the
+/// history shows that first prompt: then the user wants a second one.
+fn keep_request(app: *const App, q: *queue.Queue, session: []const u8, input: wire.Input) void {
+    var hasher: std.hash.Wyhash = .init(0);
+    hasher.update(input.text);
+    for (input.images orelse &.{}) |image| {
+        hasher.update("\n");
+        hasher.update(image.base64);
+    }
+    const prompt = hasher.final();
+    const last = last_prompt(app, session, input.text);
+    if (q.sent) |sent| if (sent.prompt == prompt and
+        (last.row == sent.row or !last.same_text))
+    {
+        q.hold.request = sent.request;
+        return;
+    };
+    q.sent = .{ .request = q.hold.request, .prompt = prompt, .row = last.row };
+}
+
 fn begin_turn_start(
     app: *App,
     client: *Client,
@@ -79,6 +120,7 @@ fn begin_turn_start(
 ) Error!void {
     if (app.pending_turn_start != null) return error.Backlog;
     try q.hold.begin(client.io, app.gpa, body.len);
+    keep_request(app, q, session, input);
 
     var pts: app_file.PendingTurnStart = .{
         .session = .of(session),
@@ -192,6 +234,7 @@ pub fn finish_turn_start(
         return err;
     };
 
+    if (q) |local_q| local_q.sent = null;
     const body = pts.raw_text.items;
     if (pts.mode == .queue and started.queued) {
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();

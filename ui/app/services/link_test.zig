@@ -5797,6 +5797,13 @@ test "link: a blocking open that times out keeps the subscribe of another sessio
     try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
     try testing.expect(s.client.has_async_tag(.session_subscribe, "s_x"));
     try testing.expect(s.client.has_async_tag(.session_subscribe, "s_y"));
+    // The new subscribe is not late yet, and the user still waits for it.
+    s.client.config.timeout_ms = TIMEOUT_MS;
+    s.client.cancel_async_tag(.session_subscribe, "s_y");
+    s.client.cancel_async_tag(.session_subscribe, "s_x");
+    _ = try s.client.begin_subscribe(.{ .session = "s_x" });
+    _ = try link.drain_async(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqualStrings(link.HOST_SILENT, s.app.composer.notice());
 }
 
 test "link: late subscribes of sessions that nobody shows free their slots" {

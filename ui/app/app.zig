@@ -2641,6 +2641,18 @@ pub const App = struct {
         return metrics.control_height(.medium) + 2 * metrics.gap(.xs) + metrics.gap(.sm);
     }
 
+    /// The late prompt that the open session's center offers to leave.
+    fn late_prompt(app: *const App) ?*const PendingTurnStart {
+        const pts = if (app.pending_turn_start) |*pts| pts else return null;
+        if (!pts.late or app.current() == null or app.active_subagent_tab() != null) return null;
+        return pts;
+    }
+
+    /// The row that leaves a late prompt has its own height: a small window keeps it.
+    fn late_prompt_height(app: *const App, ctx: *const Context) f32 {
+        return if (app.late_prompt() == null) 0 else ctx.metrics.line;
+    }
+
     /// The strip right above the composer while the open session's agent is gone: a danger dot,
     /// "The agent exited" and Restart, which does what a click on the session in the sidebar
     /// does.
@@ -4606,7 +4618,8 @@ pub const App = struct {
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, cards_height - tab_height);
         // The host strip sits above the composer: the timeline gives up its height.
-        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx);
+        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx) +
+            app.late_prompt_height(ctx);
         const available = @max(0, pane_height - bottom - strips);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
@@ -6506,7 +6519,8 @@ pub const App = struct {
         const tab_height: f32 = if (pixels) strip else @floatFromInt(@intFromBool(cell_tab));
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, chat.height - tab_height);
-        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx);
+        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx) +
+            app.late_prompt_height(ctx);
         const available = @max(0, pane_height - bottom - strips);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
@@ -6667,11 +6681,8 @@ pub const App = struct {
             false;
         const room = center.timeline_lines -| center.flow_lines;
         const available = room / 2;
-        const late: ?*const PendingTurnStart = if (app.pending_turn_start) |*pts|
-            if (pts.late) pts else null
-        else
-            null;
-        const recover_lines: u16 = @intFromBool((restore or late != null) and available > 0);
+        const late = app.late_prompt();
+        const recover_lines: u16 = @intFromBool(restore and late == null and available > 0);
         const budget = available - recover_lines;
         const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
@@ -6924,7 +6935,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 } else app.ask(.{ .queue_action = picked });
             }
-            if (recover_lines != 0 and late == null) {
+            if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
                         .gap => "Queue history incomplete. Review last known text before sending",
@@ -6964,7 +6975,7 @@ pub const App = struct {
                     .kind = .send,
                 } });
         }
-        if (recover_lines != 0) if (late) |pts| {
+        if (late) |pts| {
             const hint = if (std.mem.eql(u8, pts.session.text(), session))
                 "No answer for the prompt yet. Stop the wait and put its text in the draft"
             else
@@ -6972,7 +6983,7 @@ pub const App = struct {
             const key: titan.id.Key = .{ .text = session };
             if (try queue_file.keyed_control(ctx, @src(), key, hint, "prompt_leave_wait"))
                 app.ask(.leave_late_prompt);
-        };
+        }
         if (queue_column) |box| box.end(ctx);
         if (queue_row) |box| box.end(ctx);
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;

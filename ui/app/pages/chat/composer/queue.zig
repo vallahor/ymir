@@ -69,8 +69,19 @@ const Hold = struct {
     }
 };
 
+/// The last `turn/start` whose result is unknown. The host answers a second request with its id
+/// from the first one, so the same prompt sent again is not accepted two times.
+const Sent = struct {
+    request: [32]u8,
+    /// The hash of the prompt's text and images.
+    prompt: u64,
+    /// The hash of the id of the last user row before the prompt.
+    row: u64,
+};
+
 pub const Queue = struct {
     hold: Hold = .{},
+    sent: ?Sent = null,
     keys: [ROWS_MAX]Key = undefined,
     ids: [ROWS_MAX]Span = undefined,
     texts: [ROWS_MAX]Span = undefined,
@@ -1349,6 +1360,7 @@ pub const Sessions = struct {
                 slot.queue.hold.kind == .none)
             {
                 slot.queue.reset();
+                slot.queue.sent = null;
                 slot.queue.needs_snapshot = false;
                 slot.shell_len = 0;
                 slot.last_seq = 0;
