@@ -3104,10 +3104,10 @@ fn approval_rows(lines: *const Lines, head: *const App.OpenRequest) u32 {
 }
 
 /// The options of a select card that show in a card of `rows_max` rows: its rule, the least
-/// text, the count of hidden lines and the hint stay beside them.
-fn select_rows(head: *const App.OpenRequest, rows_max: u32) u32 {
+/// part of its `text_rows`, the count of hidden lines and the hint stay beside them.
+fn select_rows(head: *const App.OpenRequest, text_rows: u32, rows_max: u32) u32 {
     const count_rows: u32 = @intFromBool(head.content.len > 0);
-    const fixed_rows = 1 + REQUEST_TEXT_ROWS_MIN + count_rows + 1;
+    const fixed_rows = 1 + @min(text_rows, REQUEST_TEXT_ROWS_MIN) + count_rows + 1;
     return @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX, @max(1, rows_max -| fixed_rows));
 }
 
@@ -3118,7 +3118,8 @@ fn request_rows_min(lines: *const Lines, app: *const App, head: *const App.OpenR
         // The rule, one row of text and the hint.
         return 3 + @min(answers, REQUEST_OPTION_ROWS_MAX);
     }
-    const below = request_rows_below(lines, app, head, std.math.maxInt(u32));
+    const rows_max = std.math.maxInt(u32);
+    const below = request_rows_below(lines, app, head, REQUEST_TEXT_ROWS_MIN, rows_max);
     return 1 + REQUEST_TEXT_ROWS_MIN + below;
 }
 
@@ -3128,13 +3129,14 @@ fn request_rows_below(
     lines: *const Lines,
     app: *const App,
     head: *const App.OpenRequest,
+    text_rows: u32,
     rows_max: u32,
 ) u32 {
     const hint_rows = 1;
     const count_rows: u32 = @intFromBool(head.content.len > 0);
     return hint_rows + switch (head.form()) {
         .approval => approval_rows(lines, head) + count_rows,
-        .select => select_rows(head, rows_max) + count_rows,
+        .select => select_rows(head, text_rows, rows_max) + count_rows,
         .confirm => 1,
         .input, .editor => @as(u32, @intCast(
             std.mem.countScalar(u8, app.request_editor.text(), '\n'),
@@ -3188,7 +3190,12 @@ fn put_card_run(lines: *Lines, bytes: []const u8, style: Style) !void {
 }
 
 /// The first lines that a waiting call writes, in the rows that the choices leave free.
-fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u16) !void {
+fn put_request_content(
+    lines: *Lines,
+    head: *const App.OpenRequest,
+    text_rows: u32,
+    rows_max: u16,
+) !void {
     if (head.content.len == 0) return;
     const bg = lines.palette.surface;
     const code_style: Style = .{ .fg = lines.palette.text, .bg = bg };
@@ -3196,7 +3203,7 @@ fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u1
     const choices: u32 = switch (head.form()) {
         // Two rows of buttons on a narrow screen.
         .approval => 2,
-        .select => select_rows(head, rows_max),
+        .select => select_rows(head, text_rows, rows_max),
         .questions, .confirm, .input, .editor => return,
     };
     // The row that counts the other lines, and the hint.
@@ -3260,10 +3267,11 @@ fn layout_request(
     if (head.message.len > 0) try put_request_text(&text, head.message, text_style);
     const used: u32 = @intCast(lines.lines.items.len);
     // A text with no row still has its mark: the user must not allow what the card hides.
-    const below = request_rows_below(lines, app, head, rows_max);
+    const text_rows: u32 = @intCast(text.lines.items.len);
+    const below = request_rows_below(lines, app, head, text_rows, rows_max);
     const text_rows_max = @max(1, rows_max -| used -| below);
     try put_request_window(lines, &text, app, form, text_rows_max);
-    try put_request_content(lines, head, rows_max);
+    try put_request_content(lines, head, text_rows, rows_max);
     var cursor: ?Position = null;
     const chosen_style: Style = .{
         .fg = lines.palette.strong,
@@ -3321,7 +3329,7 @@ fn layout_request(
         },
         .select => {
             const count = head.choice_count();
-            const shown = select_rows(head, rows_max);
+            const shown = select_rows(head, text_rows, rows_max);
             const first = app.request_choice -| (shown -| 1);
             for (first..@min(count, first + shown)) |index| {
                 const idx_u32: u32 = @intCast(index);
@@ -3403,6 +3411,12 @@ fn layout_request(
     };
     try lines.put_spaces(2, .{ .bg = bg });
     try lines.put(hint, dim_style, false);
+    const count = head.choice_count();
+    if (form == .select and select_rows(head, text_rows, rows_max) < count) {
+        var place_buffer: [32]u8 = undefined;
+        const place = std.mem.print(&place_buffer, "  {d}/{d}", .{ app.request_choice + 1, count });
+        try lines.put(place catch unreachable, dim_style, false);
+    }
     try lines.fill_row(bg);
     return cursor;
 }

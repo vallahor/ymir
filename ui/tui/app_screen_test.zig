@@ -4050,6 +4050,43 @@ test "tui request approval: a long command keeps the buttons and the keys, and s
     }
 }
 
+/// Rows 0 to 9 of the 80x15 screen: the card fills them, and the hint counts the options.
+const REQUEST_OPTIONS_GRID =
+    "── Choose ─────────" ++ "─" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "  Pick one\n" ++
+    "▸ o1\n  o2\n  o3\n  o4\n  o5\n  o6\n  o7\n" ++
+    "  Up/Down: move  Enter: choose  Esc: cancel  1/8\n";
+
+test "tui request dialog select: 80x15 the hint counts the options that do not fit" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .rows = 15 });
+    defer rig.deinit();
+    try rig.ask("request/dialog", "r1", "\"kind\":\"select\",\"title\":\"Pick one\"," ++
+        "\"options\":[\"o1\",\"o2\",\"o3\",\"o4\",\"o5\",\"o6\",\"o7\",\"o8\"]");
+    try rig.wait_for("Up/Down: move  Enter: choose");
+    try testing.expectEqualStrings(REQUEST_OPTIONS_GRID, try rig.card_rows(0, 9));
+    for (0..7) |_| try write_all(rig.pty.master, "\x1b[B");
+    try rig.wait_for("▸ o8");
+    try rig.wait_for("Esc: cancel  8/8");
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("r1", .{ .text = "o8" });
+    // All the options show: no count.
+    try rig.ask("request/dialog", "r2", "\"kind\":\"select\",\"title\":\"Pick two\"," ++
+        "\"options\":[\"o1\",\"o2\"]");
+    try rig.wait_for("Pick two");
+    try rig.wait_for("Up/Down: move  Enter: choose");
+    try testing.expectEqualStrings(
+        "▸ o1\n  o2\n  Up/Down: move  Enter: choose  Esc: cancel",
+        std.mem.trimEnd(u8, try rig.card_rows(5, 7), "\n"),
+    );
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("r2", .{ .text = "o1" });
+    try rig.wait_gone("Pick two");
+    try rig.quit();
+}
+
 test "tui request: a large draft and a workflow row give way to an open card" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
