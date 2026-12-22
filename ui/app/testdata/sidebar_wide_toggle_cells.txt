@@ -45,7 +45,7 @@ text 116,1 1x1 role=ui color=muted "+" icon=plus
 text 118,1 1x1 role=ui color=muted "⤢" icon=expand
 scissor_start 76,2 44x1
 text 78,2 7x1 role=ui color=text "Changes"
-text 85,2 1x1 role=small color=faint "▾" icon=chevron_down
+text 85,2 1x1 role=small color=faint_text "▾" icon=chevron_down
 text 107,2 1x1 role=ui color=muted "↻" icon=refresh
 rectangle 109,2 4x1 color=background radius=card tag=views
 rectangle 109,2 2x1 color=selection radius=round tag=stacked
