@@ -21,6 +21,9 @@ const Outcome = file_helpers.Outcome;
 const Step = file_helpers.Step;
 const Insert = file_helpers.Insert;
 
+/// The most bytes of a glob: the limit of the glob matcher in repo_query, which gives no
+/// pattern for a longer one.
+const GLOB_BYTES_MAX: u32 = 256;
 pub const EDITS_MAX: usize = 256;
 const TREE_DEPTH_MAX: usize = 512;
 /// Maximum numbered source lines emitted in disk-sourced edit recovery context.
@@ -1040,7 +1043,8 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .max_files = max_files,
                 .dry = dry,
                 .one_path = if (get(o, "path")) |p|
-                    p == .string and std.mem.findAny(u8, p.string, "*?{[") == null
+                    p == .string and get(o, "glob") == null and
+                        std.mem.findAny(u8, p.string, "*?{[") == null
                 else
                     false,
             } } };
@@ -1130,6 +1134,26 @@ fn glob_matches_path(pat: []const u8, path: []const u8) bool {
     return false;
 }
 
+/// The files a folder target stands for: those that grep{path=folder} searches.
+fn folder_targets(arena: Allocator, files: Files, folder: []const u8) Failure!ResolvedTargets {
+    const found = try files.list_folder(arena, folder, file_helpers.FILES_MAX);
+    if (found.err.len > 0) {
+        return .{ .err = try arena.print(
+            "Error: edit{{}}: cannot list \"{s}\": {s}. No file was written.\n" ++
+                "Next step: verify the target paths.",
+            .{ folder, found.err },
+        ) };
+    }
+    if (found.truncated) {
+        return .{ .err = try arena.print(
+            "Error: edit{{}}: folder \"{s}\" has over {d} files. No file was written.\n" ++
+                "Next step: pass a narrower folder or explicit paths={{...}}.",
+            .{ folder, file_helpers.FILES_MAX },
+        ) };
+    }
+    return .{ .ok = found.paths };
+}
+
 fn resolve_targets(
     arena: Allocator,
     files: Files,
@@ -1141,6 +1165,16 @@ fn resolve_targets(
         .glob => |patterns| {
             var plain: std.ArrayList([]const u8) = .empty;
             for (patterns) |pattern| {
+                const bytes = std.mem.cutPrefix(u8, pattern, "!") orelse pattern;
+                if (bytes.len > GLOB_BYTES_MAX) {
+                    return .{ .err = try arena.print(
+                        "Error: edit{{}}: a glob of {d} bytes (with its folder) is refused: the " ++
+                            "limit is {d}. No file was written.\n" ++
+                            "Next step: pass shorter patterns as a list glob={{...}}, or " ++
+                            "explicit paths={{...}}.",
+                        .{ bytes.len, GLOB_BYTES_MAX },
+                    ) };
+                }
                 if (repo_query.glob_brace_error(pattern)) |why| {
                     return .{ .err = try arena.print(
                         "Error: edit{{}}: glob \"{s}\" is refused: {s}.\n" ++
@@ -1629,6 +1663,8 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         .ok => |paths| try targets.appendSlice(arena, paths),
         .err => |msg| return .{ .result = .{ .ok = false, .mode = .replace, .text = msg } },
     }
+    var known: std.hash_map.String(void) = .empty;
+    for (targets.items) |path| try known.put(arena, normalize_path_key(path), {});
     const table = try languages.merge(arena, &.{});
     var changed: std.ArrayList(ReplaceFile) = .empty;
     var contents: std.ArrayList([]const u8) = .empty;
@@ -1643,15 +1679,10 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         const read = try files.read(arena, path);
         if (read.binary) continue;
         if (read.folder) {
-            // A folder stands for its files, as in grep{path=...}.
-            const inside = try arena.print("{s}/**", .{std.mem.trimEnd(u8, path, "/")});
-            const pattern = if (std.mem.eql(u8, inside, "./**")) "**" else inside;
-            switch (try resolve_targets(arena, files, .{ .glob = &.{pattern} })) {
+            switch (try folder_targets(arena, files, path)) {
                 .ok => |paths| for (paths) |file| {
-                    const listed = for (targets.items) |known| {
-                        if (std.mem.eql(u8, known, file)) break true;
-                    } else false;
-                    if (!listed) try targets.append(arena, file);
+                    const entry = try known.getOrPut(arena, normalize_path_key(file));
+                    if (!entry.found_existing) try targets.append(arena, file);
                 },
                 .err => |msg| return .{ .result = .{ .ok = false, .mode = .replace, .text = msg } },
             }
@@ -2437,6 +2468,8 @@ const MockFiles = struct {
             .vtable = &.{
                 .read = mock_read,
                 .find = mock_find,
+                .list_folder = mock_list_folder,
+                .resolve_qid = mock_resolve_qid,
                 .write = mock_write,
             },
         };
@@ -2463,6 +2496,30 @@ const MockFiles = struct {
         const paths = try arena.alloc([]const u8, self.entries.len);
         for (self.entries, paths) |e, *out| out.* = e.path;
         return .{ .paths = paths };
+    }
+
+    fn mock_list_folder(
+        ctx: *anyopaque,
+        arena: Allocator,
+        folder: []const u8,
+        _: u32,
+    ) Failure!file_helpers.Found {
+        const self: *MockFiles = @ptrCast(@alignCast(ctx));
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (self.entries) |e| {
+            const rest = std.mem.cutPrefix(u8, e.path, folder) orelse continue;
+            if (rest.len > 0 and rest[0] == '/') try paths.append(arena, e.path);
+        }
+        return .{ .paths = paths.items };
+    }
+
+    /// Each handle holds the path of its name.
+    fn mock_resolve_qid(
+        _: *anyopaque,
+        arena: Allocator,
+        qid: []const u8,
+    ) Failure!file_helpers.QidLookup {
+        return .{ .found = try arena.dupe([]const u8, &.{qid}) };
     }
 
     fn mock_write(
@@ -2533,6 +2590,11 @@ test "unified_edit: replace and steps surface edit_match near-match diagnostics 
         "{\"paths\":[\"src/calc.zig\"],\"find\":\"no_such_text\",\"with\":\"other\"}";
     const list_args = try std.json.parseFromSliceLeaky(JsonValue, arena, list_json, .{});
     try testing.expect((try edit_structured(arena, f, list_args)).ok);
+    // A glob is a search too, also when a folder scopes it and one file is in scope.
+    const scoped_json =
+        "{\"path\":\"src\",\"glob\":\"calc.zig\",\"find\":\"no_such_text\",\"with\":\"other\"}";
+    const scoped_args = try std.json.parseFromSliceLeaky(JsonValue, arena, scoped_json, .{});
+    try testing.expect((try edit_structured(arena, f, scoped_args)).ok);
 
     // Expect failure on single-file steps surfaces edit_match near-match diagnostics.
     const step_json =
@@ -2591,19 +2653,24 @@ test "unified_edit: a folder as path stands for its files" {
     var mock: MockFiles = .{ .entries = &.{
         .{ .path = "src/a.zig", .content = "const old_name = 1;\n" },
         .{ .path = "src/b.zig", .content = "const old_name = 2;\n" },
+        .{ .path = "docs/c.md", .content = "old_name\n" },
     } };
-    const args = try std.json.parseFromSliceLeaky(
-        JsonValue,
-        arena,
+    for ([_][]const u8{
         \\{"path":"src","find":"old_name","with":"new_name","dry":true}
-    ,
-        .{},
-    );
-    const result = try edit_structured(arena, mock.as_files(), args);
-    try testing.expect(result.ok);
-    try testing.expect(
-        std.mem.startsWith(u8, result.text, "dry run: 2 replacements in 2 files"),
-    );
+        ,
+        \\{"paths":["src","src/a.zig"],"find":"old_name","with":"new_name","dry":true}
+        ,
+        \\{"qid":"src","find":"old_name","with":"new_name","dry":true}
+        ,
+    }) |json| {
+        const args = try std.json.parseFromSliceLeaky(JsonValue, arena, json, .{});
+        const result = try edit_structured(arena, mock.as_files(), args);
+        errdefer std.debug.print("{s}\n{s}\n", .{ json, result.text });
+        try testing.expect(result.ok);
+        try testing.expect(
+            std.mem.startsWith(u8, result.text, "dry run: 2 replacements in 2 files"),
+        );
+    }
 }
 test "unified_edit: max_files refuses before writing and path+glob scopes patterns" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2641,4 +2708,43 @@ test "unified_edit: max_files refuses before writing and path+glob scopes patter
     try testing.expectEqual(@as(usize, 2), ok_out.written_files.len);
     const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, ok_out.outcome.details_json, .{});
     try testing.expectEqual(@as(usize, 2), parsed.object.get("by_file").?.array.items.len);
+}
+test "unified_edit: a glob over the byte limit is an error, not an empty scope" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var mock: MockFiles = .{ .entries = &.{
+        .{ .path = "src/a.zig", .content = "const old_name = 1;\n" },
+    } };
+    const f = mock.as_files();
+    const at_limit: [256]u8 = @splat('a');
+    const over: [257]u8 = @splat('a');
+    // The limit here is the limit of the glob matcher.
+    try testing.expectEqual(1, (try repo_query.expand_glob(arena, &at_limit)).len);
+    try testing.expectEqual(0, (try repo_query.expand_glob(arena, &over)).len);
+
+    const Case = struct { path: ?[]const u8 = null, glob: []const []const u8, ok: bool };
+    for ([_]Case{
+        .{ .glob = &.{&at_limit}, .ok = true },
+        .{ .glob = &.{&over}, .ok = false },
+        // The folder counts: the matcher gets the joined pattern.
+        .{ .path = "src", .glob = &.{&at_limit}, .ok = false },
+        // A dropped exclusion would edit the files it keeps out.
+        .{ .glob = &.{ "src/*.zig", "!" ++ over }, .ok = false },
+    }) |case| {
+        const json = try std.json.Stringify.valueAlloc(arena, .{
+            .path = case.path,
+            .glob = case.glob,
+            .find = "old_name",
+            .with = "new_name",
+            .dry = true,
+        }, .{ .emit_null_optional_fields = false });
+        const args = try std.json.parseFromSliceLeaky(JsonValue, arena, json, .{});
+        const result = try edit_structured(arena, f, args);
+        errdefer std.debug.print("{s}\n{s}\n", .{ json, result.text });
+        try testing.expectEqual(case.ok, result.ok);
+        if (!case.ok) {
+            try testing.expect(std.mem.find(u8, result.text, "the limit is 256") != null);
+        }
+    }
 }

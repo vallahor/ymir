@@ -1279,13 +1279,10 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
         .less, .more, .wc => .{ .read = cmd },
         .grep, .egrep, .fgrep, .rg => switch (binary_search(cmd, args)) {
             .no => if (counts_lines(args)) .{ .grep_count = cmd } else .{ .grep = cmd },
-            .yes => if (seg.piped_from_prev) null else .{ .grep_binary = cmd },
+            .yes => .{ .grep_binary = cmd },
             .no_form => null,
         },
-        .strings => if (seg.piped_from_prev or strings_has_no_form(args))
-            null
-        else
-            .{ .grep_binary = .strings },
+        .strings => if (strings_has_no_form(args)) null else .{ .grep_binary = .strings },
         .ls => if (!seg.unwrapped and total_segments == 1 and has_recursive_ls(args))
             null
         else
@@ -1805,6 +1802,16 @@ test "shell_redirect: a search of a binary file names grep{binary=true}" {
             return err;
         };
         try testing.expect(std.mem.find(u8, shown, "/grep{}") == null);
+    }
+    // A search at the end of a pipe does not permit the file read before it.
+    for ([_][]const u8{ "cat src/foo.zig | grep -a bar", "cat app.bin | strings" }) |command| {
+        const redirect = (try check_redirect(arena, command)) orelse
+            return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(
+            "Refused pre-run: Use read{}/grep{pattern=\"re\", path=\"file\", binary=true} " ++
+                "instead of run{}.",
+            try redirect.format_refusal(arena),
+        );
     }
     // `a` in the value of another option is not `-a`.
     const plain = (try check_redirect(arena, "grep -ebar src/foo.zig")).?;
