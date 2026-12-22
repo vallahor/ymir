@@ -110,9 +110,11 @@ text 256,457.5 8x16 role=mono color=success "+"
 text 272,457.5 8x16 role=mono color=text "z"
 text 256,488.25 8x16 role=ui color=muted "▾"
 text 266,488.25 48x16 role=ui color=muted "Output"
+scissor_start 236,509.5 538x43.5
 rectangle 236,509.5 538x43.5 color=title_bar radius=card tag=tool_output
 text 250,521.5 32x16 role=mono color=muted "done"
-text 698,558.25 32x16 role=ui color=text "Wrap"
+scissor_end 0,0 0x0
+text 702,559.25 28x14 role=small color=faint_text "Wrap"
 text 742,559.25 28x14 role=small color=faint_text "Copy"
 scissor_end 0,0 0x0
 composer_hill 489,592 32x18

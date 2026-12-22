@@ -55,7 +55,7 @@ text 5,13 18x1 role=mono color=text "fn third() void {}"
 rectangle 1,14 78x1 color=selection radius=none
 text 4,14 24x1 role=mono color=muted "Edited a.zig (2 changes)"
 rectangle 1,15 78x1 color=selection radius=none
-text 69,15 4x1 role=ui color=text "Wrap"
+text 70,15 4x1 role=small color=faint_text "Wrap"
 text 75,15 4x1 role=small color=faint_text "Copy"
 text 1,16 1x1 role=ui color=danger "✎" icon=square_pen
 text 3,16 14x1 role=ui color=tool "Failed to edit"

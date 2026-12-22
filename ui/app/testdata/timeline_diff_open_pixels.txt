@@ -96,9 +96,11 @@ rectangle 236,371 538x21.5 color=diff_add radius=none
 rectangle 236,371 2x21.5 color=success radius=none
 text 256,371 8x16 role=mono color=success "+"
 text 272,371 144x16 role=mono color=text "fn third() void {}"
+scissor_start 236,396.5 538x43.5
 rectangle 236,396.5 538x43.5 color=title_bar radius=card tag=tool_output
 text 250,408.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
-text 698,445.25 32x16 role=ui color=text "Wrap"
+scissor_end 0,0 0x0
+text 702,446.25 28x14 role=small color=faint_text "Wrap"
 text 742,446.25 28x14 role=small color=faint_text "Copy"
 text 240,475.25 16x16 role=ui color=danger "✎" icon=square_pen
 text 264,475.25 112x16 role=ui color=tool "Failed to edit"
