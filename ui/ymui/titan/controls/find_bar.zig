@@ -101,7 +101,8 @@ pub fn show(
         if (query.len > 0) try count(ctx, matches, options.count_tag);
     }
     const stop = options.tab_index;
-    if (try button(ctx, previous_src, .chevron_up, "Previous match", options.previous_tag, empty, stop))
+    const previous_tag = options.previous_tag;
+    if (try button(ctx, previous_src, .chevron_up, "Previous match", previous_tag, empty, stop))
         action = .previous;
     if (try button(ctx, next_src, .chevron_down, "Next match", options.next_tag, empty, stop))
         action = .next;

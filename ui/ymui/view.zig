@@ -356,7 +356,8 @@ pub fn draw_marker_slot(ctx: *Context, slot_index: u8) context.Error!bool {
         ctx.redo_frame(@src());
         return true;
     }
-    if (!std.meta.eql(box, row.box) or hit_area.near(ctx.metrics.unit, box).contains(ctx.pointer_position)) {
+    const near = hit_area.near(ctx.metrics.unit, box);
+    if (!std.meta.eql(box, row.box) or near.contains(ctx.pointer_position)) {
         row.live = true;
         ctx.refresh(@src());
     }
