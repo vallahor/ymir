@@ -1763,7 +1763,8 @@ fn open_more(screen: *Screen) !void {
 
 test "status More: Plugins opens subscription setup without a plugin catalog" {
     var screen: Screen = .{};
-    try more_screen(&screen, pixels, &.{});
+    // Tall enough for the whole form: its described rows put the control under the text.
+    try more_screen(&screen, .pixels(.{ .width = 900, .height = 800 }, 1), &.{});
     defer screen.deinit();
     try screen.t.write_text("Keep this draft");
     try screen.settle();

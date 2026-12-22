@@ -436,7 +436,9 @@ const RailRow = struct {
             .focus(hover).rounded(if (pixel) .round else .none).on_click(cx.listener(click))
             .child(elements.text(options.icon.glyph()).icon(options.icon).whitespace_nowrap()
             .text_color(if (options.selected) .strong else .muted));
-        if (options.narrow) return box;
+        if (options.narrow) {
+            return box.accessible_label(options.title).tooltip(options.title);
+        }
         return box.child(elements.text(options.title).whitespace_nowrap());
     }
 

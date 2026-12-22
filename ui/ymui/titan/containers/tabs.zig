@@ -27,6 +27,7 @@ const assert = std.debug.assert;
 pub const ITEMS_MAX = radio.items_max;
 const TAG_BYTES_MAX = 64;
 const CONTENT_GAP: metrics.Space = .md;
+const TAB_ICON_SIZE: command.IconSize = .small;
 
 pub const Variant = enum(u8) { underline, pill };
 
@@ -48,17 +49,28 @@ pub const Slot = struct {
 };
 
 pub const Content = struct {
+    /// Before the label, in the color of the label.
+    icon: command.Icon = .none,
     prefix: ?Slot = null,
+    /// After the label, small and muted. Null shows nothing; 0 shows "0".
+    count: ?u32 = null,
     suffix: ?Slot = null,
 
-    fn has_slots(slots: Content) bool {
-        return slots.prefix != null or slots.suffix != null;
+    fn has_parts(parts: Content) bool {
+        return parts.icon != .none or parts.count != null or
+            parts.prefix != null or parts.suffix != null;
     }
 
-    fn width(slots: Content, gap: f32, close: bool) f32 {
-        const prefix = extent(slots.prefix, gap);
-        const suffix = extent(slots.suffix, gap);
-        return prefix + suffix + (if (close and slots.has_slots()) gap else 0);
+    fn width(parts: Content, ctx: *const Context, close: bool) f32 {
+        const gap = ctx.metrics.gap(CONTENT_GAP);
+        const lead = if (parts.icon != .none) icon_width(ctx, parts.icon) + gap else 0;
+        var bytes: [COUNT_BYTES_MAX]u8 = undefined;
+        const total = if (parts.count) |count|
+            @ceil(ctx.text_size(.small, count_text(&bytes, count)).width) + gap
+        else
+            0;
+        return lead + extent(parts.prefix, gap) + total + extent(parts.suffix, gap) +
+            (if (close and parts.has_parts()) gap else 0);
     }
 
     fn extent(slot: ?Slot, gap: f32) f32 {
@@ -68,6 +80,18 @@ pub const Content = struct {
         return value.width + gap;
     }
 };
+
+/// The bytes of the largest `u32`.
+const COUNT_BYTES_MAX = 10;
+
+fn count_text(bytes: *[COUNT_BYTES_MAX]u8, count: u32) []const u8 {
+    return std.mem.print(bytes, "{d}", .{count}) catch unreachable;
+}
+
+fn icon_width(ctx: *const Context, icon: command.Icon) f32 {
+    if (ctx.metrics.unit == .cell) return ctx.text_size(.ui, icon.glyph()).width;
+    return ctx.metrics.px(TAB_ICON_SIZE.pixels(icon), 1);
+}
 
 pub const MenuPick = struct { tab: u32, item: u32 };
 
@@ -183,7 +207,7 @@ pub fn closable_items(strip: Tabs, value: []const bool) Tabs {
     return next;
 }
 
-/// One entry per item: the slots drawn before and after each label.
+/// One entry per item: the icon, count and slots drawn around each label.
 pub fn content(strip: Tabs, value: []const Content) Tabs {
     assert(value.len == strip.items.len);
     var next = strip;
@@ -277,8 +301,7 @@ pub fn show(strip: Tabs, ctx: *Context, src: SourceLocation) Error!Result {
         if (close_hit.clicked) result.closed = number;
         if (item_hit.clicked) selected.* = number;
         const close = close_id != .none;
-        const gap = ctx.metrics.gap(CONTENT_GAP);
-        const extra = options.content_at(number).width(gap, close);
+        const extra = options.content_at(number).width(ctx, close);
         const face_width = item_width(ctx, text, close, options.size) + extra;
         faces[index] = .{
             .item = item_hit,
@@ -650,7 +673,7 @@ fn draw_tab(
     const underline = options.variant == .underline and states.on and !states.disabled;
     {
         const slots = options.content_at(index);
-        const rich = slots.has_slots();
+        const rich = slots.has_parts();
         _ = try element_file.box_begin(ctx, @src(), .{
             .width = .grow,
             .height = .grow,
@@ -666,12 +689,28 @@ fn draw_tab(
             .selected = states.on,
             .disabled = states.disabled,
         };
+        if (slots.icon != .none) {
+            _ = try element_file.label(ctx, @src(), slots.icon.glyph(), .{
+                .icon = slots.icon,
+                .icon_size = TAB_ICON_SIZE,
+                .color = look.text(),
+                .wrap = .none,
+            });
+        }
         if (slots.prefix) |slot| try draw_slot(ctx, slot, slot_context);
         _ = try element_file.label(ctx, @src(), text, .{
             .color = look.text(),
             .mods = .{ .underline = !pixel and (underline or states.focus) },
             .wrap = .none,
         });
+        if (slots.count) |count| {
+            var bytes: [COUNT_BYTES_MAX]u8 = undefined;
+            _ = try element_file.label(ctx, @src(), count_text(&bytes, count), .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        }
         slot_context.position = .suffix;
         if (slots.suffix) |slot| try draw_slot(ctx, slot, slot_context);
         if (face.close.id != .none) {

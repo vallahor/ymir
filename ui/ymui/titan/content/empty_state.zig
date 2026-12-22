@@ -1,6 +1,7 @@
 //! What a view with no content shows: an icon, a title, a description and one action.
 //! `EmptyState.new("No results").description("Try again.").action("Retry").show(ctx, @src())`
-//! returns true when the action fires.
+//! returns true when the action fires. `EmptyState.failure("Cannot load runs")` is the error state:
+//! a danger icon and a Retry action.
 
 const std = @import("std");
 const Button = @import("../controls/kit_button.zig");
@@ -33,6 +34,8 @@ const Options = struct {
     disabled: bool = false,
     tab_index: u16 = 0,
     icon: ?command.Icon = null,
+    icon_color: command.ColorToken = .muted,
+    semantic: command.Semantic = .group,
     description: []const u8 = "",
     /// Empty: no action button.
     action: []const u8 = "",
@@ -43,6 +46,14 @@ const Options = struct {
 pub fn new(title: []const u8) EmptyState {
     assert(title.len > 0);
     return .{ .options = .{ .title = title } };
+}
+
+/// A view that could not load: put the reason in `description`. The Retry action fires `show`.
+pub fn failure(title: []const u8) EmptyState {
+    var state = new(title).icon(.circle_alert).action("Retry");
+    state.options.icon_color = .danger;
+    state.options.semantic = .status;
+    return state;
 }
 
 pub fn variant(state: EmptyState, value: Variant) EmptyState {
@@ -120,7 +131,8 @@ pub fn show(state: EmptyState, ctx: *Context, src: Source) Error!bool {
     _ = try element.box_begin(ctx, src, .{
         .key = options.key,
         .tag = options.tag,
-        .semantic = .group,
+        .semantic = options.semantic,
+        .accessible_label = options.title,
         .direction = .column,
         .align_x = if (is_compact) .start else .center,
         .width = .grow,
@@ -139,7 +151,7 @@ pub fn show(state: EmptyState, ctx: *Context, src: Source) Error!bool {
             defer element.box_end(ctx);
             _ = try element.label(ctx, @src(), shown_icon.glyph(), .{
                 .icon = shown_icon,
-                .color = .muted,
+                .color = options.icon_color,
                 .wrap = .none,
             });
             _ = try element.label(ctx, @src(), options.title, .{
@@ -170,13 +182,20 @@ pub fn show(state: EmptyState, ctx: *Context, src: Source) Error!bool {
     if (shown_icon != .none) {
         _ = try element.label(ctx, @src(), shown_icon.glyph(), .{
             .icon = shown_icon,
-            .color = .muted,
+            .color = options.icon_color,
             .wrap = .none,
         });
     }
-    _ = try element.label(ctx, @src(), options.title, .{ .role = .h3, .color = .strong });
+    _ = try element.label(ctx, @src(), options.title, .{
+        .role = .h3,
+        .color = .strong,
+        .text_align = .center,
+    });
     if (options.description.len > 0) {
-        _ = try element.label(ctx, @src(), options.description, .{ .color = .muted });
+        _ = try element.label(ctx, @src(), options.description, .{
+            .color = .muted,
+            .text_align = .center,
+        });
     }
     if (options.action.len == 0) return false;
     return Button.draw(ctx, @src(), options.action, .{

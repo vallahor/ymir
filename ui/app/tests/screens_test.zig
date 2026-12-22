@@ -3162,21 +3162,21 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
 }
 
 fn expect_right_pane_pixels(record: []const u8) !void {
-    // The reference insets the 380 px card by 12 px on each side, then cuts off
+    // The reference insets the 380 px card by 16 px on each side, then cuts off
     // the 20 px close control, two 12 px gaps and the measured 136 px action.
-    // That leaves 176 px for the message. Levi stops distributing space within
+    // That leaves 168 px for the message. Levi stops distributing space within
     // 0.01 px of the target. Check those three coordinates, and no others, with
     // that tolerance: both records paint the same pixels at density 1.
-    const message_x = 1004 + 12;
-    const message_width = 380 - 2 * 12 - 20 - 2 * 12 - 136;
+    const message_x = 1004 + 16;
+    const message_width = 380 - 2 * 16 - 20 - 2 * 12 - 136;
     const action_x = message_x + message_width + 12;
     const close_x = action_x + 136 + 12 + (20 - 16) / 2;
     var expected: []const u8 = @embedFile("../testdata/right_pane_pixels.txt");
     var actual = record;
     const coordinates = [_]struct { golden: []const u8, end: u8, pixel: f32 }{
-        .{ .golden = "176.00684x16 z=5", .end = 'x', .pixel = message_width },
-        .{ .golden = "1204.0068,858", .end = ',', .pixel = action_x },
-        .{ .golden = "1354.0068,858", .end = ',', .pixel = close_x },
+        .{ .golden = "168.00684x16 z=5", .end = 'x', .pixel = message_width },
+        .{ .golden = "1200.0068,858", .end = ',', .pixel = action_x },
+        .{ .golden = "1350.0068,858", .end = ',', .pixel = close_x },
     };
     for (coordinates) |coordinate| {
         const prefix = std.mem.find(u8, expected, coordinate.golden) orelse unreachable;
@@ -3485,7 +3485,7 @@ fn expect_toast_record(
     const close = try box_of(ctx, close_tag);
     const expected: titan.metrics.Rect = .{ .x = 1004, .y = 848, .width = 380, .height = 36 };
     try testing.expectEqual(expected, card);
-    try testing.expectApproxEqAbs(card.x + card.width - 32, close.x, 0.02);
+    try testing.expectApproxEqAbs(card.x + card.width - 36, close.x, 0.02);
     try testing.expectEqual(card.y, close.y);
     try testing.expectEqual(20, close.width);
     try testing.expectEqual(card.height, close.height);
@@ -3509,7 +3509,7 @@ fn expect_toast_record(
             .text => |label| {
                 const value = frame.bytes(label.text);
                 if (std.mem.eql(u8, value, message)) {
-                    try testing.expectEqual(card.x + 12, item.box.x);
+                    try testing.expectEqual(card.x + 16, item.box.x);
                     try testing.expectEqual(card.center().y, item.box.center().y);
                     try testing.expectEqual(theme.colors.get(.text), label.color);
                     found_message = true;

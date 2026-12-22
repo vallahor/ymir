@@ -666,8 +666,8 @@ test "ymui gallery: Saved keeps its box and gets one shadow, quiet border and th
         const card = try tagged_box(ctx, "toast");
         const close = try tagged_box(ctx, "toast_close");
         try equal(metrics.Rect{ .x = 324, .y = 508, .width = 380, .height = 36 }, card);
-        try equal(metrics.Rect{ .x = 672, .y = 508, .width = 20, .height = 36 }, close);
-        try equal(336, (try label_box(ctx, "Saved")).x);
+        try equal(metrics.Rect{ .x = 668, .y = 508, .width = 20, .height = 36 }, close);
+        try equal(340, (try label_box(ctx, "Saved")).x);
         ctx.focus_from_keyboard(ctx.find_tag("toast_close").?, @src());
         _ = try t.settle(ctx, &gallery);
         var shadows: u32 = 0;
