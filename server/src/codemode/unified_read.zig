@@ -1724,6 +1724,30 @@ pub const ReadResult = struct {
     truncated: bool,
     text: []const u8,
 };
+/// A note when the byte limit cut the lines that `req` names: `.content` has no sign of it.
+pub fn cut_note(arena: Allocator, req: ReadRequest, res: ReadResult) Allocator.Error!?[]const u8 {
+    if (req.max_bytes != null) return null;
+    for (res.entries) |entry| {
+        const last = if (entry.lua_data) |data| data.last else entry.last;
+        const truncated = if (entry.lua_data) |data| data.truncated else entry.truncated;
+        const cut = truncated and switch (res.mode) {
+            .whole, .ranges, .batch => true,
+            // A shorter range than the file is no cut: only lines that the call names count.
+            .slice, .lines => if (req.limit) |limit|
+                entry.first > 0 and last < @min(entry.total, entry.first +| limit -| 1)
+            else
+                false,
+            else => false,
+        };
+        if (!cut) continue;
+        return try arena.print(
+            "note: read{{}} cut {s} at line {d} of {d}: .content and .lines end there; " ++
+                "read the rest with lines={{{d}, N}}",
+            .{ entry.path, last, entry.total, last + 1 },
+        );
+    }
+    return null;
+}
 
 /// Formats an actionable `Error:` / `Next step:` message without leaking absolute root paths.
 pub fn format_request_error(

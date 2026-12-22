@@ -1657,6 +1657,57 @@ fn has_ascii_upper(text: []const u8) bool {
     }
     return false;
 }
+/// A note when a hit is one only because smart case ignored the case of the pattern.
+pub fn case_note(req: GrepRequest, res: GrepResult) ?[]const u8 {
+    if (req.case != .smart) return null;
+    const hit = if (req.pattern) |pattern|
+        case_decided(pattern, res.rows)
+    else for (res.groups) |group| {
+        if (case_decided(group.pattern, group.rows)) break true;
+    } else false;
+    if (!hit) return null;
+    return "note: grep{} ignored letter case (a pattern with no capital letter does); " ++
+        "pass icase=false for exact case";
+}
+
+/// The pattern sets the case flag itself: `(?i)`, `(?si:...)`, `(?-i)`.
+fn names_case_flag(pattern: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, pattern, at, "(?")) |open| {
+        at = open + 2;
+        while (at < pattern.len and (std.ascii.isLower(pattern[at]) or pattern[at] == '-')) {
+            if (pattern[at] == 'i') return true;
+            at += 1;
+        }
+    }
+    return false;
+}
+
+/// A word of `pattern` is in a match only in another letter case.
+fn case_decided(pattern: []const u8, rows: Rows) bool {
+    if (has_ascii_upper(pattern) or names_case_flag(pattern)) return false;
+    const hits = switch (rows) {
+        .content => |items| items,
+        .files, .count => return false,
+    };
+    for (hits) |row| {
+        if (!has_ascii_upper(row.match)) continue;
+        var at: usize = 0;
+        while (at < pattern.len) {
+            if (pattern[at] == '\\') {
+                at += 2;
+                continue;
+            }
+            const start = at;
+            while (at < pattern.len and std.ascii.isLower(pattern[at])) at += 1;
+            const word = pattern[start..at];
+            if (word.len >= 2 and std.mem.find(u8, row.match, word) == null and
+                std.ascii.findIgnoreCase(row.match, word) != null) return true;
+            if (word.len == 0) at += 1;
+        }
+    }
+    return false;
+}
 
 /// Returns a concrete hint for a recognized regex mistake, or null.
 pub fn pattern_mistake_hint(pattern: []const u8) ?[]const u8 {

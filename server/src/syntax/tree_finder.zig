@@ -565,7 +565,7 @@ test "syntax finder: a declaration has the kind of the type or function that it 
             .want = &.{
                 .{ "App", .module },   .{ "P", .@"struct" }, .{ "X", .variable },
                 .{ "R", .@"struct" },  .{ "E", .@"enum" },   .{ "One", .constant },
-                .{ "Max", .variable },
+                .{ "Max", .constant },
             },
         },
         .{
@@ -1058,6 +1058,8 @@ const Item = struct {
     held: DefKind,
     signature: []const u8 = "",
     label: []const u8 = "",
+    /// The type that a method outside its type belongs to (Go).
+    receiver: CaptureSpan = .{ .start = 0, .end = 0 },
 
     fn before(_: void, a: Item, b: Item) bool {
         if (a.start != b.start) return a.start < b.start;
@@ -1213,6 +1215,7 @@ fn item_of(
         .kind = kind,
         .held = try held_kind(arena, kinds, own, kind),
         .signature = if (source) |data| try item_signature(arena, data, declaration, name_end) else "",
+        .receiver = receiver_type(own),
         .label = if (source) |data| try item_label(arena, data, pieces.items) else "",
     };
 }
@@ -1432,6 +1435,35 @@ fn declaration_of(node: ts.Node) ts.Node {
     return node;
 }
 
+/// A field with the modifier `const` (C#): the grammar gives it the node of any other field.
+fn is_const_field(declaration: ts.Node) bool {
+    if (!std.mem.eql(u8, ts.kind(declaration), "field_declaration")) return false;
+    for (0..@min(ts.ts_node_named_child_count(declaration), 8)) |index| {
+        const child = ts.ts_node_named_child(declaration, @intCast(index));
+        if (!std.mem.eql(u8, ts.kind(child), "modifier")) continue;
+        if (ts.ts_node_child_count(child) == 0) continue;
+        if (std.mem.eql(u8, ts.kind(ts.ts_node_child(child, 0)), "const")) return true;
+    }
+    return false;
+}
+
+/// The type name of a method's receiver (Go: `Box` of `func (b *Box[T]) Size()`); else empty.
+fn receiver_type(declaration: ts.Node) CaptureSpan {
+    const none: CaptureSpan = .{ .start = 0, .end = 0 };
+    if (!std.mem.eql(u8, ts.kind(declaration), "method_declaration")) return none;
+    var node = ts.ts_node_child_by_field_name(declaration, "receiver", "receiver".len);
+    var steps: u32 = 0;
+    while (!ts.ts_node_is_null(node) and steps < 6) : (steps += 1) {
+        const kind = ts.kind(node);
+        if (std.mem.eql(u8, kind, "type_identifier")) return .of(node);
+        // The type is the last child, but the first of `Box[T]`.
+        const count = ts.ts_node_named_child_count(node);
+        if (count == 0) return none;
+        const first = std.mem.eql(u8, kind, "generic_type");
+        node = ts.ts_node_named_child(node, if (first) 0 else count - 1);
+    }
+    return none;
+}
 /// The kind of a declaration; with `values`, a constant or a variable that holds a type or a
 /// function takes the kind of its value (`const Point = struct {...}`, `const f = () => {}`).
 fn kind_of(
@@ -1440,7 +1472,7 @@ fn kind_of(
     declaration: ts.Node,
     values: bool,
 ) Allocator.Error!DefKind {
-    const kind = try kinds.of(arena, declaration);
+    const kind = if (is_const_field(declaration)) .constant else try kinds.of(arena, declaration);
     if (!values) return kind;
     if (kind != .constant and kind != .variable) return kind;
     // A field (`struct inner {...} in;`, `x: int`) keeps its own kind: its type is not a value.
@@ -1569,7 +1601,7 @@ fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error
         out.appendAssumeCapacity(.{
             .name = name,
             .depth = depth,
-            .parent = if (parent) |p| p.name else "",
+            .parent = if (parent) |p| p.name else data[item.receiver.start..item.receiver.end],
             .kind = if (item.held != item.kind) item.held else kind,
             .first = item.first_row + 1,
             .last = item.last_row + 1,

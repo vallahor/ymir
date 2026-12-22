@@ -8245,9 +8245,28 @@ test "codemode: grep rejects removed legacy fields and supports collection-first
     const r_glob = try tree.run("text(grep{pattern='alpha', path='.', glob='*.zig'}:count())");
     try testing.expect(!r_glob.is_error);
     try testing.expectEqualStrings("1", r_glob.text);
-    const r_take = try tree.run("text(grep{pattern='alpha', path='.'}:take(1):count())");
+    const r_take = try tree.run(
+        "text(grep{pattern='alpha', path='.', icase=true}:take(1):count())",
+    );
     try testing.expect(!r_take.is_error);
     try testing.expectEqualStrings("1", r_take.text);
+}
+test "codemode: a grep that only smart case matched adds a note, an explicit case does not" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const note = "ignored letter case";
+    const smart = try tree.run("text(grep{pattern='alpha', path='.'}:count())");
+    try testing.expect(std.mem.find(u8, smart.text, note) != null);
+    for ([_][]const u8{
+        "text(grep{pattern='(?i)alpha', path='.'}:count())",
+        "text(grep{pattern='alpha', path='.', icase=true}:count())",
+        "text(grep{pattern='alpha', path='.', icase=false}:count())",
+    }) |code| {
+        const result = try tree.run(code);
+        try testing.expect(!result.is_error);
+        try testing.expect(std.mem.find(u8, result.text, note) == null);
+    }
 }
 
 test "codemode: the grep qid of a later script does not replace an earlier one in the session" {

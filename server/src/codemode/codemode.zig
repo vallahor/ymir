@@ -932,6 +932,8 @@ const Runner = struct {
     /// Soft-concat (`.. nil` outside pcall) footer notes collected during this run.
     soft_concat_notes: std.ArrayList([]const u8) = .empty,
     soft_concat_count: u32 = 0,
+    /// Footer notes: a grep that ignored case, a read whose content is cut.
+    data_notes: std.ArrayList([]const u8) = .empty,
     /// Soft-nil method (`nil:helper()` outside pcall) footer notes collected during this run.
     soft_nil_notes: std.ArrayList(eval.SoftNilNote) = .empty,
     soft_nil_count: u32 = 0,
@@ -6034,6 +6036,15 @@ fn call_fields(
     return .{ .fields = fields, .form = form };
 }
 
+/// Notes on the data of one run at most.
+const DATA_NOTES_MAX: u32 = 4;
+
+/// Adds a footer note on data that is less, or more, than the script asked for; one of each text.
+fn add_data_note(runner: *Runner, note: []const u8) Allocator.Error!void {
+    if (runner.data_notes.items.len == DATA_NOTES_MAX) return;
+    for (runner.data_notes.items) |shown| if (std.mem.eql(u8, shown, note)) return;
+    try runner.data_notes.append(runner.arena, note);
+}
 fn record_soft_concat(ev: *Eval, note: eval.SoftConcatNote) LuaFailure!void {
     const runner = runner_of(ev);
     runner.soft_concat_count = note.num;
@@ -7325,7 +7336,10 @@ const Link = struct {
             if (std.mem.find(u8, result.text, "is a binary file") != null) return .{
                 .binary = true,
             };
-            return .{ .err = result.text };
+            return .{
+                .err = result.text,
+                .folder = std.mem.find(u8, result.text, "is a folder, not a file") != null,
+            };
         }
         const Details = struct { content: []const u8 };
         const details = std.json.parseFromSliceLeaky(
@@ -11749,6 +11763,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     {
         try part(&w, arena, "", runner.last_call_text);
     }
+    if (runner.data_notes.items.len > 0) {
+        try part(&w, arena, "", try std.mem.join(arena, "\n", runner.data_notes.items));
+    }
     if (runner.soft_concat_notes.items.len > 0) {
         var footer: std.ArrayList(u8) = .empty;
         for (runner.soft_concat_notes.items, 0..) |note, i| {
@@ -13965,6 +13982,8 @@ fn execute_unified_read(
                     );
                 },
             };
+        if (try unified_read.cut_note(runner.arena, req, res)) |note|
+            try add_data_note(runner, note);
         if (res.mode == .batch) {
             for (res.entries) |*entry| switch (entry.payload) {
                 .text, .lines => try record_unified_read_entries(
@@ -17221,6 +17240,8 @@ fn execute_unified_grep(
                 },
             };
         try record_native_read_call(runner, ev, gate_tool, err_path, false);
+        if (unified_grep.case_note(req, res)) |note|
+            try add_data_note(runner, note);
         if (req.pattern != null) {
             try explore_first(runner, .{ .builtin = .grep }, encoded);
             const summary = try runner.arena.print(

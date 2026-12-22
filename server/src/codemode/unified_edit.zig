@@ -1624,10 +1624,11 @@ fn format_miss_context(
 }
 
 fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecResult {
-    const targets = switch (try resolve_targets(arena, files, plan.target)) {
-        .ok => |paths| paths,
+    var targets: std.ArrayList([]const u8) = .empty;
+    switch (try resolve_targets(arena, files, plan.target)) {
+        .ok => |paths| try targets.appendSlice(arena, paths),
         .err => |msg| return .{ .result = .{ .ok = false, .mode = .replace, .text = msg } },
-    };
+    }
     const table = try languages.merge(arena, &.{});
     var changed: std.ArrayList(ReplaceFile) = .empty;
     var contents: std.ArrayList([]const u8) = .empty;
@@ -1636,9 +1637,26 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     var first_disk_path: []const u8 = "";
     var first_disk_content: []const u8 = "";
 
-    for (targets) |path| {
+    var index: usize = 0;
+    while (index < targets.items.len) : (index += 1) {
+        const path = targets.items[index];
         const read = try files.read(arena, path);
         if (read.binary) continue;
+        if (read.folder) {
+            // A folder stands for its files, as in grep{path=...}.
+            const inside = try arena.print("{s}/**", .{std.mem.trimEnd(u8, path, "/")});
+            const pattern = if (std.mem.eql(u8, inside, "./**")) "**" else inside;
+            switch (try resolve_targets(arena, files, .{ .glob = &.{pattern} })) {
+                .ok => |paths| for (paths) |file| {
+                    const listed = for (targets.items) |known| {
+                        if (std.mem.eql(u8, known, file)) break true;
+                    } else false;
+                    if (!listed) try targets.append(arena, file);
+                },
+                .err => |msg| return .{ .result = .{ .ok = false, .mode = .replace, .text = msg } },
+            }
+            continue;
+        }
         if (read.err.len > 0) {
             return .{
                 .read_error = true,
@@ -1743,7 +1761,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
                     changed.items[0].line,
                     changed.items[0].line,
                 )).text
-            else if (targets.len == 1 and first_disk_content.len > 0)
+            else if (targets.items.len == 1 and first_disk_content.len > 0)
                 if (!plan.is_regex and plan.find.len > 0)
                     try format_miss_context(
                         arena,
@@ -1769,7 +1787,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
                 ),
             } };
         }
-    } else if (total == 0 and targets.len == 1 and first_disk_content.len > 0 and
+    } else if (total == 0 and targets.items.len == 1 and first_disk_content.len > 0 and
         !plan.is_regex and plan.find.len > 0)
     {
         const miss_ctx = try format_miss_context(
@@ -2429,6 +2447,10 @@ const MockFiles = struct {
         for (self.entries) |e| {
             if (std.mem.eql(u8, e.path, path)) return .{ .content = e.content };
         }
+        for (self.entries) |e| {
+            if (std.mem.startsWith(u8, e.path, path) and e.path[path.len] == '/')
+                return .{ .err = "is a folder, not a file", .folder = true };
+        }
         return .{ .err = "not found" };
     }
     fn mock_find(
@@ -2561,6 +2583,27 @@ test "unified_edit: dry=true reports counts without writing or retaining written
     const step_prefix = "dry run: 2 replacements, 0 inserts and 0 deleted lines in 2 files";
     try testing.expect(std.mem.startsWith(u8, step_out.outcome.text, step_prefix));
     try testing.expectEqual(@as(usize, 0), mock.write_calls);
+}
+test "unified_edit: a folder as path stands for its files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var mock: MockFiles = .{ .entries = &.{
+        .{ .path = "src/a.zig", .content = "const old_name = 1;\n" },
+        .{ .path = "src/b.zig", .content = "const old_name = 2;\n" },
+    } };
+    const args = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        \\{"path":"src","find":"old_name","with":"new_name","dry":true}
+    ,
+        .{},
+    );
+    const result = try edit_structured(arena, mock.as_files(), args);
+    try testing.expect(result.ok);
+    try testing.expect(
+        std.mem.startsWith(u8, result.text, "dry run: 2 replacements in 2 files"),
+    );
 }
 test "unified_edit: max_files refuses before writing and path+glob scopes patterns" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -61,7 +61,12 @@ test "syntax builtin go: a method" {
     try expect_def(
         .go,
         "package main\n\nfunc (s *S) Run() {\n}\n",
-        .{ .name = "Run", .kind = .method, .first = 3, .last = 4 },
+        .{ .name = "Run", .kind = .method, .first = 3, .last = 4, .parent = "S" },
+    );
+    try expect_def(
+        .go,
+        "package main\n\nfunc (b Box[T]) Size() {\n}\n",
+        .{ .name = "Size", .kind = .method, .first = 3, .last = 4, .parent = "Box" },
     );
 }
 
@@ -94,6 +99,11 @@ test "syntax builtin csharp: a method inside its class" {
         .csharp,
         "class Point {\n  void Run() {\n  }\n}\n",
         .{ .name = "Run", .kind = .method, .first = 2, .last = 3, .depth = 1, .parent = "Point" },
+    );
+    try expect_def(
+        .csharp,
+        "class Point {\n  const int Max = 3;\n}\n",
+        .{ .name = "Max", .kind = .constant, .first = 2, .last = 2, .depth = 1, .parent = "Point" },
     );
 }
 
