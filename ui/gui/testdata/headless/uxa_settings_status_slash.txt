@@ -1,0 +1,15 @@
+# A slash typed in the format field must stay in that field, not go to the search field.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Status bar"
+wait "=Fields"
+click "=Default" x=900
+key cmd+a
+key backspace
+type "a/b"
+settle
+expect "Search settings"
+expect "=a/b"
+quit

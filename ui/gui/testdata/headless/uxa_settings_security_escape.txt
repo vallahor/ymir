@@ -1,0 +1,15 @@
+# Escape in the policy rule field must not close Settings.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Security"
+wait "=Configuration scope"
+wheel 800 700 -30
+settle
+click "/path/to/dir"
+type "x"
+key escape
+settle
+expect "Search settings"
+quit

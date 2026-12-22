@@ -1,0 +1,14 @@
+# Restore defaults includes "Start at" when it is the only changed row of General.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Launch folder"
+wait "=Git root"
+click "=Git root"
+settle
+expect "=Git root"
+click "=Restore defaults"
+settle
+expect "Restore the defaults of"
+quit

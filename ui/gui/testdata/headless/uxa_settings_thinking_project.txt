@@ -1,0 +1,20 @@
+# A project Thinking level must survive a close and an open of Settings.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Projects"
+wait "=Inherit (adaptive from Default)"
+click "=Inherit (adaptive from Default)"
+wait "=xhigh"
+click "=low"
+settle
+expect "=low"
+key escape
+wait-gone "Search settings"
+key cmd+,
+wait "Search settings"
+click "=Projects"
+settle
+expect "=low"
+quit
