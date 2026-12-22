@@ -2,7 +2,7 @@
 //!
 //!   zig build codemode_eval -- --list
 //!   zig build codemode_eval -- --prompt-stats [--dump-prompt PATH]
-//!   zig build codemode_eval -- --suite probe|ymir|natural|replay|all
+//!   zig build codemode_eval -- --suite probe|ymir|natural|replay|edit|oss|all
 //!       [--task ID] [--dir PATH] [--model SPEC] [--thinking LEVEL] [--bin PATH]
 //!       [--out DIR] [--repeats N] [--verify-graders]
 //!
@@ -12,6 +12,7 @@ const std = @import("std");
 const Io = std.Io;
 const ymir_server = @import("ymir_server");
 const desc_mod = ymir_server.codemode_description;
+const oss = @import("codemode_eval_oss.zig");
 
 const Suite = enum {
     probe,
@@ -344,7 +345,8 @@ const USAGE =
     \\  --list                     List all stored suites and tasks
     \\  --prompt-stats             Print exact byte & token estimates of built codemode prompts
     \\  --dump-prompt PATH         Write main (+check+tests) codemode description to PATH
-    \\  --suite NAME               Run suite: probe | ymir | natural | replay | edit | all
+    \\  --suite NAME               Run suite: probe | ymir | natural | replay | edit | oss | all
+    \\                             (all: not edit and not oss)
     \\  --task ID                  Run a single task ID
     \\  --dir PATH                 Override target directory for selected tasks (default: .)
     \\  --model SPEC               Model spec (default: claude-subscription/claude-sonnet-5-5)
@@ -352,7 +354,7 @@ const USAGE =
     \\  --bin PATH                 Path to ymir-server binary (default: ./zig-out/bin/ymir-server)
     \\  --out DIR                  Output dir for logs (default: .ymir/local/runs/codemode-eval)
     \\  --repeats N                Repeat each replay or edit task N times (1..10, default: 1)
-    \\  --verify-graders           Verify replay grader tests fail on base commits (no LLM calls)
+    \\  --verify-graders           Verify replay and oss graders fail on base commits (no LLM calls)
     \\
 ;
 
@@ -975,10 +977,25 @@ pub fn main(init: std.process.Init) !u8 {
                 rt.id, rt.base_commit, rt.fix_commit, rt.grade_filters.len,
             });
         }
+        try oss.list(out);
     }
     if (suite_arg == null and task_arg == null) return 0;
 
     try Io.Dir.cwd().createDirPath(io, out_dir);
+    if (oss.is_selected(suite_arg, task_arg)) {
+        const home = init.environ_map.get("HOME") orelse return error.NoHome;
+        const tally = try oss.run_suite(arena, io, out, task_arg, .{
+            .model = model,
+            .thinking = thinking,
+            .bin_path = bin_path,
+            .out_dir = out_dir,
+            .root = dir_override orelse try arena.print("{s}/.cache/ymir-oss", .{home}),
+            .repeats = repeats,
+            .verify_graders = verify_graders,
+        });
+        try out.print("Summary: {d}/{d} passed\n", .{ tally.passed, tally.ran });
+        return if (tally.passed == tally.ran) 0 else 1;
+    }
     var ran: u32 = 0;
     var passed: u32 = 0;
     var skipped: u32 = 0;
