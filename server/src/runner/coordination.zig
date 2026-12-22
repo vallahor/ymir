@@ -59,6 +59,7 @@ const file_query = @import("../scout/file_query.zig");
 const query_next = @import("../scout/query_next.zig");
 const query_time = @import("../scout/query_time.zig");
 const dep_graph = @import("../scout/dep_graph.zig");
+const tree_module = @import("../scout/tree.zig");
 const git_query = @import("../scout/git_query.zig");
 const obs_query = @import("obs_query.zig");
 const scout_tool = @import("../scout/tool.zig");
@@ -4259,10 +4260,15 @@ fn run_virtual_query(
                 };
             };
             defer root_dir.close(coordination.io);
+            var disk: tree_module.DiskTree = .{ .io = coordination.io, .root = root_dir };
+            var tree = disk.tree();
+            tree.checkout = root_path;
+            if (coordination.active_scout()) |s| tree.read_scope = s.access_tree().read_scope;
             break :blk try dep_graph.execute_json(
                 coordination.io,
                 arena,
                 root_dir,
+                tree,
                 effective_val,
                 vbounds,
             );

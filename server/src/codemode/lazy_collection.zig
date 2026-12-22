@@ -2775,7 +2775,7 @@ pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
     const index = try lib.builtin(ev, "__index", derived_index);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
     const hidden_key = repo_query.HIDDEN_PATH_KEY;
-    var by_path: std.hash_map.String(TableId) = .empty;
+    const by_path = try value.new_table(&ev.o, ev.arena, 0, .none);
     var i: i64 = 1;
     while (i <= count) : (i += 1) {
         const row = value.raw_get(&ev.o, rows.u.t, value.int_value(i));
@@ -2785,13 +2785,15 @@ pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
         if (value.raw_get_str(&ev.o, row.u.t, "path").kind != .string) continue;
         var row_mt = mt;
         if (import.kind == .string) {
-            const entry = try by_path.getOrPut(ev.arena, value.as_str(&ev.o, import));
-            if (!entry.found_existing) {
-                entry.value_ptr.* = try value.new_table(&ev.o, ev.arena, 0, .none);
-                try value.raw_set_str(&ev.o, ev.arena, entry.value_ptr.*, "__index", index);
-                try value.raw_set_str(&ev.o, ev.arena, entry.value_ptr.*, hidden_key, import);
+            const known = value.raw_get(&ev.o, by_path, import);
+            if (known.kind == .table) {
+                row_mt = known.u.t;
+            } else {
+                row_mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+                try value.raw_set_str(&ev.o, ev.arena, row_mt, "__index", index);
+                try value.raw_set_str(&ev.o, ev.arena, row_mt, hidden_key, import);
+                try value.raw_set(&ev.o, ev.arena, by_path, import, value.table_value(row_mt));
             }
-            row_mt = entry.value_ptr.*;
         }
         ev.o.tables.items(.mt)[@backingInt(row.u.t)] = row_mt;
     }
@@ -2811,6 +2813,8 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
             return lib.ret1(ev, NIL);
         }
         const mt = ev.o.tables.items(.mt)[@backingInt(row.u.t)];
+        // A script can call this function on a table of its own.
+        if (mt == .none) return lib.ret1(ev, NIL);
         return lib.ret1(ev, value.raw_get_str(&ev.o, mt, repo_query.HIDDEN_PATH_KEY));
     }
     const source = value.raw_get_str(&ev.o, row.u.t, switch (column) {

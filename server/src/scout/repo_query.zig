@@ -17,6 +17,7 @@ const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const Finder = @import("finder.zig");
 const ModuleRoots = @import("ModuleRoots.zig");
+const dep_graph = @import("dep_graph.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const Stop = @import("../search/stop.zig");
 const Searcher = @import("../search/backends.zig");
@@ -3793,23 +3794,24 @@ const LazyModules = struct {
     tree: tree_module.Tree,
     roots: ?ModuleRoots = null,
 
-    /// The file of a `CallRow.resolved_path`: a module name becomes its root file, or "".
+    /// The file of a `CallRow.resolved_path` in the file `importer`: a module name becomes its
+    /// root file, or "". A path that leaves the project is "".
     fn file_of(
         modules: *LazyModules,
         arena: Allocator,
+        importer: []const u8,
         import: []const u8,
     ) Allocator.Error![]const u8 {
-        if (import.len == 0 or std.mem.endsWith(u8, import, ".zig") or
-            std.mem.findScalar(u8, import, '/') != null) return import;
-        if (modules.roots == null) {
-            const denial = try modules.tree.denied(arena, ModuleRoots.BUILD_FILE);
-            const source = if (denial.len > 0) "" else (try modules.tree.read(
-                arena,
-                ModuleRoots.BUILD_FILE,
-                ModuleRoots.BUILD_BYTES_MAX,
-            )).data;
-            modules.roots = try .parse(arena, source);
+        if (import.len == 0) return import;
+        if (std.mem.endsWith(u8, import, ".zig") or
+            std.mem.findScalar(u8, import, '/') != null)
+        {
+            // A library file has an absolute path, and so do the files beside it.
+            if (std.fs.path.isAbsolute(importer)) return import;
+            if (import[0] != '/' and std.mem.find(u8, import, "..") == null) return import;
+            return try dep_graph.join_confined_rel(arena, "", import) orelse "";
         }
+        if (modules.roots == null) modules.roots = try .load(arena, modules.tree);
         return modules.roots.?.root_of(import);
     }
 };
@@ -3894,7 +3896,7 @@ fn append_scan_rows(
                         .{ .boolean = c.in_test },
                         .{ .string = c.enclosing },
                         .{ .string = c.text },
-                        .{ .string = try modules.file_of(arena, c.resolved_path) },
+                        .{ .string = try modules.file_of(arena, c.path, c.resolved_path) },
                     };
                     if (!cw.matches(&vals)) {
                         gate.dropped += 1;
@@ -3928,7 +3930,7 @@ fn append_scan_rows(
                 vals[6] = .{ .boolean = c.in_test };
                 vals[7] = .{ .string = c.enclosing };
                 vals[8] = .{ .string = c.text };
-                vals[9] = .{ .string = try modules.file_of(arena, c.resolved_path) };
+                vals[9] = .{ .string = try modules.file_of(arena, c.path, c.resolved_path) };
                 try keep_row_vals(arena, rows, scratch, vals, gate, copy);
             }
         },
@@ -5281,7 +5283,7 @@ fn append_fallback_rows(
             try r.put(arena, "in_test", .{ .boolean = c.in_test });
             try r.put(arena, "enclosing", .{ .string = c.enclosing });
             try r.put(arena, "text", .{ .string = c.text });
-            const import = try modules.file_of(arena, c.resolved_path);
+            const import = try modules.file_of(arena, c.path, c.resolved_path);
             try r.put(arena, HIDDEN_PATH_KEY, .{ .string = import });
             try rows.append(arena, r);
         },

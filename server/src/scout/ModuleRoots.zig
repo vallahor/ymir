@@ -7,6 +7,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Token = std.zig.Token;
+const Tree = @import("tree.zig").Tree;
+const join_confined_rel = @import("dep_graph.zig").join_confined_rel;
 
 const ModuleRoots = @This();
 
@@ -17,6 +19,10 @@ pub const BUILD_BYTES_MAX: u32 = 1 << 20;
 /// one is the root of another module, for example of an import.
 const ROOT_DEPTH_MAX: u32 = 2;
 
+/// The tokens and declarations that one parse reads. Nested values are read again at each
+/// level, so without a limit the cost is the square of the file size.
+const STEPS_MAX: u64 = 1 << 24;
+
 /// The root file of each module name; "" when the name has no single root.
 roots: std.hash_map.String([]const u8) = .empty,
 
@@ -24,7 +30,15 @@ pub fn root_of(modules: *const ModuleRoots, name: []const u8) []const u8 {
     return modules.roots.get(name) orelse "";
 }
 
-/// The names and the paths live in `arena`.
+/// The modules of the `build.zig` in `tree`. No build file, one that is too large, or one that
+/// the read scope denies names no module.
+pub fn load(arena: Allocator, tree: Tree) Allocator.Error!ModuleRoots {
+    if ((try tree.denied(arena, BUILD_FILE)).len > 0) return .{};
+    return parse(arena, (try tree.read(arena, BUILD_FILE, BUILD_BYTES_MAX)).data);
+}
+
+/// The names and the paths live in `arena`. A root outside the project is "", and a text that
+/// needs more than `STEPS_MAX` names no module.
 pub fn parse(arena: Allocator, source: []const u8) Allocator.Error!ModuleRoots {
     var scan: Scan = .{ .text = try arena.dupeSentinel(u8, source, 0) };
     var tokenizer: std.zig.Tokenizer = .init(scan.text);
@@ -35,11 +49,14 @@ pub fn parse(arena: Allocator, source: []const u8) Allocator.Error!ModuleRoots {
     }
     for (0..scan.tokens.items.len) |at| {
         if (scan.declared(at)) |decl| try scan.decls.append(arena, decl);
+        if (scan.steps > STEPS_MAX) return .{};
     }
     var modules: ModuleRoots = .{};
     for (0..scan.tokens.items.len) |at| {
         const bound = scan.binding(at) orelse continue;
-        const root = scan.root_of_value(bound.start, scan.value_end(bound.start));
+        const named = scan.root_of_value(bound.start, scan.value_end(bound.start));
+        if (scan.steps > STEPS_MAX) return .{};
+        const root = try join_confined_rel(arena, "", named) orelse "";
         const entry = try modules.roots.getOrPut(arena, bound.name);
         if (!entry.found_existing) {
             entry.value_ptr.* = root;
@@ -60,6 +77,8 @@ const Scan = struct {
     text: [:0]const u8,
     tokens: std.ArrayList(Token) = .empty,
     decls: std.ArrayList(Decl) = .empty,
+    /// One loop adds at most one file of steps, so `parse` compares it after each token.
+    steps: u64 = 0,
 
     fn is(scan: *const Scan, at: usize, tag: Token.Tag) bool {
         return at < scan.tokens.items.len and scan.tokens.items[at].tag == tag;
@@ -83,26 +102,30 @@ const Scan = struct {
     }
 
     /// The token after the value that starts at `start`.
-    fn value_end(scan: *const Scan, start: usize) usize {
+    fn value_end(scan: *Scan, start: usize) usize {
         var depth: u32 = 0;
-        for (scan.tokens.items[start..], start..) |token, at| switch (token.tag) {
-            .l_paren, .l_brace, .l_bracket => depth += 1,
-            .r_paren, .r_brace, .r_bracket => {
-                if (depth == 0) return at;
-                depth -= 1;
-            },
-            .comma, .semicolon => if (depth == 0) return at,
-            else => {},
-        };
+        for (scan.tokens.items[start..], start..) |token, at| {
+            scan.steps += 1;
+            switch (token.tag) {
+                .l_paren, .l_brace, .l_bracket => depth += 1,
+                .r_paren, .r_brace, .r_bracket => {
+                    if (depth == 0) return at;
+                    depth -= 1;
+                },
+                .comma, .semicolon => if (depth == 0) return at,
+                else => {},
+            }
+        }
         return scan.tokens.items.len;
     }
 
-    fn declared(scan: *const Scan, at: usize) ?Decl {
+    fn declared(scan: *Scan, at: usize) ?Decl {
         if (scan.is(at, .keyword_const) or scan.is(at, .keyword_var)) {
             if (!scan.is(at + 1, .identifier)) return null;
             var start = at + 2;
             while (!scan.is(start, .equal)) : (start += 1) {
                 if (start >= scan.tokens.items.len or scan.is(start, .semicolon)) return null;
+                scan.steps += 1;
             }
             start += 1;
             const root = scan.root_of_value(start, scan.value_end(start));
@@ -136,13 +159,14 @@ const Scan = struct {
         return scan.literal(at + 4) orelse "";
     }
 
-    fn root_of_value(scan: *const Scan, start: usize, end: usize) []const u8 {
+    fn root_of_value(scan: *Scan, start: usize, end: usize) []const u8 {
         if (end <= start) return "";
         if (scan.is(end - 1, .identifier)) {
             if (end - start == 1) return scan.root_of_name(scan.word(start), start);
             if (scan.is(end - 2, .period)) return scan.root_of_field(scan.word(end - 1));
             return "";
         }
+        scan.steps += end - start;
         var depth: u32 = 0;
         var options: []const u8 = "";
         for (start..end) |at| switch (scan.tokens.items[at].tag) {
@@ -172,10 +196,11 @@ const Scan = struct {
     }
 
     /// The root of the nearest declaration of `name` before `at`.
-    fn root_of_name(scan: *const Scan, name: []const u8, at: usize) []const u8 {
+    fn root_of_name(scan: *Scan, name: []const u8, at: usize) []const u8 {
         var index = scan.decls.items.len;
         while (index > 0) {
             index -= 1;
+            scan.steps += 1;
             const decl = scan.decls.items[index];
             if (decl.at < at and std.mem.eql(u8, decl.name, name)) return decl.root;
         }
@@ -184,7 +209,8 @@ const Scan = struct {
 
     /// `shared.client` is the module that a function returned: the root of the variables with
     /// the name of the field, when they agree.
-    fn root_of_field(scan: *const Scan, name: []const u8) []const u8 {
+    fn root_of_field(scan: *Scan, name: []const u8) []const u8 {
+        scan.steps += scan.decls.items.len;
         var root: []const u8 = "";
         for (scan.decls.items) |decl| {
             if (decl.root.len == 0 or !std.mem.eql(u8, decl.name, name)) continue;
@@ -231,4 +257,19 @@ test "module roots: literal roots by name, and none for a name with two or a hid
         .{ "png", "" },                       .{ "comment", "" },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case[1], modules.root_of(case[0]));
+}
+
+test "module roots: a build file that costs too many steps names no module" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each `const` reads to the end of the run: the cost is the square of the count.
+    var source: std.ArrayList(u8) = .empty;
+    for (0..8_000) |_| try source.appendSlice(arena, "const a ");
+    try source.appendSlice(arena,
+        \\;
+        \\app.addImport("late", b.createModule(.{ .root_source_file = b.path("late.zig") }));
+    );
+    const modules = try parse(arena, source.items);
+    try std.testing.expectEqualStrings("", modules.root_of("late"));
 }

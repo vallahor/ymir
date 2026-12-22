@@ -2382,3 +2382,34 @@ test "query dispatch: qid scoping across imports/files -> calls/callers/imports,
         try testing.expect(std.mem.find(u8, res.text, "unknown field") != null);
     }
 }
+
+test "query dispatch: imports does not read a build.zig that the read scope denies" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    try write_file(fx.tmp.dir, "build.zig",
+        \\pub fn build(b: *std.Build) void {
+        \\    app.addImport("kit", b.createModule(.{ .root_source_file = b.path("kit/root.zig") }));
+        \\}
+        \\
+    );
+    try write_file(fx.tmp.dir, "kit/root.zig", "pub fn draw() void {}\n");
+    try write_file(fx.tmp.dir, "app/main.zig", "const kit = @import(\"kit\");\n");
+    const query = "{\"from\":\"imports\",\"path\":\"app\"}";
+    const open = try fx.coord.query(arena, query);
+    try testing.expect(!open.failed);
+    try testing.expect(std.mem.find(u8, open.text, "kit/root.zig") != null);
+
+    const Scope = struct {
+        fn check(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+            return if (std.mem.endsWith(u8, path, "/build.zig")) "denied" else "";
+        }
+    };
+    var context: u8 = 0;
+    fx.scout.read_scope = .{ .context = &context, .check = Scope.check };
+    const closed = try fx.coord.query(arena, query);
+    try testing.expect(!closed.failed);
+    try testing.expect(std.mem.find(u8, closed.text, "app/main.zig") != null);
+    try testing.expect(std.mem.find(u8, closed.text, "kit/root.zig") == null);
+}

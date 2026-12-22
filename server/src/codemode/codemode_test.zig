@@ -17588,6 +17588,14 @@ test "codemode collections: a callback reads the derived columns; a missing path
     , o);
     errdefer std.debug.print("calls: {s}\n", .{r.result.text});
     try expect_has(r.result.text, "src/root.zig 3");
+    // A script can call `__index` on a table that has no metatable.
+    try r.go(
+        \\local c = symbols{path="src", kind="calls"}.rows[1]
+        \\local get = getmetatable(c).__index
+        \\return "plain=" .. (get({resolved_callee="x"}, "resolved_path") or "nil")
+    , o);
+    errdefer std.debug.print("plain table: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "plain=nil");
     // The text of an empty list says so: a nil key would disappear from the returned table.
     try r.go(
         \\local list = symbols{path="src"}:map(function(r) return {kind=r.kind} end)

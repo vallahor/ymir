@@ -201,7 +201,7 @@ test "dep_graph: callers supports glob, explicit files slice, and TOON fx2 group
         \\  "callee": "other_fn"
         \\}
     );
-    const jres = try dep_graph.execute_json(io, arena, tmp.dir, json_req, .{});
+    const jres = try dep_graph.execute_json(io, arena, tmp.dir, null, json_req, .{});
     try testing.expect(!jres.failed);
     try testing.expectEqual(@as(usize, 1), jres.total);
     try testing.expectEqualStrings("other_fn", jres.rows[0].get("callee").?.string);
@@ -283,7 +283,7 @@ test "dep_graph: callers multi-callee prefilter and where contains without over-
     ,
         .{},
     );
-    const sub = try dep_graph.execute_json(io, arena, tmp.dir, json_req, .{ .files_max = 3 });
+    const sub = try dep_graph.execute_json(io, arena, tmp.dir, null, json_req, .{ .files_max = 3 });
     try testing.expect(!sub.failed);
     try testing.expectEqual(@as(usize, 1), sub.total);
     try testing.expectEqualStrings("gamma_prefix_call", sub.rows[0].get("callee").?.string);
@@ -312,7 +312,7 @@ test "dep_graph: a path list reads each root once and nothing else" {
     }) |case| {
         errdefer std.debug.print("request: {s}\n", .{case[0]});
         const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});
-        const res = try dep_graph.execute_json(io, arena, tmp.dir, request, .{});
+        const res = try dep_graph.execute_json(io, arena, tmp.dir, null, request, .{});
         try testing.expect(!res.failed);
         try testing.expectEqual(case[1], res.total);
     }
@@ -410,7 +410,7 @@ test "dep_graph: each pattern of a glob is read from path" {
             .{case.glob},
         );
         const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{});
-        const res = try dep_graph.execute_json(io, arena, tmp.dir, request, .{});
+        const res = try dep_graph.execute_json(io, arena, tmp.dir, null, request, .{});
         try testing.expect(!res.failed);
         try testing.expectEqual(case.total, res.total);
     }
@@ -458,7 +458,7 @@ test "dep_graph: glob, lang, full, and imports target prefilter" {
             "\"where\":{\"target\":\"core\"},\"full\":true}",
         .{},
     );
-    const res = try dep_graph.execute_json(io, arena, tmp.dir, json_val, .{ .files_max = 2 });
+    const res = try dep_graph.execute_json(io, arena, tmp.dir, null, json_val, .{ .files_max = 2 });
     try testing.expect(!res.failed);
     try testing.expectEqual(@as(usize, 1), res.total);
     try testing.expectEqualStrings("src/a.zig", res.rows[0].get("path").?.string);
@@ -469,7 +469,7 @@ test "dep_graph: glob, lang, full, and imports target prefilter" {
         "{\"from\":\"imports\",\"path\":\"src\",\"glob\":\"*.py\"}",
         .{},
     );
-    const py_res = try dep_graph.execute_json(io, arena, tmp.dir, glob_val, .{});
+    const py_res = try dep_graph.execute_json(io, arena, tmp.dir, null, glob_val, .{});
     try testing.expect(!py_res.failed);
     try testing.expectEqual(@as(usize, 1), py_res.total);
     try testing.expectEqualStrings("src/b.py", py_res.rows[0].get("path").?.string);
@@ -517,7 +517,7 @@ test "dep_graph: imports exposes alias, flat negative ops, count_distinct, and s
             "},\"limit\":50}",
         .{},
     );
-    const imp_res = try dep_graph.execute_json(io, arena, tmp.dir, imp_req, .{});
+    const imp_res = try dep_graph.execute_json(io, arena, tmp.dir, null, imp_req, .{});
     try testing.expect(!imp_res.failed);
     try testing.expectEqual(@as(usize, 1), imp_res.total);
     try testing.expectEqualStrings("z_use/prod.zig", imp_res.rows[0].get("path").?.string);
@@ -531,7 +531,7 @@ test "dep_graph: imports exposes alias, flat negative ops, count_distinct, and s
             "\"agg\":{\"edges\":\"count\",\"files\":\"count_distinct(path)\"}}",
         .{},
     );
-    const agg_res = try dep_graph.execute_json(io, arena, tmp.dir, agg_req, .{});
+    const agg_res = try dep_graph.execute_json(io, arena, tmp.dir, null, agg_req, .{});
     try testing.expect(!agg_res.failed);
     try testing.expectEqual(@as(usize, 1), agg_res.rows.len);
     try testing.expectEqual(@as(i64, 2), agg_res.rows[0].get("edges").?.int);
@@ -601,6 +601,40 @@ test "dep_graph: a module name resolves to the root file that build.zig gives" {
         const target = row.get("target").?.string;
         const wanted = if (std.mem.eql(u8, target, "ymui")) "ui/ymui/root.zig" else "";
         try testing.expectEqualStrings(wanted, row.get("resolved_path").?.string);
+    }
+}
+
+test "dep_graph: a module root outside the project does not resolve" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The file exists, so only the confinement can refuse it.
+    try write_file(io, tmp.dir, "outside.zig", "pub fn leak() void {}\n");
+    const outside = try tmp.dir.realPathFileAlloc(io, "outside.zig", arena);
+    try write_file(io, tmp.dir, "repo/build.zig", try arena.print(
+        \\pub fn build(b: *std.Build) void {{
+        \\    app.addImport("up", b.createModule(.{{
+        \\        .root_source_file = b.path("../outside.zig"),
+        \\    }}));
+        \\    app.addImport("full", b.createModule(.{{ .root_source_file = b.path("{s}") }}));
+        \\}}
+        \\
+    , .{outside}));
+    try write_file(io, tmp.dir, "repo/src/main.zig",
+        \\const up = @import("up");
+        \\const full = @import("full");
+        \\
+    );
+    var repo = try tmp.dir.openDir(io, "repo", .{ .iterate = true });
+    defer repo.close(io);
+    const res = try dep_graph.execute(io, arena, repo, .{ .table = .imports, .path = "src" }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(2, res.rows.len);
+    for (res.rows) |row| {
+        try testing.expectEqualStrings("", row.get("resolved_path").?.string);
     }
 }
 

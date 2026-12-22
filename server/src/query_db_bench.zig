@@ -549,7 +549,14 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
                 if (pv.object.get("from")) |fv| if (fv == .string and
                     (std.mem.eql(u8, fv.string, "imports") or std.mem.eql(u8, fv.string, "callers")))
                 {
-                    const gres = try dep_graph.execute_json(self.io, arena, self.dir, pv, .{});
+                    const gres = try dep_graph.execute_json(
+                        self.io,
+                        arena,
+                        self.dir,
+                        null,
+                        pv,
+                        .{},
+                    );
                     if (gres.failed) return .{ .text = gres.text, .details_json = "", .failed = true };
                     var out_json: std.Io.Writer.Allocating = .init(arena);
                     const w = &out_json.writer;

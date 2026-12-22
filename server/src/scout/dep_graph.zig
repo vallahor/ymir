@@ -16,6 +16,7 @@ const repo_query = @import("repo_query.zig");
 const grammars = @import("../syntax/grammars.zig");
 const Finder = @import("finder.zig");
 const ModuleRoots = @import("ModuleRoots.zig");
+const tree_module = @import("tree.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 
 pub const CellValue = file_query.CellValue;
@@ -73,6 +74,8 @@ pub const QueryRequest = struct {
     offset: u32 = 0,
     grouped_output: ?bool = null,
     stop: ?Stop = null,
+    /// Holds the caller's read scope for `build.zig`; null: the project is `root_dir`, no scope.
+    tree: ?tree_module.Tree = null,
 };
 
 /// Executes a module dependency or call graph query from a JSON request object.
@@ -80,6 +83,7 @@ pub fn execute_json(
     io: Io,
     arena: Allocator,
     root_dir: Io.Dir,
+    tree: ?tree_module.Tree,
     request: JsonValue,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
@@ -177,6 +181,7 @@ pub fn execute_json(
         .text_limit = text_limit,
         .offset = offset,
         .grouped_output = grouped_output,
+        .tree = tree,
     }, bounds);
 }
 
@@ -245,6 +250,8 @@ pub fn execute(
                 req.stop,
             );
             var resolve_cache: std.hash_map.String([]const u8) = .empty;
+            var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
+            const tree = req.tree orelse disk.tree();
             var modules: ?ModuleRoots = null;
             for (filtered_files, extracted) |file, imp_res| {
                 if (raw_rows.items.len >= disc_bounds.rows_max) {
@@ -268,6 +275,7 @@ pub fn execute(
                         io,
                         arena,
                         root_dir,
+                        tree,
                         file.path,
                         target_copy,
                         imp.kind,
@@ -950,6 +958,7 @@ fn resolve_import_target(
     io: Io,
     arena: Allocator,
     root_dir: Io.Dir,
+    tree: tree_module.Tree,
     importer_path: []const u8,
     target: []const u8,
     kind: universal.ImportKind,
@@ -969,6 +978,7 @@ fn resolve_import_target(
         io,
         arena,
         root_dir,
+        tree,
         base_dir,
         target,
         kind,
@@ -978,24 +988,11 @@ fn resolve_import_target(
     return resolved;
 }
 
-/// No build file, or one that is too large, names no module.
-fn load_module_roots(io: Io, arena: Allocator, root_dir: Io.Dir) Allocator.Error!ModuleRoots {
-    const source = root_dir.readFileAlloc(
-        io,
-        ModuleRoots.BUILD_FILE,
-        arena,
-        .limited(ModuleRoots.BUILD_BYTES_MAX),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{},
-    };
-    return .parse(arena, source);
-}
-
 fn resolve_import_uncached(
     io: Io,
     arena: Allocator,
     root_dir: Io.Dir,
+    tree: tree_module.Tree,
     base_dir: []const u8,
     target: []const u8,
     kind: universal.ImportKind,
@@ -1009,7 +1006,7 @@ fn resolve_import_uncached(
                 for ([_][]const u8{ "std", "builtin", "root" }) |name| {
                     if (std.mem.eql(u8, target, name)) return "";
                 }
-                if (modules.* == null) modules.* = try load_module_roots(io, arena, root_dir);
+                if (modules.* == null) modules.* = try .load(arena, tree);
                 const root = modules.*.?.root_of(target);
                 return if (root.len > 0 and is_regular_file(io, root_dir, root)) root else "";
             }
@@ -1101,7 +1098,7 @@ fn dir_name(path: []const u8) []const u8 {
 
 /// Joins `base_dir` and `rel_target` cleanly, collapsing `.` and `..`, returning null if the
 /// resulting path would escape above repository root or contains invalid characters.
-fn join_confined_rel(
+pub fn join_confined_rel(
     arena: Allocator,
     base_dir: []const u8,
     rel_target: []const u8,
