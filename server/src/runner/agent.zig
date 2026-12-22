@@ -809,6 +809,8 @@ pub const Model = struct {
     default_effort: ?model_catalog.Effort = null,
     /// True when the route marks the model overflow/hidden (under "more" in the picker).
     hidden: bool = false,
+    /// The provider's credential is a subscription or OAuth login, not an API key.
+    login: bool = false,
     /// Freshness of the list this row came from; null when unknown.
     origin: ?model_catalog.Origin = null,
 };

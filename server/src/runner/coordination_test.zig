@@ -1877,6 +1877,44 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
     const wf_row = try workflow_run_of(arena, host.db, r_start.details_json);
     try testing.expectEqualStrings("solo", wf_row.workflow_name);
     try testing.expect(wf_row.workflow_code.len > 0);
+
+    // A `.zon` path gets the same compile and contract, and the receipt names the chosen model.
+    try tmp.dir.createDirPath(io, "flows");
+    const source = @import("../workflow/bundled.zig").lookup("solo").?.source;
+    try tmp.dir.writeFile(io, .{ .sub_path = "flows/mine.zon", .data = source });
+    const agent_module = @import("agent.zig");
+    const Catalog = struct {
+        fn models(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}![]const agent_module.Model {
+            return &.{.{ .provider = "claude-subscription", .id = "claude-opus-5-6" }};
+        }
+    };
+    var fake: agent_module.FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var vtable = fake.agent().vtable.*;
+    vtable.models = Catalog.models;
+    main_coord.agent = .{ .context = &fake, .vtable = &vtable };
+    const r_refused = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"path\":\"flows/mine.zon\",\"args\":{}}",
+    );
+    try testing.expect(r_refused.failed);
+    const path_call = "call: workflow.start{path=\"flows/mine.zon\", args={task=";
+    try testing.expect(std.mem.find(u8, r_refused.text, path_call) != null);
+    const r_path = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"path\":\"flows/mine.zon\",\"model\":\"opus 5.6\"," ++
+            "\"args\":{\"task\":\"x\"}}",
+    );
+    errdefer std.debug.print("{s}\n", .{r_path.text});
+    try testing.expect(!r_path.failed);
+    const chosen = "(workflow, model claude-subscription/claude-opus-5-6)";
+    try testing.expect(std.mem.find(u8, r_path.text, chosen) != null);
 }
 
 test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, and backward compat" {

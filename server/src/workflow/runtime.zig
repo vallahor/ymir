@@ -80,6 +80,8 @@ pub const WorkflowChildSpec = struct {
     path: []const u8 = "",
     code: []const u8 = "",
     args_json: []const u8 = "{}",
+    /// The whole call; `model`, `effort` and `models` can be next to `args`.
+    call_json: []const u8 = "{}",
     target: []const u8 = "",
     depth: u32 = 1,
 };
@@ -1296,6 +1298,7 @@ fn binding_workflow_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
         .path = wf_path,
         .code = wf_code,
         .args_json = wf_args_json,
+        .call_json = input_json,
         .target = target,
         .depth = rt.opts.depth + 1,
     };

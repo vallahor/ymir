@@ -26,7 +26,10 @@ const WORDS_MAX: usize = 32;
 const NEST_DEPTH_MAX: u32 = 8;
 
 /// The caller's choice of the agents: each .zon workflow accepts it, also as a key of `args`.
-const ChoiceKey = enum { model, effort, models };
+const ChoiceKey = zon_workflow.ChoiceKey;
+/// Why a call of a Lua workflow gets no choice.
+pub const LUA_CHOICE_REFUSAL = "model, effort and models are for .zon workflows; a Lua workflow " ++
+    "gets them in args when it reads them";
 /// Keys that the compiled script reads in each workflow: the run label and the backlog query.
 const RuntimeKey = enum { query, query_skip, name, title, label };
 /// Set on the default args of a nested stage, which can hold more than the nested workflow
@@ -42,6 +45,7 @@ pub const Effect = enum {
     read_only,
     own_worktree,
     nested,
+    script,
     checkout,
 
     fn text(effect: Effect) []const u8 {
@@ -49,6 +53,7 @@ pub const Effect = enum {
             .read_only => "read only",
             .own_worktree => "changes files in its own worktree",
             .nested => "changes files if a workflow that it starts does",
+            .script => "a script stage can change files in your checkout",
             .checkout => "changes files in your checkout",
         };
     }
@@ -77,6 +82,13 @@ pub const Choice = struct {
     }
 };
 
+/// What `admit` selects a short model name from.
+pub const Available = struct {
+    models: []const agent_module.Model = &.{},
+    /// The model of the calling session (`provider/id`); "" when not known.
+    current: []const u8 = "",
+};
+
 pub const Admission = union(enum) {
     /// The args for the run: `model` and `models` hold full ids.
     ok: Value,
@@ -85,6 +97,8 @@ pub const Admission = union(enum) {
 
 pub const Contract = struct {
     name: []const u8,
+    /// The `path` of the call that gave the source; "" for a workflow that starts by name.
+    path: []const u8 = "",
     spec: zon_workflow.WorkflowSpec,
     /// The source uses `task` and does not declare it.
     implicit_task: bool,
@@ -156,7 +170,11 @@ pub const Contract = struct {
 
     /// One call that starts with no error; the caller replaces the `...` texts.
     fn write_call(contract: Contract, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("workflow.start{{name=\"{s}\", args={{", .{contract.name});
+        const by_path = contract.path.len > 0;
+        try w.print("workflow.start{{{s}=\"{s}\", args={{", .{
+            if (by_path) "path" else "name",
+            if (by_path) contract.path else contract.name,
+        });
         var count: usize = 0;
         for (contract.spec.inputs) |input| {
             if (!input.required and !std.mem.eql(u8, input.name, "task")) continue;
@@ -192,7 +210,7 @@ pub const Contract = struct {
         origin: Origin,
         args: ?Value,
         choice: Choice,
-        available: []const agent_module.Model,
+        available: Available,
     ) error{OutOfMemory}!Admission {
         const given: std.json.ObjectMap = if (args) |value| switch (value) {
             .object => |object| object,
@@ -240,7 +258,7 @@ pub const Contract = struct {
             }
         }
         if (try contract.put_choice(arena, &out, merged, available)) |why| {
-            return .{ .refused = why };
+            return .{ .refused = try arena.print("{s}; nothing started", .{why}) };
         }
         return .{ .ok = .{ .object = out } };
     }
@@ -251,7 +269,7 @@ pub const Contract = struct {
         arena: Allocator,
         out: *std.json.ObjectMap,
         choice: Choice,
-        available: []const agent_module.Model,
+        available: Available,
     ) error{OutOfMemory}!?[]const u8 {
         if (choice.model) |value| switch (try resolve_model(arena, value, available)) {
             .id => |id| try out.put(arena, "model", .{ .string = id }),
@@ -311,6 +329,59 @@ pub const Contract = struct {
     }
 };
 
+/// The models that admitted `args` select, for the receipt of a start: ", model <id>" and
+/// ", <stage>=<id>"; "" when the caller selected none.
+pub fn selected_text(arena: Allocator, args: Value) error{OutOfMemory}![]const u8 {
+    if (args != .object) return "";
+    var out: std.ArrayList(u8) = .empty;
+    if (args.object.get("model")) |model| if (model == .string) {
+        try out.appendSlice(arena, try arena.print(", model {s}", .{model.string}));
+    };
+    if (args.object.get("models")) |models| if (models == .object) {
+        for (models.object.keys(), models.object.values()) |stage, model| {
+            if (model != .string) continue;
+            try out.appendSlice(arena, try arena.print(", {s}={s}", .{ stage, model.string }));
+        }
+    };
+    return out.items;
+}
+
+/// Models that a start keeps for the nested starts of its script.
+const STORED_MODELS_MAX: usize = 1024;
+const StoredModel = struct { provider: []const u8, id: []const u8, login: bool = false };
+
+/// The JSON of the first `STORED_MODELS_MAX` of `offered` for `stored_models`.
+pub fn models_json(
+    arena: Allocator,
+    offered: []const agent_module.Model,
+) error{OutOfMemory}![]const u8 {
+    const models = offered[0..@min(offered.len, STORED_MODELS_MAX)];
+    const rows = try arena.alloc(StoredModel, models.len);
+    for (rows, models) |*row, model| {
+        row.* = .{ .provider = model.provider, .id = model.id, .login = model.login };
+    }
+    return std.json.Stringify.valueAlloc(arena, rows, .{});
+}
+
+/// The models of a `models_json` text; none when it does not parse.
+pub fn stored_models(
+    arena: Allocator,
+    text: []const u8,
+) error{OutOfMemory}![]const agent_module.Model {
+    if (text.len == 0) return &.{};
+    const rows = std.json.parseFromSliceLeaky([]StoredModel, arena, text, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const models = try arena.alloc(agent_module.Model, rows.len);
+    for (models, rows) |*model, row| {
+        model.* = .{ .provider = row.provider, .id = row.id, .login = row.login };
+    }
+    return models;
+}
+
 /// The contract of a catalog entry; a Lua workflow reads its own args and declares none.
 pub fn of_entry(
     arena: Allocator,
@@ -351,11 +422,27 @@ fn effect_of(arena: Allocator, spec: zon_workflow.WorkflowSpec, depth: u32) Effe
             if (branch.workflow) |name| effect = effect.worst(nested_effect(arena, name, depth));
         }
         const script = stage.script orelse continue;
+        if (changes_files(script)) effect = effect.worst(.script);
         for ([_][]const u8{ "workflow.start", "subagent." }) |start| {
             if (std.mem.find(u8, script, start) != null) effect = effect.worst(.nested);
         }
     }
     return effect;
+}
+
+/// The script calls `run`, `git`, `edit` or `write` as a bare global.
+fn changes_files(script: []const u8) bool {
+    for ([_][]const u8{ "run", "git", "edit", "write" }) |name| {
+        var at: usize = 0;
+        while (std.mem.findPos(u8, script, at, name)) |start| {
+            at = start + name.len;
+            if (start > 0 and (std.ascii.isAlphanumeric(script[start - 1]) or
+                std.mem.findScalar(u8, "_.:", script[start - 1]) != null)) continue;
+            const rest = std.mem.trimStart(u8, script[at..], " \t\r\n");
+            if (rest.len > 0 and (rest[0] == '{' or rest[0] == '(')) return true;
+        }
+    }
+    return false;
 }
 
 fn agent_effect(
@@ -383,12 +470,27 @@ fn nested_effect(arena: Allocator, name: []const u8, depth: u32) Effect {
 
 const Resolved = union(enum) { id: []const u8, refused: []const u8 };
 
+/// One model id that more than one provider offers: the provider of the calling session, else the
+/// only one with a login; null when the user must select.
+fn same_model(same: []const agent_module.Model, current: []const u8) ?agent_module.Model {
+    const provider = current[0 .. std.mem.findScalar(u8, current, '/') orelse 0];
+    for (same) |model| if (std.mem.eql(u8, model.provider, provider)) return model;
+    var login: ?agent_module.Model = null;
+    for (same) |model| {
+        if (!model.login) continue;
+        if (login != null) return null;
+        login = model;
+    }
+    return login;
+}
+
 /// A full id (`provider/model`), or a short name that fits exactly one available model.
 fn resolve_model(
     arena: Allocator,
     value: Value,
-    available: []const agent_module.Model,
+    offered: Available,
 ) error{OutOfMemory}!Resolved {
+    const available = offered.models;
     if (value != .string or value.string.len == 0 or
         value.string.len > requests.MODEL_BYTES_MAX)
     {
@@ -407,14 +509,36 @@ fn resolve_model(
         if (!listed) return .{ .id = text };
     }
     var fits: std.ArrayList([]const u8) = .empty;
-    var exact: std.ArrayList([]const u8) = .empty;
+    var exact: std.ArrayList(agent_module.Model) = .empty;
+    var fitting: std.ArrayList(agent_module.Model) = .empty;
     if (!requests.valid_model(text)) for (available) |model| {
         const id = try arena.print("{s}/{s}", .{ model.provider, model.id });
-        if (std.ascii.eqlIgnoreCase(model.id, text)) try append_new(arena, &exact, id);
-        if (name_fits(id, text) or name_fits(model.id, text)) try append_new(arena, &fits, id);
+        if (std.ascii.eqlIgnoreCase(model.id, text)) try append_model(arena, &exact, model);
+        if (name_fits(id, text) or name_fits(model.id, text)) {
+            try append_new(arena, &fits, id);
+            try append_model(arena, &fitting, model);
+        }
     };
-    if (exact.items.len == 1) return .{ .id = exact.items[0] };
-    if (fits.items.len == 1) return .{ .id = fits.items[0] };
+    const found = if (exact.items.len > 0) exact.items else fitting.items;
+    const same = for (found) |model| {
+        if (!std.ascii.eqlIgnoreCase(model.id, found[0].id)) break false;
+    } else found.len > 0;
+    if (same) {
+        const one: ?agent_module.Model =
+            if (found.len == 1) found[0] else same_model(found, offered.current);
+        if (one) |model| {
+            return .{ .id = try arena.print("{s}/{s}", .{ model.provider, model.id }) };
+        }
+        var ids: std.ArrayList([]const u8) = .empty;
+        for (found[0..@min(found.len, CANDIDATES_MAX)]) |model| {
+            try ids.append(arena, try arena.print("{s}/{s}", .{ model.provider, model.id }));
+        }
+        return .{ .refused = try arena.print(
+            "model \"{s}\" has more than one provider: {s}; ask the user which provider to use, " ++
+                "then give that full id",
+            .{ text, try std.mem.join(arena, ", ", ids.items) },
+        ) };
+    }
     var near = fits;
     if (near.items.len == 0) for (available) |model| {
         const id = try arena.print("{s}/{s}", .{ model.provider, model.id });
@@ -435,6 +559,18 @@ fn resolve_model(
             if (more == 0) "" else try arena.print(" (+{d} more)", .{more}),
         },
     ) };
+}
+
+fn append_model(
+    arena: Allocator,
+    list: *std.ArrayList(agent_module.Model),
+    model: agent_module.Model,
+) error{OutOfMemory}!void {
+    for (list.items) |item| {
+        if (std.mem.eql(u8, item.provider, model.provider) and
+            std.mem.eql(u8, item.id, model.id)) return;
+    }
+    try list.append(arena, model);
 }
 
 fn append_new(
@@ -520,15 +656,22 @@ const TEST_MODELS = [_]agent_module.Model{
     .{ .provider = "claude-subscription", .id = "claude-opus-5-6" },
     .{ .provider = "claude-subscription", .id = "claude-opus-4-5-20251101" },
     .{ .provider = "claude-subscription", .id = "claude-fable-5-2" },
-    .{ .provider = "antigravity", .id = "gemini-4-neon" },
+    .{ .provider = "antigravity", .id = "gemini-4-neon", .login = true },
     .{ .provider = "gemini", .id = "gemini-4-neon" },
+    .{ .provider = "openai", .id = "gpt-6.2" },
+    .{ .provider = "gateway", .id = "gpt-6.2" },
 };
 
 test "workflow contract: a short model name resolves to one model or lists the candidates" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const Case = struct { text: []const u8, id: []const u8 = "", why: []const u8 = "" };
+    const Case = struct {
+        text: []const u8,
+        current: []const u8 = "",
+        id: []const u8 = "",
+        why: []const u8 = "",
+    };
     const cases = [_]Case{
         .{ .text = "opus 5.6", .id = "claude-subscription/claude-opus-5-6" },
         .{ .text = "Opus-5.6", .id = "claude-subscription/claude-opus-5-6" },
@@ -536,24 +679,45 @@ test "workflow contract: a short model name resolves to one model or lists the c
         .{ .text = "antigravity neon", .id = "antigravity/gemini-4-neon" },
         .{ .text = "antigravity/gemini-4-neon", .id = "antigravity/gemini-4-neon" },
         .{ .text = "other/model", .id = "other/model" },
-        .{ .text = "opus 5", .why = "no available model; give one full id: " ++
+        .{ .text = "opus 5", .why = "matches no available model; give one full id: " ++
             "claude-subscription/claude-opus-5-6, claude-subscription/claude-opus-4-5-20251101" },
-        .{ .text = "gemini 4 neon", .why = "more than one model; give one full id: " ++
-            "antigravity/gemini-4-neon, gemini/gemini-4-neon" },
-        .{ .text = "antigravity/none", .why = "no available model; give one full id: " ++
+        .{ .text = "gemini 4 neon", .id = "antigravity/gemini-4-neon" },
+        .{ .text = "gemini 4 neon", .current = "gemini/x", .id = "gemini/gemini-4-neon" },
+        .{ .text = "gpt 6.2", .current = "gateway/x", .id = "gateway/gpt-6.2" },
+        .{ .text = "gpt 6.2", .current = "gemini/x", .why = "has more than one provider: " ++
+            "openai/gpt-6.2, gateway/gpt-6.2; ask the user which provider to use, then give " ++
+            "that full id" },
+        .{ .text = "claude", .why = "matches more than one model; give one full id: " ++
+            "claude-subscription/claude-opus-5-6, claude-subscription/claude-opus-4-5-20251101, " ++
+            "claude-subscription/claude-fable-5-2" },
+        .{ .text = "antigravity/none", .why = "matches no available model; give one full id: " ++
             "antigravity/gemini-4-neon" },
     };
     for (cases) |case| {
-        switch (try resolve_model(arena, .{ .string = case.text }, &TEST_MODELS)) {
+        // The host resolves nested names from the stored list: it must give the same result.
+        const stored = try stored_models(arena, try models_json(arena, &TEST_MODELS));
+        switch (try resolve_model(arena, .{ .string = case.text }, .{
+            .models = stored,
+            .current = case.current,
+        })) {
             .id => |id| try testing.expectEqualStrings(case.id, id),
             .refused => |why| {
                 try testing.expect(case.why.len > 0);
                 try testing.expectEqualStrings(
-                    try arena.print("model \"{s}\" matches {s}", .{ case.text, case.why }),
+                    try arena.print("model \"{s}\" {s}", .{ case.text, case.why }),
                     why,
                 );
             },
         }
+    }
+}
+
+test "workflow contract: only a script that calls a file or run global changes the checkout" {
+    for ([_][]const u8{ "run{cmd=\"x\"}", "local r = git {\"add\"}", "edit(t)" }) |script| {
+        try testing.expect(changes_files(script));
+    }
+    for ([_][]const u8{ "", "ctx.run{}", "local run = 1", "dry_run{}", "rewrite{}" }) |script| {
+        try testing.expect(!changes_files(script));
     }
 }
 
@@ -613,7 +777,7 @@ test "workflow contract: admit refuses undeclared and missing inputs and keeps t
             case.origin,
             args,
             .from(choice.object),
-            &TEST_MODELS,
+            .{ .models = &TEST_MODELS },
         );
         switch (got) {
             .ok => |value| try testing.expectEqualStrings(

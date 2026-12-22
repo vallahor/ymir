@@ -67,6 +67,13 @@ pub fn backend_for_model(model: []const u8) ?Backend {
 
 /// The provider name the backend reports in its stats.
 pub const PROVIDER = "claude-code";
+/// The provider is an agent program (Claude Code, Antigravity, Codex) with its own login.
+pub fn is_backend_provider(id: []const u8) bool {
+    for ([_][]const u8{ PROVIDER, products.ANTIGRAVITY_ID, products.CODEX_ID }) |known| {
+        if (std.mem.eql(u8, id, known)) return true;
+    }
+    return false;
+}
 /// The context window that the backend reports for each of Claude's models (the app's
 /// CLAUDE_WINDOW).
 pub const WINDOW: i64 = 200_000;
@@ -506,6 +513,7 @@ pub const BackendAgent = struct {
                 .@"claude-code", .codex, .ymir, .fake => {},
             }
         }
+        for (out.items) |*row| row.login = row.login or is_backend_provider(row.provider);
         return out.items;
     }
 
