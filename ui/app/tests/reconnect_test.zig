@@ -613,7 +613,7 @@ fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
     try testing.expectEqualStrings(text, s.app.timeline.row(0).body);
 }
 
-test "reconnect receiver: a late prompt reply leaves the draft and does not send it twice" {
+test "reconnect receiver: a late prompt reply confirms the message and the queue works again" {
     const prev_log = quiet_warnings();
     defer testing.log_level = prev_log;
     var s: Screen = undefined;
@@ -633,32 +633,36 @@ test "reconnect receiver: a late prompt reply leaves the draft and does not send
     try testing.expectEqual(late + 1, s.client.next_id);
     try io.sleep(.fromMilliseconds(65), .awake);
     _ = try link.drain_async(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    try testing.expectEqualStrings("turn/start failed: Timeout", s.app.composer.notice());
-    s.reset();
-    try write_reply(s.peer.?, late, "{\"item\":\"prompt\",\"seq\":8,\"queued\":false}");
-    _ = try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    s.reset();
-    try s.frames(titles);
-    try s.expect_draft(draft_bytes);
-    try s.view.press_key(.enter, .{});
-    try s.frames(titles);
+    // The prompt stays in the timeline and waits: no reply is not a failure of the send.
+    try testing.expectEqualStrings(link.HOST_SILENT, s.app.composer.notice());
+    try testing.expect(s.app.has_pending_turn_start("root"));
+    const prompt = s.app.timeline.row_count() - 1;
+    try testing.expect(std.mem.startsWith(u8, s.app.timeline.row(prompt).body, DRAFT));
+    // A second prompt goes to the local queue, not to the host.
+    s.app.composer.set_text("next prompt");
+    s.app.ask(.{ .submit = .queue });
     try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    s.reset();
     try testing.expectEqual(late + 1, s.client.next_id);
-    // A late turn event must not turn another Enter into a duplicate local follow-up.
-    try send_event(s.peer.?,
-        \\{"session":"root","seq":8,"type":"turn.started",
-        \\ "data":{"id":"turn","status":"running"}}
-    );
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    try testing.expectEqual(1, q.count);
+    // The host answers after the deadline: the same request ends, once.
+    s.client.config.timeout_ms = 2000;
+    try write_reply(s.peer.?, late, "{\"item\":\"prompt\",\"seq\":8,\"queued\":false}");
     try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
-    try s.view.press_key(.enter, .{});
-    try s.frames(titles);
+    s.reset();
+    try testing.expectEqualStrings("", s.app.composer.notice());
+    try testing.expect(!s.app.has_pending_turn_start("root"));
+    try testing.expectEqualStrings("prompt", s.app.timeline.row(prompt).id);
+    try testing.expectEqual(.none, q.hold.kind);
+    // The queue works without a restart.
+    const next = s.client.next_id;
+    try s.reply(0, "{\"item\":\"second\",\"seq\":9,\"queued\":false}");
+    s.app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
     try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
-    try testing.expectEqual(0, s.app.local_queue().?.count);
-    try s.expect_draft(draft_bytes);
-    try s.view.click_tag(s.ctx, "queue_review");
-    try s.frames(titles);
-    try testing.expectEqual(.none, s.app.local_queue().?.hold.kind);
-    try s.expect_draft(draft_bytes);
+    try testing.expectEqual(next + 1, s.client.next_id);
+    try testing.expectEqual(0, q.count);
+    try testing.expectEqual(.none, q.hold.kind);
 }
 
 // no reference test: git grep -Ei 'test.*(host.loss|cold.connect)' a0301b53d -- src/gui

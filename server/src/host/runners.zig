@@ -303,6 +303,7 @@ pub fn submit_launches(h: *Host) void {
                 .run = Launch.run,
                 .context = job,
                 .token = host.token(.runner_launch, slot, entry.gen, 0),
+                .class = .launch,
             }) catch {
                 finish_launch(h, slot);
                 continue;

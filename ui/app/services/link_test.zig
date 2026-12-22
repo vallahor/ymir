@@ -5447,7 +5447,7 @@ test "link: warm session cache hit restores instantly without blocking IPC and r
     try testing.expectEqualStrings("Delta reply", app.timeline.row(1).body);
 }
 
-test "link: timed-out session/subscribe clears opening, reports timeout, and unblocks async slots" {
+test "link: timed-out session/subscribe keeps opening, shows one state, unblocks async slots" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -5477,10 +5477,11 @@ test "link: timed-out session/subscribe clears opening, reports timeout, and unb
 
     const changed = try link.read_connected(&app, &client, arena, .{ .root = "/repo" });
     try testing.expect(changed);
-    try testing.expectEqual(@as(?@TypeOf(app.opening.?), null), app.opening);
-    try testing.expect(!client.has_async_tag(.session_subscribe, "s_timeout"));
+    // The late reply still opens the session; until then the slot is not in front of the others.
+    try testing.expect(app.opening != null);
+    try testing.expect(client.has_async_tag(.session_subscribe, "s_timeout"));
     try testing.expect(client.peek_async() == null);
-    try testing.expect(app.composer.notice().len > 0);
+    try testing.expectEqualStrings(link.HOST_SILENT, app.composer.notice());
 }
 
 test "link: failed start_chat resets start_phase so Start chat does not stay stuck" {
@@ -5671,6 +5672,44 @@ test "link: cold submit does not block UI, queues follow-up, diff starts before 
     try testing.expectEqualStrings("first while cold", app.timeline.row(0).body);
     try testing.expectEqual(@as(u32, 1), app.local_queue().?.count);
     try testing.expectEqualStrings("second queued right away", app.local_queue().?.text(0));
+}
+
+test "link: a repeated open of a session waits for its late first subscribe" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host = try FakeHost.init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{ .name = "open-twice", .timeout_ms = 20 });
+    defer client.deinit();
+    try client.connect(host.path());
+    client.served.insert(.@"session/subscribe");
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    const request = client.next_id;
+    try link.open_sidebar(&app, &client, arena, "s_1");
+    try link.open_sidebar(&app, &client, arena, "s_1");
+    try testing.expectEqual(request + 1, client.next_id);
+    try testing.io.sleep(.fromMilliseconds(30), .awake);
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    _ = try link.drain_async(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expectEqualStrings(link.HOST_SILENT, app.composer.notice());
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":3," ++
+        "\"snapshot\":{{\"snapshot_seq\":3,\"session\":{{\"id\":\"s_1\"," ++
+        "\"status\":\"idle\",\"last_seq\":3}}}}}}}}\n", .{request});
+    try settle_open(&app, &client, arena);
+    try testing.expectEqualStrings("s_1", app.current() orelse return error.NotOpen);
+    try testing.expectEqualStrings("", app.composer.notice());
 }
 
 test "link: refused async submit removes optimistic user message and restores draft" {

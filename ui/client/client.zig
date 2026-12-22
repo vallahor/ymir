@@ -934,6 +934,13 @@ pub const Client = struct {
         }
     }
 
+    /// Gives a request without a reply one more `timeout_ms`: its late reply still counts.
+    pub fn extend_async(client: *Client, id: i64) void {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.id == id) slot.deadline = client.deadline_from_now();
+        }
+    }
+
     pub fn cancel_async(client: *Client, kind: AsyncKind) void {
         for (&client.async_slots) |*slot| {
             if (slot.active and slot.kind == kind) slot.reset();
