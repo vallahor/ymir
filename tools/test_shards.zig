@@ -282,6 +282,10 @@ fn stage_inputs(arena: Allocator, io: Io, project: []const u8) !void {
         "examples/workflows/simple.lua",
         "examples/workflows/review_loop.lua",
         "examples/workflows/parallel_lanes.lua",
+        // The tests of the step discovery and of the named test command read the repo's own files.
+        "build.zig",
+        "tools/test_impact.zig",
+        ".ymir/checks.json",
         ".ymir/workflows/code_review.lua",
         ".ymir/workflows/fanout_impl.lua",
         ".ymir/workflows/zig_lane.zon",

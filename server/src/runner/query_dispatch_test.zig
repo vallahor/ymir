@@ -8,6 +8,7 @@ const sqlite = @import("../store/sqlite.zig");
 const tree_module = @import("../scout/tree.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const Store = @import("../scout/store.zig");
+const git_run = @import("../git/run.zig");
 const Scout = @import("../scout/tool.zig").Scout;
 const start_scout = @import("../subagent/start_scout.zig");
 const input_check = @import("../subagent/input_check.zig");
@@ -1709,6 +1710,20 @@ test "query dispatch: git and obs headers name no file count" {
     try fx.init();
     defer fx.deinit();
     const arena = fx.arena_state.allocator();
+    // The fixture has its own repository: the checkout around it can have no commit.
+    for ([_][]const []const u8{
+        &.{ "init", "-q" },
+        &.{ "add", "src/app.zig" },
+        &.{
+            "-c",     "user.name=Test",
+            "-c",     "user.email=test@example.com",
+            "commit", "-q",
+            "-m",     "init",
+        },
+    }) |argv| {
+        const made = try git_run.run(arena, testing.io, null, fx.root, argv, 4096);
+        try testing.expect(made.success);
+    }
 
     const commits = try fx.coord.query(arena, "{\"from\":\"commits\",\"limit\":1}");
     try testing.expect(!commits.failed);
