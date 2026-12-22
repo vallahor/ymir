@@ -4522,8 +4522,9 @@ fn scan_entity(
     var scratch_row: Row = .empty;
     var modules: LazyModules = .{ .tree = scout.access_tree() };
 
-    for (sources, 0..) |src, idx| {
+    for (sources, 0..) |listed, idx| {
         if (idx < start_file_index) continue;
+        var src = listed;
         if (src.kind != .file and !view.wide) continue;
         if (gate.stream_distinct) |sd| {
             sd.current_file_counted = false;
@@ -4742,7 +4743,25 @@ fn scan_entity(
                         continue;
                     }
                 }
+                // The pre-scan has no rows of this file (no grammar, its parse bound, a stop),
+                // and the walk did not read it: read it here, or its rows are lost.
+                const read = try scout.access_tree().read(
+                    arena,
+                    src.path,
+                    scout.effective_bounds().file_limit(src.alone),
+                );
+                src.source_limit = read.too_big;
+                const probe = read.data[0..@min(read.data.len, 4096)];
+                if (!read.too_big and !read.missing and
+                    std.mem.findScalar(u8, probe, 0) == null)
+                {
+                    src.data = read.data;
+                    src.stamp = read.stamp;
+                    src.measured = true;
+                }
             }
+        }
+        if (src.data.len == 0) {
             if (src.source_limit and entity != .files) {
                 try unread.append(arena, src.path);
             }
@@ -10487,6 +10506,15 @@ fn fff_hit_to_row(
         },
     }
     return r;
+}
+
+test "repo query: a test file of the JS and TS family is a test path" {
+    for ([_][]const u8{ "web/a.test.ts", "web/a.browser.test.tsx", "web/a.spec.mjs" }) |path| {
+        try std.testing.expect(is_test_path(path));
+    }
+    for ([_][]const u8{ "web/a.tsx", "web/latest.ts", "web/a.test.css" }) |path| {
+        try std.testing.expect(!is_test_path(path));
+    }
 }
 
 test "repo query: pub follows the visibility rule of the language" {
