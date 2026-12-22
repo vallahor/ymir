@@ -399,7 +399,8 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     });
     for (context_cases, 0..) |case, i| {
         const case_id = try arena.print("yw_context_{d}", .{i});
-        const setting = try arena.print("{{\"start_subagent_context\":{s}}}", .{case.setting});
+        const setting = try arena.print("{{\"policy_enabled\":\"on\"," ++
+            "\"start_subagent_context\":{s}}}", .{case.setting});
         try tmp.dir.writeFile(io, .{
             .sub_path = "repo/.ymir/local/settings.json",
             .data = setting,
@@ -1279,11 +1280,11 @@ test "runner process: --run query, lessons and db work without a host" {
         \\assert(f.count == 1 and f.rows[1].path == "src/sample.zig", tostring(f.text))
         \\local s = symbols{path="src", name="greet_runner"}
         \\assert(s.count == 1 and s.rows[1].name == "greet_runner", tostring(s.text))
-        \\local st = db{from="status", limit=5}
+        \\local st = db{from="status"}:limit(5)
         \\assert(type(st) == "table" and type(st.text) == "string", tostring(st))
         \\local l = lessons{limit=1}
         \\assert(type(l) == "string", tostring(l))
-        \\local d = db{name="project", sql="SELECT 1 AS n"}
+        \\local d = db{target="project", sql="SELECT 1 AS n"}
         \\assert(type(d) == "table" and d.rows[1].n == 1, tostring(d.text))
         \\return f.rows[1].path .. "|" .. s.rows[1].name
     ;

@@ -2104,7 +2104,7 @@ const DeleteReceiver = struct {
     ) !Answer {
         const stop_flag: std.atomic.Value(bool) = .init(false);
         const script = try arena.print(
-            "local args = {s}; local ok, result = pcall(subagent.{s}, args); " ++
+            "local args = {s}; local ok, result = pcall(workflow.{s}, args); " ++
                 "return (ok and 'ok:' or 'error:') .. tostring(result)",
             .{ input, verb },
         );

@@ -399,8 +399,8 @@ test "route: refusal texts" {
         try text(arena, .subagent_starts_nothing, .{ .role = .subagent, .call = .start }),
     );
     try testing.expectEqualStrings(
-        "start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, plan, " ++
-            "agent_read, msg, done, deliver, approval, decision, wait, handoff.",
+        "start: not a reviewer call. reviewer uses: subagent_manage, plan, agent_read, msg, " ++
+            "done, approval, decision, wait, handoff.",
         try text(arena, .not_in_role, .{ .role = .reviewer, .call = .start }),
     );
     try testing.expectEqualStrings(

@@ -10902,7 +10902,7 @@ const CoordinationRig = struct {
         const fake = @import("../providers/fake.zig");
         const arena = rig.arena_state.allocator();
         var stack = settings_layers.empty_stack();
-        var members: [2]settings_layers.Member = undefined;
+        var members: [3]settings_layers.Member = undefined;
         var member_count: usize = 0;
         // The shell test uses a private tree and needs no host sandbox capabilities.
         if (rig.bash.len > 0) {
@@ -10911,7 +10911,8 @@ const CoordinationRig = struct {
         }
         if (rig.policy.len > 0) {
             members[member_count] = .{ .key = "policy", .value = rig.policy };
-            member_count += 1;
+            members[member_count + 1] = .{ .key = "policy_enabled", .value = "\"on\"" };
+            member_count += 2;
         }
         if (member_count > 0) stack.set(.session, .{ .members = members[0..member_count] });
         const roots: PolicyGate.Roots = .{
@@ -10977,8 +10978,11 @@ const CoordinationRig = struct {
         const replies = try arena.alloc(fake.Reply, scripts.len + 1);
         for (scripts, replies[0..scripts.len], 0..) |script, *reply, index| {
             var stream: std.Io.Writer.Allocating = .init(arena);
+            const start_verbs = @import("../subagent/start_verbs.zig");
+            const calls_verb = std.mem.find(u8, script, "subagent.") != null;
+            const prelude: []const u8 = if (calls_verb) start_verbs.PRELUDE else "";
             try fake.write_script(&stream.writer, .{
-                .tool = script,
+                .tool = try std.mem.concat(arena, u8, &.{ prelude, script }),
                 .tool_name = "codemode",
                 .tool_arg = "code",
                 .text = "done",
@@ -12199,10 +12203,10 @@ test "runner process: query, me, parent, subagent.list and siblings read the run
     const SCRIPT =
         \\local m, p, s = me(), parent(), siblings()
         \\local c = workflow.list{}
-        \\local q = db{from='runs', limit=1}
+        \\local q = db{from='runs'}:limit(1)
         \\local all = db{from='runs'}
-        \\local done = db{from='runs', where={state='done'}, select='id'}
-        \\local steps = db{from='steps', select={'plan.title', 'n'}}
+        \\local done = db{from='runs'}:where{state='done'}:select{'id'}
+        \\local steps = db{from='steps'}:select{'plan.title', 'n'}
         \\assert(tostring(q) == q.text and #q.text > 0, 'query text')
         \\return table.concat({m.id, m.state, p.id, #c, c[1].name, c[1].plan, c[1].step,
         \\  #s, s[1].id, q.count, tostring(q.more), #q.rows, all.count, tostring(all.more),
@@ -12659,11 +12663,11 @@ test "runner process: case 35 control refusals and the subagent brief" {
         \\refuses(subagent.code, 'x', 'subagent.code: give a table of arguments')
         \\refuses(decide, {id=3}, 'result is required')
         \\refuses(decide, nil, 'what is required; why is required; evidence is required')
-        \\local w = subagent.status{id='yw_1', brief=true}
+        \\local w = workflow.status{id='yw_1', brief=true}
         \\assert(w.id == 'yw_1' and w.text == 'Task of yw_1 (running):\nlook\n\nSent later (0):' ..
         \\  '\n\nLast report:\n(none yet)\n\nResult: none (no report{} in this attempt)' ..
         \\  '\n\nNo branch of its own.', w.text)
-        \\refuses(subagent.status, {brief=true}, 'brief=true requires id')
+        \\refuses(workflow.status, {brief=true}, 'brief=true requires id')
         \\refuses(done, {}, 'status is required')
         \\refuses(done, {status='x'}, 'is not one of')
         \\refuses(done, 'x', 'done refused: bad arguments')
@@ -12715,7 +12719,7 @@ test "runner process: a helper call with computed arguments meets the policy whe
             .text = spawn_denied,
         },
         .{
-            .script = call ++ "local w = {id='yw_a'}\nreturn call(subagent.cancel, w)",
+            .script = call ++ "local w = {id='yw_a'}\nreturn call(workflow.cancel, w)",
             .text = "false Blocked by the session policy rule \"deny signal yw_a\".",
         },
         .{

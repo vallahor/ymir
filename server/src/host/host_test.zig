@@ -981,9 +981,12 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
-    if (stream_mode) |mode| try cwd.writeFile(io, .{
+    try cwd.writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{state}),
-        .data = try std.json.Stringify.valueAlloc(arena, .{ .codemode_stream = mode }, .{}),
+        .data = try std.json.Stringify.valueAlloc(arena, .{
+            .policy_enabled = "on",
+            .codemode_stream = stream_mode,
+        }, .{ .emit_null_optional_fields = false }),
     });
     var url: [64]u8 = undefined;
     // The host names itself the owner of its runners: the runner is hosted, not standalone.
@@ -1446,12 +1449,13 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     });
 
     const fake = @import("../providers/fake.zig");
-    const script =
+    const start_verbs = @import("../subagent/start_verbs.zig");
+    const script = start_verbs.PRELUDE ++
         \\local subagent = subagent.code{task='Check the receiver', name='Receiver check',
         \\    accept={'receiver checked'}, query_skip='No files are needed', worktree=false}
         \\return wait{ids={subagent.run}, seconds=15}
     ;
-    const direct_script =
+    const direct_script = start_verbs.PRELUDE ++
         \\local started = subagent.code{task='Check the receiver',
         \\    name='Receiver check', accept={'receiver checked'},
         \\    query_skip='No files are needed', worktree=true}

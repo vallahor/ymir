@@ -1608,7 +1608,7 @@ test "tui u1: 80x24 hint line, / fuzzy popup, and /help overlay" {
     try write_all(pty.master, "/");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 20");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 22");
     // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
     try write_all(pty.master, "he");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "/quit");
@@ -3748,10 +3748,10 @@ test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill"
     const arena = rig.arena_state.allocator();
     const master = rig.pty.master;
 
-    // The popup lists the built-ins the host serves: 13 of 20, with 5 server commands and
+    // The popup lists the built-ins the host serves: 17 of 23, with 5 server commands and
     // 1 skill. No `/fork`, `/clone`, `/compact`, `/export`, `/undo`, `/login` or `/logout`.
     try write_all(master, "/");
-    try rig.wait_for("1-8 of 21");
+    try rig.wait_for("1-8 of 23");
     try write_all(master, "na");
     try expect_prompt(&rig, "/na");
     try rig.wait_gone("/help");

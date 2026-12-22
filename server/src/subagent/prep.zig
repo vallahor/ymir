@@ -1320,7 +1320,8 @@ fn expect_single_add(layout: Checkout) !void {
         testing.allocator,
         memory.allocator(),
         catalog,
-        "return subagent.code{task='t', accept={'ok'}, query_skip='known'}",
+        @import("start_verbs.zig").PRELUDE ++
+            "return subagent.code{task='t', accept={'ok'}, query_skip='known'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!result.failed);

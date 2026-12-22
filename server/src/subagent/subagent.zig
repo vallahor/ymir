@@ -993,7 +993,8 @@ test "orch-verbs summarize: rework inline=true refused for summarize" {
 
     switch (try decode_start(arena, .reviewer, .summarize, "{\"inline\":true,\"of\":\"yw_1\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent: inline=true is not supported for summarize",
+            "subagent.summarize: unknown field inline. " ++
+                "Form: subagent.summarize{task|of, audience?, scope?}.",
             msg,
         ),
         .ok => return error.TestExpectedEqual,

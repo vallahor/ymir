@@ -16,6 +16,7 @@ const commitments = @import("commitments.zig");
 const requests = @import("requests.zig");
 const Scheduler = @import("scheduler.zig");
 const Coordinator = @import("tools.zig");
+const start_verbs = @import("start_verbs.zig");
 const forge_github = @import("forge_github.zig");
 
 const Run = run_module.Run;
@@ -192,7 +193,7 @@ const Rig = struct {
             testing.allocator,
             rig.arena.allocator(),
             rig.coord.catalog(),
-            source,
+            try std.mem.concat(rig.arena.allocator(), u8, &.{ start_verbs.PRELUDE, source }),
             .{ .stop = &rig.stop },
         );
     }
@@ -201,6 +202,50 @@ const Rig = struct {
         const cat = rig.coord.catalog();
         const id = try cat.start(name, args_json, false, &rig.stop);
         return cat.wait(id, rig.arena.allocator());
+    }
+
+    /// Runs a script whose `db{}` chains push down: only a run with a Coordination interface
+    /// gives a lazy source. The query itself is the catalog's.
+    fn go_linked(rig: *Rig, source: []const u8) !catalog_module.Result {
+        return codemode.run(
+            testing.allocator,
+            rig.arena.allocator(),
+            rig.coord.catalog(),
+            source,
+            .{ .stop = &rig.stop, .coordination = .{ .context = rig, .call = linked_query } },
+        );
+    }
+
+    fn linked_query(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        helper: @import("../codemode/helpers.zig").Helper,
+        args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+        _: ?i64,
+    ) std.mem.Allocator.Error!catalog_module.Result {
+        const rig: *Rig = @ptrCast(@alignCast(context));
+        if (helper != .db) return .{ .text = "the rig links db{} only", .failed = true };
+        var args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch
+            return .{ .text = "the rig got no JSON object", .failed = true };
+        // The runner reads this field; the query tool of the catalog does not know it.
+        _ = args.object.swapRemove("_rows_limit");
+        const query_json = try std.json.Stringify.valueAlloc(arena, args, .{});
+        const catalog = rig.coord.catalog();
+        const id = catalog.start("query", query_json, false, stop) catch |err| switch (err) {
+            error.OutOfMemory => |rest| return rest,
+            else => return .{ .text = @errorName(err), .failed = true },
+        };
+        return catalog.wait(id, arena);
+    }
+
+    fn agent_start(
+        rig: *Rig,
+        start: start_verbs.AgentStart,
+        args_json: []const u8,
+    ) !catalog_module.Result {
+        const arena = rig.arena.allocator();
+        return start_verbs.agent_start(&rig.coordinator, arena, start, args_json);
     }
 
     fn seed_plan(rig: *Rig, title: []const u8, steps: []const planner.StepIn) !i64 {
@@ -306,7 +351,7 @@ test "subagent start: request=N puts the request row in the lane and its merge c
         try testing.expect(refused.failed);
         try testing.expect(std.mem.find(u8, refused.text, try arena.print(
             "subagent start: request {d} is not an open request row; " ++
-                "query{{from=\"requests\"}} lists the rows",
+                "db{{from=\"requests\"}} lists the rows",
             .{bad},
         )) != null);
     }
@@ -343,7 +388,7 @@ test "subagent start: start_child_json links request=N and refuses a row that is
         try testing.expect(refused.failed);
         try testing.expectEqualStrings(try arena.print(
             "subagent start: request {d} is not an open request row; " ++
-                "query{{from=\"requests\"}} lists the rows",
+                "db{{from=\"requests\"}} lists the rows",
             .{bad},
         ), refused.text);
     }
@@ -548,9 +593,9 @@ test "subagents requests: mail readers do not show queued requests or pending an
     try testing.expectEqual(1, try requests.serve(&rig.scheduler));
     _ = try requests.send(rig.db, arena, subagent.id, request, 2);
     for ([_][]const u8{
-        "return db{name='project',sql='SELECT sender,recipient,text FROM mail'}.text",
+        "return db{target='project', sql='SELECT sender,recipient,text FROM mail'}.text",
         "return db{from='mail'}.text",
-        "return subagent.status{id='builder',brief=true}",
+        "return workflow.status{id='builder',brief=true}",
         "return wait{mail=true,seconds=0}",
         "return msg{action='read',timeout=0}",
     }) |source| {
@@ -753,9 +798,10 @@ test "subagents tools: agent.orchestrator starts a run with role orchestrator" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const started = try rig.go(
-        "return agent.orchestrator{goal='own the slice', accept={'tests pass', 'docs updated'}, " ++
-            "limits='no gui', query_skip='no files'}",
+    const started = try rig.agent_start(
+        .orchestrator,
+        "{\"goal\":\"own the slice\",\"accept\":[\"tests pass\",\"docs updated\"]," ++
+            "\"limits\":\"no gui\",\"query_skip\":\"no files\"}",
     );
     try testing.expect(!started.failed);
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
@@ -766,8 +812,9 @@ test "subagents tools: agent.orchestrator starts a run with role orchestrator" {
         run.task,
     );
     // No accept: refused before any start.
-    const no_accept = try rig.go(
-        "return select(2, pcall(agent.orchestrator, {goal='x', query_skip='no files'}))",
+    const no_accept = try rig.agent_start(
+        .orchestrator,
+        "{\"goal\":\"x\",\"query_skip\":\"no files\"}",
     );
     try testing.expect(std.mem.find(
         u8,
@@ -776,9 +823,9 @@ test "subagents tools: agent.orchestrator starts a run with role orchestrator" {
             "accept={\"...\"}, query_skip=\"...\"}",
     ) != null);
     // An empty accept item is refused too.
-    const empty_item = try rig.go(
-        "return select(2, pcall(agent.orchestrator, " ++
-            "{goal='x', accept={''}, query_skip='no files'}))",
+    const empty_item = try rig.agent_start(
+        .orchestrator,
+        "{\"goal\":\"x\",\"accept\":[\"\"],\"query_skip\":\"no files\"}",
     );
     try testing.expect(std.mem.find(
         u8,
@@ -786,9 +833,7 @@ test "subagents tools: agent.orchestrator starts a run with role orchestrator" {
         "agent.orchestrator: accept is required",
     ) != null);
     // No goal: refused before any start.
-    const no_goal = try rig.go(
-        "return select(2, pcall(agent.orchestrator, {query_skip='no files'}))",
-    );
+    const no_goal = try rig.agent_start(.orchestrator, "{\"query_skip\":\"no files\"}");
     try testing.expect(std.mem.find(
         u8,
         no_goal.text,
@@ -805,9 +850,9 @@ test "subagents tools: agent.orchestrator from a caller other than main is refus
         try rig.init();
         defer rig.deinit();
         rig.coordinator.caller.role = role;
-        const refused = try rig.go(
-            "return select(2, pcall(agent.orchestrator, " ++
-                "{goal='x', accept={'a'}, query_skip='no files'}))",
+        const refused = try rig.agent_start(
+            .orchestrator,
+            "{\"goal\":\"x\",\"accept\":[\"a\"],\"query_skip\":\"no files\"}",
         );
         try testing.expect(std.mem.find(u8, refused.text, want) != null);
         try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
@@ -945,23 +990,28 @@ test "subagents tools: agent.oracle takes consult arguments and refuses with con
     const agent = tool_named("agent") orelse return error.TestUnexpectedResult;
     try testing.expect(!agent.listed);
     // A missing question is an empty one.
-    const no_question = try rig.go("return select(2, pcall(agent.oracle, {handoff=\"x\"}))");
+    const no_question = try rig.agent_start(.oracle, "{\"handoff\":\"x\"}");
     try testing.expectEqualStrings("consult: the question is empty", no_question.text);
-    const bad_context = try rig.go(
-        "return select(2, pcall(agent.oracle, {question=\"q\", context=\"all\"}))",
+    const bad_context = try rig.agent_start(
+        .oracle,
+        "{\"question\":\"q\",\"context\":\"all\"}",
     );
     try testing.expectEqualStrings(
         "consult: context is handoff or full, not \"all\"",
         bad_context.text,
     );
-    const bad_model = try rig.go(
-        "return select(2, pcall(agent.oracle, {question=\"q\", model=\" opus \"}))",
+    const bad_model = try rig.agent_start(
+        .oracle,
+        "{\"question\":\"q\",\"model\":\" opus \"}",
     );
     try testing.expectEqualStrings("consult: model: \"opus\" is not provider/id", bad_model.text);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     // An unknown field is ignored; a given model runs the consultant, trimmed.
     rig.direct.end = .{ .done = "Yes." };
-    const got = try rig.go("return agent.oracle{question=\"q\", extra=1, model=\" a/b \"}");
+    const got = try rig.agent_start(
+        .oracle,
+        "{\"question\":\"q\",\"extra\":1,\"model\":\" a/b \"}",
+    );
     try testing.expect(!got.failed);
     try testing.expect(std.mem.startsWith(u8, got.text, "Yes.\n\n[consultant "));
     try testing.expectEqualStrings("a/b", rig.scheduler.actor.get(0).model);
@@ -973,9 +1023,9 @@ test "subagents tools: subagent and consult refuse the removed controls with the
     defer rig.deinit();
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
-            .source = "agent.oracle{question='q', max_minutes=5}",
-            .text = "consult: max_minutes has been removed; consult budget controls are no " ++
-                "longer supported",
+            .source = "subagent.code{task='x', max_minutes=5}",
+            .text = "subagent.code: unknown field max_minutes. " ++
+                "Form: subagent.code{task, accept, query|query_skip}.",
         },
     };
     for (cases) |case| {
@@ -993,7 +1043,6 @@ test "subagents tools: a native consult refuses the removed budget keys with the
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const arena = rig.arena.allocator();
     const cases = [_]struct { args: []const u8, text: []const u8 }{
         .{
             .args = "{\"action\":\"oracle\",\"question\":\"x\",\"max_cost\":-1}",
@@ -1009,7 +1058,7 @@ test "subagents tools: a native consult refuses the removed budget keys with the
         },
     };
     for (cases) |case| {
-        const result = try rig.coordinator.call(arena, .agent, case.args);
+        const result = try rig.agent_start(.oracle, case.args);
         try testing.expect(result.failed);
         try testing.expectEqualStrings(case.text, result.text);
     }
@@ -1021,10 +1070,11 @@ test "subagents tools: agent.oracle starts a read-only consultant and returns it
     try rig.init();
     defer rig.deinit();
     rig.direct.end = .{ .done = "Use the bell." };
-    const empty = try rig.go("return select(2, pcall(agent.oracle, {question=\" \"}))");
+    const empty = try rig.agent_start(.oracle, "{\"question\":\" \"}");
     try testing.expect(std.mem.find(u8, empty.text, "the question is empty") != null);
-    const got = try rig.go(
-        "return agent.oracle{question=\"how do runners wake?\", handoff=\"see bell.zig\"}",
+    const got = try rig.agent_start(
+        .oracle,
+        "{\"question\":\"how do runners wake?\",\"handoff\":\"see bell.zig\"}",
     );
     try testing.expect(!got.failed);
     try testing.expect(std.mem.startsWith(u8, got.text, "Use the bell.\n\n[consultant "));
@@ -1042,7 +1092,7 @@ test "subagents tools: agent.oracle starts a read-only consultant and returns it
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "sup:s1"));
     // A consultant that ends without an answer is a failed consult.
     rig.direct.end = .{ .done = " \t\n" };
-    const none = try rig.go("return select(2, pcall(agent.oracle, {question=\"again?\"}))");
+    const none = try rig.agent_start(.oracle, "{\"question\":\"again?\"}");
     try testing.expect(std.mem.find(u8, none.text, "ended done: it gave no answer") != null);
 }
 
@@ -1055,7 +1105,7 @@ test "subagents tools: consult timeout cancels the running child; an answer at t
     const arena = rig.arena.allocator();
     const args = "{\"action\":\"oracle\",\"question\":\"which?\"}";
 
-    const timed_out = try rig.coordinator.call(arena, .agent, args);
+    const timed_out = try rig.agent_start(.oracle, args);
     const child = rig.scheduler.actor.get(0);
     try testing.expect(timed_out.failed);
     try testing.expectEqualStrings(try arena.print(
@@ -1068,7 +1118,7 @@ test "subagents tools: consult timeout cancels the running child; an answer at t
     try testing.expectEqual(run_module.State.cancelled, rows[0].state);
 
     rig.direct.end = .{ .done = "on time" };
-    const answered = try rig.coordinator.call(arena, .agent, args);
+    const answered = try rig.agent_start(.oracle, args);
     try testing.expect(!answered.failed);
     try testing.expect(std.mem.startsWith(u8, answered.text, "on time\n\n[consultant "));
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(1).state);
@@ -1084,7 +1134,7 @@ test "subagents tools: stopped consult cancels the child; a failed child returns
     rig.direct.end = null;
     rig.direct.stop_caller = &rig.stop;
     rig.coordinator.stop = &rig.stop;
-    const stopped = try rig.coordinator.call(arena, .agent, args);
+    const stopped = try rig.agent_start(.oracle, args);
     try testing.expect(stopped.failed);
     try testing.expect(std.mem.startsWith(
         u8,
@@ -1096,7 +1146,7 @@ test "subagents tools: stopped consult cancels the child; a failed child returns
     rig.stop.store(false, .release);
     rig.direct.stop_caller = null;
     rig.direct.end = .{ .failed = .{ .cause = .provider, .@"error" = "provider refused" } };
-    const failed = try rig.coordinator.call(arena, .agent, args);
+    const failed = try rig.agent_start(.oracle, args);
     try testing.expect(failed.failed);
     const child_error = "ended failed: provider refused\n[consultant ";
     try testing.expect(std.mem.find(u8, failed.text, child_error) != null);
@@ -1105,7 +1155,7 @@ test "subagents tools: stopped consult cancels the child; a failed child returns
     // A temporary consultant whose process dies ends the consult once, with no restart.
     rig.direct.end = null;
     rig.direct.die = true;
-    const died = try rig.coordinator.call(arena, .agent, args);
+    const died = try rig.agent_start(.oracle, args);
     try testing.expect(died.failed);
     const child = rig.scheduler.actor.get(2);
     try testing.expect(std.mem.find(u8, died.text, try arena.print(
@@ -1124,7 +1174,7 @@ test "subagents tools: consultant and oracle start no subagents; oracle reply to
     try rig.init();
     defer rig.deinit();
     rig.coordinator.caller.role = .consultant;
-    const nested = try rig.go("return select(2, pcall(agent.oracle, {question=\"x\"}))");
+    const nested = try rig.agent_start(.oracle, "{\"question\":\"x\"}");
     try testing.expect(std.mem.find(u8, nested.text, "no recursion") != null);
     const consultant_start = try rig.call_tool(
         "subagent",
@@ -1461,7 +1511,7 @@ test "subagents tools: plan keeps the acceptance gate" {
     try rig.init();
     defer rig.deinit();
     _ = try rig.seed_plan("Ship", &.{
-        .{ .title = "build", .accept = &.{"tests pass"} },
+        .{ .title = "build", .accept = &.{"tests pass"}, .who = "yw_absent" },
         .{ .title = "docs", .needs = &.{1} },
     });
     const shown = try rig.go("return plan{action=\"show\"}");
@@ -2183,9 +2233,9 @@ test "subagents tools: msg call and reply; wait ends the turn with its kind; que
     try testing.expect(std.mem.find(u8, rows.text, "because") != null);
     try testing.expect(std.mem.find(u8, rows.text, "why?") != null);
     try testing.expect(std.mem.find(u8, rows.text, "subagent completed") != null);
-    const internal = try rig.go("return db{from='mail', where={sender='host'}}");
+    const internal = try rig.go_linked("return db{from='mail'}:where{sender='host'}.text");
     try testing.expect(std.mem.find(u8, internal.text, "0 rows") != null);
-    const bad = try rig.go("return query({from=\"unknown\", expect=\"fail\"})");
+    const bad = try rig.go("return db({from=\"unknown\", expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
 }
 
@@ -2713,7 +2763,7 @@ fn two_trees(rig: *Rig) !void {
 
 fn expect_scope_cases(rig: *Rig, who: []const u8, cases: []const ScopeCase) !void {
     for (cases) |case| {
-        const got = try rig.go(case.code);
+        const got = try rig.go_linked(case.code);
         errdefer std.debug.print("{s}: {s}\ngot: {s}\n", .{ who, case.code, got.text });
         try testing.expectEqual(case.bad, got.failed);
         try testing.expect(std.mem.find(u8, got.text, case.want) != null);
@@ -2727,19 +2777,19 @@ test "subagents tools: query on two session trees: neither caller reads the othe
     try two_trees(&rig);
     // Both callers: the other session's rows are not there, whatever the request names.
     const hidden = [_]ScopeCase{
-        .{ .code = "text(db{from='runs', where={id='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(db{from='runs', count=true}.rows[1].count)", .want = "2" },
-        .{ .code = "text(db{from='events', where={run='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(db{from='mail', where={sender='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(db{from='mail', where={recipient='sup:s_two'}}.count)", .want = "0" },
-        .{ .code = "text(db{from='reports', where={run='yw_x'}}.count)", .want = "0" },
-        .{ .code = "text(db{from='plans', where={id=8}}.count)", .want = "0" },
-        .{ .code = "text(db{from='steps', where={plan=8}}.count)", .want = "0" },
-        .{ .code = "text(db{from='entries', where={plan=8}}.count)", .want = "0" },
-        .{ .code = "text(db{from='plan_runs', where={plan=8}}.count)", .want = "0" },
+        .{ .code = "text(db{from='runs'}:where{id='yw_x'}:count())", .want = "0" },
+        .{ .code = "text(db{from='runs'}:count())", .want = "2" },
+        .{ .code = "text(db{from='events'}:where{run='yw_x'}:count())", .want = "0" },
+        .{ .code = "text(db{from='mail'}:where{sender='yw_x'}:count())", .want = "0" },
+        .{ .code = "text(db{from='mail'}:where{recipient='sup:s_two'}:count())", .want = "0" },
+        .{ .code = "text(db{from='reports'}:where{run='yw_x'}:count())", .want = "0" },
+        .{ .code = "text(db{from='plans'}:where{id=8}:count())", .want = "0" },
+        .{ .code = "text(db{from='steps'}:where{plan=8}:count())", .want = "0" },
+        .{ .code = "text(db{from='entries'}:where{plan=8}:count())", .want = "0" },
+        .{ .code = "text(db{from='plan_runs'}:where{plan=8}:count())", .want = "0" },
         .{
-            .code = "text(db{from='steps', where={plan=9, who='yw_x'}, " ++
-                "select={'plan','who.task'}}.rows[1]['who.task'] or 'hidden')",
+            .code = "text(db{from='steps'}:where{plan=9, who='yw_x'}:select{'plan','who.task'}" ++
+                ".rows[1]['who.task'] or 'hidden')",
             .want = "hidden",
         },
         .{
@@ -2756,47 +2806,45 @@ test "subagents tools: query on two session trees: neither caller reads the othe
         },
         // plan_runs: a run of another session has no at.
         .{
-            .code = "local r=db{from='plan_runs', " ++
-                "where={plan=9, run='yw_x', role='subagent'}, " ++
-                "select={'run','at'}}; text(r.count .. ' ' .. tostring(r.rows[1].at))",
+            .code = "local r=db{from='plan_runs'}:where{plan=9, run='yw_x', role='subagent'}" ++
+                ":select{'run','at'}; text(r.count .. ' ' .. tostring(r.rows[1].at))",
             .want = "1 nil",
         },
         .{
-            .code = "local r=db{from='plan_runs', where={plan=9, run='yw_a'}, " ++
-                "select={'run','at'}}; text(tostring(r.rows[1].at ~= nil))",
+            .code = "local r=db{from='plan_runs'}:where{plan=9, run='yw_a'}:select{'run','at'}; " ++
+                "text(tostring(r.rows[1].at ~= nil))",
             .want = "true",
         },
         // The shared plan 9: visible, the other session's run as minimal rows only.
-        .{ .code = "text(db{from='plans', where={id=9}}.rows[1].title)", .want = "Plan nine" },
+        .{ .code = "text(db{from='plans'}:where{id=9}.rows[1].title)", .want = "Plan nine" },
         .{
-            .code = "local r=db{from='plan_runs', " ++
-                "where={plan=9, run='yw_x', role='subagent'}, " ++
-                "select={'run','role','state','step','run.task'}}; text(r.rows[1].role .. ' ' " ++
-                ".. r.rows[1].state .. ' ' .. r.rows[1].step .. ' ' .. " ++
+            .code = "local r=db{from='plan_runs'}:where{plan=9, run='yw_x', role='subagent'}" ++
+                ":select{'run','role','state','step','run.task'}; text(r.rows[1].role .. ' ' .. " ++
+                "r.rows[1].state .. ' ' .. r.rows[1].step .. ' ' .. " ++
                 "tostring(r.rows[1]['run.task']))",
             .want = "subagent running 1 nil",
         },
         .{
-            .code = "local r=db{from='plan_runs', where={plan=9, run='yw_a'}}; " ++
-                "text(r.rows[1].role)",
+            .code = "local r=db{from='plan_runs'}:where{plan=9, run='yw_a'}; text(r.rows[1].role)",
             .want = "reviewer",
         },
         .{
-            .code = "local r=db{from='plan_runs', where={run='yw_a'}, order='plan', " ++
-                "group='plan'}; text(r.rows[1].plan .. ' ' .. r.rows[2].plan)",
+            .code = "local r=db{from='plan_runs'}:where{run='yw_a'}" ++
+                ":agg('plan', {count='count'}, 'plan'); " ++
+                "text(r.rows[1].plan .. ' ' .. r.rows[2].plan)",
             .want = "7 9",
         },
         .{
-            .code = "local r=db{from='plan_sessions', where={plan=9}, order='role'}; " ++
-                "text(r.rows[1].session .. ' ' .. r.rows[1].role .. ' ' .. r.rows[2].session " ++
-                ".. ' ' .. r.rows[2].role)",
+            .code = "local r=db{from='plan_sessions'}:where{plan=9}:order_by('role'); " ++
+                "text(r.rows[1].session .. ' ' .. r.rows[1].role .. ' ' .. r.rows[2].session .. " ++
+                "' ' .. r.rows[2].role)",
             .want = "s_two owner s_one worked",
         },
         .{
-            .code = "text(db{from='plan_sessions', where={plan=7}}.rows[1].session)",
+            .code = "text(db{from='plan_sessions'}:where{plan=7}.rows[1].session)",
             .want = "s_one",
         },
-        .{ .code = "text(db{from='entries', where={plan=9}}.rows[1].author)", .want = "yw_a" },
+        .{ .code = "text(db{from='entries'}:where{plan=9}.rows[1].author)", .want = "yw_a" },
         // Project-wide by design.
         .{ .code = "text(db{from='settings'}.scope)", .want = "scope: project-wide" },
     };
@@ -2807,17 +2855,17 @@ test "subagents tools: query on two session trees: neither caller reads the othe
             .code = "text(db{from='steps'}.scope)",
             .want = "scope: your session tree; plan 7 (yours)",
         },
-        .{ .code = "text(db{from='steps'}.count)", .want = "2" },
+        .{ .code = "text(db{from='steps'}:count())", .want = "2" },
         .{
-            .code = "text(db{from='steps', where={plan=9}}.scope)",
+            .code = "text(db{from='steps'}:where{plan=9}.scope)",
             .want = "scope: your session tree",
         },
-        .{ .code = "text(db{from='steps', where={plan='mine'}}.count)", .want = "2" },
+        .{ .code = "text(db{from='steps'}:where{plan='mine'}:count())", .want = "2" },
         .{ .code = "text(db{from='mail'}.scope)", .want = "to or from sup:s_one (yours)" },
         .{ .code = "text(db{from='mail'}.rows[1].text)", .want = "done" },
-        .{ .code = "text(db{from='mail'}.count)", .want = "1" },
-        .{ .code = "text(db{from='mail', where={recipient='yw_a'}}.count)", .want = "1" },
-        .{ .code = "text(db{from='events'}.count)", .want = "1" },
+        .{ .code = "text(db{from='mail'}:count())", .want = "1" },
+        .{ .code = "text(db{from='mail'}:where{recipient='yw_a'}:count())", .want = "1" },
+        .{ .code = "text(db{from='events'}:count())", .want = "1" },
         .{
             .code = "local r=db{from='kv'}; text(r.text)",
             .want = "scope: your session tree\nkey\tvalue\nbus\tx",
@@ -2838,21 +2886,21 @@ test "subagents tools: query on two session trees: neither caller reads the othe
             .code = "text(db{from='entries'}.scope)",
             .want = "scope: your session tree; plan 7 step 1 (yours)",
         },
-        .{ .code = "text(db{from='entries'}.count)", .want = "1" },
+        .{ .code = "text(db{from='entries'}:count())", .want = "1" },
         .{
-            .code = "text(db{from='entries', where={plan=9}, select='body'}.rows[1].body)",
+            .code = "text(db{from='entries'}:where{plan=9}:select{'body'}.rows[1].body)",
             .want = "looks right",
         },
-        .{ .code = "text(db{from='steps'}.count)", .want = "2" },
-        .{ .code = "text(db{from='criteria', where={n='mine'}}.count)", .want = "1" },
+        .{ .code = "text(db{from='steps'}:count())", .want = "2" },
+        .{ .code = "text(db{from='criteria'}:where{n='mine'}:count())", .want = "1" },
         .{ .code = "text(db{from='events'}.scope)", .want = "run yw_a (yours)" },
-        .{ .code = "text(db{from='mail'}.count)", .want = "2" },
+        .{ .code = "text(db{from='mail'}:count())", .want = "2" },
         .{
-            .code = "text(db{from='mail', where={sender='me'}}.rows[1].recipient)",
+            .code = "text(db{from='mail'}:where{sender='me'}.rows[1].recipient)",
             .want = "sup:s_one",
         },
-        .{ .code = "text(db{from='mail', where={recipient='me'}}.count)", .want = "1" },
-        .{ .code = "text(db{from='runs', where={id='me'}}.rows[1].name)", .want = "p7-sup" },
+        .{ .code = "text(db{from='mail'}:where{recipient='me'}:count())", .want = "1" },
+        .{ .code = "text(db{from='runs'}:where{id='me'}.rows[1].name)", .want = "p7-sup" },
     });
 }
 
@@ -4249,10 +4297,10 @@ test "orch-role b5: specialty=review reads back role and real prompt role" {
     );
     try testing.expect(bad_kind.failed);
 
-    // N10: subagent.cancel does not mutate the caller's table.
+    // N10: workflow.cancel does not mutate the caller's table.
     const cancel_code = try std.fmt.allocPrint(
         arena,
-        "local t = {{id='{s}'}}; pcall(subagent.cancel, t); return tostring(t.cancel)",
+        "local t = {{id='{s}'}}; pcall(workflow.cancel, t); return tostring(t.cancel)",
         .{spec_row.id},
     );
     const cancel_res = try rig.go(cancel_code);
@@ -4265,9 +4313,9 @@ test "orch-role b5: specialty=review reads back role and real prompt role" {
             "data) VALUES ('yw_old_rev', 'old rev', 'done', 'sup:s1', 'sup:s1', 1, 2, '', 0, " ++
             "'{\"id\":\"yw_old_rev\",\"agent\":\"reviewer\",\"role\":\"orchestrator\"}')",
     );
-    const q_rev = try rig.go(
-        "local r = db{from='runs', where={agent='reviewer'}, select={'id','agent'}}; " ++
-            "return r.count .. ':' .. r.rows[1].id .. ':' .. r.rows[1].agent",
+    const q_rev = try rig.go_linked(
+        "local r = db{from='runs'}:where{agent='reviewer'}:select{'id','agent'}; return " ++
+            "r.count .. ':' .. r.rows[1].id .. ':' .. r.rows[1].agent",
     );
     try testing.expect(!q_rev.failed);
     try testing.expectEqualStrings(
@@ -4548,20 +4596,26 @@ test "orch-verbs summarize: subagent and agent summarize collect facts on cheap 
     );
 
     // agent.summarize{of="session", audience="user"} starts a read-only summarize run.
-    const bad_of = try rig.go("return agent.summarize{of='other'}");
+    const bad_of = try rig.agent_start(.summarize, "{\"of\":\"other\"}");
     try testing.expect(bad_of.failed);
     try testing.expectEqualStrings(
-        "[script error]\nagent.summarize: of must be \"session\" or \"project\"",
+        "agent.summarize: of must be \"session\" or \"project\"",
         bad_of.text,
     );
-    const bad_aud = try rig.go("return agent.summarize{of='session', audience='boss'}");
+    const bad_aud = try rig.agent_start(
+        .summarize,
+        "{\"of\":\"session\",\"audience\":\"boss\"}",
+    );
     try testing.expect(bad_aud.failed);
     try testing.expectEqualStrings(
-        "[script error]\nagent.summarize: audience must be \"user\" or \"agent\"",
+        "agent.summarize: audience must be \"user\" or \"agent\"",
         bad_aud.text,
     );
 
-    const agent_res = try rig.go("return agent.summarize{of='session', audience='user'}");
+    const agent_res = try rig.agent_start(
+        .summarize,
+        "{\"of\":\"session\",\"audience\":\"user\"}",
+    );
     try testing.expect(!agent_res.failed);
     const agent_run = rig.scheduler.actor.get(1);
     try testing.expectEqual(run_module.Role.reviewer, agent_run.role);
@@ -4597,7 +4651,7 @@ test "orch-verbs summarize: rework scoped reader keys and peek advance flag" {
     try testing.expectEqualStrings(want_run_reader, run_facts.object.get("reader").?.string);
     try testing.expectEqual(true, run_facts.object.get("advance").?.bool);
 
-    const r_sess = try rig.go("return agent.summarize{of='session'}");
+    const r_sess = try rig.agent_start(.summarize, "{\"of\":\"session\"}");
     try testing.expect(!r_sess.failed);
     const sess_facts = try std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -4609,7 +4663,7 @@ test "orch-verbs summarize: rework scoped reader keys and peek advance flag" {
     try testing.expectEqualStrings(want_sess_reader, sess_facts.object.get("reader").?.string);
     try testing.expectEqual(true, sess_facts.object.get("advance").?.bool);
 
-    const r_proj = try rig.go("return agent.summarize{of='project'}");
+    const r_proj = try rig.agent_start(.summarize, "{\"of\":\"project\"}");
     try testing.expect(!r_proj.failed);
     const proj_facts = try std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -5154,10 +5208,10 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         rig.coordinator.caller.role = role;
         rig.coordinator.caller.id = "yw_child";
         rig.direct.end = .{ .done = "consultant reply" };
-        const oracle = try rig.go("return agent.oracle{question='q'}");
+        const oracle = try rig.agent_start(.oracle, "{\"question\":\"q\"}");
         try testing.expect(!oracle.failed);
         try testing.expect(std.mem.startsWith(u8, oracle.text, "consultant reply\n\n[consultant "));
-        const sum = try rig.go("return select(2, pcall(agent.summarize, {of='session'}))");
+        const sum = try rig.agent_start(.summarize, "{\"of\":\"session\"}");
         try testing.expectEqualStrings(
             "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
             sum.text,
@@ -5171,7 +5225,7 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         defer rig.deinit();
         rig.coordinator.caller.role = .consultant;
         rig.coordinator.caller.id = "yw_consult";
-        const c_oracle = try rig.go("return select(2, pcall(agent.oracle, {question='q'}))");
+        const c_oracle = try rig.agent_start(.oracle, "{\"question\":\"q\"}");
         try testing.expectEqualStrings(
             "consult: a consultant asks no consultant (no recursion)",
             c_oracle.text,
@@ -5179,7 +5233,7 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
 
         rig.coordinator.caller.role = .oracle;
         rig.coordinator.caller.id = "yw_oracle";
-        const o_oracle = try rig.go("return select(2, pcall(agent.oracle, {question='q'}))");
+        const o_oracle = try rig.agent_start(.oracle, "{\"question\":\"q\"}");
         try testing.expectEqualStrings(
             "consult: an oracle only answers the subagents' calls",
             o_oracle.text,
@@ -5193,15 +5247,14 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
     defer orch_rig.deinit();
     orch_rig.coordinator.caller.role = .orchestrator;
     orch_rig.coordinator.caller.id = "yw_orch";
-    const orch_sum = try orch_rig.go(
-        "return select(2, pcall(agent.summarize, {of='session'}))",
-    );
+    const orch_sum = try orch_rig.agent_start(.summarize, "{\"of\":\"session\"}");
     try testing.expectEqualStrings(
         "orchestrator: start subagents inside workflow.run{...}.",
         orch_sum.text,
     );
-    const orch_nested = try orch_rig.go(
-        "return select(2, pcall(agent.orchestrator, {goal='g', accept={'a'}}))",
+    const orch_nested = try orch_rig.agent_start(
+        .orchestrator,
+        "{\"goal\":\"g\",\"accept\":[\"a\"]}",
     );
     try testing.expectEqualStrings(
         "agent.orchestrator: only main starts an orchestrator",

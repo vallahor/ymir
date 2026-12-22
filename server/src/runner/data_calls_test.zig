@@ -7,6 +7,7 @@ const codemode = @import("../codemode/codemode.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const start_context = @import("../subagent/start_context.zig");
 const planner = @import("../subagent/planner.zig");
+const start_verbs = @import("../subagent/start_verbs.zig");
 
 test {
     _ = @import("db_read.zig");
@@ -159,12 +160,12 @@ test "quote refusal: msg names the recipient it cannot reach with escapes" {
 test "quote refusal: subagent.handoff and subagent.cancel quote the id" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(subagent.handoff, {restart=true, id=" ++
+            .source = "return select(2, pcall(workflow.handoff, {restart=true, id=" ++
                 LUA_VALUE ++ ", text='x'}))",
             .text = "no subagent \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
         },
         .{
-            .source = "return select(2, pcall(subagent.handoff, {give='yw_to', id=" ++
+            .source = "return select(2, pcall(workflow.handoff, {give='yw_to', id=" ++
                 LUA_VALUE ++ "}))",
             .text = "no subagent \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
         },
@@ -174,12 +175,12 @@ test "quote refusal: subagent.handoff and subagent.cancel quote the id" {
 test "subagent.cleanup: refuses empty selector and dry run lists nothing for unknown run" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(subagent.cleanup, {}))",
+            .source = "return select(2, pcall(workflow.cleanup, {}))",
             .text = "subagent delete: delete needs ids or a filter (state, match, plan, step, " ++
                 "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
         },
         .{
-            .source = "return subagent.cleanup{ids={'yw_missing'}, dry=true}.text",
+            .source = "return workflow.cleanup{ids={'yw_missing'}, dry=true}.text",
             .text = "dry run: 0 would go.\nNothing to delete.",
         },
     });
@@ -230,13 +231,29 @@ test "quote refusal: report quotes the status and the check command" {
 }
 
 test "quote refusal: consult, msg and start quote the model, action and skill" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const model = try start_verbs.agent_start(
+        &coordination.coordinator,
+        arena.allocator(),
+        .oracle,
+        "{\"question\":\"q\",\"model\":" ++
+            "\"a\\\"b\\\\c\\u0001\\u007f\u{e9}\u{1f600}\u{fffd}\"}",
+    );
+    try testing.expectEqualStrings(
+        "consult: model: \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" is not provider/id",
+        model.text,
+    );
     try expect_calls(&.{
-        .{
-            .source = "return select(2, pcall(agent.oracle, {question='q', model=" ++
-                LUA_VALUE ++ "}))",
-            .text = "consult: model: \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" is not " ++
-                "provider/id",
-        },
         .{
             .source = "return select(2, pcall(msg, {action=" ++ LUA_VALUE ++
                 ", text='x'}))",
@@ -348,8 +365,8 @@ test "quote refusal: search quotes the source and the query" {
 
 test "quote refusal: query quotes a text value of the wrong type" {
     try expect_calls(&.{.{
-        .source = "return select(2, pcall(db, {from='plans', where={id=" ++
-            LUA_VALUE ++ "}}))",
+        .source = "return select(2, pcall(function() return db{from='plans'}:where{id=" ++
+            LUA_VALUE ++ "}.text end))",
         .text = "Error: query: plans.id takes an integer; got text \"a\\\"b\\\\c\\x01\\x7f" ++
             "\u{e9}\u{1f600}\u{fffd}\"\nNext step: db{from=\"plans\", limit=20}",
     }});
@@ -389,13 +406,15 @@ test "user request: unknown state string is refused at the edge" {
                 "(use open, approved, rejected, done, blocked, queued, in_lane or dropped)",
         },
         .{
-            .source = "return select(2, pcall(db, {from='requests', where={state='bogus'}}))",
+            .source = "return select(2, pcall(function() " ++
+                "return db{from='requests'}:where{state='bogus'}.text end))",
             .text = "Error: query: requests.state is one of open, approved, rejected, done, " ++
                 "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
                 "Next step: db{from=\"requests\", limit=20}",
         },
         .{
-            .source = "return select(2, pcall(db, {from='backlog', where={state='bogus'}}))",
+            .source = "return select(2, pcall(function() " ++
+                "return db{from='backlog'}:where{state='bogus'}.text end))",
             .text = "Error: query: backlog.state is one of open, approved, rejected, done, " ++
                 "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
                 "Next step: db{from=\"backlog\", limit=20}",
@@ -1154,7 +1173,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
         gpa,
         arena,
         tools_catalog,
-        "local r = db{from='strategies', where={kind='fix'}}; return tostring(r.count)",
+        "local r = db{from='strategies'}:where{kind='fix'}; return tostring(r.count)",
         options,
     );
     try testing.expectEqualStrings("1", filtered.text);

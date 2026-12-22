@@ -11,6 +11,7 @@ const Bell = @import("../subagent/bell.zig");
 const requests = @import("../subagent/requests.zig");
 const run_module = @import("../subagent/run.zig");
 const planner = @import("../subagent/planner.zig");
+const start_verbs = @import("../subagent/start_verbs.zig");
 const git_facts = @import("../subagent/git_facts.zig");
 const settings_layers = @import("../settings/layers.zig");
 const ymir_db = @import("../store/ymir_db.zig");
@@ -277,16 +278,12 @@ test "runner coordination: agent.oracle refuses consultant recursion and empty q
     defer coordination.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const stop: std.atomic.Value(bool) = .init(false);
-    const helpers = coordination.helpers();
 
-    const recursion = try helpers.call(
-        helpers.context,
+    const recursion = try start_verbs.agent_start(
+        &coordination.coordinator,
         arena.allocator(),
-        .agent,
-        "{\"action\":\"oracle\",\"question\":\"Which file?\"}",
-        &stop,
-        null,
+        .oracle,
+        "{\"question\":\"Which file?\"}",
     );
     try testing.expect(recursion.failed);
     try testing.expectEqualStrings(
@@ -295,13 +292,11 @@ test "runner coordination: agent.oracle refuses consultant recursion and empty q
     );
 
     coordination.coordinator.caller.role = .main;
-    const missing = try helpers.call(
-        helpers.context,
+    const missing = try start_verbs.agent_start(
+        &coordination.coordinator,
         arena.allocator(),
-        .agent,
-        "{\"action\":\"oracle\"}",
-        &stop,
-        null,
+        .oracle,
+        "{}",
     );
     try testing.expect(missing.failed);
     try testing.expectEqualStrings("consult: the question is empty", missing.text);
@@ -360,8 +355,8 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
         try testing.expectEqualStrings("No subagents match.", status.text);
     }
 
-    // agent.summarize and agent.orchestrator with step= run use_plan for every role and keep
-    // "subagent failed: <err>" on error; without step=, a non-starter hits the route refusal.
+    // A start with step= runs use_plan for every role and keeps "subagent failed: <err>" on
+    // error; without step=, a non-starter hits the route refusal.
     {
         var clock: clock_module.FakeClock = .{};
         var coordination: Coordination = undefined;
@@ -377,8 +372,8 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
         const sum_err = try helpers.call(
             helpers.context,
             arena,
-            .agent,
-            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1}",
+            .subagent,
+            "{\"role\":\"reviewer\",\"kind\":\"summarize\",\"task\":\"t\",\"step\":1}",
             &stop,
             null,
         );
@@ -388,8 +383,8 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
         const orch_err = try helpers.call(
             helpers.context,
             arena,
-            .agent,
-            "{\"action\":\"orchestrator\",\"goal\":\"g\",\"accept\":[\"a\"],\"step\":1}",
+            .subagent,
+            "{\"role\":\"orchestrator\",\"goal\":\"g\",\"accept\":[\"a\"],\"step\":1}",
             &stop,
             null,
         );
@@ -401,8 +396,8 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
         const sub_plan_err = try helpers.call(
             helpers.context,
             arena,
-            .agent,
-            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1}",
+            .subagent,
+            "{\"role\":\"reviewer\",\"kind\":\"summarize\",\"task\":\"t\",\"step\":1}",
             &stop,
             null,
         );
@@ -412,8 +407,8 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
         const sub_res = try helpers.call(
             helpers.context,
             arena,
-            .agent,
-            "{\"action\":\"summarize\",\"of\":\"session\"}",
+            .subagent,
+            "{\"role\":\"reviewer\",\"kind\":\"summarize\",\"task\":\"t\"}",
             &stop,
             null,
         );

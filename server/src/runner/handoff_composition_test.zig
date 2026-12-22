@@ -18,7 +18,7 @@ const Scheduler = @import("../subagent/scheduler.zig");
 const subagent_db = @import("../subagent/db.zig");
 const subagent = @import("../subagent/run.zig");
 const wire = @import("../subagent/wire.zig");
-const codemode = @import("../codemode/codemode.zig");
+const start_verbs = @import("../subagent/start_verbs.zig");
 const codemode_catalog = @import("../codemode/catalog.zig");
 const Coordinator = @import("../subagent/tools.zig");
 const subagent_requests = @import("../subagent/requests.zig");
@@ -172,7 +172,7 @@ test "subagent_scout: first request uses the receiver checkout" {
     var stop_flag: std.atomic.Value(bool) = .init(false);
 
     // 1. Main agent starts orchestrator with mode="tree" on src.
-    const started = try codemode.run(
+    const started = try start_verbs.run(
         gpa,
         arena,
         coord.catalog(),
@@ -197,7 +197,7 @@ test "subagent_scout: first request uses the receiver checkout" {
     };
 
     // 2. Orchestrator starts narrow child with lessons and symbols query.
-    const child_start = try codemode.run(
+    const child_start = try start_verbs.run(
         gpa,
         arena,
         coord.catalog(),
@@ -230,13 +230,15 @@ test "subagent_scout: first request uses the receiver checkout" {
     ,
         .{child_id},
     );
-    const review_start = try codemode.run(gpa, arena, coord.catalog(), review_lua, .{ .stop = &stop_flag });
+    const review_start = try start_verbs.run(gpa, arena, coord.catalog(), review_lua, .{
+        .stop = &stop_flag,
+    });
     errdefer std.debug.print("review start failed: {s}\n", .{review_start.text});
     try testing.expect(!review_start.failed);
     const review_id = std.mem.trim(u8, review_start.text, " \r\n\t");
 
     // 4. Orchestrator starts unscouted child with query_skip; receipt must include the reason.
-    const omitted_start = try codemode.run(
+    const omitted_start = try start_verbs.run(
         gpa,
         arena,
         coord.catalog(),

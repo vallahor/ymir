@@ -1937,7 +1937,14 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
         .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}",
     };
     fixture.fake.gate = gate.agent_gate();
+    const local_file = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, "local.json" },
+    );
+    defer testing.allocator.free(local_file);
+    try put(fixture, "local.json", "{\"policy_enabled\":\"on\"}");
     var options = fixture.options(fixture.root, null);
+    options.settings_files.local = local_file;
     options.settings_files.session = session_file;
     options.policy = gate.policy_sink();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
@@ -3078,7 +3085,8 @@ test "runner: a reload that changes a policy rule changes the next decision; a b
     const deny_of = struct {
         fn file(a: std.mem.Allocator, root: []const u8, folder: []const u8) ![]u8 {
             return a.print(
-                "{{\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/{s}/**\"}}]}}}}",
+                "{{\"policy_enabled\":\"on\",\"policy\":" ++
+                    "{{\"rules\":[{{\"deny\":\"file.write {s}/{s}/**\"}}]}}}}",
                 .{ root, folder },
             );
         }
@@ -4179,6 +4187,7 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     // The start took the mode from the environment (YMIR_SECURITY).
     gate.mode_override = .full;
     gate.policy.mode = .full;
+    try put(fixture, "local.json", "{\"policy_enabled\":\"on\"}");
     var options = fixture.options(fixture.root, null);
     options.settings_files = .{ .local = names[0], .session = names[1] };
     options.policy = gate.policy_sink();

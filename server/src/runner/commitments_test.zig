@@ -546,13 +546,8 @@ test "commitment verb: query from commitments and commitment_parts returns rows"
         \\commitment{id=c1.id, state='in_lane', run='yw_1', branch='ymir/yw_1'}
         \\commitment{id=c1.id, part='code', state='merged', commit='sha_code'}
         \\
-        \\local q1 = db{
-        \\  from='commitments',
-        \\  where={kind='fix', state_tag='in_lane'},
-        \\  select={
-        \\    'id', 'kind', 'source_tag', 'source_text', 'state_tag', 'run', 'branch', 'text',
-        \\  },
-        \\}
+        \\local q1 = db{from='commitments'}:where{kind='fix', state_tag='in_lane'}
+        \\  :select{'id', 'kind', 'source_tag', 'source_text', 'state_tag', 'run', 'branch', 'text'}
         \\assert(q1.count == 1)
         \\assert(q1.rows[1].id == 1)
         \\assert(q1.rows[1].kind == 'fix')
@@ -562,11 +557,8 @@ test "commitment verb: query from commitments and commitment_parts returns rows"
         \\assert(q1.rows[1].run == 'yw_1')
         \\assert(q1.rows[1].branch == 'ymir/yw_1')
         \\
-        \\local qp1 = db{
-        \\  from='commitment_parts',
-        \\  where={kind='code', state_tag='merged'},
-        \\  select={'commitment', 'kind', 'state_tag', 'commit'},
-        \\}
+        \\local qp1 = db{from='commitment_parts'}:where{kind='code', state_tag='merged'}
+        \\  :select{'commitment', 'kind', 'state_tag', 'commit'}
         \\assert(qp1.count == 1)
         \\assert(qp1.rows[1].commitment == 1)
         \\assert(qp1.rows[1].kind == 'code')
@@ -739,7 +731,7 @@ test "commitment verb: merged, verified or dropped commitment closes its linked 
 
     const out = try f.run(
         \\local function req(id)
-        \\  local q = db{from='requests', where={id=id}, select={'id', 'state', 'done_ref'}}
+        \\  local q = db{from='requests'}:where{id=id}:select{'id', 'state', 'done_ref'}
         \\  return q.rows[1]
         \\end
         \\local r1 = request{text='Fix the scroll'}
@@ -1040,13 +1032,12 @@ test "commitments S2: lane merge, open-part guard, requests view and queries wor
     // Verify queries: requests, backlog, commitments, commitment_parts all work cleanly together.
     const mid = try f.run(
         \\-- Default requests ordering puts open/in_lane rows ahead of done/rejected.
-        \\local reqs_def = db{from='requests', select={'id', 'state'}}
+        \\local reqs_def = db{from='requests'}:select{'id', 'state'}
         \\assert(reqs_def.count == 4, tostring(reqs_def.count))
         \\assert(reqs_def.rows[1].id == 3 and reqs_def.rows[1].state == 'in_lane')
         \\
-        \\local reqs = db{
-        \\  from='requests', select={'id', 'kind', 'state', 'done_ref'}, order='id',
-        \\}
+        \\local reqs = db{from='requests'}:order_by('id')
+        \\  :select{'id', 'kind', 'state', 'done_ref'}
         \\assert(reqs.count == 4, tostring(reqs.count))
         \\assert(reqs.rows[1].id == 1 and reqs.rows[1].state == 'done')
         \\assert(reqs.rows[1].done_ref == 'a_10')
@@ -1055,16 +1046,15 @@ test "commitments S2: lane merge, open-part guard, requests view and queries wor
         \\assert(reqs.rows[3].id == 3 and reqs.rows[3].state == 'in_lane')
         \\assert(reqs.rows[4].id == 4 and reqs.rows[4].state == 'rejected')
         \\
-        \\local bl = db{from='backlog', select={'id', 'kind', 'state'}, order='id'}
+        \\local bl = db{from='backlog'}:order_by('id'):select{'id', 'kind', 'state'}
         \\assert(bl.count == 5, tostring(bl.count))
         \\assert(bl.rows[5].kind == 'task' and bl.rows[5].state == 'open')
         \\
-        \\local cm = db{from='commitments', select={'id', 'state_tag'}}
+        \\local cm = db{from='commitments'}:select{'id', 'state_tag'}
         \\assert(cm.count == 1 and cm.rows[1].state_tag == 'open')
         \\
-        \\local cp = db{
-        \\  from='commitment_parts', select={'commitment', 'kind', 'state_tag'}, order='kind',
-        \\}
+        \\local cp = db{from='commitment_parts'}:order_by('kind')
+        \\  :select{'commitment', 'kind', 'state_tag'}
         \\assert(cp.count == 2)
         \\assert(cp.rows[1].kind == 'bench' and cp.rows[1].state_tag == 'open')
         \\assert(cp.rows[2].kind == 'code' and cp.rows[2].state_tag == 'merged')
@@ -1099,11 +1089,11 @@ test "commitments S2: lane merge, open-part guard, requests view and queries wor
 
     // Verify final query states across requests, commitments, and backlog.
     const fin = try f.run(
-        \\local r3 = db{from='requests', where={id=3}, select={'state', 'done_ref'}}.rows[1]
+        \\local r3 = db{from='requests'}:where{id=3}:select{'state', 'done_ref'}.rows[1]
         \\assert(r3.state == 'done' and r3.done_ref == 'sha_bench')
-        \\local c1 = db{from='commitments', where={id=1}, select={'state_tag', 'commit'}}.rows[1]
+        \\local c1 = db{from='commitments'}:where{id=1}:select{'state_tag', 'commit'}.rows[1]
         \\assert(c1.state_tag == 'merged' and c1.commit == 'sha_bench')
-        \\local bl_open = db{from='backlog', where={state='open'}, select={'kind'}}
+        \\local bl_open = db{from='backlog'}:where{state='open'}:select{'kind'}
         \\assert(bl_open.count == 1 and bl_open.rows[1].kind == 'task')
         \\return 'ok'
     );
@@ -1337,11 +1327,8 @@ test "commitments S3: green gate tag verifies ancestor merged commitments and cl
     const green_f = try arena.print("green/{s}", .{sha_f});
     _ = try test_git_ok(arena, repo_path, &.{ "tag", green_f, sha_f });
     const q_script = try arena.print(
-        \\local row = db{{
-        \\  from='commitments',
-        \\  where={{id={d}}},
-        \\  select={{'state_tag', 'commit', 'test'}},
-        \\}}.rows[1]
+        \\local row = db{{from='commitments'}}:where{{id={d}}}
+        \\  :select{{'state_tag', 'commit', 'test'}}.rows[1]
         \\assert(row.state_tag == 'verified', 'expected verified, got ' .. tostring(row.state_tag))
         \\assert(row.commit == '{s}')
         \\assert(row.test == '{s}')
@@ -1606,7 +1593,7 @@ test "commitments S4: file=PATH imports queue markdown once and skips duplicates
         \\local ok_kind, msg_kind = pcall(commitment, {file='simple.md', kind='nope'})
         \\assert(not ok_kind and msg_kind:find('invalid kind', 1, true) ~= nil, msg_kind)
         \\
-        \\local q = db{from='commitments', order='id'}
+        \\local q = db{from='commitments'}:order_by('id')
         \\assert(q.count == 7, 'expected 7 rows, got ' .. tostring(q.count))
         \\assert(q.rows[1].state_tag == 'owned', tostring(q.rows[1].state_tag))
         \\return 'ok'

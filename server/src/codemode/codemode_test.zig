@@ -9473,9 +9473,9 @@ test "codemode expect: http and namespaces honor expect/always and check keys" {
     try testing.expect(!http_res.is_error);
     try expect_has(http_res.text, "http-ok");
 
-    // D-03: subagent.*, agent.*, workflow.* honor expect="any" and always=true.
+    // D-03: agent.*, workflow.* honor expect="any" and always=true.
     const ns_res = try tree.run(
-        \\local e1 = subagent.code{task="x", expect="any", always=true}
+        \\local e1 = workflow.status{id="x", expect="any", always=true}
         \\assert(tostring(e1):find("unknown field expect", 1, true) == nil, tostring(e1))
         \\assert(tostring(e1):find("unknown field always", 1, true) == nil, tostring(e1))
         \\local e2 = agent.status{expect="any", always=true}

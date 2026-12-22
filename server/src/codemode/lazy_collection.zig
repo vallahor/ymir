@@ -675,9 +675,9 @@ pub const Store = struct {
         for (steps) |step| {
             const pushed_ok = switch (step.method) {
                 .where, .filter, .having => step.args.len >= 1 and
-                    try try_push_where_rich(self, ev, fields, step.args[0], true, false),
+                    try try_push_where_rich(self, ev, fields, step.args[0], true, false, false),
                 .reject => step.args.len >= 1 and
-                    try try_push_where_table(ev, fields, step.args[0], true),
+                    try try_push_where_table(ev, fields, step.args[0], true, false),
                 .where_any => step.args.len >= 1 and
                     try try_push_where_any(ev, fields, step.args[0]),
                 .select, .sort_by, .order_by, .pluck => true,
@@ -1476,6 +1476,7 @@ pub const Store = struct {
         var adapt: AdaptMode = if (sink == null) .raw_source else .rows_list;
         var pushed: usize = 0;
         var explicit_limit = source_spec.had_explicit_limit;
+        const is_db_src = source_spec.is_sql or source_spec.helper == .db;
 
         for (steps, 0..) |step, i| {
             const is_last = (i + 1 == steps.len) and (sink == null);
@@ -1483,15 +1484,14 @@ pub const Store = struct {
             switch (step.method) {
                 .where, .filter, .having => {
                     if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
-                        const is_db_src = source_spec.is_sql or source_spec.helper == .db;
-                        if (try try_push_where_rich(self, ev, fields, step.args[0], !is_db_src, !source_spec.is_grep and !is_db_src)) {
+                        if (try try_push_where_rich(self, ev, fields, step.args[0], !is_db_src, !source_spec.is_grep and !is_db_src, is_db_src)) {
                             ok = true;
                         }
                     }
                 },
                 .reject => {
                     if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
-                        if (try try_push_where_table(ev, fields, step.args[0], true)) {
+                        if (try try_push_where_table(ev, fields, step.args[0], true, is_db_src)) {
                             ok = true;
                         }
                     }
@@ -1513,7 +1513,7 @@ pub const Store = struct {
                 },
                 .select => {
                     if (!has_select and !has_agg and !source_spec.symbols_body and step.args.len >= 1) {
-                        if (try try_push_select(ev, fields, step.args)) {
+                        if (try try_push_select(ev, fields, step.args, is_db_src)) {
                             has_select = true;
                             ok = true;
                         }
@@ -1521,7 +1521,7 @@ pub const Store = struct {
                 },
                 .sort_by, .order_by => {
                     if (!has_limit and !has_agg and !has_select and step.args.len >= 1) {
-                        if (try try_push_sort(ev, fields, step.args)) {
+                        if (try try_push_sort(ev, fields, step.args, is_db_src)) {
                             ok = true;
                         }
                     }
@@ -1573,7 +1573,6 @@ pub const Store = struct {
                 },
                 .agg => {
                     if (!has_limit and !has_agg and step.args.len >= 1) {
-                        const is_db_src = source_spec.is_sql or source_spec.helper == .db;
                         if (try try_push_agg(ev, fields, step.args, is_db_src)) {
                             try value.raw_set_str(&ev.o, ev.arena, fields, "select", NIL);
                             has_agg = true;
@@ -1623,7 +1622,7 @@ pub const Store = struct {
                 switch (s.method) {
                     .count => {
                         const pred_ok = s.args.len == 0 or s.args[0].kind == .nil or
-                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false));
+                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false, is_db_src));
                         if (pred_ok and !has_limit and !has_agg) {
                             try value.raw_set_str(&ev.o, ev.arena, fields, "select", NIL);
                             const agg_t = try value.new_table(&ev.o, ev.arena, 1, .object);
@@ -1651,7 +1650,7 @@ pub const Store = struct {
                     },
                     .first, .any, .none => {
                         const pred_ok = s.args.len == 0 or s.args[0].kind == .nil or
-                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false));
+                            (!has_limit and !has_agg and try try_push_where_table(ev, fields, s.args[0], false, is_db_src));
                         if (pred_ok and !has_limit) {
                             try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(1));
                             adapt = switch (s.method) {
@@ -1685,7 +1684,6 @@ pub const Store = struct {
         }
 
         const has_lua_post = (pushed < steps.len) or (rem_sink != null);
-        const is_db_src = source_spec.is_sql or source_spec.helper == .db;
         if (!explicit_limit) {
             // The script reads every row; a value that is only printed needs the first ones.
             const reads_all = has_agg or has_lua_post or adapt == .pluck or !ev.lazy_shows;
@@ -2009,7 +2007,17 @@ fn merge_op_tables(ev: *Eval, dst: TableId, src: TableId) LuaFailure!void {
     }
 }
 
-fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?TableId {
+/// A dotted column names a relation field (`plan.title`), which only a `db{}` source has.
+fn is_pushable_column(col: []const u8, relations: bool) bool {
+    return col.len > 0 and (relations or std.mem.findScalar(u8, col, '.') == null);
+}
+
+fn normalize_where_clause(
+    ev: *Eval,
+    pred_v: Value,
+    negate: bool,
+    relations: bool,
+) LuaFailure!?TableId {
     if (pred_v.kind != .table) return null;
     const pred_t = pred_v.u.t;
     var clause_count: usize = 0;
@@ -2022,7 +2030,7 @@ fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?Ta
         k = e.k;
         if (e.k.kind != .string) return null;
         const col = value.as_str(&ev.o, e.k);
-        if (col.len == 0 or std.mem.findScalar(u8, col, '.') != null) return null;
+        if (!is_pushable_column(col, relations)) return null;
         if (std.mem.eql(u8, col, "any") or std.mem.eql(u8, col, "not")) return null;
         if (e.v.kind == .table and value.is_soft_error(&ev.o, e.v)) return null;
         if (negate) {
@@ -2139,8 +2147,14 @@ fn normalize_where_clause(ev: *Eval, pred_v: Value, negate: bool) LuaFailure!?Ta
     return norm_t;
 }
 
-fn try_push_where_table(ev: *Eval, fields: TableId, pred_v: Value, negate: bool) LuaFailure!bool {
-    const norm_t = try normalize_where_clause(ev, pred_v, negate) orelse return false;
+fn try_push_where_table(
+    ev: *Eval,
+    fields: TableId,
+    pred_v: Value,
+    negate: bool,
+    relations: bool,
+) LuaFailure!bool {
+    const norm_t = try normalize_where_clause(ev, pred_v, negate, relations) orelse return false;
 
     const existing_v = value.raw_get_str(&ev.o, fields, "where");
     const where_t: TableId = if (existing_v.kind == .table)
@@ -2193,6 +2207,7 @@ fn try_push_where_rich(
     pred_v: Value,
     allow_any: bool,
     allow_subquery: bool,
+    relations: bool,
 ) LuaFailure!bool {
     if (pred_v.kind != .table) return false;
     const pred_t = pred_v.u.t;
@@ -2227,7 +2242,7 @@ fn try_push_where_rich(
         }
     }
     if (!has_special) {
-        return try_push_where_table(ev, fields, pred_v, false);
+        return try_push_where_table(ev, fields, pred_v, false, relations);
     }
 
     // Split into plain clauses, `any`, `not_`/`none`, and lazy `one_of`/`not_in` subqueries.
@@ -2306,13 +2321,14 @@ fn try_push_where_rich(
 
     // Validate/push all pieces (if any piece fails, leave fields unchanged by working cleanly).
     if (plain_n > 0) {
-        if (!try try_push_where_table(ev, fields, value.table_value(plain_t), false)) return false;
+        const plain_v = value.table_value(plain_t);
+        if (!try try_push_where_table(ev, fields, plain_v, false, relations)) return false;
     }
     if (any_val.kind != .nil) {
         if (!try try_push_where_any(ev, fields, any_val)) return false;
     }
     if (not_val.kind != .nil) {
-        if (!try try_push_where_table(ev, fields, not_val, true)) return false;
+        if (!try try_push_where_table(ev, fields, not_val, true, relations)) return false;
     }
     for (subqs.items) |sq| {
         const rk_v = try value.str_copy(&ev.o, ev.arena, sq.rk);
@@ -2338,7 +2354,7 @@ fn try_push_where_any(ev: *Eval, fields: TableId, list_v: Value) LuaFailure!bool
     var i: i64 = 1;
     while (i <= n) : (i += 1) {
         const item = value.raw_get(&ev.o, list_v.u.t, value.int_value(i));
-        const norm = try normalize_where_clause(ev, item, false) orelse return false;
+        const norm = try normalize_where_clause(ev, item, false, false) orelse return false;
         try value.raw_set(&ev.o, ev.arena, any_arr, value.int_value(i), value.table_value(norm));
     }
 
@@ -2353,7 +2369,12 @@ fn try_push_where_any(ev: *Eval, fields: TableId, list_v: Value) LuaFailure!bool
     return true;
 }
 
-fn try_push_sort(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!bool {
+fn try_push_sort(
+    ev: *Eval,
+    fields: TableId,
+    args: []const Value,
+    relations: bool,
+) LuaFailure!bool {
     if (args.len == 0) return false;
     var default_desc = false;
     if (args.len >= 2 and args[1].kind != .nil) {
@@ -2377,7 +2398,7 @@ fn try_push_sort(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!boo
             const kv = value.raw_get(&ev.o, args[0].u.t, value.int_value(i));
             if (kv.kind != .string) return false;
             const raw = value.as_str(&ev.o, kv);
-            if (raw.len == 0 or std.mem.findScalar(u8, raw, '.') != null) return false;
+            if (!is_pushable_column(raw, relations)) return false;
             var desc = default_desc;
             var col = raw;
             if (raw.len > 1 and raw[0] == '-') {
@@ -2395,7 +2416,7 @@ fn try_push_sort(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!boo
     }
     if (args[0].kind != .string) return false;
     const raw = value.as_str(&ev.o, args[0]);
-    if (raw.len == 0 or std.mem.findScalar(u8, raw, '.') != null) return false;
+    if (!is_pushable_column(raw, relations)) return false;
     var desc = default_desc;
     var col = raw;
     if (raw.len > 1 and raw[0] == '-') {
@@ -2440,7 +2461,12 @@ fn try_push_pick_select_hint(ev: *Eval, fields: TableId, args: []const Value) Lu
     try value.raw_set_str(&ev.o, ev.arena, fields, "select", value.table_value(sel));
 }
 
-fn try_push_select(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!bool {
+fn try_push_select(
+    ev: *Eval,
+    fields: TableId,
+    args: []const Value,
+    relations: bool,
+) LuaFailure!bool {
     if (args.len == 0 or args[0].kind != .table) return false;
     const n = value.raw_len(&ev.o, args[0].u.t);
     if (n <= 0 or n > 32) return false;
@@ -2458,7 +2484,7 @@ fn try_push_select(ev: *Eval, fields: TableId, args: []const Value) LuaFailure!b
         const v = value.raw_get(&ev.o, args[0].u.t, value.int_value(i));
         if (v.kind != .string) return false;
         const s = value.as_str(&ev.o, v);
-        if (s.len == 0 or std.mem.findScalar(u8, s, '.') != null) return false;
+        if (!is_pushable_column(s, relations)) return false;
         try cols.append(ev.arena, v);
     }
     if (cols.items.len == 0) return false;
