@@ -309,6 +309,8 @@ fn section_kit(window: *Window) Element {
             .child(IconButton.action("comp_kit_pin", .oct_pin, IconButton.DEFAULT_SIDE)
                 .tooltip("Pin"))
             .child(IconButton.action("comp_kit_new", .square_pen, IconButton.DEFAULT_SIDE))
+            .child(IconButton.round("comp_kit_send", .arrow_up, IconButton.DEFAULT_SIDE).primary()
+                .tooltip("Send"))
             .child(Gap.w(16))
             .child(Label.small("FoldSummary:").text_color(.muted))
             .child(FoldSummary.new(.warning, 3))

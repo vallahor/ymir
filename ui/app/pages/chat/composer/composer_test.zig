@@ -3254,7 +3254,7 @@ test "file view find: Cmd+F opens Find in file, counts matches, and Esc closes" 
 
     try screen.t.write_text("line 5");
     try screen.settle();
-    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"1/11\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"1 of 11\"") != null);
 
     try screen.t.push(.{ .key = .{ .code = .escape, .action = .press } });
     try screen.settle();

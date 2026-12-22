@@ -143,7 +143,7 @@ fn count(ctx: *Context, matches: Matches, tag: []const u8) Error!void {
         .tag = tag,
         .semantic = .status,
         .role = .small,
-        .color = .muted,
+        .color = if (matches.total == 0) .danger else .muted,
         .wrap = .none,
     });
 }

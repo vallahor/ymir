@@ -224,7 +224,7 @@ const Footer = struct {
     attach_toggled: bool = false,
 };
 
-/// The look of the plain controls under the pointer, also when they are off.
+/// The look of the chips under the pointer.
 const HOVER: elements.Refine = .{ .bg = .hover, .text = .strong };
 
 /// The controls in one row that fills the footer: attach, model, the hint, access, mic, send.
@@ -236,8 +236,7 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     const submission = footer.submission;
     const row = div().flex_row().w_full().h_full().gap(if (pixels) .none else .sm).items_center();
     const attach_tip = if (footer.attach) "Add attachments" else "Attachments are unavailable";
-    const attach = glyph(.attach, .paperclip, d, attach_tip).text_color(.muted).hover(HOVER)
-        .hover_when_disabled().disabled(!footer.attach);
+    const attach = glyph(.attach, .paperclip, d, attach_tip).disabled(!footer.attach);
     _ = row.child(if (footer.attach) attach.on_click(cx.listener(toggle_attach)) else attach);
     if (footer.model.len != 0) {
         if (pixels) _ = row.child(gap(.attach_model, scale));
@@ -287,12 +286,9 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         .on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (footer.voice.state == .recording) {
         if (pixels) _ = row.child(gap(.access_mic, scale));
-        const cancel_btn = control(.voice_cancel, d, "Cancel dictation · Esc").justify_center()
-            .rounded(.pill).text_color(.muted).hover(HOVER)
+        _ = row.child(glyph(.voice_cancel, .close, d, "Cancel dictation · Esc")
             .accessible_label("Cancel dictation")
-            .on_click(cx.listener_with(pick, @backingInt(Action.mic_cancel)))
-            .child(elements.text("×").text_role(.small).whitespace_nowrap());
-        _ = row.child(cancel_btn);
+            .on_click(cx.listener_with(pick, @backingInt(Action.mic_cancel))));
     }
     if (pixels) _ = row.child(gap(.access_mic, scale));
     const mic_tip = switch (footer.voice.state) {
@@ -303,14 +299,10 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         .off => "Voice input is unavailable",
     };
     var mic_el = glyph(.mic, .mic, d, mic_tip)
-        .text_color(if (footer.voice.state == .recording) .danger else .muted)
-        .rounded(.pill).hover(HOVER).hover_when_disabled()
         .disabled(footer.voice.state == .off or footer.voice.state == .permission or
             footer.voice.state == .decoding)
         .on_click(cx.listener_with(pick, @backingInt(Action.mic)));
-    if (pixels and footer.voice.state == .recording) {
-        mic_el = mic_el.bg(.raised).border_1().border_color(.danger);
-    }
+    if (footer.voice.state == .recording) mic_el = mic_el.danger().selected(true);
     _ = row.child(mic_el);
     if (pixels) _ = row.child(gap(.mic_send, scale));
     const stop = submission == .stop;
@@ -323,10 +315,8 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     else
         submission.tip();
     const icon: Icon = if (stop) .square else if (submission == .queue) .clock else .arrow_up;
-    const fill: ColorToken = if (enabled) .text else if (pixels) .off else .border;
     const action: Action = if (stop) .stop else .send;
-    return row.child(glyph(if (stop) .stop else .send, icon, d, tip).bg(fill)
-        .text_color(.surface).disabled(!enabled)
+    return row.child(glyph(if (stop) .stop else .send, icon, d, tip).primary().disabled(!enabled)
         .on_click(cx.listener_with(pick, @backingInt(action))));
 }
 
@@ -348,8 +338,11 @@ fn control(which: Control, width: f32, tip: []const u8) Element {
 
 /// A round target with a centered glyph: attach, mic, send and stop.
 fn glyph(which: Control, icon: Icon, d: f32, tip: []const u8) Element {
-    return control(which, d, tip).accessible_label(tip).justify_center().rounded(.pill)
-        .child(elements.text(icon.glyph()).icon(icon).whitespace_nowrap());
+    const button = titan.components.IconButton.round(@tagName(which), icon, d)
+        .tag(@tagName(which)).accessible_label(tip).tooltip_with(tip, .{ .side = .above });
+    // In cells Tab goes on to the next pane.
+    const pixels = elements.active_window().context().metrics.unit == .pixel;
+    return if (pixels) button else button.no_tab_stop();
 }
 
 /// The model or the access chip. In pixels a text that does not fit is cut, and the tooltip

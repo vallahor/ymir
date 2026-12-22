@@ -964,47 +964,6 @@ pub const NavChooser = struct {
     }
 };
 
-const NAV_CHOOSER_WIDTH: f32 = 440;
-const NAV_CHOOSER_CELLS: f32 = 44;
-
-/// Draw the mention definition chooser popup (`Choose definition`).
-/// reference: src/gui/app_mention_nav.odin:63 (mention_nav_draw).
-pub fn draw_nav_chooser(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    nav: *NavChooser,
-) Error!NavOutcome {
-    if (!nav.open) return .none;
-    var tree = elements.open(ctx);
-    defer tree.close();
-    const width = ctx.metrics.px(NAV_CHOOSER_WIDTH, NAV_CHOOSER_CELLS);
-    var pop = try tree.begin(ctx, div().with_id(try ctx.make_id(src, .none)).flex_col()
-        .tag("mention_nav_pop")
-        .w(.{ .fixed = width }).p(.menu_hover_inset).gap(.menu_row_gap).bg(.surface).border(.thin)
-        .border_color(.border_focus).rounded(.card));
-    defer pop.end(ctx);
-    try pop.lower(ctx, elements.text(nav.heading()).text_role(.small).text_color(.muted)
-        .whitespace_nowrap());
-    var chosen: NavOutcome = .none;
-    for (nav.items(), 0..) |entry, i| {
-        const selected = i == nav.cursor;
-        var loc_buf: [256]u8 = undefined;
-        const loc = std.mem.print(&loc_buf, "{s}:{d}", .{ entry.path, entry.line }) catch
-            entry.path;
-        const row_id = try ctx.make_id(@src(), .{ .number = i });
-        const hit = try titan.element.interact(ctx, @src(), row_id, .{ .tab = null });
-        try pop.lower(ctx, div().with_id(row_id).flex_col().tag("mention_nav_row").w(.grow)
-            .px(.sm).py(.xs).bg(if (selected) .selection else if (hit.hovered) .hover else .none)
-            .rounded(.round).semantic(.button).accessible_label(entry.name)
-            .child(elements.text(entry.name).text_role(.ui).text_color(.strong)
-                .whitespace_nowrap())
-            .child(elements.text(loc).text_role(.small).text_color(.muted)
-            .whitespace_nowrap()));
-        if (hit.clicked) chosen = nav.jump(entry);
-    }
-    return chosen;
-}
-
 // reference: src/gui/app_mention_nav.odin:41
 test "mention nav: single ready jumps, multiple chooses with End/Down, missing refuses line zero" {
     var nav: NavChooser = .{};
@@ -1044,37 +1003,4 @@ test "mention nav: single ready jumps, multiple chooses with End/Down, missing r
     try testing.expectEqual(NavOutcome.not_found, nav.apply_result(.ready, &.{}));
     const zero_line = [_]NavEntry{.{ .name = "gone", .path = "deleted.lua", .line = 0 }};
     try testing.expectEqual(NavOutcome.unavailable, nav.apply_result(.ready, &zero_line));
-}
-
-test "mention nav: chooser width scales with ui scale and cell units" {
-    const gpa = testing.allocator;
-    const Screen = struct {
-        nav: NavChooser = .{},
-
-        pub fn run(screen: *@This(), ctx: *Context) Error!void {
-            _ = try draw_nav_chooser(ctx, @src(), &screen.nav);
-        }
-    };
-    const cases = [_]struct { frame: titan.metrics.Metrics, expected: f32 }{
-        .{ .frame = .pixels(.{ .width = 1200, .height = 600 }, 1), .expected = 440 },
-        .{ .frame = .pixels(.{ .width = 2400, .height = 1200 }, 2), .expected = 880 },
-        .{ .frame = .cells(80, 24), .expected = 44 },
-    };
-    const entries = [_]NavEntry{
-        .{ .name = "first_target", .path = "nav.lua", .line = 2 },
-        .{ .name = "second_target", .path = "nav.lua", .line = 4 },
-    };
-    for (cases) |case| {
-        const ctx = try Context.create(gpa, .{});
-        defer ctx.destroy(gpa);
-        var ui: titan.testing.Testing = .init(gpa, case.frame);
-        defer ui.deinit();
-        var screen: Screen = .{};
-        screen.nav.begin();
-        _ = screen.nav.apply_result(.ready, &entries);
-        _ = try ui.settle(ctx, &screen);
-        const id = ctx.find_tag("mention_nav_pop") orelse return error.TestUnexpectedResult;
-        const box = ctx.box_of(id) orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(case.expected, box.width);
-    }
 }
