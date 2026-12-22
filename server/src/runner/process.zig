@@ -3358,7 +3358,8 @@ fn is_subscription(id: []const u8) bool {
 
 /// The provider runs on a subscription or OAuth login, not on an API key.
 fn is_login(entries: []const plugin.Registry.Entry, id: []const u8) bool {
-    if (is_subscription(id) or @import("claude.zig").is_backend_provider(id)) return true;
+    // An agent program (Claude Code, Antigravity, Codex) has its own login.
+    if (is_subscription(id) or backend_products.parse_id(id) != null) return true;
     const provider = plugin_provider_of(entries, id) orelse return false;
     return provider.credential_strategy != null;
 }

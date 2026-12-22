@@ -471,17 +471,29 @@ fn nested_effect(arena: Allocator, name: []const u8, depth: u32) Effect {
 const Resolved = union(enum) { id: []const u8, refused: []const u8 };
 
 /// One model id that more than one provider offers: the provider of the calling session, else the
-/// only one with a login; null when the user must select.
+/// only one with a login; null when the user must select. A login that ymir itself uses counts
+/// before an agent program: Claude Code offers the models of the same subscription.
 fn same_model(same: []const agent_module.Model, current: []const u8) ?agent_module.Model {
     const provider = current[0 .. std.mem.findScalar(u8, current, '/') orelse 0];
     for (same) |model| if (std.mem.eql(u8, model.provider, provider)) return model;
-    var login: ?agent_module.Model = null;
-    for (same) |model| {
-        if (!model.login) continue;
-        if (login != null) return null;
-        login = model;
+    for ([_]bool{ false, true }) |program| {
+        var login: ?agent_module.Model = null;
+        for (same) |model| {
+            if (!model.login or is_agent_program(model.provider) != program) continue;
+            if (login != null) return null;
+            login = model;
+        }
+        if (login) |model| return model;
     }
-    return login;
+    return null;
+}
+
+fn is_agent_program(provider: []const u8) bool {
+    const backend = std.meta.stringToEnum(agent_module.Backend, provider) orelse return false;
+    return switch (backend) {
+        .@"claude-code", .antigravity, .codex => true,
+        .ymir, .fake => false,
+    };
 }
 
 /// A full id (`provider/model`), or a short name that fits exactly one available model.
@@ -653,13 +665,17 @@ fn shares_word(id: []const u8, text: []const u8) bool {
 const testing = std.testing;
 
 const TEST_MODELS = [_]agent_module.Model{
-    .{ .provider = "claude-subscription", .id = "claude-opus-5-6" },
+    .{ .provider = "claude-code", .id = "claude-opus-5-6", .login = true },
+    .{ .provider = "claude-subscription", .id = "claude-opus-5-6", .login = true },
+    .{ .provider = "anthropic", .id = "claude-opus-5-6" },
     .{ .provider = "claude-subscription", .id = "claude-opus-4-5-20251101" },
     .{ .provider = "claude-subscription", .id = "claude-fable-5-2" },
     .{ .provider = "antigravity", .id = "gemini-4-neon", .login = true },
     .{ .provider = "gemini", .id = "gemini-4-neon" },
     .{ .provider = "openai", .id = "gpt-6.2" },
     .{ .provider = "gateway", .id = "gpt-6.2" },
+    .{ .provider = "kimi", .id = "team-one", .login = true },
+    .{ .provider = "openai-codex", .id = "team-one", .login = true },
 };
 
 test "workflow contract: a short model name resolves to one model or lists the candidates" {
@@ -674,13 +690,23 @@ test "workflow contract: a short model name resolves to one model or lists the c
     };
     const cases = [_]Case{
         .{ .text = "opus 5.6", .id = "claude-subscription/claude-opus-5-6" },
+        .{
+            .text = "opus 5.6",
+            .current = "antigravity/gemini-4-neon",
+            .id = "claude-subscription/claude-opus-5-6",
+        },
+        .{ .text = "opus 5.6", .current = "claude-code/x", .id = "claude-code/claude-opus-5-6" },
+        .{ .text = "opus 5.6", .current = "anthropic/x", .id = "anthropic/claude-opus-5-6" },
+        .{ .text = "team one", .why = "has more than one provider: kimi/team-one, " ++
+            "openai-codex/team-one; ask the user which provider to use, then give that full id" },
         .{ .text = "Opus-5.6", .id = "claude-subscription/claude-opus-5-6" },
         .{ .text = "opus 4.5", .id = "claude-subscription/claude-opus-4-5-20251101" },
         .{ .text = "antigravity neon", .id = "antigravity/gemini-4-neon" },
         .{ .text = "antigravity/gemini-4-neon", .id = "antigravity/gemini-4-neon" },
         .{ .text = "other/model", .id = "other/model" },
         .{ .text = "opus 5", .why = "matches no available model; give one full id: " ++
-            "claude-subscription/claude-opus-5-6, claude-subscription/claude-opus-4-5-20251101" },
+            "claude-code/claude-opus-5-6, claude-subscription/claude-opus-5-6, " ++
+            "anthropic/claude-opus-5-6, claude-subscription/claude-opus-4-5-20251101" },
         .{ .text = "gemini 4 neon", .id = "antigravity/gemini-4-neon" },
         .{ .text = "gemini 4 neon", .current = "gemini/x", .id = "gemini/gemini-4-neon" },
         .{ .text = "gpt 6.2", .current = "gateway/x", .id = "gateway/gpt-6.2" },
@@ -688,7 +714,8 @@ test "workflow contract: a short model name resolves to one model or lists the c
             "openai/gpt-6.2, gateway/gpt-6.2; ask the user which provider to use, then give " ++
             "that full id" },
         .{ .text = "claude", .why = "matches more than one model; give one full id: " ++
-            "claude-subscription/claude-opus-5-6, claude-subscription/claude-opus-4-5-20251101, " ++
+            "claude-code/claude-opus-5-6, claude-subscription/claude-opus-5-6, " ++
+            "anthropic/claude-opus-5-6, claude-subscription/claude-opus-4-5-20251101, " ++
             "claude-subscription/claude-fable-5-2" },
         .{ .text = "antigravity/none", .why = "matches no available model; give one full id: " ++
             "antigravity/gemini-4-neon" },
