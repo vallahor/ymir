@@ -94,7 +94,8 @@ const SLOWEST_COUNT: usize = 10;
 const SKIP_MAX_AGE_DAYS: i64 = 14;
 const SKIP_LINES_MAX: u32 = 4096;
 const LEAK_MARKER = "error(SafeAllocator): leaked";
-const TAIL_LINES = 8;
+/// A failed `expect-layout` names each fault in one line.
+const TAIL_LINES = 160;
 const TAIL_BYTES_MAX = 400;
 const POLL_MS = 20;
 const WAIT_STEP_MS = 10;
@@ -1921,7 +1922,7 @@ fn real_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
 const FILES_HOST = [_][]const u8{
     "files_tree",          "themes_diff",          "files_chip",             "files_inset",        "files_view",           "wave1_files_btns",
     "md_mermaid",          "mention_paths",        "mention_chips",          "uxa_work_files",     "uxa_work_files_arrow", "uxa_work_files_esc",
-    "uxa_work_files_long", "uxa_work_files_image", "uxa_work_files_md_find", "uxa_work_tab_label",
+    "uxa_work_files_long", "uxa_work_files_image", "uxa_work_files_md_find", "uxa_work_tab_label", "uxa_lint_files",       "uxa_lint_files_markdown",
 };
 
 fn needs_files_host(name: []const u8) bool {

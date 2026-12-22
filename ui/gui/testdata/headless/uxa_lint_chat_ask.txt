@@ -1,0 +1,8 @@
+# Layout lint of a chat with an ask of two questions.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"extension_ui_request","id":"q1","method":"select","options":[],"title":"ymir.ask_user {\"questions\":[{\"question\":\"Which database?\",\"header\":\"Database\",\"options\":[{\"label\":\"Postgres\"},{\"label\":\"SQLite\"}],\"multi\":false,\"allow_other\":true},{\"question\":\"Second?\",\"header\":\"Two\",\"options\":[{\"label\":\"Aa\"},{\"label\":\"Bb\"}],\"multi\":false,\"allow_other\":true}]}"}
+wait "Postgres"
+expect-layout sizes
+quit

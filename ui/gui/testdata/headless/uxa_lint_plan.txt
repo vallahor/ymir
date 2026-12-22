@@ -1,0 +1,9 @@
+# Layout lint of the Plan page.
+size 1400 900
+wait "Supervise the stats" 5000
+click "<Plus>"
+wait "=Plan"
+click "=Plan"
+wait "P2 · Current plan B"
+expect-layout sizes
+quit

@@ -1,0 +1,9 @@
+# Layout lint of the usage popover.
+size 1400 900
+wait "Send a prompt to start"
+usage-host 1795435201000 "[\"x-ymir/usage\"]"
+usage-reply usage_data/usage_1.json
+click "=90%"
+wait "=Weekly limit"
+expect-layout
+quit

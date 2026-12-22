@@ -95,6 +95,7 @@ const USES = [_]Uses{
         "wave2_menus",              "wave3_end_shortcuts",     "tooltip",                    "a11y_keys_menus",
         "audit_menu_inset",         "uxa_shell_menus",         "uxa_shell_palette",          "uxa_shell_end_title",
         "uxa_shell_switcher_focus", "uxa_shell_switcher_jump", "uxa_shell_switcher_columns", "uxa_shell_switcher_clip",
+        "uxa_lint_sidebar",         "uxa_lint_sidebar_menu",   "uxa_lint_palette",           "uxa_lint_switcher",
     } },
     .{ .builder = .btw, .scripts = &.{
         "btw", "oracle", "tabs_follow", "queue_images_btw", "queue_images_sessions",
@@ -122,9 +123,10 @@ const USES = [_]Uses{
     .{ .builder = .themes_diff, .scripts = &.{"themes_diff"} },
     .{ .builder = .themes_matrix, .scripts = &.{"themes_matrix"} },
     .{ .builder = .files_tree, .scripts = &.{
-        "files_chip",           "files_inset",            "files_tree",         "files_view",
-        "uxa_work_files",       "uxa_work_files_arrow",   "uxa_work_files_esc", "uxa_work_files_long",
-        "uxa_work_files_image", "uxa_work_files_md_find", "uxa_work_tab_label", "wave1_files_btns",
+        "files_chip",           "files_inset",             "files_tree",         "files_view",
+        "uxa_work_files",       "uxa_work_files_arrow",    "uxa_work_files_esc", "uxa_work_files_long",
+        "uxa_work_files_image", "uxa_work_files_md_find",  "uxa_work_tab_label", "wave1_files_btns",
+        "uxa_lint_files",       "uxa_lint_files_markdown",
     } },
     .{ .builder = .ymir_subagents, .scripts = &.{"ymir_subagents"} },
     .{ .builder = .subagent_link, .scripts = &.{
@@ -161,6 +163,7 @@ const USES = [_]Uses{
     .{ .builder = .subagent_plan_suite, .scripts = &.{
         "subagent_plan_task_page", "subagent_own_plan_button", "subagent_detail",
         "subagent_missing_cards",  "uxa_work_plan",            "uxa_work_plan_twice",
+        "uxa_lint_plan",
     } },
     .{ .builder = .subagent_workflow_activity, .scripts = &.{"subagent_workflow_activity"} },
     .{ .builder = .workflow_opening_block, .scripts = &.{"workflow_opening_block"} },

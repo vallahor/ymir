@@ -1,0 +1,7 @@
+# Layout lint of the profiler lanes.
+size 1400 900
+wait "Send a prompt to start"
+profile-reply uxa_work_profiler.json
+wait "=Profiler"
+expect-layout sizes
+quit
