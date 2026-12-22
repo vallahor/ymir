@@ -32,6 +32,7 @@ open: bool = false,
 picked: ?u32 = null,
 removed: ?u32 = null,
 popover_state: ?PopoverList.State = null,
+list_retries: u32 = 0,
 query_bytes: [64]u8 = undefined,
 query_len: u32 = 0,
 name_bytes: [64]u8 = undefined,
@@ -203,4 +204,5 @@ fn choices(story: *KitStory, ctx: *Context) Error!void {
     );
     if (result.picked) |index| story.picked = index;
     if (result.action) |action| story.removed = action.item;
+    if (result.retry) story.list_retries += 1;
 }

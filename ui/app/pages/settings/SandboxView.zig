@@ -1762,6 +1762,7 @@ pub fn draw(
             .description(self.policy_log_error_buf[0..self.policy_log_error_len])
             .variant(.compact)
             .tag("access_policy_log_error")
+            .action_tag("access_policy_log_retry")
             .show(ctx, @src());
         if (retry and edit == null) edit = .refresh_policy_log;
     } else if (has_session and self.policy_log_loaded and self.policy_log_len == 0) {

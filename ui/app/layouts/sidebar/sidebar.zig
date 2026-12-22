@@ -478,6 +478,8 @@ pub const RenameState = struct {
     name: kit.TextField.TextBuffer = .{ .bytes = &.{} },
     original: [app_file.TITLE_BYTES_MAX]u8 = undefined,
     original_len: u32 = 0,
+    /// The field is in this frame: it holds the typed keys, not the composer.
+    drawn: bool = false,
 
     pub fn active_for(self: *const RenameState, session_id: []const u8) bool {
         const t = self.target orelse return false;
@@ -504,6 +506,10 @@ pub const RenameState = struct {
     /// The user changed the text that the field opened with.
     pub fn edited(self: *const RenameState) bool {
         return !std.mem.eql(u8, self.text(), self.original[0..self.original_len]);
+    }
+    pub fn take_drawn(self: *RenameState) bool {
+        defer self.drawn = false;
+        return self.drawn;
     }
 };
 
@@ -3730,7 +3736,7 @@ fn side_rename_field(
         .label = "Session name",
         .role = .medium,
     })) {
-        .editing => {},
+        .editing => rename.drawn = true,
         .commit => {
             // A press elsewhere with no change must not fix an automatic title, also when that
             // title changed while the field was open.

@@ -956,6 +956,8 @@ pub const View = struct {
     /// Continuous horizontal scroll offset in logical pixels for `.pixel` mode.
     shift_px: f32 = 0,
     shift_column_px: f32 = 0,
+    /// The row that the pointer gave the sideways wheel to; null: the cursor's row.
+    wheel_row: ?u32 = null,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
     /// The x of the pointer in a held sideways bar thumb, from the thumb's left edge.
@@ -1651,6 +1653,7 @@ pub const View = struct {
         view.web_len = 0;
         view.source_len = 0;
         view.shift = 0;
+        view.wheel_row = null;
         view.shift_px = 0;
         view.shift_remainder = 0;
         view.goto_pending = null;
@@ -1694,6 +1697,7 @@ pub const View = struct {
         for (sets) |set| shift_set(set, added);
         view.turn_folds_open = .empty;
         if (view.cursor) |row| view.cursor = row + added;
+        if (view.wheel_row) |row| view.wheel_row = row + added;
         if (view.retry_row) |row| view.retry_row = row + added;
         if (view.fork_request) |*req| req.row += added;
         if (view.unseen_at) |at| view.unseen_at = at + added;
@@ -2397,6 +2401,7 @@ pub const View = struct {
         if (count == 0) {
             view.cursor = null;
             view.shift = 0;
+            view.wheel_row = null;
             view.shift_px = 0;
             view.shift_remainder = 0;
             return;
@@ -2482,6 +2487,7 @@ pub const View = struct {
             view.shift = 0;
             view.shift_px = 0;
             view.shift_remainder = 0;
+            view.wheel_row = null;
             view.cursor_pointed = false;
         }
     }
@@ -2525,11 +2531,30 @@ pub const View = struct {
             view.shift_remainder = 0;
         }
         view.cursor = row;
+        view.wheel_row = null;
     }
-    /// A line that moves sideways with `shift`: a code, output, diff or script line of the
-    /// cursor's row.
+    /// The row that `shift` moves: the one under the last sideways wheel, or the cursor's.
+    fn shift_row(view: *const View) ?u32 {
+        return view.wheel_row orelse view.cursor;
+    }
+
+    /// Gives the sideways wheel to `row`; another row starts at the left again.
+    fn wheel_to(view: *View, row: u32) void {
+        if (view.shift_row() != row) {
+            view.shift = 0;
+            view.shift_px = 0;
+            view.shift_remainder = 0;
+        }
+        view.wheel_row = row;
+    }
+
+    /// A line of `shift_row` that moves sideways with `shift`.
     fn shifted(view: *const View, line: Line) bool {
-        if (view.cursor != line.row) return false;
+        return view.shift_row() == line.row and shiftable(line);
+    }
+
+    /// A code, output, diff or script line: it does not wrap.
+    fn shiftable(line: Line) bool {
         return switch (line.kind) {
             .code,
             .diff_add,
@@ -6732,6 +6757,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .cell => @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width,
         .pixel => titan.scroll.snap_pixel(view.shift_px, ctx.metrics.density),
     };
+    const mono_column = ctx.text_size(.mono, " ").width;
+    var wide_line = false;
+    var wheel_row: ?u32 = null;
     view.fold_target_count = 0;
     const selecting_or_mouse = view.selection.anchor != null or ctx.pointer_down or blk: {
         for (ctx.events.items) |ev| {
@@ -7271,6 +7299,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
             } else false;
+            if (!cells and View.shiftable(line)) {
+                const lead = lead_width(ctx, line, row);
+                const bytes: f32 = @floatFromInt(clip(view_part_of(view, line, row)).len);
+                wide_line = wide_line or lead + bytes * mono_column > width;
+                if (sideways != 0) if (ctx.target_of(row_id)) |target| {
+                    if (ctx.hovered(target)) wheel_row = line.row;
+                };
+            }
             try draw_line(
                 view,
                 gpa,
@@ -7392,7 +7428,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             ctx.refresh(@src());
         }
     }
-    if (sideways != 0) view.wheel_sideways(ctx, sideways);
+    if (sideways != 0) {
+        if (wheel_row) |row| view.wheel_to(row);
+        view.wheel_sideways(ctx, sideways);
+    }
+    // The sideways wheel shows the rest of a line that is wider than the list.
+    if (wide_line) ctx.record_scroll(.{
+        .id = window.id,
+        .wheel_id = .none,
+        .can_left = view.shift_px > 0,
+        .can_right = true,
+    });
     // A drag held past an edge scrolls on with no new motion, until the list ends.
     const edge = view.selection.edge;
     if ((edge < 0 and window.first > 0) or (edge > 0 and window.end < count)) {
@@ -10899,31 +10945,51 @@ fn draw_line(
                         ctx.refresh(@src());
                     }
                 } else if (subject.len > 0) {
-                    // A file chip keeps its size: a spacer takes the room after it.
-                    const grow = marks_right and !file;
+                    // A subject before the right marks cuts with "…" to its room. A file chip
+                    // keeps its size in that room.
+                    const grow = marks_right;
                     const subject_id = try ctx.make_id(@src(), .none);
                     const subject_role: titan.metrics.TextRole = if (file or verb == .ls or
                         verb == .ask_user or ymir_sum.subject.len > 0) .ui else .mono;
-                    // A subject before the right marks cuts with "…" to its room.
                     var fit_text: [LINE_BYTES_MAX]u8 = undefined;
                     const pad: f32 = if (ctx.metrics.unit == .pixel)
                         @floatFromInt(ctx.metrics.space(.sm))
                     else
                         0;
+                    const icon_room: f32 = if (file)
+                        titan.command.Icon.side(.file, &ctx.metrics) +
+                            ctx.metrics.gap(.file_icon_gap)
+                    else
+                        0;
                     const shown = if (grow)
-                        fit_room(ctx, subject_id, 2 * pad, subject_role, clip(subject), &fit_text)
+                        fit_room(
+                            ctx,
+                            subject_id,
+                            2 * pad + icon_room,
+                            subject_role,
+                            clip(subject),
+                            &fit_text,
+                        )
                     else
                         clip(subject);
-                    var subject_row = div().with_id(subject_id).w(if (grow) .grow else .fit)
+                    var subject_row = div().w(if (grow and !file) .grow else .fit)
                         .items_center().px(pad_x).gap(if (file) .file_icon_gap else .none)
                         .bg(if (file and ctx.metrics.unit == .cell) .raised else .none)
                         .rounded(.round)
                         .child(if (file) file_icon_of(subject) else .none)
                         .child(elements.text(shown).text_role(subject_role).whitespace_nowrap());
+                    if (grow and file) {
+                        subject_row = div().w(.grow).items_center().child(subject_row);
+                    }
+                    subject_row = subject_row.with_id(subject_id);
                     if (grow) subject_row = subject_row.overflow_x_hidden();
                     try tree.lower(ctx, subject_row);
+                    if (shown.len != clip(subject).len) {
+                        try titan.Tooltip.new(subject_id).text(clip(subject)).side(.above)
+                            .show(ctx);
+                    }
                 }
-                if (marks_right and (subject.len == 0 or file)) {
+                if (marks_right and subject.len == 0) {
                     try tree.lower(ctx, div().w(.grow).h(.grow));
                 }
                 if (exit_shown) {

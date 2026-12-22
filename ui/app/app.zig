@@ -7037,11 +7037,12 @@ pub const App = struct {
             app.mention.start
         else
             null;
+        const renaming = app.side.rename.take_drawn();
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
-            .focused = app.focus == .composer and !app.dialog_open() and
+            .focused = app.focus == .composer and !app.dialog_open() and !renaming and
                 !app.view.find.shown and !app.diff.body.comment_open and
                 !app.files.body.comment_open and
                 (popup == .none or (above and popup != .palette) or

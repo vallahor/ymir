@@ -151,6 +151,38 @@ test "titan kit story: the popover list shows its loading, failed and empty stat
         }
     }
 }
+test "titan kit story: the popover list keeps the focus when its content changes" {
+    for (modes) |frame_metrics| {
+        var h: Harness = try .init(gpa, .{ .metrics = frame_metrics, .reduce_motion = true });
+        defer h.deinit();
+        var story: KitStory = .{ .popover_state = .{ .loading = "Loading sessions" } };
+        _ = try h.settle(&story);
+        try click(&h, &story, "opener");
+        // The items come after the list opened: the cursor starts on the checked row.
+        story.popover_state = null;
+        _ = try h.settle(&story);
+        _ = try h.key(&story, .down, .{});
+        _ = try h.key(&story, .enter, .{});
+        try expectEqual(5, story.picked);
+        try expectEqual(try id_of(&h, "opener"), h.ctx.focus);
+
+        // The items go away, then the read fails: Retry is one Tab stop and reports its press.
+        try click(&h, &story, "opener");
+        story.popover_state = .{ .empty = "No sessions here" };
+        _ = try h.settle(&story);
+        story.popover_state = .{ .failed = "Cannot load" };
+        _ = try h.settle(&story);
+        _ = try h.key(&story, .enter, .{});
+        try expectEqual(1, story.list_retries);
+        try expect(story.open);
+        // The pressed Retry button is gone while the list loads again.
+        story.popover_state = .{ .loading = "Loading sessions" };
+        _ = try h.settle(&story);
+        _ = try h.key(&story, .escape, .{});
+        try expect(!story.open);
+        try expectEqual(try id_of(&h, "opener"), h.ctx.focus);
+    }
+}
 
 test "titan kit story: the find bar counts a match for text and Enter of one frame" {
     for (modes) |frame_metrics| {
