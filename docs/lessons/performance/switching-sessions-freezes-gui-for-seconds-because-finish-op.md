@@ -20,4 +20,4 @@ Serve session/read and settings/read (or include persisted model/settings/stats 
 
 - `server/src/host/host.zig`
 - `server/src/host/work.zig`
-- `ui/app/link.zig`
+- `ui/app/services/link.zig`

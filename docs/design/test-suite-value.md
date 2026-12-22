@@ -99,7 +99,7 @@ profiler attribution. Scripts in conformance/headless have no per-case clocks in
 |---:|---:|---|---|
 | 1 | 124.33 | `ui/gui/tab_paint_test.zig:1022` — composer paint: a narrower window rewraps the text with a cite chip in the first frame | 2 densities × 3 entry paths × 5 widths: 30 offscreen renderer starts, first-frame pixels |
 | 2 | 61.62 | `server/src/harness/harness_test.zig:3143` — harness: a missing read shows the path relative in each read mode | missing-path candidate search in each read mode escaped fixture checkout (TS fixed) |
-| 3 | 20.57 | `ui/app/timeline_view_test.zig:80` — timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draws the rows in view | load and lay out 20,000 rows, test changed/visible rows across frames |
+| 3 | 20.57 | `ui/app/pages/chat/timeline/timeline_view_test.zig:80` — timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draws the rows in view | load and lay out 20,000 rows, test changed/visible rows across frames |
 | 4 | 19.13 | `server/src/providers/golden.zig:410` — providers golden 3: a split at every offset and CRLF lines give the same events | replay stream at every split and CRLF variant |
 | 5 | 14.67 | `ui/gui/tab_paint_test.zig:385` — palette paint: search opens under the tabs and close and session rows receive input | open offscreen palette, settle frames, feed clicks and inspect paint |
 | 6 | 14.54 | `ui/gui/tab_paint_test.zig:588` — tab paint: a theme with tab_outline draws a notebook outline of one physical pixel | render notebook outline at physical pixel scale |
@@ -107,7 +107,7 @@ profiler attribution. Scripts in conformance/headless have no per-case clocks in
 | 8 | 11.21 | `server/src/agent/tree_print.zig:493` — tree print: a git of the print that runs past the git run time limit gives the same print | deliberately slow git child reaches real deadline |
 | 9 | 10.98 | `server/src/runner/session_catalog.zig:4797` — spec tests: a tests{} and a bash call on another thread race the start 200 times | 200 two-thread races between tool starts |
 | 10 | 10.83 | `server/src/workers/pin.zig:345` — workers pin: on another volume the pin is a copy (RAM disk) | mount/test cross-volume pin on a RAM disk |
-| 11 | 10.00 | `ui/app/link_test.zig:604` — worker objective: session/read display title wins over the session name and plan step | fake host socket, client connect/accept/read, session title update |
+| 11 | 10.00 | `ui/app/services/link_test.zig:604` — worker objective: session/read display title wins over the session name and plan step | fake host socket, client connect/accept/read, session title update |
 | 12 | 9.04 | `server/src/harness/harness_test.zig:3220` — harness: path guesses do not replace a piece path or name a refused candidate | missing/refused candidate path search (fixture boundary) |
 | 13 | 8.78 | `ui/gui/tab_paint_test.zig:668` — tab paint: Main and a wire worker select, hover, pin and close | offscreen frames for selection, hover, pin and close |
 | 14 | 8.44 | `server/src/runner/codemode_text_golden_test.zig:675` — codemode check E27-E29: unanswered LSP files do not pass the check | start fake LSPs that exit early/late and report missing answers |

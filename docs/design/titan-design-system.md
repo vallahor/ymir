@@ -8,7 +8,7 @@ Date: 2026-12-18 · Scope: WP4 design specification for `ui/ymui/titan/` (L3 des
 - **Project prompt & decisions:** `.ymir/local/prompts/titan-prompt.md` (§1, §2, §2b, §2c, §4.1–4.4, §7.1) and `docs/design/levi.md` (§1.2–1.4, §2.2, §3.1–3.4, §5.3–5.4).
 - **Legacy `ui/ymui/` core:** `ui/ymui/style.zig:1-165`, `ui/ymui/themes.zig:1-280`, `ui/ymui/themes/aurora.zig:1-45` (`licenses/aurora-LICENSE`), `ui/ymui/metrics.zig:1-130,250-410`, `ui/ymui/command.zig:25-65,148-195`, `ui/ymui/context.zig:74-78,430-436,513,886,1013-1017,1472-1479,1700-1704,1923`, `ui/ymui/state.zig:1-192`, `ui/ymui/id.zig:1-57`, `ui/ymui/elements.zig:825-860,1590,2611-2655`, `ui/ymui/animation.zig:108-190`.
 - **Legacy `ui/ymui/kit/` widgets:** `ui/ymui/kit/button.zig:1-130,180-281`, `ui/ymui/kit/side_row.zig:1-89`, `ui/ymui/kit/settings_row.zig:1-110,150`, `ui/ymui/kit/fold_entry.zig:1-17`, `ui/ymui/kit/text_field.zig:1-65,925,1015,1181`, `ui/ymui/kit/select.zig:1-70,459`, `ui/ymui/kit/dialog.zig:40-75,229,317,459,611`, `ui/ymui/kit/clipboard.zig:1-25,156`.
-- **Screen coupling in `ui/app/`:** `ui/app/app.zig:13-55`, `ui/app/sidebar.zig:14-44,196-220,2077,2367-2379,2537-2558,2701,2799-2823,2905-3097`, `ui/app/composer.zig:10-25`, `ui/app/SettingsPages.zig:13-14,1138`, `ui/app/UsagePage.zig` (52 direct `ymui.`/`metrics.` references; 146 files in `ui/app/` import `"ymui"` directly).
+- **Screen coupling in `ui/app/`:** `ui/app/app.zig:13-55`, `ui/app/layouts/sidebar/sidebar.zig:14-44,196-220,2077,2367-2379,2537-2558,2701,2799-2823,2905-3097`, `ui/app/pages/chat/composer/composer.zig:10-25`, `ui/app/pages/settings/SettingsPages.zig:13-14,1138`, `ui/app/pages/usage/UsagePage.zig` (52 direct `ymui.`/`metrics.` references; 146 files in `ui/app/` import `"ymui"` directly).
 
 ### Primary External Architectural References (Behavior Only)
 - **Rune** (`f993510d`):
@@ -92,14 +92,14 @@ An audit of `ui/ymui/`, `ui/ymui/kit/`, and `ui/app/` confirms all six hypothese
    - Because `Metrics.pixels()` (`ui/ymui/metrics.zig:277-314`) and `Metrics.cells()` (`metrics.zig:250-274`) live completely outside `Theme`, switching themes can only repaint colors — it can never change corner language, border weight, spacing density, typography scale, or motion feel.
 
 9. **Dual-unit (GUI pixel vs. TUI cell) branching leaks into widgets and screens.**
-   - Because legacy styles do not resolve unit-aware geometry, both widgets (`kit/button.zig:194,208-213`, `kit/side_row.zig:56`) and screens (`ui/app/sidebar.zig:196-201,2077,2367-2370,2537-2558,2701,2799-2806,2905-2908`) repeatedly branch on `ctx.metrics.unit == .pixel` / `.cell` and perform manual `ctx.metrics.line / 20` arithmetic.
+   - Because legacy styles do not resolve unit-aware geometry, both widgets (`kit/button.zig:194,208-213`, `kit/side_row.zig:56`) and screens (`ui/app/layouts/sidebar/sidebar.zig:196-201,2077,2367-2370,2537-2558,2701,2799-2806,2905-2908`) repeatedly branch on `ctx.metrics.unit == .pixel` / `.cell` and perform manual `ctx.metrics.line / 20` arithmetic.
 
 10. **Dual imperative/declarative widget APIs and hidden thread-local context access.**
     - Legacy `kit/` duplicates entry points: imperative `draw(ctx, ...)` (`kit/button.zig:180-263`) alongside builder-tree `Button.new(name)` (`kit/button.zig:108-115`).
     - Builder methods that do not take `*Context` reach for hidden thread-local state (`elements.active_window().context().metrics.unit == .pixel` at `ui/ymui/kit/side_row.zig:56`), breaking pure construction and complicating subtree caching and testing.
 
 11. **Unenforced layer boundary: 146 files in `ui/app/` import L1 `ymui` directly.**
-    - Screens (`ui/app/app.zig:14-17,23`, `ui/app/sidebar.zig:14,37-44`, `ui/app/composer.zig:10-22`, `ui/app/SettingsPages.zig:13-14`, `ui/app/UsagePage.zig` with 52 `ymui.`/`metrics.` calls) bypass any design-system boundary and directly couple to `ymui.elements`, `ymui.element.interact`, `ymui.metrics`, `ymui.command.ColorToken`, `ymui.view`, and `ymui.Context`.
+    - Screens (`ui/app/app.zig:14-17,23`, `ui/app/layouts/sidebar/sidebar.zig:14,37-44`, `ui/app/pages/chat/composer/composer.zig:10-22`, `ui/app/pages/settings/SettingsPages.zig:13-14`, `ui/app/pages/usage/UsagePage.zig` with 52 `ymui.`/`metrics.` calls) bypass any design-system boundary and directly couple to `ymui.elements`, `ymui.element.interact`, `ymui.metrics`, `ymui.command.ColorToken`, `ymui.view`, and `ymui.Context`.
 
 ---
 

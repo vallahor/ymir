@@ -32,7 +32,7 @@ const Chat = struct {
 ```
 
 A real screen part: the diff toolbar mounts a pass struct that lives for one `mount`, so its
-listeners reach the view through it (`ui/app/diff_view.zig:1914-1950`):
+listeners reach the view through it (`ui/app/pages/diff/diff_view.zig:1914-1950`):
 
 ```zig
 const ToolbarCx = elements.Cx(ToolbarPass);
@@ -61,7 +61,7 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
 - `cx.listener(f)` with `f: fn (*V, *Cx(V)) void` gives a `Listener` for `on_click`, `on_hover`,
   `on_key`, `on_change`, `on_submit`, `on_pick` and `on_close`.
 - `cx.listener_with(f, payload)` passes a `u32` that the listener reads with `cx.tag()`. One
-  function serves several buttons (`ui/app/toasts.zig:654-662`):
+  function serves several buttons (`ui/app/layouts/shell/toasts.zig:654-662`):
 
 ```zig
 const listener = cx.listener_with(press, @backingInt(Press.button));
@@ -153,7 +153,7 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
 - `tree.close()` ends the builders (use `defer tree.close();`).
 
 A sidebar header reads its input, opens the kit row and adds parts and begin/end buttons
-(`ui/app/sidebar.zig:2215-2254`):
+(`ui/app/layouts/sidebar/sidebar.zig:2215-2254`):
 
 ```zig
 var tree = elements.open(ctx);
@@ -169,7 +169,7 @@ if (try kit.IconButton.button(ctx, @src(), .oct_pin, pin_look)) {
 row.end(ctx);
 ```
 
-A box that holds a mounted view frees the builders (`ui/app/composer.zig:1260-1262`):
+A box that holds a mounted view frees the builders (`ui/app/pages/chat/composer/composer.zig:1260-1262`):
 
 ```zig
 var tree = elements.open(ctx);
@@ -261,7 +261,7 @@ pub fn put(ctx: *Context, comptime src: SourceLocation, name: []const u8, look: 
 
 `zig build bench_elements -Doptimize=ReleaseFast -- 100 200` (`tools/elements_bench.zig`) draws
 one screen piece in both APIs: a column of 200 status-row "Skills (N)" chips, each a compact
-subtle button with a label, as `ui/app/status.zig` draws it. Both APIs name each chip by its label
+subtle button with a label, as `ui/app/layouts/status/status.zig` draws it. Both APIs name each chip by its label
 and make the same 401 ids. Each API has its own Context and recorder on a counting allocator; the
 counts start after 4 warm-up frames. In one process the APIs take turns, 100 batches of 100
 frames each, so a slow spell of the machine hits all of them. The table gives the fastest batch of

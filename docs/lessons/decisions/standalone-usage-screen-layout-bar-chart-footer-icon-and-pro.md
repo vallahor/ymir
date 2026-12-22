@@ -18,8 +18,8 @@ User 2026-12-08: (1) Usage is a standalone screen (not Settings): compact top ba
 
 ## Where
 
-- `ui/app/UsagePage.zig`
-- `ui/app/sidebar.zig`
-- `ui/app/status.zig`
+- `ui/app/pages/usage/UsagePage.zig`
+- `ui/app/layouts/sidebar/sidebar.zig`
+- `ui/app/layouts/status/status.zig`
 - `server/src/runner/backend_driver.zig`
 - `server/src/wire/protocol.zig`

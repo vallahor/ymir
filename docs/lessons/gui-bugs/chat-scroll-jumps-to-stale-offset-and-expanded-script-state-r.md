@@ -19,4 +19,4 @@ Queued lane (UI-CHAT-STATE-KEEP): key scroll anchor and open/fold/script-show st
 ## Where
 
 - `ui/app/app.zig`
-- `ui/app/timeline_view.zig`: `Choices`, `restore_scroll_anchor`
+- `ui/app/pages/chat/timeline/timeline_view.zig`: `Choices`, `restore_scroll_anchor`

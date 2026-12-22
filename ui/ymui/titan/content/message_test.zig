@@ -94,3 +94,46 @@ test "ymui message: Tab reveals actions and Enter activates the focused action" 
     _ = try setup.settle(ctx, screen);
     try std.testing.expectEqual(@as(?u32, 0), picked);
 }
+const HoverRows = struct {
+    first_row: bool,
+    hovered: *[2]bool,
+
+    pub fn run(screen: HoverRows, ctx: *context.Context) context.Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+        defer element.box_end(ctx);
+        if (screen.first_row) {
+            screen.hovered[0] = try row(ctx, try ctx.make_id(@src(), .none), "row_a");
+        }
+        screen.hovered[1] = try row(ctx, try ctx.make_id(@src(), .none), "row_b");
+    }
+
+    fn row(ctx: *context.Context, id: @import("ymui").Id, tag: []const u8) !bool {
+        const hit = try element.interact(ctx, @src(), id, .{});
+        try element.box_open(ctx, id, .{
+            .tag = tag,
+            .width = .{ .fixed = 100 },
+            .height = .{ .fixed = 20 },
+        });
+        element.box_end(ctx);
+        return hit.hovered;
+    }
+};
+
+test "ymui hover: a row that moves under a still pointer is hovered in the same frame" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer setup.deinit();
+    var hovered: [2]bool = @splat(false);
+    _ = try setup.settle(ctx, HoverRows{ .first_row = true, .hovered = &hovered });
+    try setup.move_to(ctx, "row_a");
+    _ = try setup.settle(ctx, HoverRows{ .first_row = true, .hovered = &hovered });
+    try std.testing.expectEqual([2]bool{ true, false }, hovered);
+
+    // The first row goes away; the pointer does not move. One frame shows the correct hover,
+    // and it asks for no other frame.
+    hovered = @splat(false);
+    const frames = try setup.settle(ctx, HoverRows{ .first_row = false, .hovered = &hovered });
+    try std.testing.expectEqual([2]bool{ false, true }, hovered);
+    try std.testing.expectEqual(1, frames);
+}

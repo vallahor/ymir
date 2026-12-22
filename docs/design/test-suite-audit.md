@@ -67,8 +67,8 @@ second:
    172 CLI transcripts (~35–47 s runtime) and `doc_check` (15 s, including `primitives.zon`
    validation and live C plugin compile/check).
 6. **Core UI layout, state, and interaction invariants:**
-   `ui/app/timeline_view_test.zig` (incremental layout cache correctness),
-   `ui/app/composer_test.zig` (editing, mentions, wrapping), `ui/ymui/` layout/wrap/scroll math,
+   `ui/app/pages/chat/timeline/timeline_view_test.zig` (incremental layout cache correctness),
+   `ui/app/pages/chat/composer/composer_test.zig` (editing, mentions, wrapping), `ui/ymui/` layout/wrap/scroll math,
    `ui/tui/oneshot_test.zig` (cost cap, invocation trust).
 
 ---
@@ -152,9 +152,9 @@ without protecting real runtime behavior:
   → fold into 2–3 table-driven tests (`filter/order/limit rules`, `joins/relations`, `errors`).
 - `server/src/plugin/custom_wire_test.zig`: **38** tiny Lua/native tests → table-driven matrix over
   `[_]Runtime{ .lua, .native }`.
-- `ui/app/screens_test.zig:66-98`: **8** separate 4-line wide/narrow × cells/pixels sidebar tests →
+- `ui/app/tests/screens_test.zig:66-98`: **8** separate 4-line wide/narrow × cells/pixels sidebar tests →
   1 table-driven test.
-- `ui/app/timeline_find_test.zig` (**23** tiny tests), `ui/app/popup_test.zig` (**19** tiny tests),
+- `ui/app/pages/chat/timeline/timeline_find_test.zig` (**23** tiny tests), `ui/app/layouts/overlays/popup_test.zig` (**19** tiny tests),
   `ui/tui/cells_test.zig` (**15** tiny tests) → group by capability in table-driven cases.
 
 ### 3.3 Collapse slice/ticket-numbered tests into capability tests (315 tests)
@@ -169,7 +169,7 @@ Measured in `docs/design/test-suite-value.md` + confirmed in this audit:
 1. **`ui/gui/tab_paint_test.zig:1022` (124.3 s):** runs 2 densities × 3 entry paths × 5 widths = 30
    full offscreen SDL renderer starts. **Fix:** reuse one offscreen renderer across widths, or test
    2 representative widths × 1 density for wrap + 1 density-scale check (~10 s, saves ~110 s).
-2. **`ui/app/timeline_view_test.zig:80` (20.6 s):** lays out `ROWS_BIG` (20,000 rows) in Debug.
+2. **`ui/app/pages/chat/timeline/timeline_view_test.zig:80` (20.6 s):** lays out `ROWS_BIG` (20,000 rows) in Debug.
    **Fix:** prove O(visible) incremental layout with 1,500–2,000 rows in Debug; keep 20,000-row
    scale measurements in ReleaseFast benches.
 3. **`server/src/providers/golden.zig:410` (19.1 s):** splits streams at *every* byte offset.
@@ -186,7 +186,7 @@ Measured in `docs/design/test-suite-value.md` + confirmed in this audit:
 ## Verdict 4: Remove invasive test-only seams in production (35 sites)
 
 ### True invasive seams (remove / refactor)
-1. **`ui/app/mention.zig:1604-1610, 1679-1682, 1836-1839`:** `pub fn reset_inline_scan_stats()`,
+1. **`ui/app/pages/chat/composer/mention.zig:1604-1610, 1679-1682, 1836-1839`:** `pub fn reset_inline_scan_stats()`,
    `pub fn inline_scan_stats()`, and `if (builtin.is_test) test_inline_scan_stats...` inside hot
    production scan loops. **Fix:** remove the global test counters; test observable scan results or
    pass an explicit counter only if production telemetry uses it.
@@ -205,7 +205,7 @@ Measured in `docs/design/test-suite-value.md` + confirmed in this audit:
 - `server/src/runner/codex_login.zig:423` (blocks CLI runs in tests)
 - `server/src/runner/provider_check.zig:233` (blocks CLI probe in tests)
 - `server/src/runner/process.zig:1815, 2955, 2979` (disables live HTTP transport & default catalogs dir in tests)
-- `ui/app/GitHubSource.zig:386` (blocks live `curl` in tests)
+- `ui/app/pages/source_control/GitHubSource.zig:386` (blocks live `curl` in tests)
 
 These protect against accidental live network/keychain side effects in tests, so do **not** drop
 the safety guard blindly — replace each with an injected offline/null transport or runner seam at

@@ -213,18 +213,18 @@ Every server and UI file that imports `policy/*`, `sandbox/*`, `settings/trust.z
 `../ymir-gui/build.zig.zon` depends directly on `.ymir = .{ .path = "../ymir" }` and imports `ui/client` (`wire.zig`, `client.zig`, `status.zig`, `timeline.zig`). Removing the wire methods, settings, and slash commands above breaks **30 source files** and **11 headless test scripts** in `../ymir-gui`:
 
 - **Compile breaks (direct `ui/client/wire.zig` imports)**:
-  - `ui/app/card.zig`, `ui/app/card_arm_test.zig`: `wire.ApprovalDecision`, `request/approval` rendering and `once`/`session`/`project`/`deny` actions.
-  - `ui/app/link.zig`, `ui/app/link_test.zig`: `.@"session/policy_log"` request dispatch, `/ymir-trust` prompt helper, `x-ymir/bypass` (`!!cmd`) handling, `request/approval` routing.
-  - `ui/app/security_flow.zig`, `ui/app/requests_view.zig`: policy audit log view (`session/policy_log`), approval cards, pending requests list.
-  - `ui/app/schema.zig`: mirrored wire schema expectations.
+  - `ui/app/layouts/overlays/card.zig`, `ui/app/layouts/overlays/card_arm_test.zig`: `wire.ApprovalDecision`, `request/approval` rendering and `once`/`session`/`project`/`deny` actions.
+  - `ui/app/services/link.zig`, `ui/app/services/link_test.zig`: `.@"session/policy_log"` request dispatch, `/ymir-trust` prompt helper, `x-ymir/bypass` (`!!cmd`) handling, `request/approval` routing.
+  - `ui/app/services/security_flow.zig`, `ui/app/pages/requests/requests_view.zig`: policy audit log view (`session/policy_log`), approval cards, pending requests list.
+  - `ui/app/pages/settings/schema.zig`: mirrored wire schema expectations.
   - `ui/gui/headless_fixture.zig`: `request/approval` fixture frame.
 - **Runtime / UI breaks (removed settings, slash commands, and `workspaceTrust`)**:
-  - `ui/app/SandboxView.zig`: entire Settings -> Security sandbox panel (`sandbox`, `sandbox_net`, `sandbox_bash`, `/ymir-sandbox on|off`).
-  - `ui/app/app.zig`, `ui/app/settings_window.zig`, `ui/app/settings_window_test.zig`, `ui/app/settings_index.zig`, `ui/app/SettingsPages.zig`, `ui/app/palette.zig`, `ui/app/state.zig`, `ui/app/view_key.zig`: sandbox settings rows, `review_risky`, mode/access chips.
-  - `ui/app/status.zig`, `ui/app/status_more.zig`, `ui/app/prompt_footer.zig`, `ui/app/start_view.zig`, `ui/app/start_view_test.zig`, `ui/app/header_menu_test.zig`: access/mode chip (`Auto · sandbox`, `Ask · sandbox`, `Read-only · sandbox`), untrusted working tree banner (`Not trusted · Trust`, `draw_trust`, `take_trust`, `/ymir-trust`).
-  - `ui/app/composer.zig`, `ui/app/composer_test.zig`: `!cmd` (`! policy and sandbox`) vs `!!cmd` (`!! no policy check, no sandbox`) hints and bypass flag.
-  - `ui/app/host_test.zig`, `ui/app/screens_test.zig`, `ui/app/popup_test.zig`, `ui/gui/headless_run.zig`: `set_sandbox`, untrusted start-view test, `/ymir-mode`, `/ymir-trust`, `workspaceTrust` state parsing.
-  - `ui/app/ask.zig`, `ui/app/ask_card_test.zig`, `ui/gui/headless_agent.zig`: keep working if Q3 keeps `request/dialog` and `request/respond`.
+  - `ui/app/pages/settings/SandboxView.zig`: entire Settings -> Security sandbox panel (`sandbox`, `sandbox_net`, `sandbox_bash`, `/ymir-sandbox on|off`).
+  - `ui/app/app.zig`, `ui/app/pages/settings/settings_window.zig`, `ui/app/pages/settings/settings_window_test.zig`, `ui/app/pages/settings/settings_index.zig`, `ui/app/pages/settings/SettingsPages.zig`, `ui/app/layouts/overlays/palette.zig`, `ui/app/state/state.zig`, `ui/app/state/view_key.zig`: sandbox settings rows, `review_risky`, mode/access chips.
+  - `ui/app/layouts/status/status.zig`, `ui/app/layouts/status/status_more.zig`, `ui/app/pages/chat/composer/prompt_footer.zig`, `ui/app/pages/start/start_view.zig`, `ui/app/pages/start/start_view_test.zig`, `ui/app/layouts/shell/header_menu_test.zig`: access/mode chip (`Auto · sandbox`, `Ask · sandbox`, `Read-only · sandbox`), untrusted working tree banner (`Not trusted · Trust`, `draw_trust`, `take_trust`, `/ymir-trust`).
+  - `ui/app/pages/chat/composer/composer.zig`, `ui/app/pages/chat/composer/composer_test.zig`: `!cmd` (`! policy and sandbox`) vs `!!cmd` (`!! no policy check, no sandbox`) hints and bypass flag.
+  - `ui/app/tests/host_test.zig`, `ui/app/tests/screens_test.zig`, `ui/app/layouts/overlays/popup_test.zig`, `ui/gui/headless_run.zig`: `set_sandbox`, untrusted start-view test, `/ymir-mode`, `/ymir-trust`, `workspaceTrust` state parsing.
+  - `ui/app/pages/chat/ask/ask.zig`, `ui/app/pages/chat/ask/ask_card_test.zig`, `ui/gui/headless_agent.zig`: keep working if Q3 keeps `request/dialog` and `request/respond`.
 - **Broken headless testdata scripts (11 files)**:
   `ui/gui/testdata/headless/{SKIP,a11y_keys_header.txt,a11y_keys_skills.txt,btw.txt,btw_mode.txt,more_toggle.txt,sandbox_switch.txt,skills.txt,skills_auto.txt,slash_menu.txt,trust_click.txt}` plus `real_approval.txt` and `real_new_chat.txt`.
 

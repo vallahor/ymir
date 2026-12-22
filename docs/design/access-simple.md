@@ -313,16 +313,16 @@ So `!` and `!!` do the same thing, and the `x-ymir/bypass` flag has no reader le
   `:8529`, `:8550`, `:8572-8586`, `:8616-8634`; `server/src/wire/protocol.zig:383-384`, `:1818-1819`; the
   `user_bypass` table of `shared/schema.zig:528-533` (re-exported by `server/src/store/schema.zig:7`; old session
   files keep the table, and nothing reads it).
-- Clients: `ui/app/composer.zig:53-54`, `:1247`, `:1258`, `:1853`, `:1858` (the composer reads `!!` as `!` for one
-  release, and the danger label goes); `ui/app/link.zig:2331`; `ui/client/timeline.zig:186`, `:877`;
+- Clients: `ui/app/pages/chat/composer/composer.zig:53-54`, `:1247`, `:1258`, `:1853`, `:1858` (the composer reads `!!` as `!` for one
+  release, and the danger label goes); `ui/app/services/link.zig:2331`; `ui/client/timeline.zig:186`, `:877`;
   `ui/client/wire.zig:646-651`, `:2126`, and `:547` (the `user_bypass` value of the `session/policy_log` decision,
-  which follows 1.12); `ui/app/turn_fold.zig:247`, `:389`. The fold keeps the present `!!` behavior for every user
+  which follows 1.12); `ui/app/pages/chat/timeline/turn_fold.zig:247`, `:389`. The fold keeps the present `!!` behavior for every user
   line: a user line is not a work item and is not counted as `bash` in a fold summary, because it is the user's
   action, not the agent's work; the two checks become `.command => false` and no `bash` entry for `.command`.
 - Docs: `docs/security.md:176-179`, `docs/wire.md:595`.
 - Tests: `server/src/runner/runner_test.zig:6178`, `:6305`, `:6436`, `:6552`, `:6768-6818`, `:6874`, `:6901` (the
-  last two keep their forbid case with no flag); `ui/app/link_test.zig:204`; `ui/app/popup_test.zig:2687`;
-  `ui/client/timeline.zig:1777`, `:1796`. The real-host test `ui/app/host_test.zig` "app: shell context at a real host
+  last two keep their forbid case with no flag); `ui/app/services/link_test.zig:204`; `ui/app/layouts/overlays/popup_test.zig:2687`;
+  `ui/client/timeline.zig:1777`, `:1796`. The real-host test `ui/app/tests/host_test.zig` "app: shell context at a real host
   in cells" (`shell_context`, `:950`, `:954`, `:956-965`) changes in slice 2, not here (section 5, slice 2).
 
 ## 2. Inventory
@@ -510,10 +510,10 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    line) and `:8467-8471` (in `command_interrupt`, the interrupt of a line whose card waits).
    The runner tests that send a `!` line with no author, `server/src/runner/runner_test.zig:6009` (`exec`, used by
    many tests), `:6656` and `:6829`, get the local author in slice 2, because the forbids now apply to every line.
-   The real-host test `ui/app/host_test.zig` "app: shell context at a real host in cells" changes in slice 2: a `!`
+   The real-host test `ui/app/tests/host_test.zig` "app: shell context at a real host in cells" changes in slice 2: a `!`
    line has no request item (`:950`), and the `session/policy_log` check of a `!!` line (`:956-965`, `.user_bypass`
    at `:962`) goes; `:954` (`x-ymir/bypass` in the item data) stays until slice 4. Note: the GUI leaves the
-   repository (lesson 369, design lane yw_a0fd8415c61bed42); if that cut lands first, `ui/app/host_test.zig` is gone
+   repository (lesson 369, design lane yw_a0fd8415c61bed42); if that cut lands first, `ui/app/tests/host_test.zig` is gone
    and this edit drops. The test callers `server/src/codemode/codemode_test.zig:2547`, `:2656`,
    `server/src/runner/runner_test.zig:6584-6598`, `server/src/mcp/http.zig:1266` and the `policy_event` reader
    `policy_audit_rows` (`server/src/runner/process.zig:11862`) move to the log or go with the behavior.
@@ -688,6 +688,6 @@ Eighth review yw_ffaea13a5074a0db (the access decision and the reader list hold)
 
 | Blocker or note | Answer |
 |---|---|
-| 1. `ui/app/host_test.zig:954`, `:962` sit in slice 4, but slice 2 removes what the test asserts and its filters do not run it | the edit of "app: shell context at a real host in cells" moves to slice 2 (`:950`, `:956-965`; `:954` stays until slice 4), with its `ui_test` filter; note on the GUI cut (lesson 369, lane yw_a0fd8415c61bed42) (1.13, 5) |
+| 1. `ui/app/tests/host_test.zig:954`, `:962` sit in slice 4, but slice 2 removes what the test asserts and its filters do not run it | the edit of "app: shell context at a real host in cells" moves to slice 2 (`:950`, `:956-965`; `:954` stays until slice 4), with its `ui_test` filter; note on the GUI cut (lesson 369, lane yw_a0fd8415c61bed42) (1.13, 5) |
 | Note: `server/src/runner/runner_test.zig:6009`, `:6656`, `:6829` send `!` lines with no author | slice 2 gives them the local author (5) |
 | Note: `server/src/runner/runner.zig:3180-3186` and `:8467-8471` have no caller after slice 2 | slice 2 deletes them (5) |

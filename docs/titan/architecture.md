@@ -59,6 +59,21 @@ New app UI goes in these folders under `ui/app/`. Create a folder when the first
 | `layouts/` | a page frame: sidebar and body, split panes, dialogs shells | `titan`, `components/` |
 | `pages/` | one screen: settings page, chat page, run view | `titan`, `components/`, `layouts/`, `state/` |
 | `state/` | app state for pages (selection, filters, view models), no drawing | core data only |
+| `services/` | host link, images, background jobs; no drawing | core data, `state/` |
+| `tests/` | tests of the whole app; the test of one file stays beside that file | all |
+
+The folders read like the routes of a web framework:
+
+| Folder | Holds |
+|---|---|
+| `pages/chat/` | the chat: `timeline/`, `composer/`, `ask/`, `subagents/` |
+| `pages/diff/`, `files/`, `terminal/`, `source_control/`, `plan/`, `profiler/`, `requests/` | one panel or tab each |
+| `pages/settings/`, `usage/`, `start/` | one screen each |
+| `layouts/shell/` | panes, dock, tabs, title strip, toasts: they stay mounted while a page changes |
+| `layouts/sidebar/`, `status/`, `overlays/` | the sidebar, the status row, and the palette, menus and dialogs |
+
+`app.zig` is the root layout: it holds the state that lives longer than a page. A page keeps
+its own files in its folder; a second page that needs one moves it to `components/`.
 
 A page reads state and draws components; a component takes plain values and returns a
 tagged-union response; state never imports a drawing module. A widget that every app needs

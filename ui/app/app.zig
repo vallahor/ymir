@@ -16,54 +16,55 @@ const elements = titan.elements;
 const div = elements.div;
 const kit = titan.components;
 const ymir_client = @import("ymir_client");
-const sidebar = @import("sidebar.zig");
-const session_jump = @import("session_jump.zig");
-const tabs = @import("tabs.zig");
-const timeline_view = @import("timeline_view.zig");
+const sidebar = @import("layouts/sidebar/sidebar.zig");
+const session_jump = @import("layouts/shell/session_jump.zig");
+const tabs = @import("layouts/shell/tabs.zig");
+const timeline_view = @import("pages/chat/timeline/timeline_view.zig");
 const markdown = titan.markdown;
-const composer_file = @import("composer.zig");
-const card_file = @import("card.zig");
-const palette_file = @import("palette.zig");
-const client_plugins = @import("client_plugins.zig");
-const settings_file = @import("settings_window.zig");
+const composer_file = @import("pages/chat/composer/composer.zig");
+const card_file = @import("layouts/overlays/card.zig");
+const palette_file = @import("layouts/overlays/palette.zig");
+const client_plugins = @import("services/client_plugins.zig");
+const settings_file = @import("pages/settings/settings_window.zig");
 const SettingsWindow = settings_file.Window;
-const mention_file = @import("mention.zig");
-const slash_menu_file = @import("slash_menu.zig");
-const skills_menu_file = @import("skills_menu.zig");
-const grammar_card_file = @import("grammar_card.zig");
-const state_file = @import("state.zig");
-const status_file = @import("status.zig");
-const frame_layout = @import("frame_layout.zig");
-const dock_file = @import("dock.zig");
-const crumb_menu_file = @import("crumb_menu.zig");
-const title_strip = @import("title_strip.zig");
-const diff_view = @import("diff_view.zig");
-const git_panel = @import("git_panel.zig");
-const timeline_layout = @import("timeline_layout.zig");
-const plan_view_file = @import("plan_view.zig");
-const requests_view_file = @import("requests_view.zig");
-const plan_popup_file = @import("plan_popup.zig");
-const profiler_view = @import("profiler_view.zig");
-const toasts_file = @import("toasts.zig");
-const dialogs_file = @import("dialogs.zig");
-const EndSession = @import("EndSession.zig");
-const QuitDialog = @import("QuitDialog.zig");
-const LayoutDialog = @import("LayoutDialog.zig");
+const mention_file = @import("pages/chat/composer/mention.zig");
+const slash_menu_file = @import("pages/chat/composer/slash_menu.zig");
+const skills_menu_file = @import("pages/chat/composer/skills_menu.zig");
+const grammar_card_file = @import("layouts/overlays/grammar_card.zig");
+const state_file = @import("state/state.zig");
+const shortcuts = @import("state/shortcuts.zig");
+const status_file = @import("layouts/status/status.zig");
+const frame_layout = @import("layouts/shell/frame_layout.zig");
+const dock_file = @import("layouts/shell/dock.zig");
+const crumb_menu_file = @import("layouts/shell/crumb_menu.zig");
+const title_strip = @import("layouts/shell/title_strip.zig");
+const diff_view = @import("pages/diff/diff_view.zig");
+const git_panel = @import("pages/source_control/git_panel.zig");
+const timeline_layout = @import("pages/chat/timeline/timeline_layout.zig");
+const plan_view_file = @import("pages/plan/plan_view.zig");
+const requests_view_file = @import("pages/requests/requests_view.zig");
+const plan_popup_file = @import("layouts/overlays/plan_popup.zig");
+const profiler_view = @import("pages/profiler/profiler_view.zig");
+const toasts_file = @import("layouts/shell/toasts.zig");
+const dialogs_file = @import("layouts/overlays/dialogs.zig");
+const EndSession = @import("layouts/overlays/EndSession.zig");
+const QuitDialog = @import("layouts/overlays/QuitDialog.zig");
+const LayoutDialog = @import("layouts/shell/LayoutDialog.zig");
 const ProviderUsage = @import("ymir_client").ProviderUsage;
-const spend_watch = @import("spend_watch.zig");
-const CleanupDialog = @import("CleanupDialog.zig");
-const Continuation = @import("Continuation.zig");
-const subagent_tabs = @import("subagent_tabs.zig");
-const subagent_activity = @import("subagent_activity.zig");
-const workflow_opening = @import("workflow_opening.zig");
-pub const session_views = @import("session_views.zig");
-const start_view = @import("start_view.zig");
-const quick_switcher_file = @import("quick_switcher.zig");
-const ImagePipeline = @import("ImagePipeline.zig");
-const SnapshotJob = @import("SnapshotJob.zig");
-pub const warm_sessions_mod = @import("warm_sessions.zig");
+const spend_watch = @import("state/spend_watch.zig");
+const CleanupDialog = @import("layouts/overlays/CleanupDialog.zig");
+const Continuation = @import("pages/chat/Continuation.zig");
+const subagent_tabs = @import("pages/chat/subagents/subagent_tabs.zig");
+const subagent_activity = @import("pages/chat/subagents/subagent_activity.zig");
+const workflow_opening = @import("pages/chat/timeline/workflow_opening.zig");
+pub const session_views = @import("state/session_views.zig");
+const start_view = @import("pages/start/start_view.zig");
+const quick_switcher_file = @import("layouts/overlays/quick_switcher.zig");
+const ImagePipeline = @import("services/ImagePipeline.zig");
+const SnapshotJob = @import("services/SnapshotJob.zig");
+pub const warm_sessions_mod = @import("state/warm_sessions.zig");
 const wire = ymir_client.wire;
-const queue_file = @import("queue.zig");
+const queue_file = @import("pages/chat/composer/queue.zig");
 const Allocator = std.mem.Allocator;
 const Context = titan.Context;
 const Metrics = titan.Metrics;
@@ -86,7 +87,7 @@ const STOP_WAIT_MS: u64 = 5000;
 /// A longer project name in the breadcrumb shows its start.
 pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
-pub const Error = @import("usage_view.zig").Error || Allocator.Error;
+pub const Error = @import("pages/usage/usage_view.zig").Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{
     TooManySessions,
@@ -204,7 +205,7 @@ pub const Intent = union(enum) {
     /// Reload project session lists and subagent rosters.
     refresh_projects,
     /// ⌘N, ⌘⇧T: show the side session of the open session, forked when it has none.
-    btw: @import("Btw.zig").Open,
+    btw: @import("pages/chat/Btw.zig").Open,
     /// Return from the active `/btw` side tab to its parent Main session; the `/btw` tab stays.
     btw_leave,
     /// Close the `/btw` side tab (delete unused copy, keep used for ⌘⇧T).
@@ -213,8 +214,6 @@ pub const Intent = union(enum) {
 
 /// What a key does in the app.
 pub const KeyCommand = enum(u8) {
-    toggle_sidebar,
-    toggle_right,
     switch_pane,
     up,
     down,
@@ -534,14 +533,14 @@ pub const PendingTurnStart = struct {
 
 pub const App = struct {
     gpa: Allocator,
-    host_status: @import("HostStatus.zig") = .{},
+    host_status: @import("layouts/shell/HostStatus.zig") = .{},
     sessions: std.ArrayList(SessionEntry) = .empty,
     /// The ids and the titles of `sessions`.
     store: std.ArrayList(u8) = .empty,
     /// The sidebar's cursor.
     selected: u32 = 0,
     // Most recently opened first. Unvisited entries hold restored subagent orders.
-    views: std.ArrayList(@import("session_views.zig").View) = .empty,
+    views: std.ArrayList(@import("state/session_views.zig").View) = .empty,
     order_pending: bool = false,
     new_draft_key: []const u8 = "",
     current_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
@@ -552,30 +551,32 @@ pub const App = struct {
     crumb_menu: crumb_menu_file.Menu = .{},
     title_drag: title_strip.Drag = .{},
     subagents: subagent_tabs.Tabs,
-    subagent_profiles: @import("SubagentProfiles.zig"),
-    terminals: @import("TerminalTabs.zig") = .{},
-    storage_page: @import("StoragePage.zig") = .{},
-    usage_page: @import("UsagePage.zig") = .{},
+    subagent_profiles: @import("pages/settings/SubagentProfiles.zig"),
+    terminals: @import("pages/terminal/TerminalTabs.zig") = .{},
+    storage_page: @import("pages/settings/StoragePage.zig") = .{},
+    usage_page: @import("pages/usage/UsagePage.zig") = .{},
     start_worktree: start_view.WorktreePrompt = .{},
     quick_switcher: quick_switcher_file.QuickSwitcher = .{},
     tz_offset_s: ?i64 = null,
     local_time: bool = false,
     masked_hash: u64 = 0,
-    subagents_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).subagents_cleanup_s,
+    subagents_cleanup_s: i32 = @as(@import("state/state.zig").Settings, .{}).subagents_cleanup_s,
     /// At most this many subagents run at once: the note of a queued subagent names it.
-    subagents_max: i32 = @as(@import("state.zig").Settings, .{}).subagents_max,
-    subagents_max_session: i32 = @as(@import("state.zig").Settings, .{}).subagents_max_session,
+    subagents_max: i32 = @as(@import("state/state.zig").Settings, .{}).subagents_max,
+    subagents_max_session: i32 =
+        @as(@import("state/state.zig").Settings, .{}).subagents_max_session,
     /// `subagents_max` and `subagents_max_session` as the link last sent them to the host
     /// (`x-ymir/subagents/limits`); `started`: sent once on this link.
     limits_sync: struct { global: i32 = 0, session: i32 = 0, started: bool = false } = .{},
-    subagents_extra: i32 = @as(@import("state.zig").Settings, .{}).subagents_extra,
-    subagent_quota_confirm: i32 = @as(@import("state.zig").Settings, .{}).subagent_quota_confirm,
-    quit_subagents: @import("state.zig").QuitSubagents = .ask,
+    subagents_extra: i32 = @as(@import("state/state.zig").Settings, .{}).subagents_extra,
+    subagent_quota_confirm: i32 =
+        @as(@import("state/state.zig").Settings, .{}).subagent_quota_confirm,
+    quit_subagents: @import("state/state.zig").QuitSubagents = .ask,
     prewalk: bool = false,
     /// The subagent whose own session fills `subagent_timeline`, and how far its read came.
     subagent_load: SubagentLoad = .{},
     /// The live recorded-edit counts of the subagents for their sidebar rows.
-    subagent_diff: @import("SubagentDiff.zig") = .{},
+    subagent_diff: @import("pages/chat/subagents/SubagentDiff.zig") = .{},
     /// The timeline of the subagent on screen, read only.
     subagent_timeline: Timeline,
     subagent_view: timeline_view.View = .{},
@@ -651,18 +652,18 @@ pub const App = struct {
     ask_restore_composer: bool = false,
     palette: palette_file.Palette = .{},
     settings_window: SettingsWindow = .{},
-    client_settings: @import("SettingsPages.zig").ClientSettings = .{},
+    client_settings: @import("pages/settings/SettingsPages.zig").ClientSettings = .{},
     hidden_projects: state_file.StringList = .empty,
     hidden_status: state_file.StringList = .empty,
     auto_skills: state_file.StringList = .empty,
     auto_skills_project: std.array_hash_map.String(state_file.StringList) = .empty,
-    install_skills: @import("InstallSkills.zig") = .{},
-    sandbox_view: @import("SandboxView.zig") = .{},
-    code_checks: @import("CodeChecks.zig") = .{},
+    install_skills: @import("layouts/overlays/InstallSkills.zig") = .{},
+    sandbox_view: @import("pages/settings/SandboxView.zig") = .{},
+    code_checks: @import("services/CodeChecks.zig") = .{},
     /// Rebuild & reload: the build in the source folder and the restart it asks.
-    rebuild: @import("Rebuild.zig") = .{},
+    rebuild: @import("services/Rebuild.zig") = .{},
     /// The /btw side session of the last session that asked one.
-    btw: @import("Btw.zig") = .{},
+    btw: @import("pages/chat/Btw.zig") = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
@@ -670,10 +671,10 @@ pub const App = struct {
     system_reduce_motion: ?bool = null,
     reduce_motion_changed: bool = false,
     status_format: settings_file.StatusFormat = .{},
-    spacing: @import("spacing.zig") = .{},
-    fonts: @import("FontSettings.zig") = .{},
-    ui_font: i32 = @import("spacing.zig").UI_FONT_DEFAULT,
-    code_font: i32 = @import("spacing.zig").CODE_FONT_DEFAULT,
+    spacing: @import("layouts/shell/spacing.zig") = .{},
+    fonts: @import("pages/settings/FontSettings.zig") = .{},
+    ui_font: i32 = @import("layouts/shell/spacing.zig").UI_FONT_DEFAULT,
+    code_font: i32 = @import("layouts/shell/spacing.zig").CODE_FONT_DEFAULT,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -731,7 +732,7 @@ pub const App = struct {
     pane_ids: std.EnumArray(Pane, titan.Id) = .initFill(.none),
     /// The theme the context has; null: the app set none yet.
     contrast: i32 = 100,
-    window_themes: @import("WindowThemes.zig") = .{},
+    window_themes: @import("pages/settings/WindowThemes.zig") = .{},
     theme_preview_shown: bool = false,
     theme_shown: ?titan.themes.ThemeId = null,
     contrast_shown: i32 = 100,
@@ -764,14 +765,14 @@ pub const App = struct {
     /// The file of a turn card row to open when the turn's recorded edits arrive.
     turn_reveal_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     turn_reveal_len: u16 = 0,
-    files: @import("files_view.zig") = .{},
+    files: @import("pages/files/files_view.zig") = .{},
     /// Cached 1-based definition lines from `x-ymir/symbols/find` for symbol-chip jumps.
     symbol_lines: SymbolLineCache = .{},
     /// Pending symbol-chip navigation waiting on `x-ymir/symbols/find`.
     pending_symbol_nav: ?PendingSymbolNav = null,
     /// Whether paths name files of the session's project (`x-ymir/fs/exists`).
-    paths: @import("PathCache.zig") = .{},
-    pulls: @import("PullRequests.zig") = .{},
+    paths: @import("state/PathCache.zig") = .{},
+    pulls: @import("pages/source_control/PullRequests.zig") = .{},
     plan: plan_view_file.PlanView = .{},
     requests: requests_view_file.RequestsView = .{},
     plan_popup: plan_popup_file.PopupState = .{},
@@ -835,7 +836,7 @@ pub const App = struct {
         session: session_views.Id,
         right_item: ?dock_file.Item = null,
         choices: timeline_view.Choices = .{},
-        terminal: ?@import("TerminalTabs.zig").Id = null,
+        terminal: ?@import("pages/terminal/TerminalTabs.zig").Id = null,
         surface: diff_view.Surface = .diff,
         diff: diff_view.PanelKeep = .{},
         git: git_panel.Keep = .{},
@@ -853,7 +854,7 @@ pub const App = struct {
         active_line: ?u32 = null,
         find_shown: bool = false,
         find_query_len: u32 = 0,
-        find_query: [@import("diff_find.zig").QUERY_BYTES_MAX]u8 = undefined,
+        find_query: [@import("pages/diff/diff_find.zig").QUERY_BYTES_MAX]u8 = undefined,
     };
 
     const DiffPut = struct {
@@ -7404,7 +7405,7 @@ pub const App = struct {
             .none => unreachable,
             .card => {
                 const view = app.timeline.row(card_row.?);
-                var sources: @import("ask_card.zig").Sources = .{
+                var sources: @import("pages/chat/ask/ask_card.zig").Sources = .{
                     .gpa = app.gpa,
                     .session = app.current(),
                     .paths = &app.paths,
@@ -7697,7 +7698,7 @@ pub const App = struct {
             .enabled = ctx.reduce_motion,
             .system_default = app.system_reduce_motion orelse false,
         };
-        var subagent_opts: @import("SubagentProfiles.zig").PageOptions = .{
+        var subagent_opts: @import("pages/settings/SubagentProfiles.zig").PageOptions = .{
             .subagents_max = app.subagents_max,
             .subagents_max_session = app.subagents_max_session,
             .subagents_extra = app.subagents_extra,
@@ -7786,7 +7787,7 @@ pub const App = struct {
     fn show_settings_window(
         app: *App,
         ctx: *Context,
-        page: ?@import("settings_index.zig").Page,
+        page: ?@import("pages/settings/settings_index.zig").Page,
     ) void {
         app.usage_page.shown = false;
         app.palette.close();
@@ -8542,8 +8543,12 @@ pub const App = struct {
         if (app.diff.pull_tab != app.pulls.selected) app.pulls.open(app.diff.pull_tab);
         // A choice in the right-hand launcher can have changed the surface this frame.
         if (app.diff.surface != .pulls) return action;
-        try @import("pull_requests_view.zig").tabs(&app.pulls, ctx);
-        if (try @import("pull_requests_view.zig").draw(&app.pulls, ctx, width) == .settings) {
+        try @import("pages/source_control/pull_requests_view.zig").tabs(&app.pulls, ctx);
+        if (try @import("pages/source_control/pull_requests_view.zig").draw(
+            &app.pulls,
+            ctx,
+            width,
+        ) == .settings) {
             app.show_settings_window(ctx, .github);
         }
         app.diff.pull_tab = app.pulls.selected;
@@ -8843,11 +8848,94 @@ pub const App = struct {
         return app.focus == .diff_view and app.terminals.selected != null and
             app.panels.shown(.right) and !app.composer.image_preview.shown;
     }
+    fn shortcut_places(app: *const App, ctx: *const Context) shortcuts.Places {
+        var places: shortcuts.Places = .empty;
+        places.setPresent(.queue_editor, app.shortcuts_blocked());
+        places.setPresent(.terminal, app.terminal_focused());
+        places.setPresent(.window, ctx.metrics.unit == .pixel);
+        return places;
+    }
+
+    const ShortcutResult = enum { passed, taken, opened };
+
+    fn run_shortcut(
+        app: *App,
+        ctx: *Context,
+        action: shortcuts.Action,
+        key_action: titan.event.KeyAction,
+    ) ShortcutResult {
+        switch (action) {
+            .open_folder => {
+                app.folder_picker_requested = true;
+                return .opened;
+            },
+            .settings => {
+                app.toggle_settings_window(ctx);
+                return .opened;
+            },
+            .usage => {
+                app.toggle_usage_screen(ctx);
+                return .opened;
+            },
+            .close_tab => return if (app.close_key(ctx)) .opened else .passed,
+            .quick_open => {
+                app.open_quick_switcher(ctx);
+                return .opened;
+            },
+            .palette => {
+                if (app.diff.surface == .files and
+                    app.panels.shown(.right) and app.active_subagent_tab() == null)
+                {
+                    app.files.open_finder(ctx);
+                } else app.open_command_palette(ctx);
+                return .opened;
+            },
+            .show_files => {
+                app.show_files();
+                app.files.open_len = 0;
+                app.focus = .diff_view;
+                ctx.focus = .none;
+            },
+            .rebuild => app.rebuild.start(&app.composer, ctx.now_ms),
+            .reload => app.rebuild.reload(&app.composer, app.reload_busy(), ctx.now_ms),
+            .debug_overlay => app.debug_overlay = !app.debug_overlay,
+            .layout_cache => {
+                app.debug_stats.cache_enabled = !app.debug_stats.cache_enabled;
+                ctx.set_cache_bypass(!app.debug_stats.cache_enabled);
+            },
+            .chat_width => {
+                const settings = &app.client_settings;
+                settings.chat_width = state_file.next_width(settings.chat_width);
+            },
+            .new_session => {
+                app.ask(.create);
+                app.focus = .composer;
+            },
+            .side_chat, .reopen_side_chat => {
+                if (app.current() != null) {
+                    app.ask(.{ .btw = if (action == .side_chat) .side else .reopen });
+                }
+                app.focus = .composer;
+            },
+            .next_tab, .previous_tab => {
+                if (key_action != .press) return .taken;
+                app.center_tab_step(if (action == .next_tab) .next else .previous);
+            },
+            .toggle_left => app.toggle_side(.left),
+            .toggle_right => app.toggle_side(.right),
+            .dictate => {
+                if (key_action != .press or ctx.metrics.unit != .pixel) return .taken;
+                if (app.shortcuts_blocked()) return .taken;
+                if (!app.composer.dictation_key_down(ctx.now_ms)) return .taken;
+            },
+        }
+        ctx.refresh(@src());
+        return .taken;
+    }
     fn take_keys(app: *App, ctx: *Context) Error!void {
         if (app.focus == .diff_view and !app.panels.shown(.right)) app.focus = .composer;
-        var show_sidebar = app.panels.shown(.left);
         // A hidden sidebar gives its keys to the composer.
-        if (!show_sidebar and app.focus == .sidebar) app.focus = .composer;
+        if (!app.panels.shown(.left) and app.focus == .sidebar) app.focus = .composer;
         const blocked = app.shortcuts_blocked();
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
@@ -8855,161 +8943,19 @@ pub const App = struct {
                 .key => |key| key,
                 else => continue,
             };
-            if (ctx.metrics.unit == .pixel and key.action == .press and key.code == .codepoint and
-                key.codepoint == 'o' and key.mods.is_command())
-            {
-                ctx.handle(event, @src());
-                app.folder_picker_requested = true;
-                return;
-            }
-            if (!blocked and SettingsWindow.shortcut(key)) {
-                ctx.handle(event, @src());
-                app.toggle_settings_window(ctx);
-                return;
-            }
-            if (!blocked and ctx.metrics.unit == .pixel and key.action == .press and
-                key.code == .codepoint and (key.codepoint == 'u' or key.codepoint == 'U'))
-            {
-                var mods = key.mods;
-                mods.shift = false;
-                if (key.mods.shift and mods.is_command()) {
-                    ctx.handle(event, @src());
-                    app.toggle_usage_screen(ctx);
-                    return;
-                }
-            }
-            if (!blocked and key.action == .press and key.code == .codepoint and
-                key.codepoint == 'w' and key.mods.is_command())
-            {
-                if (app.close_key(ctx)) {
-                    ctx.handle(event, @src());
-                    return;
-                }
-            }
-            if (!blocked and key.action == .press and key.code == .codepoint) {
-                var mods = key.mods;
-                mods.shift = false;
-                if ((key.codepoint == 'e' or key.codepoint == 'E') and
-                    key.mods.shift and mods.is_command())
-                {
-                    ctx.handle(event, @src());
-                    app.show_files();
-                    app.files.open_len = 0;
-                    app.focus = .diff_view;
-                    ctx.focus = .none;
-                    ctx.refresh(@src());
-                    continue;
-                }
-            }
-            if (key.action == .press and key.code == .codepoint and
-                (key.codepoint == 'r' or key.codepoint == 'R'))
-            {
-                var mods = key.mods;
-                mods.shift = false;
-                // Rebuild & reload (src/gui/app_input.odin, K_R with Cmd+Shift).
-                if (key.mods.shift and mods.is_command()) {
-                    ctx.handle(event, @src());
-                    app.rebuild.start(&app.composer, ctx.now_ms);
-                    ctx.refresh(@src());
-                    continue;
-                }
-                // Reload in place (K_R with Cmd only).
-                if (!key.mods.shift and key.mods.is_command()) {
-                    ctx.handle(event, @src());
-                    app.rebuild.reload(&app.composer, app.reload_busy(), ctx.now_ms);
-                    ctx.refresh(@src());
-                    continue;
-                }
-            }
-            if (key.action == .press and key.mods.is_none() and !app.terminal_focused()) {
-                switch (key.code) {
-                    .f1 => {
+            if (shortcuts.find(key, app.shortcut_places(ctx))) |action| {
+                switch (app.run_shortcut(ctx, action, key.action)) {
+                    .passed => {},
+                    .taken => {
                         ctx.handle(event, @src());
-                        app.debug_overlay = !app.debug_overlay;
-                        ctx.refresh(@src());
                         continue;
                     },
-                    .f2 => {
+                    // The rest of the keys belong to what opened.
+                    .opened => {
                         ctx.handle(event, @src());
-                        app.debug_stats.cache_enabled = !app.debug_stats.cache_enabled;
-                        ctx.set_cache_bypass(!app.debug_stats.cache_enabled);
-                        ctx.refresh(@src());
-                        continue;
+                        return;
                     },
-                    .f5 => {
-                        ctx.handle(event, @src());
-                        app.rebuild.reload(&app.composer, app.reload_busy(), ctx.now_ms);
-                        ctx.refresh(@src());
-                        continue;
-                    },
-                    else => {},
                 }
-            }
-            // Cmd+\ cycles the chat width (src/gui/app_input.odin:273, app_state.odin:379).
-            if (key.action == .press and key.code == .codepoint and key.codepoint == '\\' and
-                key.mods.is_command())
-            {
-                ctx.handle(event, @src());
-                const settings = &app.client_settings;
-                settings.chat_width = state_file.next_width(settings.chat_width);
-                ctx.refresh(@src());
-                continue;
-            }
-            if (quick_switcher_file.QuickSwitcher.shortcut(key)) {
-                ctx.handle(event, @src());
-                app.open_quick_switcher(ctx);
-                return;
-            }
-            if (palette_file.Palette.shortcut(key)) {
-                ctx.handle(event, @src());
-                if (app.diff.surface == .files and
-                    app.panels.shown(.right) and app.active_subagent_tab() == null)
-                {
-                    app.files.open_finder(ctx);
-                } else app.open_command_palette(ctx);
-                return;
-            }
-            if (key.action == .press and key.code == .codepoint and
-                (key.codepoint == 'n' or key.codepoint == 'N'))
-            {
-                var mods = key.mods;
-                mods.shift = false;
-                if (!blocked and key.mods.shift and mods.is_command()) {
-                    ctx.handle(event, @src());
-                    app.ask(.create);
-                    app.focus = .composer;
-                    continue;
-                }
-                // ⌘N: the /btw side chat (src/gui/app_input.odin:288).
-                if (!blocked and !key.mods.shift and key.mods.is_command()) {
-                    ctx.handle(event, @src());
-                    if (app.current() != null) app.ask(.{ .btw = .side });
-                    app.focus = .composer;
-                    continue;
-                }
-            }
-            if (!blocked and key.action == .press and key.code == .codepoint and
-                (key.codepoint == 't' or key.codepoint == 'T') and key.mods.shift)
-            {
-                var mods = key.mods;
-                mods.shift = false;
-                if (mods.is_command()) {
-                    ctx.handle(event, @src());
-                    if (app.current() != null) app.ask(.{ .btw = .reopen });
-                    app.focus = .composer;
-                    continue;
-                }
-            }
-            // Control itself, with or without Shift (src/gui/app_input.odin:240).
-            if (!blocked and key.code == .tab and key.mods.ctrl and !key.mods.super and
-                !key.mods.alt)
-            {
-                ctx.handle(event, @src());
-                if (key.action == .press) {
-                    app.center_tab_step(if (key.mods.shift) .previous else .next);
-                    ctx.refresh(@src());
-                }
-                continue;
             }
             const pane = app.focus;
             if (pane == .diff_view and app.diff.surface == .git and app.panels.shown(.right) and
@@ -9048,31 +8994,11 @@ pub const App = struct {
                 app.focus = .composer;
                 continue;
             }
-            const cmd_shift = key.mods.eql(.{ .super = true, .shift = true }) or
-                key.mods.eql(.{ .ctrl = true, .shift = true });
-            if (cmd_shift and key.code == .codepoint and
-                (key.codepoint == 'd' or key.codepoint == 'D'))
-            {
-                ctx.handle(event, @src());
-                if (key.action == .press and !blocked and ctx.metrics.unit == .pixel) {
-                    if (app.composer.dictation_key_down(ctx.now_ms)) ctx.refresh(@src());
-                }
-                continue;
-            }
             // A subagent accepts session jumps, not keys for Main's draft or timeline.
             if (app.active_subagent_tab() != null and pane != .sidebar) continue;
             const key_command = command_of(key, pane) orelse continue;
-            if (blocked) switch (key_command) {
-                .toggle_sidebar, .toggle_right => continue,
-                else => {},
-            };
             ctx.handle(event, @src());
             switch (key_command) {
-                .toggle_sidebar => {
-                    app.toggle_side(.left);
-                    show_sidebar = app.panels.shown(.left);
-                },
-                .toggle_right => app.toggle_side(.right),
                 .switch_pane => {
                     if (pane == .composer and app.composer.has_ghost_suggestion()) {
                         if (try app.composer.accept_suggestion(app.gpa, ctx.now_ms)) {
@@ -9096,7 +9022,7 @@ pub const App = struct {
                         {
                             ctx.focus = .none;
                         }
-                        app.focus = next_pane(pane, show_sidebar);
+                        app.focus = next_pane(pane, app.panels.shown(.left));
                     }
                 },
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
@@ -9167,7 +9093,7 @@ pub const App = struct {
                 app.intent = .create;
                 app.focus = .composer;
             },
-            .toggle_sidebar, .toggle_right, .switch_pane, .follow, .copy, .left, .right => {},
+            .switch_pane, .follow, .copy, .left, .right => {},
         }
     }
 };
@@ -9198,10 +9124,6 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
 /// sidebar, End, `c`, Ctrl+C or Cmd+C, Left and Right in the timeline; the composer's other
 /// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle.
 pub fn command_of(key: titan.event.Key, pane: Pane) ?KeyCommand {
-    const command_letter = key.code == .codepoint and key.mods.is_command();
-    const pressed = key.action == .press;
-    if (command_letter and key.codepoint == 'b') return if (pressed) .toggle_sidebar else null;
-    if (command_letter and key.codepoint == 'd') return if (pressed) .toggle_right else null;
     const letter_c = key.code == .codepoint and key.codepoint == 'c';
     if ((pane == .timeline or pane == .diff_view) and letter_c and key.mods.is_command()) {
         return .copy;
@@ -9266,8 +9188,8 @@ comptime {
 }
 
 test {
-    _ = @import("HostStatus.zig");
-    _ = @import("files_view.zig");
-    _ = @import("quick_switcher.zig");
-    _ = @import("warm_sessions.zig");
+    _ = @import("layouts/shell/HostStatus.zig");
+    _ = @import("pages/files/files_view.zig");
+    _ = @import("layouts/overlays/quick_switcher.zig");
+    _ = @import("state/warm_sessions.zig");
 }

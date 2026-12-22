@@ -20,4 +20,4 @@ Compare Ymir's Antigravity provider usage fetch path against the working termina
 
 - `server/src/backend/usage.zig`
 - `ui/app/ProviderUsage.zig`
-- `ui/app/popup_test.zig`
+- `ui/app/layouts/overlays/popup_test.zig`

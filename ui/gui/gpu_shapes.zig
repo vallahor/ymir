@@ -683,6 +683,8 @@ pub const UploadState = struct {
     sent: std.ArrayList(Cmd) = .empty,
     staging: std.ArrayList(Cmd) = .empty,
     direct_cycled: bool = false,
+    /// The first staged slot that the GPU buffer does not have yet.
+    pending: ?u32 = null,
     uploads: u64 = 0,
     skipped: u64 = 0,
 
@@ -707,6 +709,7 @@ pub const UploadState = struct {
         state.sent.clearRetainingCapacity();
         state.staging.clearRetainingCapacity();
         state.direct_cycled = false;
+        state.pending = null;
     }
 
     pub fn needs_upload(state: *const UploadState, cmds: []const Cmd) bool {
@@ -731,6 +734,7 @@ pub const UploadState = struct {
     pub fn begin_direct(state: *UploadState) void {
         state.staging.clearRetainingCapacity();
         state.direct_cycled = false;
+        state.pending = null;
     }
 
     pub fn stage_direct(
@@ -751,6 +755,7 @@ pub const UploadState = struct {
             state.uploads += 1;
             return .{ .slot = slot, .action = .cycle_prefix };
         }
+        if (state.pending == null) state.pending = slot;
         state.uploads += 1;
         return .{ .slot = slot, .action = .upload_slot };
     }
@@ -992,6 +997,8 @@ pub const GpuShapes = struct {
 
     fn reserve(g: *GpuShapes, renderer: *c.SDL_Renderer, needed: usize) bool {
         if (g.state != null and needed <= g.capacity) return true;
+        // The draws so far read the old buffer.
+        g.send_pending();
         const device = g.device orelse return false;
         const shader = g.shader orelse return false;
         _ = c.SDL_FlushRenderer(renderer);
@@ -1039,6 +1046,15 @@ pub const GpuShapes = struct {
         return true;
     }
 
+    /// Uploads the slots that changed since the first one of the frame, in one submit. SDL
+    /// submits the draws of a frame at the present, so the slots arrive before they are read.
+    pub fn send_pending(g: *GpuShapes) void {
+        const first = g.upload.pending orelse return;
+        g.upload.pending = null;
+        if (g.copy_slice(g.upload.staging.items[first..], first, false)) return;
+        log.warn("gpu shapes upload failed: {s}", .{std.mem.span(c.SDL_GetError())});
+        g.upload.invalidate();
+    }
     fn copy_slice(
         g: *GpuShapes,
         cmds: []const Cmd,
@@ -1100,11 +1116,12 @@ pub const GpuShapes = struct {
     }
 
     pub fn finish_direct(g: *GpuShapes) void {
+        g.send_pending();
         if (g.gpa) |gpa| g.upload.finish_direct(gpa);
     }
 
-    /// Stages, uploads (skipping unchanged slots), and draws a single command in direct
-    /// non-cached paint mode.
+    /// Stages and draws a single command in direct non-cached paint mode. A changed slot is
+    /// uploaded with the others of the frame (`send_pending`).
     pub fn draw_direct(
         g: *GpuShapes,
         renderer: *c.SDL_Renderer,
@@ -1116,23 +1133,13 @@ pub const GpuShapes = struct {
         if (!g.is_ready()) return false;
         const gpa = g.gpa orelse return false;
         const needed = g.upload.staging.items.len + 1;
-        const grew = needed > g.capacity;
-        if (grew) {
-            if (!g.reserve(renderer, needed)) return false;
-        }
+        if (needed > g.capacity and !g.reserve(renderer, needed)) return false;
         const step = g.upload.stage_direct(gpa, cmd) catch return false;
         switch (step.action) {
-            .skip => {},
+            .skip, .upload_slot => {},
             .cycle_prefix => {
                 _ = c.SDL_FlushRenderer(renderer);
                 if (!g.copy_slice(g.upload.staging.items, 0, true)) return false;
-            },
-            .upload_slot => {
-                if (grew) {
-                    if (!g.copy_slice(g.upload.staging.items, 0, true)) return false;
-                } else {
-                    if (!g.copy_slice(&.{cmd}, step.slot, false)) return false;
-                }
             },
         }
         return g.draw_slot(renderer, step.slot, quad, texture, opacity);
@@ -1168,7 +1175,7 @@ pub const GpuShapes = struct {
         return ok;
     }
 
-    /// Stages and uploads `cmds` as `draw_direct` does (skipping unchanged slots), then draws
+    /// Stages `cmds` as `draw_direct` does (skipping unchanged slots), then draws
     /// them in one geometry call, one quad per command in order.
     pub fn draw_direct_batch(
         g: *GpuShapes,
@@ -1184,25 +1191,15 @@ pub const GpuShapes = struct {
         if (cmds.len == 0) return true;
         const gpa = g.gpa orelse return false;
         const needed = g.upload.staging.items.len + cmds.len;
-        const grew = needed > g.capacity;
-        if (grew) {
-            if (!g.reserve(renderer, needed)) return false;
-        }
+        if (needed > g.capacity and !g.reserve(renderer, needed)) return false;
         const first: u32 = @intCast(g.upload.staging.items.len);
         for (cmds) |cmd| {
             const step = g.upload.stage_direct(gpa, cmd) catch return false;
             switch (step.action) {
-                .skip => {},
+                .skip, .upload_slot => {},
                 .cycle_prefix => {
                     _ = c.SDL_FlushRenderer(renderer);
                     if (!g.copy_slice(g.upload.staging.items, 0, true)) return false;
-                },
-                .upload_slot => {
-                    if (grew) {
-                        if (!g.copy_slice(g.upload.staging.items, 0, true)) return false;
-                    } else {
-                        if (!g.copy_slice(&.{cmd}, step.slot, false)) return false;
-                    }
                 },
             }
         }
@@ -1387,6 +1384,10 @@ test "gpu shapes: byte-equal upload skip in cached and direct modes" {
     const d0 = try tracker.stage_direct(gpa, a);
     const d1 = try tracker.stage_direct(gpa, b);
     const d2 = try tracker.stage_direct(gpa, a);
+    const d3 = try tracker.stage_direct(gpa, b);
+    // The changed slots after the first one wait for one upload.
+    try testing.expectEqual(d2.slot, tracker.pending.?);
+    try testing.expectEqual(d2.slot + 1, d3.slot);
     tracker.finish_direct(gpa);
     try testing.expectEqual(UploadState.DirectAction.skip, d0.action);
     try testing.expectEqual(UploadState.DirectAction.cycle_prefix, d1.action);

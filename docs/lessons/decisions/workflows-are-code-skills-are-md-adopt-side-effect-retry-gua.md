@@ -19,4 +19,4 @@ User 2026-12-09: keep workflows as executable code (Lua/native Zig) and skills a
 ## Where
 
 - `server/src/workflow/runtime.zig`
-- `ui/app/subagent_activity.zig`
+- `ui/app/pages/chat/subagents/subagent_activity.zig`

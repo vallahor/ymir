@@ -20,4 +20,4 @@ User decision (2026-12-08): no 'worker' concept remains; use 'agent' for top-lev
 
 - `server/src/codemode/description.zig`
 - `server/src/agent/roles/worker.txt`
-- `ui/app/SubagentProfiles.zig`
+- `ui/app/pages/settings/SubagentProfiles.zig`

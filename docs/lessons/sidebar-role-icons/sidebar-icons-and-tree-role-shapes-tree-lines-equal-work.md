@@ -18,5 +18,5 @@ Session pyramid; supervisor diamond; worker square; reviewer circle; oracle tria
 
 ## Where
 
-- `ui/app/sidebar.zig`
+- `ui/app/layouts/sidebar/sidebar.zig`
 - `ui/gui/tab_paint_test.zig`

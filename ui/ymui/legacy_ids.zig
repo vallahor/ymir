@@ -2,11 +2,13 @@
 const std = @import("std");
 
 const Site = struct {
+    /// The file name with no folder: the folder and its separator differ by module and host.
     file: []const u8,
     function: []const u8,
 
     pub fn matches(site: Site, src: std.lang.SourceLocation) bool {
-        return std.mem.eql(u8, src.file, site.file) and std.mem.eql(u8, src.fn_name, site.function);
+        return std.mem.eql(u8, std.fs.path.basename(src.file), site.file) and
+            std.mem.eql(u8, src.fn_name, site.function);
     }
 };
 

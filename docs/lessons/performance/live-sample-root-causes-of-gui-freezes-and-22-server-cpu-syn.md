@@ -18,8 +18,8 @@ macOS sample of live GUI+runner: (1) 51.4% of GUI main thread frozen in sync lin
 
 ## Where
 
-- `ui/app/link.zig`
-- `ui/app/SubagentDiff.zig`
+- `ui/app/services/link.zig`
+- `ui/app/pages/chat/subagents/SubagentDiff.zig`
 - `server/src/runner/runner.zig`
 - `ui/gui/paint.zig`
 - `ui/gui/window.zig`

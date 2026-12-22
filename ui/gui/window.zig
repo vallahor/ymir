@@ -934,6 +934,8 @@ pub const Renderer = struct {
             if (cached) try r.composite_target();
             try r.draw_hud();
             const start = r.zone_start();
+            // The shapes of the HUD come after the paint.
+            r.gpu_shapes.send_pending();
             const submit = std.Io.Timestamp.now(r.io, .awake);
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
             submit_ns = @intCast(@max(submit.untilNow(r.io, .awake).toNanoseconds(), 0));

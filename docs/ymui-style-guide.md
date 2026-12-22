@@ -83,7 +83,7 @@ row.child(a).child(Gap.w(7)).child(b).child(Gap.w(11)).child(c)   // D2: one gap
 
 | Container | Inset | Source |
 |---|---|---|
-| Window to modal | `xxxl` (32); `sm` (4) in a frame under 800 px wide | `ui/app/settings_window.zig:123` |
+| Window to modal | `xxxl` (32); `sm` (4) in a frame under 800 px wide | `ui/app/pages/settings/settings_window.zig:123` |
 | Page and dialog body | `xxl` (24) | `metrics.zig:31` |
 | Card, bar, header | `md` (8) | `ComponentsPage.zig:198` |
 | Panel tab body | `sm` (4), gap `sm` | `kit/tab_body.zig` |
@@ -137,7 +137,7 @@ its block.
 }
 ```
 
-Wrong (`ui/app/CodeChecks.zig:296-334` on main `b5e6220d7`; audit finding S1): the first row
+Wrong (`ui/app/services/CodeChecks.zig:296-334` on main `b5e6220d7`; audit finding S1): the first row
 is still open when the second row begins, so the second row is drawn in the control slot of
 the first. The two rows show side by side, and the switch moves with the width of the second
 row.
@@ -218,7 +218,7 @@ _ = try ymui.label(ctx, @src(), "No project files found", .{});
 - The title is the name of the value ("Display name"), not a sentence. The description says
   what the value does, in one or two lines.
 - Fields of one page have one width (`.control_width`; the Settings pages use 240,
-  `ui/app/settings_window.zig:52`). The field height is one `ControlSize` (the gallery uses
+  `ui/app/pages/settings/settings_window.zig:52`). The field height is one `ControlSize` (the gallery uses
   `medium`).
 - Each field has an accessible label (`.label`) and a placeholder that is an example, not the
   label.
@@ -302,7 +302,7 @@ defer Field.end(ctx);
 - A dialog that the user can resize saves its size and has an action that restores the
   default size.
 
-Example (`ui/app/QuitDialog.zig:331-338,394-399`):
+Example (`ui/app/layouts/overlays/QuitDialog.zig:331-338,394-399`):
 
 ```zig
 const modal = ymui.Dialog.new()
@@ -322,8 +322,8 @@ var actions = try tree.begin(ctx, div().w(inner).items_center().gap(.sm).pt(.md)
 
 One renderer draws markdown everywhere: a chat reply, the file preview, a dialog body
 (D11). Today the parser is `ui/app/markdown.zig` and the draw code is in
-`ui/app/timeline_view.zig`; the file preview reuses it with `.document = true`
-(`ui/app/MarkdownPreview.zig:117`). The move to one kit component is lane K1
+`ui/app/pages/chat/timeline/timeline_view.zig`; the file preview reuses it with `.document = true`
+(`ui/app/pages/chat/timeline/MarkdownPreview.zig:117`). The move to one kit component is lane K1
 (`kit-gaps.md`). Do not add a second renderer, and do not draw markdown blocks by hand in a
 card.
 
@@ -362,7 +362,7 @@ A rule is checked on the frame, not on the layout inputs (D12, P7). Give each co
 `tag`, draw the frame, read the rects.
 
 ```zig
-// ui/app/settings_window_test.zig: Screen.rect(tag) gives x, y, width, height.
+// ui/app/pages/settings/settings_window_test.zig: Screen.rect(tag) gives x, y, width, height.
 const go = try s.rect("ck_on_go");
 const rust = try s.rect("ck_on_rust");
 const ts = try s.rect("ck_on_typescript");

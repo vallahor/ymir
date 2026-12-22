@@ -71,7 +71,7 @@ Question 2: how many hits and false hits on real lane work? The range
 | `line_long` | 27 | 27 | 0 | 16 are in test files (string literals and test names) |
 | `catch_empty` | 0 | - | - | |
 | `any_type`, `any_error` | 0 | - | - | |
-| `error_set_inferred` | 1 | 1 | 0 | `ui/app/diff_view.zig:3606` |
+| `error_set_inferred` | 1 | 1 | 0 | `ui/app/pages/diff/diff_view.zig:3606` |
 | `text_compare` | 26 | 14 | 10 | 2 not decided |
 | `orelse_unreachable` | 0 | - | - | first form: 8 hits, all false; see below |
 

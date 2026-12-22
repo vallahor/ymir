@@ -85,7 +85,7 @@ the gate finds it after the merge.
 - `gate-25f376a4`: `components_test` "GalleryKit components page renders and handles clicks in
   pixels and cells". `gate-41b7f274`: `screens_test` "app timeline: the patches ... in cells".
   `gate-147f99b2`: `queue_test` "a queued prompt with images only draws chips and no bubble".
-- Guard today: `expect_golden` in `ui/app/composer_test.zig:27`, `host_test.zig:28`,
+- Guard today: `expect_golden` in `ui/app/pages/chat/composer/composer_test.zig:27`, `host_test.zig:28`,
   `popup_test.zig:46`, `screens_test.zig:32`, `ui/ymui/gallery_test.zig:20`,
   `frame_test.zig:36`. Same shape as P2: exact tests that the lane does not select.
 
@@ -111,7 +111,7 @@ the gate finds it after the merge.
 
 - Fix commit `b231b2102`.
 - `ui/ymui/context.zig:303` counts `duplicate_ids`; `ui/ymui/capture.zig:21` writes the count
-  into a capture. 13 test lines assert it is 0 (`ui/app/queue_test.zig:509`,
+  into a capture. 13 test lines assert it is 0 (`ui/app/pages/chat/composer/queue_test.zig:509`,
   `ui/ymui/elements_test.zig:686`, `ui/ymui/frame_test.zig:112`). A screen without such a line
   can ship a duplicate.
 

@@ -18,6 +18,6 @@ Fix Markdown table selection hit-testing; add card display polish + multi-issue/
 
 ## Where
 
-- `ui/app/timeline_view.zig`
-- `ui/app/card.zig`
+- `ui/app/pages/chat/timeline/timeline_view.zig`
+- `ui/app/layouts/overlays/card.zig`
 - `server/src/backend/mcp_server.zig`

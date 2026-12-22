@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3431 entries.
+3442 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (2925)
+## titan (2936)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -544,6 +544,16 @@ titan.base.grid_nav.NavEvent | enum | ui/ymui/titan/base/grid_nav.zig:17 | const
 titan.base.grid_nav.Cell | struct | ui/ymui/titan/base/grid_nav.zig:19 | const Cell = struct { row, col }
 titan.base.grid_nav.GridNav | struct | ui/ymui/titan/base/grid_nav.zig:24 | const GridNav = struct { rows, cols, active, wrap_rows, page_rows }
 titan.base.grid_nav.GridNav.handle | fn | ui/ymui/titan/base/grid_nav.zig:32 | fn handle(nav: *GridNav, key: GridKey) NavEvent
+titan.base.keymap.CHORD_TEXT_BYTES_MAX | const | ui/ymui/titan/base/keymap.zig:8 | const CHORD_TEXT_BYTES_MAX = 32
+titan.base.keymap.Command | enum | ui/ymui/titan/base/keymap.zig:11 | const Command = enum(u8) { none, any, native, ctrl } | The command key of a chord.
+titan.base.keymap.Chord | struct | ui/ymui/titan/base/keymap.zig:21 | const Chord = struct { code, codepoint, command, shift }
+titan.base.keymap.Chord.matches | fn | ui/ymui/titan/base/keymap.zig:28 | fn matches(chord: Chord, key: event.Key, macos: bool) bool
+titan.base.keymap.Chord.write | fn | ui/ymui/titan/base/keymap.zig:42 | fn write(chord: Chord, writer: *std.Io.Writer) std.Io.Writer.Error!void | The chord in the glyphs of macOS ("⌘⇧N").
+titan.base.keymap.Keymap | fn | ui/ymui/titan/base/keymap.zig:75 | fn Keymap(comptime Action: type, comptime Place: type) type | `Action` and `Place` are enums of the app. A place is a fact about the frame: a pane that has
+titan.base.keymap.Keymap.Places | const | ui/ymui/titan/base/keymap.zig:77 | const Places = std.EnumSet(Place)
+titan.base.keymap.Keymap.Binding | struct | ui/ymui/titan/base/keymap.zig:79 | const Binding = struct { action, chord, when, unless, repeats }
+titan.base.keymap.Keymap.find | fn | ui/ymui/titan/base/keymap.zig:92 | fn find(bindings: []const Binding, key: event.Key, places: Places, macos: bool) ?Action | The action of `key`; the last binding that holds answers.
+titan.base.keymap.Keymap.chord_of | fn | ui/ymui/titan/base/keymap.zig:106 | fn chord_of(bindings: []const Binding, action: Action) ?Chord | The chord to show for `action`, or null when it has none.
 titan.base.list_nav.ListKey | enum | ui/ymui/titan/base/list_nav.zig:6 | const ListKey = enum(u8) { previous, next, home, end, page_up, page_down }
 titan.base.list_nav.NavEvent | enum | ui/ymui/titan/base/list_nav.zig:7 | const NavEvent = enum(u8) { none, moved }
 titan.base.list_nav.TYPEAHEAD_BYTES_MAX | const | ui/ymui/titan/base/list_nav.zig:8 | const TYPEAHEAD_BYTES_MAX: u32 = 32
@@ -655,19 +665,20 @@ titan.base.press | module | ui/ymui/titan/base/root.zig:6 | const press = @impor
 titan.base.toggle | module | ui/ymui/titan/base/root.zig:7 | const toggle = @import("toggle.zig")
 titan.base.selection | module | ui/ymui/titan/base/root.zig:8 | const selection = @import("selection.zig")
 titan.base.list_nav | module | ui/ymui/titan/base/root.zig:9 | const list_nav = @import("list_nav.zig")
-titan.base.grid_nav | module | ui/ymui/titan/base/root.zig:10 | const grid_nav = @import("grid_nav.zig")
-titan.base.focus_trap | module | ui/ymui/titan/base/root.zig:11 | const focus_trap = @import("focus_trap.zig")
-titan.base.dismiss | module | ui/ymui/titan/base/root.zig:12 | const dismiss = @import("dismiss.zig")
-titan.base.drag | module | ui/ymui/titan/base/root.zig:13 | const drag = @import("drag.zig")
-titan.base.positioner | module | ui/ymui/titan/base/root.zig:14 | const positioner = @import("positioner.zig")
-titan.base.reduce_motion | module | ui/ymui/titan/base/root.zig:15 | const reduce_motion = @import("reduce_motion.zig")
-titan.base.motion | module | ui/ymui/titan/base/root.zig:16 | const motion = @import("motion.zig")
-titan.base.overscroll | module | ui/ymui/titan/base/root.zig:17 | const overscroll = @import("overscroll.zig")
-titan.base.live_region | module | ui/ymui/titan/base/root.zig:18 | const live_region = @import("live_region.zig")
-titan.base.LiveRegion | alias | ui/ymui/titan/base/root.zig:19 | const LiveRegion = live_region.LiveRegion
-titan.base.Politeness | alias | ui/ymui/titan/base/root.zig:20 | const Politeness = live_region.Politeness
-titan.base.undo_history | module | ui/ymui/titan/base/root.zig:21 | const undo_history = @import("undo_history.zig")
-titan.base.UndoHistory | alias | ui/ymui/titan/base/root.zig:22 | const UndoHistory = undo_history.UndoHistory
+titan.base.keymap | module | ui/ymui/titan/base/root.zig:10 | const keymap = @import("keymap.zig")
+titan.base.grid_nav | module | ui/ymui/titan/base/root.zig:11 | const grid_nav = @import("grid_nav.zig")
+titan.base.focus_trap | module | ui/ymui/titan/base/root.zig:12 | const focus_trap = @import("focus_trap.zig")
+titan.base.dismiss | module | ui/ymui/titan/base/root.zig:13 | const dismiss = @import("dismiss.zig")
+titan.base.drag | module | ui/ymui/titan/base/root.zig:14 | const drag = @import("drag.zig")
+titan.base.positioner | module | ui/ymui/titan/base/root.zig:15 | const positioner = @import("positioner.zig")
+titan.base.reduce_motion | module | ui/ymui/titan/base/root.zig:16 | const reduce_motion = @import("reduce_motion.zig")
+titan.base.motion | module | ui/ymui/titan/base/root.zig:17 | const motion = @import("motion.zig")
+titan.base.overscroll | module | ui/ymui/titan/base/root.zig:18 | const overscroll = @import("overscroll.zig")
+titan.base.live_region | module | ui/ymui/titan/base/root.zig:19 | const live_region = @import("live_region.zig")
+titan.base.LiveRegion | alias | ui/ymui/titan/base/root.zig:20 | const LiveRegion = live_region.LiveRegion
+titan.base.Politeness | alias | ui/ymui/titan/base/root.zig:21 | const Politeness = live_region.Politeness
+titan.base.undo_history | module | ui/ymui/titan/base/root.zig:22 | const undo_history = @import("undo_history.zig")
+titan.base.UndoHistory | alias | ui/ymui/titan/base/root.zig:23 | const UndoHistory = undo_history.UndoHistory
 titan.base.selection.SelectionMode | enum | ui/ymui/titan/base/selection.zig:5 | const SelectionMode = enum(u8) { single, multiple }
 titan.base.selection.SelectGesture | enum | ui/ymui/titan/base/selection.zig:7 | const SelectGesture = enum(u8) { replace, toggle, range } | How a selection gesture extends the current selection.
 titan.base.selection.SelectionEvent | enum | ui/ymui/titan/base/selection.zig:8 | const SelectionEvent = enum(u8) { unchanged, changed }
@@ -888,7 +899,7 @@ titan.containers.data_grid.DataGrid.Activated | struct | ui/ymui/titan/container
 titan.containers.data_grid.DataGrid.Response | union | ui/ymui/titan/containers/data_grid.zig:242 | const Response = union(enum) { none, sorted, resized, reordered, selected, activated } | What happened this frame. Rows are data rows (after `row_order`), columns are data
 titan.containers.data_grid.DataGrid.Memory | struct | ui/ymui/titan/containers/data_grid.zig:252 | const Memory = struct { layout, sort, scroll_y, active, selected, resize, resize_column, resize_width } | The kept state of one grid.
 titan.containers.data_grid.DataGrid.Options | struct | ui/ymui/titan/containers/data_grid.zig:264 | const Options = struct { label, columns, row_count, cells, row_order, row_height, viewport_height, overscan, selection, key, tag, variant, size, disabled, ov...
-titan.containers.data_grid.DataGrid.show | fn | ui/ymui/titan/containers/data_grid.zig:286 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response
+titan.containers.data_grid.DataGrid.show | fn | ui/ymui/titan/containers/data_grid.zig:286 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) Error!Response
 titan.containers.data_table.Column | struct | ui/ymui/titan/containers/data_table.zig:17 | const Column = struct { heading, sort_tag, resize_tag, move_tag, width, min_width, sortable, resizable, alignment }
 titan.containers.data_table.Direction | enum | ui/ymui/titan/containers/data_table.zig:30 | const Direction = enum { ascending, descending }
 titan.containers.data_table.Sort | struct | ui/ymui/titan/containers/data_table.zig:31 | const Sort = struct { column, direction }
@@ -1129,7 +1140,7 @@ titan.content.code_editor.CodeEditor.diagnostic_role | const | ui/ymui/titan/con
 titan.content.code_editor.CodeEditor.component_name | const | ui/ymui/titan/content/code_editor.zig:159 | const component_name = "code_editor"
 titan.content.code_editor.CodeEditor.Response | alias | ui/ymui/titan/content/code_editor.zig:160 | const Response = EditorResponse
 titan.content.code_editor.CodeEditor.Options | struct | ui/ymui/titan/content/code_editor.zig:162 | const Options = struct { label, rope, state, gpa, diagnostics, highlights, visible_lines, key, tag, variant, size, disabled, overrides, slots }
-titan.content.code_editor.CodeEditor.show | fn | ui/ymui/titan/content/code_editor.zig:190 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!EditorResponse
+titan.content.code_editor.CodeEditor.show | fn | ui/ymui/titan/content/code_editor.zig:190 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) Error!EditorResponse
 titan.content.code_editor.column_of | fn | ui/ymui/titan/content/code_editor.zig:528 | fn column_of(rope: *const Rope, offset: u32) u32 | The codepoints from the start of the line to `offset`, at most `LINE_BYTES_MAX`.
 titan.content.code_editor.offset_at_column | fn | ui/ymui/titan/content/code_editor.zig:538 | fn offset_at_column(rope: *const Rope, line: u32, column: u32) u32 | The offset of `column` in `line`, or the line end when the line is shorter.
 titan.content.code_editor.apply_key | fn | ui/ymui/titan/content/code_editor.zig:645 | fn apply_key(rope: *Rope, state: *EditorState, gpa: ?std.mem.Allocator, visible: u32, key: ymui.event.Key, text: []const u8) EditError!?EditorResponse | What `key` does to the editor; null when the editor does not take it.
@@ -1184,7 +1195,7 @@ titan.content.markdown.INLINE_SPANS_MAX | const | ui/ymui/titan/content/markdown
 titan.content.markdown.PATH_SPANS_MAX | const | ui/ymui/titan/content/markdown.zig:43 | const PATH_SPANS_MAX: usize = 64
 titan.content.markdown.INLINE_RUNS_MAX | const | ui/ymui/titan/content/markdown.zig:44 | const INLINE_RUNS_MAX: usize = 256
 titan.content.markdown.INLINE_CHIPS_MAX | const | ui/ymui/titan/content/markdown.zig:45 | const INLINE_CHIPS_MAX: usize = 32
-titan.content.markdown.PathMask | const | ui/ymui/titan/content/markdown.zig:46 | const PathMask = std.StaticBitSet(INLINE_SPANS_MAX)
+titan.content.markdown.PathMask | const | ui/ymui/titan/content/markdown.zig:46 | const PathMask = std.bit_set.Static(INLINE_SPANS_MAX)
 titan.content.markdown.CODE_PARTS_MAX | const | ui/ymui/titan/content/markdown.zig:47 | const CODE_PARTS_MAX: u32 = 64
 titan.content.markdown.LINE_BYTES_MAX | const | ui/ymui/titan/content/markdown.zig:48 | const LINE_BYTES_MAX: usize = 1024
 titan.content.markdown.MARKS_MAX | const | ui/ymui/titan/content/markdown.zig:49 | const MARKS_MAX: usize = 64
@@ -1428,7 +1439,7 @@ titan.controls.badge.Badge.a11y_role | const | ui/ymui/titan/controls/badge.zig:
 titan.controls.badge.Badge.component_name | const | ui/ymui/titan/controls/badge.zig:19 | const component_name = "badge"
 titan.controls.badge.Badge.Response | enum | ui/ymui/titan/controls/badge.zig:21 | const Response = enum(u8) { shown }
 titan.controls.badge.Badge.Options | struct | ui/ymui/titan/controls/badge.zig:23 | const Options = struct { label, variant, key, tag, size, overrides, slots }
-titan.controls.badge.Badge.show | fn | ui/ymui/titan/controls/badge.zig:33 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) parts.Error!Response
+titan.controls.badge.Badge.show | fn | ui/ymui/titan/controls/badge.zig:33 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) parts.Error!Response
 titan.controls.button.Button | fn | ui/ymui/titan/controls/button.zig:11 | fn Button(comptime Spec: type) type
 titan.controls.button.Button.Part | alias | ui/ymui/titan/controls/button.zig:13 | const Part = catalog.ButtonPart
 titan.controls.button.Button.Variant | alias | ui/ymui/titan/controls/button.zig:14 | const Variant = Spec.ButtonVariant
@@ -1441,7 +1452,7 @@ titan.controls.button.Button.Response | union | ui/ymui/titan/controls/button.zi
 titan.controls.button.Button.Response.is_pressed | fn | ui/ymui/titan/controls/button.zig:26 | fn is_pressed(response: Response) bool
 titan.controls.button.Button.Memory | struct | ui/ymui/titan/controls/button.zig:32 | const Memory = struct { presses } | Kept per button across frames.
 titan.controls.button.Button.Options | struct | ui/ymui/titan/controls/button.zig:34 | const Options = struct { label, key, tag, variant, size, disabled, loading, selected, overrides, slots }
-titan.controls.button.Button.show | fn | ui/ymui/titan/controls/button.zig:47 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) parts.Error!Response
+titan.controls.button.Button.show | fn | ui/ymui/titan/controls/button.zig:47 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) parts.Error!Response
 titan.controls.button.Button.resolve | fn | ui/ymui/titan/controls/button.zig:101 | fn resolve(cx: *Cx, variant: Variant, size: tokens.ControlSize, interaction: recipe.InteractionState, part: Part, overrides: *const Overrides) recipe.Resolve...
 titan.controls.button_bar.new | fn | ui/ymui/titan/controls/button_bar.zig:9 | fn new() Element | The row; the caller adds the id, the tag and the buttons.
 titan.controls.calendar.Date | struct | ui/ymui/titan/controls/calendar.zig:23 | const Date = struct { year, month, day }
@@ -1545,7 +1556,7 @@ titan.controls.combobox.Combobox.option_role | const | ui/ymui/titan/controls/co
 titan.controls.combobox.Combobox.component_name | const | ui/ymui/titan/controls/combobox.zig:138 | const component_name = "combobox"
 titan.controls.combobox.Combobox.Response | union | ui/ymui/titan/controls/combobox.zig:140 | const Response = union(enum) { none, query_changed, selected, opened, closed }
 titan.controls.combobox.Combobox.Options | struct | ui/ymui/titan/controls/combobox.zig:150 | const Options = struct { label, options, disabled_options, filter, loading, placeholder, empty_text, loading_text, key, tag, variant, size, disabled, page_si...
-titan.controls.combobox.Combobox.show | fn | ui/ymui/titan/controls/combobox.zig:173 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response
+titan.controls.combobox.Combobox.show | fn | ui/ymui/titan/controls/combobox.zig:173 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) Error!Response
 titan.controls.date_picker.DatePattern | module | ui/ymui/titan/controls/date_picker.zig:17 | const DatePattern = @import("DatePattern.zig")
 titan.controls.date_picker.DateFormat | union | ui/ymui/titan/controls/date_picker.zig:18 | const DateFormat = union(enum) { iso, month_first, day_first, pattern }
 titan.controls.date_picker.PRESETS_MAX | const | ui/ymui/titan/controls/date_picker.zig:26 | const PRESETS_MAX = 6
@@ -1988,7 +1999,7 @@ titan.controls.toggle.Toggle.Response | union | ui/ymui/titan/controls/toggle.zi
 titan.controls.toggle.Toggle.Response.value | fn | ui/ymui/titan/controls/toggle.zig:28 | fn value(response: Response) base_toggle.ToggleValue
 titan.controls.toggle.Toggle.Response.checked | fn | ui/ymui/titan/controls/toggle.zig:34 | fn checked(response: Response) bool
 titan.controls.toggle.Toggle.Options | struct | ui/ymui/titan/controls/toggle.zig:39 | const Options = struct { label, key, tag, value, initial, size, disabled, overrides, slots }
-titan.controls.toggle.Toggle.show | fn | ui/ymui/titan/controls/toggle.zig:52 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) parts.Error!Response
+titan.controls.toggle.Toggle.show | fn | ui/ymui/titan/controls/toggle.zig:52 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) parts.Error!Response
 titan.controls.toggle_widget.Face | union | ui/ymui/titan/controls/toggle_widget.zig:16 | const Face = union(enum) { text, icon }
 titan.controls.toggle_widget.Options | struct | ui/ymui/titan/controls/toggle_widget.zig:21 | const Options = struct { key, tag, disabled, tab_index, variant, size }
 titan.controls.toggle_widget.toggle_button | fn | ui/ymui/titan/controls/toggle_widget.zig:31 | fn toggle_button(ctx: *Context, src: SourceLocation, face: Face, on: *bool, options: Options) Error!bool | Changes `on` on click, Enter or Space. An icon face has an accessible name.
@@ -2002,17 +2013,17 @@ titan.core.Runtime.begin_frame | fn | ui/ymui/titan/core.zig:53 | fn begin_frame
 titan.core.Runtime.end_frame | fn | ui/ymui/titan/core.zig:64 | fn end_frame(runtime: *Runtime) recipe.RecipeMetrics | Ends a frame: evicts unseen state and returns the frame's recipe metrics.
 titan.core.BoxMeta | struct | ui/ymui/titan/core.zig:75 | const BoxMeta = struct { semantic, accessible_label, tag, state }
 titan.core.CoreContext | struct | ui/ymui/titan/core.zig:82 | const CoreContext = struct { ui, runtime, io }
-titan.core.CoreContext.make_id | fn | ui/ymui/titan/core.zig:87 | fn make_id(core: *const CoreContext, src: std.builtin.SourceLocation, key: ymui.id.Key) Error!ymui.Id
+titan.core.CoreContext.make_id | fn | ui/ymui/titan/core.zig:87 | fn make_id(core: *const CoreContext, src: std.lang.SourceLocation, key: ymui.id.Key) Error!ymui.Id
 titan.core.CoreContext.push_element_scope | fn | ui/ymui/titan/core.zig:95 | fn push_element_scope(core: *CoreContext, id: ymui.Id) Error!void
 titan.core.CoreContext.pop_element_scope | fn | ui/ymui/titan/core.zig:102 | fn pop_element_scope(core: *CoreContext, id: ymui.Id) void
 titan.core.CoreContext.current_element | fn | ui/ymui/titan/core.zig:109 | fn current_element(core: *const CoreContext) ymui.Id
 titan.core.CoreContext.use_state | fn | ui/ymui/titan/core.zig:116 | fn use_state(core: *CoreContext, comptime T: type, initial: T) Error!*T | The value of type `T` kept for the current element scope.
 titan.core.CoreContext.state_at | fn | ui/ymui/titan/core.zig:121 | fn state_at(core: *CoreContext, comptime T: type, id: ymui.Id, tag: u32, initial: T) Error!*T | The value of type `T` kept for element `id` and `tag`.
-titan.core.CoreContext.interact | fn | ui/ymui/titan/core.zig:136 | fn interact(core: *CoreContext, src: std.builtin.SourceLocation, id: ymui.Id, inert: bool) Error!press.PressStatus | The press status of element `id` from this frame's input.
+titan.core.CoreContext.interact | fn | ui/ymui/titan/core.zig:136 | fn interact(core: *CoreContext, src: std.lang.SourceLocation, id: ymui.Id, inert: bool) Error!press.PressStatus | The press status of element `id` from this frame's input.
 titan.core.CoreContext.open_box | fn | ui/ymui/titan/core.zig:154 | fn open_box(core: *CoreContext, id: ymui.Id, style: *const recipe.ResolvedStyle, meta: BoxMeta) Error!void
-titan.core.CoreContext.open_part | fn | ui/ymui/titan/core.zig:164 | fn open_part(core: *CoreContext, src: std.builtin.SourceLocation, key: ymui.id.Key, style: *const recipe.ResolvedStyle) Error!ymui.Id | A box with no semantic role for one part of a component.
+titan.core.CoreContext.open_part | fn | ui/ymui/titan/core.zig:164 | fn open_part(core: *CoreContext, src: std.lang.SourceLocation, key: ymui.id.Key, style: *const recipe.ResolvedStyle) Error!ymui.Id | A box with no semantic role for one part of a component.
 titan.core.CoreContext.close_box | fn | ui/ymui/titan/core.zig:175 | fn close_box(core: *CoreContext) void
-titan.core.CoreContext.text | fn | ui/ymui/titan/core.zig:179 | fn text(core: *CoreContext, src: std.builtin.SourceLocation, key: ymui.id.Key, content: []const u8, style: *const recipe.ResolvedStyle) Error!ymui.Id
+titan.core.CoreContext.text | fn | ui/ymui/titan/core.zig:179 | fn text(core: *CoreContext, src: std.lang.SourceLocation, key: ymui.id.Key, content: []const u8, style: *const recipe.ResolvedStyle) Error!ymui.Id
 titan.core.CoreContext.record | fn | ui/ymui/titan/core.zig:195 | fn record(core: *CoreContext, entry: inspector_file.ProvenanceRecord) void
 titan.core.CoreContext.metrics | fn | ui/ymui/titan/core.zig:199 | fn metrics(core: *CoreContext) *recipe.RecipeMetrics
 titan.core.CoreContext.timer_start | fn | ui/ymui/titan/core.zig:203 | fn timer_start(core: *const CoreContext) i96
@@ -2244,7 +2255,7 @@ titan.overlays.app_menu_bar.AppMenuBar.item_role | const | ui/ymui/titan/overlay
 titan.overlays.app_menu_bar.AppMenuBar.component_name | const | ui/ymui/titan/overlays/app_menu_bar.zig:322 | const component_name = "app_menu_bar"
 titan.overlays.app_menu_bar.AppMenuBar.Response | alias | ui/ymui/titan/overlays/app_menu_bar.zig:323 | const Response = MenuBarResponse
 titan.overlays.app_menu_bar.AppMenuBar.Options | struct | ui/ymui/titan/overlays/app_menu_bar.zig:325 | const Options = struct { label, menus, key, tag, variant, size, disabled, overrides, slots }
-titan.overlays.app_menu_bar.AppMenuBar.show | fn | ui/ymui/titan/overlays/app_menu_bar.zig:343 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!MenuBarResponse
+titan.overlays.app_menu_bar.AppMenuBar.show | fn | ui/ymui/titan/overlays/app_menu_bar.zig:343 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) Error!MenuBarResponse
 titan.overlays.context_menu.new | fn | ui/ymui/titan/overlays/context_menu.zig:15 | fn new() ContextMenu
 titan.overlays.context_menu.key | fn | ui/ymui/titan/overlays/context_menu.zig:19 | fn key(context_menu: ContextMenu, value: id_file.Key) ContextMenu
 titan.overlays.context_menu.tag | fn | ui/ymui/titan/overlays/context_menu.zig:25 | fn tag(context_menu: ContextMenu, value: []const u8) ContextMenu
@@ -2321,28 +2332,28 @@ titan.overlays.hover_card.HoverCard.component_name | const | ui/ymui/titan/overl
 titan.overlays.hover_card.HoverCard.Response | union | ui/ymui/titan/overlays/hover_card.zig:102 | const Response = union(enum) { closed, opening, open, closing } | What the card does this frame. `open` carries where the card is.
 titan.overlays.hover_card.HoverCard.Memory | struct | ui/ymui/titan/overlays/hover_card.zig:110 | const Memory = struct { timing, presence, stepped_ms, surface } | The kept timers and the enter and exit motion of one hover card.
 titan.overlays.hover_card.HoverCard.Options | struct | ui/ymui/titan/overlays/hover_card.zig:118 | const Options = struct { label, content, key, tag, variant, size, disabled, open_delay_ms, close_delay_ms, side, @"align", surface_size, motion, overrides, s...
-titan.overlays.hover_card.HoverCard.show | fn | ui/ymui/titan/overlays/hover_card.zig:139 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) parts.Error!Response
+titan.overlays.hover_card.HoverCard.show | fn | ui/ymui/titan/overlays/hover_card.zig:139 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) parts.Error!Response
 titan.overlays.menu.ITEMS_MAX | const | ui/ymui/titan/overlays/menu.zig:33 | const ITEMS_MAX = 256
 titan.overlays.menu.SUBMENU_DEPTH_MAX | const | ui/ymui/titan/overlays/menu.zig:34 | const SUBMENU_DEPTH_MAX = 3
-titan.overlays.menu.Kind | union | ui/ymui/titan/overlays/menu.zig:42 | const Kind = union(enum) { action, separator, checked, radio, submenu }
-titan.overlays.menu.Item | struct | ui/ymui/titan/overlays/menu.zig:43 | const Item = struct { label, shortcut, tag, kind, disabled, parent, tip, icon }
-titan.overlays.menu.CloseCause | enum | ui/ymui/titan/overlays/menu.zig:58 | const CloseCause = enum { escape, outside_press, picked, programmatic, focus_lost, tab }
-titan.overlays.menu.Result | struct | ui/ymui/titan/overlays/menu.zig:59 | const Result = struct { opened, closed, picked, fired }
-titan.overlays.menu.Options | struct | ui/ymui/titan/overlays/menu.zig:68 | const Options = struct { key, tag, disabled, tab_index, side, align_to, width, origin }
-titan.overlays.menu.DropdownOptions | struct | ui/ymui/titan/overlays/menu.zig:81 | const DropdownOptions = struct { button, trigger_tag }
-titan.overlays.menu.new | fn | ui/ymui/titan/overlays/menu.zig:88 | fn new() Menu
-titan.overlays.menu.key | fn | ui/ymui/titan/overlays/menu.zig:92 | fn key(menu: Menu, value: id_file.Key) Menu
-titan.overlays.menu.tag | fn | ui/ymui/titan/overlays/menu.zig:98 | fn tag(menu: Menu, value: []const u8) Menu
-titan.overlays.menu.disabled | fn | ui/ymui/titan/overlays/menu.zig:104 | fn disabled(menu: Menu, value: bool) Menu
-titan.overlays.menu.tab_index | fn | ui/ymui/titan/overlays/menu.zig:110 | fn tab_index(menu: Menu, value: u16) Menu
-titan.overlays.menu.side | fn | ui/ymui/titan/overlays/menu.zig:116 | fn side(menu: Menu, value: Popover.Side) Menu
-titan.overlays.menu.align_to | fn | ui/ymui/titan/overlays/menu.zig:122 | fn align_to(menu: Menu, value: Popover.Align) Menu
-titan.overlays.menu.width | fn | ui/ymui/titan/overlays/menu.zig:129 | fn width(menu: Menu, value: ?f32) Menu | In frame units. Null: the widest row.
-titan.overlays.menu.origin | fn | ui/ymui/titan/overlays/menu.zig:136 | fn origin(menu: Menu, value: ?metrics.Point) Menu | The point where a pointer opened the menu; null uses the anchor box.
-titan.overlays.menu.show | fn | ui/ymui/titan/overlays/menu.zig:200 | fn show(menu: Menu, ctx: *Context, src: SourceLocation, anchor: Id, open: *bool, items: []const Item) Error!Result | A menu anchored to the box `anchor`. Call it every frame, also when closed, to get the
-titan.overlays.menu.show_context | fn | ui/ymui/titan/overlays/menu.zig:219 | fn show_context(menu: Menu, ctx: *Context, src: SourceLocation, target: Id, open: *bool, items: []const Item, at: ?metrics.Point) Error!Result | The entry of `ContextMenu`. A right press on `target` opens the menu at the press with no
-titan.overlays.menu.dropdown | fn | ui/ymui/titan/overlays/menu.zig:256 | fn dropdown(menu: Menu, ctx: *Context, src: SourceLocation, label: []const u8, open: *bool, items: []const Item, options: DropdownOptions) Error!Result | A primary button that fires `fired`, and an adjacent caret that opens and anchors the menu.
-titan.overlays.menu.element | fn | ui/ymui/titan/overlays/menu.zig:287 | fn element(menu: Menu, name: []const u8, open: *bool, trigger_el: elements.Element, items: []const Item) elements.Element | The menu as a view element named `name`, anchored to `trigger_el`. A pick queues the
+titan.overlays.menu.Kind | union | ui/ymui/titan/overlays/menu.zig:46 | const Kind = union(enum) { action, separator, checked, radio, submenu }
+titan.overlays.menu.Item | struct | ui/ymui/titan/overlays/menu.zig:47 | const Item = struct { label, shortcut, tag, kind, disabled, parent, tip, icon }
+titan.overlays.menu.CloseCause | enum | ui/ymui/titan/overlays/menu.zig:62 | const CloseCause = enum { escape, outside_press, picked, programmatic, focus_lost, tab }
+titan.overlays.menu.Result | struct | ui/ymui/titan/overlays/menu.zig:63 | const Result = struct { opened, closed, picked, fired }
+titan.overlays.menu.Options | struct | ui/ymui/titan/overlays/menu.zig:72 | const Options = struct { key, tag, disabled, tab_index, side, align_to, width, origin }
+titan.overlays.menu.DropdownOptions | struct | ui/ymui/titan/overlays/menu.zig:85 | const DropdownOptions = struct { button, trigger_tag }
+titan.overlays.menu.new | fn | ui/ymui/titan/overlays/menu.zig:92 | fn new() Menu
+titan.overlays.menu.key | fn | ui/ymui/titan/overlays/menu.zig:96 | fn key(menu: Menu, value: id_file.Key) Menu
+titan.overlays.menu.tag | fn | ui/ymui/titan/overlays/menu.zig:102 | fn tag(menu: Menu, value: []const u8) Menu
+titan.overlays.menu.disabled | fn | ui/ymui/titan/overlays/menu.zig:108 | fn disabled(menu: Menu, value: bool) Menu
+titan.overlays.menu.tab_index | fn | ui/ymui/titan/overlays/menu.zig:114 | fn tab_index(menu: Menu, value: u16) Menu
+titan.overlays.menu.side | fn | ui/ymui/titan/overlays/menu.zig:120 | fn side(menu: Menu, value: Popover.Side) Menu
+titan.overlays.menu.align_to | fn | ui/ymui/titan/overlays/menu.zig:126 | fn align_to(menu: Menu, value: Popover.Align) Menu
+titan.overlays.menu.width | fn | ui/ymui/titan/overlays/menu.zig:133 | fn width(menu: Menu, value: ?f32) Menu | In frame units. Null: the widest row.
+titan.overlays.menu.origin | fn | ui/ymui/titan/overlays/menu.zig:140 | fn origin(menu: Menu, value: ?metrics.Point) Menu | The point where a pointer opened the menu; null uses the anchor box.
+titan.overlays.menu.show | fn | ui/ymui/titan/overlays/menu.zig:204 | fn show(menu: Menu, ctx: *Context, src: SourceLocation, anchor: Id, open: *bool, items: []const Item) Error!Result | A menu anchored to the box `anchor`. Call it every frame, also when closed, to get the
+titan.overlays.menu.show_context | fn | ui/ymui/titan/overlays/menu.zig:223 | fn show_context(menu: Menu, ctx: *Context, src: SourceLocation, target: Id, open: *bool, items: []const Item, at: ?metrics.Point) Error!Result | The entry of `ContextMenu`. A right press on `target` opens the menu at the press with no
+titan.overlays.menu.dropdown | fn | ui/ymui/titan/overlays/menu.zig:260 | fn dropdown(menu: Menu, ctx: *Context, src: SourceLocation, label: []const u8, open: *bool, items: []const Item, options: DropdownOptions) Error!Result | A primary button that fires `fired`, and an adjacent caret that opens and anchors the menu.
+titan.overlays.menu.element | fn | ui/ymui/titan/overlays/menu.zig:291 | fn element(menu: Menu, name: []const u8, open: *bool, trigger_el: elements.Element, items: []const Item) elements.Element | The menu as a view element named `name`, anchored to `trigger_el`. A pick queues the
 titan.overlays.notifications.NOTICES_MAX | const | ui/ymui/titan/overlays/notifications.zig:20 | const NOTICES_MAX: u32 = 8
 titan.overlays.notifications.TITLE_BYTES_MAX | const | ui/ymui/titan/overlays/notifications.zig:21 | const TITLE_BYTES_MAX: u32 = 96
 titan.overlays.notifications.BODY_BYTES_MAX | const | ui/ymui/titan/overlays/notifications.zig:22 | const BODY_BYTES_MAX: u32 = 256
@@ -2383,7 +2394,7 @@ titan.overlays.notifications.Notifications.a11y_role | const | ui/ymui/titan/ove
 titan.overlays.notifications.Notifications.component_name | const | ui/ymui/titan/overlays/notifications.zig:277 | const component_name = "notifications"
 titan.overlays.notifications.Notifications.Response | alias | ui/ymui/titan/overlays/notifications.zig:278 | const Response = NotificationResponse
 titan.overlays.notifications.Notifications.Options | struct | ui/ymui/titan/overlays/notifications.zig:280 | const Options = struct { label, queue, x, y, key, tag, variant, size, overrides, slots }
-titan.overlays.notifications.Notifications.show | fn | ui/ymui/titan/overlays/notifications.zig:299 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!NotificationResponse
+titan.overlays.notifications.Notifications.show | fn | ui/ymui/titan/overlays/notifications.zig:299 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) Error!NotificationResponse
 titan.overlays.overlay_bar.wheel | fn | ui/ymui/titan/overlays/overlay_bar.zig:32 | fn wheel(bar: *OverlayBar, ctx: *Context, target: Target) void | Read sideways wheel events before the containing vertical list reads them.
 titan.overlays.overlay_bar.band_height | fn | ui/ymui/titan/overlays/overlay_bar.zig:45 | fn band_height(ctx: *const Context) f32 | The height of the band at the bottom of the box where the bar draws. A list ends its
 titan.overlays.overlay_bar.clamp_offset | fn | ui/ymui/titan/overlays/overlay_bar.zig:49 | fn clamp_offset(bar: *OverlayBar, next: f32) void
@@ -2913,7 +2924,7 @@ titan.shell.dock.Dock.Response | union | ui/ymui/titan/shell/dock.zig:663 | cons
 titan.shell.dock.Dock.Memory | struct | ui/ymui/titan/shell/dock.zig:674 | const Memory = struct { tab_drag, dragged, resize, resize_area, resize_ratio, resize_room } | The kept state of one dock between frames.
 titan.shell.dock.Dock.PanelSource | struct | ui/ymui/titan/shell/dock.zig:684 | const PanelSource = struct { context, title, draw } | The title and content of a panel; only read during the `show` call that receives it.
 titan.shell.dock.Dock.Options | struct | ui/ymui/titan/shell/dock.zig:690 | const Options = struct { label, state, panels, width, height, divider_px, tab_bar_px, zoom_label, restore_label, key, tag, variant, size, disabled, overrides...
-titan.shell.dock.Dock.show | fn | ui/ymui/titan/shell/dock.zig:740 | fn show(cx: *Cx, src: std.builtin.SourceLocation, options: Options) Error!Response
+titan.shell.dock.Dock.show | fn | ui/ymui/titan/shell/dock.zig:740 | fn show(cx: *Cx, src: std.lang.SourceLocation, options: Options) Error!Response
 titan.shell.kit_dock.Region | enum | ui/ymui/titan/shell/kit_dock.zig:14 | const Region = enum { center, left, right, bottom }
 titan.shell.kit_dock.Edge | enum | ui/ymui/titan/shell/kit_dock.zig:15 | const Edge = enum { left, right, bottom }
 titan.shell.kit_dock.PANELS_MAX | alias | ui/ymui/titan/shell/kit_dock.zig:16 | const PANELS_MAX = Tabs.ITEMS_MAX

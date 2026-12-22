@@ -20,7 +20,7 @@ pub const LIGHTS_MARGIN = 12;
 /// The close button's left edge, in points.
 const LIGHTS_X = 14;
 /// The middle of the app's title strip from the window's top, in points: the frame gap (2) and
-/// half the strip (30), `ui/app/frame_layout.zig` Sizes.PIXELS at the ui scale 1.
+/// half the strip (30), `ui/app/layouts/shell/frame_layout.zig` Sizes.PIXELS at the ui scale 1.
 const STRIP_MIDDLE_Y = 2 + 30 / 2;
 
 /// NSWindowStyleMaskFullSizeContentView.

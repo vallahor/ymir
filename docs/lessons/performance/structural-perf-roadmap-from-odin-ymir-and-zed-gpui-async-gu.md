@@ -19,6 +19,6 @@ Queue 3 structural perf lanes after current wave: (1) PERF-ASYNC-WIRE-GUI: multi
 ## Where
 
 - `ui/client/client.zig`
-- `ui/app/link.zig`
+- `ui/app/services/link.zig`
 - `server/src/host/host.zig`
 - `server/src/runner/runner.zig`

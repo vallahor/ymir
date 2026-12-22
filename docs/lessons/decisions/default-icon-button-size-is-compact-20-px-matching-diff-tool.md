@@ -18,5 +18,5 @@ User decision (2026-12-08, screenshot of diff toolbar): the default icon button 
 
 ## Where
 
-- `ui/app/diff_view.zig`
+- `ui/app/pages/diff/diff_view.zig`
 - `ui/ymui/kit/icon_button.zig`

@@ -11,7 +11,7 @@ other themes the whole block was too bright, and the real error marks did not st
 
 ## Cause
 
-`draw_output_content` and `draw_line` in `ui/app/timeline_view.zig` took `.danger` for every
+`draw_output_content` and `draw_line` in `ui/app/pages/chat/timeline/timeline_view.zig` took `.danger` for every
 plain line of a failed call. The reference does the same (`src/gui/app_tools.odin:750` at
 `a0301b53d`).
 
@@ -27,6 +27,6 @@ failed output body uses it. The X icon, the "exit N" label and the error-line ma
 
 - `ui/ymui/themes.zig`: `DANGER_TEXT_PERCENT`, `danger_text`, `theme`.
 - `ui/ymui/command.zig`: `ColorToken.danger_text`.
-- `ui/app/timeline_view.zig`: `draw_output_content`, `draw_line`.
+- `ui/app/pages/chat/timeline/timeline_view.zig`: `draw_output_content`, `draw_line`.
 - Tests: `themes: each theme has a danger_text of muted with danger, apart from danger`,
   `tool output: a failed call's body is danger_text, its X and exit mark stay danger`.

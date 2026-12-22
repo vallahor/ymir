@@ -18,6 +18,6 @@ Add a native Zig GitHub forge module (owner/repo detection from origin, vault/ke
 
 ## Where
 
-- `ui/app/github.zig`
+- `ui/app/pages/source_control/github.zig`
 - `server/src/subagent/start_git.zig`
 - `server/src/subagent/start_context.zig`

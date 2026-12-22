@@ -425,6 +425,38 @@ test "kit menu: type ahead finds a prefix and skips disabled matches" {
     try equal(4, probe.screen.picked.?);
 }
 
+test "kit menu: a pointer that rests on a row opens its submenu, and one that crosses keeps it" {
+    var probe: Probe = try .init(pixels);
+    defer probe.deinit();
+    try probe.settle();
+    try probe.click("trigger");
+    try probe.ui.move_to(probe.ctx, "more");
+    try probe.settle();
+    try equal(null, probe.ctx.find_tag("view"));
+    probe.ui.clock_ms += 150;
+    try probe.settle();
+    _ = try probe.box("view");
+
+    // The way to the submenu crosses another row for a moment.
+    try probe.ui.move_to(probe.ctx, "radio");
+    try probe.settle();
+    probe.ui.clock_ms += 100;
+    try probe.settle();
+    _ = try probe.box("view");
+    try probe.ui.move_to(probe.ctx, "view");
+    try probe.settle();
+    probe.ui.clock_ms += 500;
+    try probe.settle();
+    _ = try probe.box("view");
+
+    try probe.ui.move_to(probe.ctx, "copy");
+    try probe.settle();
+    probe.ui.clock_ms += 400;
+    try probe.settle();
+    try equal(null, probe.ctx.find_tag("view"));
+    try expect(probe.screen.open);
+}
+
 test "kit menu: three nested submenus take arrows, Escape and clicks" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();

@@ -1065,8 +1065,8 @@ When the WP5 Clay-vs-Levi oracle passes all 5 scenes and Levi meets or beats the
    - `ui/gui/settings.zig:76` (replace `clay_elements_max` with Levi slot capacity option).
    - `ui/gui/tab_paint_test.zig:2044-2135` (migrate `CLAY_MEASURE_WORDS_*`, `clay_measure_words_max`, `clay_error_count` assertions to Levi `MeasureCache` / layout error stats).
    - `ui/gui/paint.zig:28,40,1736` and `ui/gui/image_store_test.zig:89` (update Clay comments/test title).
-   - `ui/app/qa_fuzz_test.zig:145,479,495,498,819,820,948` and `ui/app/sidebar_child_test.zig:309` (replace `clay_error_count` and `clay_elements_max` with Levi counters/options).
-   - `ui/app/settings_about.zig:110` (**mandatory per §7.1:** remove `"Clay (Zlib)"` from the in-app About licence summary in the same atomic commit).
+   - `ui/app/qa_fuzz_test.zig:145,479,495,498,819,820,948` and `ui/app/layouts/sidebar/sidebar_child_test.zig:309` (replace `clay_error_count` and `clay_elements_max` with Levi counters/options).
+   - `ui/app/pages/settings/settings_about.zig:110` (**mandatory per §7.1:** remove `"Clay (Zlib)"` from the in-app About licence summary in the same atomic commit).
    - `ui/app/{diff_body,diff_view,screens_test,settings_window,settings_window_test,timeline_view}.zig` (remove stale Clay comments and workarounds).
 4. **Remove dependency pin, build steps, release checks, and server test fixtures:**
    - `build.zig.zon:161-165`: delete the `.clay = .{ ... }` entry.

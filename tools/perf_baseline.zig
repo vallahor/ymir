@@ -3,6 +3,7 @@
 //! Run it in ReleaseFast: `zig build perf_baseline -Dui=gui -Doptimize=ReleaseFast`.
 //! Every later work package compares its numbers with this report.
 const std = @import("std");
+const c = @import("sdl");
 const builtin = @import("builtin");
 const gui = @import("gui");
 const ymui = @import("ymui");
@@ -37,6 +38,11 @@ const FLEX_COLUMNS = 8;
 const FRAMES_MAX = 2048;
 const SNAPSHOT_BYTES_MAX = 16 << 20;
 
+/// The pause before each frame of a window run.
+const WINDOW_PAUSE_MS = 16;
+
+const Target = @FieldType(gui.window.Options, "target");
+
 const Scene = union(enum) {
     app: *ymir_app.App,
     gallery: *titan.gallery.Gallery,
@@ -47,6 +53,9 @@ const Scene = union(enum) {
 const Sample = struct {
     layout_ns: u64,
     frame_ns: u64,
+    /// Before the renderer takes the frame: app code, elements and layout.
+    build_ns: u64,
+    paint_ns: u64,
     nodes: u32,
     solved_nodes: u32,
     commands: u32,
@@ -63,6 +72,8 @@ const Sample = struct {
 const Samples = struct {
     layout_ns: [FRAMES_MAX]u64 = undefined,
     frame_ns: [FRAMES_MAX]u64 = undefined,
+    build_ns: [FRAMES_MAX]u64 = undefined,
+    paint_ns: [FRAMES_MAX]u64 = undefined,
     nodes: u64 = 0,
     solved_nodes: u64 = 0,
     commands: u64 = 0,
@@ -79,6 +90,8 @@ const Samples = struct {
         if (s.len >= FRAMES_MAX) return;
         s.layout_ns[s.len] = sample.layout_ns;
         s.frame_ns[s.len] = sample.frame_ns;
+        s.build_ns[s.len] = sample.build_ns;
+        s.paint_ns[s.len] = sample.paint_ns;
         s.nodes += sample.nodes;
         s.solved_nodes += sample.solved_nodes;
         s.commands += sample.commands;
@@ -99,6 +112,10 @@ const Summary = struct {
     layout_p95_us: f64,
     frame_p50_us: f64,
     frame_p95_us: f64,
+    build_p50_us: f64,
+    build_p95_us: f64,
+    paint_p50_us: f64,
+    paint_p95_us: f64,
     nodes: f64,
     solved_nodes: f64,
     commands: f64,
@@ -130,6 +147,10 @@ fn summarize(s: *Samples) Summary {
         .layout_p95_us = percentile_us(s.layout_ns[0..s.len], 95),
         .frame_p50_us = percentile_us(s.frame_ns[0..s.len], 50),
         .frame_p95_us = percentile_us(s.frame_ns[0..s.len], 95),
+        .build_p50_us = percentile_us(s.build_ns[0..s.len], 50),
+        .build_p95_us = percentile_us(s.build_ns[0..s.len], 95),
+        .paint_p50_us = percentile_us(s.paint_ns[0..s.len], 50),
+        .paint_p95_us = percentile_us(s.paint_ns[0..s.len], 95),
         .nodes = @as(f64, @floatFromInt(s.nodes)) / n,
         .solved_nodes = @as(f64, @floatFromInt(s.solved_nodes)) / n,
         .commands = @as(f64, @floatFromInt(s.commands)) / n,
@@ -156,6 +177,9 @@ const Bench = struct {
         const allocations_before = bench.counter.snapshot().allocations;
         const levi_before = bench.ctx.levi_stats();
         const sub_before = bench.ctx.subtree_cache_stats();
+        // A frame that comes before the display took the last one waits for it inside a draw
+        // call: with a pause between frames the times are work only.
+        if (r.surface == null) try bench.io.sleep(.fromMilliseconds(WINDOW_PAUSE_MS), .awake);
         const start = std.Io.Timestamp.now(bench.io, .awake);
         r.observing = true;
         r.sample = .{};
@@ -177,6 +201,7 @@ const Bench = struct {
             return err;
         };
         var built_frame = try ymui.context.end_observed(bench.ctx, r);
+        const build_ns = start.untilNow(bench.io, .awake).toNanoseconds();
         try r.end_frame(&built_frame);
         const frame_ns = start.untilNow(bench.io, .awake).toNanoseconds();
         const allocations = bench.counter.snapshot().allocations - allocations_before;
@@ -188,6 +213,8 @@ const Bench = struct {
         return .{
             .layout_ns = r.sample.ns.get(.layout),
             .frame_ns = @intCast(@max(frame_ns, 0)),
+            .build_ns = @intCast(@max(build_ns, 0)),
+            .paint_ns = r.sample.ns.get(.paint),
             .nodes = built_frame.layout_nodes,
             .solved_nodes = levi_after.solved_nodes_last_frame,
             .commands = @intCast(built_frame.commands.len),
@@ -475,6 +502,7 @@ const Report = struct {
     unchanged_cold: Summary,
     unchanged: Summary,
     cache_bytes: u64,
+    target: Target,
     l1_cache_bytes: usize,
     l2_cache_bytes: usize,
     l3_cache_bytes: usize,
@@ -515,6 +543,12 @@ fn write_row(w: *std.Io.Writer, name: []const u8, s: Summary) !void {
         },
     );
 }
+fn write_phase_row(w: *std.Io.Writer, name: []const u8, s: Summary) !void {
+    try w.print("| {s} | {d:.1} / {d:.1} | {d:.1} / {d:.1} | {d:.1} / {d:.1} |\n", .{
+        name,           s.build_p50_us, s.build_p95_us, s.paint_p50_us,
+        s.paint_p95_us, s.frame_p50_us, s.frame_p95_us,
+    });
+}
 
 fn write_report(w: *std.Io.Writer, report: *const Report) !void {
     const cold_ratio_p50_pct = if (report.unchanged_cold.layout_p50_us > 0)
@@ -551,7 +585,7 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         \\- OS / arch: {t} / {t}
         \\- Build mode: {t}
         \\- Display refresh: {d:.0} Hz (primary display; 0 = no display reported)
-        \\- Renderer: offscreen SDL3 target, cached paint, {d}x{d} logical pixels
+        \\- Renderer: {s}, cached paint, {d}x{d} logical pixels
         \\- Session: {d} turns ({d} timeline items)
         \\
         \\## Frame scenes (section 3.5)
@@ -572,6 +606,10 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
         builtin.cpu.arch,
         builtin.mode,
         report.refresh_hz,
+        switch (report.target) {
+            .offscreen => "software (no GPU: paint is not the cost of the real window)",
+            .window => "GPU window, no vsync",
+        },
         WIDTH,
         HEIGHT,
         TURNS,
@@ -584,6 +622,14 @@ fn write_report(w: *std.Io.Writer, report: *const Report) !void {
     try write_row(w, "Simple flex containers (100x8)", report.flex);
     try write_row(w, "Settings page", report.settings);
     try write_row(w, "Gallery", report.gallery);
+    try w.writeAll("\n### Phases (p50 / p95 us)\n\n" ++
+        "The rest of a frame is composite and submit.\n\n" ++
+        "| Scene | Build and layout | Paint | Frame |\n|---|---|---|---|\n");
+    try write_phase_row(w, "Unchanged", report.unchanged);
+    try write_phase_row(w, "Streaming", report.streaming);
+    try write_phase_row(w, "Scroll, 20 rows", report.scroll);
+    try write_phase_row(w, "Scroll, input step", report.input);
+    try write_phase_row(w, "Settings", report.settings);
     try w.print(
         \\
         \\## WP7 acceptance checks (section 3.5)
@@ -671,9 +717,10 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var out_path: []const u8 = DEFAULT_OUT;
+    var target: Target = .offscreen;
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
-        const Flag = enum { @"--out" };
+        const Flag = enum { @"--out", @"--window" };
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse return error.UnknownArgument;
         switch (flag) {
             .@"--out" => {
@@ -681,6 +728,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (index >= args.len) return error.MissingOutPath;
                 out_path = args[index];
             },
+            .@"--window" => target = .window,
         }
     }
 
@@ -689,14 +737,22 @@ pub fn main(init: std.process.Init) !u8 {
     var counter = CountingAllocator.init(io, large.allocator());
     const gpa = counter.allocator();
     var renderer: Renderer = undefined;
+    if (target == .window) {
+        // The window shows for a few seconds and must not take the focus of the user.
+        if (!c.SDL_SetHint("SDL_MAC_BACKGROUND_APP", "1") or
+            !c.SDL_SetHint("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", "0")) return error.HintRefused;
+    }
     try renderer.init(gpa, io, .{
-        .target = .offscreen,
+        .target = target,
         .paint_mode = .cached,
         .width = WIDTH,
         .height = HEIGHT,
         .display = .{ .reduce_motion = true },
     });
     defer renderer.deinit();
+    // The wait for the display would hide the cost of a frame.
+    if (target == .window and !c.SDL_SetRenderVSync(renderer.sdl_renderer, 0))
+        return error.VsyncKept;
     var app: ymir_app.App = .init(gpa);
     defer app.deinit();
     try app.set_sessions(&.{
@@ -721,6 +777,7 @@ pub fn main(init: std.process.Init) !u8 {
     try open_session(&bench, &app, "s_start", STARTUP_TURNS, .latin);
     _ = try bench.frame(.{ .app = &app });
     var report: Report = undefined;
+    report.target = target;
     report.startup_first_ms = elapsed_ms(io, main_start);
     report.rss_start_mib = rss_mib();
     report.refresh_hz = renderer.primary_display_refresh_hz();
@@ -810,7 +867,11 @@ pub fn main(init: std.process.Init) !u8 {
     try bench.frames(.{ .gallery = &gallery }, MEASURED_FRAMES, samples);
     report.gallery = summarize(samples);
 
-    report.startup_warm_ms = try startup_ms(io, large.allocator());
+    // A second window in one process would share the event queue: only the offscreen run has it.
+    report.startup_warm_ms = switch (target) {
+        .offscreen => try startup_ms(io, large.allocator()),
+        .window => std.math.nan(f64),
+    };
 
     var text: std.Io.Writer.Allocating = .init(init.gpa);
     defer text.deinit();

@@ -1,6 +1,7 @@
 //! Rebuild & reload's build off the UI thread: `zig build` in ymir's source folder, its
 //! standard output and error kept, and a flag that the frame loop reads (the reference's job:
-//! src/rebuild/job_posix.odin). The state and the notes are ui/app/Rebuild.zig. The runner is
+//! src/rebuild/job_posix.odin). The state and the notes are
+//! ui/app/services/Rebuild.zig. The runner is
 //! a comptime parameter, so a test gives its own and no real build runs.
 const std = @import("std");
 const Rebuild = @import("ymir_app").Rebuild;

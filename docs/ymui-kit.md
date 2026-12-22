@@ -122,7 +122,7 @@ default 22, medium 28, large 32 (`metrics.ControlSize`).
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:120
 .child(Button.new("b_xs").tag("comp_b_xs").label("Compact 18").size(.xs))
-// ui/app/CleanupDialog.zig:699
+// ui/app/layouts/overlays/CleanupDialog.zig:699
 return ymui.Button.draw(ctx, @src(), label, .{
 ```
 
@@ -144,7 +144,7 @@ A square button with one icon, an optional tooltip and a loading spinner. The sh
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:214
 .child(IconButton.action("comp_kit_pin", .oct_pin, 24).tooltip("Pin"))
-// ui/app/sidebar.zig:2229-2235
+// ui/app/layouts/sidebar/sidebar.zig:2229-2235
 const pin_look: kit.IconButton.Options = .{
     .shape = .action,
     .side = side,
@@ -178,7 +178,7 @@ A switch with a label. A click, Enter or Space flips it.
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:272
 .child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
-// ui/app/CodeChecks.zig:304
+// ui/app/services/CodeChecks.zig:304
 if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
 ```
 
@@ -227,7 +227,7 @@ The small role takes the caption face.
 - Chain: `Picker.new(name)`, `.label`, `.max_w`, `.text_role`, `.h`, `.no_tab_stop`, `.on_click`.
 
 ```zig
-// ui/app/diff_view.zig:1949-1950
+// ui/app/pages/diff/diff_view.zig:1949-1950
 row = row.child(Picker.new("source").tag("source").label(pass.source).no_tab_stop()
     .h(.{ .fixed = sizes.label_button }).on_click(cx.listener(toggle_source_menu)));
 ```
@@ -240,7 +240,7 @@ pointer.
 - Chain: `TextLink.new(label_element)`, `.tag`, `.on_click`.
 
 ```zig
-// ui/app/sidebar.zig:2114
+// ui/app/layouts/sidebar/sidebar.zig:2114
 links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
 ```
 
@@ -268,7 +268,7 @@ and parses units such as `"10 s"` or `"100%"`.
 - Part tags: `TAG.less`, `TAG.field`, `TAG.more`.
 
 ```zig
-// ui/app/SettingsPages.zig:650
+// ui/app/pages/settings/SettingsPages.zig:650
 ymui.NumberInput.new(.none).value(&seconds).min(1).max(FULL_DELAY_MAX_S).step(1)
     .codec(SECONDS_CODEC).label("Full access highlight duration").tag("full_delay").show(ctx, @src())
 ```
@@ -286,7 +286,7 @@ ends; a click on an enabled option chooses it. The frame is a `segmented` named 
 - Part tags: `TAG.N` for option N.
 
 ```zig
-// ui/app/SettingsPages.zig:496
+// ui/app/pages/settings/SettingsPages.zig:496
 ymui.Segmented.new(&send_idx, &send_labels)
     .tag("set_send")
     .accessible_label("Send with")
@@ -308,7 +308,7 @@ Tab-only focus ring, password masking with reveal, clear button, and max length.
   `.element()` with `.on_change` and `.on_submit`.
 
 ```zig
-// ui/app/InstallSkills.zig:330
+// ui/app/layouts/overlays/InstallSkills.zig:330
 const input = try ymui.TextField.new(.none).value(&buffer)
     .tag("skill_install_path")
     .label("Skill folder path or git link")
@@ -332,7 +332,7 @@ spans, folds, decorations, and Find bar).
   `.tab_index`, `.show(ctx, src)`, or `.element()` with `.on_change` and `.on_submit`.
 
 ```zig
-// ui/app/diff_body.zig:408
+// ui/app/pages/diff/diff_body.zig:408
 _ = try ymui.Editor.new(.none).value(&buffer)
     .tag("diff_comment")
     .placeholder("Add a comment…")
@@ -354,7 +354,7 @@ events, no tab stop.
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:321
 .child(Badge.new("Online", .success).tag("comp_kit_badge"))
-// ui/app/ask_card.zig:1617
+// ui/app/pages/chat/ask/ask_card.zig:1617
 try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
 ```
 
@@ -371,7 +371,7 @@ replaces `badge.tag`.
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:323
 .child(Tag.new("Zig", .accent).tag("comp_kit_tag"))
-// ui/app/mention_chips.zig:483
+// ui/app/pages/chat/composer/mention_chips.zig:483
 const res = try ymui.Tag.draw(ctx, src, label, .{
 ```
 
@@ -385,7 +385,7 @@ A key name in a small cap (a digit, Enter, Cmd+K): the chip look with mono text.
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:227
 .child(KeyHint.new("Cmd+K"))
-// ui/app/ask_card.zig:1714
+// ui/app/pages/chat/ask/ask_card.zig:1714
 try titan.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
 ```
 
@@ -398,7 +398,7 @@ for a width.
 - Chain: `DiffStat.new(add, del, gap)`.
 
 ```zig
-// ui/app/diff_view.zig:1954
+// ui/app/pages/diff/diff_view.zig:1954
 const stat = DiffStat.new(pass.totals.add, pass.totals.del, m.gap(.sm));
 ```
 
@@ -409,7 +409,7 @@ The tail of a folded group: a dot in the color of its most urgent row and the co
 - Chain: `FoldSummary.new(dot, count)`. Begin/end: `FoldSummary.put`.
 
 ```zig
-// ui/app/sidebar.zig:2250
+// ui/app/layouts/sidebar/sidebar.zig:2250
 try row.lower(ctx, kit.FoldSummary.new(dot, head.sessions));
 ```
 
@@ -421,7 +421,7 @@ band gives a still caption. Muted and `.ui` unless `text_color` and `text_role` 
 - Chain: `ShimmerLabel.new(text, sweep)`.
 
 ```zig
-// ui/app/timeline_view.zig:4221
+// ui/app/pages/chat/timeline/timeline_view.zig:4221
 .child(kit.ShimmerLabel.new(caption, live_sweep(ctx, step))));
 ```
 
@@ -434,9 +434,9 @@ An empty box of a fixed size that keeps two siblings apart. Gap 0 gives no box.
 - Chain: `Gap.w(width)`, `Gap.h(height)`. Begin/end: `Gap.put_w`, `Gap.put_h`.
 
 ```zig
-// ui/app/sidebar.zig:2220
+// ui/app/layouts/sidebar/sidebar.zig:2220
 try row.lower(ctx, kit.Gap.w(@as(f32, @floatFromInt(head.depth)) * sizes.icon_tile));
-// ui/app/files_view.zig:341
+// ui/app/pages/files/files_view.zig:341
 try kit.Gap.put_w(ctx, @src(), indent);
 ```
 
@@ -448,7 +448,7 @@ one pixel in pixels and none in cells.
 - Chain: `Rule.h(thickness)`, `Rule.v(thickness)`. Begin/end: `Rule.put_h`, `Rule.put_v`.
 
 ```zig
-// ui/app/crumb_menu.zig:313
+// ui/app/layouts/shell/crumb_menu.zig:313
 try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
 ```
 
@@ -459,7 +459,7 @@ A full-width row whose items sit on one center line, xs apart.
 - Chain: `CenterRow.new()`, then `.child(...)`.
 
 ```zig
-// ui/app/git_panel.zig:1048
+// ui/app/pages/source_control/git_panel.zig:1048
 const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
 ```
 
@@ -470,7 +470,7 @@ A full-width row whose items sit sm apart in its middle, on both axes.
 - Chain: `ButtonBar.new()`, then `.child(...)` or a `begin` with the buttons.
 
 ```zig
-// ui/app/start_view.zig:136
+// ui/app/pages/start/start_view.zig:136
 var starts = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
 ```
 
@@ -481,7 +481,7 @@ A line of a fixed height across its parent, with one text centered on its cross 
 - Chain: `TextLine.new(text_element, height)`, `.overflow_x_hidden`, padding.
 
 ```zig
-// ui/app/palette.zig:1569
+// ui/app/layouts/overlays/palette.zig:1569
 .child(TextLine.new(name, line_height).overflow_x_hidden())
 ```
 
@@ -497,7 +497,7 @@ color comes from `text_color` (`.text` without one), the glyph size from `icon_s
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:210
 .child(IconTile.new(.oct_folder, 20).text_color(.muted))
-// ui/app/sidebar.zig:1880
+// ui/app/layouts/sidebar/sidebar.zig:1880
 try kit.IconTile.put(ctx, @src(), .oct_search, sizes.icon_tile, color, null);
 ```
 
@@ -509,9 +509,9 @@ The mark of a fold: down while open, right while closed, muted unless given a co
 - Chain: `Chevron.new(open)` (an `Icon` element). Begin/end: `Chevron.put(ctx, @src(), open, look)`.
 
 ```zig
-// ui/app/diff_view.zig:2413
+// ui/app/pages/diff/diff_view.zig:2413
 .child(icon_cell(pixels, titan.components.Chevron.new(file.open), sizes.row_icon))
-// ui/app/ask_card.zig:1090
+// ui/app/pages/chat/ask/ask_card.zig:1090
 try titan.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
 ```
 
@@ -528,7 +528,7 @@ so an action in the row takes its click before the row.
   `SideRow.meta(text, color)`. `SideRow.right_press(ctx, hit)` is the hook of the row's menu.
 
 ```zig
-// ui/app/sidebar.zig:2269-2272
+// ui/app/layouts/sidebar/sidebar.zig:2269-2272
 var row = kit.SideRow.header(id, hit, .{ .height = sizes.folder, .hot = hit.hovered })
     .tag("project_loose").border(drop_line_border(show_drop)).border_color(.accent)
     .child(kit.SideRow.icon(.archive, sizes.icon_tile, archive_color))
@@ -544,7 +544,7 @@ control is the control's.
 - Chain: `ListRow.new()`, `.key`, `.h`, `.px`, `.bg`, `.child`, `.on_click`.
 
 ```zig
-// ui/app/diff_view.zig:2398
+// ui/app/pages/diff/diff_view.zig:2398
 var row = ListRow.new().key(index).tag(frame_tag(window, "file", index))
 ```
 
@@ -562,7 +562,7 @@ Tool output, the Diff view and the file preview use it.
   `OverlayBar.draw(ctx, id, tag, box, shown, bar)`.
 
 ```zig
-// ui/app/files_view.zig draw_lines
+// ui/app/pages/files/files_view.zig draw_lines
 bar.wheel(ctx, target);
 kit.OverlayBar.drag(&files.bar_grab, ctx, bar_id, visible, &bar);
 try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, shown, bar);
@@ -581,7 +581,7 @@ settings fields and the terminal use it.
   `menu.draw(ctx, src, tag, rows)` returns the index of the picked row.
 
 ```zig
-// ui/app/field_menu.zig draw_menu
+// ui/app/layouts/overlays/field_menu.zig draw_menu
 const index = try menu.draw(ctx, @src(), tag, menu_rows(prompt, enabled, &rows)) orelse
     return null;
 ```
@@ -607,7 +607,7 @@ and submenus (`Item.parent`), each pane a card in the popup layer. Each card pad
 - Element: `.element(name, &open, trigger, items)` with `.on_pick` and `.on_close`.
 
 ```zig
-// ui/app/files_view.zig draw_menu
+// ui/app/pages/files/files_view.zig draw_menu
 const result = try ymui.Menu.new().tag("files_menu")
     .show(ctx, @src(), anchor, &shown, MENU_ITEMS);
 ```
@@ -623,7 +623,7 @@ caller that takes the right press itself opens it with `.at(point)` and its own 
   the target opens it only at the `.at` point.
 
 ```zig
-// ui/app/ctx_menu.zig CtxMenu.show
+// ui/app/layouts/overlays/ctx_menu.zig CtxMenu.show
 const result = try ymui.ContextMenu.new().tag("ctx_menu").at(menu.at)
     .show(ctx, @src(), .none, &open, rows[0..items.len]);
 ```
@@ -641,7 +641,7 @@ is a div:
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig:205
 .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
-// ui/app/ask_card.zig:1598
+// ui/app/pages/chat/ask/ask_card.zig:1598
 var row = try tree.begin(ctx, titan.components.OptionRow.new(.{
 ```
 
@@ -656,7 +656,7 @@ projects and New session.
 - Chain: `ChoiceRow.new(ChoiceRow.Look)`, then `.with_id`, `.tag` and the children.
 
 ```zig
-// ui/app/crumb_menu.zig draw_project
+// ui/app/layouts/shell/crumb_menu.zig draw_project
 var line = ChoiceRow.new(.{
     .height = sizes.chip,
     .hot = hit.hovered,
@@ -683,7 +683,7 @@ strips, the panel strip, the terminal tabs and the image tabs.
   `tab_stop`: the Tab key stops on it.
 
 ```zig
-// ui/app/diff_view.zig panel_strip
+// ui/app/pages/diff/diff_view.zig panel_strip
 view.dock_views = try ctx.make_id(@src(), .none);
 {
     var tree = elements.open(ctx);
@@ -707,7 +707,7 @@ The body column of a panel tab: full width, `.sm` padding, `.sm` gap. The Git an
 - Chain: `TabBody.new()`, then `.child`.
 
 ```zig
-// ui/app/git_panel.zig:1042
+// ui/app/pages/source_control/git_panel.zig:1042
 const status_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
 ```
 
@@ -720,7 +720,7 @@ bookmark and operation rows use it.
 - Chain: `FoldEntry.new()`, children: the row, then `FoldEntry.actions()` with the actions.
 
 ```zig
-// ui/app/git_panel.zig:1559
+// ui/app/pages/source_control/git_panel.zig:1559
 const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
 ```
 
@@ -822,7 +822,7 @@ the notice size and a popup shadow.
   `ToastCard.height` give the notice size.
 
 ```zig
-// ui/app/toasts.zig:644, 649, 655
+// ui/app/layouts/shell/toasts.zig:644, 649, 655
 const box = ToastCard.new(ctx, border).key(card.at);
 } else _ = box.child(ToastCard.message(toast.text()));
 _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
@@ -838,7 +838,7 @@ for the self-contained queue (8 placements, 24 px edge inset, hover pause, Escap
   `show(ctx, @src(), &toasts)` or `begin(ctx, @src())` / `ToastHost.end(ctx)`.
 
 ```zig
-// ui/app/toasts.zig, ui/ymui/titan/gallery/ComponentsPage.zig
+// ui/app/layouts/shell/toasts.zig, ui/ymui/titan/gallery/ComponentsPage.zig
 const stack = try ToastHost.new().tag("toasts").padding(.xl).begin(ctx, @src());
 defer ToastHost.end(ctx);
 ```
@@ -906,7 +906,7 @@ cleanup dialogs use them.
 ```zig
 // ui/ymui/titan/gallery/ComponentsPage.zig section_kit
 .child(DialogHeader.new("DialogHeader", .{
-// ui/app/EndSession.zig
+// ui/app/layouts/overlays/EndSession.zig
 if (try DialogHeader.show(ctx, @src(), title, .{
 ```
 
@@ -965,7 +965,7 @@ The wheel scrolls it; `reveal` scrolls a row into view; `scrolls(false)` leaves 
 parent. Begin/end only.
 
 ```zig
-// ui/app/InstallSkills.zig:570-571
+// ui/app/layouts/overlays/InstallSkills.zig:570-571
 _ = try PageColumn.new().begin(c, @src());
 defer PageColumn.end(c);
 ```
@@ -975,7 +975,7 @@ defer PageColumn.end(c);
 A section title over a rule, with the reference space above and under it. Begin/end only.
 
 ```zig
-// ui/app/CodeChecks.zig:281
+// ui/app/services/CodeChecks.zig:281
 try SectionHeader.new("Checkers").tag("checks_head").show(ctx, @src());
 ```
 

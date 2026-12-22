@@ -7,6 +7,7 @@ pub const press = @import("press.zig");
 pub const toggle = @import("toggle.zig");
 pub const selection = @import("selection.zig");
 pub const list_nav = @import("list_nav.zig");
+pub const keymap = @import("keymap.zig");
 pub const grid_nav = @import("grid_nav.zig");
 pub const focus_trap = @import("focus_trap.zig");
 pub const dismiss = @import("dismiss.zig");
@@ -27,6 +28,7 @@ test {
     _ = @import("toggle.zig");
     _ = @import("selection.zig");
     _ = @import("list_nav.zig");
+    _ = @import("keymap.zig");
     _ = @import("grid_nav.zig");
     _ = @import("focus_trap.zig");
     _ = @import("dismiss.zig");

@@ -21,7 +21,7 @@ copied):
   `ui/ymui/element.zig`, `ui/ymui/renderer.zig`, `ui/ymui/state.zig`, `ui/ymui/focus.zig`,
   `ui/ymui/view.zig`, `ui/ymui/scroll.zig`, `ui/ymui/measured_list.zig`, `ui/gui/measure_cache.zig`,
   `ui/gui/window.zig`, `ui/gui/paint.zig`, `ui/gui/damage.zig`, `ui/gui/font.zig`,
-  `ui/app/timeline_view.zig`, `ui/app/status.zig`, `ui/app/diff_view.zig`,
+  `ui/app/pages/chat/timeline/timeline_view.zig`, `ui/app/layouts/status/status.zig`, `ui/app/pages/diff/diff_view.zig`,
   `docs/ymui-elements.md`, and `tools/elements_bench.zig`.
 
 ## Executive Verdict: Source Study or Invented?
@@ -54,7 +54,7 @@ existing `ymui` / `gui` infrastructure (`ui/ymui/view.zig`, `ui/ymui/measured_li
   1102-1109). On the 200-chip benchmark, this beats the begin/end API by ~7 %
   (`docs/ymui-elements.md`, lines 172-187).
 - **Coexistence and visual parity**: `elements.mount` lowers into the active Clay frame alongside
-  begin/end code (`ui/app/status.zig`, line 1321; `ui/app/diff_view.zig`, line 2008), and
+  begin/end code (`ui/app/layouts/status/status.zig`, line 1321; `ui/app/pages/diff/diff_view.zig`, line 2008), and
   `ui/ymui/components.zig` wraps existing `ymui` widgets and theme tokens without breaking golden
   records.
 
@@ -72,8 +72,8 @@ existing `ymui` / `gui` infrastructure (`ui/ymui/view.zig`, `ui/ymui/measured_li
    lines 105-136) to throw away and rebuild the entire frame. GPUI dirties only the notified entity
    and its ancestors, then skips unchanged `.cached()` subtrees.
 4. **Ignored our existing subtree cache**: `ui/ymui/view.zig` already implements Clay subtree replay
-   (used in `ui/app/diff_view.zig`, `ui/app/prompt_footer.zig`, `ui/app/sidebar.zig`, and
-   `ui/app/title_strip.zig`), but `ui/ymui/elements.zig` neither exposes nor calls it.
+   (used in `ui/app/pages/diff/diff_view.zig`, `ui/app/pages/chat/composer/prompt_footer.zig`, `ui/app/layouts/sidebar/sidebar.zig`, and
+   `ui/app/layouts/shell/title_strip.zig`), but `ui/ymui/elements.zig` neither exposes nor calls it.
 5. **Monolithic uber-`Node` plus thread-local `SlotStore`**: Every `div()` and `text()` allocates
    the same ~50-field `Node` carrying button icons, spinner rotation, tooltips, 7 `ListenerIndex`
    slots, and `Widget` (`ui/ymui/elements.zig`, lines 648-701). Component options spill into a
@@ -235,8 +235,8 @@ existing `ymui` / `gui` infrastructure (`ui/ymui/view.zig`, `ui/ymui/measured_li
 
 - **Subtree caching**: `ui/ymui/view.zig` already implements Clay subtree replay (`VIEWS_MAX = 8`,
   `ELEMENTS_MAX = 128`, `COMMANDS_MAX = 256`, `TEXT_BYTES_MAX = 16384`), used in
-  `ui/app/diff_view.zig` (line 1916), `ui/app/prompt_footer.zig` (line 134), `ui/app/sidebar.zig`
-  (line 1846), and `ui/app/title_strip.zig` (line 90). A clean view emits one Clay marker and
+  `ui/app/pages/diff/diff_view.zig` (line 1916), `ui/app/pages/chat/composer/prompt_footer.zig` (line 134), `ui/app/layouts/sidebar/sidebar.zig`
+  (line 1846), and `ui/app/layouts/shell/title_strip.zig` (line 90). A clean view emits one Clay marker and
   replays declarations, commands, hitboxes, and tab stops (`ui/ymui/view.zig`, lines 123-165),
   invalidating on pointer entry, input, focus/capture ownership, timer wake, theme/metrics/measure
   generation change, or key mismatch. `ui/ymui/elements.zig` does not wire it at all.
@@ -368,7 +368,7 @@ existing `ymui` / `gui` infrastructure (`ui/ymui/view.zig`, `ui/ymui/measured_li
   (which already uses `ymui`'s deferred layer stack, placement, backdrop, and Escape focus restore)
   and lowers children via `window.lower(child_el)`.
 - **`List` and the timeline question**:
-  - **Finding**: `ui/app/timeline_view.zig` (lines 3787-3811) **already virtualizes the timeline**
+  - **Finding**: `ui/app/pages/chat/timeline/timeline_view.zig` (lines 3787-3811) **already virtualizes the timeline**
     via `ymui.scroll.scroll_list_begin` with `.measured` and per-row cached `band()` heights, and
     `ui/ymui/measured_list.zig` already provides a standalone row-height cache. The live begin/end
     timeline does **not** need a brand-new virtualizer.
@@ -452,7 +452,7 @@ allocations.
 
 ### 4. Add a Variable-Height Virtual List Component for `ymui.elements`
 
-- **Why**: `ui/app/timeline_view.zig` (line 3787) already virtualizes the begin/end timeline with
+- **Why**: `ui/app/pages/chat/timeline/timeline_view.zig` (line 3787) already virtualizes the begin/end timeline with
   `scroll_list_begin(.measured)`. Migrating the timeline or any long feed onto `ymui.elements`
   today would regress to O(N) `overflow_y_scroll` or hit fixed-row-height `List.virtual`.
 - **Change**: Add `components.MeasuredList` (or `MessageScroller`) wrapping

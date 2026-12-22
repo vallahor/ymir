@@ -311,7 +311,7 @@ stop at the first refusal. Do not truncate input into a passing shape.
 it to see criterion, expected vs observed, repair and authorized receipt links. In the plan
 show the still-open criterion with the same reason; in the net detail show transition, sequence
 and whether tokens stayed put or a result awaits settlement. Use typed wire details, not client
-revalidation or a regex over refusal text. Reuse `ui/app/timeline_view.zig:5202,6319` and the
+revalidation or a regex over refusal text. Reuse `ui/app/pages/chat/timeline/timeline_view.zig:5202,6319` and the
 existing `plan_view.zig` and `net_panel.zig` in `ui/app/`. Keep the error mark distinct from the
 muted body (`docs/lessons/decisions/a-failed-tool-s-output-body-is-danger-text-not-danger.md:18-24`).
 

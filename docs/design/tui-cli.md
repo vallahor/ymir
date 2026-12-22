@@ -314,10 +314,10 @@ Parallel lane `yw_a0fd8415c61bed42` owns the GUI split and decides where shared 
 
 ### From `ui/app/` (currently imported via `@import("ymir_app")`)
 
-1. **`status` (`ui/app/status.zig`):** `Status`, `MODE_SETTING`, `THINKING_SETTING`, `SETTINGS`, `thinking_options`, `context_percent`, `model_chip_name`.
-2. **`subagent_activity` (`ui/app/subagent_activity.zig`):** `workflow_line`, `WorkflowState`, `NOW_BYTES_MAX`.
+1. **`status` (`ui/app/layouts/status/status.zig`):** `Status`, `MODE_SETTING`, `THINKING_SETTING`, `SETTINGS`, `thinking_options`, `context_percent`, `model_chip_name`.
+2. **`subagent_activity` (`ui/app/pages/chat/subagents/subagent_activity.zig`):** `workflow_line`, `WorkflowState`, `NOW_BYTES_MAX`.
 3. **`ProviderUsage` (`ui/app/ProviderUsage.zig`):** `F3` provider usage polling and formatting.
-4. **User JSON theme parser:** A lightweight loader for `~/.ymir/themes/*.json` (schema subset of `ui/app/WindowThemes.zig` without GUI window/split state).
+4. **User JSON theme parser:** A lightweight loader for `~/.ymir/themes/*.json` (schema subset of `ui/app/pages/settings/WindowThemes.zig` without GUI window/split state).
 
 ### From `ui/client/` and `ghostty-vt`
 

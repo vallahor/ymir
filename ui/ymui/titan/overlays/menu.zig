@@ -1,8 +1,9 @@
 //! An action menu on the chained elements: rows, separators, check and radio marks, shortcut
 //! hints and nested submenus, each pane a card in the popup layer. The caller owns `open`.
 //! Keys: Up and Down move with wrap, Home and End go to the ends, a letter moves to the next
-//! row that starts with the typed text, Enter or Space picks, Right opens a submenu, Left and
-//! Escape close the deepest pane, and Tab closes the menu. Disabled rows and separators are
+//! row that starts with the typed text, Enter or Space picks, Right or a pointer that rests on
+//! the row opens a submenu, Left and Escape close the deepest pane, and Tab closes the
+//! menu. Disabled rows and separators are
 //! skipped. A close returns the focus to the control that opened the menu.
 
 const std = @import("std");
@@ -38,6 +39,10 @@ const ROW_GAP: metrics.Space = .menu_row_gap;
 const PANE_COUNT_MAX = SUBMENU_DEPTH_MAX + 1;
 const QUERY_BYTES_MAX = 16;
 const TYPE_TIMEOUT_MS = 600;
+/// The pointer rests on a submenu row this long before the submenu opens.
+const OPEN_MS = 100;
+/// The pointer rests on another row this long before an open submenu closes.
+const LEAVE_MS = 300;
 
 pub const Kind = union(enum) { action, separator, checked: bool, radio: bool, submenu };
 pub const Item = struct {
@@ -605,6 +610,74 @@ fn open_child(state: *State, items: []const Item, index: u8) void {
     state.count += 1;
     state.query_len = 0;
 }
+/// The row under the pointer that waits to become the open one.
+const Intent = struct {
+    level: u8 = 0,
+    index: u8 = 0,
+    /// The pointer lit the active row, so it draws as hovered, not as picked by the keys.
+    by_pointer: bool = false,
+    /// 0: nothing waits.
+    deadline_ms: u64 = 0,
+};
+
+fn intent_of(ctx: *Context, owner: Id) Error!*Intent {
+    return ctx.state(Intent, id_file.make(owner, @src(), .none), 0, .{});
+}
+
+/// Lights the row under a pointer that moves and opens its submenu after `OPEN_MS`. While a
+/// submenu is open, the row beside it must keep the pointer for `LEAVE_MS`: the straight way
+/// from a row to its submenu crosses the rows between them.
+fn follow_pointer(
+    ctx: *Context,
+    src: SourceLocation,
+    state: *State,
+    intent: *Intent,
+    items: []const Item,
+    level: usize,
+    index: u8,
+) void {
+    const pane = &state.panes[level];
+    const child_open = level + 1 < state.count;
+    if (child_open and state.panes[level + 1].parent == index) {
+        intent.deadline_ms = 0;
+        return;
+    }
+    const waits = intent.deadline_ms != 0 and intent.level == level and intent.index == index;
+    if (!waits) {
+        if (!pointer_moved(ctx)) return;
+        if (!child_open and pane.active != index) {
+            pane.active = index;
+            intent.by_pointer = true;
+            state.query_len = 0;
+            ctx.refresh(src);
+        }
+        if (!child_open and items[index].kind != .submenu) {
+            intent.deadline_ms = 0;
+            return;
+        }
+        intent.level = @intCast(level);
+        intent.index = index;
+        intent.deadline_ms = ctx.now_ms +| @as(u64, if (child_open) LEAVE_MS else OPEN_MS);
+    }
+    if (ctx.now_ms < intent.deadline_ms) {
+        ctx.wake_at(intent.deadline_ms, src);
+        return;
+    }
+    intent.deadline_ms = 0;
+    state.count = @intCast(level + 1);
+    pane.active = index;
+    open_child(state, items, index);
+    // A pointer open lights no row of the child.
+    if (state.count > level + 1) state.top().active = null;
+    ctx.refresh(src);
+}
+
+fn pointer_moved(ctx: *Context) bool {
+    for (ctx.frame_events()) |event| {
+        if (event.data == .motion) return true;
+    }
+    return false;
+}
 
 fn pane_key(id: Id, level: usize) u64 {
     assert(level < PANE_COUNT_MAX);
@@ -693,6 +766,10 @@ fn draw_pane(
             if (ctx.take_focus(target)) ctx.focus = owner;
         }
     }
+    const intent = try intent_of(ctx, owner);
+    // A key took over, or the pointer reached the child pane: the wait is over.
+    if (style.force_reveal) intent.* = .{};
+    if (pointer_level == level and intent.level < level) intent.deadline_ms = 0;
     const window = try scroll.scroll_list_begin(ctx, @src(), rows.len, .{
         .rows = visible,
         .row_height = style.row_height,
@@ -706,8 +783,19 @@ fn draw_pane(
     for (window.first..window.end) |row| {
         const index = rows.storage[row];
         const can_click = pointer_level == level;
-        if (try draw_row(ctx, src, items[index], index, pane.active, style.row_height, can_click)) {
+        const drawn = try draw_row(
+            ctx,
+            src,
+            items[index],
+            index,
+            if (intent.by_pointer and level + 1 == state.count) null else pane.active,
+            style.row_height,
+            can_click,
+        );
+        if (drawn.hovered) follow_pointer(ctx, src, state, intent, items, level, index);
+        if (drawn.picked) {
             if (items[index].kind != .submenu) return .{ .picked = index };
+            intent.* = .{};
             state.count = @intCast(level + 1);
             pane.active = index;
             open_child(state, items, index);
@@ -758,6 +846,7 @@ fn mark_width(ctx: *const Context) f32 {
     return if (ctx.metrics.unit == .pixel) ctx.metrics.line else 1;
 }
 
+const RowResult = struct { picked: bool = false, hovered: bool = false };
 fn draw_row(
     ctx: *Context,
     src: SourceLocation,
@@ -766,7 +855,7 @@ fn draw_row(
     active: ?u8,
     height: f32,
     can_click: bool,
-) Error!bool {
+) Error!RowResult {
     const marker: command.Icon = switch (item.kind) {
         .checked => |enabled| if (enabled) .check else .none,
         .radio => |enabled| if (enabled) .circle_check else .none,
@@ -783,7 +872,7 @@ fn draw_row(
         });
         defer ctx.close();
         try component.divider(ctx, @src(), .{});
-        return false;
+        return .{};
     }
     var hovered = false;
     var picked = false;
@@ -827,7 +916,7 @@ fn draw_row(
         if (item.kind == .submenu) try draw_mark(ctx, @src(), .chevron_right, look.text());
     }
     if (item.tip.len != 0) try Tooltip.new(id).text(item.tip).side(.beside).show(ctx);
-    return picked;
+    return .{ .picked = picked, .hovered = hovered };
 }
 
 fn draw_mark(

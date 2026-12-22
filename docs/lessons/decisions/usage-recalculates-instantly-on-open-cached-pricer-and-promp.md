@@ -20,5 +20,5 @@ User decision (2026-12-08): (1) Opening the Usage screen must automatically reca
 
 - `server/src/spend/prices.zig`
 - `server/src/spend/usage_summary.zig`
-- `ui/app/UsagePage.zig`
-- `ui/app/status.zig`
+- `ui/app/pages/usage/UsagePage.zig`
+- `ui/app/layouts/status/status.zig`

@@ -987,7 +987,7 @@ L1 `ui/ymui/sim.zig` defines **one closed `InputDriver` API** (re-exported by L3
 
 ### 6.2 Closed Types and API (L1 `ui/ymui/sim.zig`, re-exported by `ui/ymui/titan/testing/input.zig`)
 
-Keeping exact parity with the real SDL backend (`ui/gui/input.zig:363`, `headless_run.zig:3897`: `ymui` has no key-release event, and consumers such as `ui/app/ask_card.zig:644`, `ui/app/card.zig:226`, and `ui/ymui/event.zig:289` treat any non-repeat `Key` event as a press), `KeyTransition.release` stays **driver-local**: it clears held modifier bits in `InputDriver.active_mods` (and push-to-talk harness state) without injecting a duplicate `ymui.event.Key` press into `EventList`.
+Keeping exact parity with the real SDL backend (`ui/gui/input.zig:363`, `headless_run.zig:3897`: `ymui` has no key-release event, and consumers such as `ui/app/pages/chat/ask/ask_card.zig:644`, `ui/app/layouts/overlays/card.zig:226`, and `ui/ymui/event.zig:289` treat any non-repeat `Key` event as a press), `KeyTransition.release` stays **driver-local**: it clears held modifier bits in `InputDriver.active_mods` (and push-to-talk harness state) without injecting a duplicate `ymui.event.Key` press into `EventList`.
 
 ```zig
 // In L1: ui/ymui/sim.zig (imports only `std` and L1 `ymui.{event, metrics}`)

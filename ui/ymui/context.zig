@@ -516,6 +516,10 @@ pub const Context = struct {
     layer_ids: std.ArrayList(LayerEntry),
     /// From the last layout.
     occluders: std.ArrayList(Occluder),
+    /// The occluders of the frame before it: the probes of this frame were answered with them.
+    previous_occluders: std.ArrayList(Occluder),
+    /// The layer of each `unprobed_ids` entry.
+    unprobed_layers: [128]Layer = undefined,
     /// Scroll containers of this frame; resolved to `scroll_claims` at `end`.
     scroll_entries: [SCROLL_CLAIMS_MAX]ScrollEntry = undefined,
     scroll_entry_count: u8 = 0,
@@ -619,6 +623,9 @@ pub const Context = struct {
         errdefer layer_ids.deinit(gpa);
         var occluders: std.ArrayList(Occluder) = try .initCapacity(gpa, options.layers_max);
         errdefer occluders.deinit(gpa);
+        var previous_occluders: std.ArrayList(Occluder) =
+            try .initCapacity(gpa, options.layers_max);
+        errdefer previous_occluders.deinit(gpa);
         var probes: std.ArrayList(Probe) = try .initCapacity(gpa, options.elements_max);
         errdefer probes.deinit(gpa);
         const hover_cap = options.elements_max + options.layers_max + 1;
@@ -657,6 +664,7 @@ pub const Context = struct {
             .layer_stack = layer_stack,
             .layer_ids = layer_ids,
             .occluders = occluders,
+            .previous_occluders = previous_occluders,
             .probes = probes,
             .hover_rects_buf = hover_rects_buf,
             .track_rects_buf = track_rects_buf,
@@ -676,6 +684,7 @@ pub const Context = struct {
         ctx.hover_rects_buf.deinit(gpa);
         ctx.probes.deinit(gpa);
         ctx.occluders.deinit(gpa);
+        ctx.previous_occluders.deinit(gpa);
         ctx.layer_ids.deinit(gpa);
         ctx.layer_stack.deinit(gpa);
         ctx.tags.deinit(gpa);
@@ -1137,11 +1146,20 @@ pub const Context = struct {
     }
 
     fn point_route(ctx: *const Context, position: Point, target: Target, wheel: bool) Match {
+        return route_through(ctx.occluders.items, position, target, wheel);
+    }
+
+    fn route_through(
+        occluders: []const Occluder,
+        position: Point,
+        target: Target,
+        wheel: bool,
+    ) Match {
         if (!target.box.contains(position)) return .outside;
         if (target.clip) |clip| {
             if (!clip.contains(position)) return .clipped;
         }
-        for (ctx.occluders.items) |occluder| {
+        for (occluders) |occluder| {
             if (@backingInt(occluder.layer) <= @backingInt(target.layer)) continue;
             if (wheel and occluder.mode == .except_scroll) continue;
             if (occluder.box.contains(position)) return .occluded;
@@ -1373,12 +1391,33 @@ pub const Context = struct {
         assert(parent == .none or !ids.contains(parent));
         return target;
     }
+    /// A frame that took a press or a key gave its answers to the caller, and a second build has
+    /// no input and would clear them: the next frame corrects the hover. Any other frame is built
+    /// again now.
+    fn redo_hover(ctx: *Context, src: SourceLocation) void {
+        for (ctx.events.items) |event| switch (event.data) {
+            .key, .mouse, .paste, .compose, .drop => {
+                if (ctx.refresh_source == null) ctx.refresh_source = src;
+                return;
+            },
+            else => {},
+        };
+        ctx.redo = true;
+    }
+
+    /// Whether the pointer is over `id` in the layout that just ended; null when it has no box.
+    fn hover_after_layout(ctx: *const Context, id: Id, layer: Layer) ?bool {
+        var target = ctx.target_of(id) orelse return null;
+        target.layer = layer;
+        return ctx.match_point(ctx.pointer_position, target) == .yes;
+    }
     /// Records an interactive element ID whose `target_of` missed on first mount so cached views
     /// can synthesize its post-layout hover probe in `finish_frame`.
     pub fn note_unprobed_mount(ctx: *Context, id: Id) void {
         if (id == .none) return;
         if (ctx.unprobed_ids_len < ctx.unprobed_ids.len) {
             ctx.unprobed_ids[ctx.unprobed_ids_len] = id;
+            ctx.unprobed_layers[ctx.unprobed_ids_len] = ctx.layer;
             ctx.unprobed_ids_len += 1;
         }
     }
@@ -1763,6 +1802,39 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.levi_frame.begin_frame(input.metrics, input.measure.generation);
 }
 
+/// The elements of a frame answer the pointer with the boxes of the frame before it. When the
+/// new layout puts another element under a still pointer (a scroll, a row that goes away, a
+/// popup that closes), the frame is built again before it is painted, so the hover look never
+/// stays on the wrong element. `run_frame` limits it to one more build; there is no refresh, so
+/// a hover look that moves its own box cannot start a frame loop.
+fn settle_hover(ctx: *Context) void {
+    assert(!ctx.in_frame);
+    if (!ctx.support_hover or ctx.redo or ctx.capture != .none) return;
+    const position = ctx.pointer_position;
+    for (ctx.probes.items) |item| {
+        const probed = switch (item) {
+            .target => |target| target,
+            .box, .track => continue,
+        };
+        if (probed.id == .none) continue;
+        const before = Context.route_through(
+            ctx.previous_occluders.items,
+            position,
+            probed,
+            false,
+        ) == .yes;
+        // An element that is gone has no look to correct.
+        const after = ctx.hover_after_layout(probed.id, probed.layer) orelse continue;
+        if (before == after) continue;
+        return ctx.redo_hover(@src());
+    }
+    const mounted = ctx.unprobed_ids_len;
+    for (ctx.unprobed_ids[0..mounted], ctx.unprobed_layers[0..mounted]) |id, layer| {
+        if (!(ctx.hover_after_layout(id, layer) orelse false)) continue;
+        return ctx.redo_hover(@src());
+    }
+}
+
 /// Ends a frame: Levi computes the layout, and the frame holds its commands. The frame stays
 /// valid until the next `begin`.
 /// The probes of a frame read the boxes of the frame before it. An element that is new in this
@@ -1892,6 +1964,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
 
     ctx.views.boxes.clearRetainingCapacity();
     ctx.subtrees.boxes.clearRetainingCapacity();
+    std.mem.swap(std.ArrayList(Occluder), &ctx.occluders, &ctx.previous_occluders);
     ctx.occluders.clearRetainingCapacity();
     for (ctx.layer_ids.items) |entry| {
         const box = ctx.box_of(entry.id) orelse continue;
@@ -1908,6 +1981,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     try ctx.levi_frame.emit_commands(ctx, &hints);
     try view.finish_frame(ctx);
     ctx.subtrees.finish_frame(ctx);
+    settle_hover(ctx);
     settle_probes(ctx);
     export_motion_filter(ctx);
     ctx.scroll_claim_count = 0;

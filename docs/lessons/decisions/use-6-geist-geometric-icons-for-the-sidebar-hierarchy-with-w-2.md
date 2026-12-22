@@ -20,4 +20,4 @@ Replace Lucide role glyphs for the 6 hierarchy roles with unified Geist-style 16
 
 - `tools/lucide_glyphs.zig`
 - `ui/gui/icon.zig`
-- `ui/app/subagent_activity.zig`
+- `ui/app/pages/chat/subagents/subagent_activity.zig`

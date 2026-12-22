@@ -1196,10 +1196,12 @@ test "kit: menu and list rows keep a gap between fills and an inset from the pop
             defer t.deinit();
             var screen: MenuRowGapScreen = .{};
             _ = try t.settle(ctx, &screen);
+            // One row is lit at a time: the first by the open, then the one under the pointer.
+            const first = try painted_fill(ctx, "row_a");
             try t.move_to(ctx, "row_b");
             _ = try t.settle(ctx, &screen);
+            try std.testing.expectError(error.MissingRowFill, painted_fill(ctx, "row_a"));
             const card = try box_of(ctx, "menu_card");
-            const first = try painted_fill(ctx, "row_a");
             const second = try painted_fill(ctx, "row_b");
             const last = try box_of(ctx, "row_c");
             const right_inset = (card.x + card.width) - (first.box.x + first.box.width);

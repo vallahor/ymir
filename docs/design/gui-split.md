@@ -35,12 +35,12 @@ File counts list total tracked files and `.zig` breakdown (`src` = non-`*_test.z
 | `shared/sqlite.zig` | 1 | Server, `shared/store.zig`, `tools/{hostlink_probe,branch_ledger}` | **Stays** in `ymir` | Export as module `sqlite` (or transitively via `state_db`). |
 | `shared/store.zig` + `shared/schema.zig` | 2 | Server, GUI (`state_store.zig`, `live_subagents_test.zig`), `headless_check.zig` | **Stays** in `ymir` | Export `state_db` as a module so `ymir.db` and `project.db` schemas never drift. |
 | `shared/io_threaded.zig` (+ `tools/threaded_patch.zig`) | 2 | GUI only (`build.zig:1407-1412, 1703-1731`) | **Goes** to `../ymir-gui` | Windows thread-parking patch used only by `ui/gui/main.zig`. |
-| `shared/native_subscription.zig` | 1 | `ui/app/settings_providers.zig` only (wired into `ymir_server` at `build.zig:125`, zero imports in `server/src/`) | **Goes** to `../ymir-gui` | 6-line provider page constant; remove unused `addImport` from `ymir_server`. |
+| `shared/native_subscription.zig` | 1 | `ui/app/pages/settings/settings_providers.zig` only (wired into `ymir_server` at `build.zig:125`, zero imports in `server/src/`) | **Goes** to `../ymir-gui` | 6-line provider page constant; remove unused `addImport` from `ymir_server`. |
 | `server/tests/gui_state.zig` | 1 | Cross-boundary `ymir.db` state test (`ymir_server` + `state_store` + `ymir_app`) | **Goes** to `../ymir-gui` | Only file under `server/` that imports GUI code (`build.zig:1046-1058`). |
 | `server/src/host/gui_ops.zig` | 1 | Server wire RPC handlers (`x-ymir/session/trash`, `open_sessions`, `quit`, `worktree`) | **Stays** in `ymir` | Imports zero `ui/*` files; pure wire implementation. |
 | `server/src/main.zig` | 1 | Server binary; imports `oneshot` (`ui/tui/oneshot.zig`) at lines 83, 210-211 | **Stays** in `ymir` | Zero GUI dependency once `oneshot.zig` stops importing `ui/gui/state_store.zig`. |
 | `server/src/search/confine.zig` | 1 | Server search; imported by `ui/gui/file_reveal.zig:3` as `project_paths` (`build.zig:1397-1402`) | **Stays** in `ymir` | Break boundary violation: replace `file_reveal.zig`'s single `confine.kind_of` call with a ~25-line local regular-file check in `../ymir-gui`. |
-| `server/src/agent/stb_png.{h,c}` + `server/vendor/stb/` | 6 | Server `read_image`; imported by `ui/app/Images.zig:6` (`build.zig:1001, 2153-2177`) | **Stays** in `ymir` | Break boundary violation: `../ymir-gui` already fetches `nothings/stb` in `build.zig.zon` and compiles its own `stb_png` library directly from it. |
+| `server/src/agent/stb_png.{h,c}` + `server/vendor/stb/` | 6 | Server `read_image`; imported by `ui/app/services/Images.zig:6` (`build.zig:1001, 2153-2177`) | **Stays** in `ymir` | Break boundary violation: `../ymir-gui` already fetches `nothings/stb` in `build.zig.zon` and compiles its own `stb_png` library directly from it. |
 | GUI tools (`tools/ui_lint.zig`, `ui_lint_allow.zon`, `testdata/{copied_tab,old_ui_call,raw_size}.zig`, `elements_bench.zig`, `profile_routes.zig`, `gui_idle.zig`, `gui_pacing_probe.zig`, `gui_scroll_probe.zig`, `icon_glyphs.zig`, `gate/headless_check.zig`, `gate/headless_fixture.zig`) | 13 | GUI lint, probes, benches, headless runner | **Goes** to `../ymir-gui` | Keeps `ymir/tools/` free of GUI/SDL/ymui targets. |
 | `licenses/` (25 `THEME_LICENSES` vs server/TUI licenses) | 25 theme files go; rest stay | `THEME_LICENSES` (`build.zig:1771-1797`) belong to `ui/ymui/themes.zig` | **Split** | Move 25 theme licenses to `../ymir-gui/licenses/`; keep `uucode-*`, `tree-sitter-*`, `fff-LICENSE`, `zig-LICENSE` in `ymir`. |
 
@@ -113,10 +113,10 @@ Every non-`std`/`builtin`/local import currently in `ui/tui/`:
      into `ui/client/provider_usage_state.zig` (or merge with `ui/client/provider_usage.zig`).
    - Extract the pure non-drawing status state (`Status`, `MODE_SETTING`, `THINKING_SETTING`,
      `SETTINGS` metadata, `set_stats`, `update_stats`, `set_setting`, `thinking_options`) from
-     `ui/app/status.zig` into `ui/client/status.zig`. `../ymir-gui`'s `ui/app/status.zig`
+     `ui/app/layouts/status/status.zig` into `ui/client/status.zig`. `../ymir-gui`'s `ui/app/layouts/status/status.zig`
      imports that state directly instead of duplicating it.
    - Extract `NOW_BYTES_MAX`, `WorkflowState`, and `workflow_line` from
-     `ui/app/subagent_activity.zig` into `ui/client/workflow_status.zig`.
+     `ui/app/pages/chat/subagents/subagent_activity.zig` into `ui/client/workflow_status.zig`.
 4. **Delete TUI Clay prototype:** Delete `ui/tui/paint.zig`, `ui/tui/paint_test.zig`, the 3
    unreferenced `ui/tui/testdata/app_*.txt` snapshots, and the `--gallery`/`--bench` branches
    of `ui/tui/main.zig`. Remove `ymui.Frame`/`present`/`run_frame` from `ui/tui/renderer.zig`,

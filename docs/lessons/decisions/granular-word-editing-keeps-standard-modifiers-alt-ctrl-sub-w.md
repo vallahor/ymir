@@ -19,7 +19,7 @@ In WORD_BINDINGS_GRANULAR (ui/ymui/kit/text_field.zig), map Alt and Ctrl + Backs
 ## Where
 
 - `ui/ymui/kit/text_field.zig`
-- `ui/app/SettingsPages.zig`
-- `ui/app/settings_keyboard.zig`
+- `ui/app/pages/settings/SettingsPages.zig`
+- `ui/app/pages/settings/settings_keyboard.zig`
 - `ui/ymui/text_input_test.zig`
-- `ui/app/settings_window_test.zig`
+- `ui/app/pages/settings/settings_window_test.zig`
