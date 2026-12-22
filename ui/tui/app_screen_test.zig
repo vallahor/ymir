@@ -3989,6 +3989,106 @@ test "tui request approval: a long command keeps the buttons and the keys, and s
     }
 }
 
+test "tui request: a large draft and a workflow row give way to an open card" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const policy = "\"kind\":\"select\",\"title\":\"Allow bash?\\n\\n" ++ LONG_COMMAND ++
+        "\\n\\nrule: ask\",\"options\":[\"Allow once\",\"Allow for this session\"," ++
+        "\"Always in this project\",\"Deny\"]";
+    const once = "\"kind\":\"command\",\"title\":\"Run a command\",\"reason\":\"" ++
+        LONG_COMMAND ++ "\",\"available_decisions\":[\"once\",\"deny\",\"cancel\"]";
+    const Case = struct {
+        method: []const u8,
+        fields: []const u8,
+        choices: []const []const u8,
+        keys: []const u8,
+        /// The last text of the card.
+        last: []const u8,
+        deny: []const u8,
+        answer: Answer,
+    };
+    const cases = [_]Case{
+        .{
+            .method = "request/dialog",
+            .fields = policy,
+            .choices = &.{
+                "▸ Allow once",
+                "  Allow for this session",
+                "  Always in this project",
+                "  Deny",
+            },
+            .keys = "Up/Down: move  Enter: choose  Esc: cancel",
+            .last = "rule: ask",
+            .deny = "\x1b[B\x1b[B\x1b[B\r",
+            .answer = .{ .text = "Deny" },
+        },
+        .{
+            .method = "request/approval",
+            .fields = once,
+            .choices = &.{"▸ [y] Allow once    [n] Deny    [Esc] Cancel"},
+            .keys = "Enter: choose  Left/Right: move  Esc: cancel",
+            .last = " LAST",
+            .deny = "n",
+            .answer = .{ .decision = "deny" },
+        },
+    };
+    const words: [700]u8 = @splat('d');
+    for ([_]u16{ 24, 15 }) |rows| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .rows = rows });
+        defer rig.deinit();
+        try rig.event("subagent.updated", WORKFLOW_ROW);
+        try rig.wait_for("Workflow deploy step 4 check");
+        try write_all(rig.pty.master, words ++ " END");
+        try rig.wait_for("d END");
+        for (cases, 0..) |case, index| {
+            const id: []const u8 = if (index == 0) "r1" else "r2";
+            try rig.ask(case.method, id, case.fields);
+            try rig.wait_for("Allow once");
+            try rig.wait_for(case.keys);
+            for (case.choices) |choice| try rig.wait_for(choice);
+            try rig.wait_for("PgUp/PgDn: read the rest");
+            for (0..30) |_| try write_all(rig.pty.master, "\x1b[6~");
+            try rig.wait_for(case.last);
+            try rig.wait_for(case.keys);
+            for (case.choices) |choice| try rig.wait_for(choice);
+            for (0..30) |_| try write_all(rig.pty.master, "\x1b[5~");
+            try rig.wait_for(if (index == 0) "Allow bash?" else "Run a command");
+            try write_all(rig.pty.master, case.deny);
+            try rig.expect_respond(id, case.answer);
+            try rig.wait_gone("Allow once");
+            try rig.wait_for("d END");
+        }
+        // More options than rows: the chosen one and the keys stay.
+        try rig.ask("request/dialog", "r3", "\"kind\":\"select\",\"title\":\"Pick one\"," ++
+            "\"options\":[\"o1\",\"o2\",\"o3\",\"o4\",\"o5\",\"o6\",\"o7\",\"o8\"]");
+        try rig.wait_for("▸ o1");
+        try rig.wait_for("Up/Down: move  Enter: choose");
+        for (0..7) |_| try write_all(rig.pty.master, "\x1b[B");
+        try rig.wait_for("▸ o8");
+        try rig.wait_for("Pick one");
+        try rig.wait_for("Up/Down: move  Enter: choose");
+        try write_all(rig.pty.master, "\r");
+        try rig.expect_respond("r3", .{ .text = "o8" });
+        try rig.wait_gone("Pick one");
+        try ask_long(&rig, "Which store?", "");
+        try rig.wait_for("SQLite");
+        for ([_][]const u8{ "Which store?", "Postgres", "Memory", "You decide" }) |text| {
+            try rig.wait_for(text);
+        }
+        try rig.wait_for("Esc: cancel");
+        try write_all(rig.pty.master, "\x1b");
+        try rig.expect_respond("q1", .cancelled);
+        try rig.wait_for("d END");
+        try write_all(rig.pty.master, "\x03");
+        try rig.wait_for("Ask anything");
+        try rig.quit();
+    }
+}
+const WORKFLOW_ROW = "{\"session\":\"yw_wf\",\"state\":\"running\",\"agent\":\"workflow\"," ++
+    "\"role\":\"workflow\",\"workflow\":{\"name\":\"deploy\",\"step\":4,\"verb\":\"check\"," ++
+    "\"state\":\"running\"}}";
+
 /// Rows 18 to 21 after Ctrl+G: the editor appended to the prompt file.
 const EDITOR_GRID =
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++

@@ -3060,6 +3060,9 @@ fn layout_prompt(
 /// The options of a select card shown at one time.
 const REQUEST_OPTION_ROWS_MAX = 8;
 
+/// The rows that the text of a card keeps in a small window: one of the text, and its mark.
+const REQUEST_TEXT_ROWS_MIN = 2;
+
 /// The rows of the reason of a question.
 const REQUEST_WHY_ROWS_MAX = 3;
 
@@ -3100,14 +3103,38 @@ fn approval_rows(lines: *const Lines, head: *const App.OpenRequest) u32 {
     return rows;
 }
 
+/// The options of a select card that show in a card of `rows_max` rows: its rule, the least
+/// text, the count of hidden lines and the hint stay beside them.
+fn select_rows(head: *const App.OpenRequest, rows_max: u32) u32 {
+    const count_rows: u32 = @intFromBool(head.content.len > 0);
+    const fixed_rows = 1 + REQUEST_TEXT_ROWS_MIN + count_rows + 1;
+    return @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX, @max(1, rows_max -| fixed_rows));
+}
+
+/// The rows that an open card needs to show a part of its text, all its choices and its hint.
+fn request_rows_min(lines: *const Lines, app: *const App, head: *const App.OpenRequest) u32 {
+    if (head.form() == .questions) {
+        const answers = App.ask_row_count(head.questions[app.request_question]);
+        // The rule, one row of text and the hint.
+        return 3 + @min(answers, REQUEST_OPTION_ROWS_MAX);
+    }
+    const below = request_rows_below(lines, app, head, std.math.maxInt(u32));
+    return 1 + REQUEST_TEXT_ROWS_MIN + below;
+}
+
 /// The rows of a card under its text: the choices, and the hint. A call that writes a file also
 /// has the row that counts its hidden lines.
-fn request_rows_below(lines: *const Lines, app: *const App, head: *const App.OpenRequest) u32 {
+fn request_rows_below(
+    lines: *const Lines,
+    app: *const App,
+    head: *const App.OpenRequest,
+    rows_max: u32,
+) u32 {
     const hint_rows = 1;
     const count_rows: u32 = @intFromBool(head.content.len > 0);
     return hint_rows + switch (head.form()) {
         .approval => approval_rows(lines, head) + count_rows,
-        .select => @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX) + count_rows,
+        .select => select_rows(head, rows_max) + count_rows,
         .confirm => 1,
         .input, .editor => @as(u32, @intCast(
             std.mem.countScalar(u8, app.request_editor.text(), '\n'),
@@ -3125,10 +3152,10 @@ fn put_request_window(
     form: App.RequestForm,
     rows_max: u32,
 ) !void {
+    assert(rows_max > 0);
     const count: u32 = @intCast(text.lines.items.len);
     app.request_text_rows = 0;
     if (count <= rows_max) return lines.put_rows(text, 0, count);
-    if (rows_max == 0) return;
     const shown = rows_max - 1;
     var buffer: [96]u8 = undefined;
     const mark = if (shown == 0)
@@ -3169,7 +3196,7 @@ fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u1
     const choices: u32 = switch (head.form()) {
         // Two rows of buttons on a narrow screen.
         .approval => 2,
-        .select => @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX),
+        .select => select_rows(head, rows_max),
         .questions, .confirm, .input, .editor => return,
     };
     // The row that counts the other lines, and the hint.
@@ -3232,7 +3259,9 @@ fn layout_request(
     }
     if (head.message.len > 0) try put_request_text(&text, head.message, text_style);
     const used: u32 = @intCast(lines.lines.items.len);
-    const text_rows_max = rows_max -| used -| request_rows_below(lines, app, head);
+    // A text with no row still has its mark: the user must not allow what the card hides.
+    const below = request_rows_below(lines, app, head, rows_max);
+    const text_rows_max = @max(1, rows_max -| used -| below);
     try put_request_window(lines, &text, app, form, text_rows_max);
     try put_request_content(lines, head, rows_max);
     var cursor: ?Position = null;
@@ -3292,8 +3321,9 @@ fn layout_request(
         },
         .select => {
             const count = head.choice_count();
-            const first = app.request_choice -| (REQUEST_OPTION_ROWS_MAX - 1);
-            for (first..@min(count, first + REQUEST_OPTION_ROWS_MAX)) |index| {
+            const shown = select_rows(head, rows_max);
+            const first = app.request_choice -| (shown -| 1);
+            for (first..@min(count, first + shown)) |index| {
                 const idx_u32: u32 = @intCast(index);
                 const row_y: u16 = @intCast(lines.lines.items.len);
                 const chosen = index == app.request_choice;
@@ -5824,24 +5854,38 @@ pub fn draw(
     const wanted_status: u16 = 2 + @as(u16, @intFromBool(workflow_available));
     const status_rows: u16 = if (height > wanted_status) wanted_status else 1;
     const text_rows = height - status_rows;
-    const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
+    var cmd_lines = Lines.init(arena, width, method, depth, pal);
+    const overlay_open = app.has_open_overlay();
+    const card = if (overlay_open) null else app.open_request();
+    // An open card has the keys: the draft, then the gap and the hint of the composer, give
+    // their rows to it.
+    const card_rows_min: u16 = if (card) |head|
+        @intCast(@min(request_rows_min(&cmd_lines, app, head), text_rows))
+    else
+        0;
+    // The two rules, the hint and the gap.
+    const composer_rows = 4;
+    const prompt_rows_max: u16 = if (card == null)
+        PROMPT_ROWS_MAX
+    else
+        @min(PROMPT_ROWS_MAX, @max(1, text_rows -| card_rows_min -| composer_rows));
+    const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, prompt_rows_max, text_rows));
     const prompt_start = if (prompt_rows > 0)
         @min(cursor.y -| (prompt_rows -| 1), prompt.lines.items.len - prompt_rows)
     else
         0;
-    const hint_rows: u16 = @intFromBool(text_rows > prompt_rows);
+    const hint_fits = card == null or text_rows >= card_rows_min + prompt_rows + 3;
+    const hint_rows: u16 = @intFromBool(text_rows > prompt_rows and hint_fits);
     const frame_rows: u16 = if (text_rows >= prompt_rows + hint_rows + 2) 2 else 0;
     const top_rule_rows: u16 = frame_rows / 2;
     const raw_above_prompt = text_rows - prompt_rows - hint_rows - frame_rows;
     // Leave 1 blank breathing row above the composer top rule when room permits.
-    const composer_gap: u16 = if (frame_rows == 2 and raw_above_prompt >= 2) 1 else 0;
+    const gap_fits = raw_above_prompt >= @max(2, card_rows_min + 1);
+    const composer_gap: u16 = @intFromBool(frame_rows == 2 and gap_fits);
     const area_above_prompt = raw_above_prompt - composer_gap;
-    var cmd_lines = Lines.init(arena, width, method, depth, pal);
     var popup_hits: hit.HitMap = .{};
     popup_hits.reset(width, area_above_prompt, method);
     var popup_rows: u16 = 0;
-    const overlay_open = app.has_open_overlay();
-    const card = if (overlay_open) null else app.open_request();
     var card_cursor: ?Position = null;
     if (card) |head| {
         if (area_above_prompt > 0) {
