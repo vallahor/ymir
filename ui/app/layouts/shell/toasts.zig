@@ -169,6 +169,11 @@ pub const Toasts = struct {
     disk_warned: bool = false,
     /// The live GUI sets this to its frame clock before it reads a batch of host events.
     live_ms: ?u64 = null,
+    /// The oldest toasts that the last frame had no room to draw; their time does not run.
+    waiting: u32 = 0,
+    card_seen: CardSeen = .{},
+    /// The frames that `draw` still asks for so that the stack follows the card.
+    card_frames: u8 = 0,
 
     pub fn items(toasts: *const Toasts) []const Toast {
         return toasts.list[0..toasts.count];
@@ -562,13 +567,50 @@ fn error_card(ctx: *Context, card: *const Card, height: *f32, button: []const u8
     return message;
 }
 
-/// Computes the bottom-edge Y for the toast stack so it clears the composer when the composer
-/// extends beneath the bottom-right corner (src/gui/app_toasts.odin:175).
+/// The open card as the stack last saw it. Its box is that of the build before, and the card can
+/// build a frame two times.
+const CardSeen = struct {
+    id: ?titan.Id = null,
+    top: ?f32 = null,
+    size: titan.metrics.Size = .{ .width = 0, .height = 0 },
+};
+const CARD_FRAMES_MAX = 2;
+
+/// Asks for a frame after a change of the card: the stack must not stay at the old place.
+fn follow_card(toasts: *Toasts, ctx: *Context, top: ?f32) void {
+    const seen: CardSeen = .{ .id = ctx.find_tag("card"), .top = top, .size = ctx.metrics.size };
+    if (!std.meta.eql(toasts.card_seen, seen)) {
+        toasts.card_seen = seen;
+        toasts.card_frames = CARD_FRAMES_MAX;
+    }
+    if (toasts.card_frames == 0) return;
+    toasts.card_frames -= 1;
+    ctx.refresh(@src());
+}
+
+/// The top of the open question or approval card when it is under the toasts.
+fn popup_card_top(ctx: *const Context, toast_width: f32) ?f32 {
+    const box = ctx.box_of(ctx.find_tag("card") orelse return null) orelse return null;
+    const toasts_x = ctx.metrics.size.width - toast_width - ctx.metrics.gap(.xxl);
+    return if (box.x + box.width > toasts_x) box.y else null;
+}
+
+/// How many toasts fit between the top inset of the window and `base_y`.
+fn toasts_above(ctx: *const Context, base_y: f32) u32 {
+    const gap = ctx.metrics.gap(.md);
+    const rows = @floor((base_y - ctx.metrics.gap(.xxl) + gap) / (ToastCard.height(ctx) + gap));
+    return @intFromFloat(std.math.clamp(rows, 0, @as(f32, @floatFromInt(TOAST_MAX))));
+}
+
+/// Computes the bottom-edge Y for the toast stack so it clears the open question or approval
+/// card, or the composer when the composer extends beneath the bottom-right corner
+/// (src/gui/app_toasts.odin:175).
 pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
     const margin = ctx.metrics.gap(.xxl);
     const gap = ctx.metrics.gap(.md);
     const min_y = 8 * ctx.metrics.line;
     const base = ctx.metrics.size.height - margin;
+    if (popup_card_top(ctx, toast_width)) |top| return @min(base, top - gap);
     const composer_id = ctx.find_tag("composer_area") orelse
         ctx.find_tag("prompt_card") orelse return base;
     const c = ctx.box_of(composer_id) orelse return base;
@@ -602,6 +644,8 @@ fn open_stack(ctx: *Context, base_y: f32) Error!bool {
 }
 
 /// The pointer over the stack holds its toasts, even on the frame when their time runs out.
+/// Above an open card only the newest toasts that fit show, so that no toast covers a control of
+/// the card; the others wait until there is room.
 pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const now = ctx.now_ms;
     if (toasts.count == 0) return .none;
@@ -610,25 +654,36 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const default_base = ctx.metrics.size.height - ctx.metrics.gap(if (pixel) .xxl else .xl);
     const base_y = if (pixel) stack_base_y(ctx, toast_w) else default_base;
     const lift_y = if (pixel and base_y < default_base) default_base - base_y else 0;
+    const card_top = if (pixel) popup_card_top(ctx, toast_w) else null;
+    if (pixel) follow_card(toasts, ctx, card_top);
+    const shown_max = if (card_top != null) toasts_above(ctx, base_y) else TOAST_MAX;
+    if (shown_max == 0) {
+        toasts.waiting = toasts.count;
+        return .none;
+    }
     const held = try open_stack(ctx, base_y);
     var index = toasts.count;
     while (index > 0) {
         index -= 1;
         const toast = &toasts.list[index];
-        if (held) toast.until_ms = @max(toast.until_ms, now + HOLD_MS);
+        if (held or index < toasts.waiting) {
+            toast.until_ms = @max(toast.until_ms, now + HOLD_MS);
+        }
         if (now >= toast.until_ms) toasts.remove(index);
     }
     if (toasts.count == 0) ctx.refresh(@src());
     var action: Action = .none;
     var undo_at: ?u32 = null;
     var removed: ?u32 = null;
-    for (toasts.list[0..toasts.count], 0..) |*toast, index_usize| {
+    const first = toasts.count -| shown_max;
+    toasts.waiting = first;
+    for (toasts.list[first..toasts.count], first..) |*toast, index_usize| {
         const at: u32 = @intCast(index_usize);
         if (toast.until_ms < FOREVER_MS) ctx.wake_at(toast.until_ms, @src());
         var card: Card = .{
             .toast = toast,
             .at = at,
-            .count = toasts.count,
+            .count = toasts.count - first,
             .width = toast_w,
             .lift_y = lift_y,
         };
