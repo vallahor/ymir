@@ -13,6 +13,7 @@ const Ast = ast_module.Ast;
 const NodeId = ast_module.NodeId;
 const data_helpers = @import("data_helpers.zig");
 const name_check = @import("name_check.zig");
+const TestScope = @import("../scout/test_scope.zig");
 
 const DEPTH_MAX: u32 = 32;
 const COLS_MAX: usize = 64;
@@ -69,7 +70,6 @@ const FILES_COLS = [_]ColDef{
     .{ .name = "target", .ty = .str },
     .{ .name = "name", .ty = .str },
     .{ .name = "dir", .ty = .str },
-    .{ .name = "in_test", .ty = .bool },
 };
 
 const PROCS_COLS = [_]ColDef{
@@ -101,9 +101,8 @@ const DEFS_COLS = [_]ColDef{
     .{ .name = "text", .ty = .str },
     .{ .name = "body", .ty = .str },
     .{ .name = "lines", .ty = .int },
-    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "test_block", .ty = .bool },
     .{ .name = "dir", .ty = .str },
-    .{ .name = "pub", .ty = .bool },
 };
 
 const CALLS_COLS = [_]ColDef{
@@ -115,7 +114,7 @@ const CALLS_COLS = [_]ColDef{
     .{ .name = "leaf", .ty = .str },
     .{ .name = "receiver", .ty = .str },
     .{ .name = "resolved_callee", .ty = .str },
-    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "test_block", .ty = .bool },
     .{ .name = "dir", .ty = .str },
     .{ .name = "is_external", .ty = .bool },
     .{ .name = "resolved_path", .ty = .str },
@@ -128,7 +127,7 @@ const REFS_COLS = [_]ColDef{
     .{ .name = "enclosing", .ty = .str },
     .{ .name = "kind", .ty = .str },
     .{ .name = "text", .ty = .str },
-    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "test_block", .ty = .bool },
     .{ .name = "dir", .ty = .str },
 };
 
@@ -140,7 +139,7 @@ const IMPORTS_COLS = [_]ColDef{
     .{ .name = "kind", .ty = .str },
     .{ .name = "resolved_path", .ty = .str },
     .{ .name = "module", .ty = .str },
-    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "test_block", .ty = .bool },
     .{ .name = "dir", .ty = .str },
     .{ .name = "resolved_dir", .ty = .str },
     .{ .name = "is_external", .ty = .bool },
@@ -151,7 +150,7 @@ const CALLERS_COLS = [_]ColDef{
     .{ .name = "line", .ty = .int },
     .{ .name = "enclosing", .ty = .str },
     .{ .name = "callee", .ty = .str },
-    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "test_block", .ty = .bool },
     .{ .name = "snippet", .ty = .str },
     .{ .name = "text", .ty = .str },
     .{ .name = "dir", .ty = .str },
@@ -169,7 +168,7 @@ const GREP_COLS = [_]ColDef{
     .{ .name = "enclosing", .ty = .str },
     .{ .name = "body", .ty = .str },
     .{ .name = "dir", .ty = .str },
-    .{ .name = "in_test", .ty = .bool },
+    .{ .name = "test_block", .ty = .bool },
 };
 
 const SECTIONS_COLS = [_]ColDef{
@@ -373,6 +372,51 @@ const Checker = struct {
         }
     }
 
+    /// Reports a removed column that a callback reads from its row. The row gives nil there, so
+    /// the callback would keep or drop every row.
+    fn check_callbacks(
+        self: *Checker,
+        schema: RowSchema,
+        method: []const u8,
+        args: []const NodeId,
+    ) Allocator.Error!void {
+        if (schema.closed_cols() == null) return;
+        const row_index: usize = if (std.mem.eql(u8, method, "reduce")) 1 else 0;
+        for (args) |arg| {
+            const node = self.tree.full(self.strip_paren(arg));
+            switch (node.kind) {
+                .function => try self.check_callback(schema, method, node, row_index),
+                .table => for (self.tree.span_ids(node.list)) |item| {
+                    const column = self.tree.full(self.strip_paren(item));
+                    if (column.kind == .function)
+                        try self.check_callback(schema, method, column, 0);
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn check_callback(
+        self: *Checker,
+        schema: RowSchema,
+        method: []const u8,
+        function: ast_module.Full,
+        row_index: usize,
+    ) Allocator.Error!void {
+        const params = self.tree.span_ids(self.tree.protos.items[@intCast(function.v)].params);
+        if (row_index >= params.len) return;
+        for (self.tree.nodes.items(.kind), 0..) |kind, id| {
+            if (kind != .index) continue;
+            const index = self.tree.full(@intCast(id));
+            if (index.v == 0) continue;
+            const row = self.tree.full(self.strip_paren(index.a));
+            if (row.kind != .local or row.v != params[row_index]) continue;
+            const next = removed_column(schema, self.tree.str_text(@intCast(index.v))) orelse
+                continue;
+            try self.report(index.line, try self.arena.print("{s}: {s}", .{ method, next }));
+        }
+    }
+
     fn check_method(self: *Checker, id: NodeId, depth: u32) Allocator.Error!RowSchema {
         const node = self.tree.full(id);
         const recv_schema = try self.infer(node.a, depth + 1);
@@ -380,6 +424,7 @@ const Checker = struct {
         const args = self.tree.span_ids(node.list);
         const do_report = !self.protected[id] and !self.checked[id];
         if (id < self.checked.len) self.checked[id] = true;
+        if (do_report) try self.check_callbacks(recv_schema, mname, args);
 
         const HelperMethod = enum {
             where,
@@ -1004,6 +1049,10 @@ const Checker = struct {
         if (std.mem.findScalar(u8, col, '.') != null) return null;
         if (schema.find_col(col)) |c| return c;
         const closed = schema.closed_cols() orelse return null;
+        if (removed_column(schema, col)) |next| {
+            try self.report(line, try self.arena.print("{s}: {s}", .{ method, next }));
+            return null;
+        }
         const best = closest_col(closed, col);
         var list_buf: std.ArrayList(u8) = .empty;
         for (closed, 0..) |c, i| {
@@ -1024,6 +1073,13 @@ const Checker = struct {
         return null;
     }
 };
+
+/// The form that replaces `col`, a column that the rows of files, code and text had before.
+fn removed_column(schema: RowSchema, col: []const u8) ?[]const u8 {
+    if (schema.closed_cols() == null or schema.find_col("path") == null) return null;
+    const removed = TestScope.RemovedColumn.of(col) orelse return null;
+    return removed.next_step(schema.find_col(TestScope.COLUMN) != null);
+}
 
 fn suggest_filter_op(bad: []const u8) ?[]const u8 {
     const Aliases = [_]struct { []const u8, []const u8 }{

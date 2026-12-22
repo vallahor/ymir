@@ -2078,21 +2078,21 @@ test "query_sql: schema=true names the fields and filter keys of every from= ent
     const cases = [_]struct { from: []const u8, fields: []const u8 }{
         .{
             .from = "callers",
-            .fields = "callers: path, line, enclosing, callee, in_test, snippet, text, dir",
+            .fields = "callers: path, line, enclosing, callee, test_block, snippet, text, dir",
         },
         .{
             .from = "symbols",
             .fields = "symbols: path, line, end_line, name, kind, enclosing, signature, text, " ++
-                "lines, in_test, dir, pub",
+                "lines, test_block, dir",
         },
         .{
             .from = "refs",
-            .fields = "refs: path, line, name, enclosing, kind, text, in_test, dir",
+            .fields = "refs: path, line, name, enclosing, kind, text, test_block, dir",
         },
         .{
             .from = "files",
             .fields = "files: path, lang, bytes, lines, ext, frecency, mtime, kind, ignored, " ++
-                "tree_size, depth, target, name, dir, in_test",
+                "tree_size, depth, target, name, dir",
         },
         .{
             .from = "commits",

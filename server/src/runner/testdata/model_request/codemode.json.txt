@@ -67,118 +67,119 @@ or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text} (<
 son=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}\n- grep{patt
 ern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={\"cod
 e\"|\"comment\"|\"string\"}, context?, body?, binary?} -> #ref:Collection {path,dir,line,col?,te
-xt,match,cap1?,captures?,end_line?,in_test,<named>?} (+ .paths). (?<k>..)->row.k; regex=false li
-teral; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\\n; body=true: enclosing d
-efs with N#tag (no extract/lookaround/named); skips binary and >4 MiB files; binary=true searche
-s them (1 excerpt/match).\n- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(n
-o dot),lang,lines,bytes,mtime(epoch),kind,depth,in_test} (depth= adds dirs; in_test: *_test.*,/t
-esting|testdata|fixtures|bench/).\n- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"c
-alls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback, s
-kips comments/strings; name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text 
-+ raw d.body; context=0..10).\n  All kinds have {path,dir,line,in_test} plus:\n  defs: end_line,
-lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|variable|module|
-test|section(Rust mod, impl); kind=\"fn\" = function+method),enclosing(parent type; top=\"\"),pu
-b(bool)\n  calls: callee(as written),receiver(text before the last . or ::; \"\" for a bare call
-),leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee),resolved_path,is_externa
-l(std/builtin/ext),enclosing,text\n  callers: enclosing,callee,text | refs: name,enclosing,kind(
-definition|call|use),text; also imported names, functions passed as values, JSX <Tag> (calls has
- none of these)\n  imports: target(module as written; also `export .. from`),alias,kind,module; 
-resolved_path,resolved_dir,is_external are right for Zig only\n  Syntax only, no types: a join o
-n leaf also counts same-named functions of other modules (recipe).\n  Grammars: Zig C C++ C# Go 
-Rust Python JS TS TSX Java PHP Ruby Lua Odin Bash (no refs: PHP, Bash; no imports: Odin, Bash).\
-n- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, sql?, args?, of
-?, schema?} -> #ref:Collection (full ORM pushdown; NEVER pass target= with from=; args={...} bin
-ds ?; runs/reports/handoffs scope to current session tree--pass of=sid for another; timestamps=e
-poch; full cols: schema=true):\n  runs{id,name,state(running|done|failed|cancelled|died),cause,p
-arent,created,ended,task,model,agent,role,kind,turns,cost,error,branch,answer}\n  reports{run,at
-,status(pass|issues|blocked),summary} | handoffs{run,status,summary,body,issues,not_checked,crea
-ted}\n  backlog{id,kind(task|question),text,state(open|done|blocked),run,rank,session,decision,a
-nswer,created,updated}\n  lessons{id,topic,title,symptom,cause,fix,body,paths,text,verified_comm
-it} | commits{hash,short_hash,author,date,subject,files_count,insertions,deletions}\n  sessions|
-plans|procs (cols: schema=true).\n\nCollection (#ref:Collection -- lazy immutable ORM over files
-/symbols/grep/db/read/lists; NO for/ipairs/pairs/while char/token scanners or list loops, also f
-or effects and literal lists: ({3,4}):map(function(n) return f(n) end), nested -> :flat_map, key
-s -> t:entries():map(fn(e) e.key,e.value); acc[#acc+1]=x inside :reduce OK):\n  ->{rows,count,to
-tal,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; lazy chains use .rows[1
-]/:first(), NEVER xs[1]; ->list results index normally). Bind & branch `local base = files{}|sym
-bols{}|grep{}|db{}`: cached 1x pushdown scan (trust `scan:` complete footers; never re-run).\n  
-Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :where(fn(r))\n    #ref:wher
-e ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not
-_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match|not_matc
-h (prefix/suffix/contains/icontains accept str or any-of list; within=epoch).\n    IN/NOT IN sub
-query: leaf={one_of=defs:pluck(\"name\")} | name={not_in=live:pluck(\"leaf\")} (server-side semi
-/anti join pushdown).\n  Shape: :select{\"a\", alias=\"col\", calc=fn(r,i)} | :rename{old=\"new\
-"} | :extend{col=val|fn(r,i)} | :pluck(\"col\")->list\n  Agg: :agg(group?=\"c\"|{\"c1\",\"c2\"}|
-fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"m
-in(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-col\") 
-(nil group->1 row; count_if: f,!f,==/!=/</<=/>/>=,'s',:starts_with/:ends_with/:contains,and/or; 
-collect*(f,N?) skips nil/\"\" & renders inline [a;b;c]).\n  Order: :having(pred) | :order_by(\"-
-col\"|\"col\"|{\"a\",\"-b\"}) (\"-\"=desc) | :offset(k) | :limit(n) | :distinct(k?) | :top_per(g
-roup, \"-col\", n) | :window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}
-\n  Join: :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) | :left_join(rhs, same) (on: \"
-col\"|{\"a\",\"b\"}|{l=\"r\"}; drop_rk defaults true when l~=r; unmatched=nil) | :union_all(rhs)
- | :union(rhs)\n  Files/Regex: files{...}:parse_files({json=true}|{jsonl=true}|fn(content,f)->ro
-w|rows|nil) (batched, skips binary, no 400L cap, adds path/dir) | files{...}:sections(pat?)->{pa
-th,dir,index,line,end_line,header,body,lines,bytes} (default: markdown headings) | xs:extract(co
-l, pat, {keep?}?) (merges named (?<k>...) captures; drops non-matches unless keep=true)\n  Helpe
-rs: :map(k|fn)->list | :flat_map(k|fn?)->list | :group_by(k)->map | :index_by(k,val?)->map | :co
-ntains(v)->bool | :slice(first,last?)->str (lines, NOT list; :sub for chars) | :split(sep?)->lis
-t | :join(sep?)->str | :entries()\n  Sinks: :count(pred?)|:sum(k?)->num | :first(pred?)|:last(pr
-ed?)|:min_by(k)|:max_by(k)->row? | :any(pred?)|:every(pred)|:none(pred?)->bool | :reduce(init, f
-n(acc,x,i))->acc\n  Pipes (0-hit no-op): :next() | :all(max_pages?=32) | :read(opts?) | :edit(op
-ts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check() (More: help{load=\"data\"}).\n\n
-Recipes (1 call each):\n- Most used functions of module kit, by files that import it (Zig, Go; f
-or named imports, as in Python, JS or TS, count the import lists as below: an importer can have 
-its own function of that name): local api = symbols{path=\"src/kit\"}:where{kind=\"fn\", in_test
-=false}; local users = symbols{kind=\"imports\", path=\"src\"}:where{in_test=false, target={cont
-ains=\"kit\"}}; return { top = symbols{kind=\"calls\", path=\"src\"}:where{in_test=false, is_ext
-ernal=false, leaf={one_of=api:pluck(\"name\")}, path={one_of=users:pluck(\"path\")}}:agg({\"rece
-iver\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):limit(15) }\n- 
-Never used, in the whole repository; a use is a name in an import list, not an equal word: local
- icons = grep{pattern=[=r[^export const (?<name>\\w+)]=r], path=\"src/icons.ts\", extract=true};
- local used = grep{pattern=[=r[(?s)\\{([^{}]*)\\}\\s*from\\s*[\"'][^\"']*/icons[\"']]=r], kinds=
-{\"code\"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\\w+]=r]) end); ret
-urn { dead = icons:where{name={not_in=used}}:select{\"name\",\"line\"} }\n- NO->DO: for/ipairs->
-xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg(
-)/:entries() | io->path=ps\n- Edit (fresh \"N#tag\" from read/grep/symbols{body=true}; batch in 
-edits={}; insert via line+before|after): edit{path=p, edits={{line=\"a#tag\", replace=[=e[...]=e
-]}, {lines={\"b#tag\",\"c#tag\"}, replace=[=e[...]=e]}, {line=\"d#tag\", after=[=e[...]=e]}}}\n\
-nEdit, FS & Exec tools:\n- edit (positional OR bulk, NEVER mix) -> {ok,text,files_changed,edits_
-applied,changed_paths,by_file?,written}:\n  positional: edit{path, lines={a,b}|{\"a#tag\",\"b#ta
-g\"}|line=N|\"N#tag\", replace|before|after, edits?, seen?, force?, dry?} (replace=\"\" deletes;
- \"\\n\" blank; before/after take line= only; seen=true uses plain int lines).\n  bulk: edit{pat
-h?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ capture
-s, NOT %1).\n- write{path, content} -> string receipt (NOT table); write{path, append=\"text\"}.
-\n- FS & Utils (no shell; argv or named keys; verdicts in ok/found/changed/failed never throw--o
-nly usage/IO/policy throws; flags/fields: help{load=\"fs\"}):\n  mv|cp|mkdir|rm|chmod|ln|touch -
->{ok,op,paths,count,dry,text,error?} | stat{path} | disk_free{path?}\n  du|sha256|which{...}(fou
-nd,path?)|diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=}(changed,patch)|tar|unzip ->{ok,text,...
-}.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (s
-tring ops on .stdout; help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, background?
-, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (NO .stdout--use .text/.
-tail; ok iff exit==0, no throw; prefer timeout=N over background=true; jobs: help{load=\"waits\"
-}).\n\nLua & Regex: skill{load=\"name\"}->str; json.encode(v), try(json.decode(s)):or_else(fb), 
-json.array{}; s:trim/replace/starts_with/ends_with/contains.\nRegex (linear RE2+lookaround [vari
-able-length lookbehind OK] in grep{}, symbols{match=}, :where{col={match=...}}, :extract, bulk r
-egex edit, re.*; write in [=r[..]=r], NEVER Lua %w; throws on backrefs \\1 or >32 groups; `.` ma
-tches \\n in re.* [use (?-s) or [^\\n]] but NOT in grep{}; flags (?i)(?m)(?s)(?x) or flags=\"ims
-xb\"; help{load=\"regex\"}):\n  s:re_X(...) == re.X(s,...) EXCEPT s:re_gsub->str (1-val, chainab
-le!). re.unescape(s) decodes \\n\\r\\t\\\\\"' \\xHH \\u{H+}.\n  re.match(s,pat,init?,flags?)->st
-r|c1,c2|nil (multi-return, ^ anchors) | re.find(s,pat,init?,flags?)->s,e,c1..|nil (1-based bytes
-) | re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp->str; 1 grp->cap1; >=2/named->{
-[1..N],<k>=...}) | re.gsub(s,pat,repl,n?,flags?)->str,count (2-val: wrap (re.gsub(...)) in table
-s; repl %0-%9/%%|tbl|fn [tbl/fn gets cap1..]).\n\nHelp: help{db=\"session\"|\"project\"|\"planne
-r\"|\"ymir\"} | help{load=\"http\"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|less
-ons|workflow|http) | help{topics=true} | help(\"word\") | signature(\"name\") | contract(\"name\
-").\nDelegation (async workflows; child end=mail; NEVER poll): workflow.catalog{match?,tag?,tier
-?=\"project\"|\"user\"|\"bundled\"}->{workflows,count,text} | workflow.start{name|path|code,args
-?}->{run,text} (e.g. name=\"lane\",args={task=\"...\"}) | workflow.wait{ids={...}} | workflow.{s
-tatus,cancel,handoff,list,cleanup,resume,patch} (help{load=\"workflow\"}).\nplan{title,steps={\"
-...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} | plan{action=
-\"list\"|\"show\"|\"drop\",id=N} (help{load=\"plan\"}) | ask_user{questions={{question,options}}
-}->str | msg{to,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.","parame
-ters":{"type":"object","properties":{"code":{"type":"string","description":"Lua 5.4 script (tagg
-ed raw strings [=tag[...]=tag], never [[...]] or [=[...]=])."}},"required":["code"]},"strict":fa
-lse}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],
-"prompt_cache_key":"s_request","context_management":[{"type":"compaction","compact_threshold":14
-4500}],"reasoning":{"summary":"auto"}}
+xt,match,cap1?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=fals
+e literal; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\\n; body=true: enclosi
+ng defs with N#tag (no extract/lookaround/named); skips binary and >4 MiB files; binary=true sea
+rches them (1 excerpt/match).\n- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,e
+xt(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; test files: glob=\"*_tes
+t.go\" only, \"!*_test.go\" without).\n- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"
+|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallbac
+k, skips comments/strings; name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .t
+ext + raw d.body; context=0..10).\n  All kinds have {path,dir,line,test_block} plus (test_block:
+ the row is in a Zig test or a Rust #[test]; in other languages only a glob selects tests):\n  d
+efs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|va
+riable|module|test|section(Rust mod, impl); kind=\"fn\" = function+method),enclosing(parent type
+; top=\"\")\n  calls: callee(as written),receiver(text before the last . or ::; \"\" for a bare 
+call),leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee),resolved_path,is_ext
+ernal(std/builtin/ext),enclosing,text\n  callers: enclosing,callee,text | refs: name,enclosing,k
+ind(definition|call|use),text; also imported names, functions passed as values, JSX <Tag> (calls
+ has none of these)\n  imports: target(module as written; also `export .. from`),alias,kind,modu
+le; resolved_path,resolved_dir,is_external are right for Zig only\n  Syntax only, no types: a jo
+in on leaf also counts same-named functions of other modules (recipe).\n  Grammars: Zig C C++ C#
+ Go Rust Python JS TS TSX Java PHP Ruby Lua Odin Bash (no refs: PHP, Bash; no imports: Odin, Bas
+h).\n- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, sql?, args?
+, of?, schema?} -> #ref:Collection (full ORM pushdown; NEVER pass target= with from=; args={...}
+ binds ?; runs/reports/handoffs scope to current session tree--pass of=sid for another; timestam
+ps=epoch; full cols: schema=true):\n  runs{id,name,state(running|done|failed|cancelled|died),cau
+se,parent,created,ended,task,model,agent,role,kind,turns,cost,error,branch,answer}\n  reports{ru
+n,at,status(pass|issues|blocked),summary} | handoffs{run,status,summary,body,issues,not_checked,
+created}\n  backlog{id,kind(task|question),text,state(open|done|blocked),run,rank,session,decisi
+on,answer,created,updated}\n  lessons{id,topic,title,symptom,cause,fix,body,paths,text,verified_
+commit} | commits{hash,short_hash,author,date,subject,files_count,insertions,deletions}\n  sessi
+ons|plans|procs (cols: schema=true).\n\nCollection (#ref:Collection -- lazy immutable ORM over f
+iles/symbols/grep/db/read/lists; NO for/ipairs/pairs/while char/token scanners or list loops, al
+so for effects and literal lists: ({3,4}):map(function(n) return f(n) end), nested -> :flat_map,
+ keys -> t:entries():map(fn(e) e.key,e.value); acc[#acc+1]=x inside :reduce OK):\n  ->{rows,coun
+t,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; lazy chains use .ro
+ws[1]/:first(), NEVER xs[1]; ->list results index normally). Bind & branch `local base = files{}
+|symbols{}|grep{}|db{}`: cached 1x pushdown scan (trust `scan:` complete footers; never re-run).
+\n  Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :where(fn(r))\n    #ref:
+where ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix
+|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match|not_
+match (prefix/suffix/contains/icontains accept str or any-of list; within=epoch).\n    IN/NOT IN
+ subquery: leaf={one_of=defs:pluck(\"name\")} | name={not_in=live:pluck(\"leaf\")} (server-side 
+semi/anti join pushdown).\n  Shape: :select{\"a\", alias=\"col\", calc=fn(r,i)} | :rename{old=\"
+new\"} | :extend{col=val|fn(r,i)} | :pluck(\"col\")->list\n  Agg: :agg(group?=\"c\"|{\"c1\",\"c2
+\"}|fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"
+|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-col
+\") (nil group->1 row; count_if: f,!f,==/!=/</<=/>/>=,'s',:starts_with/:ends_with/:contains,and/
+or; collect*(f,N?) skips nil/\"\" & renders inline [a;b;c]).\n  Order: :having(pred) | :order_by
+(\"-col\"|\"col\"|{\"a\",\"-b\"}) (\"-\"=desc) | :offset(k) | :limit(n) | :distinct(k?) | :top_p
+er(group, \"-col\", n) | :window{partition?, order?, limit?, row_number?, rank?, pct?, running_s
+um?}\n  Join: :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) | :left_join(rhs, same) (on
+: \"col\"|{\"a\",\"b\"}|{l=\"r\"}; drop_rk defaults true when l~=r; unmatched=nil) | :union_all(
+rhs) | :union(rhs)\n  Files/Regex: files{...}:parse_files({json=true}|{jsonl=true}|fn(content,f)
+->row|rows|nil) (batched, skips binary, no 400L cap, adds path/dir) | files{...}:sections(pat?)-
+>{path,dir,index,line,end_line,header,body,lines,bytes} (default: markdown headings) | xs:extrac
+t(col, pat, {keep?}?) (merges named (?<k>...) captures; drops non-matches unless keep=true)\n  H
+elpers: :map(k|fn)->list | :flat_map(k|fn?)->list | :group_by(k)->map | :index_by(k,val?)->map |
+ :contains(v)->bool | :slice(first,last?)->str (lines, NOT list; :sub for chars) | :split(sep?)-
+>list | :join(sep?)->str | :entries()\n  Sinks: :count(pred?)|:sum(k?)->num | :first(pred?)|:las
+t(pred?)|:min_by(k)|:max_by(k)->row? | :any(pred?)|:every(pred)|:none(pred?)->bool | :reduce(ini
+t, fn(acc,x,i))->acc\n  Pipes (0-hit no-op): :next() | :all(max_pages?=32) | :read(opts?) | :edi
+t(opts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check() (More: help{load=\"data\"}).
+\n\nRecipes (1 call each):\n- Most used functions of module kit, by files that import it (Zig, G
+o; for named imports, as in Python, JS or TS, count the import lists as below: an importer can h
+ave its own function of that name): local api = symbols{path=\"src/kit\", glob=\"!*_test.*\"}:wh
+ere{kind=\"fn\"}; local users = symbols{kind=\"imports\", path=\"src\", glob=\"!*_test.*\"}:wher
+e{target={contains=\"kit\"}}; return { top = symbols{kind=\"calls\", path=\"src\", glob=\"!*_tes
+t.*\"}:where{is_external=false, leaf={one_of=api:pluck(\"name\")}, path={one_of=users:pluck(\"pa
+th\")}}:agg({\"receiver\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls
+\"):limit(15) }\n- Never used, in the whole repository; a use is a name in an import list, not a
+n equal word: local icons = grep{pattern=[=r[^export const (?<name>\\w+)]=r], path=\"src/icons.t
+s\", extract=true}; local used = grep{pattern=[=r[(?s)\\{([^{}]*)\\}\\s*from\\s*[\"'][^\"']*/ico
+ns[\"']]=r], kinds={\"code\"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[
+\\w+]=r]) end); return { dead = icons:where{name={not_in=used}}:select{\"name\",\"line\"} }\n- N
+O->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn)
+ | count/map->:agg()/:entries() | io->path=ps\n- Edit (fresh \"N#tag\" from read/grep/symbols{bo
+dy=true}; batch in edits={}; insert via line+before|after): edit{path=p, edits={{line=\"a#tag\",
+ replace=[=e[...]=e]}, {lines={\"b#tag\",\"c#tag\"}, replace=[=e[...]=e]}, {line=\"d#tag\", afte
+r=[=e[...]=e]}}}\n\nEdit, FS & Exec tools:\n- edit (positional OR bulk, NEVER mix) -> {ok,text,f
+iles_changed,edits_applied,changed_paths,by_file?,written}:\n  positional: edit{path, lines={a,b
+}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", replace|before|after, edits?, seen?, force?, dry?} (re
+place=\"\" deletes; \"\\n\" blank; before/after take line= only; seen=true uses plain int lines)
+.\n  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?}
+ ($1..$9/$$ captures, NOT %1).\n- write{path, content} -> string receipt (NOT table); write{path
+, append=\"text\"}.\n- FS & Utils (no shell; argv or named keys; verdicts in ok/found/changed/fa
+iled never throw--only usage/IO/policy throws; flags/fields: help{load=\"fs\"}):\n  mv|cp|mkdir|
+rm|chmod|ln|touch ->{ok,op,paths,count,dry,text,error?} | stat{path} | disk_free{path?}\n  du|sh
+a256|which{...}(found,path?)|diff{\"-u\",\"a\",\"b\"}|diff{a_text=,b_text=}(changed,patch)|tar|u
+nzip ->{ok,text,...}.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,tex
+t,stdout,stderr} (string ops on .stdout; help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?, ti
+meout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (NO .
+stdout--use .text/.tail; ok iff exit==0, no throw; prefer timeout=N over background=true; jobs: 
+help{load=\"waits\"}).\n\nLua & Regex: skill{load=\"name\"}->str; json.encode(v), try(json.decod
+e(s)):or_else(fb), json.array{}; s:trim/replace/starts_with/ends_with/contains.\nRegex (linear R
+E2+lookaround [variable-length lookbehind OK] in grep{}, symbols{match=}, :where{col={match=...}
+}, :extract, bulk regex edit, re.*; write in [=r[..]=r], NEVER Lua %w; throws on backrefs \\1 or
+ >32 groups; `.` matches \\n in re.* [use (?-s) or [^\\n]] but NOT in grep{}; flags (?i)(?m)(?s)
+(?x) or flags=\"imsxb\"; help{load=\"regex\"}):\n  s:re_X(...) == re.X(s,...) EXCEPT s:re_gsub->
+str (1-val, chainable!). re.unescape(s) decodes \\n\\r\\t\\\\\"' \\xHH \\u{H+}.\n  re.match(s,pa
+t,init?,flags?)->str|c1,c2|nil (multi-return, ^ anchors) | re.find(s,pat,init?,flags?)->s,e,c1..
+|nil (1-based bytes) | re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp->str; 1 grp-
+>cap1; >=2/named->{[1..N],<k>=...}) | re.gsub(s,pat,repl,n?,flags?)->str,count (2-val: wrap (re.
+gsub(...)) in tables; repl %0-%9/%%|tbl|fn [tbl/fn gets cap1..]).\n\nHelp: help{db=\"session\"|\
+"project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | help{load=topic} (data|regex|expect|pla
+n|waits|git|fs|lessons|workflow|http) | help{topics=true} | help(\"word\") | signature(\"name\")
+ | contract(\"name\").\nDelegation (async workflows; child end=mail; NEVER poll): workflow.catal
+og{match?,tag?,tier?=\"project\"|\"user\"|\"bundled\"}->{workflows,count,text} | workflow.start{
+name|path|code,args?}->{run,text} (e.g. name=\"lane\",args={task=\"...\"}) | workflow.wait{ids={
+...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (help{load=\"workflow\"}).\np
+lan{title,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocke
+d\"} | plan{action=\"list\"|\"show\"|\"drop\",id=N} (help{load=\"plan\"}) | ask_user{questions={
+{question,options}}}->str | msg{to,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_f
+or{job=J}.","parameters":{"type":"object","properties":{"code":{"type":"string","description":"L
+ua 5.4 script (tagged raw strings [=tag[...]=tag], never [[...]] or [=[...]=])."}},"required":["
+code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.e
+ncrypted_content"],"prompt_cache_key":"s_request","context_management":[{"type":"compaction","co
+mpact_threshold":144500}],"reasoning":{"summary":"auto"}}

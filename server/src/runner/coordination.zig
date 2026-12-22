@@ -3405,11 +3405,16 @@ fn build_virtual_details_json(
     totals_files: usize,
     more: bool,
     qid: []const u8,
+    test_note: []const u8,
 ) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    w.print("{{\"text\":{f},\"rows\":[", .{std.json.fmt(text, .{})}) catch
-        return error.OutOfMemory;
+    w.print("{{\"text\":{f}", .{std.json.fmt(text, .{})}) catch return error.OutOfMemory;
+    if (test_note.len > 0) {
+        w.print(",\"test_note\":{f}", .{std.json.fmt(test_note, .{})}) catch
+            return error.OutOfMemory;
+    }
+    w.writeAll(",\"rows\":[") catch return error.OutOfMemory;
     for (rows, 0..) |row, row_idx| {
         if (row_idx > 0) w.writeByte(',') catch return error.OutOfMemory;
         w.writeByte('{') catch return error.OutOfMemory;
@@ -3722,7 +3727,8 @@ fn empty_pipeline_result(
         )
     else
         try arena.print("0 paths in source handle {s}.\n", .{source_qid});
-    const details = try build_virtual_details_json(arena, note, &.{}, 0, 0, 0, false, "");
+    const details =
+        try build_virtual_details_json(arena, note, &.{}, 0, 0, 0, false, "", "");
     return .{
         .text = note,
         .details_json = details,
@@ -4379,6 +4385,7 @@ fn run_virtual_query(
         qres.totals_files,
         has_more,
         qid,
+        qres.test_note,
     );
     const handle_rows = if (qres.all_rows.len > 0) qres.all_rows else qres.rows;
     const handle_meta = try extract_virtual_handle_meta(
@@ -4668,17 +4675,25 @@ fn join_target_rows(
             });
         return .{ .failed = true, .text = text };
     }
+    const text = if (rows.test_note.len > 0)
+        try arena.print("{s}\n{s}\n", .{
+            std.mem.trimEnd(u8, result.text, "\n"),
+            rows.test_note,
+        })
+    else
+        result.text;
     return .{
-        .text = result.text,
+        .text = text,
         .details_json = try build_virtual_details_json(
             arena,
-            result.text,
+            text,
             result.rows,
             result.total,
             result.totals_rows,
             result.totals_files,
             result.truncated,
             "",
+            rows.test_note,
         ),
         .failed = false,
     };
