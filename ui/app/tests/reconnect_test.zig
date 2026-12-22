@@ -724,6 +724,9 @@ test "reconnect receiver: the user leaves the wait for a prompt and the text is 
     try settle_open_in(&s.app, &s.client, arena, PROJECT);
     try s.app.timeline.set_pending_user(arena, DRAFT ++ " [Image #1]", &.{});
     try s.app.timeline.confirm_pending_user("accepted");
+    // A later prompt of another client does not hide it.
+    try s.app.timeline.set_pending_user(arena, "another prompt", &.{});
+    try s.app.timeline.confirm_pending_user("other");
     s.app.ask(.{ .submit = .steer });
     try link.perform(&s.app, &s.client, arena, PROJECT);
     try testing.expect(s.app.has_pending_turn_start("root"));
@@ -764,7 +767,7 @@ test "reconnect receiver: a small window keeps the control that leaves a late pr
         s.app.intent = .none;
         try s.view.click_tag(s.ctx, "prompt_leave_wait");
         _ = try s.view.settle(s.ctx, &s.app);
-        try testing.expect(s.app.intent != .none);
+        try testing.expect(s.app.intent == .leave_late_prompt);
     }
     s.app.intent = .none;
 }

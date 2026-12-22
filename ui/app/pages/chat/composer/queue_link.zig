@@ -65,25 +65,27 @@ pub fn save_local(app: *App) Error!void {
     app.composer.end_edit();
 }
 
-/// The hash of the id of the last prompt of the open session, and if that prompt begins with
-/// `text` (the host can add the content of a mention). Zero: not open, or no prompt.
-fn last_prompt(app: *const App, session: []const u8, text: []const u8) struct {
+/// The hash of the id of the last prompt of the open session, and if a prompt after the row
+/// `since` begins with `text` (the host can add the content of a mention). Zero: not open, or
+/// no prompt.
+fn last_prompt(app: *const App, session: []const u8, since: u64, text: []const u8) struct {
     row: u64 = 0,
-    same_text: bool = false,
+    shown: bool = false,
 } {
     const open = app.current() orelse return .{};
     if (!std.mem.eql(u8, open, session)) return .{};
+    var last: u64 = 0;
     var left = app.timeline.row_count();
     while (left > 0) {
         left -= 1;
         const row = app.timeline.row(left);
         if (row.kind != .user_message or row.automatic) continue;
-        return .{
-            .row = std.hash.Wyhash.hash(0, row.id),
-            .same_text = std.mem.startsWith(u8, row.body, text),
-        };
+        const id = std.hash.Wyhash.hash(0, row.id);
+        if (last == 0) last = id;
+        if (id == since) break;
+        if (std.mem.startsWith(u8, row.body, text)) return .{ .row = last, .shown = true };
     }
-    return .{};
+    return .{ .row = last };
 }
 
 /// Gives a prompt that the user sends again the request id of its first send, unless the
@@ -96,10 +98,9 @@ fn keep_request(app: *const App, q: *queue.Queue, session: []const u8, input: wi
         hasher.update(image.base64);
     }
     const prompt = hasher.final();
-    const last = last_prompt(app, session, input.text);
-    if (q.sent) |sent| if (sent.prompt == prompt and
-        (last.row == sent.row or !last.same_text))
-    {
+    const since = if (q.sent) |sent| sent.row else 0;
+    const last = last_prompt(app, session, since, input.text);
+    if (q.sent) |sent| if (sent.prompt == prompt and !last.shown) {
         q.hold.request = sent.request;
         return;
     };
