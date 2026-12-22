@@ -356,7 +356,7 @@ test "timeline find: Cmd F directs typed text to the query and leaves the shell 
         try t.expectEqual(prompt, s.ctx.box_of(s.ctx.find_tag("prompt").?).?);
         try s.see("tag=prompt_card");
         try s.see("tag=send");
-        try s.see("1/4");
+        try s.see("1 of 4");
     }
 }
 
@@ -377,13 +377,13 @@ test "timeline find: a new query starts at the first hit after the viewport top"
         try s.frame();
         try t.expect(s.app.view.last_first > 0);
         try s.open("pear");
-        try s.see("2/2");
+        try s.see("2 of 2");
         try s.renderer.press_key(.down, .{});
         try s.frame();
-        try s.see("1/2");
+        try s.see("1 of 2");
         try s.renderer.press_key(.up, .{});
         try s.frame();
-        try s.see("2/2");
+        try s.see("2 of 2");
     }
 }
 
@@ -392,7 +392,7 @@ test "timeline find: message and tool hits track streamed replacement without hi
     try s.init(cells, prefix ++ items ++ "]}");
     defer s.deinit();
     try s.open("one");
-    try s.see("1/4");
+    try s.see("1 of 4");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const event = try std.json.parseFromSliceLeaky(client.wire.Event, arena.allocator(),
@@ -401,7 +401,7 @@ test "timeline find: message and tool hits track streamed replacement without hi
     , .{ .ignore_unknown_fields = true });
     try t.expectEqual(.applied, try s.app.timeline.apply(arena.allocator(), event));
     try s.frame();
-    try s.see("1/5");
+    try s.see("1 of 5");
 }
 
 const chip_items =
@@ -427,9 +427,9 @@ test "timeline find file chip: matches drawn inline code and chip label, not hid
         expected: []const u8,
     };
     const cases = [_]Case{
-        .{ .drawn = "\"+/-\"", .query = "+/-", .expected = "1/1" },
-        .{ .query = "-", .expected = "1/1" },
-        .{ .drawn = "\"main.zig\"", .query = "main.zig", .expected = "1/1" },
+        .{ .drawn = "\"+/-\"", .query = "+/-", .expected = "1 of 1" },
+        .{ .query = "-", .expected = "1 of 1" },
+        .{ .drawn = "\"main.zig\"", .query = "main.zig", .expected = "1 of 1" },
         .{ .query = "src/", .expected = "No results" },
     };
     for (cases) |case| {
@@ -451,7 +451,7 @@ test "timeline find: repeated occurrences have separate active and secondary tin
     try t.expectEqualStrings("One", try marked_text(&s, .ui, .text_selection));
     try t.expectEqualStrings("one", try marked_text(&s, .ui, .selection));
     try s.click("find_next");
-    try s.see("2/4");
+    try s.see("2 of 4");
     try t.expectEqualStrings("one", try marked_text(&s, .ui, .text_selection));
 }
 
@@ -484,7 +484,7 @@ test "timeline find: no result disables movement and the count distinguishes tru
     try s.see("No results");
     try s.click("find_close");
     try s.open("q");
-    try s.see("1/256+");
+    try s.see("1 of 256+");
 }
 
 test "timeline find: Shift Enter and Previous step backward and wrap" {
@@ -494,10 +494,10 @@ test "timeline find: Shift Enter and Previous step backward and wrap" {
     try s.open("one");
     try s.renderer.press_key(.enter, .{ .shift = true });
     try s.frame();
-    try s.see("4/4");
+    try s.see("4 of 4");
     try t.expectEqualStrings("ONE", try marked_text(&s, .mono, .text_selection));
     try s.click("find_previous");
-    try s.see("3/4");
+    try s.see("3 of 4");
 }
 
 test "timeline find: Next and Enter advance without sending the draft" {
@@ -507,9 +507,9 @@ test "timeline find: Next and Enter advance without sending the draft" {
     try s.open("one");
     try s.renderer.press_key(.enter, .{});
     try s.frame();
-    try s.see("2/4");
+    try s.see("2 of 4");
     try s.click("find_next");
-    try s.see("3/4");
+    try s.see("3 of 4");
     try t.expectEqual(app_file.Intent.none, s.app.take_intent());
 }
 
@@ -561,7 +561,7 @@ test "timeline find: a hit in the hidden start of a tall output shows the whole 
     try s.init(pixels, prefix ++ tall ++ "]}");
     defer s.deinit();
     try s.open("ONE at start");
-    try s.see("1/1");
+    try s.see("1 of 1");
     try s.see("role=mono color=muted \"ONE at start\"");
     try t.expect(s.app.view.output_full.isSet(1));
 }
@@ -571,7 +571,7 @@ test "timeline find: a session switch forgets hits and cannot reopen the old out
     try s.init(cells, prefix ++ items ++ "]}");
     defer s.deinit();
     try s.open("at end");
-    try s.see("1/1");
+    try s.see("1 of 1");
     try s.app.set_current("new");
     try s.load(prefix ++ "]}");
     try s.frame();
