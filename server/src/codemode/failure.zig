@@ -110,7 +110,7 @@ const ChangingLibrary = enum { table };
 const PURE_METHODS = std.StaticStringMap(void).initComptime(.{
     .{"byte"},        .{"find"},       .{"format"},    .{"gmatch"},   .{"gsub"},     .{"len"},
     .{"lower"},       .{"match"},      .{"rep"},       .{"reverse"},  .{"sub"},      .{"upper"},
-    .{"split"},       .{"trim"},       .{"lines"},     .{"starts"},   .{"ends"},     .{"starts_with"},
+    .{"starts_with"}, .{"trim"},       .{"lines"},     .{"starts"},   .{"ends"},     .{"split"},
     .{"ends_with"},   .{"contains"},   .{"replace"},   .{"slice"},    .{"filter"},   .{"map"},
     .{"flat_map"},    .{"take"},       .{"top"},       .{"agg"},      .{"union"},    .{"concat"},
     .{"count"},       .{"count_by"},   .{"group_by"},  .{"index_by"}, .{"sort_by"},  .{"uniq"},

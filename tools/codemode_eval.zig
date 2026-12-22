@@ -311,6 +311,32 @@ const EDIT_TASKS = [_]EditTask{
             .{ .file = "paths.zig", .has = "assert(folder.len <= PATH_BYTES_MAX);" },
         },
     },
+    .{
+        .id = "edit-report",
+        .prompt =
+        \\Write src/report.txt with one line for each of paths.zig, project.zig, lifeline.zig and
+        \\shell_words.zig, in this order: `NAME LINES PUB_FNS LONGEST CHECK`. LINES is the number
+        \\of lines, PUB_FNS the number of lines that start with `pub fn`, LONGEST the number of
+        \\the longest line and CHECK is ok or fail from `zig ast-check src/NAME`.
+        ,
+        .checks = &.{
+            .{ .file = "report.txt", .has = "\nproject.zig " },
+            .{ .file = "report.txt", .has = "paths.zig ", .lacks = "fail" },
+        },
+    },
+    .{
+        .id = "edit-pairs",
+        .prompt =
+        \\For lines 3 and 4 of paths.zig and of project.zig in src, and for each of the words
+        \\alpha, beta and gamma, write src/pairs.txt with one line `NAME:LINE WORD COUNT`, where
+        \\COUNT is the byte length of that line plus the length of the word (12 lines). Then make
+        \\one file src/WORD.txt per word that holds the word.
+        ,
+        .checks = &.{
+            .{ .file = "pairs.txt", .has = "project.zig:4 gamma " },
+            .{ .file = "gamma.txt", .has = "gamma" },
+        },
+    },
 };
 
 const USAGE =
@@ -678,6 +704,8 @@ const EditCounts = struct {
     by_text: u32 = 0,
     /// Bytes of the repeated text.
     text_bytes: u64 = 0,
+    /// Loops over a list or a table: the codemode description asks for `:map`.
+    loops: u32 = 0,
 };
 
 /// Counts the tool calls of a `--output-format stream-json` run.
@@ -692,8 +720,12 @@ fn count_edit_calls(arena: std.mem.Allocator, raw: []const u8) EditCounts {
         const tool = text_field(call, "tool") orelse continue;
         if (std.mem.eql(u8, tool, "codemode")) {
             counts.scripts += 1;
-            if (std.mem.eql(u8, text_field(item, "status") orelse "", "failed")) counts.failed += 1;
-            if (object_field(call, "args")) |a| count_find_texts(&counts, text_field(a, "code") orelse "");
+            const status = text_field(item, "status") orelse "";
+            if (std.mem.eql(u8, status, "failed")) counts.failed += 1;
+            const args = object_field(call, "args") orelse continue;
+            const code = text_field(args, "code") orelse "";
+            count_find_texts(&counts, code);
+            counts.loops += count_list_loops(code);
         }
         if (!std.mem.eql(u8, tool, "edit")) continue;
         const call_args = object_field(call, "args") orelse continue;
@@ -703,6 +735,14 @@ fn count_edit_calls(arena: std.mem.Allocator, raw: []const u8) EditCounts {
     return counts;
 }
 
+/// Counts the loops of a script that walk a list or a table (`for ... in ipairs(xs) do`).
+fn count_list_loops(code: []const u8) u32 {
+    var count: u32 = 0;
+    for ([_][]const u8{ " in ipairs", " in pairs", " in next," }) |iterator| {
+        count += @intCast(std.mem.count(u8, code, iterator));
+    }
+    return count;
+}
 /// Most bytes of a `find` that names a token (a rename) and does not repeat a line.
 const FIND_TOKEN_BYTES_MAX = 40;
 
@@ -719,7 +759,8 @@ fn count_find_texts(counts: *EditCounts, code: []const u8) void {
             '[' => raw: {
                 const open = std.mem.findScalarPos(u8, rest, 1, '[') orelse return;
                 var closer_buf: [16]u8 = undefined;
-                const closer = std.fmt.bufPrint(&closer_buf, "]{s}]", .{rest[1..open]}) catch return;
+                const closer = std.fmt.bufPrint(&closer_buf, "]{s}]", .{rest[1..open]}) catch
+                    return;
                 break :raw rest[open + 1 .. std.mem.findPos(u8, rest, open, closer) orelse return];
             },
             else => continue,
@@ -803,11 +844,11 @@ fn run_edit_task(
     const c = count_edit_calls(arena, res.stdout);
     try out.print(
         "EDIT {s} r{d} {s} {s} wall={d}ms scripts={d} failed={d} by_line={d} by_text={d} " ++
-            "text_bytes={d} {s}\n",
+            "text_bytes={d} loops={d} {s}\n",
         .{
             task.id,   rep,          thinking, if (why.len == 0) "PASS" else "FAIL",
             wall_ms,   c.scripts,    c.failed, c.by_line,
-            c.by_text, c.text_bytes, why,
+            c.by_text, c.text_bytes, c.loops,  why,
         },
     );
     try out.flush();

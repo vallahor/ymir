@@ -4409,7 +4409,8 @@ test "codemode resume: the report of a kept run names the statements not run by 
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
     try expect_has(
         r.result.text,
-        "run r1 is gone (its resume ran to the end); edits that ran stay applied: send only the statements that did not run",
+        "run r1 is gone (its resume ran to the end); " ++
+            "edits that ran stay applied: send only the statements that did not run",
     );
 }
 
@@ -4458,6 +4459,7 @@ test "codemode resume: a script that only reads keeps the run; one with effects 
     try expect_has(
         r.result.text,
         "run r1 is gone (a later codemode call with effects dropped it); " ++
+            "" ++
             "edits that ran stay applied: send only the statements that did not run",
     );
     // A tool named at run time: the write call drops it.
@@ -17437,7 +17439,8 @@ test "codemode edit: a list read records its lines; edits={} with find= names bo
 test "codemode collections: a callback reads the derived columns; a missing path is a note" {
     const Coord = struct {
         const ROWS =
-            \\{"rows":[{"path":"src/a_test.zig","ext":"zig","kind":"function","signature":"pub fn a() void"},
+            \\{"rows":[{"path":"src/a_test.zig","ext":"zig","kind":"function",
+            \\"signature":"pub fn a() void"},
             \\{"path":"src/b.zig","ext":"zig","kind":"function","signature":"fn b() void"}],
             \\"count":2,"total":2,"more":false}
         ;
