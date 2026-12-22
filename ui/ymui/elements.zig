@@ -2677,16 +2677,14 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
             const down, _ = scroll.wheel_axes(wheel);
             if (down == 0 or !std.math.isFinite(down)) continue;
             if (ctx.wheel_claimed_by_child(event, id, down, 0)) continue;
-            if (limit <= 0 or (down < 0 and state.offset <= 0) or
-                (down > 0 and state.offset >= limit))
-            {
-                state.remainder = 0;
-                continue;
-            }
-            const rows: f32 = @floatFromInt(scroll.wheel_rows(&state.remainder, down));
-            const next = state.offset + rows * ctx.metrics.line;
-            state.offset = std.math.clamp(next, 0, limit);
-            if (state.offset != next) state.remainder = 0;
+            if (!scroll.wheel_offset(
+                ctx.metrics,
+                &state.offset,
+                &state.remainder,
+                down,
+                limit,
+            )) continue;
+            ctx.latch_wheel(id, wheel.position);
             ctx.handle(event, @src());
         }
     }

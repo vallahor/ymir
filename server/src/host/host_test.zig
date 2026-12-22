@@ -7974,6 +7974,18 @@ test "host: vcs/status, vcs/diff, fs/exists, grammars/status serve idle without 
     try testing.expectEqual(@as(usize, 1), diff.files.len);
     try testing.expectEqualStrings("hello.zig", diff.files[0].path);
 
+    const git_panel = "{\"session\":\"s_vcs\"}";
+    const r_panel = try send_request(&client, &line, 30, "x-ymir/git/panel", git_panel);
+    try testing.expect(std.mem.find(u8, r_panel, "hello.zig") != null);
+    const git_stage = "{\"session\":\"s_vcs\",\"op\":\"stage\",\"target\":\"hello.zig\"}";
+    const r_stage = try send_request(&client, &line, 31, "x-ymir/git/action", git_stage);
+    _ = try result_of(r_stage);
+    const staged = try safe_root.run_git(arena, io, .{
+        .args = &.{ "-C", root_dir, "diff", "--cached", "--name-only" },
+        .home = base,
+    });
+    try testing.expectEqualStrings("hello.zig\n", staged.stdout);
+
     const r_exists = try send_request(
         &client,
         &line,

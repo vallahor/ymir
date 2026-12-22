@@ -160,6 +160,7 @@ pub const Method = enum {
     @"x-ymir/session/trash",
     @"x-ymir/session/untrash",
     @"x-ymir/session/reload",
+    @"x-ymir/session/profile",
     @"x-ymir/sessions/open",
     @"x-ymir/host/summary",
     @"x-ymir/host/shutdown",
@@ -170,6 +171,8 @@ pub const Method = enum {
     @"x-ymir/worktree/branches",
     @"x-ymir/worktree/remove",
     @"x-ymir/worktree/merge",
+    @"x-ymir/git/panel",
+    @"x-ymir/git/action",
     @"x-ymir/backlog/list",
     @"x-ymir/usage.summary",
     @"x-ymir/usage.price_override",
@@ -571,6 +574,69 @@ pub const PolicyLogResult = struct {
     };
 };
 
+pub const XSessionProfileParams = struct {
+    session: []const u8,
+};
+
+/// One model call and the tools it ran. Times are unix milliseconds.
+pub const XProfileTurn = struct {
+    start: i64,
+    /// The first token; 0: not recorded.
+    first: i64 = 0,
+    answer: i64,
+    /// The end of the last tool call, or `answer`.
+    end: i64,
+    /// Whether `start` is the recorded time of the request.
+    measured: bool = false,
+    model: []const u8 = "",
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    /// The prompt of the model call; 0: not known, the usage sums more than one request.
+    context: i64 = 0,
+    /// Millionths of a USD; it counts only when `cost_known`.
+    cost_micros: i64 = 0,
+    cost_known: bool = false,
+};
+
+pub const XProfileTool = struct {
+    /// Index in the `turns` of the lane.
+    turn: i64,
+    start: i64,
+    /// 0: no result.
+    end: i64 = 0,
+    /// Whether `start` comes from a recorded duration.
+    measured: bool = false,
+    @"error": bool = false,
+    name: []const u8 = "",
+    arg: []const u8 = "",
+    bytes: i64 = 0,
+};
+
+/// The session itself (`depth` 0) or a run under it, in tree order.
+pub const XProfileLane = struct {
+    run: []const u8,
+    parent: []const u8 = "",
+    name: []const u8 = "",
+    state: []const u8 = "",
+    depth: i64 = 0,
+    start: i64 = 0,
+    /// 0: not ended.
+    end: i64 = 0,
+    /// The context window of the last model call; 0: not recorded.
+    window: i64 = 0,
+    turns: []const XProfileTurn = &.{},
+    tools: []const XProfileTool = &.{},
+    /// Older calls are not in the reply.
+    truncated: bool = false,
+    unreadable: bool = false,
+};
+
+pub const XSessionProfileResult = struct {
+    lanes: []const XProfileLane = &.{},
+    truncated: bool = false,
+};
 pub const CostAccounting = struct {
     reported: f64 = 0,
     estimated: f64 = 0,
@@ -736,6 +802,8 @@ pub const ModelInfo = struct {
 
 pub const ModelListResult = struct {
     models: []const ModelInfo = &.{},
+    /// The project's skills, in the answer to a request with no session.
+    skills: []const SkillInfo = &.{},
 };
 
 /// One layer in the resolution chain of a setting from `settings/read`.
@@ -1453,6 +1521,108 @@ pub const XWorktreeMergeResult = struct {
     target: []const u8,
     removed: bool = false,
 };
+/// `x-ymir/git/panel`: the repository of the session's working folder.
+pub const XGitPanelParams = struct { session: []const u8 };
+
+pub const XGitPaused = enum { none, merge, rebase, cherry_pick, revert };
+
+pub const XGitFile = struct {
+    path: []const u8 = "",
+    /// The old path of a rename.
+    from: []const u8 = "",
+    status: VcsFileStatus = .modified,
+    added: u32 = 0,
+    removed: u32 = 0,
+    staged: bool = false,
+    working: bool = false,
+    conflicted: bool = false,
+};
+
+pub const XGitBranch = struct {
+    name: []const u8 = "",
+    remote: bool = false,
+    current: bool = false,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+};
+
+pub const XGitCommit = struct {
+    hash: []const u8,
+    short: []const u8,
+    subject: []const u8,
+    author: []const u8,
+    age: []const u8,
+};
+
+pub const XGitStash = struct { ref: []const u8, message: []const u8, age: []const u8 };
+
+pub const XGitPanelResult = struct {
+    repo: bool = false,
+    branch: []const u8 = "",
+    detached: bool = false,
+    upstream: bool = false,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+    paused: XGitPaused = .none,
+    files: []const XGitFile = &.{},
+    more_files: bool = false,
+    branches: []const XGitBranch = &.{},
+    commits: []const XGitCommit = &.{},
+    more_commits: bool = false,
+    stashes: []const XGitStash = &.{},
+    /// Why git could not read the repository; empty when it could.
+    failure: []const u8 = "",
+};
+
+pub const XGitOp = enum {
+    stage,
+    unstage,
+    stage_all,
+    unstage_all,
+    discard,
+    discard_all,
+    commit,
+    amend,
+    undo_commit,
+    fetch,
+    pull,
+    push,
+    switch_branch,
+    create_branch,
+    delete_branch,
+    rename_branch,
+    merge,
+    rebase,
+    cherry_pick,
+    revert,
+    reset_soft,
+    reset_mixed,
+    reset_hard,
+    stash,
+    stash_apply,
+    stash_pop,
+    stash_drop,
+    resume_paused,
+    abort_paused,
+};
+
+/// `x-ymir/git/action`: `target` is the path, branch, commit or stash; `text` is the message or
+/// the new name.
+pub const XGitActionParams = struct {
+    session: []const u8,
+    op: XGitOp,
+    target: []const u8 = "",
+    text: []const u8 = "",
+    /// `target` of `switch_branch` is a remote branch.
+    remote: bool = false,
+    untracked: bool = false,
+    staged_only: bool = false,
+    keep_index: bool = false,
+};
+
+/// `message` is what git said: the reason when `ok` is false.
+pub const XGitActionResult = struct { ok: bool, message: []const u8 = "" };
+
 pub const PluginCommandParams = struct {
     session: []const u8,
     plugin: []const u8,
@@ -1772,6 +1942,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/session/trash" => XSessionTrashParams,
         .@"x-ymir/session/untrash" => XSessionUntrashParams,
         .@"x-ymir/session/reload" => XSessionReloadParams,
+        .@"x-ymir/session/profile" => XSessionProfileParams,
         .@"x-ymir/sessions/open" => XOpenSessionsParams,
         .@"x-ymir/host/summary" => XHostSummaryParams,
         .@"x-ymir/host/shutdown" => XHostShutdownParams,
@@ -1782,6 +1953,8 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/worktree/branches" => XWorktreeBranchesParams,
         .@"x-ymir/worktree/remove" => XWorktreeRemoveParams,
         .@"x-ymir/worktree/merge" => XWorktreeMergeParams,
+        .@"x-ymir/git/panel" => XGitPanelParams,
+        .@"x-ymir/git/action" => XGitActionParams,
         .@"x-ymir/usage.summary" => XUsageSummaryParams,
         .@"x-ymir/usage.price_override" => XUsagePriceOverrideParams,
         .@"x-ymir/usage.price_refresh" => XUsagePriceRefreshParams,
@@ -1848,6 +2021,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/session/trash" => XSessionTrashResult,
         .@"x-ymir/session/untrash" => XSessionUntrashResult,
         .@"x-ymir/session/reload" => XSessionReloadResult,
+        .@"x-ymir/session/profile" => XSessionProfileResult,
         .@"x-ymir/sessions/open" => XOpenSessionsResult,
         .@"x-ymir/host/summary" => XHostSummaryResult,
         .@"x-ymir/host/shutdown" => XHostShutdownResult,
@@ -1858,6 +2032,8 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/worktree/branches" => XWorktreeBranchesResult,
         .@"x-ymir/worktree/remove" => XWorktreeRemoveResult,
         .@"x-ymir/worktree/merge" => XWorktreeMergeResult,
+        .@"x-ymir/git/panel" => XGitPanelResult,
+        .@"x-ymir/git/action" => XGitActionResult,
         .@"x-ymir/usage.summary" => XUsageSummaryResult,
         .@"x-ymir/usage.price_override" => XUsagePriceOverrideResult,
         .@"x-ymir/usage.price_refresh" => XUsagePriceRefreshResult,

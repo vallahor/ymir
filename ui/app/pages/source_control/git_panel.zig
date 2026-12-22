@@ -404,6 +404,12 @@ fn find_file_index(items: []const FileEntry, path: []const u8) ?usize {
 pub const Panel = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
+    /// The rows before the last `receive`: an action of the last frame can still name one.
+    last_arena: std.heap.ArenaAllocator,
+    /// The panel shows a state that the server has not answered for yet.
+    refresh_wanted: bool = false,
+    /// The session (a hash of its id) that the rows belong to.
+    session_key: u64 = 0,
     has_repo: bool = false,
     is_jj: bool = false,
     busy: bool = false,
@@ -471,6 +477,7 @@ pub const Panel = struct {
         return .{
             .gpa = gpa,
             .arena = std.heap.ArenaAllocator.init(gpa),
+            .last_arena = std.heap.ArenaAllocator.init(gpa),
             .jj = jj_panel.State.init(gpa),
         };
     }
@@ -483,6 +490,7 @@ pub const Panel = struct {
         panel.stashes.deinit(panel.gpa);
         panel.jj.deinit();
         panel.arena.deinit();
+        panel.last_arena.deinit();
     }
 
     pub fn branch(panel: *const Panel) []const u8 {
@@ -502,6 +510,94 @@ pub const Panel = struct {
 
     pub fn commit_msg(panel: *const Panel) []const u8 {
         return panel.commit_msg_bytes[0..panel.commit_msg_len];
+    }
+
+    /// Shows the repository of `session`: another session's rows go away and a read is due.
+    pub fn sync_session(panel: *Panel, session: []const u8) void {
+        const key = std.hash.Wyhash.hash(0, session);
+        if (panel.session_key == key) return;
+        if (panel.session_key != 0) {
+            panel.files.clearRetainingCapacity();
+            panel.branches.clearRetainingCapacity();
+            panel.commits.clearRetainingCapacity();
+            panel.stashes.clearRetainingCapacity();
+            panel.has_repo = false;
+            panel.op_state = .none;
+            panel.clear_confirm();
+        }
+        panel.session_key = key;
+        panel.loading = panel.files.items.len == 0;
+        panel.refresh_wanted = true;
+    }
+
+    /// Takes the answer of `x-ymir/git/panel`.
+    pub fn receive(panel: *Panel, result: *const wire.XGitPanelResult) Allocator.Error!void {
+        panel.loading = false;
+        const kept = try panel.gpa.dupe(WorktreeEntry, panel.worktrees.items);
+        defer panel.gpa.free(kept);
+        std.mem.swap(std.heap.ArenaAllocator, &panel.arena, &panel.last_arena);
+        _ = panel.arena.reset(.retain_capacity);
+        try panel.set_worktrees(kept);
+
+        var scratch: std.heap.ArenaAllocator = .init(panel.gpa);
+        defer scratch.deinit();
+        const files = try scratch.allocator().alloc(FileEntry, result.files.len);
+        panel.unmerged_count = 0;
+        for (files, result.files) |*to, from| {
+            to.* = .{
+                .path = from.path,
+                .from = from.from,
+                .status = from.status,
+                .add = from.added,
+                .del = from.removed,
+                .staged = from.staged,
+                .working = from.working,
+            };
+            if (from.conflicted) panel.unmerged_count += 1;
+        }
+        const branches = try scratch.allocator().alloc(BranchEntry, result.branches.len);
+        for (branches, result.branches) |*to, from| to.* = .{
+            .name = from.name,
+            .remote = from.remote,
+            .current = from.current,
+            .ahead = from.ahead,
+            .behind = from.behind,
+        };
+        const commits = try scratch.allocator().alloc(CommitEntry, result.commits.len);
+        for (commits, result.commits, 0..) |*to, from, index| to.* = .{
+            .hash = from.hash,
+            .short = from.short,
+            .subject = from.subject,
+            .author = from.author,
+            .age = from.age,
+            .is_head = index == 0,
+        };
+        const stashes = try scratch.allocator().alloc(StashEntry, result.stashes.len);
+        for (stashes, result.stashes) |*to, from| to.* = .{
+            .ref = from.ref,
+            .message = from.message,
+            .age = from.age,
+        };
+        try panel.set_files(files);
+        try panel.set_branches(branches);
+        try panel.set_commits(commits, result.more_commits);
+        try panel.set_stashes(stashes);
+        panel.set_branch(
+            result.branch,
+            result.detached,
+            result.ahead,
+            result.behind,
+            result.upstream,
+        );
+        panel.has_repo = result.repo;
+        // Undo takes back a commit that no remote has.
+        panel.can_undo_commit = result.commits.len > 1 and (result.ahead > 0 or !result.upstream);
+        panel.op_state = switch (result.paused) {
+            .none => .none,
+            .merge => .merging,
+            .rebase => .rebasing,
+            .cherry_pick, .revert => .cherry_picking,
+        };
     }
 
     pub fn set_commit_msg(panel: *Panel, msg: []const u8) void {
@@ -2212,3 +2308,27 @@ pub const Panel = struct {
         });
     }
 };
+
+test "git panel: receive replaces the rows, and another session's rows go away" {
+    var panel: Panel = .init(std.testing.allocator);
+    defer panel.deinit();
+    panel.sync_session("a");
+    try std.testing.expect(panel.refresh_wanted and panel.loading);
+    for ([_][]const u8{ "one.txt", "two.txt" }) |path| {
+        try panel.receive(&.{
+            .repo = true,
+            .branch = "main",
+            .ahead = 1,
+            .files = &.{.{ .path = path, .working = true, .added = 3 }},
+            .commits = &.{
+                .{ .hash = "aa", .short = "a", .subject = "S", .author = "N", .age = "now" },
+            },
+        });
+    }
+    try std.testing.expect(panel.has_repo and !panel.loading);
+    try std.testing.expectEqual(1, panel.files.items.len);
+    try std.testing.expectEqualStrings("two.txt", panel.files.items[0].path);
+    panel.sync_session("b");
+    try std.testing.expect(!panel.has_repo and panel.loading);
+    try std.testing.expectEqual(0, panel.files.items.len);
+}

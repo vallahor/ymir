@@ -1616,7 +1616,11 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"vcs/diff",
         .@"x-ymir/fs/exists",
         .@"x-ymir/grammars/status",
-        => if (runners.runner_of(h, session) == null) {
+        .@"x-ymir/git/panel",
+        .@"x-ymir/git/action",
+        => |op| if (runners.runner_of(h, session) == null or op == .@"x-ymir/git/panel" or
+            op == .@"x-ymir/git/action")
+        {
             if (launch == .failed) return reply_error(h, ref, id, .not_found, "no such session");
             const project_index = session_project(h, session, params, known) orelse
                 return reply_error(h, ref, id, .not_found, "no such session");
@@ -1662,6 +1666,8 @@ fn vcs_op_kind(index: methods.Index) ?vcs_ops.OpKind {
         .@"vcs/diff" => .vcs_diff,
         .@"x-ymir/fs/exists" => .fs_exists,
         .@"x-ymir/grammars/status" => .grammars_status,
+        .@"x-ymir/git/panel" => .git_panel,
+        .@"x-ymir/git/action" => .git_action,
         else => null,
     };
 }

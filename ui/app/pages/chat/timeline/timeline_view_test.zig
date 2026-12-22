@@ -7435,6 +7435,7 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
     _ = try text_at(at_top, "\"out_line_01\"");
 
     // 4. Output is now at top: wheel UP over output must chain to outer timeline.
+    f.renderer.clock_ms += 300; // A pause ends the wheel gesture.
     try f.renderer.push(.{ .wheel = .{ .position = out_pt2, .delta = .{ .x = 0, .y = -2 } } });
     _ = try f.frame();
     _ = try f.frame();
@@ -7443,6 +7444,7 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
     // 5. Wheel DOWN over output scrolls output down only; outer timeline stays fixed.
     const out_pt3 = (try tag_box(&f, "tool_output")).center();
     const first_after_up = f.view.last_first;
+    f.renderer.clock_ms += 300; // A pause ends the wheel gesture.
     try f.renderer.push(.{ .wheel = .{ .position = out_pt3, .delta = .{ .x = 0, .y = 2 } } });
     _ = try f.frame();
     const after_down = try f.record();
@@ -8215,6 +8217,7 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
     _ = try f.frame();
     try testing.expectEqual(@as(u32, 0), f.view.output_scrolls.get(0).?.back);
     // Single frame after chaining down onto the timeline: top of tool_output clips offscreen.
+    f.renderer.clock_ms += 300; // A pause ends the wheel gesture.
     try f.renderer.push(.{ .wheel = .{
         .position = over_out,
         .delta = .{ .x = 0, .y = 10 },
@@ -9717,4 +9720,28 @@ test "timeline scroll to end: tooltip shows Jump to bottom and queued count" {
 
     f.queued = 3;
     try testing.expect(try shows(&f, "\"Jump to bottom (3 queued)\""));
+}
+
+test "markdown: a file link is a chip; a drag that starts on it selects text" {
+    var f = try MarkdownFrame.init("See [a.zig](/w/src/a.zig:12) for the reason.");
+    defer f.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 1200, .height = 500 }, 1));
+    f.select = true;
+    _ = try f.frame();
+    const drawn = try f.frame();
+    const before = try label_box(&drawn, "See");
+    const chip = try label_box(&drawn, "a.zig");
+    // The file icon stands between the text and the name.
+    try testing.expect(chip.x >= before.x + before.width + 20);
+    const from = chip.center();
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    _ = try f.frame();
+    for ([_]f32{ 20, 160 }) |step| {
+        const at: titan.event.Point = .{ .x = from.x + step, .y = from.y };
+        try f.renderer.push(.{ .motion = .{ .position = at, .button = .left } });
+        _ = try f.frame();
+    }
+    const anchor = f.view.selection.anchor orelse return error.NoAnchor;
+    const end = f.view.selection.end orelse return error.NoEnd;
+    try testing.expect(end.byte > anchor.byte);
 }

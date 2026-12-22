@@ -1144,7 +1144,7 @@ test "queue controls: the reopened shell owner advances only after its command c
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    s.app.grammars.checked = true;
+    s.app.grammars.settle_project(s.app.project_root());
     s.app.set_shell_item("cmd");
     try s.enqueue("after command");
     try s.app.set_current("s_2");
@@ -1270,7 +1270,7 @@ test "queue controls: a parked resync blocks replay until the owner gets a full 
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    s.app.grammars.checked = true;
+    s.app.grammars.settle_project(s.app.project_root());
     try s.enqueue("from A");
     try s.app.set_current("s_2");
     s.app.composer.set_text("B draft");
@@ -1304,7 +1304,7 @@ test "queue controls: missing pending text after a resync is for review, not del
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    s.app.grammars.checked = true;
+    s.app.grammars.settle_project(s.app.project_root());
     try s.pending();
     try s.enqueue("local");
     try s.app.set_current("s_2");
@@ -1369,7 +1369,7 @@ test "queue controls: active disconnect reviews only the missing steer after rec
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    s.app.grammars.checked = true;
+    s.app.grammars.settle_project(s.app.project_root());
     const arena = s.arena.allocator();
     try s.reply(0, "\"result\":{\"last_seq\":1}");
     _ = try s.client.subscribe(arena, .{ .session = "s_1", .snapshot = .none });

@@ -73,7 +73,7 @@ pub const Marks = struct {
         _ = try marks.label_id(ctx, src, bytes, options);
     }
 
-    /// The label's box, or the enclosing row when marks divide it into pieces.
+    /// The label's box. Marks are painted under the text and never divide it.
     pub fn label_id(
         marks: Marks,
         ctx: *Context,
@@ -114,61 +114,21 @@ pub const Marks = struct {
         if (!hit_here and select_lo >= select_hi) {
             return titan.label(ctx, src, bytes, options);
         }
-        const id = try ctx.make_id(src, options.key);
-        const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(id));
-        defer row.end(ctx);
-        var at: usize = 0;
+        var list: titan.command.TextMarkList = .{};
+        list.add(select_lo, select_hi, .text_selection);
         for (hits[first..], first..) |hit, i| {
             if (hit.start >= base + bytes.len) break;
-            const lo = hit.start -| base;
-            const hi = @min(bytes.len, hit.end - base);
-            var style = options;
-            style.key = .{ .number = i };
-            if (at < lo) try selected_label(ctx, bytes, at, lo, select_lo, select_hi, style);
             const active = if (current) |cur| cur == i else false;
-            const mark = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(i)
-                .tag(if (marks.hits.len == 0 and marks.pulse != null) "ask_pulse" else "")
-                .bg(if (active) .text_selection else .selection));
-            _ = try titan.label(ctx, @src(), bytes[lo..hi], style);
-            mark.end(ctx);
-            at = hi;
+            list.add(
+                hit.start -| base,
+                @min(bytes.len, hit.end - base),
+                if (active) .text_selection else .selection,
+            );
         }
-        if (at < bytes.len) {
-            try selected_label(ctx, bytes, at, bytes.len, select_lo, select_hi, options);
-        }
-        return id;
-    }
-
-    /// Draws `bytes[from..to]` as at most three runs: before, inside and after the selection
-    /// `[select_lo, select_hi)`. The selected run has the text selection fill under it.
-    fn selected_label(
-        ctx: *Context,
-        bytes: []const u8,
-        from: usize,
-        to: usize,
-        select_lo: usize,
-        select_hi: usize,
-        options: titan.element.LabelOptions,
-    ) Error!void {
-        std.debug.assert(from < to);
-        const cut_lo = std.math.clamp(select_lo, from, to);
-        const cut_hi = std.math.clamp(select_hi, cut_lo, to);
-        var style = options;
-        if (from < cut_lo) {
-            style.key = .{ .number = from };
-            _ = try titan.label(ctx, @src(), bytes[from..cut_lo], style);
-        }
-        if (cut_lo < cut_hi) {
-            const run = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(cut_lo)
-                .bg(.text_selection));
-            defer run.end(ctx);
-            style.key = .{ .number = cut_lo };
-            _ = try titan.label(ctx, @src(), bytes[cut_lo..cut_hi], style);
-        }
-        if (cut_hi < to) {
-            style.key = .{ .number = cut_hi };
-            _ = try titan.label(ctx, @src(), bytes[cut_hi..to], style);
-        }
+        var marked = options;
+        marked.marks = list.slice();
+        if (hit_here and marks.hits.len == 0) marked.tag = "ask_pulse";
+        return titan.label(ctx, src, bytes, marked);
     }
 };
 

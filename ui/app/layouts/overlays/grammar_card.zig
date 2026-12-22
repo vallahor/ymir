@@ -31,6 +31,8 @@ pub const NOTE_BYTES_MAX = 160;
 const WIDTH_CHARS = 88;
 /// The bytes of one row's text.
 const ROW_BYTES_MAX = 256;
+/// The projects the card remembers as settled in one run.
+const PROJECTS_MAX = 32;
 
 pub const ABOUT = "Grammars help the harness (outline, symbols, references) and the " ++
     "syntax highlight.";
@@ -83,10 +85,14 @@ pub const Language = struct {
 
 pub const GrammarCard = struct {
     mode: Mode = .hidden,
-    /// The first open asked for the census once in this run.
-    checked: bool = false,
-    /// The census of the first open waits for `link.perform`, after the frame's intent.
+    /// The census of an open waits for `link.perform`, after the frame's intent.
     census_wanted: bool = false,
+    /// The project of the last open (`project_key`).
+    project: u64 = 0,
+    /// The projects that need no offer in this run: the user answered, or nothing is missing.
+    /// At the limit the oldest one goes, so that project can get the offer again.
+    settled: [PROJECTS_MAX]u64 = @splat(0),
+    settled_count: u8 = 0,
     languages: [LANGUAGES_MAX]Language = undefined,
     count: u8 = 0,
     /// The census stopped at a limit, or the card kept LANGUAGES_MAX languages.
@@ -96,11 +102,41 @@ pub const GrammarCard = struct {
     /// Why the card shows: the first open makes it a notice that takes no key.
     reason: Reason = .asked,
 
-    /// The first open's census is wanted; it is asked for once.
-    pub fn take_census_wanted(card: *GrammarCard) bool {
+    /// An open waits for the census of `root`, the project folder. False when the card shows or
+    /// the project is settled. A census that does not end settles nothing: the next open asks.
+    pub fn take_census_wanted(card: *GrammarCard, root: []const u8) bool {
         const wanted = card.census_wanted;
         card.census_wanted = false;
-        return wanted;
+        if (!wanted) return false;
+        card.project = project_key(root);
+        return !card.visible() and !card.is_settled();
+    }
+
+    /// The project folder `root` gets no offer in this run.
+    pub fn settle_project(card: *GrammarCard, root: []const u8) void {
+        card.project = project_key(root);
+        card.settle();
+    }
+
+    /// The card's project gets no more offers in this run.
+    pub fn settle(card: *GrammarCard) void {
+        if (card.is_settled()) return;
+        if (card.settled_count == PROJECTS_MAX) {
+            @memmove(card.settled[0 .. PROJECTS_MAX - 1], card.settled[1..]);
+            card.settled_count -= 1;
+        }
+        card.settled[card.settled_count] = card.project;
+        card.settled_count += 1;
+        assert(card.settled_count <= PROJECTS_MAX);
+    }
+
+    fn is_settled(card: *const GrammarCard) bool {
+        const kept = card.settled[0..card.settled_count];
+        return std.mem.findScalar(u64, kept, card.project) != null;
+    }
+
+    fn project_key(root: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, root);
     }
 
     pub fn visible(card: *const GrammarCard) bool {
@@ -152,6 +188,9 @@ pub const GrammarCard = struct {
             .asked => .offer,
             .open => if (!never and card.installable_count() > 0) .offer else .hidden,
         };
+        // A census that failed has no language and says that it stopped: the next open asks again.
+        const failed = card.count == 0 and card.truncated;
+        if (reason == .open and card.mode == .hidden and !failed) card.settle();
     }
 
     pub fn installable_count(card: *const GrammarCard) u32 {
@@ -274,6 +313,7 @@ pub const GrammarCard = struct {
     /// A choice of the offer, by a key or by a button.
     fn choose_offer(card: *GrammarCard, choice: OfferChoice) ?Answer {
         assert(card.mode == .offer);
+        if (choice == .later or choice == .never) card.settle();
         switch (choice) {
             .later => {
                 card.mode = .hidden;
@@ -309,6 +349,7 @@ pub const GrammarCard = struct {
             queued += 1;
         }
         if (queued == 0) return null;
+        card.settle();
         card.mode = .progress;
         return .install;
     }

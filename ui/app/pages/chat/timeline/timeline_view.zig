@@ -2217,14 +2217,19 @@ pub const View = struct {
                         !wheel.mods.is_none()) continue;
                     if (scroll.hidden == 0) continue;
                     if (ctx.match(event, card, @src()) != .yes) continue;
+                    if (ctx.wheel_latched_elsewhere(box.id, wheel.position)) continue;
                     switch (unit) {
                         .cell => {
                             if ((wheel.delta.y < 0 and scroll.back >= scroll.hidden) or
                                 (wheel.delta.y > 0 and scroll.back == 0))
                             {
                                 view.output_wheel_remainder = 0;
+                                if (ctx.wheel_latched(box.id, wheel.position)) {
+                                    ctx.handle(event, @src());
+                                }
                                 continue;
                             }
+                            ctx.latch_wheel(box.id, wheel.position);
                             const rows = titan.scroll.wheel_rows(
                                 &view.output_wheel_remainder,
                                 wheel.delta.y,
@@ -2238,8 +2243,12 @@ pub const View = struct {
                             if ((wheel.delta.y < 0 and scroll.back_px >= max_px) or
                                 (wheel.delta.y > 0 and scroll.back_px <= 0))
                             {
+                                if (ctx.wheel_latched(box.id, wheel.position)) {
+                                    ctx.handle(event, @src());
+                                }
                                 continue;
                             }
+                            ctx.latch_wheel(box.id, wheel.position);
                             const changed = titan.scroll.wheel_pixels(
                                 &scroll.back_px,
                                 -wheel.delta.y,
@@ -5203,10 +5212,13 @@ fn inline_runs_role(
             .code
         else
             span.kind;
+        const file_link = layout.pixel_scale > 0 and parts.file_link(span) != null;
         const role: titan.metrics.TextRole = switch (kind) {
             .code => .mono,
             .bold => if (base_role == .ui) .bold else base_role,
-            .link => if (base_role == .ui and span.bold) .bold else base_role,
+            .link => if (file_link)
+                .ui
+            else if (base_role == .ui and span.bold) .bold else base_role,
             .path => .ui,
             .text, .italic, .strike => base_role,
         };
@@ -5218,8 +5230,10 @@ fn inline_runs_role(
                 // each line (src/ui/rich.odin:66-83); a cut path draws as code.
                 if (chip > layout.width) {
                     buffer[count].box_width = null;
-                    buffer[count].role = .mono;
-                    buffer[count].pad = 2 * rich.CODE_PAD * scale;
+                    if (kind != .link) {
+                        buffer[count].role = .mono;
+                        buffer[count].pad = 2 * rich.CODE_PAD * scale;
+                    }
                 }
             };
             const measure = layout.measure;
@@ -5228,7 +5242,9 @@ fn inline_runs_role(
                     2 * rich.CODE_PAD * scale,
                 .path => measure_width(measure, std.fs.path.basenamePosix(text)) +
                     (rich.FILE_ICON_SLOT + 2 * rich.FILE_PAD) * scale,
-                .text, .link, .italic, .strike, .bold => null,
+                .link => if (file_link) measure_width(measure, text) +
+                    (rich.FILE_ICON_SLOT + 2 * rich.FILE_PAD) * scale else null,
+                .text, .italic, .strike, .bold => null,
             };
         }
         count += 1;
@@ -5688,6 +5704,38 @@ fn first_ending_at(view: *const View, ctx: *const Context, end: u32, height: f32
     }
     return first;
 }
+/// The first line in view, and the part of it above the view, when the last of `count` lines
+/// ends at the bottom. Cells have whole lines: nothing of the first line is cut.
+fn last_top(view: *const View, ctx: *const Context, count: u32, height: f32) titan.scroll.Top {
+    if (ctx.metrics.unit == .cell) return .{ .row = first_ending_at(view, ctx, count - 1, height) };
+    var row = count - 1;
+    var used = band(view, ctx, row).height();
+    while (row > 0 and used < height) {
+        row -= 1;
+        used += band(view, ctx, row).height();
+    }
+    return .{ .row = row, .px = @max(0, used - height) };
+}
+
+fn row_height_of(context: *const anyopaque, ctx: *const Context, row: u32) f32 {
+    const view: *const View = @ptrCast(@alignCast(context));
+    return band(view, ctx, row).height();
+}
+
+/// A position as a count of lines, for the scroll bar.
+fn rows_at(view: *const View, ctx: *const Context, top: titan.scroll.Top) f32 {
+    const whole: f32 = @floatFromInt(top.row);
+    if (top.px <= 0) return whole;
+    const height = band(view, ctx, top.row).height();
+    return if (height > 0) whole + @min(1, top.px / height) else whole;
+}
+
+/// The border that a user bubble cut at line `first` draws outside its band.
+fn bubble_lead(view: *const View, ctx: *const Context, first: u32) f32 {
+    if (ctx.metrics.unit == .cell or first >= view.line_count()) return 0;
+    const line = view.line_at(first);
+    return if (line.kind == .user and !line.first) bubble_edge(ctx, false) else 0;
+}
 
 fn vertical_gap(
     ctx: *Context,
@@ -6140,7 +6188,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (count == 0) return draw_empty(view, ctx, timeline, options, height);
     var last_first: u32 = if (measured_rows)
-        first_ending_at(view, ctx, count - 1, height)
+        last_top(view, ctx, count, height).row
     else
         count -| row_budget;
     if (measured_rows and (!view.away or view.follow_requested) and last_first < message_count) {
@@ -6160,12 +6208,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             )) {
                 message_count = view.line_count();
                 count = message_count + @intFromBool(running);
-                last_first = first_ending_at(view, ctx, count - 1, height);
+                last_first = last_top(view, ctx, count, height).row;
             }
         }
     }
+    var last_px: f32 = if (cells) 0 else last_top(view, ctx, count, height).px;
     const needs_vbar = !cells and
-        (last_first > 0 or (view.has_vbar and view.has_stale_width()));
+        (last_first > 0 or last_px > 0 or (view.has_vbar and view.has_stale_width()));
     var vbar_changed = needs_vbar != view.has_vbar;
     if (vbar_changed) {
         if (view.last_list != .none and rows_now > 0 and
@@ -6186,7 +6235,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (rail_row + 1 < view.line_starts.items.len) {
             const target = @min(view.line_starts.items[rail_row], count - 1);
             view.cursor = null;
-            if (target >= last_first) {
+            if (if (cells) target >= last_first else target > last_first) {
                 view.away = false;
                 view.follow_requested = true;
                 rail_tail = true;
@@ -6268,6 +6317,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         vbar_rows = @as(i64, bookmark.state.offset) - drag_from;
                         bookmark.state.wheeled = true;
                         bookmark.state.remainder = 0;
+                        bookmark.state.top_px = if (bookmark.state.offset == last_first)
+                            last_px
+                        else
+                            0;
                         try bookmark.restore(ctx, view.last_list);
                         vbar_dragged = true;
                         view.away = true;
@@ -6342,8 +6395,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .vbar_area = outer,
             .nudge = edge_rows(ctx, view.selection.edge),
             .initial_offset = fallback_offset,
+            .heights = .{ .context = view, .height_of = row_height_of },
             .measured = if (!measured_rows) null else .{
                 .last_first = last_first,
+                .last_px = last_px,
+                .reveal_end = !cells and top_jump == null and find_top == null and
+                    resize_top == null and reveal != null and reveal.? + 1 == count,
                 .reveal_first = if (top_jump) |u_line|
                     u_line
                 else if (rail_tail or view.follow_requested)
@@ -6359,13 +6416,20 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
         });
     };
+    const at_end = window.first > last_first or
+        (window.first == last_first and (cells or window.top_px >= last_px));
     const pinned_to_tail = view.follow_requested or
         (!view.away and !finding and (view.cursor == null or view.cursor_pointed) and
             !vbar_dragged and top_jump == null and find_top == null and
-            resize_top == null and window.first >= last_first);
+            resize_top == null and at_end);
     // Only a move up releases the end; a move down near it, or reaching it, follows it again.
-    const user_rows = if (vbar_dragged) vbar_rows else window.moved_rows;
-    if (pinned_to_tail or window.first >= last_first or user_rows > 0) {
+    const user_rows: f32 = if (vbar_dragged)
+        @floatFromInt(vbar_rows)
+    else if (window.moved_px != 0)
+        window.moved_px
+    else
+        @floatFromInt(window.moved_rows);
+    if (pinned_to_tail or at_end or user_rows > 0) {
         view.released = false;
     } else if (user_rows < 0) view.released = true;
     // Lay out the newly visible rows (plus overscan) immediately while keeping `window.first` on
@@ -6408,13 +6472,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 message_count = view.line_count();
                 count = message_count + @intFromBool(running);
                 last_first = if (measured_rows)
-                    first_ending_at(view, ctx, count - 1, height)
+                    last_top(view, ctx, count, height).row
                 else
                     count -| row_budget;
                 const anchored = new_start + @min(first_rel, new_total -| 1);
                 window.first = if (pinned_to_tail) last_first else @min(anchored, last_first);
                 var bookmark: titan.scroll.ScrollBookmark = try .save(ctx, window.id);
                 bookmark.state.offset = window.first;
+                if (pinned_to_tail) bookmark.state.top_px = std.math.floatMax(f32);
                 try bookmark.restore(ctx, window.id);
                 window.end = @min(count, window.first + row_budget);
             }
@@ -6426,6 +6491,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // `window.first`, pin the last line flush to the bottom so scrolling back down or row height
     // changes never leave an empty band below the last row.
     var pin: f32 = 0;
+    var top_px = window.top_px;
     if (!cells and measured_rows) {
         var used: f32 = 0;
         var index = window.first;
@@ -6451,7 +6517,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             used += band(view, ctx, index).height();
         }
         if (pin_relayed) {
-            last_first = first_ending_at(view, ctx, count - 1, height);
+            last_first = last_top(view, ctx, count, height).row;
             if (window.first > last_first) {
                 window.first = last_first;
                 used = 0;
@@ -6466,7 +6532,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         // Allow bottom-pinning at `last_first` even when `view.away` is true and `used > height`
         // (e.g. expanded Work block or tall tail tool row) so the last item scrolls clear of
         // the bottom status bar.
-        if (index >= count and (used <= height or window.first == last_first)) {
+        if (index >= count and (used <= height or (window.first == last_first and at_end))) {
             var prev_relayed = false;
             var prev_delta: i64 = 0;
             while (window.first > 0 and used < height) {
@@ -6496,7 +6562,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 used += band(view, ctx, window.first).height();
             }
             if (prev_relayed) {
-                last_first = first_ending_at(view, ctx, count - 1, height);
+                last_first = last_top(view, ctx, count, height).row;
                 var bookmark: titan.scroll.ScrollBookmark = try .save(ctx, window.id);
                 bookmark.state.offset = @min(
                     shift_u32(bookmark.state.offset, prev_delta),
@@ -6504,17 +6570,22 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 );
                 try bookmark.restore(ctx, window.id);
             }
-            // A truncated top user bubble draws its 1px border outside band(window.first).
-            const leading_edge: f32 = if (window.first < message_count) edge: {
-                const top_line = view.line_at(window.first);
-                if (top_line.kind == .user and !top_line.first) break :edge bubble_edge(ctx, false);
-                break :edge 0;
-            } else 0;
+            const leading_edge = bubble_lead(view, ctx, window.first);
+            top_px = @max(0, used - height);
             if (used + leading_edge > height) pin = height - (used + leading_edge);
+        } else if (top_px > 0) {
+            // Part of the first line is above the view: a scroll by pixels.
+            top_px = @min(top_px, if (window.first == last_first)
+                @max(0, used - height)
+            else
+                band(view, ctx, window.first).height());
+            pin = -(top_px + bubble_lead(view, ctx, window.first));
         }
     }
+    last_px = last_top(view, ctx, count, height).px;
+    const last_rows = rows_at(view, ctx, .{ .row = last_first, .px = last_px });
     const final_needs_vbar = !cells and
-        (last_first > 0 or (view.has_vbar and view.has_stale_width()));
+        (last_rows > 0 or (view.has_vbar and view.has_stale_width()));
     if (final_needs_vbar != view.has_vbar) {
         if (!vbar_changed and view.last_list != .none and rows_now > 0 and
             !view.restore_top and !view.follow_requested)
@@ -6527,9 +6598,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.redo_frame(@src());
     }
     window.vbar = if (final_needs_vbar) .{
-        .offset = @floatFromInt(@min(window.first, last_first)),
+        .offset = @min(rows_at(view, ctx, .{ .row = window.first, .px = top_px }), last_rows),
         .view_height = @floatFromInt(row_budget),
-        .content_height = @as(f32, @floatFromInt(row_budget)) + @as(f32, @floatFromInt(last_first)),
+        .content_height = @as(f32, @floatFromInt(row_budget)) + last_rows,
     } else .{};
     const measured = view.content_offset(ctx, window.first);
     const view_top = measured - pin;
@@ -6580,13 +6651,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             used += band(view, ctx, window.end).height();
         }
         if (vis_relayed and pinned_to_tail and count > 0) {
-            const new_last = first_ending_at(view, ctx, count - 1, height);
+            const new_last = last_top(view, ctx, count, height).row;
             if (new_last > window.first) {
                 last_first = new_last;
                 window.first = new_last;
                 if (try titan.scroll.ScrollBookmark.save_if_present(ctx, window.id)) |saved| {
                     var bookmark = saved;
                     bookmark.state.offset = new_last;
+                    bookmark.state.top_px = std.math.floatMax(f32);
                     bookmark.state.wheeled = false;
                     try bookmark.restore(ctx, window.id);
                 }

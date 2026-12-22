@@ -129,16 +129,58 @@ test "timeline selection: drag across two pixel messages and copy the Unicode ra
     try t.expectEqualStrings("", s.app.composer.text());
 }
 
-/// Whether a text selection fill is drawn under the glyph run `bytes`.
-fn selected_under(s: *const Screen, bytes: []const u8) !bool {
-    const at = try text_point(s, bytes, 1);
-    const want = s.ctx.options.theme.rgba(.text_selection);
-    for (s.ctx.commands.items) |cmd| {
-        if (cmd.kind != .rectangle) continue;
-        if (!std.meta.eql(want, cmd.kind.rectangle.color)) continue;
-        if (cmd.box.contains(at)) return true;
+/// The bytes that the first band of `token` covers. The run itself is never divided.
+fn marked_text(
+    s: *Screen,
+    role: titan.metrics.TextRole,
+    token: titan.command.ColorToken,
+) ![]const u8 {
+    const want = s.ctx.options.theme.rgba(token);
+    for (s.ctx.commands.items, 0..) |band, i| {
+        if (band.kind != .rectangle or !std.meta.eql(want, band.kind.rectangle.color)) continue;
+        for (s.ctx.commands.items[i + 1 ..]) |cmd| {
+            if (cmd.kind != .text) continue;
+            if (cmd.box.y != band.box.y or cmd.box.height != band.box.height) break;
+            const span = cmd.kind.text.text;
+            const run = s.ctx.text.items[span.start..][0..span.len];
+            const lo = prefix_of(s, role, run, band.box.x - cmd.box.x) orelse break;
+            const right = band.box.x + band.box.width - cmd.box.x;
+            const hi = prefix_of(s, role, run, right) orelse break;
+            return run[lo..hi];
+        }
     }
-    return false;
+    return error.BandNotFound;
+}
+
+/// The length of the prefix of `run` that is `width` wide.
+fn prefix_of(s: *Screen, role: titan.metrics.TextRole, run: []const u8, width: f32) ?usize {
+    for (0..run.len + 1) |len| {
+        if (len < run.len and run[len] & 0xc0 == 0x80) continue;
+        if (@abs(s.renderer.measure_text(role, run[0..len]).width - width) < 0.5) return len;
+    }
+    return null;
+}
+test "timeline selection: a selection inside a word keeps the text run whole and in place" {
+    var s: Screen = undefined;
+    const rows =
+        \\{"id":"b","kind":"agent_message","status":"completed","data":{"text":"Alpha beta gamma"}}
+    ;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    s.app.focus = .timeline;
+    try s.frame();
+    const before = try text_point(&s, "Alpha beta gamma", 0);
+    const revision = s.app.timeline.row_revision(0);
+    const selection = &s.app.view.selection;
+    for (1.."Alpha beta gamma".len) |end| {
+        selection.anchor = .{ .row = .of(0), .revision = revision, .byte = 0 };
+        selection.end = .{ .row = .of(0), .revision = revision, .byte = @intCast(end) };
+        try s.frame();
+        // The lookup fails when the selection divides the run.
+        try t.expectEqual(before, try text_point(&s, "Alpha beta gamma", 0));
+        const marked = try marked_text(&s, .ui, .text_selection);
+        try t.expectEqualStrings("Alpha beta gamma"[0..end], marked);
+    }
 }
 
 // reference: src/gui/app_select.odin:145,219-227 (the selected bytes get a band under their text)
@@ -156,10 +198,10 @@ test "timeline selection: a selected range draws the selection fill under its by
     // A press in the timeline gives it the focus; the selection belongs to the focused pane.
     s.app.focus = .timeline;
     try s.frame();
-    try t.expect(try selected_under(&s, "café"));
-    try t.expect(try selected_under(&s, "Alpha"));
-    try t.expect(!try selected_under(&s, "go "));
-    try t.expect(!try selected_under(&s, " beta gamma"));
+    try t.expectEqualStrings("café", try marked_text(&s, .ui, .text_selection));
+    selection.anchor = .{ .row = .of(1), .revision = s.app.timeline.row_revision(1), .byte = 0 };
+    try s.frame();
+    try t.expectEqualStrings("Alpha", try marked_text(&s, .ui, .text_selection));
 }
 
 /// The drawn command box of the glyph run `bytes`.
@@ -406,20 +448,11 @@ test "timeline find: repeated occurrences have separate active and secondary tin
     try s.init(pixels, prefix ++ items ++ "]}");
     defer s.deinit();
     try s.open("one");
-    try s.see("color=text_selection radius=none");
-    try s.see("color=selection radius=none");
-    const record = s.renderer.recorded();
-    const first = std.mem.find(u8, record, "color=text_selection radius=none").?;
-    var active = std.mem.splitScalar(u8, record[first..], '\n');
-    _ = active.next();
-    try t.expect(std.mem.endsWith(u8, active.next().?, "\"One\""));
+    try t.expectEqualStrings("One", try marked_text(&s, .ui, .text_selection));
+    try t.expectEqualStrings("one", try marked_text(&s, .ui, .selection));
     try s.click("find_next");
     try s.see("2/4");
-    const next = s.renderer.recorded();
-    const other = std.mem.find(u8, next, "color=text_selection radius=none").?;
-    active = std.mem.splitScalar(u8, next[other..], '\n');
-    _ = active.next();
-    try t.expect(std.mem.endsWith(u8, active.next().?, "\"one\""));
+    try t.expectEqualStrings("one", try marked_text(&s, .ui, .text_selection));
 }
 
 test "timeline find: reveal opens the work group and scrolls to the matched output line" {
@@ -462,7 +495,7 @@ test "timeline find: Shift Enter and Previous step backward and wrap" {
     try s.renderer.press_key(.enter, .{ .shift = true });
     try s.frame();
     try s.see("4/4");
-    try s.see("role=mono color=muted \"ONE\"");
+    try t.expectEqualStrings("ONE", try marked_text(&s, .mono, .text_selection));
     try s.click("find_previous");
     try s.see("3/4");
 }

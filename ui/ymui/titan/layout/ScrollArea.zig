@@ -281,6 +281,7 @@ fn read_events(
                     wheel_axis(&state.horizontal, bars[0].limit, right, line, cell);
                 const y = !ctx.wheel_claimed_by_child(event, id, down, 0) and
                     wheel_axis(&state.vertical, bars[1].limit, down, line, cell);
+                if (y) ctx.latch_wheel(id, wheel.position);
                 if (x or y) ctx.handle(event, src);
             },
             .key => |key| {
@@ -309,6 +310,10 @@ fn wheel_axis(state: *AxisState, limit: f32, delta: f32, line: f32, cell: bool) 
     if (limit <= 0 or (delta < 0 and state.offset <= 0) or (delta > 0 and state.offset >= limit)) {
         state.remainder = 0;
         return false;
+    }
+    if (!cell) {
+        state.remainder = 0;
+        return scroll.wheel_pixels(&state.offset, delta, line, limit);
     }
     const rows: f32 = @floatFromInt(scroll.wheel_rows(&state.remainder, delta));
     state.offset += line * rows;

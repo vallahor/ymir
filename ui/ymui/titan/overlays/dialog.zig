@@ -875,16 +875,14 @@ fn open_dialog_body(
                         const down, _ = scroll.wheel_axes(wheel);
                         if (down == 0 or !std.math.isFinite(down)) continue;
                         if (ctx.wheel_claimed_by_child(event, clip_id, down, 0)) continue;
-                        if ((down < 0 and state.scroll_y <= 0) or
-                            (down > 0 and state.scroll_y >= limit))
-                        {
-                            state.scroll_rem = 0;
-                            continue;
-                        }
-                        const rows: f32 = @floatFromInt(scroll.wheel_rows(&state.scroll_rem, down));
-                        const next = state.scroll_y + rows * ctx.metrics.line;
-                        state.scroll_y = std.math.clamp(next, 0, limit);
-                        if (state.scroll_y != next) state.scroll_rem = 0;
+                        if (!scroll.wheel_offset(
+                            ctx.metrics,
+                            &state.scroll_y,
+                            &state.scroll_rem,
+                            down,
+                            limit,
+                        )) continue;
+                        ctx.latch_wheel(clip_id, wheel.position);
                         ctx.handle(event, @src());
                     },
                     .key => |key_ev| {

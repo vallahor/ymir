@@ -1745,6 +1745,35 @@ const Runner = struct {
         return runner.fail("usage-reply did not match the pending request");
     }
 
+    fn open_profile(runner: *Runner, relative: []const u8) !void {
+        const folder = std.fs.path.dirname(runner.options.script) orelse ".";
+        const path = try std.fs.path.resolve(runner.scratch(), &.{ folder, relative });
+        var arena: std.heap.ArenaAllocator = .init(runner.app.gpa);
+        const result = read_profile(arena.allocator(), runner.io, path) catch |err| {
+            arena.deinit();
+            return err;
+        };
+        const view = &runner.app.profiler;
+        view.open_modal("profile-reply");
+        _ = view.take_fetch();
+        try view.set_profile(arena, result, runner.app.wall_ms);
+        try runner.settle();
+    }
+
+    fn read_profile(
+        arena: Allocator,
+        io: std.Io,
+        path: []const u8,
+    ) !ymir_client.wire.XSessionProfileResult {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 << 20));
+        return std.json.parseFromSliceLeaky(
+            ymir_client.wire.XSessionProfileResult,
+            arena,
+            bytes,
+            .{},
+        );
+    }
+
     fn expect_usage_meter(runner: *Runner, used: u8, tick: u8) !void {
         const id = runner.ctx.find_tag("usage_meter") orelse
             return runner.fail("no usage meter");
@@ -2521,7 +2550,7 @@ const Runner = struct {
             runner.backend = .claude_code;
         }
         const intent = app.take_intent();
-        _ = app.grammars.take_census_wanted();
+        _ = app.grammars.take_census_wanted(app.project_root());
         // A chat path chip is a file chip when the Files host has the file.
         if (runner.files_host) |host| {
             try take_paths_answer(app, host.client, arena);
@@ -4101,6 +4130,7 @@ const Runner = struct {
                 try runner.settle();
             },
             .usage_reply => |span| try runner.reply_usage(runner.text(span)),
+            .profile_reply => |span| try runner.open_profile(runner.text(span)),
             .expect_usage_meter => |meter| try runner.expect_usage_meter(meter.used, meter.tick),
             .fake_model => |model| try runner.fake_model(model.provider, model.model),
             .folder => |chosen| {

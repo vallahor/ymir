@@ -236,12 +236,14 @@ fn same_user_data(fa: *const Frame, fb: *const Frame, x: *const Command, y: *con
     if (!std.mem.eql(u8, fa.bytes(p.value), fb.bytes(q.value))) return false;
     if (!std.mem.eql(u8, fa.bytes(p.contents), fb.bytes(q.contents))) return false;
     if (!std.mem.eql(u8, fa.bytes(p.link), fb.bytes(q.link))) return false;
+    if (!std.mem.eql(u8, fa.bytes(p.marks), fb.bytes(q.marks))) return false;
     if (!std.mem.eql(u8, fa.bytes(p.tag), fb.bytes(q.tag))) return false;
     var p_rest = p.*;
     p_rest.label = q.label;
     p_rest.value = q.value;
     p_rest.contents = q.contents;
     p_rest.link = q.link;
+    p_rest.marks = q.marks;
     p_rest.tag = q.tag;
     return std.meta.eql(p_rest, q.*);
 }

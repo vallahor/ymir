@@ -454,7 +454,7 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     var s = try Screen.init();
     defer s.deinit();
     try s.app.set_current("a");
-    s.app.grammars.checked = true;
+    s.app.grammars.settle_project(s.app.project_root());
     const project: link.Project = .{ .id = "p" };
     try link.load_sessions(&s.app, &c, arena, project);
     try s.frame();
@@ -2520,7 +2520,7 @@ const Groups = struct {
         g.c.served.insert(.@"session/subscribe");
         g.c.served.insert(.@"session/unsubscribe");
         s.app.set_project_root("/work/a");
-        s.app.grammars.checked = true;
+        s.app.grammars.settle_project(s.app.project_root());
         try T.expectEqual(0, try add_project_group(&s.app, "/work/a"));
         try T.expectEqual(1, try add_project_group(&s.app, "/work/b"));
         try s.app.set_project_sessions(&.{.{ .id = "s_a", .status = .running }}, 0);
@@ -3278,4 +3278,50 @@ test "sidebar: fold stays keyed by session ID across reorder and forest cache ha
     const r2 = try sidebar.nest_reviews(&cache, gpa, gpa, &flat, &tops, &.{}, null);
     try T.expectEqual(@as(usize, 2), r2.len);
     try T.expectEqual(@as(u8, 0), r2[1].depth);
+}
+
+test "sidebar: small wheel steps move the rows by pixels, to an end flush with the list" {
+    var s = try Screen.init();
+    defer s.deinit();
+    s.t.deinit();
+    s.t = .init(gpa, .pixels(.{ .width = 1400, .height = 420 }, 1));
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    var rows: [24]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
+    }
+    _ = s.app.load_subagents(&rows);
+    try s.frame();
+    const list = s.ctx.box_of(s.ctx.find_tag("sessions") orelse return error.NoList).?;
+    const Row = struct {
+        fn y(screen: *Screen) !f32 {
+            const id = screen.ctx.find_tag("session_0") orelse return error.NoRow;
+            return (screen.ctx.box_of(id) orelse return error.NoRow).y;
+        }
+    };
+    const start = try Row.y(&s);
+    const step = 0.125 * s.ctx.metrics.line;
+    var moved: f32 = 0;
+    for ([_]f32{ 1, 1, 1, 1, 1, -1, -1, 1, -1 }) |direction| {
+        try s.t.push(.{ .wheel = .{
+            .position = list.center(),
+            .delta = .{ .x = 0, .y = 0.125 * direction },
+        } });
+        try s.frame();
+        moved += step * direction;
+        try T.expectApproxEqAbs(moved, start - try Row.y(&s), 1);
+    }
+
+    // At the end the first line can be cut, and the tree lines stay inside the list.
+    try s.t.push(.{ .wheel = .{ .position = list.center(), .delta = .{ .x = 0, .y = 60 } } });
+    try s.frame();
+    const end_row = s.app.side.first;
+    const end_px = s.app.side.first_px;
+    try T.expect(end_row > 0 and end_px > 0);
+    try s.t.push(.{ .wheel = .{ .position = list.center(), .delta = .{ .x = 0, .y = 1 } } });
+    try s.frame();
+    try T.expectEqual(end_row, s.app.side.first);
+    try T.expectApproxEqAbs(end_px, s.app.side.first_px, 0.01);
 }

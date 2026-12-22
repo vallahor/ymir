@@ -236,17 +236,39 @@ test "grammar card: never keeps it hidden on open; nothing missing shows nothing
     try testing.expect(screen.ctx.find_tag("grammar_card") != null);
 }
 
-test "grammar card: the first open asks for the census once; an unmatched slash prefix submits text" {
+test "grammar card: each project asks until it is settled; an unmatched slash prefix submits text" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
     const app = &screen.app;
-    // The first open's census takes no intent: a key's intent of the same frame stays.
+    // The census of an open takes no intent: a key's intent of the same frame stays.
+    const card = &app.grammars;
     app.offer_grammars();
     try testing.expectEqual(Intent.none, app.take_intent());
-    try testing.expect(app.grammars.take_census_wanted());
+    try testing.expect(card.take_census_wanted("/a"));
+    try testing.expect(!card.take_census_wanted("/a"));
+    // No census came (a switch canceled it), or it failed: the next open asks again.
     app.offer_grammars();
-    try testing.expect(!app.grammars.take_census_wanted());
+    try testing.expect(card.take_census_wanted("/a"));
+    card.fill(.{ .languages = &.{}, .files = 0, .truncated = true }, .open, false);
+    app.offer_grammars();
+    try testing.expect(card.take_census_wanted("/a"));
+    // Nothing is missing: this project is settled, another one is not.
+    card.fill(.{
+        .languages = &.{.{ .name = "zig", .status = .builtin, .files = 3 }},
+        .files = 3,
+    }, .open, false);
+    app.offer_grammars();
+    try testing.expect(!card.take_census_wanted("/a"));
+    app.offer_grammars();
+    try testing.expect(card.take_census_wanted("/b"));
+    // The offer of /b hides when the folder changes, with no answer: /b asks again.
+    card.fill(CENSUS, .open, false);
+    try testing.expect(card.visible());
+    app.set_project_root("/a");
+    try testing.expect(!card.visible());
+    app.offer_grammars();
+    try testing.expect(card.take_census_wanted("/b"));
     try screen.t.type_char('/');
     try screen.settle();
     try testing.expectEqual(Intent.palette_load, app.take_intent());
@@ -256,15 +278,17 @@ test "grammar card: the first open asks for the census once; an unmatched slash 
     try testing.expect(!app.palette.shown);
     try testing.expectEqualStrings("/gramm", app.composer.text());
     try testing.expectEqual(Intent{ .submit = .queue }, app.take_intent());
-    try testing.expect(!app.grammars.take_census_wanted());
+    try testing.expect(!card.take_census_wanted("/b"));
 }
 
 test "grammar card: the first open's card is a notice: the prompt keeps the keys, buttons answer" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    try screen.offer(false);
     const card = &screen.app.grammars;
+    screen.app.offer_grammars();
+    try testing.expect(card.take_census_wanted(screen.app.project_root()));
+    try screen.offer(false);
     try testing.expect(card.notice());
     try testing.expect(screen.ctx.find_tag("grammar_card") != null);
     // The keys go to the prompt, also the card's letters and Escape.
@@ -278,6 +302,8 @@ test "grammar card: the first open's card is a notice: the prompt keeps the keys
     try screen.t.click_tag(screen.ctx, "grammar_later");
     try screen.settle();
     try testing.expect(!card.visible());
+    screen.app.offer_grammars();
+    try testing.expect(!card.take_census_wanted(screen.app.project_root()));
     try testing.expectEqual(Intent.none, screen.app.take_intent());
     // Never writes the project's never.
     try screen.offer(false);

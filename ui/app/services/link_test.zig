@@ -3228,7 +3228,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
     // The frames take the model/list reply; the next perform finishes with session/read.
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n");
     try settle_catalog(&app, &client, arena);
-    app.grammars.checked = true;
+    app.grammars.settle_project(app.project_root());
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"session\":" ++
             "{\"id\":\"s_1\",\"title\":\"One\"," ++

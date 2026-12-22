@@ -94,7 +94,7 @@ pub const TextMarks = struct {
         _ = try marks.label_id(ctx, src, bytes, options);
     }
 
-    /// The label's box, or the enclosing row when marks divide it into pieces.
+    /// The label's box. Marks are painted under the text and never divide it.
     pub fn label_id(
         marks: TextMarks,
         ctx: *Context,
@@ -133,59 +133,21 @@ pub const TextMarks = struct {
         if (!hit_here and select_lo >= select_hi) {
             return element.label(ctx, src, bytes, options);
         }
-        const id = try ctx.make_id(src, options.key);
-        const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(id));
-        defer row.end(ctx);
-        var at: usize = 0;
+        var list: command.TextMarkList = .{};
+        list.add(select_lo, select_hi, .text_selection);
         for (hits[first..], first..) |hit, i| {
             if (hit.start >= base + bytes.len) break;
-            const lo = hit.start -| base;
-            const hi = @min(bytes.len, hit.end - base);
-            var style = options;
-            style.key = .{ .number = i };
-            if (at < lo) try selected_label(ctx, bytes, at, lo, select_lo, select_hi, style);
             const active = if (current) |cur| cur == i else false;
-            const mark_tag = if (marks.hits.len == 0 and marks.pulse != null) "ask_pulse" else "";
-            const mark = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(i)
-                .tag(mark_tag).bg(if (active) .text_selection else .selection));
-            _ = try element.label(ctx, @src(), bytes[lo..hi], style);
-            mark.end(ctx);
-            at = hi;
+            list.add(
+                hit.start -| base,
+                @min(bytes.len, hit.end - base),
+                if (active) .text_selection else .selection,
+            );
         }
-        if (at < bytes.len) {
-            try selected_label(ctx, bytes, at, bytes.len, select_lo, select_hi, options);
-        }
-        return id;
-    }
-
-    fn selected_label(
-        ctx: *Context,
-        bytes: []const u8,
-        from: usize,
-        to: usize,
-        select_lo: usize,
-        select_hi: usize,
-        options: element.LabelOptions,
-    ) Error!void {
-        assert(from < to);
-        const cut_lo = std.math.clamp(select_lo, from, to);
-        const cut_hi = std.math.clamp(select_hi, cut_lo, to);
-        var style = options;
-        if (from < cut_lo) {
-            style.key = .{ .number = from };
-            _ = try element.label(ctx, @src(), bytes[from..cut_lo], style);
-        }
-        if (cut_lo < cut_hi) {
-            style.key = .{ .number = cut_lo };
-            const band = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(cut_lo)
-                .bg(.text_selection));
-            _ = try element.label(ctx, @src(), bytes[cut_lo..cut_hi], style);
-            band.end(ctx);
-        }
-        if (cut_hi < to) {
-            style.key = .{ .number = cut_hi };
-            _ = try element.label(ctx, @src(), bytes[cut_hi..to], style);
-        }
+        var marked = options;
+        marked.marks = list.slice();
+        if (hit_here and marks.hits.len == 0) marked.tag = "ask_pulse";
+        return element.label(ctx, src, bytes, marked);
     }
 };
 
@@ -640,6 +602,28 @@ pub fn draw_inline_role(
                 if (color == .text or base_role != .ui) options.color = .accent;
                 options.mods = .{ .underline = true };
                 const image = start > 0 and bytes[start - 1] == '!';
+                const whole = span.start >= from and span_end <= to;
+                if (whole and ctx.metrics.unit == .pixel) if (parts.file_link(span)) |target| {
+                    options.role = .ui;
+                    options.color = color;
+                    options.mods = .{};
+                    const chip = try chip_begin(ctx, count, true);
+                    const scale = rich_scale(ctx);
+                    try Gap.put_w(ctx, @src(), rich.FILE_PAD * scale);
+                    {
+                        const source = markdown.SourceTarget.parse(target);
+                        const path = if (source) |found| found.path else target;
+                        var tree = elements.open(ctx);
+                        defer tree.close();
+                        try tree.lower(ctx, div().w(.{ .fixed = rich.FILE_ICON_SLOT * scale })
+                            .child(file_icon_of(path)));
+                    }
+                    try handle_file_chip(ctx, chip.id, target, events);
+                    try emit_label(ctx, @src(), marks, link_opts, events, shown, options);
+                    try Gap.put_w(ctx, @src(), rich.FILE_PAD * scale);
+                    chip.box.end(ctx);
+                    continue;
+                };
                 if (!image) {
                     const raw_url = parts.url(span);
                     if (markdown.WebUrl.parse(raw_url)) |url| {
@@ -648,14 +632,14 @@ pub fn draw_inline_role(
                             try draw_link(ctx, link_opts, events, shown, .{ .web = url }, options);
                             continue;
                         }
-                    } else if (markdown.SourceTarget.is_file_url(raw_url)) {
+                    } else if (parts.file_link(span)) |target| {
                         if (ctx.metrics.unit == .pixel) {
                             try draw_link(
                                 ctx,
                                 link_opts,
                                 events,
                                 shown,
-                                .{ .file = raw_url },
+                                .{ .file = target },
                                 options,
                             );
                             continue;
@@ -782,9 +766,12 @@ fn handle_file_chip(
     text: []const u8,
     events: *InlineEvents,
 ) Error!void {
-    const source = markdown.SourceTarget.parse(text) orelse return;
+    // A `file://` URL with escapes has no plain path here; the click decodes it.
+    const source = markdown.SourceTarget.parse(text);
+    if (source == null and !markdown.SourceTarget.is_file_url(text)) return;
     events.add_skip(chip);
-    try tooltip.Tooltip.new(chip).text(source.path).side(.above).show(ctx);
+    const tip = if (source) |found| found.path else text;
+    try tooltip.Tooltip.new(chip).text(tip).side(.above).show(ctx);
     const target = ctx.target_of(chip) orelse return;
     if (!element.clicked(ctx, @src(), target)) return;
     events.clicked_chip_id = chip;
@@ -2232,10 +2219,13 @@ fn doc_inline_runs_role(
         const slice = bytes[span.start..][0..span.len];
         const path_ok = if (paths) |check| check.knows(slice) else true;
         const kind: markdown.SpanKind = if (span.kind == .path and !path_ok) .code else span.kind;
+        const file_link = scale > 0 and parts.file_link(span) != null;
         const role: TextRole = switch (kind) {
             .code => .mono,
             .bold => if (base_role == .ui) .bold else base_role,
-            .link => if (base_role == .ui and span.bold) .bold else base_role,
+            .link => if (file_link)
+                .ui
+            else if (base_role == .ui and span.bold) .bold else base_role,
             .path => .ui,
             .text, .italic, .strike => base_role,
         };
@@ -2244,8 +2234,10 @@ fn doc_inline_runs_role(
             defer if (buffer[count].box_width) |chip| {
                 if (chip > max_width) {
                     buffer[count].box_width = null;
-                    buffer[count].role = .mono;
-                    buffer[count].pad = 2 * rich.CODE_PAD * scale;
+                    if (kind != .link) {
+                        buffer[count].role = .mono;
+                        buffer[count].pad = 2 * rich.CODE_PAD * scale;
+                    }
                 }
             };
             buffer[count].box_width = switch (kind) {
@@ -2253,7 +2245,9 @@ fn doc_inline_runs_role(
                     2 * rich.CODE_PAD * scale,
                 .path => doc_measure_width(measure, std.fs.path.basenamePosix(slice)) +
                     (rich.FILE_ICON_SLOT + 2 * rich.FILE_PAD) * scale,
-                .text, .link, .italic, .strike, .bold => null,
+                .link => if (file_link) doc_measure_width(measure, slice) +
+                    (rich.FILE_ICON_SLOT + 2 * rich.FILE_PAD) * scale else null,
+                .text, .italic, .strike, .bold => null,
             };
         }
         count += 1;

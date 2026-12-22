@@ -2994,13 +2994,29 @@ test "app Diff pixels: the sideways bar does not cover the text of the last row"
     try testing.expect(thumb_drawn(&t));
     // The list is full: a text quad reaches the band's row.
     var last_bottom: f32 = 0;
+    // The bottom of each open clip: a row that is cut draws no pixel below it.
+    var clips: [32]f32 = undefined;
+    var depth: usize = 0;
     for (frame.commands) |*command| {
-        if (command.kind != .text) continue;
         const box = command.box;
-        if (!list.contains(box.center())) continue;
-        last_bottom = @max(last_bottom, box.y + box.height);
-        // No text quad of the list reaches into the bar's band.
-        try testing.expect(box.y + box.height <= bar.y);
+        switch (command.kind) {
+            .scissor_start => {
+                try testing.expect(depth < clips.len);
+                const outer = if (depth > 0) clips[depth - 1] else std.math.floatMax(f32);
+                clips[depth] = @min(outer, box.y + box.height);
+                depth += 1;
+            },
+            .scissor_end => depth -= 1,
+            .text => {
+                if (!list.contains(box.center())) continue;
+                const clip = if (depth > 0) clips[depth - 1] else std.math.floatMax(f32);
+                const bottom = @min(box.y + box.height, clip);
+                last_bottom = @max(last_bottom, bottom);
+                // No text of the list draws in the bar's band.
+                try testing.expect(bottom <= bar.y);
+            },
+            else => {},
+        }
     }
     try testing.expect(last_bottom > bar.y - 40);
 }
@@ -3336,7 +3352,7 @@ test "view launcher: every row shares the same icon and label x with aligned sho
     const menu = try box_of(ctx, "view_menu");
     const frame = try titan.renderer.run_frame(ctx, &t, &app);
 
-    const labels = [_][]const u8{ "Diff", "Files", "Plan", "Terminal", "Image", "/btw" };
+    const labels = [_][]const u8{ "Diff", "Files", "Git", "Plan", "Terminal", "Image", "/btw" };
     var label_x: [labels.len]?f32 = @splat(null);
     var label_color: [labels.len]?titan.command.Rgba = @splat(null);
     var shortcut_p: ?titan.metrics.Rect = null;
@@ -3380,8 +3396,8 @@ test "view launcher: every row shares the same icon and label x with aligned sho
     try testing.expect(t_box.x > expected_x);
     try testing.expectApproxEqAbs(p_box.x + p_box.width, t_box.x + t_box.width, 1.0);
     // Disabled Image row stays dimmed compared to enabled Diff row.
-    try testing.expect(!std.meta.eql(label_color[0].?, label_color[4].?));
-    try testing.expectEqual(ctx.options.theme.rgba(.faint), label_color[4].?);
+    try testing.expect(!std.meta.eql(label_color[0].?, label_color[5].?));
+    try testing.expectEqual(ctx.options.theme.rgba(.faint), label_color[5].?);
 }
 
 test "app right pane: refresh requests the open session diff once" {

@@ -134,19 +134,11 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         const down, _ = scroll.wheel_axes(wheel);
         if (down == 0 or !std.math.isFinite(down)) continue;
         if (ctx.wheel_claimed_by_child(event, viewport, down, 0)) continue;
-        if (max_offset <= 0 or (down < 0 and state.offset <= 0) or
-            (down > 0 and state.offset >= max_offset))
-        {
-            state.remainder = 0;
-            continue;
-        }
-        ctx.handle(event, src);
-        const rows = scroll.wheel_rows(&state.remainder, down);
         // Settings has a continuous page in the GUI. Keep the row step for cell layouts.
-        const lines = if (m.unit == .pixel) 1 else WHEEL_LINES;
-        const next = state.offset + @as(f32, @floatFromInt(rows)) * lines * m.line;
-        state.offset = std.math.clamp(next, 0, max_offset);
-        if (state.offset != next) state.remainder = 0;
+        const step = if (m.unit == .pixel) down else down * WHEEL_LINES;
+        if (!scroll.wheel_offset(m.*, &state.offset, &state.remainder, step, max_offset)) continue;
+        ctx.latch_wheel(viewport, wheel.position);
+        ctx.handle(event, src);
     };
     if (options.reveal) |row_id| {
         if (ctx.box_of(row_id)) |row| if (content_box) |page| {

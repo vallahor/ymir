@@ -86,8 +86,7 @@ const Screen = struct {
         try s.draw();
     }
 
-    /// The + launcher no longer offers the view (docs/gui-parity.md:23); the tests of the
-    /// kept surface code set the surface as the removed menu item did.
+    /// Sets the surface as the + launcher's "Pull requests" item does.
     fn open_pulls(s: *Screen) !void {
         s.app.diff.surface = .pulls;
         s.app.diff.pull_tab = null;
@@ -119,32 +118,27 @@ const Screen = struct {
     }
 };
 
-// no reference test: the reference launcher has Git and Pull requests; user decision
-// docs/gui-parity.md:23 removes them (row docs/gui-parity.md:62, F10).
-test "Pull requests: the + launcher lists neither Git nor Pull requests; G and L pick nothing" {
+// User decision docs/gui-parity.md F10: the reference launcher's Git and Pull requests, G and L.
+test "Pull requests: the + launcher lists Git and Pull requests; G and L open them" {
     var s: Screen = undefined;
-    try s.init(false);
+    try s.init(true);
     defer s.deinit();
     try s.click("center_plus");
     try testing.expect(s.ctx.find_tag("view_files") != null);
-    try testing.expect(s.ctx.find_tag("view_git") == null);
-    try testing.expect(s.ctx.find_tag("view_pulls") == null);
-    try testing.expect(!s.shows("\"Pull requests\""));
-    try testing.expect(!s.shows("\"Git\""));
-    for ([_]u21{ 'G', 'L' }) |key| {
-        try s.renderer.type_char(key);
-        try s.draw();
-        try testing.expectEqual(.diff, s.app.diff.surface);
-        try testing.expect(s.ctx.find_tag("view_files") != null);
-    }
-    try s.press(.end, .{});
-    try s.press(.enter, .{});
-    try testing.expect(s.app.diff.surface != .pulls);
-    try testing.expect(s.app.diff.surface != .git);
+    try testing.expect(s.ctx.find_tag("view_git") != null);
+    try testing.expect(s.ctx.find_tag("view_pulls") != null);
+    try s.renderer.type_char('L');
+    try s.draw();
+    try testing.expect(s.ctx.find_tag("view_files") == null);
+    try testing.expectEqual(.pulls, s.app.diff.surface);
+    try s.click("center_plus");
+    try s.renderer.type_char('G');
+    try s.draw();
+    try testing.expectEqual(.git, s.app.diff.surface);
 }
 
 // no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
-// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
+// (none).
 test "Pull requests: fake replies, loading, filters, empty, error, retry and refresh" {
     var s: Screen = undefined;
     try s.init(true);
@@ -179,7 +173,7 @@ test "Pull requests: fake replies, loading, filters, empty, error, retry and ref
 }
 
 // no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
-// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
+// (none).
 test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbered detail" {
     var s: Screen = undefined;
     try s.init(true);
@@ -205,7 +199,7 @@ test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbere
 }
 
 // no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
-// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
+// (none).
 test "Pull requests: shrinking keeps the list end; reverse Tabs reveal the first row" {
     var s: Screen = undefined;
     try s.init(true);

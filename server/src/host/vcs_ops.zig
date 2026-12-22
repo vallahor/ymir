@@ -4,6 +4,8 @@
 //!   - `vcs/diff` (including `stats_only` and `subagent` worktree diffs)
 //!   - `x-ymir/fs/exists`
 //!   - `x-ymir/grammars/status`
+//! and, for every session, the Git panel: `x-ymir/git/panel` and `x-ymir/git/action` (the only
+//! one that writes).
 //!
 //! Running these on `h.pool` avoids cold-spawning a runner process (and never stalls the host
 //! event loop) so opening a session shows Git status, diffs, file links, and grammar status in
@@ -14,6 +16,7 @@ const host = @import("host.zig");
 const codec = @import("../wire/codec.zig");
 const protocol = @import("../wire/protocol.zig");
 const vcs_rpc = @import("../git/vcs_rpc.zig");
+const panel_rpc = @import("../git/panel_rpc.zig");
 const store = @import("../store/store.zig");
 const session_module = @import("../session/session.zig");
 const files = @import("../settings/files.zig");
@@ -38,6 +41,8 @@ pub const OpKind = enum(u8) {
     vcs_diff,
     fs_exists,
     grammars_status,
+    git_panel,
+    git_action,
 };
 
 const Reply = union(enum) {
@@ -200,6 +205,8 @@ fn execute(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
         .vcs_diff => execute_vcs_diff(job),
         .fs_exists => execute_fs_exists(job),
         .grammars_status => execute_grammars_status(job),
+        .git_panel => execute_git_panel(job),
+        .git_action => execute_git_action(job),
     };
 }
 
@@ -252,6 +259,27 @@ fn execute_vcs_status(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply
     const work = resolve_work_dir(arena, job.root, job.session);
     const result = vcs_rpc.compute_vcs_status(arena, job.io, work);
     return encode_result(arena, result);
+}
+
+fn execute_git_panel(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
+    const arena = job.arena.allocator();
+    const work = resolve_work_dir(arena, job.root, job.session);
+    return encode_result(arena, try panel_rpc.read(arena, job.io, work));
+}
+
+fn execute_git_action(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
+    const arena = job.arena.allocator();
+    const params = codec.decode(protocol.XGitActionParams, arena, job.raw_params, null) catch {
+        return .{ .err = .{
+            .kind = .invalid_params,
+            .message = "invalid x-ymir/git/action params",
+        } };
+    };
+    if (panel_rpc.refusal_of(&params)) |message| {
+        return .{ .err = .{ .kind = .invalid_params, .message = message } };
+    }
+    const work = resolve_work_dir(arena, job.root, job.session);
+    return encode_result(arena, try panel_rpc.act(arena, job.io, work, &params));
 }
 
 fn execute_vcs_diff(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {

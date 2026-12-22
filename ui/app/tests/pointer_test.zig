@@ -338,7 +338,7 @@ fn label_box(frame: *const titan.Frame, label: []const u8) !titan.metrics.Rect {
 
 test "app pointer: the pixel timeline hint follows the measured wheel displacement" {
     const fine = try check_pixel_wheel(2);
-    // The same discrete wheel step lands between two density-1 device pixels.
+    // The same wheel step lands between two density-1 device pixels.
     try testing.expect(fine != @round(fine));
     try testing.expectEqual(@round(fine), try check_pixel_wheel(1));
 }
@@ -361,7 +361,7 @@ fn check_pixel_wheel(density: f32) !f32 {
     // Scroll to end floats over the bottom center of the list. Wheel on exposed content.
     try screen.t.push(.{ .wheel = .{
         .position = .{ .x = list.x + 2, .y = list.y + 2 },
-        .delta = .{ .x = 0, .y = 1 },
+        .delta = .{ .x = 0, .y = 2.525 },
     } });
     const after = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const after_hint = after.scroll_hints.first() orelse return error.MissingScrollHint;
@@ -392,7 +392,11 @@ fn check_pixel_wheel(density: f32) !f32 {
     try testing.expectEqual(bubble.width, clipped.width);
     const glyph = titan.command.Icon.copy.glyph();
     try testing.expectError(error.LabelNotFound, label_box(&away, glyph));
-    try screen.t.push(.{ .motion = .{ .position = clipped.center() } });
+    // The top of the bubble is above the list: point at the part in view.
+    const bottom = clipped.y + clipped.height;
+    try testing.expect(clipped.y < list.y and bottom > list.y);
+    const visible: Point = .{ .x = clipped.center().x, .y = (list.y + bottom) / 2 };
+    try screen.t.push(.{ .motion = .{ .position = visible } });
     const hover = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     _ = try label_box(&hover, glyph);
     try testing.expectEqual(clipped, try screen.box("user_bubble"));
@@ -695,4 +699,31 @@ test "app pointer: a press before a key in one frame gives the pane the key" {
     try testing.expectEqual(.composer, screen.app.focus);
     try testing.expectEqualStrings("/", screen.app.composer.text());
     try testing.expect(screen.app.menu.active);
+}
+
+test "app pointer: small wheel steps move the chat by their pixels, down and back to the end" {
+    var screen: Screen = undefined;
+    var metrics: Metrics = .pixels(.{ .width = 1200, .height = 380 }, 1);
+    metrics.density = 2;
+    try screen.init(metrics);
+    defer screen.deinit();
+    screen.app.view.cursor = 0;
+    try screen.settle();
+    const list = try screen.box("timeline");
+    const at: titan.event.Point = .{ .x = list.x + 2, .y = list.y + 2 };
+    var frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const start = (frame.scroll_hints.first() orelse return error.MissingScrollHint).offset_y;
+    const step = 0.125 * metrics.line;
+    // Every step moves the content by the same distance, whatever the rows are.
+    var moved: f32 = 0;
+    for ([_]f32{ 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, -1 }) |direction| {
+        try screen.t.push(.{ .wheel = .{
+            .position = at,
+            .delta = .{ .x = 0, .y = 0.125 * direction },
+        } });
+        frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        moved += step * direction;
+        const now = (frame.scroll_hints.first() orelse return error.MissingScrollHint).offset_y;
+        try testing.expectApproxEqAbs(moved, now - start, 0.5);
+    }
 }

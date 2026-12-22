@@ -1512,7 +1512,7 @@ fn shift_span(span: Span, from: u32, to: u32) Span {
 
 fn shift_data(data: command.UserData, from: u32, to: u32) command.UserData {
     var out = data;
-    inline for (.{ "contents", "label", "value", "link", "tag" }) |field| {
+    inline for (.{ "contents", "label", "value", "link", "marks", "tag" }) |field| {
         @field(out, field) = shift_span(@field(data, field), from, to);
     }
     return out;

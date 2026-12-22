@@ -587,6 +587,11 @@ pub const SourceTarget = struct {
     fn parse_plain(text: []const u8) ?SourceTarget {
         if (text.len == 0 or text.len > PATH_BYTES_MAX) return null;
         for (text) |byte| if (std.ascii.isControl(byte)) return null;
+        if (std.mem.findScalar(u8, text, '#')) |hash| if (is_line_fragment(text[hash + 1 ..])) {
+            const lines = parse_line_fragment(text[hash + 1 ..]) orelse return null;
+            if (hash == 0) return null;
+            return .{ .path = text[0..hash], .line = lines.line, .end_line = lines.end_line };
+        };
         const parts = split_line(text);
         if (parts.line.len > 0 and parts.path.len > 0) {
             const first = if (std.mem.findScalar(u8, parts.line, ':')) |colon|
@@ -598,6 +603,11 @@ pub const SourceTarget = struct {
             return .{ .path = parts.path, .line = line };
         }
         return .{ .path = text };
+    }
+
+    fn is_line_fragment(fragment: []const u8) bool {
+        return fragment.len >= 2 and (fragment[0] == 'L' or fragment[0] == 'l') and
+            std.ascii.isDigit(fragment[1]);
     }
 
     fn parse_line_fragment(fragment: []const u8) ?struct { line: ?u32, end_line: ?u32 } {
@@ -923,6 +933,23 @@ pub const Inline = struct {
 
     pub fn url(parts: *const Inline, span: Span) []const u8 {
         return parts.text[span.url_start..][0..span.url_len];
+    }
+
+    /// The file that a link names, for `SourceTarget`: a `file://` URL or a path
+    /// (`[a.zig](src/a.zig:12)`). Null for a web link, an image and any other scheme.
+    pub fn file_link(parts: *const Inline, span: Span) ?[]const u8 {
+        if (span.kind != .link) return null;
+        if (span.start >= 2 and parts.text[span.start - 2] == '!') return null;
+        const target = parts.url(span);
+        if (SourceTarget.is_file_url(target)) return target;
+        const hash = std.mem.findScalar(u8, target, '#') orelse target.len;
+        const path = target[0..hash];
+        if (!looks_like_path(path)) return null;
+        // A colon left in the path is a scheme (`mailto:`), but for a drive letter.
+        const colon = std.mem.findScalarLast(u8, split_line(path).path, ':');
+        if (colon != null and colon.? != 1) return null;
+        const lines = hash < target.len and SourceTarget.is_line_fragment(target[hash + 1 ..]);
+        return if (lines) target else path;
     }
 
     /// The first `closer` at or after `from`; null: none.
@@ -2184,4 +2211,29 @@ test "markdown: SourceTarget parses file:// URLs with line ranges and percent-en
     try testing.expect(!SourceTarget.is_file_url("file:///tmp/a#L20-L10"));
     try testing.expect(!SourceTarget.is_file_url("file://otherhost/a.zig"));
     try testing.expect(!SourceTarget.is_file_url("file:////bad"));
+}
+
+test "markdown: a link to a file names its path and line; web, mail and image links do not" {
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "[a.zig](src/a.zig:12)", "src/a.zig:12" },
+        .{ "[a.zig](/w/src/a.zig#L7-L9)", "/w/src/a.zig#L7-L9" },
+        .{ "[guide](docs/guide.md#start)", "docs/guide.md" },
+        .{ "[a](file:///w/a%20b.zig)", "file:///w/a%20b.zig" },
+        .{ "[web](https://example.com/a.zig)", null },
+        .{ "[mail](mailto:a/b.zig)", null },
+        .{ "![shot](img/a.png)", null },
+        .{ "[top](#start)", null },
+    };
+    for (cases) |case| {
+        var parts: Inline = .init(case[0]);
+        const found: ?[]const u8 = while (parts.next()) |span| {
+            if (span.kind == .link) break parts.file_link(span);
+        } else null;
+        if (case[1]) |want| {
+            try std.testing.expectEqualStrings(want, found orelse return error.NoFileLink);
+        } else try std.testing.expectEqual(null, found);
+    }
+    const source = SourceTarget.parse("/w/src/a.zig#L7-L9") orelse return error.NoSource;
+    try std.testing.expectEqualStrings("/w/src/a.zig", source.path);
+    try std.testing.expectEqual(7, source.line);
 }

@@ -38,6 +38,35 @@ fn finish_turn(app: *App, client: *client_file.Client, arena: std.mem.Allocator)
     }
     return error.TurnDidNotFinish;
 }
+/// The frames of a `/btw` close until its parent shows; the host can still end the side.
+fn close_side(
+    app: *App,
+    client: *client_file.Client,
+    arena: std.mem.Allocator,
+    project: link.Project,
+) !void {
+    try link.perform(app, client, arena, project);
+    if (app.opening == null) return;
+    try @import("../../services/link_test.zig").settle_open_in(app, client, arena, project);
+    try link.perform(app, client, arena, project);
+}
+
+/// The frames until the host answered the end of a closed `/btw`.
+fn settle_side_end(
+    app: *App,
+    client: *client_file.Client,
+    arena: std.mem.Allocator,
+    project: link.Project,
+) !void {
+    const frames_max = 20_000;
+    for (0..frames_max) |_| {
+        if (!client.has_async(.side_trash) and !client.has_async(.side_close)) return;
+        const handle = link.wait_handle(app, client) orelse return error.NotConnected;
+        _ = try client_file.Wake.wait_ready(handle, client_file.fixture.TIMEOUT_MS);
+        _ = try link.read_connected(app, client, arena, project);
+    }
+    return error.SideDidNotEnd;
+}
 
 // reference: src/gui/app_btw.odin:44 (btw_open: the side of the session on screen, else a new
 // copy, session/fork side "btw"; reopen its last), src/gui/app_input.odin:288 (K_N with Cmd: btw,
@@ -292,10 +321,11 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     _ = try t.settle(ctx, &app);
     try t.click_tag(ctx, "btw_close");
     _ = try t.settle(ctx, &app);
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("btw_tab") == null);
+    try settle_side_end(&app, &client, arena, project);
     const unused_dir = try std.fs.path.join(
         arena,
         &.{ host.project(), ".ymir", "local", "sessions", unused_side },
@@ -315,7 +345,7 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
 
     // Cmd+W closes the active /btw tab back to Main; Cmd+W on Main does not close Main.
     try press(&t, ctx, &app, 'w', CMD);
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("btw_tab") == null);
@@ -439,7 +469,7 @@ test "btw: sidebar shows last question; parent mode lowering lowers open side" {
 
     // Closing with Cmd+W and reopening with Cmd+Shift+T resets /btw to parent's current mode.
     app.intent = .btw_close;
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
     app.intent = .{ .btw = .reopen };
     try link.perform(&app, &client, arena, project);
@@ -719,18 +749,24 @@ test "btw: closing active /btw preserves main subagents and stopping_ms" {
     client.served.insert(.@"session/read");
     client.served.insert(.@"session/close");
     var writer = peer.writer(io, &.{});
+    // The host is silent: the close still returns, and the side shows until the parent can.
+    app.intent = .btw_close;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings("b_side", app.current().?);
+    try testing.expect(app.opening != null);
+    try testing.expect(app.btw.side_of("s_main") != null);
+
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_main\",\"status\":\"running\"," ++
             "\"last_seq\":1},\"items\":[]," ++
-            "\"subagents\":[{\"session\":\"w_1\",\"state\":\"running\"}]}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"session\":{\"id\":\"s_main\"," ++
-            "\"status\":\"running\",\"last_seq\":1}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"closed\":true}}\n",
+            "\"subagents\":[{\"session\":\"w_1\",\"state\":\"running\"}]}}}\n",
     );
-
-    app.intent = .btw_close;
+    try @import("../../services/link_test.zig").settle_open(&app, &client, arena);
+    // The next frame ends the side with no wait for the reply of the host.
+    try testing.expect(link.has_pending_work(&app));
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(client.has_async_tag(.side_close, "b_side"));
 
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqualStrings("s_main", app.current().?);

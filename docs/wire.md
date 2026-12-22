@@ -127,7 +127,7 @@ later `initialize` replies.
 | `settings/write` | drive | runner | `session`, `scope`, `values` or `key` and `value` | `{rev, seq}` |
 | `command/exec` | drive | runner | `session`, `command`, `exclude` | `{item, seq}` |
 | `command/interrupt` | drive | runner | `session`, `item` | `{seq}` |
-| `model/list` | view | runner | `session` | `{models}` |
+| `model/list` | view | runner | `session` | `{models}`; the host's answer for a `project` also has `skills` |
 | `commands/list` | view | runner | `session` | `{commands, skills}` |
 | `files/history` | view | runner | `session`, `limit` | `{on, entries}` |
 | `files/undo` | drive | runner | `session`, `redo`, `files`, `force` | `{restored, left, text, seq}` |
@@ -199,6 +199,8 @@ later `initialize` replies.
 | `x-ymir/worktree/branches` | view | host | `project` or `root` | `{current, branches}` |
 | `x-ymir/worktree/remove` | admin | host | `path`, `force?`, `project` or `root` | `{removed, path}` |
 | `x-ymir/worktree/merge` | admin | host | `branch`, `target?`, `path?`, `remove_after?`, `project` or `root` | `{merged, branch, target, removed}` |
+| `x-ymir/git/panel` | view | host | `session` | `{repo, branch, detached, upstream, ahead, behind, paused, files, more_files, branches, commits, more_commits, stashes, failure}` |
+| `x-ymir/git/action` | admin | host | `session`, `op`, `target?`, `text?`, `remote?`, `untracked?`, `staged_only?`, `keep_index?` | `{ok, message}` |
 | `x-ymir/pty/open` | drive | unsupported | `session`, `cols`, `rows`, `command` | `{pty}` |
 | `x-ymir/pty/write` | drive | unsupported | `session`, `pty`, `base64` | `{}` |
 | `x-ymir/pty/resize` | drive | unsupported | `session`, `pty`, `cols`, `rows` | `{}` |
@@ -324,6 +326,10 @@ Notes on the served methods:
   worktrees unless `force` is true and refusing to remove the main worktree.
 - `x-ymir/worktree/merge` merges a worktree branch into `target` (or the main worktree's branch)
   with dirty-tree guardrails and optional `remove_after` cleanup.
+- `x-ymir/git/panel` reads the repository of the session's working folder for the Git panel: at most
+  2000 files, 200 branches, 100 commits and 100 stashes. `x-ymir/git/action` runs one operation the
+  user asked for (`op`, a closed set: `stage`, `commit`, `push`, `switch_branch`, ...); when git
+  refuses, `ok` is false and `message` is what git said.
   that is not empty is applied as for `session/create`; without one the fork keeps its parent's title.
 - The `x-ymir/backlog/*` methods serve the project's backlog in planner.db: the user's questions and the work to
   do, with the user's answers, shared by every session of the project. An item is `{id, kind, text, state, answer,
@@ -497,7 +503,8 @@ The `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/grammars.installed`, `x-ymir/session/trash`,
 `x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/host/shutdown`, `x-ymir/subagents/cleanup` and
 `x-ymir/worktree/create`, `x-ymir/worktree/list`, `x-ymir/worktree/branches`,
-`x-ymir/worktree/remove`, and `x-ymir/worktree/merge` are not in the schema file. The schema includes `files/history`, `files/undo` and `session/export`.
+`x-ymir/worktree/remove`, `x-ymir/worktree/merge`, `x-ymir/git/panel` and
+`x-ymir/git/action` are not in the schema file. The schema includes `files/history`, `files/undo` and `session/export`.
 For `session/export` with `target: "stream"`, concatenate `result.text` from replies with
 the request ID in arrival order. The final reply has `more: false`. Use `target: "file"`
 for Markdown over 1 MiB or Markdown that is not valid UTF-8. File export resolves relative

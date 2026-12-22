@@ -440,6 +440,7 @@ pub const CommandKind = enum(u8) {
     @"wait-session",
     @"usage-host",
     @"usage-reply",
+    @"profile-reply",
     @"expect-usage-meter",
     scale,
     @"audit-frame",
@@ -559,6 +560,8 @@ pub const Command = union(enum) {
     window: WindowAction,
     usage_host: struct { unix_ms: i64, methods: Span },
     usage_reply: Span,
+    /// `profile-reply FILE`: opens the Profiler with this `x-ymir/session/profile` result.
+    profile_reply: Span,
     expect_usage_meter: struct { used: u8, tick: u8 },
     /// `audit-frame`: check the current rendered frame for structural layout invariants.
     audit_frame,
@@ -1328,6 +1331,7 @@ fn decode(
             .methods = try script.add_text(gpa, argument(args, 1)),
         } },
         .@"usage-reply" => .{ .usage_reply = try script.add_text(gpa, argument(args, 0)) },
+        .@"profile-reply" => .{ .profile_reply = try script.add_text(gpa, argument(args, 0)) },
         .@"expect-usage-meter" => .{ .expect_usage_meter = .{
             .used = try number_of(u8, argument(args, 0)),
             .tick = try number_of(u8, argument(args, 1)),

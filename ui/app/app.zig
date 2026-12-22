@@ -751,11 +751,15 @@ pub const App = struct {
     open_details: ?session_views.Id = null,
     /// The session a sidebar open subscribed to; it shows when the subscribe reply comes.
     opening: ?session_views.Id = null,
+    /// The `/btw` session whose close waits until another session shows (`link.btw_close`).
+    btw_closing: ?session_views.Id = null,
     /// The decode of the subscribe reply of `opening`, off the UI thread.
     snapshot_job: ?SnapshotJob = null,
     /// Bounded LRU cache of recent session timelines and 150 ms cold-switch hold state.
     warm_sessions: warm_sessions_mod.Pool,
     open_palette_due: bool = false,
+    /// The skills popover opened: its list is read again.
+    skills_refresh_due: bool = false,
     palette_load: PaletteLoad = .{},
     subagents_refresh_due: bool = false,
     subagent_event_epoch: u64 = 0,
@@ -1740,7 +1744,11 @@ pub const App = struct {
 
     pub fn set_project_root(app: *App, path: []const u8) void {
         if (path.len > app.project_root_bytes.len) return;
-        if (!std.mem.eql(u8, app.project_root(), path)) app.palette_load.cancel();
+        if (!std.mem.eql(u8, app.project_root(), path)) {
+            app.palette_load.cancel();
+            // The card lists the languages of the folder left.
+            app.grammars.mode = .hidden;
+        }
         @memcpy(app.project_root_bytes[0..path.len], path);
         app.project_root_len = @intCast(path.len);
         app.composer.set_project_root(path);
@@ -3413,12 +3421,10 @@ pub const App = struct {
         }
     }
 
-    /// The first open session of the run asks for the project's languages: the grammar card
-    /// shows when a grammar is missing. It does not take the intent, so no key of the user's
-    /// waits behind it.
+    /// An open session asks for its project's languages: the grammar card shows when a grammar
+    /// is missing, until the user answers for that project. It does not take the intent, so no
+    /// key of the user's waits behind it.
     pub fn offer_grammars(app: *App) void {
-        if (app.grammars.checked) return;
-        app.grammars.checked = true;
         app.grammars.census_wanted = true;
     }
 
@@ -4249,13 +4255,11 @@ pub const App = struct {
                 }
             }
             app.show_theme(ctx);
-            _ = try app.profiler.draw(
+            try app.profiler.draw(
                 ctx,
-                app.gpa,
                 &app.ui_state.settings.profiler_live,
-                app.profiler_source(),
-                profiler.size.width,
-                profiler.size.height,
+                app.wall_ms,
+                profiler.size,
             );
             if (app.profiler.open) {
                 for (ctx.frame_events()) |*event| {
@@ -4824,23 +4828,11 @@ pub const App = struct {
         app.show_settings_window(ctx, .providers);
         if (app.settings_window.shown) app.palette.providers.open_native_subscription();
     }
-    fn profiler_source(app: *const App) profiler_view.Source {
-        return .{
-            .session_id = app.current() orelse "",
-            .model = app.status.model(),
-            .timeline = &app.timeline,
-            .subagents = &app.subagents,
-            .status = &app.status,
-        };
-    }
 
     pub fn open_profiler(app: *App, ctx: *Context) void {
         app.status.more.close();
         app.skills.close();
-        app.profiler.open_modal(app.gpa, app.profiler_source()) catch |err| {
-            std.log.warn("Could not open profiler: {t}", .{err});
-            return;
-        };
+        app.profiler.open_modal(app.current() orelse "");
         ctx.refresh(@src());
     }
 
@@ -4902,6 +4894,8 @@ pub const App = struct {
         } else {
             app.skills.open();
             app.focus = .composer;
+            // A skill that the agent loaded since the last read counts too.
+            app.skills_refresh_due = app.current() != null;
         }
     }
 
@@ -8198,8 +8192,9 @@ pub const App = struct {
 
     fn launcher_key(app: *App, ctx: *Context, key: titan.event.Key) ?diff_view.LauncherChoice {
         const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
-        // The user decision (docs/gui-parity.md:23) leaves Git and pull requests out.
-        const last: diff_view.LauncherChoice = if (terminal) .terminal else .plan;
+        const pulls = app.pulls.project;
+        const last: diff_view.LauncherChoice =
+            if (terminal) .terminal else if (pulls) .pulls else .plan;
         const count = @as(u8, @backingInt(last)) + 1;
         const choice = app.diff.launcher_choice;
         switch (key.code) {
@@ -8207,18 +8202,23 @@ pub const App = struct {
             .codepoint => return switch (key.codepoint) {
                 'd', 'D' => .diff,
                 'f', 'F' => .files,
+                'g', 'G' => .git,
                 'p', 'P' => .plan,
+                'l', 'L' => if (pulls) .pulls else null,
                 't', 'T' => if (terminal) .terminal else null,
                 else => null,
             },
-            .up => app.diff.launcher_choice = if (choice) |surface|
-                @fromBackingInt((@backingInt(surface) + count - 1) % count)
-            else
-                last,
-            .down => app.diff.launcher_choice = if (choice) |surface|
-                @fromBackingInt((@backingInt(surface) + 1) % count)
-            else
-                .diff,
+            .up, .down => {
+                const back = key.code == .up;
+                const step: u8 = if (back) count - 1 else 1;
+                var next: diff_view.LauncherChoice = if (choice) |surface|
+                    @fromBackingInt((@backingInt(surface) + step) % count)
+                else if (back) last else .diff;
+                if (next == .pulls and !pulls) {
+                    next = @fromBackingInt((@backingInt(next) + step) % count);
+                }
+                app.diff.launcher_choice = next;
+            },
             .home => app.diff.launcher_choice = .diff,
             .end => app.diff.launcher_choice = last,
             else => return null,
@@ -8287,8 +8287,13 @@ pub const App = struct {
                 app.dock.first_leaf(),
         };
         switch (req.choice) {
-            .diff => {
-                app.diff.surface = .diff;
+            .diff, .git, .pulls => |choice| {
+                app.diff.surface = switch (choice) {
+                    .git => .git,
+                    .pulls => .pulls,
+                    else => .diff,
+                };
+                if (choice == .git) app.git.refresh_wanted = true;
                 app.diff.file_shown = false;
                 app.terminals.selected = null;
                 app.composer.image_preview.shown = false;
@@ -8433,6 +8438,9 @@ pub const App = struct {
                 const branch = app.side.projects[group].branch.get();
                 if (branch.len > 0) app.git.set_branch(branch, false, 0, 0, false);
             }
+        }
+        if (app.current()) |id| {
+            app.git.sync_session(id);
         }
         app.diff.git_is_jj = app.git.is_jj;
         _ = try titan.column_begin(ctx, @src(), .{

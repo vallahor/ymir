@@ -1435,6 +1435,7 @@ test "components: ScrollArea inside overflow_y_scroll chains wheel at top and bo
     // Mid-range wheel DOWN stays in inner; outer stays fixed.
     const inner_pt2 = ctx.box_of(ctx.find_tag("inner_area").?).?.center();
     const inner_y_before = ctx.box_of(ctx.find_tag("inner_marker").?).?.y;
+    t.clock_ms += 300; // A pause ends the wheel gesture.
     try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
     _ = try t.settle(ctx, root);
     try expect(ctx.box_of(ctx.find_tag("inner_marker").?).?.y < inner_y_before);
@@ -1447,6 +1448,7 @@ test "components: ScrollArea inside overflow_y_scroll chains wheel at top and bo
     try expect(ctx.box_of(ctx.find_tag("inner_marker").?).?.y < inner_y0);
 
     // Inner is at bottom: wheel DOWN over inner chains to outer.
+    t.clock_ms += 300; // A pause ends the wheel gesture.
     try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
     _ = try t.settle(ctx, root);
     try expect(ctx.box_of(ctx.find_tag("outer_top").?).?.y < top_y2);

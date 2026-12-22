@@ -2776,6 +2776,46 @@ const WordWrapIter = struct {
 
 // --- Command emission helpers ---
 
+/// The bands under the bytes `span` of one line, placed by the advance of the text before them.
+fn emit_text_marks(
+    ctx: *Context,
+    data: UserData,
+    span: Span,
+    box: Rect,
+    z: i16,
+) context.Error!void {
+    const measure = ctx.measure.?;
+    const kind: metrics.LabelType = .{ .role = data.role, .style = data.type_style };
+    const line = ctx.text.items[span.start..][0..span.len];
+    assert(span.start >= data.contents.start);
+    const base = span.start - data.contents.start;
+    const count = data.marks.len / @sizeOf(command.TextMark);
+    for (0..count) |i| {
+        const at = data.marks.start + i * @sizeOf(command.TextMark);
+        const bytes = ctx.text.items[at..][0..@sizeOf(command.TextMark)];
+        const mark = std.mem.bytesToValue(command.TextMark, bytes);
+        const lo = @min(mark.start -| base, span.len);
+        const hi = @min(mark.end -| base, span.len);
+        if (lo >= hi) continue;
+        const left = if (lo == 0) 0 else measure.label(kind, line[0..lo]).width;
+        const right = if (hi == span.len) box.width else measure.label(kind, line[0..hi]).width;
+        const color: command.ColorToken = @fromBackingInt(@as(
+            @typeInfo(command.ColorToken).@"enum".tag_type,
+            @intCast(mark.token),
+        ));
+        try append_cmd(ctx, .{
+            .box = .{
+                .x = box.x + left,
+                .y = box.y,
+                .width = right - left,
+                .height = box.height,
+            },
+            .z = z,
+            .data = .none,
+            .kind = .{ .rectangle = .{ .color = ctx.options.theme.rgba(color) } },
+        });
+    }
+}
 fn emit_text_line(
     ctx: *Context,
     data_index: DataIndex,
@@ -2785,6 +2825,7 @@ fn emit_text_line(
     z: i16,
     color: command.Rgba,
 ) context.Error!void {
+    if (data.marks.len > 0) try emit_text_marks(ctx, data, span, box, z);
     const item: Command = .{
         .box = box,
         .z = z,

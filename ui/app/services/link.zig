@@ -482,6 +482,7 @@ fn enter_folder(app: *App, root: []const u8, draft_key: []u8) void {
     app.gpa.free(app.new_draft_key);
     app.new_draft_key = draft_key;
     app.side.first = 0;
+    app.side.first_px = 0;
     app.side.wheeled = false;
     app.side.pending = null;
     app.draft_mode = null;
@@ -881,6 +882,7 @@ fn method_label(method: wire.Method) []const u8 {
         .@"x-ymir/session/trash" => "Trash session",
         .@"x-ymir/session/untrash" => "Restore session",
         .@"x-ymir/session/reload" => "Reload session",
+        .@"x-ymir/session/profile" => "Load profile",
         .@"x-ymir/sessions/open" => "Load open sessions",
         .@"x-ymir/host/summary" => "Load host summary",
         .@"x-ymir/host/shutdown" => "Stop host",
@@ -891,6 +893,8 @@ fn method_label(method: wire.Method) []const u8 {
         .@"x-ymir/worktree/branches" => "List branches",
         .@"x-ymir/worktree/remove" => "Remove worktree",
         .@"x-ymir/worktree/merge" => "Merge worktree",
+        .@"x-ymir/git/panel" => "Read the repository",
+        .@"x-ymir/git/action" => "Git",
         .@"x-ymir/backlog/list" => "Load requests",
     };
 }
@@ -1676,25 +1680,38 @@ fn older_items(
 
 /// True when a view queued a host call outside `app.intent` that `perform` will satisfy.
 pub fn has_pending_work(app: *const App) bool {
-    const has_wt_git_action = if (app.pending_git_action) |a|
-        is_worktree_git_action(a)
+    const has_git_action = if (app.pending_git_action) |action|
+        is_worktree_git_action(action) or
+            if (app.current()) |id| git_params(app, id, action) != null else false
     else
         false;
     return app.open_details != null or app.plan.read_pending or
+        (app.btw_closing != null and app.opening == null) or
         app.grammars.census_wanted or
         app.palette.providers.wanted != null or
         app.settings_window.plugins.wanted != null or
         app.pending_undo != null or
         app.usage_page.wants_call() or
+        app.profiler.fetch_wanted or
         app.start_worktree.wants_list_refresh() or
         app.start_worktree.wants_branches_refresh() or
         app.git.worktrees_refresh_wanted or
-        has_wt_git_action or
+        has_git_action or
+        (app.git.refresh_wanted and app.current() != null) or
+        app.skills_refresh_due or
         (app.current() != null and app.settings_window.fff.wanted != null);
 }
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
 pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
     const intent = app.take_intent();
+    finish_btw_close(app, client, arena, project) catch |err| try report_with(
+        app,
+        client,
+        .background,
+        .main,
+        .{ .intent = .btw_close },
+        err,
+    );
     if (app.open_details != null and intent != .open and intent != .restart_session) {
         if (finish_open(app, client, arena, intent)) |deferred| {
             if (deferred) return;
@@ -1951,12 +1968,20 @@ fn perform_intent(
         _ = try drain_async(app, client, arena, project);
     }
     if (app.plan.take_read()) try begin_read_plan_async(app, client, project);
-    if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
+    if (app.grammars.take_census_wanted(app.project_root())) {
+        try grammars_status(app, client, arena, .open);
+    }
     try paths_exist(app, client, arena, app.current());
     try read_ask_excerpts(app, client, arena);
     try sync_storage_worktrees(app, client, arena, project);
     try sync_worktrees(app, client, arena, project);
+    try sync_git(app, client);
+    if (app.skills_refresh_due and client.catalog_id == null) {
+        app.skills_refresh_due = false;
+        if (app.palette.loaded) try begin_palette_load_async(app, client, false);
+    }
     try sync_usage_page(app, client, arena, project);
+    try sync_profiler(app, client);
     try sync_payload_popover(app, client, arena);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
@@ -2551,6 +2576,136 @@ pub fn begin_worktree_merge_async(
     return true;
 }
 
+/// The `x-ymir/git/action` of a panel action; null for one that another call or the client serves.
+pub fn git_params(
+    app: *const App,
+    session: []const u8,
+    action: git_panel.Action,
+) ?wire.XGitActionParams {
+    var params: wire.XGitActionParams = .{ .session = session, .op = .fetch };
+    switch (action) {
+        .stage_all => params.op = .stage_all,
+        .unstage_all => params.op = .unstage_all,
+        .discard_all => params.op = .discard_all,
+        .undo_commit => params.op = .undo_commit,
+        .fetch => params.op = .fetch,
+        .pull => params.op = .pull,
+        .push => params.op = .push,
+        .op_continue => params.op = .resume_paused,
+        .op_abort => params.op = .abort_paused,
+        .stage_file,
+        .unstage_file,
+        .discard_file,
+        .checkout_branch,
+        .create_branch,
+        .delete_branch,
+        .merge_branch,
+        .rebase_branch,
+        .cherry_pick,
+        .revert_commit,
+        .stash_apply,
+        .stash_pop,
+        .stash_drop,
+        => |target, tag| {
+            params.target = target;
+            params.op = switch (tag) {
+                .stage_file => .stage,
+                .unstage_file => .unstage,
+                .discard_file => .discard,
+                .checkout_branch => .switch_branch,
+                .create_branch => .create_branch,
+                .delete_branch => .delete_branch,
+                .merge_branch => .merge,
+                .rebase_branch => .rebase,
+                .cherry_pick => .cherry_pick,
+                .revert_commit => .revert,
+                .stash_apply => .stash_apply,
+                .stash_pop => .stash_pop,
+                .stash_drop => .stash_drop,
+                else => unreachable,
+            };
+            if (tag == .checkout_branch) for (app.git.branches.items) |branch| {
+                if (std.mem.eql(u8, branch.name, target)) params.remote = branch.remote;
+            };
+        },
+        .commit => |commit| {
+            params.op = if (commit.amend) .amend else .commit;
+            params.text = commit.message;
+        },
+        .rename_branch => |names| {
+            params.op = .rename_branch;
+            params.target = names.old_name;
+            params.text = names.new_name;
+        },
+        .reset_commit => |reset| {
+            params.op = switch (reset.mode) {
+                .soft => .reset_soft,
+                .mixed => .reset_mixed,
+                .hard => .reset_hard,
+            };
+            params.target = reset.hash;
+        },
+        .stash_create => |stash| {
+            params.op = .stash;
+            params.text = stash.message;
+            params.untracked = stash.flags.untracked;
+            params.staged_only = stash.flags.staged;
+            params.keep_index = stash.flags.keep;
+        },
+        .stage_hunk,
+        .unstage_hunk,
+        .discard_hunk,
+        .open_worktree,
+        .merge_worktree,
+        .remove_worktree,
+        .refresh_worktrees,
+        .ask_agent,
+        .copy_text,
+        .jj,
+        => return null,
+    }
+    return params;
+}
+
+/// Sends the panel's operation, then reads the repository again when one is due.
+fn sync_git(app: *App, client: *Client) Error!void {
+    const session = app.current() orelse return;
+    const now = app.toasts.live_ms orelse 0;
+    if (app.pending_git_action) |action| if (git_params(app, session, action)) |params| {
+        _ = app.take_git_action();
+        if (!client.serves(.@"x-ymir/git/action")) {
+            app.toasts.push_error("This server does not support the Git panel.", now);
+        } else {
+            _ = client.begin_async(
+                .git_action,
+                .@"x-ymir/git/action",
+                params,
+                .{ .tag = session, .aux_u8 = @backingInt(params.op) },
+            ) catch |err| switch (err) {
+                error.Backlog => return app.toasts.push_error("The server is busy.", now),
+                else => |other| return other,
+            };
+            app.git.busy = true;
+        }
+    };
+    if (!app.git.refresh_wanted) return;
+    app.git.refresh_wanted = false;
+    if (!client.serves(.@"x-ymir/git/panel")) {
+        app.git.loading = false;
+        return;
+    }
+    client.cancel_async(.git_panel);
+    _ = client.begin_async(
+        .git_panel,
+        .@"x-ymir/git/panel",
+        .{ .session = session },
+        .{ .tag = session },
+    ) catch |err| switch (err) {
+        error.Backlog => app.git.loading = false,
+        else => |other| return other,
+    };
+}
+
 fn sync_worktrees(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const start_wants_list = app.start_worktree.take_list_refresh();
     const git_wants_list = app.git.take_worktrees_refresh();
@@ -2768,6 +2923,21 @@ fn sync_payload_popover(app: *App, client: *Client, arena: Allocator) Error!void
     copy_payload_text(&snap.raw_preview, raw_json);
     app.status.more.set_payload(snap);
 }
+fn sync_profiler(app: *App, client: *Client) Error!void {
+    const view = &app.profiler;
+    const session = view.take_fetch() orelse return;
+    if (!client.serves(.@"x-ymir/session/profile"))
+        return view.set_failed("This host does not report profiles");
+    client.cancel_async(.session_profile);
+    _ = client.begin_async(.session_profile, .@"x-ymir/session/profile", .{
+        .session = session,
+    }, .{ .tag = session }) catch |err| switch (err) {
+        error.Remote => view.set_failed(client.last_error.message()),
+        error.Backlog => view.set_failed("Too many requests in flight"),
+        else => |rest| return rest,
+    };
+}
+
 fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const page = &app.usage_page;
     if (!page.wants_call()) return;
@@ -3185,6 +3355,7 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
         return false;
     };
     const parent = try arena.dupe(u8, app.btw.parent_of(current));
+    app.btw_closing = null;
     if (app.btw.side_of(parent)) |known| {
         const side = try arena.dupe(u8, known);
         if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
@@ -3194,6 +3365,10 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
     }
     if (which == .reopen) {
         if (app.btw.last_of(parent)) |last_known| {
+            // The parent can still wait for its settings: read them before its mode is used.
+            if (client.has_async_tag(.settings_read, current)) {
+                try read_session(app, client, arena, parent);
+            }
             const parent_mode: ?status_file.Mode = if (!app.btw.is_side(current))
                 if (app.status.current[status_file.MODE_SETTING]) |idx|
                     @fromBackingInt(@intCast(idx))
@@ -3250,38 +3425,64 @@ fn btw_leave(app: *App, client: *Client, arena: Allocator) Error!void {
 
 /// Closes the `/btw` side tab of the current session (src/gui/app_btw.odin:85, btw_close):
 /// returns to its parent if active, removes an unused copy on the host, or closes the runner of
-/// a used copy so ⌘⇧T can reopen it with its history.
+/// a used copy so ⌘⇧T can reopen it with its history. It waits for no reply. A parent that is
+/// not warm shows when its subscribe reply comes, and `finish_btw_close` then ends the side.
 fn btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    if (app.btw_closing != null) return;
     const current = app.current() orelse return;
     const parent = try arena.dupe(u8, app.btw.parent_of(current));
-    const side_open = app.btw.side_of(parent) orelse return;
-    const side = try arena.dupe(u8, side_open);
+    const side = try arena.dupe(u8, app.btw.side_of(parent) orelse return);
     if (std.mem.eql(u8, current, side)) {
-        try open(app, client, arena, parent);
+        try open_sidebar(app, client, arena, parent);
+        if (app.opening != null) {
+            app.btw_closing = .of(side);
+            return;
+        }
     }
+    try btw_end(app, client, arena, project, side);
+}
+
+/// Ends the side of a `btw_close` that waited, once another session shows. The side stays open
+/// when the open of its parent failed.
+fn finish_btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const closing = &(app.btw_closing orelse return);
+    const side = try arena.dupe(u8, closing.text());
+    if (std.mem.eql(u8, app.current() orelse "", side)) {
+        if (app.opening == null) app.btw_closing = null;
+        return;
+    }
+    app.btw_closing = null;
+    try btw_end(app, client, arena, project, side);
+}
+
+/// Drops `side` from the views and asks the host to remove it (unused) or to end its runner.
+fn btw_end(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    side: []const u8,
+) Error!void {
+    const parent = try arena.dupe(u8, app.btw.parent_of(side));
     const closed = app.btw.close(parent) orelse return;
     _ = app.warm_sessions.evict(side);
     _ = app.close_open(side);
     if (client.delivered_seq(side) != null) {
         _ = try client.unsubscribe(side);
     }
-    if (!closed.used and client.serves(.@"x-ymir/session/trash")) {
-        const trash_params: wire.XSessionTrashParams = switch (project) {
-            .id => |id| .{ .session = side, .project = id, .force = true },
-            .root => |root| .{ .session = side, .root = root, .force = true },
-        };
-        if (client.call(arena, .@"x-ymir/session/trash", trash_params)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.Remote => {},
-            else => return err,
-        }
+    if (closed.used or !client.serves(.@"x-ymir/session/trash")) {
+        return begin_side_close(client, side);
     }
-    const close_params: wire.Params(.@"session/close") = .{ .session = side, .force = true };
-    _ = client.call(arena, .@"session/close", close_params) catch |err| switch (err) {
-        error.Remote => {},
-        else => return err,
+    const params: wire.XSessionTrashParams = switch (project) {
+        .id => |id| .{ .session = side, .project = id, .force = true },
+        .root => |root| .{ .session = side, .root = root, .force = true },
     };
+    _ = try client.begin_async(.side_trash, .@"x-ymir/session/trash", params, .{ .tag = side });
+}
+
+fn begin_side_close(client: *Client, side: []const u8) Error!void {
+    const params: wire.Params(.@"session/close") = .{ .session = side, .force = true };
+    _ = try client.begin_async(.side_close, .@"session/close", params, .{ .tag = side });
 }
 
 /// `command/interrupt` of the running shell line, else `turn/interrupt` of the open session;
@@ -3774,7 +3975,9 @@ fn finish_project_catalog(app: *App, client: *Client, arena: Allocator) Error!bo
     app.status.set_model_catalog(models.models);
     app.status.model_catalog_due = false;
     if (app.current() == null) {
-        try app.palette.fill(app.gpa, .{}, models, &.{});
+        try app.palette.fill(app.gpa, .{ .skills = models.skills }, models, &.{});
+        // No session can load a skill yet: a choice goes in the prompt.
+        app.skills.removable = false;
     } else {
         resolve_status_model_name(app);
         if (app.open_palette_due) {
@@ -6729,6 +6932,25 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                 }
                 changed = true;
             },
+            .session_profile => {
+                var next: std.heap.ArenaAllocator = .init(app.gpa);
+                const profile = client.take_async(
+                    next.allocator(),
+                    view.id,
+                    .@"x-ymir/session/profile",
+                );
+                if (profile) |result| {
+                    try app.profiler.set_profile(next, result, app.wall_ms);
+                } else |err| {
+                    next.deinit();
+                    switch (err) {
+                        error.Remote => app.profiler.set_failed(client.last_error.message()),
+                        error.Timeout => app.profiler.set_failed("Profile request timed out"),
+                        else => return err,
+                    }
+                }
+                changed = true;
+            },
             .project_sessions => {
                 const page = client.take_async(arena, view.id, .@"project/sessions") catch |err| {
                     try report_with(
@@ -6916,6 +7138,71 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                 _ = try begin_worktree_list_async(client, project);
                 changed = true;
             },
+            .git_panel => {
+                const now = app.toasts.live_ms orelse 0;
+                changed = true;
+                const result = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/git/panel",
+                ) catch |err| switch (err) {
+                    error.Remote, error.Timeout => {
+                        app.git.loading = false;
+                        app.toasts.push_error("Could not read the repository", now);
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (app.current()) |id| if (std.mem.eql(u8, id, tag)) {
+                    try app.git.receive(&result);
+                    if (result.failure.len > 0) app.toasts.push_error(result.failure, now);
+                };
+            },
+            .git_action => {
+                const now = app.toasts.live_ms orelse 0;
+                app.git.busy = false;
+                app.git.refresh_wanted = true;
+                changed = true;
+                const result = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/git/action",
+                ) catch |err| switch (err) {
+                    error.Remote => {
+                        const message = client.last_error.message();
+                        app.toasts.push_error(
+                            if (message.len > 0) message else "Git could not run",
+                            now,
+                        );
+                        continue;
+                    },
+                    error.Timeout => {
+                        app.toasts.push_error("Git has not finished yet", now);
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (!result.ok) {
+                    app.toasts.push_error(
+                        if (result.message.len > 0) result.message else "Git failed",
+                        now,
+                    );
+                    continue;
+                }
+                const op: wire.XGitOp = @fromBackingInt(@intCast(view.aux_u8));
+                const done: []const u8 = switch (op) {
+                    .commit, .amend => "Committed",
+                    .push => "Pushed",
+                    .pull => "Pulled",
+                    .fetch => "Fetched",
+                    else => "",
+                };
+                if (op == .commit or op == .amend) {
+                    app.git.set_commit_msg("");
+                    app.git.amend = false;
+                }
+                if (done.len > 0) app.toasts.push(.info, done, now +| toasts_file.UNDO_MS);
+            },
             .fs_exists => {
                 const found = client.take_async(
                     arena,
@@ -6981,7 +7268,9 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                     else => return err,
                 };
                 if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
-                    if (!offer_never(read.settings) and app.grammars.installable_count() > 0) {
+                    if (offer_never(read.settings)) {
+                        app.grammars.settle();
+                    } else if (app.grammars.installable_count() > 0) {
                         app.grammars.mode = .offer;
                         changed = true;
                     }
@@ -7000,6 +7289,25 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                         err,
                     );
                     changed = true;
+                }
+            },
+            .side_trash => {
+                if (client.take_async(arena, view.id, .@"x-ymir/session/trash")) |_| {} else |err| {
+                    // The host kept the copy: end its runner.
+                    if (err == error.Remote) {
+                        try begin_side_close(client, tag);
+                        continue;
+                    }
+                    const action: ReportAction = .{ .method = .@"x-ymir/session/trash" };
+                    try report_with(app, client, .background, .main, action, err);
+                }
+            },
+            .side_close => {
+                if (client.take_async(arena, view.id, .@"session/close")) |_| {} else |err| {
+                    // A refusal: the host has no such session, so nothing runs.
+                    if (err == error.Remote) continue;
+                    const action: ReportAction = .{ .method = .@"session/close" };
+                    try report_with(app, client, .background, .main, action, err);
                 }
             },
         }

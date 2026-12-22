@@ -21,7 +21,7 @@ drag "=EFGH" "=ABCD"
 key cmd+c
 expect-clip "=CD\nEF"
 clip "not the selection"
-rclick "=CD"
+rclick "=ABCD"
 click "=Copy"
 expect-clip "=CD\nEF"
 quit

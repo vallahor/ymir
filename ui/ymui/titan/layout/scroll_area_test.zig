@@ -334,6 +334,7 @@ test "ymui scroll_area: nested wheel chains to outer at top and bottom boundarie
 
     // Inner can scroll down: wheel DOWN over inner scrolls inner only, outer stays fixed.
     const outer_fixed = screen.outer_y;
+    recorder.clock_ms += 300; // A pause ends the wheel gesture.
     try recorder.push(.{ .wheel = .{ .position = inner_center, .delta = .{ .x = 0, .y = 2 } } });
     _ = try recorder.settle(ctx, &screen);
     try expect(screen.inner_y > 0);
@@ -347,6 +348,7 @@ test "ymui scroll_area: nested wheel chains to outer at top and bottom boundarie
     try equal(outer_fixed, screen.outer_y);
 
     // Inner is now at bottom: wheel DOWN over inner must propagate to outer.
+    recorder.clock_ms += 300; // A pause ends the wheel gesture.
     try recorder.push(.{ .wheel = .{ .position = inner_center, .delta = .{ .x = 0, .y = 2 } } });
     _ = try recorder.settle(ctx, &screen);
     try equal(inner_bottom, screen.inner_y);
@@ -355,6 +357,7 @@ test "ymui scroll_area: nested wheel chains to outer at top and bottom boundarie
     // Inner can scroll up from bottom: wheel UP scrolls inner only, outer stays fixed.
     const outer_after_down = screen.outer_y;
     const inner_now = ctx.box_of(ctx.find_tag("inner_area").?).?.center();
+    recorder.clock_ms += 300; // A pause ends the wheel gesture.
     try recorder.push(.{ .wheel = .{ .position = inner_now, .delta = .{ .x = 0, .y = -1 } } });
     _ = try recorder.settle(ctx, &screen);
     try expect(screen.inner_y < inner_bottom);
@@ -498,6 +501,7 @@ test "ymui scroll_area: a wheel with sideways drift at the inner bottom moves th
     const swipe: event.Wheel = .{ .position = center, .delta = .{ .x = 0.1, .y = 3 } };
     var steps: u32 = 0;
     while (steps < 12 and screen.first == 0) : (steps += 1) {
+        recorder.clock_ms += 300; // A pause ends the wheel gesture.
         try recorder.push(.{ .wheel = swipe });
         _ = try recorder.settle(ctx, &screen);
     }

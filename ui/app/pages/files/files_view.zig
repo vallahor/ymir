@@ -935,15 +935,28 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
     }
     bar.clamp_offset(bar.offset);
     files.scroll_x = bar.offset;
+    // The end of the list: in pixels its last row ends at the bottom of the view, so the first
+    // row can be cut.
+    const last_first = count -| visible_rows;
+    const spare = rows_end - @as(f32, @floatFromInt(visible_rows)) * g.pitch;
+    const end: titan.scroll.Top = if (pixel and last_first > 0 and spare > 0 and spare < g.pitch)
+        .{ .row = last_first - 1, .px = g.pitch - spare }
+    else
+        .{ .row = last_first };
+    const source_rows: SourceRows = .{ .body = &files.body, .pitch = g.pitch };
+    const heights: titan.scroll.RowHeights = .{
+        .context = &source_rows,
+        .height_of = SourceRows.height_of,
+    };
     if (count > visible_rows) {
-        files.body.first = @min(files.body.first, count -| visible_rows);
+        files.body.set_top(files.body.top(), end);
         var vbar: titan.scroll.VerticalBar = .{
-            .offset = @floatFromInt(files.body.first),
-            .view_height = @floatFromInt(visible_rows),
+            .offset = heights.rows(ctx, files.body.top()),
+            .view_height = @as(f32, @floatFromInt(count)) - heights.rows(ctx, end),
             .content_height = @floatFromInt(count),
         };
         if (titan.scroll.VerticalBar.drag(&files.vbar_grab, ctx, vbar_id, visible, &vbar)) {
-            files.body.first = @intFromFloat(@round(vbar.offset));
+            files.body.set_top(heights.at_rows(ctx, vbar.offset), end);
         }
     }
     try files.body.draw_selection(ctx, if (content) |c| c.id else list, g);
@@ -956,6 +969,7 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
         &files.active_line,
         hbar_box,
     );
+    files.body.apply_wheel(ctx, heights, end);
     if (files.body.sideways != 0) {
         bar.clamp_offset(bar.offset + files.body.sideways * 2 * ctx.metrics.line);
         files.scroll_x = bar.offset;
@@ -977,17 +991,17 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
     const pulse = try titan.animation.animation_value(ctx, @src(), list, 0) orelse 0;
     if (files.find.take()) |hit| {
         const above: u32 = @intFromFloat(@max(0, @floor(rows_end / (3 * g.pitch))));
-        files.body.first = hit.row -| above;
+        files.body.set_top(.{ .row = hit.row -| above }, end);
     }
     if (files.reveal_line) |line| {
         if (ctx.box_of(list) != null) {
             const target_row = if (count > 0) @min(line, count) - 1 else 0;
             const above: u32 = @intFromFloat(@max(0, @floor(rows_end / (3 * g.pitch))));
-            files.body.first = target_row -| above;
+            files.body.set_top(.{ .row = target_row -| above }, end);
             files.reveal_line = null;
         } else ctx.refresh(@src());
     }
-    files.body.first = @min(files.body.first, count -| visible_rows);
+    files.body.set_top(files.body.top(), end);
     const indent_step: u32 = if (pixel)
         detect_indent_step(files.source.items, files.lines.items)
     else
@@ -1002,10 +1016,18 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
     var match_rgba = ctx.options.theme.rgba(.accent);
     match_rgba.a = 52;
 
-    var y: f32 = 0;
+    // Part of the first row can be above the view, and part of the last row below it.
+    var y: f32 = -titan.scroll.snap_pixel(files.body.top().px, ctx.metrics.density);
+    const rows_box: ?elements.Tree = if (pixel) rows: {
+        var rows_tree = elements.open(ctx);
+        break :rows try rows_tree.begin_free(ctx, div().at(@src()).flex_col()
+            .w(.{ .percent = 1 }).h(.{ .fixed = rows_end }).overflow_y_hidden()
+            .child_offset(0, y));
+    } else null;
     var drawn: u32 = 0;
     for (files.body.first..count) |line| {
-        if (drawn >= VISIBLE_ROWS_MAX or y + g.pitch > rows_end) break;
+        if (drawn >= VISIBLE_ROWS_MAX) break;
+        if (if (pixel) y >= rows_end else y + g.pitch > rows_end) break;
         const row: u32 = @intCast(line);
         const start = files.lines.items[row];
         const raw_line = titan.markdown.clip_utf8(
@@ -1029,7 +1051,9 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
             percent,
         );
         if (pixel and list_target != null and code_right > code_left) {
-            const row_y = visible.y + y;
+            // These boxes are out of the list's flow: cut them at its edges here.
+            const row_y = visible.y + @max(0, y);
+            const row_height = @max(0, @min(y + g.pitch, rows_end) - @max(0, y));
             try draw_indent_guides(
                 ctx,
                 files.source.items,
@@ -1040,7 +1064,7 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
                 code_left,
                 code_right,
                 row_y,
-                g.pitch,
+                row_height,
                 g.advance,
                 files.scroll_x,
                 guide_w,
@@ -1056,7 +1080,7 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
                     code_left,
                     code_right,
                     row_y,
-                    g.pitch,
+                    row_height,
                     g.advance,
                     files.scroll_x,
                     match_rgba,
@@ -1064,9 +1088,12 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
             }
         }
         y += g.pitch;
-        y += try files.body.draw_comment_box(ctx, row);
+        const box_height = try files.body.draw_comment_box(ctx, row);
+        files.body.note_comment(row, box_height);
+        y += box_height;
         drawn += 1;
     }
+    if (rows_box) |rows| rows.end(ctx);
     try files.body.draw_hover_plus(ctx, list, g);
     if (content) |c| c.end(ctx);
     if (vbar_gutter > 0) {
@@ -1078,8 +1105,8 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
         try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", hbar_box, ctx.hovered(target), bar);
         if (has_vbar) {
             try titan.scroll.VerticalBar.draw(ctx, vbar_id, "file_vbar", visible, .{
-                .offset = @floatFromInt(files.body.first),
-                .view_height = @floatFromInt(visible_rows),
+                .offset = heights.rows(ctx, files.body.top()),
+                .view_height = @as(f32, @floatFromInt(count)) - heights.rows(ctx, end),
                 .content_height = @floatFromInt(count),
             });
         }
@@ -1090,6 +1117,16 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
     } else if (files.find.shown) ctx.refresh(@src());
 }
 
+/// The rows of a source file for a scroll by pixels.
+const SourceRows = struct {
+    body: *const diff_body.Body,
+    pitch: f32,
+
+    fn height_of(context: *const anyopaque, _: *const titan.Context, row: u32) f32 {
+        const rows: *const SourceRows = @ptrCast(@alignCast(context));
+        return rows.pitch + rows.body.comment_height(row);
+    }
+};
 /// The x of the first drawn text command whose bytes are `bytes`, or null.
 fn text_x(list: titan.command.Frame, bytes: []const u8) ?f32 {
     for (list.commands) |command| switch (command.kind) {
@@ -1750,6 +1787,59 @@ test "files view: vertical scrollbar drag and gutter press do not start text sel
 
     try testing.expect(files.body.first > 0);
     try testing.expectEqual(@as(?@TypeOf(files.body.selection.?), null), files.body.selection);
+}
+
+test "files view: small wheel steps move the lines by pixels, to an end flush with the list" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 320, .height = 220 }, 1));
+    defer t.deinit();
+
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{"tall.txt"});
+    try testing.expect(files.open(.{ .path = "tall.txt" }));
+    const text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr\ns\nt\n";
+    try files.receive_source(gpa, text, text.len, &.{});
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
+            try self.files.draw(gpa, c, 320, .{ .font = 0, .focused = true, .composer = .none });
+        }
+
+        fn line(c: *const titan.Context, tag: []const u8) !titan.metrics.Rect {
+            return c.box_of(c.find_tag(tag) orelse return error.MissingLine) orelse
+                error.MissingLine;
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    const first = try Screen.line(ctx, "file_line_3");
+    const at = first.center();
+    var distance: f32 = 0;
+    for ([_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1 }) |direction| {
+        try t.push(.{ .wheel = .{
+            .position = at,
+            .delta = .{ .x = 0, .y = 0.25 * direction },
+        } });
+        _ = try t.settle(ctx, &screen);
+        distance += 0.25 * first.height * direction;
+        const now = try Screen.line(ctx, "file_line_3");
+        try testing.expectApproxEqAbs(distance, first.y - now.y, 1);
+    }
+
+    try t.push(.{ .wheel = .{ .position = at, .delta = .{ .x = 0, .y = 50 } } });
+    _ = try t.settle(ctx, &screen);
+    const last = try Screen.line(ctx, "file_line_19");
+    const end = last.y + last.height;
+    // One more step finds no more content.
+    try t.push(.{ .wheel = .{ .position = at, .delta = .{ .x = 0, .y = 1 } } });
+    _ = try t.settle(ctx, &screen);
+    const still = try Screen.line(ctx, "file_line_19");
+    try testing.expectEqual(end, still.y + still.height);
+    try testing.expect(files.body.top().px > 0);
 }
 
 test "files view: tree rows render file-type icons for zig and markdown files" {

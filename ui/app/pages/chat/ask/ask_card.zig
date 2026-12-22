@@ -1953,7 +1953,6 @@ fn wheel_scroll_box(
     const target = ctx.target_of(id) orelse return false;
     const events = ctx.frame_events();
     assert(events.len <= ctx.options.events_max);
-    const cell = ctx.metrics.unit == .cell;
     var moved = false;
     for (events) |*event| {
         if (event.handled) continue;
@@ -1962,13 +1961,11 @@ fn wheel_scroll_box(
                 if (ctx.match(event, target, src) != .yes) continue;
                 const down, _ = titan.scroll.wheel_axes(wheel);
                 if (!std.math.isFinite(down) or down == 0) continue;
-                if (down < 0 and offset.* <= 0) continue;
-                if (down > 0 and offset.* >= limit) continue;
-                const rows: f32 = @floatFromInt(titan.scroll.wheel_rows(remainder, down));
-                const next = offset.* + ctx.metrics.line * rows;
-                const clamped = std.math.clamp(if (cell) @round(next) else next, 0, limit);
-                if (clamped != next) remainder.* = 0;
-                offset.* = clamped;
+                if (!titan.scroll.wheel_offset(ctx.metrics, offset, remainder, down, limit)) {
+                    if (ctx.wheel_latched(id, wheel.position)) ctx.handle(event, src);
+                    continue;
+                }
+                ctx.latch_wheel(id, wheel.position);
                 ctx.handle(event, src);
                 moved = true;
             },

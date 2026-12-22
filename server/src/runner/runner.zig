@@ -24,6 +24,7 @@ const Runner = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const session = @import("../session/session.zig");
+const session_profile_module = @import("../session/profile.zig");
 const store = @import("../store/store.zig");
 const sqlite = @import("../store/sqlite.zig");
 const prices = @import("../spend/prices.zig");
@@ -4573,6 +4574,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"turn/start" => runner.turn_start(arena, message, caller),
         .@"turn/interrupt" => runner.turn_interrupt(arena, message, caller),
         .@"session/policy_log" => runner.policy_log(arena, message),
+        .@"x-ymir/session/profile" => runner.session_profile(arena, message),
         .@"command/exec" => runner.command_exec(arena, message, caller),
         .@"command/interrupt" => runner.command_interrupt(arena, message),
         .@"context/compact" => runner.context_compact(arena, message),
@@ -5683,6 +5685,20 @@ fn usage_price_refresh(
             .failure = report.secondary.failure,
         },
     });
+}
+
+/// `x-ymir/session/profile`: the timeline of the session and the runs under it.
+fn session_profile(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XSessionProfileParams, arena, message) orelse
+        return;
+    const profile = try session_profile_module.read(
+        arena,
+        runner.project_db,
+        runner.writer.db,
+        runner.root,
+        params.session,
+    );
+    try runner.reply(message.id, profile);
 }
 
 /// `session/policy_log`: the audit rows of the session, newest first.

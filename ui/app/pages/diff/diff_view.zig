@@ -224,7 +224,7 @@ pub const Action = union(enum) {
 
 pub const Launcher = enum { closed, center, right, subagent, session };
 pub const Surface = enum(u8) { diff, git, files, plan, pulls };
-pub const LauncherChoice = enum(u8) { diff, files, plan, terminal };
+pub const LauncherChoice = enum(u8) { diff, files, git, plan, pulls, terminal };
 pub const LauncherRequest = struct { choice: LauncherChoice, owner: Launcher, leaf: ?u32 = null };
 const TerminalTabs = @import("../terminal/TerminalTabs.zig");
 
@@ -584,14 +584,14 @@ pub const DiffView = struct {
         var prev_comment_focus = false;
         var prev_comment_len: u32 = 0;
         var prev_comment_bytes: [4096]u8 = undefined;
-        var prev_first: u32 = 0;
+        var prev_top: titan.scroll.Top = .{};
         var anchor_path_buf: [1024]u8 = undefined;
         var anchor_path_len: usize = 0;
         var anchor_row_off: ?u32 = null;
         var anchor_at_end = false;
 
         if (same_source) {
-            prev_first = view.body.first;
+            prev_top = view.body.top();
             if (view.picked_file) |pf| if (pf < view.count) {
                 const p = view.path(pf);
                 if (p.len <= picked_buf.len) {
@@ -728,7 +728,7 @@ pub const DiffView = struct {
         view.bar_file = null;
 
         if (same_source) {
-            view.body.first = prev_first;
+            view.body.set_top(prev_top, .{ .row = std.math.maxInt(u32) });
             if (picked_len > 0) {
                 view.picked_file = view.find_path(picked_buf[0..picked_len]);
             }
@@ -744,7 +744,7 @@ pub const DiffView = struct {
                         .row = remapped_row,
                         .at_end = anchor_at_end,
                     };
-                    if (prev_first > 0) view.reanchor_scroll = true;
+                    if (prev_top.row > 0) view.reanchor_scroll = true;
                 }
             }
             if (prev_selection) |saved_sel| {
@@ -1228,12 +1228,6 @@ pub fn draw(
     if (view.subagent.active) try draw_subagent_source_context(view, ctx, sizes, pane_width);
     if (try source_menu(view, ctx, options.turns)) view.wants_refresh = true;
     if (try base_menu(view, ctx)) view.wants_refresh = true;
-    if (view.request != null) {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, div().at(@src()).tag("diff_refreshing").w(.grow).px(.md).py(.xs)
-            .child(elements.text("Refreshing diff…").text_role(.small).text_color(.muted)));
-    }
     if (view.truncated) {
         var tree = elements.open(ctx);
         defer tree.close();
@@ -2417,8 +2411,8 @@ fn view_launcher(
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
-    const EntryAction = enum { diff, files, plan, terminal, image, btw };
-    const items_max = 6;
+    const EntryAction = enum { diff, files, git, plan, pulls, terminal, image, btw };
+    const items_max = @typeInfo(EntryAction).@"enum".field_names.len;
     comptime assert(items_max <= titan.Menu.ITEMS_MAX);
     var open = view.launcher == owner and view.launcher_leaf == leaf;
     if (open) view.launcher_button_id = row.id;
@@ -2426,11 +2420,29 @@ fn view_launcher(
     var actions: [items_max]EntryAction = undefined;
     var count: usize = 0;
     if (open) {
-        items[count] = .{ .label = "Diff", .tag = "view_diff", .icon = .file_diff };
+        items[count] = .{
+            .label = "Diff",
+            .shortcut = "D",
+            .tag = "view_diff",
+            .icon = .file_diff,
+        };
         actions[count] = .diff;
         count += 1;
-        items[count] = .{ .label = "Files", .tag = "view_files", .icon = .folder };
+        items[count] = .{
+            .label = "Files",
+            .shortcut = "F",
+            .tag = "view_files",
+            .icon = .folder,
+        };
         actions[count] = .files;
+        count += 1;
+        items[count] = .{
+            .label = "Git",
+            .shortcut = "G",
+            .tag = "view_git",
+            .icon = .git_branch,
+        };
+        actions[count] = .git;
         count += 1;
         items[count] = .{
             .label = "Plan",
@@ -2440,6 +2452,16 @@ fn view_launcher(
         };
         actions[count] = .plan;
         count += 1;
+        if (if (app) |current| current.pulls.project else false) {
+            items[count] = .{
+                .label = "Pull requests",
+                .shortcut = "L",
+                .tag = "view_pulls",
+                .icon = .git_pull_request,
+            };
+            actions[count] = .pulls;
+            count += 1;
+        }
         if (terminals) |tabs| {
             if (ctx.metrics.unit == .pixel and tabs.available) {
                 items[count] = .{
@@ -2497,6 +2519,14 @@ fn view_launcher(
             .plan => {
                 if (terminals) |tabs| tabs.selected = null;
                 launch(view, ctx, owner, leaf, .plan);
+            },
+            .git => {
+                if (terminals) |tabs| tabs.selected = null;
+                launch(view, ctx, owner, leaf, .git);
+            },
+            .pulls => {
+                if (terminals) |tabs| tabs.selected = null;
+                launch(view, ctx, owner, leaf, .pulls);
             },
             .terminal => launch(view, ctx, owner, leaf, .terminal),
             .image => {},
@@ -3388,6 +3418,38 @@ fn visual_offset_of(
     return offset;
 }
 
+/// The rows of the list for a scroll by pixels: a header for each file, then its lines.
+const VisualRows = struct {
+    view: *DiffView,
+    g: body_file.Geometry,
+    list_width: f32,
+    left_w: f32,
+    header: f32,
+    pixel: bool,
+
+    fn height_of(context: *const anyopaque, _: *const Context, row: u32) f32 {
+        const rows: *const VisualRows = @ptrCast(@alignCast(context));
+        const view = rows.view;
+        var left = row;
+        for (view.files[0..view.count], 0..) |file, i| {
+            if (view.hide_tests and file.is_test) continue;
+            if (left == 0) return rows.header;
+            left -= 1;
+            if (!file.open) continue;
+            const lines = section_layout(
+                view,
+                @intCast(i),
+                rows.g,
+                rows.list_width,
+                rows.left_w,
+                rows.pixel,
+            ).visual_total;
+            if (left < lines) return rows.g.pitch + view.body.comment_height(row);
+            left -= lines;
+        }
+        return rows.g.pitch;
+    }
+};
 fn draw_split_pair(
     view: *DiffView,
     ctx: *Context,
@@ -3411,6 +3473,7 @@ fn draw_split_pair(
         const kind = view.rows.row(pair.left).kind;
         if (kind == .gap or kind == .note) {
             return body.draw_line(&view.rows, ctx, g, file_index, pair.left, y, .{
+                .list_width = left_w + divider_w + right_w,
                 .marks = view.find.marks(pair.left),
                 .shift = shift,
                 .wrap_cols = full_cols,
@@ -3577,6 +3640,9 @@ fn draw_files(
     var left = rows_end;
     var total: u32 = 0;
     var tail: u32 = 0;
+    // The room above the last whole rows, and the height of the row that it cuts.
+    var spare: f32 = 0;
+    var cut_row: f32 = 0;
     for (0..view.count) |back| {
         const i: u32 = @intCast(view.count - 1 - back);
         if (view.hide_tests and view.files[i].is_test) continue;
@@ -3591,6 +3657,8 @@ fn draw_files(
         tail += used;
         left -= @as(f32, @floatFromInt(used)) * g.pitch;
         if (used < n or left < sizes.row) {
+            spare = left;
+            cut_row = if (used < n) g.pitch else sizes.row;
             left = 0;
         } else {
             tail += 1;
@@ -3603,7 +3671,26 @@ fn draw_files(
         view.has_vbar = needs_vbar;
         ctx.redo_frame(@src());
     }
-    body.first = @min(body.first, max_first);
+    // The end of the list: in pixels its last row ends at the bottom of the view, so the first
+    // row can be cut.
+    const end: titan.scroll.Top = if (pixel and max_first > 0 and spare > 0)
+        .{ .row = total - tail - 1, .px = cut_row - spare }
+    else
+        .{ .row = max_first };
+    const visual_rows: VisualRows = .{
+        .view = view,
+        .g = g,
+        .list_width = list_width,
+        .left_w = left_w,
+        .header = sizes.row,
+        .pixel = pixel,
+    };
+    const heights: titan.scroll.RowHeights = .{
+        .context = &visual_rows,
+        .height_of = VisualRows.height_of,
+    };
+    const end_rows = heights.rows(ctx, end);
+    body.set_top(body.top(), end);
     const visible_box: ?titan.metrics.Rect = if (list_target) |target|
         target.clip orelse target.box
     else
@@ -3616,16 +3703,17 @@ fn draw_files(
     } else null;
     if (pixel and max_first > 0) if (visible_box) |visible| {
         var vbar: titan.scroll.VerticalBar = .{
-            .offset = @floatFromInt(body.first),
-            .view_height = @floatFromInt(total - max_first),
+            .offset = heights.rows(ctx, body.top()),
+            .view_height = @as(f32, @floatFromInt(total)) - end_rows,
             .content_height = @floatFromInt(total),
         };
         if (titan.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, visible, &vbar)) {
-            body.first = @intFromFloat(@round(vbar.offset));
+            body.set_top(heights.at_rows(ctx, vbar.offset), end);
         }
     };
     try body.draw_selection(ctx, if (content) |c| c.id else list, g);
     body.input(ctx, list, &view.rows, g, hit_box);
+    body.apply_wheel(ctx, heights, end);
     if (body.sideways_file) |file| {
         if (!view.wrap and list_target != null) {
             var bar = file_bar(view, file, g, left_w);
@@ -3659,9 +3747,10 @@ fn draw_files(
         if (view.jump == null and body.first > 0) {
             if (view.scroll_anchor) |anchor| {
                 if (anchor.at_end) {
-                    body.first = std.math.maxInt(u32);
+                    body.set_top(end, end);
                 } else if (anchor.file < view.count) {
-                    body.first = visual_offset_of(
+                    const px = body.top().px;
+                    const first = visual_offset_of(
                         view,
                         .{ .file = anchor.file, .row = anchor.row },
                         g,
@@ -3669,6 +3758,7 @@ fn draw_files(
                         left_w,
                         pixel,
                     );
+                    body.set_top(heights.moved(ctx, .{ .row = first, .px = px }, 0, end), end);
                 }
             }
         }
@@ -3681,14 +3771,24 @@ fn draw_files(
             else
                 flat;
             const above: u32 = @intFromFloat(@max(0, @floor(height / (3 * g.pitch))));
-            body.first = index -| above;
+            body.set_top(.{ .row = index -| above }, end);
             view.jump = null;
         } else ctx.refresh(@src());
     }
-    body.first = @min(body.first, max_first);
-    const at_end = max_first > 0 and body.first >= max_first;
+    body.set_top(body.top(), end);
+    const at_end = max_first > 0 and body.first == end.row and body.top().px >= end.px;
     var skip = body.first;
-    var y: f32 = 0;
+    // The index of the next drawn row in the list.
+    var visual = body.first;
+    // Part of the first row can be above the view, and part of the last row below it.
+    var y: f32 = -titan.scroll.snap_pixel(body.top().px, ctx.metrics.density);
+    const cut = pixel and (max_first > 0 or body.comment_open);
+    const rows_box: ?elements.Tree = if (cut) rows: {
+        var rows_tree = elements.open(ctx);
+        break :rows try rows_tree.begin_free(ctx, div().at(@src()).flex_col()
+            .w(.{ .percent = 1 }).h(.{ .fixed = @max(0, rows_end) }).overflow_y_hidden()
+            .child_offset(0, y));
+    } else null;
     var open_file: ?FileIndex = null;
     var anchor_set = false;
     for (view.files[0..view.count], 0..) |*file, file_index| {
@@ -3697,7 +3797,7 @@ fn draw_files(
         if (skip > 0) {
             skip -= 1;
         } else {
-            if (y + sizes.row > rows_end) break;
+            if (if (pixel) y >= rows_end else y + sizes.row > rows_end) break;
             if (!anchor_set) {
                 view.scroll_anchor = .{ .file = index, .row = null, .at_end = at_end };
                 anchor_set = true;
@@ -3713,6 +3813,7 @@ fn draw_files(
             }
             body.add_skip_band(y, sizes.row);
             y += sizes.row;
+            visual += 1;
         }
         if (!file.open) continue;
         const metrics = section_layout(view, index, g, list_width, left_w, pixel);
@@ -3746,7 +3847,10 @@ fn draw_files(
             0;
         for (unit..metrics.unit_count) |u_idx| {
             const u: u32 = @intCast(u_idx);
-            const max_vis: u32 = @intFromFloat(@floor(@max(0, rows_end - y) / g.pitch));
+            const lines_left = @max(0, rows_end - y) / g.pitch;
+            const max_vis: u32 = @intFromFloat(
+                if (pixel) @ceil(lines_left) else @floor(lines_left),
+            );
             if (max_vis == 0) break;
             const unit_visual: u32 = if (view.wrap and u + 1 < metrics.cum.len)
                 metrics.cum[u + 1] - metrics.cum[u]
@@ -3754,6 +3858,7 @@ fn draw_files(
                 1;
             const avail = unit_visual -| sub_skip;
             const drawn_vis = @min(@max(1, avail), max_vis);
+            const unit_y = y;
             if (!view.split) {
                 const row: u32 = section.first + u;
                 if (!anchor_set) {
@@ -3762,6 +3867,7 @@ fn draw_files(
                 }
                 const marks = view.find.marks(row);
                 y += try body.draw_line(&view.rows, ctx, g, index, row, y, .{
+                    .list_width = list_width,
                     .marks = marks,
                     .shift = if (view.wrap) 0 else file.scroll_x,
                     .wrap_cols = full_cols,
@@ -3799,9 +3905,14 @@ fn draw_files(
                     if (view.wrap) 0 else file.scroll_x,
                 );
             }
+            const box_height = y - unit_y - @as(f32, @floatFromInt(drawn_vis)) * g.pitch;
+            visual += drawn_vis;
+            body.note_comment(visual - 1, box_height);
             sub_skip = 0;
         }
     }
+    if (rows_box) |rows| rows.end(ctx);
+    if (pixel) body.cut_hits(rows_end);
     try body.draw_hover_plus(ctx, list, g);
     if (content) |c| c.end(ctx);
     if (vbar_gutter > 0) {
@@ -3816,8 +3927,8 @@ fn draw_files(
     }
     if (pixel and max_first > 0) if (visible_box) |visible| {
         try titan.scroll.VerticalBar.draw(ctx, vbar_id, "diff_vbar", visible, .{
-            .offset = @floatFromInt(body.first),
-            .view_height = @floatFromInt(total - max_first),
+            .offset = heights.rows(ctx, body.top()),
+            .view_height = @as(f32, @floatFromInt(total)) - end_rows,
             .content_height = @floatFromInt(total),
         });
     };

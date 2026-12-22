@@ -2358,6 +2358,24 @@ fn step_fence(text: []const u8, at: u32, fence: *u8, fence_width: *u32) ?u32 {
     return end;
 }
 
+/// The bytes that can open a fence, a chip or a mention. The scan steps over all others, so a
+/// long draft costs one table read per byte.
+fn chip_start_bytes(triggers: *const state.TriggerTable) [256]bool {
+    var starts: [256]bool = @splat(false);
+    starts['`'] = true;
+    starts['~'] = true;
+    starts[WORKFLOW_CHIP_PREFIX[0]] = true;
+    starts[SUBAGENT_REF_PREFIX[0]] = true;
+    for (triggers) |row| {
+        if (row.action != .files) continue;
+        var buffer: [4]u8 = undefined;
+        // `code_point_at` reads a byte that is not UTF-8 as U+FFFD: keep every byte then.
+        if (row.symbol == 0xfffd) return @splat(true);
+        _ = std.unicode.utf8Encode(row.symbol, &buffer) catch continue;
+        starts[buffer[0]] = true;
+    }
+    return starts;
+}
 /// Scans `text` once linearly and fills `out` with all candidate inline visual chips
 /// (sorted by start offset, non-overlapping). `active_popup_start` and `caret` filter at query
 /// time without invalidating the cached spans.
@@ -2370,6 +2388,7 @@ pub fn scan_inline_chips(
 ) Allocator.Error!void {
     out.clearRetainingCapacity();
     const len: u32 = @intCast(text.len);
+    const starts = chip_start_bytes(triggers);
     var fence: u8 = 0;
     var fence_width: u32 = 0;
     var at: u32 = 0;
@@ -2423,6 +2442,7 @@ pub fn scan_inline_chips(
             }
         }
         at = text_edit.next_boundary(text, at);
+        while (at < len and !starts[text[at]]) at += 1;
     }
 }
 

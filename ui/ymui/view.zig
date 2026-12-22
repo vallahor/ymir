@@ -278,7 +278,7 @@ fn shift_span(span: Span, from: u32, to: u32) Span {
 }
 fn shift_data(data: cmd.UserData, from: u32, to: u32) cmd.UserData {
     var out = data;
-    inline for (.{ "contents", "label", "link", "tag" }) |field| {
+    inline for (.{ "contents", "label", "link", "marks", "tag" }) |field| {
         @field(out, field) = shift_span(@field(data, field), from, to);
     }
     return out;
@@ -393,7 +393,7 @@ fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool
     out.hits_len = 0;
     for (ctx.data.items[first.data..n.data], 0..) |data, i| {
         // A supplied span into another part of the frame is not replayable.
-        for ([_]Span{ data.contents, data.label, data.link, data.tag }) |span| {
+        for ([_]Span{ data.contents, data.label, data.link, data.marks, data.tag }) |span| {
             if (span.len > 0 and (span.start < first.text or span.start + span.len > n.text))
                 return false;
         }

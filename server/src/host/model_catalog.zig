@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const host = @import("host.zig");
 const methods = @import("../wire/methods.zig");
 const runner = @import("../runner/process.zig");
+const skills = @import("../runner/skills.zig");
 const codec = @import("../wire/codec.zig");
 const protocol = @import("../wire/protocol.zig");
 
@@ -36,6 +37,8 @@ pub const Job = struct {
     io: std.Io,
     project: u32,
     options: runner.ProjectModels,
+    /// Where the user's own skills are.
+    home: []const u8,
     result: ?[]const u8 = null,
     needs_refresh: bool = false,
     /// More clients of the same project; touched on the loop only. Owned by the host's gpa.
@@ -86,6 +89,7 @@ pub fn submit(h: *host.Host, ref: host.Ref, id: []const u8, project: u32) Admit 
             .clock = h.config.clock,
             .env = h.config.subagent_env,
         },
+        .home = h.config.home,
     };
     h.pool.submit(.{
         .run = read,
@@ -163,7 +167,13 @@ fn read(context: *anyopaque) void {
     const arena = job.arena.allocator();
     const res = runner.project_models_checked(arena, job.io, job.options) catch return;
     var out: std.Io.Writer.Allocating = .init(arena);
-    codec.encode(&out.writer, protocol.ModelListResult{ .models = res.models }) catch return;
+    // Too many skills: the models still go out.
+    const listed: []const protocol.SkillInfo =
+        skills.list(arena, job.io, job.options.root, job.home) catch &.{};
+    codec.encode(&out.writer, protocol.ModelListResult{
+        .models = res.models,
+        .skills = listed,
+    }) catch return;
     job.result = out.written();
     job.needs_refresh = res.refresh_due;
 }

@@ -146,6 +146,9 @@ pub const LabelOptions = struct {
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
     link: []const u8 = "",
+    /// Bands painted under the text. They never divide it: the glyphs and the box are the same
+    /// with and without marks.
+    marks: []const command.TextMark = &.{},
 };
 
 pub fn sizing_axis(sizing: Sizing) layout_types.SizingAxis {
@@ -415,6 +418,10 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .rotation = options.rotation,
         .file_icon = options.file_icon,
         .link = link,
+        .marks = if (options.marks.len > 0)
+            try ctx.add_text(std.mem.sliceAsBytes(options.marks))
+        else
+            no_link,
         .tag = tag,
     });
     return id;

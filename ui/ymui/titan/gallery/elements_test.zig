@@ -1937,6 +1937,7 @@ test "elements: nested overflow_y_scroll chains wheel at top and bottom boundari
     // Wheel DOWN over inner scrolls inner only; outer_top stays fixed.
     const inner_pt2 = ctx.box_of(ctx.find_tag("inner_scroll").?).?.center();
     const inner_r0_before = ctx.box_of(ctx.find_tag("inner_r0").?).?.y;
+    t.clock_ms += 300; // A pause ends the wheel gesture.
     try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
     _ = try t.settle(ctx, root);
     try expect(ctx.box_of(ctx.find_tag("inner_r0").?).?.y < inner_r0_before);
@@ -1949,6 +1950,7 @@ test "elements: nested overflow_y_scroll chains wheel at top and bottom boundari
     const inner_r0_bottom = ctx.box_of(ctx.find_tag("inner_r0").?).?.y;
     try expect(inner_r0_bottom < inner_r0_y0);
 
+    t.clock_ms += 300; // A pause ends the wheel gesture.
     try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
     _ = try t.settle(ctx, root);
     try expect(ctx.box_of(ctx.find_tag("outer_top").?).?.y < top_y2);

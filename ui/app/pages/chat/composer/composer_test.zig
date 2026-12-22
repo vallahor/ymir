@@ -702,7 +702,8 @@ test "file preview: a chat chip reveals the requested line without a tree listin
     var writer: std.Io.Writer = .fixed(&content);
     try writer.writeAll("first row\n");
     for (0..38) |_| try writer.writeAll("interior row\n");
-    try writer.writeAll("requested row\nlast row\n");
+    try writer.writeAll("requested row\n");
+    for (0..30) |_| try writer.writeAll("later row\n");
     const source = writer.buffered();
     try app.files.receive_source(gpa, source, source.len, &.{});
     try screen.settle();

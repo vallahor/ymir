@@ -60,6 +60,10 @@ pub const SkillsMenu = struct {
     /// The lit row: a loaded skill, then "Available skills", then "Manage skills…".
     cursor: u32 = 0,
     sub_shown: bool = false,
+    /// `open` ran and no frame or key has seen the list yet.
+    opened: bool = false,
+    /// `open` showed the submenu, so the keys still move in the main list.
+    peek: bool = false,
     /// The lit row of the submenu.
     sub_cursor: u32 = 0,
     /// The server serves `skills/set`: a loaded skill gets a "Remove" button. It outlives
@@ -80,9 +84,17 @@ pub const SkillsMenu = struct {
     /// The pointer's x of the last frame: a pointer on its way to the card keeps it.
     pointer_x: f32 = 0,
 
-    /// Opens the popover with its first row lit.
+    /// Opens the popover with its first row lit; with no loaded skill, the available ones show.
     pub fn open(menu: *SkillsMenu) void {
-        menu.* = .{ .shown = true, .removable = menu.removable };
+        menu.* = .{ .shown = true, .removable = menu.removable, .opened = true };
+    }
+
+    /// The first look at the list after `open`.
+    fn land(menu: *SkillsMenu, palette: *const Palette) void {
+        if (!menu.opened) return;
+        menu.opened = false;
+        menu.peek = skill_count(palette, true) == 0;
+        menu.sub_shown = menu.peek;
     }
 
     pub fn close(menu: *SkillsMenu) void {
@@ -111,8 +123,9 @@ pub const SkillsMenu = struct {
     fn press(menu: *SkillsMenu, menu_key: MenuKey, palette: *const Palette) ?Choice {
         const loaded = skill_count(palette, true);
         const available = skill_count(palette, false);
+        menu.land(palette);
         if (available == 0) menu.sub_shown = false;
-        if (menu.sub_shown) {
+        if (menu.sub_shown and !menu.peek) {
             menu.sub_cursor = @min(menu.sub_cursor, available - 1);
             switch (menu_key) {
                 .up, .down => menu.sub_cursor = palette_file.step_cursor(
@@ -147,12 +160,17 @@ pub const SkillsMenu = struct {
                 } else if (menu.cursor == loaded) {
                     if (available > 0) {
                         menu.sub_shown = true;
+                        menu.peek = false;
                         menu.sub_cursor = 0;
                     }
                 } else if (menu_key == .enter) {
                     return .manage;
                 }
             },
+        }
+        if (menu.peek and menu.cursor != loaded) {
+            menu.peek = false;
+            menu.sub_shown = false;
         }
         return null;
     }
@@ -372,6 +390,7 @@ pub const SkillsMenu = struct {
         const loaded = skill_count(palette, true);
         const available = skill_count(palette, false);
         menu.cursor = @min(menu.cursor, loaded + 1);
+        menu.land(palette);
         if (available == 0) menu.sub_shown = false;
         if (available > 0) menu.sub_cursor = @min(menu.sub_cursor, available - 1);
         var tree = elements.open(ctx);
@@ -408,6 +427,7 @@ pub const SkillsMenu = struct {
             .disabled = available == 0,
         })) {
             menu.sub_shown = !menu.sub_shown;
+            menu.peek = false;
             menu.sub_cursor = 0;
             menu.cursor = loaded;
             ctx.refresh(@src());
@@ -792,6 +812,24 @@ test "skills menu: Enter on a loaded skill, End and Enter manage, Escape closes 
     try testing.expect(menu.shown);
     _ = menu.press(.escape, &palette);
     try testing.expect(!menu.shown);
+}
+
+test "skills menu: with no loaded skill it opens on the available ones" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    try palette.fill(gpa, .{ .skills = &.{.{ .name = "pdf" }} }, .{}, &.{});
+    var menu: SkillsMenu = .{};
+    menu.open();
+    try testing.expectEqual(null, menu.press(.home, &palette));
+    try testing.expect(menu.sub_shown);
+    // The keys still start in the main list.
+    try testing.expectEqual(null, menu.press(.enter, &palette));
+    const picked = menu.press(.enter, &palette).?;
+    try testing.expectEqualStrings(
+        "pdf",
+        skill_name(palette.text(palette.entries.items[picked.insert].name)),
+    );
 }
 
 /// Counts down a grace deadline while the caller's condition holds: returns true once elapsed

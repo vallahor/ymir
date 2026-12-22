@@ -550,8 +550,9 @@ pub const Side = struct {
     foot_width: f32 = 0,
     /// The clock of the ages, in seconds since 1970; 0: no ages.
     now_s: i64 = 0,
-    /// The first line in view, and the scroll state of the wheel.
+    /// The first line in view, its pixels above the list, and the scroll state of the wheel.
     first: u32 = 0,
+    first_px: f32 = 0,
     wheel_remainder: f32 = 0,
     next_bytes: [CURSOR_BYTES_MAX]u8 = undefined,
     next_len: u16 = 0,
@@ -2947,6 +2948,7 @@ fn draw_view_controls(
             app.ui_state.settings.side_active_only = false;
             app.side.view_controls_open = true;
             app.side.first = 0;
+            app.side.first_px = 0;
             ctx.refresh(@src());
         }
         const active = app.side.filter == choice and !(choice == .all and app.side.active_only);
@@ -2982,6 +2984,7 @@ fn draw_view_controls(
             app.side.sort = choice;
             app.ui_state.settings.side_sort = choice;
             app.side.first = 0;
+            app.side.first_px = 0;
             ctx.refresh(@src());
         }
         const active = app.side.sort == choice;
@@ -3020,6 +3023,7 @@ fn draw_view_controls(
             app.ui_state.settings.side_sort = .updated;
         }
         app.side.first = 0;
+        app.side.first_px = 0;
         ctx.refresh(@src());
     }
     var close_chip = div().with_id(close_id).tag("side_view_controls_close").semantic(.button)
@@ -3102,6 +3106,7 @@ fn search_build(
             app.ui_state.settings.side_active_only = app.side.active_only;
         }
         app.side.first = 0;
+        app.side.first_px = 0;
         ctx.refresh(@src());
     }
     const open_look: kit.IconButton.Options = .{
@@ -3234,14 +3239,48 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     return if (item.card_last and !head) gapped + sizes.card_pad else gapped;
 }
 
-/// The first line in view: the wheel over the list moves it, and the cursor's row stays in
-/// view until the wheel moves the list.
-fn scroll_first(app: *App, ctx: *Context, sizes: Sizes, id: titan.Id, height: f32) i64 {
+/// The lines of the list for a scroll by pixels.
+const SideRows = struct {
+    items: []const Item,
+    sizes: Sizes,
+
+    fn height_of(context: *const anyopaque, _: *const Context, row: u32) f32 {
+        const rows: *const SideRows = @ptrCast(@alignCast(context));
+        return line_height(rows.sizes, rows.items[row]);
+    }
+};
+
+/// The part of a line inside the list, in the line's coordinates. A line that is whole has no
+/// bottom limit, so that a scroll does not change its cached drawing.
+const RowClip = extern struct {
+    top: f32,
+    bottom: f32,
+
+    fn of(y: f32, height: f32, list_height: f32) RowClip {
+        const below = list_height - y;
+        return .{ .top = @max(0, -y), .bottom = if (below >= height) CLIP_NONE else below };
+    }
+
+    const CLIP_NONE = std.math.floatMax(f32);
+};
+
+/// The first line in view and its pixels above the list: the wheel over the list moves it (by
+/// pixels in a window, by lines in a terminal), and the cursor's row stays in view until the
+/// wheel moves the list.
+fn scroll_first(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    id: titan.Id,
+    height: f32,
+) titan.scroll.Top {
     const side = &app.side;
     const items = side.lines();
-    var first: i64 = side.first;
+    const pixels = ctx.metrics.unit == .pixel;
     if (side.revealed != app.selected) side.wheeled = false;
     side.revealed = app.selected;
+    var lines: i64 = 0;
+    var delta: f32 = 0;
     if (ctx.target_of(id)) |target| {
         for (ctx.frame_events()) |*event| {
             const wheel = switch (event.data) {
@@ -3251,13 +3290,19 @@ fn scroll_first(app: *App, ctx: *Context, sizes: Sizes, id: titan.Id, height: f3
             if (ctx.match(event, target, @src()) != .yes) continue;
             ctx.handle(event, @src());
             const down, _ = titan.scroll.wheel_axes(wheel);
-            if (down == 0) continue;
-            first += titan.scroll.wheel_rows(&side.wheel_remainder, down);
+            if (down == 0 or !std.math.isFinite(down)) continue;
+            if (pixels) {
+                const limit = titan.scroll.WHEEL_ROWS_MAX;
+                delta += std.math.clamp(down, -limit, limit) * ctx.metrics.line;
+            } else {
+                lines += titan.scroll.wheel_rows(&side.wheel_remainder, down);
+            }
             side.wheeled = true;
         }
     }
-    // The last first line: the lines from it on fill the list.
-    var last: usize = items.len;
+    // The end of the list: the lines from it on fill the list. In pixels the last line ends at
+    // the bottom of the list, so the first line can be cut.
+    var last: u32 = @intCast(items.len);
     var below: f32 = 0;
     while (last > 0) {
         const added = below + line_height(sizes, items[last - 1]);
@@ -3265,48 +3310,76 @@ fn scroll_first(app: *App, ctx: *Context, sizes: Sizes, id: titan.Id, height: f3
         below = added;
         last -= 1;
     }
-    first = std.math.clamp(first, 0, @as(i64, @intCast(last)));
-    if (side.wheeled) return first;
+    var end: titan.scroll.Top = .{ .row = last };
+    if (pixels and last > 0 and last < items.len and height > below) {
+        end = .{ .row = last - 1, .px = line_height(sizes, items[last - 1]) - (height - below) };
+    }
+    const rows: SideRows = .{ .items = items, .sizes = sizes };
+    const heights: titan.scroll.RowHeights = .{
+        .context = &rows,
+        .height_of = SideRows.height_of,
+    };
+    const from: titan.scroll.Top = if (side.first > end.row)
+        end
+    else
+        .{
+            .row = @intCast(std.math.clamp(@as(i64, side.first) + lines, 0, end.row)),
+            .px = if (pixels) side.first_px else 0,
+        };
+    const top = heights.moved(ctx, from, delta, end);
+    if (side.wheeled) return top;
     for (items, 0..) |item, at| {
         const index = switch (item.line) {
             .session => |session| session.index,
             else => continue,
         };
         if (index != app.selected) continue;
-        if (at < first) first = @intCast(at);
-        var above: f32 = 0;
-        for (items[@intCast(first) .. at + 1]) |each| above += line_height(sizes, each);
-        var moved: usize = @intCast(first);
-        while (above > height and moved < at) {
-            above -= line_height(sizes, items[moved]);
-            moved += 1;
+        if (at <= top.row) return heights.moved(ctx, .{ .row = @intCast(at) }, 0, end);
+        var above: f32 = -top.px;
+        for (items[top.row .. at + 1]) |each| above += line_height(sizes, each);
+        if (above <= height) return top;
+        var row = top.row;
+        above += top.px;
+        while (above > height and row < at) {
+            above -= line_height(sizes, items[row]);
+            row += 1;
         }
-        first = @intCast(moved);
-        break;
+        return heights.moved(ctx, .{ .row = row }, 0, end);
     }
-    return first;
+    return top;
 }
 
 fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
     const id = try ctx.make_id(@src(), .none);
-    const first: u32 = @intCast(scroll_first(app, ctx, sizes, id, frame.height));
+    const top = scroll_first(app, ctx, sizes, id, frame.height);
+    const first = top.row;
     app.side.first = first;
-    const list = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag("sessions")
-        .flex_col().w(.grow).h(.{ .fixed = frame.height }).overflow_hidden());
+    app.side.first_px = top.px;
     const pixels = ctx.metrics.unit == .pixel;
-    var y: f32 = 0;
-    var card: ?elements.Tree = null;
     const items = app.side.lines();
+    // A card that starts above the list or ends below it has its round corners out of view.
+    const card_lead: f32 = if (pixels and app.side.wheeled and first > 0 and first < items.len and
+        items[first].card and items[first - 1].card and !items[first - 1].card_last)
+        sizes.row
+    else
+        0;
+    var y: f32 = -titan.scroll.snap_pixel(top.px, ctx.metrics.density);
+    const list = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag("sessions")
+        .flex_col().w(.grow).h(.{ .fixed = frame.height }).overflow_hidden()
+        .child_offset(0, y - card_lead));
+    var card: ?elements.Tree = null;
     for (items[first..], first..) |item, at| {
         if (y >= frame.height) break;
-        const clip_bottom = frame.height - y;
-        y += line_height(sizes, item);
+        const height = line_height(sizes, item);
+        const clip: RowClip = .of(y, height, frame.height);
+        y += height;
         if (item.card and card == null) {
             card = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_col()
                 .w(.{ .percent = 1 }).px(if (pixels) .sm else .none).bg(side_card_color(ctx))
                 .rounded(if (pixels) .card else .round));
+            if (at == first and card_lead > 0) try kit.Gap.put_h(ctx, @src(), card_lead);
         }
-        try draw_line(app, ctx, sizes, item, frame, at, clip_bottom);
+        try draw_line(app, ctx, sizes, item, frame, at, clip);
         if (card != null and item.card_last) {
             if (item.line != .project and item.line != .loose) {
                 try kit.Gap.put_h(ctx, @src(), sizes.card_pad);
@@ -3315,7 +3388,10 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
             card = null;
         }
     }
-    if (card) |open_card| open_card.end(ctx);
+    if (card) |open_card| {
+        if (pixels) try kit.Gap.put_h(ctx, @src(), sizes.row);
+        open_card.end(ctx);
+    }
     list.end(ctx);
 }
 
@@ -3327,7 +3403,7 @@ fn draw_line(
     item: Item,
     frame: Frame,
     at: usize,
-    clip_bottom: f32,
+    clip: RowClip,
 ) Error!void {
     // The row gap under a row with a fill; a tree row's lines run on through it.
     const gap = if (item.gap_after) sizes.row_gap else 0;
@@ -3345,7 +3421,7 @@ fn draw_line(
             session,
             item.card,
             frame,
-            clip_bottom,
+            clip,
             gap,
         ),
         .child => |child| try draw_child(
@@ -3355,10 +3431,10 @@ fn draw_line(
             frame.width,
             child,
             item.card,
-            clip_bottom,
+            clip,
             gap,
         ),
-        .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card, clip_bottom, gap),
+        .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card, clip, gap),
         .rest => |rest| try draw_rest(app, ctx, sizes, rest, item.card, at, frame),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
@@ -3734,7 +3810,7 @@ fn draw_session(
     session: SessionLine,
     card: bool,
     frame: Frame,
-    clip_bottom: f32,
+    clip: RowClip,
     row_gap: f32,
 ) Error!void {
     const index = session.index;
@@ -3810,7 +3886,7 @@ fn draw_session(
         hasher.update(std.mem.asBytes(&card));
         hasher.update(std.mem.asBytes(&ungrouped));
         hasher.update(std.mem.asBytes(&frame.width));
-        hasher.update(std.mem.asBytes(&clip_bottom));
+        hasher.update(std.mem.asBytes(&clip));
         hasher.update(std.mem.asBytes(&row_gap));
         hasher.update(std.mem.asBytes(&sizes));
         const cache_id = try ctx.make_id(@src(), .{ .text = session_id });
@@ -3821,10 +3897,10 @@ fn draw_session(
                 .avail_width = .{ .definite = frame.width },
                 .avail_height = .max_content,
             },
-        }, draw_session_body, .{ app, sizes, session, card, frame, clip_bottom, row_gap });
+        }, draw_session_body, .{ app, sizes, session, card, frame, clip, row_gap });
         return;
     }
-    try draw_session_body(ctx, app, sizes, session, card, frame, clip_bottom, row_gap);
+    try draw_session_body(ctx, app, sizes, session, card, frame, clip, row_gap);
 }
 
 fn draw_session_body(
@@ -3834,7 +3910,7 @@ fn draw_session_body(
     session: SessionLine,
     card: bool,
     frame: Frame,
-    clip_bottom: f32,
+    clip: RowClip,
     row_gap: f32,
 ) Error!void {
     const index = session.index;
@@ -3959,7 +4035,7 @@ fn draw_session_body(
             .y = bottom,
             .width = sizes.tree_line,
             .height = look.height + row_gap - bottom,
-        }, @min(look.height + row_gap, clip_bottom));
+        }, .{ .top = clip.top, .bottom = @min(look.height + row_gap, clip.bottom) });
     }
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
     try row.lower(ctx, kit.Gap.w(left));
@@ -4433,11 +4509,11 @@ fn ink_half(icon: Icon, pixels: f32) titan.metrics.Point {
 }
 
 /// One tree line in the open row's coordinates, in `.faint` (the arrow it replaces had it),
-/// clipped vertically to `0..clip_bottom` so attached segments stay inside the `sessions`
-/// viewport and never bleed over the footer or sidebar bottom edge.
-fn tree_segment(ctx: *Context, number: u32, rect: Rect, clip_bottom: f32) Error!void {
-    const top = @max(rect.y, 0);
-    const bottom = @min(rect.y + rect.height, clip_bottom);
+/// clipped vertically to `clip` so attached segments stay inside the `sessions`
+/// viewport and never bleed over the header, the footer or the sidebar bottom edge.
+fn tree_segment(ctx: *Context, number: u32, rect: Rect, clip: RowClip) Error!void {
+    const top = @max(rect.y, clip.top);
+    const bottom = @min(rect.y + rect.height, clip.bottom);
     const height = bottom - top;
     if (rect.width <= 0 or height <= 0) return;
     var tree = elements.open(ctx);
@@ -4472,14 +4548,14 @@ fn draw_tree_lines(
     sizes: Sizes,
     card: bool,
     height: f32,
-    clip_bottom: f32,
+    clip: RowClip,
     level: u3,
     lines: TreeLines,
     icon: TreeIcon,
 ) Error!void {
     if (sizes.tree_line <= 0) return;
-    const limit = @min(height, clip_bottom);
-    if (limit <= 0) return;
+    const limit: RowClip = .{ .top = clip.top, .bottom = @min(height, clip.bottom) };
+    if (limit.bottom <= 0) return;
     const width = sizes.tree_line;
     const half = width / 2;
     const trunk = tree_trunk_x(sizes, card);
@@ -4585,7 +4661,7 @@ fn draw_child(
     row_width: f32,
     child: Child,
     card: bool,
-    clip_bottom: f32,
+    clip: RowClip,
     gap: f32,
 ) Error!void {
     const current = app.is_current(child.owner);
@@ -4832,10 +4908,10 @@ fn draw_child(
     const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
     try line.lower(ctx, kit.Gap.w(sizes.subagent_title_left));
     // SideRow.label's clip box, opened here so the title's own id takes the icon's ink.
-    var clip = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+    var cut = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
         .overflow_x_hidden());
-    const title_id = try clip.lower_id(ctx, kit.SideRow.meta(shown_title, ink).text_role(.small));
-    clip.end(ctx);
+    const title_id = try cut.lower_id(ctx, kit.SideRow.meta(shown_title, ink).text_role(.small));
+    cut.end(ctx);
     ctx.align_icon_to_capital(arrow, title_id);
     if (show_child_chip) {
         var ctag_buf: [TAG_BYTES_MAX]u8 = undefined;
@@ -4912,7 +4988,7 @@ fn draw_child(
         sizes,
         card,
         look.height + gap,
-        clip_bottom,
+        clip,
         level,
         child.tree,
         snap_ink(.{
@@ -4947,7 +5023,7 @@ fn draw_btw(
     sizes: Sizes,
     btw: SideChild,
     card: bool,
-    clip_bottom: f32,
+    clip: RowClip,
     gap: f32,
 ) Error!void {
     const owner = btw.owner;
@@ -4986,7 +5062,7 @@ fn draw_btw(
         // on through the row gap.
         const density = if (ctx.metrics.density > 0) ctx.metrics.density else 1;
         const center_x = tree_trunk_x(sizes, card) + sizes.subagent_indent;
-        try draw_tree_lines(ctx, sizes, card, sizes.row + gap, clip_bottom, 0, btw.tree, snap_ink(.{
+        try draw_tree_lines(ctx, sizes, card, sizes.row + gap, clip, 0, btw.tree, snap_ink(.{
             .center = .{ .x = center_x, .y = sizes.row / 2 },
             .half = ink_half(.message_square, sizes.session_icon),
         }, density));

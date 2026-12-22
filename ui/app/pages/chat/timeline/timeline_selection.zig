@@ -118,6 +118,8 @@ press_pos: Point = .{ .x = 0, .y = 0 },
 drag_moved: bool = false,
 unit_lo: ?Position = null,
 unit_hi: ?Position = null,
+/// A press on a chip's text: a drag selects from here, a click stays with the chip.
+chip_press: ?Position = null,
 click_tracker: shared.ClickTracker = .{},
 /// How far the dragging pointer is past the list's top (negative) or bottom (positive), in
 /// the frame's unit; 0: inside, or no drag.
@@ -304,6 +306,7 @@ pub fn clear(s: *Selection, ctx: *Context) void {
     s.drag_moved = false;
     s.unit_lo = null;
     s.unit_hi = null;
+    s.chip_press = null;
 }
 
 fn word_bounds(bytes: []const u8, pos: u32) [2]u32 {
@@ -522,6 +525,24 @@ fn hits_skip(
     return false;
 }
 
+/// The text under `p` when `p` is on a skip that draws selectable text (a file chip or a link).
+/// Such a skip keeps its click; a drag from it selects. A skip with no text (Copy) returns null.
+fn chip_text(
+    s: *const Selection,
+    ctx: *Context,
+    sources: Sources,
+    lane_box: Rect,
+    p: Point,
+) ?Position {
+    const chip = for (s.skips[0..s.skip_count]) |skip_id| {
+        const target = ctx.target_of(skip_id) orelse continue;
+        if (target.box.contains(p)) break target.box;
+    } else return null;
+    const at = s.hit(ctx, sources, lane_box, p) orelse return null;
+    const text = ctx.box_of(at.box) orelse return null;
+    return if (chip.contains(text.center())) at.position else null;
+}
+
 /// Find and the active pane get first refusal. Pointer and key events then run in input order.
 pub fn input(
     s: *Selection,
@@ -570,13 +591,26 @@ pub fn input_with_skips(
     else
         lane;
     if (s.capture != .none and ctx.capture != s.capture) s.clear(ctx);
+    // The press of this frame on a chip. A drag takes it, so that the chip does not capture it.
+    var chip_event: ?*titan.event.Event = null;
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
         switch (event.data) {
             .mouse => |mouse| {
                 if (mouse.button != .left) continue;
                 if (mouse.action == .press) {
-                    if (s.skips_full or s.hits_skip(ctx, mouse.position, skip_rects)) continue;
+                    s.chip_press = null;
+                    if (s.skips_full) continue;
+                    if (s.hits_skip(ctx, mouse.position, skip_rects)) {
+                        for (skip_rects) |rect| {
+                            if (rect.contains(mouse.position)) break;
+                        } else if (ctx.match(event, pane, @src()) == .yes) {
+                            s.chip_press = s.chip_text(ctx, sources, lane.box, mouse.position);
+                            s.press_pos = mouse.position;
+                            chip_event = event;
+                        }
+                        continue;
+                    }
                     s.clear(ctx);
                     if (ctx.match(event, pane, @src()) != .yes) continue;
                     const at = s.hit(ctx, sources, lane.box, mouse.position) orelse continue;
@@ -616,6 +650,7 @@ pub fn input_with_skips(
                         ctx.capture_set(list);
                     }
                 } else {
+                    s.chip_press = null;
                     if (s.capture == .none) continue;
                     if (s.drag_mode == .char and !s.drag_moved and
                         shared.past_drag_threshold(s.press_pos, mouse.position))
@@ -641,7 +676,22 @@ pub fn input_with_skips(
                 }
             },
             .motion => |motion| {
-                if (s.capture == .none or motion.button != .left) continue;
+                if (motion.button != .left) continue;
+                if (s.chip_press) |start| {
+                    if (!shared.past_drag_threshold(s.press_pos, motion.position)) continue;
+                    // `chip_text` looked the text up at the press; the row can have changed since.
+                    const valid = start.bytes(sources) != null;
+                    s.clear(ctx);
+                    if (!valid) continue;
+                    s.drag_moved = true;
+                    s.anchor = start;
+                    s.end = start;
+                    s.capture = list;
+                    ctx.capture_set(list);
+                    if (chip_event) |press| ctx.handle(press, @src());
+                    chip_event = null;
+                }
+                if (s.capture == .none) continue;
                 if (s.drag_mode == .char and !s.drag_moved) {
                     if (!shared.past_drag_threshold(s.press_pos, motion.position)) {
                         ctx.handle(event, @src());

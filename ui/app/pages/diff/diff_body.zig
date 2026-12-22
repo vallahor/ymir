@@ -177,6 +177,8 @@ pub const LineOptions = struct {
     clip_cols: u32 = 0,
     /// Fixed width in px for a split side (null = 100% width for stacked).
     width: ?f32 = null,
+    /// The list's width when the line fills it (`width` is null): the row cache keys on it.
+    list_width: ?f32 = null,
     /// Horizontal offset of this side inside the list box.
     x: f32 = 0,
     side: Side = .stacked,
@@ -233,6 +235,14 @@ pub const Body = struct {
     /// The choice of this frame: the toolbar, the box or Cmd+Enter.
     pick: Pick = .none,
     first: u32 = 0,
+    /// The pixels of row `top_row` above the view; they count only while it is the first row.
+    top_px: f32 = 0,
+    top_row: u32 = 0,
+    /// The pixels of this frame's wheel that the view did not apply yet.
+    wheel_px: f32 = 0,
+    /// The list row above the open comment box, and the height of the box.
+    comment_row: ?u32 = null,
+    comment_px: f32 = 0,
     wheel_remainder: f32 = 0,
     /// The file under the pointer of this frame's sideways wheel, and the wheel's sum in lines.
     sideways_file: ?u32 = null,
@@ -257,6 +267,47 @@ pub const Body = struct {
         }
     };
 
+    /// The position of the list: its first row, and the pixels of that row above the view.
+    pub fn top(body: *const Body) titan.scroll.Top {
+        return .{
+            .row = body.first,
+            .px = if (body.top_row == body.first) body.top_px else 0,
+        };
+    }
+
+    /// Moves the list to `to`, at most to `end`.
+    pub fn set_top(body: *Body, to: titan.scroll.Top, end: titan.scroll.Top) void {
+        const past = to.row > end.row or (to.row == end.row and to.px > end.px);
+        const next = if (past) end else to;
+        body.first = next.row;
+        body.top_row = next.row;
+        body.top_px = next.px;
+    }
+
+    /// Moves the list by the pixels of this frame's wheel.
+    pub fn apply_wheel(
+        body: *Body,
+        ctx: *const Context,
+        heights: titan.scroll.RowHeights,
+        end: titan.scroll.Top,
+    ) void {
+        if (body.wheel_px == 0) return;
+        body.set_top(heights.moved(ctx, body.top(), body.wheel_px, end), end);
+        body.wheel_px = 0;
+    }
+
+    /// The height of the comment box under list row `row`; 0: no box there.
+    pub fn comment_height(body: *const Body, row: u32) f32 {
+        if (!body.comment_open or body.comment_row != row) return 0;
+        return body.comment_px;
+    }
+
+    /// Keeps the place of the comment box of `height` that was drawn under list row `row`.
+    pub fn note_comment(body: *Body, row: u32, height: f32) void {
+        if (height <= 0) return;
+        body.comment_row = row;
+        body.comment_px = height;
+    }
     pub fn input(
         body: *Body,
         ctx: *Context,
@@ -467,7 +518,15 @@ pub const Body = struct {
                         }
                     }
                     if (down != 0) {
-                        if (!(down < 0 and body.first == 0)) {
+                        if (down < 0 and body.first == 0 and body.top().px + body.wheel_px <= 0) {
+                            body.wheel_remainder = 0;
+                        } else if (ctx.metrics.unit == .pixel) {
+                            const limit = titan.scroll.WHEEL_ROWS_MAX;
+                            if (std.math.isFinite(down)) {
+                                body.wheel_px += std.math.clamp(down, -limit, limit) * g.pitch;
+                                moved = true;
+                            }
+                        } else {
                             const rows = titan.scroll.wheel_rows(&body.wheel_remainder, down);
                             const next = @as(i64, body.first) + rows;
                             const clamped: u32 = @intCast(
@@ -477,8 +536,6 @@ pub const Body = struct {
                                 body.first = clamped;
                                 moved = true;
                             }
-                        } else {
-                            body.wheel_remainder = 0;
                         }
                     }
                     if (moved) {
@@ -606,8 +663,8 @@ pub const Body = struct {
                     target.box.y,
                     target.box.y + target.box.height,
                 );
-                if (edge < 0 and body.first > 0) {
-                    body.first -= 1;
+                if (edge < 0 and (body.first > 0 or body.top().px > 0)) {
+                    if (body.top().px > 0) body.top_px = 0 else body.first -= 1;
                     if (body.match_hit(target, src, g, pointer, s.side)) |matched| {
                         body.extend_selection(s, matched);
                     }
@@ -862,6 +919,14 @@ pub const Body = struct {
         }
     }
 
+    /// Ends the pointer area of each drawn line at `bottom`: the last line can be cut there, and
+    /// the sideways bar is below it.
+    pub fn cut_hits(body: *Body, bottom: f32) void {
+        for (body.hits[0..body.count]) |*hit| {
+            hit.height = @max(0, @min(hit.height, bottom - hit.y));
+        }
+    }
+
     /// Draws the round `+` line-selection marker centred on the gutter separator of the hovered
     /// diff row, and refreshes when hover moves across rows or over the badge
     /// (reference: src/gui/app_diff_sel.odin:118-174).
@@ -891,7 +956,8 @@ pub const Body = struct {
                             const gutter = hit.text_x - g.separator - g.text_pad;
                             const px = @round(gutter + (g.separator - sz) / 2);
                             const py = @round(hit.y + (g.pitch - sz) / 2);
-                            if (py >= 0) {
+                            // A cut line has no room for the button.
+                            if (py >= 0 and py + sz <= hit.y + hit.height + 1) {
                                 next_row = hit.row;
                                 plus_x = px;
                                 plus_y = py;
@@ -1212,7 +1278,11 @@ pub const Body = struct {
             .id = cache_id,
             .version = hasher.final(),
             .constraints = .{
-                .avail_width = if (opts.width) |w| .{ .definite = w } else .max_content,
+                // A line without its own width fills the list: a resize of the pane must miss.
+                .avail_width = if (opts.width orelse opts.list_width) |w|
+                    .{ .definite = w }
+                else
+                    .max_content,
                 .avail_height = .{ .definite = total_height },
             },
         }, DrawHelper.run, .{DrawArgs{

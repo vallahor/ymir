@@ -525,6 +525,10 @@ pub const Context = struct {
     scroll_entry_count: u8 = 0,
     scroll_claims: [SCROLL_CLAIMS_MAX]ScrollClaim = undefined,
     scroll_claim_count: u8 = 0,
+    /// The inner view that took the last vertical wheel steps: it keeps the gesture at its end.
+    wheel_latch: Id = .none,
+    wheel_latch_ms: u64 = 0,
+    wheel_latch_at: metrics_file.Point = .{ .x = 0, .y = 0 },
     /// True while a menu layer (Select, Menu, popover) was open on the previous or current frame.
     menu_open_prev: bool = false,
     menu_open_now: bool = false,
@@ -1199,10 +1203,42 @@ pub const Context = struct {
         }
     }
 
+    /// How long after its last wheel step a view keeps the gesture. Inertia sends steps closer
+    /// than this; a new gesture after a pause goes to the view under the pointer.
+    pub const WHEEL_LATCH_MS: u64 = 200;
+    /// A pointer that moved farther than this starts a new gesture.
+    pub const WHEEL_LATCH_SLOP: f32 = 4;
+
+    fn wheel_latch_live(ctx: *const Context, position: metrics_file.Point) bool {
+        if (ctx.wheel_latch == .none) return false;
+        if (ctx.now_ms -| ctx.wheel_latch_ms > WHEEL_LATCH_MS) return false;
+        return @abs(position.x - ctx.wheel_latch_at.x) <= WHEEL_LATCH_SLOP and
+            @abs(position.y - ctx.wheel_latch_at.y) <= WHEEL_LATCH_SLOP;
+    }
+
+    /// `id` took a vertical wheel step at `position`: the rest of the gesture is its own.
+    pub fn latch_wheel(ctx: *Context, id: Id, position: metrics_file.Point) void {
+        ctx.wheel_latch = id;
+        ctx.wheel_latch_ms = ctx.now_ms;
+        ctx.wheel_latch_at = position;
+    }
+
+    /// True while `id` keeps the wheel gesture that it began. Each asked step renews it.
+    pub fn wheel_latched(ctx: *Context, id: Id, position: metrics_file.Point) bool {
+        if (ctx.wheel_latch != id or !ctx.wheel_latch_live(position)) return false;
+        ctx.wheel_latch_ms = ctx.now_ms;
+        return true;
+    }
+
+    /// True while another view keeps the gesture: a view that slides under a still pointer
+    /// does not take it.
+    pub fn wheel_latched_elsewhere(ctx: *const Context, id: Id, position: metrics_file.Point) bool {
+        return ctx.wheel_latch != id and ctx.wheel_latch_live(position);
+    }
     /// True when a deeper scroll container from the last frame contains `event`'s pointer
     /// and can still scroll in the requested wheel direction.
     pub fn wheel_claimed_by_child(
-        ctx: *const Context,
+        ctx: *Context,
         event: *const Event,
         outer_id: Id,
         down: f32,
@@ -1223,7 +1259,12 @@ pub const Context = struct {
             }
             const vertical = (down < 0 and claim.can_up) or (down > 0 and claim.can_down);
             const horizontal = (right < 0 and claim.can_left) or (right > 0 and claim.can_right);
+            if (vertical and ctx.wheel_latched_elsewhere(claim.id, wheel.position)) {
+                if (ctx.wheel_latch == outer_id) continue;
+            }
+            if (vertical) ctx.latch_wheel(claim.id, wheel.position);
             if (vertical or horizontal) return true;
+            if (down != 0 and ctx.wheel_latched(claim.id, wheel.position)) return true;
         }
         return false;
     }

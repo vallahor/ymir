@@ -36,6 +36,8 @@ const ScrollState = struct {
     wheeled: bool = false,
     /// The `reveal` and the `rows` of the last frame.
     revealed: ?u32 = null,
+    /// With row heights: the pixels of the first row above the view.
+    top_px: f32 = 0,
     rows: u16 = 0,
 };
 
@@ -298,6 +300,30 @@ pub fn wheel_pixels(offset: *f32, delta: f32, step: f32, max_offset: f32) bool {
     offset.* = next;
     return true;
 }
+/// One wheel step of a view with a pixel offset: continuous in pixels, whole lines in cells.
+/// Returns true when the offset moved or the step was kept for the next line.
+pub fn wheel_offset(
+    m: metrics.Metrics,
+    offset: *f32,
+    remainder: *f32,
+    delta: f32,
+    limit: f32,
+) bool {
+    if (m.unit == .pixel) {
+        remainder.* = 0;
+        return wheel_pixels(offset, delta, m.line, limit);
+    }
+    if (!std.math.isFinite(delta) or delta == 0 or limit <= 0) return false;
+    if ((delta < 0 and offset.* <= 0) or (delta > 0 and offset.* >= limit)) {
+        remainder.* = 0;
+        return false;
+    }
+    const rows: f32 = @floatFromInt(wheel_rows(remainder, delta));
+    const next = offset.* + rows * m.line;
+    offset.* = std.math.clamp(@round(next), 0, limit);
+    if (offset.* != @round(next)) remainder.* = 0;
+    return true;
+}
 
 /// Scroll axis state supporting continuous pixel offsets in `.pixel` mode (snapped to the
 /// nearest physical pixel at draw time) and discrete row/column stepping in `.cell` mode.
@@ -355,6 +381,48 @@ pub const Axis = struct {
         };
     }
 };
+/// The first row of a list and the pixels of it that are above the view.
+pub const Top = struct { row: u32 = 0, px: f32 = 0 };
+
+/// The heights of the rows of a list, for one call.
+pub const RowHeights = struct {
+    context: *const anyopaque,
+    height_of: *const fn (context: *const anyopaque, ctx: *const Context, row: u32) f32,
+
+    /// `from` moved by `delta` pixels, between the start of the list and `end`.
+    pub fn moved(h: RowHeights, ctx: *const Context, from: Top, delta: f32, end: Top) Top {
+        var top: Top = .{ .row = from.row, .px = from.px + delta };
+        while (top.px < 0 and top.row > 0) {
+            top.row -= 1;
+            top.px += h.height_of(h.context, ctx, top.row);
+        }
+        top.px = @max(top.px, 0);
+        while (top.row < end.row) {
+            const height = h.height_of(h.context, ctx, top.row);
+            if (top.px < height) return top;
+            top.px -= height;
+            top.row += 1;
+        }
+        return .{ .row = end.row, .px = @min(top.px, end.px) };
+    }
+
+    /// `top` as a count of rows with a fraction, for the scroll bar.
+    pub fn rows(h: RowHeights, ctx: *const Context, top: Top) f32 {
+        const whole: f32 = @floatFromInt(top.row);
+        if (top.px <= 0) return whole;
+        const height = h.height_of(h.context, ctx, top.row);
+        return if (height > 0) whole + @min(1, top.px / height) else whole;
+    }
+
+    /// The position of a count of rows from the scroll bar: the inverse of `rows`.
+    pub fn at_rows(h: RowHeights, ctx: *const Context, count: f32) Top {
+        const whole = @floor(@max(0, count));
+        const row: u32 = @intFromFloat(whole);
+        const part = count - whole;
+        if (part <= 0) return .{ .row = row };
+        return .{ .row = row, .px = part * h.height_of(h.context, ctx, row) };
+    }
+};
 pub const ScrollListOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -369,7 +437,16 @@ pub const ScrollListOptions = struct {
     force_reveal: bool = false,
     /// For unequal row heights the caller measures the visible span. These are the first
     /// rows of windows that end at the last row and at the reveal row, respectively.
-    measured: ?struct { last_first: u32, reveal_first: u32 } = null,
+    measured: ?struct {
+        last_first: u32,
+        reveal_first: u32,
+        /// With `heights`: the pixels of row `last_first` above the view at the end.
+        last_px: f32 = 0,
+        /// The reveal goes to the end of the list, not only to its row.
+        reveal_end: bool = false,
+    } = null,
+    /// The row heights of a measured list: the wheel then moves it by pixels, not by rows.
+    heights: ?RowHeights = null,
     /// The element whose box takes the wheel for the list, when the list sits in a wider pane
     /// (side margins, a top pad); none: the list's own box.
     wheel_area: Id = .none,
@@ -391,6 +468,10 @@ pub const Window = struct {
     sideways: f32 = 0,
     /// Rows that the user asked to move in this frame before clamping, negative to the top.
     moved_rows: i64 = 0,
+    /// With `heights`: the pixels of row `first` above the view, and the pixels that the wheel
+    /// asked to move in this frame, negative to the top.
+    top_px: f32 = 0,
+    moved_px: f32 = 0,
     vbar: VerticalBar = .{},
 };
 
@@ -425,6 +506,13 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         count -| options.rows;
     const start: i64 = @min(scroll.offset, max_offset);
     var moved: i64 = start;
+    const heights = if (ctx.metrics.unit == .pixel) options.heights else null;
+    const tail_px: f32 = if (options.measured) |bounds| bounds.last_px else 0;
+    var top: Top = .{ .row = @intCast(start), .px = scroll.top_px };
+    if (scroll.offset > max_offset or (top.row == max_offset and top.px > tail_px)) {
+        top.px = tail_px;
+    }
+    var moved_px: f32 = 0;
     const changed = options.reveal != scroll.revealed or options.rows != scroll.rows;
     if (options.force_reveal or changed) scroll.wheeled = false;
     scroll.revealed = options.reveal;
@@ -447,22 +535,37 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
                 !ctx.wheel_claimed_by_child(event, id, 0, right);
             const has_down = std.math.isFinite(down) and down != 0 and
                 !ctx.wheel_claimed_by_child(event, id, down, 0);
-            const can_down = has_down and
-                ((down < 0 and moved > 0) or (down > 0 and moved < max_offset));
+            const can_down = has_down and if (heights == null)
+                ((down < 0 and moved > 0) or (down > 0 and moved < max_offset))
+            else
+                ((down < 0 and (top.row > 0 or top.px > 0)) or
+                    (down > 0 and (top.row < max_offset or top.px < tail_px)));
             if (!can_down and !has_right) continue;
             ctx.handle(event, src);
             // A NaN or an infinite delta moves nothing sideways; `wheel_rows` clamps it.
             if (has_right) sideways += right;
             if (!can_down) continue;
+            ctx.latch_wheel(id, wheel.position);
             // At most maxInt(u32) events of WHEEL_ROWS_MAX + 1 rows each: far inside i64.
-            moved += wheel_rows(&scroll.remainder, down);
+            if (heights) |h| {
+                const delta = std.math.clamp(down, -WHEEL_ROWS_MAX, WHEEL_ROWS_MAX) *
+                    ctx.metrics.line;
+                top = h.moved(ctx, top, delta, .{ .row = max_offset, .px = tail_px });
+                moved = top.row;
+                moved_px += delta;
+            } else moved += wheel_rows(&scroll.remainder, down);
             const following_tail = !scroll.wheeled and options.reveal != null and
                 options.reveal.? >= max_offset;
             if (!(down > 0 and following_tail)) scroll.wheeled = true;
         }
     }
     if (options.nudge != 0) {
-        moved += wheel_rows(&scroll.remainder, options.nudge);
+        if (heights) |h| {
+            const delta = std.math.clamp(options.nudge, -WHEEL_ROWS_MAX, WHEEL_ROWS_MAX);
+            const last: Top = .{ .row = max_offset, .px = tail_px };
+            top = h.moved(ctx, top, delta * ctx.metrics.line, last);
+            moved = top.row;
+        } else moved += wheel_rows(&scroll.remainder, options.nudge);
         scroll.wheeled = true;
     }
     const vbar_id = id_file.make(id, VBAR_SRC, .none);
@@ -488,7 +591,13 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
             }
         }
     }
-    if (scroll.wheeled and moved >= max_offset) {
+    const at_end = if (heights == null) moved >= max_offset else at_end: {
+        // The bar or the caller can move the row; the part of it above the view goes with it.
+        if (moved != top.row) top = .{ .row = @intCast(std.math.clamp(moved, 0, max_offset)) };
+        if (top.row == max_offset) top.px = @min(top.px, tail_px);
+        break :at_end top.row == max_offset and top.px >= tail_px;
+    };
+    if (scroll.wheeled and at_end) {
         if (options.reveal) |row| {
             if (row >= max_offset) scroll.wheeled = false;
         }
@@ -496,10 +605,18 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     const reveal = if (scroll.wheeled) null else options.reveal;
     if (options.measured) |bounds| {
         scroll.offset = @intCast(std.math.clamp(moved, 0, bounds.last_first));
+        scroll.top_px = top.px;
         if (reveal) |row| {
+            const before = scroll.offset;
             const hi = @min(row, bounds.last_first);
             const lo = @min(bounds.reveal_first, hi);
             scroll.offset = std.math.clamp(scroll.offset, lo, hi);
+            if (bounds.reveal_end or bounds.reveal_first > bounds.last_first) {
+                scroll.offset = bounds.last_first;
+                scroll.top_px = tail_px;
+            } else if (scroll.offset != before or options.force_reveal or row == scroll.offset) {
+                scroll.top_px = 0;
+            }
         }
     } else scroll.offset = clamp_offset(moved, count, options.rows, reveal);
     // At an edge the rest of a row does not wait for the next event.
@@ -528,8 +645,8 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     ctx.record_scroll(.{
         .id = id,
         .wheel_id = wheel_id,
-        .can_up = scroll.offset > 0,
-        .can_down = scroll.offset < max_offset,
+        .can_up = scroll.offset > 0 or (heights != null and scroll.top_px > 0),
+        .can_down = scroll.offset < max_offset or (heights != null and scroll.top_px < tail_px),
     });
     if (inline_vbar) {
         if (list_box) |box| {
@@ -542,6 +659,8 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .end = @min(count, scroll.offset + options.rows),
         .sideways = sideways,
         .moved_rows = moved - start,
+        .top_px = if (heights == null) 0 else scroll.top_px,
+        .moved_px = moved_px,
         .vbar = if (has_vbar) vbar_state else .{},
     };
 }
@@ -839,4 +958,36 @@ test "ymui scroll: continuous pixel axis snaps to physical pixels while cell mod
     try std.testing.expectEqual(@as(f32, 1), cell_axis.drawn(.cell, 1));
     cell_axis.clamp(.cell, 0);
     try std.testing.expectEqual(@as(f32, 0), cell_axis.offset);
+}
+
+test "scroll gesture: the view that began it keeps the wheel until a pause or a pointer move" {
+    const ctx = try Context.create(std.testing.allocator, .{});
+    defer ctx.destroy(std.testing.allocator);
+    const inner = id_file.make(.none, @src(), .{ .number = 1 });
+    const outer = id_file.make(.none, @src(), .{ .number = 2 });
+    const at: metrics.Point = .{ .x = 40, .y = 40 };
+    ctx.now_ms = 1000;
+    ctx.latch_wheel(inner, at);
+    ctx.now_ms += Context.WHEEL_LATCH_MS;
+    try std.testing.expect(ctx.wheel_latched(inner, at));
+    try std.testing.expect(ctx.wheel_latched_elsewhere(outer, at));
+    // The step above renewed the gesture.
+    ctx.now_ms += Context.WHEEL_LATCH_MS;
+    try std.testing.expect(ctx.wheel_latched(inner, at));
+    try std.testing.expect(!ctx.wheel_latched(inner, .{ .x = 60, .y = 40 }));
+    ctx.now_ms += Context.WHEEL_LATCH_MS + 1;
+    try std.testing.expect(!ctx.wheel_latched(inner, at));
+    try std.testing.expect(!ctx.wheel_latched_elsewhere(outer, at));
+}
+
+test "scroll wheel: a fraction of a line moves a pixel view and waits in a cell view" {
+    var offset: f32 = 0;
+    var remainder: f32 = 0;
+    const pixel: metrics.Metrics = .pixels(.{ .width = 400, .height = 300 }, 1);
+    try std.testing.expect(wheel_offset(pixel, &offset, &remainder, 0.25, 500));
+    try std.testing.expectEqual(0.25 * pixel.line, offset);
+    offset = 0;
+    const cell: metrics.Metrics = .cells(80, 24);
+    try std.testing.expect(wheel_offset(cell, &offset, &remainder, 0.25, 500));
+    try std.testing.expectEqual(0, offset);
 }

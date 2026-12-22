@@ -384,3 +384,42 @@ test "diff cache: char-range selection update and clear invalidate L3 cached row
     try testing.expectEqual(cleared_rects_cold, cleared_rects_warm);
     try testing.expectEqual(base_sel_rects, cleared_rects_warm);
 }
+
+test "diff wrap: small wheel steps move the rows by pixels, to an end flush with the list" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    const patch =
+        "@@ -1,12 +1,13 @@\n" ++
+        " line 1\n line 2\n line 3\n line 4\n line 5\n" ++
+        " line 6\n line 7\n line 8\n line 9\n line 10\n" ++
+        " line 11\n line 12\n" ++
+        "+" ++ LONG_ADDED ++ "\n";
+    try screen.view.load_ordered(&.{
+        .{ .path = "src/tail.zig", .add = 1, .patch = patch },
+    }, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 260 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    const pitch: f32 = 19.5;
+    const list = try box_of(ctx, "diff_list");
+    const start = (try box_of(ctx, "diff_line_4")).y;
+    // The steps cross the file header, whose height is not the height of a line.
+    var moved: f32 = 0;
+    for ([_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1 }) |direction| {
+        try t.push(.{ .wheel = .{
+            .position = list.center(),
+            .delta = .{ .x = 0, .y = 0.25 * direction },
+        } });
+        _ = try t.settle(ctx, &screen);
+        moved += 0.25 * pitch * direction;
+        try testing.expectApproxEqAbs(moved, start - (try box_of(ctx, "diff_line_4")).y, 1);
+    }
+
+    try t.push(.{ .wheel = .{ .position = list.center(), .delta = .{ .x = 0, .y = 50 } } });
+    _ = try t.settle(ctx, &screen);
+    const last = try box_of(ctx, "diff_line_12");
+    try testing.expectApproxEqAbs(list.y + list.height, last.y + last.height, 1);
+}

@@ -10,7 +10,8 @@ click "Skills (0)"
 wait "No skills loaded in this session"
 expect "Available skills (4)"
 expect "Manage skills…"
-expect-not "=pdf"
+# with no loaded skill the available ones show at once
+expect "=pdf"
 # agent says a skill went in (the hidden message of /ymir-skill)
 agent {"type":"message_start","message":{"role":"custom","customType":"ymir-skill","display":false,"content":"<skill name=\"odin\">","details":{"name":"odin","path":"/tmp/skills/odin/SKILL.md","pack":false}}}
 wait "Skills (1)"

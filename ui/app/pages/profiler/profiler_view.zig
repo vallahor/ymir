@@ -1,51 +1,65 @@
-//! Session Profiler & Audit modal: computes a read-only snapshot from live session state
-//! (`timeline`, `subagents`, `status`) and renders KPIs, a turn-range brush strip, zoomable
-//! lane timeline with zone detail and context plot, per-tool and per-run statistics, and audit
-//! findings.
+//! The Profiler: where a session spent its time, tokens and context. Totals, one bar per turn of
+//! the focused run, a time axis with one lane per run, the context of the focused run, the
+//! statistics per tool and per run, and the audit of the prompt cache. The numbers come from
+//! `x-ymir/session/profile`; `profiler_model.zig` computes what is shown.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const titan = @import("titan");
-const status_file = @import("../../layouts/status/status.zig");
-const subagent_tabs = @import("../../pages/chat/subagents/subagent_tabs.zig");
-const subagent_activity = @import("../../pages/chat/subagents/subagent_activity.zig");
+const model_file = @import("profiler_model.zig");
+const sidebar = @import("../../layouts/sidebar/sidebar.zig");
 
 const Allocator = std.mem.Allocator;
-const Timeline = ymir_client.timeline.Timeline;
+const Writer = std.Io.Writer;
+const wire = ymir_client.wire;
 const Context = titan.Context;
-const Error = titan.context.Error;
+const Id = titan.Id;
+const Rect = titan.metrics.Rect;
+const ColorToken = titan.command.ColorToken;
 const elements = titan.elements;
+const element = titan.element;
 const div = elements.div;
 const DialogHeader = titan.components.DialogHeader;
-const Rule = titan.components.Rule;
+const Model = model_file.Model;
+const Pick = model_file.Pick;
+const Scale = model_file.Scale;
+const Lane = model_file.Lane;
+const Column = model_file.Column;
+const Table = model_file.Table;
+pub const Error = titan.Canvas.Error;
 
-pub const MODAL_MAX_W: f32 = 1040;
-pub const MODAL_MAX_H: f32 = 720;
-const SUMMARY_BYTES_MAX: usize = 160;
-const REPEAT_READ_THRESHOLD: u32 = 3;
-const ERROR_BURST_STREAK: u32 = 2;
-const ERROR_BURST_TURN: u32 = 3;
-const CONTEXT_SPIKE_TOKENS: i64 = 40_000;
-const CONTEXT_HIGH_PCT: i64 = 85;
+const MODAL_W = 1400;
+const MODAL_H = 920;
+/// The server sends no more lanes than this.
+const LANES_MAX = 64;
+/// Past this many lanes, the runs that workers started start folded.
+const FOLD_OVER = 30;
+const LIVE_MS = 5_000;
+/// Live asks again when a request has no reply for this long (a lost link).
+const REPLY_MS_MAX = 30_000;
+const DEPTH_SHOWN_MAX = 8;
+const DETAIL_BYTES_MAX = 1024;
+const FAILED_BYTES_MAX = 160;
+const WHEEL_ZOOM = 1.25;
+const BUTTON_ZOOM = 0.5;
+/// A press that moves less than this is a click.
+const DRAG_MIN = 3;
 
-pub const Tab = enum(u8) {
-    timeline,
+pub const Tab = enum {
     tools,
     runs,
     audit,
 
-    pub fn label(self: Tab) []const u8 {
-        return switch (self) {
-            .timeline => "Timeline",
+    fn label(tab: Tab) []const u8 {
+        return switch (tab) {
             .tools => "Tools",
             .runs => "Runs",
             .audit => "Audit",
         };
     }
 
-    pub fn tag(self: Tab) []const u8 {
-        return switch (self) {
-            .timeline => "profiler_tab_timeline",
+    fn tag(tab: Tab) []const u8 {
+        return switch (tab) {
             .tools => "profiler_tab_tools",
             .runs => "profiler_tab_runs",
             .audit => "profiler_tab_audit",
@@ -53,1878 +67,1546 @@ pub const Tab = enum(u8) {
     }
 };
 
-pub const ToolSort = enum(u8) {
-    calls,
-    errors,
-    share,
-    name,
-
-    pub fn label(self: ToolSort) []const u8 {
-        return switch (self) {
-            .calls => "Calls",
-            .errors => "Errors",
-            .share => "Share",
-            .name => "Name",
-        };
-    }
-
-    pub fn tag(self: ToolSort) []const u8 {
-        return switch (self) {
-            .calls => "profiler_sort_calls",
-            .errors => "profiler_sort_errors",
-            .share => "profiler_sort_share",
-            .name => "profiler_sort_name",
-        };
-    }
-};
-
-pub const ZoneKind = enum(u8) {
-    turn,
-    tool,
-    command,
-    plan,
-    compaction,
-    subagent,
-    notice,
-
-    pub fn label(self: ZoneKind) []const u8 {
-        return switch (self) {
-            .turn => "Turn",
-            .tool => "Tool",
-            .command => "Command",
-            .plan => "Plan",
-            .compaction => "Compaction",
-            .subagent => "Subagent",
-            .notice => "Notice",
-        };
-    }
-
-    pub fn fill(self: ZoneKind, status: ZoneStatus) titan.command.ColorToken {
-        if (status == .failed) return .danger;
-        if (status == .running) return .warning;
-        return switch (self) {
-            .turn => .raised,
-            .tool => .accent,
-            .command => .selection,
-            .plan => .success,
-            .compaction => .warning,
-            .subagent => .accent,
-            .notice => .danger,
-        };
-    }
-};
-
-pub const ZoneStatus = enum(u8) {
-    ok,
-    running,
-    failed,
-
-    pub fn label(self: ZoneStatus) []const u8 {
-        return switch (self) {
-            .ok => "OK",
-            .running => "Running",
-            .failed => "Failed",
-        };
-    }
-
-    pub fn color(self: ZoneStatus) titan.command.ColorToken {
-        return switch (self) {
-            .ok => .success,
-            .running => .warning,
-            .failed => .danger,
-        };
-    }
-};
-
-pub const AuditSeverity = enum(u8) { warn, err };
-
-pub const AuditKind = enum(u8) {
-    repeat_read,
-    error_burst,
-    context_spike,
-    zero_progress,
-
-    pub fn label(self: AuditKind) []const u8 {
-        return switch (self) {
-            .repeat_read => "Repeated read",
-            .error_burst => "Error burst",
-            .context_spike => "Context spike",
-            .zero_progress => "Zero-progress turn",
-        };
-    }
-};
-
-pub const TurnPoint = struct {
-    turn_index: u32,
-    turn_id: []const u8,
-    tool_count: u32 = 0,
-    error_count: u32 = 0,
-    context_tokens: i64 = 0,
-    start_ms: i64 = 0,
-    end_ms: i64 = 0,
-    has_output: bool = false,
-};
-
-pub const Zone = struct {
-    id: u32,
-    lane_index: u32,
-    turn_index: u32,
-    kind: ZoneKind,
-    status: ZoneStatus,
-    name: []const u8,
-    seq: u32,
-    duration_ms: i64 = 0,
-    args_summary: []const u8 = "",
-    output_summary: []const u8 = "",
-};
-
-pub const Lane = struct {
-    id: []const u8,
-    label: []const u8,
-    is_main: bool,
-    state_caption: []const u8,
-    status: ZoneStatus,
-    depth: u8 = 0,
-    tool_count: u32 = 0,
-    error_count: u32 = 0,
-    tokens: i64 = 0,
-    duration_ms: i64 = 0,
-};
-
-pub const ToolStat = struct {
-    name: []const u8,
-    calls: u32 = 0,
-    errors: u32 = 0,
-    total_ms: i64 = 0,
-    share_pct: f32 = 0,
-};
-
-pub const AuditFinding = struct {
-    kind: AuditKind,
-    severity: AuditSeverity,
-    title: []const u8,
-    detail: []const u8,
-    turn_index: ?u32 = null,
-};
-
-pub const Source = struct {
-    session_id: []const u8 = "",
-    model: []const u8 = "",
-    timeline: *const Timeline,
-    subagents: *const subagent_tabs.Tabs,
-    status: *const status_file.Status,
-};
-
-pub const Action = union(enum) {
+const Drag = union(enum) {
     none,
-    closed,
-    refresh,
-    focus_run: []const u8,
+    /// Moves the time axis: the pointer and the scale at the press.
+    pan: struct { x: f32, scale: Scale, moved: bool = false },
+    /// Selects turns of the strip.
+    brush: struct { from: u32, to: u32 },
 };
 
-pub const Snapshot = struct {
-    arena: std.heap.ArenaAllocator,
-    session_id: []const u8 = "",
-    model: []const u8 = "",
-    timeline_rev: u32 = 0,
-    subagent_count_seen: u32 = 0,
-    total_turns: u32 = 0,
-    total_tools: u32 = 0,
-    subagent_runs: u32 = 0,
-    error_count: u32 = 0,
-    context_peak: i64 = 0,
-    context_window: i64 = 0,
-    total_tokens: i64 = 0,
-    elapsed_ms: i64 = 0,
-    turns: []const TurnPoint = &.{},
-    lanes: []const Lane = &.{},
-    zones: []const Zone = &.{},
-    tools: []ToolStat = &.{},
-    findings: []const AuditFinding = &.{},
+/// The sizes of the parts, in layout units.
+const Sizes = struct {
+    unit: f32,
+    tile: f32,
+    strip: f32,
+    ruler: f32,
+    names: f32,
+    lane: f32,
+    turn_y: f32,
+    turn_h: f32,
+    tool_y: f32,
+    tool_h: f32,
+    depth: f32,
+    plot: f32,
+    bottom: f32,
+    info: f32,
+    row: f32,
+    /// Zones under this width join.
+    narrow: f32,
+    tick: f32,
 
-    pub fn deinit(self: *Snapshot) void {
-        self.arena.deinit();
-        self.* = undefined;
-    }
-
-    pub fn is_empty(self: *const Snapshot) bool {
-        return self.total_turns == 0 and self.total_tools == 0 and self.subagent_runs == 0;
+    fn of(metrics: *const titan.metrics.Metrics) Sizes {
+        if (metrics.unit != .pixel) return .{
+            .unit = 1,
+            .tile = 2,
+            .strip = 3,
+            .ruler = 1,
+            .names = 28,
+            .lane = 2,
+            .turn_y = 0,
+            .turn_h = 1,
+            .tool_y = 1,
+            .tool_h = 1,
+            .depth = 1,
+            .plot = 3,
+            .bottom = 9,
+            .info = 40,
+            .row = 1,
+            .narrow = 2,
+            .tick = 10,
+        };
+        const s = metrics.line / 20;
+        return .{
+            .unit = s,
+            .tile = 46 * s,
+            .strip = 54 * s,
+            .ruler = 18 * s,
+            .names = 210 * s,
+            .lane = 34 * s,
+            .turn_y = 3 * s,
+            .turn_h = 14 * s,
+            .tool_y = 19 * s,
+            .tool_h = 11 * s,
+            .depth = 12 * s,
+            .plot = 84 * s,
+            .bottom = 230 * s,
+            .info = 420 * s,
+            .row = 22 * s,
+            .narrow = 6 * s,
+            .tick = 80 * s,
+        };
     }
 };
 
 pub const ProfilerView = struct {
     open: bool = false,
-    active_tab: Tab = .timeline,
-    tool_sort: ToolSort = .calls,
-    highlighted_tool_bytes: [64]u8 = undefined,
-    highlighted_tool_len: u8 = 0,
-    focused_run_bytes: [96]u8 = undefined,
-    focused_run_len: u8 = 0,
-    selected_zone: ?u32 = null,
-    range_start: u32 = 0,
-    range_end: u32 = 0,
-    custom_range: bool = false,
-    zoom_level: u8 = 1,
-    pan_offset: u32 = 0,
-    snapshot: ?Snapshot = null,
+    /// The next sync asks the server for the profile.
+    fetch_wanted: bool = false,
+    loading: bool = false,
+    failed_bytes: [FAILED_BYTES_MAX]u8 = undefined,
+    failed_len: u8 = 0,
+    session_bytes: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined,
+    session_len: u8 = 0,
+    /// Holds the reply and `model`.
+    arena: ?std.heap.ArenaAllocator = null,
+    model: Model = .{},
+    loaded_ms: i64 = 0,
+    asked_ms: i64 = 0,
+    scale: Scale = .{},
+    /// The view follows the whole session until the user zooms or moves it.
+    fitted: bool = true,
+    focus: u32 = 0,
+    picked: ?Pick = null,
+    /// The row of `model.tools` that stays bright; the others are dimmed.
+    tool: ?u32 = null,
+    folded: [LANES_MAX]bool = @splat(false),
+    tab: Tab = .tools,
+    sorts: std.EnumArray(Table, ?model_file.Sort) = .init(.{
+        .tools = .{ .column = .total, .descending = true },
+        .runs = null,
+    }),
+    drag: Drag = .none,
+    /// The boxes of the last frame that read the pointer.
+    nav: Id = .none,
+    strip: Id = .none,
+    tracks: [LANES_MAX]Id = @splat(.none),
 
-    pub fn deinit(self: *ProfilerView) void {
-        if (self.snapshot) |*snap| snap.deinit();
-        self.snapshot = null;
-        self.open = false;
+    pub fn deinit(view: *ProfilerView) void {
+        if (view.arena) |*arena| arena.deinit();
+        view.* = .{};
     }
 
     pub fn modal_max_size(metrics: *const titan.metrics.Metrics) titan.metrics.Size {
-        const scale = if (metrics.unit == .pixel) metrics.line / 20 else 1;
-        return if (metrics.unit == .pixel)
-            .{ .width = MODAL_MAX_W * scale, .height = MODAL_MAX_H * scale }
-        else
-            .{ .width = 110, .height = 38 };
+        if (metrics.unit != .pixel) return .{ .width = 160, .height = 50 };
+        const s = metrics.line / 20;
+        return .{ .width = MODAL_W * s, .height = MODAL_H * s };
     }
 
-    pub fn open_modal(self: *ProfilerView, gpa: Allocator, source: Source) Allocator.Error!void {
-        try self.refresh(gpa, source);
-        self.open = true;
-        self.active_tab = .timeline;
-        self.selected_zone = null;
-        self.highlighted_tool_len = 0;
-        self.focused_run_len = 0;
-        self.fit();
+    pub fn open_modal(view: *ProfilerView, session: []const u8) void {
+        if (!std.mem.eql(u8, session, view.session_id())) {
+            const sorts = view.sorts;
+            view.deinit();
+            view.sorts = sorts;
+            const len = @min(session.len, view.session_bytes.len);
+            @memcpy(view.session_bytes[0..len], session[0..len]);
+            view.session_len = @intCast(len);
+        }
+        view.open = true;
+        view.refresh();
     }
 
-    pub fn close(self: *ProfilerView, ctx: *Context) void {
-        self.open = false;
+    pub fn close(view: *ProfilerView, ctx: *Context) void {
+        view.open = false;
+        view.drag = .none;
+        ctx.focus = .none;
         ctx.refresh(@src());
     }
 
-    pub fn refresh(self: *ProfilerView, gpa: Allocator, source: Source) Allocator.Error!void {
-        const next = try compute_snapshot(gpa, source);
-        if (self.snapshot) |*old| old.deinit();
-        self.snapshot = next;
-        self.clamp_range();
+    fn session_id(view: *const ProfilerView) []const u8 {
+        return view.session_bytes[0..view.session_len];
     }
 
-    pub fn maybe_live_refresh(
-        self: *ProfilerView,
-        gpa: Allocator,
-        live: bool,
-        source: Source,
+    fn failed(view: *const ProfilerView) []const u8 {
+        return view.failed_bytes[0..view.failed_len];
+    }
+
+    fn refresh(view: *ProfilerView) void {
+        view.fetch_wanted = view.session_len > 0;
+        view.loading = view.fetch_wanted;
+    }
+
+    /// The session to ask for, once for each wish.
+    pub fn take_fetch(view: *ProfilerView) ?[]const u8 {
+        if (!view.fetch_wanted) return null;
+        view.fetch_wanted = false;
+        return view.session_id();
+    }
+
+    pub fn set_failed(view: *ProfilerView, message: []const u8) void {
+        view.loading = false;
+        const len = @min(message.len, view.failed_bytes.len);
+        @memcpy(view.failed_bytes[0..len], message[0..len]);
+        view.failed_len = @intCast(len);
+    }
+
+    /// Takes `arena`, which holds `result`. The focus, the pick and the folded runs stay on
+    /// their runs.
+    pub fn set_profile(
+        view: *ProfilerView,
+        arena: std.heap.ArenaAllocator,
+        result: wire.XSessionProfileResult,
+        now_ms: i64,
     ) Allocator.Error!void {
-        if (!self.open or !live) return;
-        const snap = self.snapshot orelse return self.refresh(gpa, source);
-        if (snap.timeline_rev != source.timeline.revision or
-            snap.subagent_count_seen != source.subagents.count)
-        {
-            try self.refresh(gpa, source);
+        var next = arena;
+        errdefer next.deinit();
+        const model: Model = try .init(next.allocator(), result);
+        const old = view.model;
+        const first = old.lanes.len == 0;
+        var folded: [LANES_MAX]bool = @splat(false);
+        for (model.lanes, 0..) |lane, i| {
+            if (i >= LANES_MAX) break;
+            folded[i] = if (lane_of(&old, lane.run)) |was|
+                view.folded[was]
+            else
+                first and model.lanes.len > FOLD_OVER and lane.depth == 1 and lane.turns.len > 0;
         }
-    }
-
-    pub fn fit(self: *ProfilerView) void {
-        self.zoom_level = 1;
-        self.pan_offset = 0;
-        self.range_start = 0;
-        self.custom_range = false;
-        if (self.snapshot) |*snap| {
-            self.range_end = if (snap.turns.len > 0) @intCast(snap.turns.len - 1) else 0;
-        } else {
-            self.range_end = 0;
+        if (view.picked) |*pick| {
+            if (lane_of(&model, old.lanes[pick.lane].run)) |lane|
+                pick.lane = lane
+            else
+                view.picked = null;
         }
-    }
-
-    pub fn zoom_in(self: *ProfilerView) void {
-        if (self.zoom_level < 4) self.zoom_level += 1;
-        self.apply_zoom_window();
-    }
-
-    pub fn zoom_out(self: *ProfilerView) void {
-        if (self.zoom_level > 1) self.zoom_level -= 1;
-        self.apply_zoom_window();
-    }
-
-    fn apply_zoom_window(self: *ProfilerView) void {
-        const snap = self.snapshot orelse return;
-        if (snap.turns.len == 0) return;
-        const total: u32 = @intCast(snap.turns.len);
-        if (self.zoom_level <= 1 or total <= 1) {
-            self.range_start = 0;
-            self.range_end = total - 1;
-            self.pan_offset = 0;
-            self.custom_range = false;
-            return;
+        if (view.focus < old.lanes.len)
+            view.focus = lane_of(&model, old.lanes[view.focus].run) orelse 0;
+        if (view.tool) |tool| {
+            view.tool = for (model.tools, 0..) |stat, i| {
+                if (std.mem.eql(u8, stat.name, old.tools[tool].name)) break @intCast(i);
+            } else null;
         }
-        const span = @max(1, (total + self.zoom_level - 1) / self.zoom_level);
-        const max_start = total -| span;
-        self.pan_offset = @min(self.pan_offset, max_start);
-        self.range_start = self.pan_offset;
-        self.range_end = @min(total - 1, self.range_start + span - 1);
-        self.custom_range = true;
+        if (view.arena) |*last| last.deinit();
+        view.arena = next;
+        view.model = model;
+        view.folded = folded;
+        view.loaded_ms = now_ms;
+        view.loading = false;
+        view.failed_len = 0;
+        view.drag = .none;
+        if (view.fitted) view.fit();
     }
 
-    fn clamp_range(self: *ProfilerView) void {
-        const snap = self.snapshot orelse {
-            self.range_start = 0;
-            self.range_end = 0;
-            self.custom_range = false;
-            self.selected_zone = null;
-            return;
-        };
-        if (snap.turns.len == 0) {
-            self.range_start = 0;
-            self.range_end = 0;
-            self.custom_range = false;
-        } else {
-            const last: u32 = @intCast(snap.turns.len - 1);
-            if (!self.custom_range) {
-                self.range_start = 0;
-                self.range_end = last;
-            } else {
-                if (self.range_end > last) self.range_end = last;
-                if (self.range_start > self.range_end) self.range_start = self.range_end;
+    fn lane_of(model: *const Model, run: []const u8) ?u32 {
+        for (model.lanes, 0..) |lane, i| {
+            if (i < LANES_MAX and std.mem.eql(u8, lane.run, run)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn fit(view: *ProfilerView) void {
+        view.scale = .fit(view.model.start, view.model.end);
+        view.fitted = true;
+    }
+
+    fn zoom(view: *ProfilerView, ms: f64, factor: f64) void {
+        if (view.scale.unset()) return;
+        const all: f64 = @floatFromInt(view.model.end - view.model.start);
+        view.scale.zoom(ms, factor, all);
+        view.fitted = false;
+    }
+
+    fn focused(view: *const ProfilerView) *const Lane {
+        return &view.model.lanes[@min(view.focus, view.model.lanes.len - 1)];
+    }
+
+    // Input
+
+    /// Reads the pointer over the time axis and the strip before they draw.
+    fn take_input(view: *ProfilerView, ctx: *Context) void {
+        const nav = ctx.target_of(view.nav);
+        const strip = ctx.target_of(view.strip);
+        for (ctx.frame_events()) |*event| {
+            if (event.handled) continue;
+            switch (event.data) {
+                .wheel => |wheel| {
+                    const box = (nav orelse continue).box;
+                    if (!ctx.hovered(nav.?) or !box.contains(wheel.position)) continue;
+                    const part = (wheel.position.x - box.x) / box.width;
+                    if (wheel.delta.y != 0) {
+                        const factor = std.math.pow(f64, WHEEL_ZOOM, wheel.delta.y);
+                        view.zoom(view.scale.at(part), factor);
+                    }
+                    if (wheel.delta.x != 0) {
+                        view.scale.move(wheel.delta.x * 0.03 * view.scale.span());
+                        view.fitted = false;
+                    }
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                },
+                .pinch => |pinch| {
+                    const box = (nav orelse continue).box;
+                    if (!ctx.hovered(nav.?) or pinch.scale <= 0) continue;
+                    view.zoom(
+                        view.scale.at((pinch.position.x - box.x) / box.width),
+                        1 / @as(f64, pinch.scale),
+                    );
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                },
+                .mouse => |mouse| {
+                    if (mouse.button != .left) continue;
+                    if (mouse.action == .press) {
+                        if (nav != null and ctx.hovered(nav.?) and
+                            nav.?.box.contains(mouse.position))
+                        {
+                            ctx.capture_set(view.nav);
+                            view.drag = .{ .pan = .{ .x = mouse.position.x, .scale = view.scale } };
+                        } else if (strip != null and ctx.hovered(strip.?) and
+                            strip.?.box.contains(mouse.position))
+                        {
+                            const turn = view.turn_at(strip.?.box, mouse.position.x) orelse
+                                continue;
+                            ctx.capture_set(view.strip);
+                            view.drag = .{ .brush = .{ .from = turn, .to = turn } };
+                        } else continue;
+                    } else {
+                        const drag = view.drag;
+                        view.drag = .none;
+                        // A press and its release in one frame leave the capture set.
+                        ctx.capture_release(view.nav);
+                        ctx.capture_release(view.strip);
+                        switch (drag) {
+                            .none => continue,
+                            .pan => |pan| if (!pan.moved) {
+                                view.picked = switch (view.zone_at(ctx, mouse.position)) {
+                                    .zone => |pick| pick,
+                                    .none, .many => null,
+                                };
+                                if (view.picked) |pick| view.focus = pick.lane;
+                            },
+                            .brush => |brush| view.show_turns(brush.from, brush.to),
+                        }
+                    }
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                },
+                .motion => |motion| {
+                    switch (view.drag) {
+                        .none => continue,
+                        .pan => |*pan| {
+                            const box = (nav orelse continue).box;
+                            const dx = motion.position.x - pan.x;
+                            if (@abs(dx) >= DRAG_MIN) pan.moved = true;
+                            if (!pan.moved) continue;
+                            view.scale = pan.scale;
+                            view.scale.move(-dx / box.width * pan.scale.span());
+                            view.fitted = false;
+                        },
+                        .brush => |*brush| {
+                            const box = (strip orelse continue).box;
+                            brush.to = view.turn_at(box, motion.position.x) orelse continue;
+                        },
+                    }
+                    ctx.refresh(@src());
+                },
+                else => {},
             }
         }
-        if (self.selected_zone) |zid| {
-            if (zid >= snap.zones.len) self.selected_zone = null;
+    }
+
+    fn turn_at(view: *const ProfilerView, box: Rect, x: f32) ?u32 {
+        const turns: f32 = @floatFromInt(view.focused().turns.len);
+        if (turns == 0) return null;
+        const at = std.math.clamp((x - box.x) / box.width, 0, 1) * turns;
+        return @min(@as(u32, @intFromFloat(at)), @as(u32, @intFromFloat(turns)) - 1);
+    }
+
+    fn show_turns(view: *ProfilerView, a: u32, b: u32) void {
+        const turns = view.focused().turns;
+        const first = turns[@min(a, b)];
+        const last = turns[@max(a, b)];
+        view.scale = .fit(first.start, @max(last.end, last.answer));
+        view.fitted = false;
+        if (a == b) view.picked = .{ .kind = .turn, .lane = view.focus, .index = a };
+    }
+
+    const Hit = union(enum) { none, zone: Pick, many: u32 };
+
+    fn zone_at(view: *const ProfilerView, ctx: *const Context, at: titan.metrics.Point) Hit {
+        const sizes: Sizes = .of(&ctx.metrics);
+        for (view.model.lanes, 0..) |*lane, i| {
+            if (i >= LANES_MAX) break;
+            const target = ctx.target_of(view.tracks[i]) orelse continue;
+            if (!target.box.contains(at)) continue;
+            const y = at.y - target.box.y;
+            const kind: model_file.Kind =
+                if (y >= sizes.turn_y and y < sizes.turn_y + sizes.turn_h)
+                    .turn
+                else if (y >= sizes.tool_y and y < sizes.tool_y + sizes.tool_h)
+                    .tool
+                else
+                    return .none;
+            const x = at.x - target.box.x;
+            var row = view.blocks(lane, kind, target.box.width, sizes);
+            var hit: Hit = .none;
+            // Calls that run together overlap: the last one drawn is on top.
+            while (row.next()) |block| {
+                if (x < block.x0 - 1 or x > block.x1 + 1) continue;
+                hit = if (block.count > 1)
+                    .{ .many = block.count }
+                else
+                    .{ .zone = .{ .kind = kind, .lane = @intCast(i), .index = block.first } };
+            }
+            return hit;
         }
+        return .none;
     }
 
-    fn highlighted_tool(self: *const ProfilerView) []const u8 {
-        return self.highlighted_tool_bytes[0..self.highlighted_tool_len];
+    fn blocks(
+        view: *const ProfilerView,
+        lane: *const Lane,
+        kind: model_file.Kind,
+        width: f32,
+        sizes: Sizes,
+    ) model_file.Blocks {
+        return .{
+            .lane = lane,
+            .kind = kind,
+            .scale = view.scale,
+            .width = width,
+            .narrow = sizes.narrow,
+        };
     }
 
-    fn set_highlighted_tool(self: *ProfilerView, name: []const u8) void {
-        if (std.mem.eql(u8, self.highlighted_tool(), name)) {
-            self.highlighted_tool_len = 0;
-            return;
-        }
-        const n = @min(name.len, self.highlighted_tool_bytes.len);
-        @memcpy(self.highlighted_tool_bytes[0..n], name[0..n]);
-        self.highlighted_tool_len = @intCast(n);
-    }
-
-    fn focused_run(self: *const ProfilerView) []const u8 {
-        return self.focused_run_bytes[0..self.focused_run_len];
-    }
-
-    fn set_focused_run(self: *ProfilerView, id: []const u8) void {
-        if (std.mem.eql(u8, self.focused_run(), id)) {
-            self.focused_run_len = 0;
-            return;
-        }
-        const n = @min(id.len, self.focused_run_bytes.len);
-        @memcpy(self.focused_run_bytes[0..n], id[0..n]);
-        self.focused_run_len = @intCast(n);
-    }
+    // Drawing
 
     pub fn draw(
-        self: *ProfilerView,
+        view: *ProfilerView,
         ctx: *Context,
-        gpa: Allocator,
         live: *bool,
-        source: Source,
-        width: f32,
-        height: f32,
-    ) (Error || Allocator.Error)!Action {
-        try self.maybe_live_refresh(gpa, live.*, source);
-        if (self.snapshot == null) try self.refresh(gpa, source);
-
-        const pad = ctx.metrics.gap(.compact_height);
-        const inner_w = @max(1, width - 2 * pad);
-        const inner: titan.element.Sizing = .{ .fixed = inner_w };
-        var action: Action = .none;
-
+        now_ms: i64,
+        size: titan.metrics.Size,
+    ) Error!void {
+        defer if (view.fetch_wanted) {
+            view.asked_ms = now_ms;
+        };
+        if (live.*) {
+            const wait_ms: i64 = if (view.loading) REPLY_MS_MAX else LIVE_MS;
+            const left_ms = @max(view.loaded_ms, view.asked_ms) + wait_ms - now_ms;
+            if (left_ms > 0) {
+                ctx.wake_at(ctx.now_ms +| @as(u64, @intCast(left_ms)), @src());
+            } else {
+                view.refresh();
+                ctx.refresh(@src());
+            }
+        }
+        const sizes: Sizes = .of(&ctx.metrics);
+        const inner: element.Sizing = .{
+            .fixed = @max(1, size.width - 2 * ctx.metrics.gap(.compact_height)),
+        };
         const root = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .w(.{ .fixed = width }).h(.{ .fixed = height }).p(.compact_height).gap(.sm));
+            .w(.{ .fixed = size.width }).h(.{ .fixed = size.height })
+            .p(.compact_height).gap(.sm));
         defer root.end(ctx);
-
-        if (try DialogHeader.show(ctx, @src(), "Session Profiler & Audit", .{
+        if (try DialogHeader.show(ctx, @src(), "Profiler", .{
             .width = inner,
             .title_tag = "profiler_title",
             .close_tag = "profiler_close",
-        })) {
-            self.close(ctx);
-            return .closed;
+        })) return view.close(ctx);
+        if (!view.model.empty()) view.take_input(ctx);
+        try view.draw_toolbar(ctx, live);
+        if (view.model.empty()) return view.draw_empty(ctx);
+
+        try view.draw_tiles(ctx, sizes);
+        try view.draw_strip(ctx, sizes);
+        try view.draw_timeline(ctx, sizes);
+        try view.draw_plot(ctx, sizes);
+        try view.draw_tabs(ctx);
+        const bottom = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .w(.grow).h(.{ .fixed = @min(sizes.bottom, size.height * 0.28) }).gap(.md));
+        defer bottom.end(ctx);
+        switch (view.tab) {
+            .tools => try view.draw_table(ctx, sizes, .tools),
+            .runs => try view.draw_table(ctx, sizes, .runs),
+            .audit => return view.draw_audit(ctx, sizes),
         }
-
-        // Toolbar: Refresh, Live toggle, Zoom -, Zoom +, Fit
-        {
-            const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-                .w(inner).items_center().gap(.sm));
-            defer bar.end(ctx);
-            if (try titan.Button.wide(ctx, @src(), "Refresh", .{
-                .tag = "profiler_refresh",
-                .variant = .secondary,
-            })) {
-                try self.refresh(gpa, source);
-                action = .refresh;
-                ctx.refresh(@src());
-            }
-            if (try titan.Toggle.draw(ctx, @src(), "Live", live, .{
-                .tag = "profiler_live",
-            })) {
-                if (live.*) try self.refresh(gpa, source);
-                ctx.refresh(@src());
-            }
-            try titan.spacer(ctx, @src(), .none);
-            if (try titan.Button.wide(ctx, @src(), "Zoom -", .{
-                .tag = "profiler_zoom_out",
-                .variant = .subtle,
-                .disabled = self.zoom_level <= 1,
-            })) {
-                self.zoom_out();
-                ctx.refresh(@src());
-            }
-            if (try titan.Button.wide(ctx, @src(), "Zoom +", .{
-                .tag = "profiler_zoom_in",
-                .variant = .subtle,
-                .disabled = self.zoom_level >= 4,
-            })) {
-                self.zoom_in();
-                ctx.refresh(@src());
-            }
-            if (try titan.Button.wide(ctx, @src(), "Fit", .{
-                .tag = "profiler_fit",
-                .variant = .subtle,
-            })) {
-                self.fit();
-                ctx.refresh(@src());
-            }
-        }
-
-        const snap = &(self.snapshot orelse return action);
-
-        // Summary KPI strip
-        try self.draw_kpis(ctx, snap, inner);
-
-        // Turn range brush strip (when turns exist)
-        if (snap.turns.len > 0) {
-            try self.draw_turn_strip(ctx, snap, inner);
-        }
-
-        // Tab strip: Timeline | Tools | Runs | Audit
-        {
-            const tabs = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-                .tag("profiler_tabs").w(inner).items_center().gap(.xs));
-            defer tabs.end(ctx);
-            inline for (std.enums.values(Tab)) |tab| {
-                const selected = self.active_tab == tab;
-                var tab_buf: [32]u8 = undefined;
-                const label = if (tab == .audit and snap.findings.len > 0)
-                    std.mem.print(&tab_buf, "Audit ({d})", .{snap.findings.len}) catch tab.label()
-                else
-                    tab.label();
-                if (try titan.Button.wide(ctx, @src(), label, .{
-                    .key = .{ .number = @backingInt(tab) },
-                    .tag = tab.tag(),
-                    .variant = if (selected) .primary else .subtle,
-                })) {
-                    self.active_tab = tab;
-                    ctx.refresh(@src());
-                }
-            }
-        }
-
-        try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
-
-        // Body area
-        if (snap.is_empty()) {
-            const empty = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-                .tag("profiler_empty").w(inner).p(.md).gap(.xs).bg(.raised).rounded(.card));
-            defer empty.end(ctx);
-            _ = try titan.label(ctx, @src(), "No turns or tool calls recorded yet.", .{
-                .role = .bold,
-                .color = .strong,
-            });
-            _ = try titan.label(
-                ctx,
-                @src(),
-                "Send a prompt or run a tool, then click Refresh or enable Live.",
-                .{ .role = .small, .color = .muted },
-            );
-            return action;
-        }
-
-        const tab_slot: u32 = @backingInt(self.active_tab);
-        const scroll_id = try ctx.make_id(@src(), .{ .number = tab_slot });
-        const scroll_box = try elements.open(ctx).begin_and_close(
-            ctx,
-            div().with_id(scroll_id).tag("profiler_scroll").flex_col()
-                .w(inner).h(.grow).min_h(0).overflow_y_scroll(),
-        );
-        defer scroll_box.end(ctx);
-
-        const content_id = try ctx.make_id(@src(), .{ .number = tab_slot });
-        const content = try elements.open(ctx).begin_and_close(
-            ctx,
-            div().with_id(content_id).tag("profiler_body_content").flex_col().w(.grow).min_w(0),
-        );
-        defer content.end(ctx);
-
-        const content_w = if (ctx.box_of(content_id)) |box|
-            @max(1, box.width)
-        else
-            inner_w;
-        const body_sizing: titan.element.Sizing = .grow;
-        switch (self.active_tab) {
-            .timeline => try self.draw_timeline_tab(ctx, snap, body_sizing, content_w),
-            .tools => try self.draw_tools_tab(ctx, snap, body_sizing),
-            .runs => {
-                if (try self.draw_runs_tab(ctx, snap, body_sizing)) |run_id| {
-                    action = .{ .focus_run = run_id };
-                }
-            },
-            .audit => try self.draw_audit_tab(ctx, snap, body_sizing),
-        }
-        return action;
+        try view.draw_info(ctx, sizes);
     }
 
-    fn draw_kpis(
-        self: *ProfilerView,
-        ctx: *Context,
-        snap: *const Snapshot,
-        inner: titan.element.Sizing,
-    ) Error!void {
-        _ = self;
+    fn draw_toolbar(view: *ProfilerView, ctx: *Context, live: *bool) Error!void {
+        const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .w(.grow).items_center().gap(.sm));
+        defer bar.end(ctx);
+        var buffer: [256]u8 = undefined;
+        var w: Writer = .fixed(&buffer);
+        view.write_state(&w) catch {
+            // A long error text is cut at the buffer.
+        };
+        _ = try titan.label(ctx, @src(), w.buffered(), .{
+            .tag = "profiler_state",
+            .role = .small,
+            .color = if (view.failed_len > 0) .danger_text else .muted,
+            .wrap = .none,
+        });
+        try titan.spacer(ctx, @src(), .none);
+        if (try titan.Toggle.draw(ctx, @src(), "Live", live, .{ .tag = "profiler_live" })) {
+            if (live.*) view.refresh();
+            ctx.refresh(@src());
+        }
+        const still = view.model.empty();
+        const middle = view.scale.at(0.5);
+        inline for (.{
+            .{ "Zoom -", "profiler_zoom_out" },
+            .{ "Zoom +", "profiler_zoom_in" },
+            .{ "Fit", "profiler_fit" },
+            .{ "Refresh", "profiler_refresh" },
+        }, 0..) |button, i| {
+            if (try titan.Button.wide(ctx, @src(), button[0], .{
+                .key = .{ .number = i },
+                .tag = button[1],
+                .variant = .subtle,
+                .disabled = i < 3 and still,
+            })) {
+                switch (i) {
+                    0 => view.zoom(middle, 1 / BUTTON_ZOOM),
+                    1 => view.zoom(middle, BUTTON_ZOOM),
+                    2 => view.fit(),
+                    3 => view.refresh(),
+                    else => comptime unreachable,
+                }
+                ctx.refresh(@src());
+            }
+        }
+    }
+
+    fn write_state(view: *const ProfilerView, w: *Writer) Writer.Error!void {
+        if (view.failed_len > 0)
+            return w.print("Could not read the profile: {s}", .{view.failed()});
+        if (view.model.empty()) return w.writeAll(if (view.loading) "Reading…" else "");
+        const from: i64 = @intFromFloat(@max(view.scale.t0, 0));
+        const to: i64 = @intFromFloat(@max(view.scale.t1, 0));
+        try model_file.write_date(w, from);
+        try w.writeAll(" ");
+        try model_file.write_clock(w, from, true);
+        try w.writeAll(" → ");
+        if (to - from >= std.time.ms_per_day) {
+            try model_file.write_date(w, to);
+            try w.writeAll(" ");
+        }
+        try model_file.write_clock(w, to, true);
+        try w.writeAll(" · ");
+        const shown = @min(to, view.model.end) - @max(from, view.model.start);
+        try model_file.write_duration(w, @max(shown, 0));
+        try w.writeAll(" shown of ");
+        try model_file.write_duration(w, view.model.end - view.model.start);
+        if (view.model.truncated) try w.writeAll(" · older calls are not shown");
+        if (view.loading) try w.writeAll(" · reading…");
+    }
+
+    fn draw_empty(view: *ProfilerView, ctx: *Context) Error!void {
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_empty").w(.grow).p(.md).gap(.xs).bg(.input).rounded(.card));
+        defer box.end(ctx);
+        const reading = view.loading and view.failed_len == 0;
+        _ = try titan.label(
+            ctx,
+            @src(),
+            if (reading) "Reading the session…" else "No model calls to show",
+            .{ .role = .bold, .color = .strong },
+        );
+        if (!reading) _ = try titan.label(
+            ctx,
+            @src(),
+            "Send a prompt, then press Refresh.",
+            .{ .role = .small, .color = .muted },
+        );
+    }
+
+    fn draw_tiles(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-            .tag("profiler_kpis").w(inner).gap(.sm));
+            .tag("profiler_kpis").w(.grow).gap(.md));
         defer row.end(ctx);
-
-        var b0: [24]u8 = undefined;
-        var b1: [24]u8 = undefined;
-        var b2: [24]u8 = undefined;
-        var b3: [32]u8 = undefined;
-        var b4: [24]u8 = undefined;
-        var b5: [32]u8 = undefined;
-
-        const turns_s = std.mem.print(&b0, "{d}", .{snap.total_turns}) catch "0";
-        const tools_s = std.mem.print(&b1, "{d}", .{snap.total_tools}) catch "0";
-        const runs_s = std.mem.print(&b2, "{d}", .{snap.subagent_runs}) catch "0";
-        const tok_s = format_tokens_compact(&b3, snap.context_peak, snap.total_tokens);
-        const err_s = std.mem.print(&b4, "{d}", .{snap.error_count}) catch "0";
-        const dur_s = format_duration(&b5, snap.elapsed_ms);
-
-        try draw_kpi_tile(ctx, 0, "profiler_kpi_turns", "Turns", turns_s, .strong);
-        try draw_kpi_tile(ctx, 1, "profiler_kpi_tools", "Tools", tools_s, .strong);
-        try draw_kpi_tile(ctx, 2, "profiler_kpi_runs", "Subagents", runs_s, .strong);
-        try draw_kpi_tile(ctx, 3, "profiler_kpi_tokens", "Tokens / Peak", tok_s, .accent);
-        try draw_kpi_tile(
-            ctx,
-            4,
-            "profiler_kpi_errors",
-            "Errors",
-            err_s,
-            if (snap.error_count > 0) .danger else .success,
-        );
-        try draw_kpi_tile(ctx, 5, "profiler_kpi_elapsed", "Elapsed", dur_s, .strong);
-    }
-
-    fn draw_turn_strip(
-        self: *ProfilerView,
-        ctx: *Context,
-        snap: *const Snapshot,
-        inner: titan.element.Sizing,
-    ) Error!void {
-        const strip = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-            .tag("profiler_turn_strip").w(inner).items_center().gap(.xs).p(.xs)
-            .bg(.raised).rounded(.inner));
-        defer strip.end(ctx);
-
-        var range_buf: [40]u8 = undefined;
-        const range_lbl = std.mem.print(
-            &range_buf,
-            "Turns {d}..{d} / {d}",
-            .{ self.range_start + 1, self.range_end + 1, snap.turns.len },
-        ) catch "Turns";
-        _ = try titan.label(ctx, @src(), range_lbl, .{ .role = .small, .color = .muted });
-
-        const cap: usize = @min(snap.turns.len, 16);
-        for (snap.turns[0..cap], 0..) |turn, idx| {
-            const i: u32 = @intCast(idx);
-            const in_range = i >= self.range_start and i <= self.range_end;
-            const id = try ctx.make_id(@src(), .{ .number = idx });
-            const hit = try titan.element.interact(ctx, @src(), id, .{});
-            if (hit.fired()) {
-                if (self.custom_range and self.range_start == i and self.range_end == i) {
-                    self.fit();
-                } else {
-                    self.range_start = i;
-                    self.range_end = i;
-                    self.zoom_level = 2;
-                    self.custom_range = true;
-                }
-                ctx.refresh(@src());
-            }
-            var lbl_buf: [16]u8 = undefined;
-            const lbl = std.mem.print(&lbl_buf, "T{d}", .{i + 1}) catch "T";
-            const bg: titan.command.ColorToken = if (turn.error_count > 0)
-                .danger
-            else if (in_range)
-                .selection
-            else
-                .surface;
-            const pill = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
-                .semantic(.button).accessible_label(lbl).px(.xs).bg(bg).rounded(.pill)
-                .child(elements.text(lbl).text_role(.small)
-                .text_color(if (in_range) .strong else .muted).whitespace_nowrap()));
-            pill.end(ctx);
+        const t = view.model.total;
+        var runs: u32 = 0;
+        for (view.model.totals) |lane| {
+            if (lane.turns > 0) runs += 1;
+        }
+        const names = .{ "Cost", "Tokens", "Cache hit", "Max context", "Folds", "Turns" };
+        inline for (names, 0..) |name, i| {
+            var value_buffer: [32]u8 = undefined;
+            var sub_buffer: [96]u8 = undefined;
+            var value: Writer = .fixed(&value_buffer);
+            var sub: Writer = .fixed(&sub_buffer);
+            var color: ColorToken = .strong;
+            write_tile(&value, &sub, i, t, &view.model, runs) catch {
+                // The buffers hold the longest numbers; a cut text is still true.
+            };
+            if (i == 2) color = if (t.hit()) |hit| hit_color(hit) else .muted;
+            const tile = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(i)
+                .flex_col().w(.grow).h(.{ .fixed = sizes.tile }).px(.md)
+                .bg(.input).border_1().border_color(.border).rounded(.card)
+                .justify_center().overflow_hidden());
+            defer tile.end(ctx);
+            const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+                .w(.grow).items_center());
+            _ = try titan.label(ctx, @src(), name, .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            try titan.spacer(ctx, @src(), .none);
+            _ = try titan.label(ctx, @src(), value.buffered(), .{
+                .role = .bold,
+                .color = color,
+                .wrap = .none,
+            });
+            head.end(ctx);
+            _ = try titan.label(ctx, @src(), sub.buffered(), .{
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
         }
     }
 
-    fn draw_timeline_tab(
-        self: *ProfilerView,
-        ctx: *Context,
-        snap: *const Snapshot,
-        width: titan.element.Sizing,
-        width_px: f32,
+    fn write_tile(
+        value: *Writer,
+        sub: *Writer,
+        comptime index: usize,
+        t: model_file.Totals,
+        model: *const Model,
+        runs: u32,
+    ) Writer.Error!void {
+        const main = model.totals[0];
+        switch (index) {
+            0 => {
+                try model_file.write_count(value, @intFromFloat(t.equiv));
+                if (t.cost_micros == 0) return sub.writeAll("input-equivalent tokens");
+                try model_file.write_money(sub, t.cost_micros);
+                if (t.costs < t.turns) try sub.writeAll("+");
+                try sub.writeAll(" · input-equivalent");
+            },
+            1 => {
+                try model_file.write_count(value, t.tokens());
+                try sub.writeAll("in ");
+                try model_file.write_count(sub, t.input + t.cache_write);
+                try sub.writeAll(" · out ");
+                try model_file.write_count(sub, t.output);
+            },
+            2 => {
+                if (t.hit()) |hit|
+                    try value.print("{d:.0}%", .{hit * 100})
+                else
+                    try value.writeAll("-");
+                try model_file.write_count(sub, t.cache_read);
+                try sub.writeAll(" read from the cache");
+            },
+            3 => {
+                try model_file.write_count(value, t.context_max);
+                try sub.writeAll("main ");
+                try model_file.write_count(sub, main.context_max);
+            },
+            4 => {
+                try value.print("{d}", .{t.folds});
+                try sub.print("main {d}", .{main.folds});
+            },
+            5 => {
+                try value.print("{d}", .{t.turns});
+                try sub.print("{d} runs · ", .{runs});
+                try model_file.write_duration(sub, t.busy_ms);
+            },
+            else => comptime unreachable,
+        }
+    }
+
+    /// The turns of the focused run, one bar each, or one for some turns when they do not fit:
+    /// the height is the cost, the color the cache hit.
+    fn draw_strip(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .tag("profiler_turn_strip").w(.grow).h(.{ .fixed = sizes.strip })
+            .bg(.input).rounded(.card).overflow_hidden());
+        defer box.end(ctx);
+        const canvas = try titan.canvas_begin(ctx, @src(), .{
+            .label = "Turns of the focused run",
+        });
+        defer titan.canvas_end(ctx);
+        view.strip = canvas.id;
+        const area = canvas.last_box orelse return;
+        const turns = view.focused().turns;
+        if (turns.len == 0 or area.width < 1) return;
+        const bars_max: usize = @intFromFloat(@max(1, @floor(area.width / (3 * sizes.unit))));
+        const each = std.math.divCeil(usize, turns.len, bars_max) catch unreachable;
+        const count = std.math.divCeil(usize, turns.len, each) catch unreachable;
+        var top: f64 = 1;
+        for (0..count) |i| {
+            const rest = turns[i * each ..];
+            top = @max(top, bar_cost(rest[0..@min(each, rest.len)]));
+        }
+        const pitch = area.width / @as(f32, @floatFromInt(turns.len));
+        const pad = if (ctx.metrics.unit == .pixel) 4 * sizes.unit else 0;
+        const high = area.height - 2 * pad;
+        for (0..count) |i| {
+            const group = turns[i * each ..][0..@min(each, turns.len - i * each)];
+            var hits: model_file.Totals = .{};
+            for (group) |turn| {
+                hits.input += turn.input;
+                hits.cache_read += turn.cache_read;
+                hits.cache_write += turn.cache_write;
+            }
+            const from: f64 = @floatFromInt(group[0].start);
+            const final = group[group.len - 1];
+            const to: f64 = @floatFromInt(@max(final.end, final.answer));
+            const shown = to >= view.scale.t0 and from <= view.scale.t1;
+            const share: f32 = @floatCast(bar_cost(group) / top);
+            const height = @max(sizes.unit, share * high);
+            const x = @as(f32, @floatFromInt(i * each)) * pitch;
+            const width = @as(f32, @floatFromInt(group.len)) * pitch;
+            try rect(canvas, .{
+                .x = x,
+                .y = pad + high - height,
+                .width = @max(width - @min(sizes.unit, width * 0.3), 0.5),
+                .height = height,
+            }, .{
+                .fill = if (hits.hit()) |hit| hit_color(hit) else .muted,
+                .alpha = if (shown) 0.85 else 0.3,
+            });
+        }
+        switch (view.drag) {
+            .brush => |brush| {
+                const a: f32 = @floatFromInt(@min(brush.from, brush.to));
+                const b: f32 = @floatFromInt(@max(brush.from, brush.to) + 1);
+                try rect(canvas, .{
+                    .x = a * pitch,
+                    .width = (b - a) * pitch,
+                    .height = area.height,
+                }, .{ .fill = .accent, .alpha = 0.25 });
+            },
+            .none, .pan => {},
+        }
+        if (view.drag == .none and ctx.pointer_in(area)) {
+            const at = ctx.pointer_tracked(area);
+            const turn = view.turn_at(area, at.x) orelse return;
+            try view.draw_tip(ctx, at, .{ .zone = .{
+                .kind = .turn,
+                .lane = view.focus,
+                .index = turn,
+            } });
+        }
+    }
+
+    fn draw_timeline(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const panel = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_timeline_body").w(.grow).h(.grow).min_h(sizes.ruler + 2 * sizes.lane)
+            .bg(.input).rounded(.card).overflow_hidden());
+        defer panel.end(ctx);
+        const panel_box = ctx.box_of(panel.id);
+
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+                .w(.grow).h(.{ .fixed = sizes.ruler }));
+            defer row.end(ctx);
+            try blank(ctx, @src(), .{ .fixed = sizes.names });
+            const canvas = try titan.canvas_begin(ctx, @src(), .{ .label = "Time" });
+            defer titan.canvas_end(ctx);
+            if (canvas.last_box) |area| try view.draw_ruler(canvas, area, sizes, true);
+        }
+        const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_lanes").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
+        const body_box = ctx.box_of(body.id);
+        var hidden_under: ?i64 = null;
+        for (view.model.lanes, 0..) |*lane, i| {
+            if (i >= LANES_MAX) break;
+            view.tracks[i] = .none;
+            if (hidden_under) |depth| {
+                if (lane.depth > depth) continue;
+                hidden_under = null;
+            }
+            if (view.folded[i] and view.model.has_children(i)) hidden_under = lane.depth;
+            try view.draw_lane(ctx, sizes, @intCast(i), body_box);
+        }
+        body.end(ctx);
+
+        // The part of the lanes right of the names reads the wheel and the drags.
+        if (panel_box) |box| {
+            const nav_id = try ctx.make_id(@src(), .none);
+            const nav = try elements.open(ctx).begin_and_close(ctx, div().with_id(nav_id)
+                .tag("profiler_nav").attached().left(sizes.names).top(0).pointer_passthrough()
+                .w(.{ .fixed = @max(1, box.width - sizes.names) }).h(.{ .fixed = box.height }));
+            nav.end(ctx);
+            view.nav = nav_id;
+            const area = ctx.box_of(nav_id) orelse return;
+            if (view.drag != .none or !ctx.pointer_in(area)) return;
+            const at = ctx.pointer_tracked(area);
+            try view.draw_tip(ctx, at, view.zone_at(ctx, at));
+        }
+    }
+
+    fn draw_ruler(
+        view: *const ProfilerView,
+        canvas: titan.Canvas,
+        area: Rect,
+        sizes: Sizes,
+        labels: bool,
     ) Error!void {
-        const col = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_timeline_body").w(width).gap(.sm));
-        defer col.end(ctx);
-
-        const focused = self.focused_run();
-        const hl_tool = self.highlighted_tool();
-
-        // Lanes
-        for (snap.lanes, 0..) |lane, lane_idx| {
-            if (focused.len > 0 and !std.mem.eql(u8, lane.id, focused)) continue;
-            const lane_id = try ctx.make_id(@src(), .{ .number = lane_idx });
-            const lane_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(lane_id)
-                .flex_col().w(width).p(.xs).gap(.xs).bg(.raised).rounded(.inner));
-            defer lane_box.end(ctx);
-
-            // Lane header
-            {
-                const hdr_id = try ctx.make_id(@src(), .{ .number = lane_idx });
-                const hdr = try elements.open(ctx).begin_and_close(ctx, div().with_id(hdr_id)
-                    .flex_row().w(.grow).items_center().gap(.sm));
-                defer hdr.end(ctx);
-                _ = try titan.label(ctx, @src(), lane.label, .{
-                    .key = .{ .number = lane_idx },
-                    .role = .bold,
-                    .color = .strong,
-                });
-                _ = try titan.label(ctx, @src(), lane.state_caption, .{
-                    .key = .{ .number = lane_idx },
-                    .role = .small,
-                    .color = lane.status.color(),
-                });
-                try titan.spacer(ctx, @src(), .{ .number = lane_idx });
-                var meta_buf: [64]u8 = undefined;
-                var dur_buf: [24]u8 = undefined;
-                const meta_s = std.mem.print(
-                    &meta_buf,
-                    "{d} tools · {d} err · {s}",
-                    .{
-                        lane.tool_count,
-                        lane.error_count,
-                        format_duration(&dur_buf, lane.duration_ms),
-                    },
-                ) catch "";
-                _ = try titan.label(ctx, @src(), meta_s, .{
-                    .key = .{ .number = lane_idx },
+        if (view.scale.unset() or area.width < 1) return;
+        const step = view.scale.step(sizes.tick / area.width);
+        var tick = view.scale.first_tick(step);
+        const ticks_max: usize = @intFromFloat(area.width / sizes.tick + 2);
+        for (0..ticks_max) |_| {
+            const x: f32 = @floatCast(view.scale.part(@floatFromInt(tick)) * area.width);
+            if (x > area.width) break;
+            if (labels) {
+                var buffer: [16]u8 = undefined;
+                var w: Writer = .fixed(&buffer);
+                (if (step >= std.time.ms_per_day)
+                    model_file.write_date(&w, tick)
+                else
+                    model_file.write_clock(&w, tick, step < std.time.ms_per_min)) catch unreachable;
+                try text(canvas, .{ .x = x + 3 * sizes.unit, .y = 0 }, w.buffered(), .{
                     .role = .small,
                     .color = .muted,
                 });
             }
-
-            // Lane zones row
-            {
-                const track_id = try ctx.make_id(@src(), .{ .number = lane_idx });
-                const track = try elements.open(ctx).begin_and_close(ctx, div().with_id(track_id)
-                    .flex_row().w(.grow).gap(.xs).overflow_x_hidden());
-                defer track.end(ctx);
-                var shown: u32 = 0;
-                for (snap.zones) |zone| {
-                    if (zone.lane_index != lane_idx) continue;
-                    if (zone.turn_index < self.range_start or zone.turn_index > self.range_end) {
-                        continue;
-                    }
-                    if (shown >= 24) break;
-                    shown += 1;
-                    const id = try ctx.make_id(@src(), .{ .number = zone.id });
-                    const hit = try titan.element.interact(ctx, @src(), id, .{});
-                    if (hit.fired()) {
-                        self.selected_zone = zone.id;
-                        ctx.refresh(@src());
-                    }
-                    const is_sel = self.selected_zone != null and self.selected_zone.? == zone.id;
-                    const is_hl = hl_tool.len > 0 and std.mem.eql(u8, zone.name, hl_tool);
-                    const bg = if (is_sel or is_hl)
-                        .selection
-                    else
-                        zone.kind.fill(zone.status);
-                    const zone_box = try elements.open(ctx).begin_and_close(
-                        ctx,
-                        div().with_id(id).hit(hit).semantic(.button).accessible_label(zone.name)
-                            .px(.xs).bg(bg).rounded(.pill)
-                            .child(elements.text(zone.name).text_role(.small)
-                            .text_color(.strong).whitespace_nowrap()),
-                    );
-                    zone_box.end(ctx);
-                }
-                if (shown == 0) {
-                    _ = try titan.label(ctx, @src(), "No zones in selected turn range", .{
-                        .key = .{ .number = lane_idx },
-                        .role = .small,
-                        .color = .faint,
-                    });
-                }
-            }
+            if (canvas.ctx.metrics.unit == .pixel) try rect(canvas, .{
+                .x = x,
+                .width = sizes.unit,
+                .height = area.height,
+            }, .{ .fill = .border, .alpha = 0.6 });
+            tick += step;
         }
-
-        // Context plot strip
-        try self.draw_context_plot(ctx, snap, width, width_px);
-
-        // Zone detail pane
-        try self.draw_zone_detail(ctx, snap, width);
     }
 
-    fn draw_context_plot(
-        self: *ProfilerView,
+    fn draw_lane(
+        view: *ProfilerView,
         ctx: *Context,
-        snap: *const Snapshot,
-        width: titan.element.Sizing,
-        width_px: f32,
+        sizes: Sizes,
+        index: u32,
+        body: ?Rect,
     ) Error!void {
-        const plot = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_context_plot").w(width).p(.xs).gap(.xs).bg(.raised).rounded(.inner));
-        defer plot.end(ctx);
+        const lane = &view.model.lanes[index];
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(index)
+            .flex_row().w(.grow).h(.{ .fixed = sizes.lane })
+            .bg(if (view.focus == index) .selection else .none));
+        defer row.end(ctx);
+        try view.draw_lane_name(ctx, sizes, index);
+        const canvas = try titan.canvas_begin(ctx, @src(), .{
+            .key = .{ .number = index },
+            .label = view.model.lane_name(index),
+        });
+        defer titan.canvas_end(ctx);
+        view.tracks[index] = canvas.id;
+        const area = canvas.last_box orelse return;
+        if (area.width < 1) return;
+        if (body) |b| if (area.y > b.y + b.height or area.y + area.height < b.y) return;
+        try view.draw_ruler(canvas, area, sizes, false);
 
-        var hdr_buf: [80]u8 = undefined;
-        var pk_buf: [32]u8 = undefined;
-        var win_buf: [32]u8 = undefined;
-        const hdr_s = if (snap.context_window > 0)
-            std.mem.print(
-                &hdr_buf,
-                "Context plot · peak {s} / {s}",
-                .{
-                    subagent_activity.fmt_tokens(snap.context_peak, &pk_buf),
-                    subagent_activity.fmt_tokens(snap.context_window, &win_buf),
-                },
-            ) catch "Context plot"
+        const hovered: ?Pick = if (view.drag == .none and ctx.pointer_in(area))
+            switch (view.zone_at(ctx, ctx.pointer_position)) {
+                .zone => |pick| pick,
+                .none, .many => null,
+            }
         else
-            std.mem.print(
-                &hdr_buf,
-                "Context plot · peak {s}",
-                .{subagent_activity.fmt_tokens(snap.context_peak, &pk_buf)},
-            ) catch "Context plot";
-        _ = try titan.label(ctx, @src(), hdr_s, .{ .role = .small, .color = .muted });
-
-        const peak_or_win = @max(snap.context_peak, snap.context_window);
-        const denom: f32 = @floatFromInt(@max(@as(i64, 1), peak_or_win));
-        const max_bar = @max(24.0, width_px - 120.0);
-        const start: usize = @min(@as(usize, self.range_start), snap.turns.len);
-        const end_excl: usize = @min(@as(usize, self.range_end) + 1, snap.turns.len);
-        const visible = if (start < end_excl) snap.turns[start..end_excl] else snap.turns[0..0];
-        const cap: usize = @min(visible.len, 12);
-        for (visible[0..cap], 0..) |turn, i| {
-            const row_id = try ctx.make_id(@src(), .{ .number = i });
-            const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id)
-                .flex_row().w(.grow).items_center().gap(.xs));
-            defer row.end(ctx);
-            var t_buf: [16]u8 = undefined;
-            const t_lbl = std.mem.print(&t_buf, "T{d}", .{turn.turn_index + 1}) catch "T";
-            _ = try titan.label(ctx, @src(), t_lbl, .{
-                .key = .{ .number = i },
-                .role = .small,
-                .color = .muted,
-            });
-            const tok_f: f32 = @floatFromInt(turn.context_tokens);
-            const frac = std.math.clamp(tok_f / denom, 0.02, 1.0);
-            const bar_w = @max(4.0, max_bar * frac);
-            const bar_id = try ctx.make_id(@src(), .{ .number = i });
-            const bar = try elements.open(ctx).begin_and_close(ctx, div().with_id(bar_id)
-                .w(.{ .fixed = bar_w }).h(.{ .fixed = @max(6.0, ctx.metrics.line * 0.45) })
-                .bg(if (turn.error_count > 0) .danger else .accent).rounded(.pill));
-            bar.end(ctx);
-            var v_buf: [32]u8 = undefined;
-            const v_lbl = subagent_activity.fmt_tokens(turn.context_tokens, &v_buf);
-            _ = try titan.label(ctx, @src(), v_lbl, .{
-                .key = .{ .number = i },
-                .role = .small,
-                .color = .faint,
-            });
-        }
-    }
-
-    fn draw_zone_detail(
-        self: *ProfilerView,
-        ctx: *Context,
-        snap: *const Snapshot,
-        width: titan.element.Sizing,
-    ) Error!void {
-        const pane = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_zone_detail").w(width).p(.xs).gap(.xs).bg(.raised).rounded(.inner));
-        defer pane.end(ctx);
-
-        const zid = self.selected_zone orelse {
-            _ = try titan.label(
-                ctx,
-                @src(),
-                "Zone detail: click any timeline zone to inspect its metadata.",
-                .{ .role = .small, .color = .muted },
-            );
-            return;
-        };
-        if (zid >= snap.zones.len) return;
-        const zone = snap.zones[zid];
-
-        var head_buf: [128]u8 = undefined;
-        var dur_buf: [24]u8 = undefined;
-        const head = std.mem.print(
-            &head_buf,
-            "{s} · {s} · seq #{d} · {s} · {s}",
-            .{
-                zone.name,
-                zone.kind.label(),
-                zone.seq,
-                zone.status.label(),
-                format_duration(&dur_buf, zone.duration_ms),
-            },
-        ) catch zone.name;
-        _ = try titan.label(ctx, @src(), head, .{ .role = .bold, .color = .strong });
-        if (zone.args_summary.len > 0) {
-            _ = try titan.label(ctx, @src(), zone.args_summary, .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .words,
-            });
-        }
-        if (zone.output_summary.len > 0) {
-            _ = try titan.label(ctx, @src(), zone.output_summary, .{
-                .role = .small,
-                .color = .faint,
-                .wrap = .words,
-            });
-        }
-    }
-
-    fn draw_tools_tab(
-        self: *ProfilerView,
-        ctx: *Context,
-        snap: *Snapshot,
-        width: titan.element.Sizing,
-    ) Error!void {
-        const col = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_tools_body").w(width).gap(.xs));
-        defer col.end(ctx);
-
-        // Sort controls
-        {
-            const sort_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-                .flex_row().w(.grow).items_center().gap(.xs));
-            defer sort_row.end(ctx);
-            _ = try titan.label(ctx, @src(), "Sort by:", .{ .role = .small, .color = .muted });
-            inline for (std.enums.values(ToolSort)) |sort| {
-                if (try titan.Button.wide(ctx, @src(), sort.label(), .{
-                    .key = .{ .number = @backingInt(sort) },
-                    .tag = sort.tag(),
-                    .variant = if (self.tool_sort == sort) .secondary else .subtle,
-                })) {
-                    self.tool_sort = sort;
-                    ctx.refresh(@src());
-                }
-            }
-        }
-
-        if (snap.tools.len == 0) {
-            _ = try titan.label(ctx, @src(), "No tool calls in this session.", .{
-                .role = .small,
-                .color = .muted,
-            });
-            return;
-        }
-
-        std.mem.sort(ToolStat, snap.tools, self.tool_sort, tool_stat_less);
-
-        for (snap.tools, 0..) |stat, idx| {
-            const id = try ctx.make_id(@src(), .{ .number = idx });
-            const hit = try titan.element.interact(ctx, @src(), id, .{});
-            if (hit.fired()) {
-                self.set_highlighted_tool(stat.name);
-                ctx.refresh(@src());
-            }
-            const highlighted = std.mem.eql(u8, self.highlighted_tool(), stat.name);
-            const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
-                .semantic(.button).accessible_label(stat.name).flex_row().w(.grow).p(.xs).gap(.sm)
-                .bg(if (highlighted) .selection else if (hit.hovered) .hover else .raised)
-                .rounded(.inner));
-            defer row.end(ctx);
-
-            _ = try titan.label(ctx, @src(), stat.name, .{
-                .key = .{ .number = idx },
-                .role = .bold,
-                .color = .strong,
-            });
-            try titan.spacer(ctx, @src(), .{ .number = idx });
-            var stat_buf: [80]u8 = undefined;
-            var dur_buf: [24]u8 = undefined;
-            const info = std.mem.print(
-                &stat_buf,
-                "{d} calls · {d} err · {d:.0}% · {s}",
-                .{
-                    stat.calls,
-                    stat.errors,
-                    stat.share_pct,
-                    format_duration(&dur_buf, stat.total_ms),
-                },
-            ) catch "";
-            _ = try titan.label(ctx, @src(), info, .{
-                .key = .{ .number = idx },
-                .role = .small,
-                .color = if (stat.errors > 0) .danger else .muted,
-            });
-        }
-    }
-
-    fn draw_runs_tab(
-        self: *ProfilerView,
-        ctx: *Context,
-        snap: *const Snapshot,
-        width: titan.element.Sizing,
-    ) Error!?[]const u8 {
-        const col = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_runs_body").w(width).gap(.xs));
-        defer col.end(ctx);
-
-        var focused_out: ?[]const u8 = null;
-        for (snap.lanes, 0..) |lane, i| {
-            const is_focused = std.mem.eql(u8, self.focused_run(), lane.id);
-            const row_id = try ctx.make_id(@src(), .{ .number = i });
-            const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id)
-                .flex_row().w(.grow).items_center().p(.xs).gap(.sm)
-                .bg(if (is_focused) .selection else .raised).rounded(.inner));
-            defer row.end(ctx);
-
-            _ = try titan.label(ctx, @src(), lane.label, .{
-                .key = .{ .number = i },
-                .role = .bold,
-                .color = .strong,
-            });
-            _ = try titan.label(ctx, @src(), lane.state_caption, .{
-                .key = .{ .number = i },
-                .role = .small,
-                .color = lane.status.color(),
-            });
-            try titan.spacer(ctx, @src(), .{ .number = i });
-            var meta_buf: [80]u8 = undefined;
-            var tok_buf: [32]u8 = undefined;
-            var dur_buf: [24]u8 = undefined;
-            const meta = std.mem.print(
-                &meta_buf,
-                "{d} tools · {s} tok · {s}",
-                .{
-                    lane.tool_count,
-                    subagent_activity.fmt_tokens(lane.tokens, &tok_buf),
-                    format_duration(&dur_buf, lane.duration_ms),
-                },
-            ) catch "";
-            _ = try titan.label(ctx, @src(), meta, .{
-                .key = .{ .number = i },
-                .role = .small,
-                .color = .muted,
-            });
-            if (try titan.Button.wide(ctx, @src(), if (is_focused) "Show all" else "Focus", .{
-                .key = .{ .number = i },
-                .variant = .subtle,
-            })) {
-                self.set_focused_run(lane.id);
-                self.active_tab = .timeline;
-                focused_out = lane.id;
-                ctx.refresh(@src());
-            }
-        }
-        return focused_out;
-    }
-
-    fn draw_audit_tab(
-        self: *ProfilerView,
-        ctx: *Context,
-        snap: *const Snapshot,
-        width: titan.element.Sizing,
-    ) Error!void {
-        _ = self;
-        const col = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_audit_body").w(width).gap(.xs));
-        defer col.end(ctx);
-
-        if (snap.findings.len == 0) {
-            const clean = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-                .tag("profiler_audit_clean").w(.grow).p(.sm).bg(.raised).rounded(.inner));
-            defer clean.end(ctx);
-            _ = try titan.label(ctx, @src(), "No audit findings", .{
-                .role = .bold,
-                .color = .success,
-            });
-            _ = try titan.label(
-                ctx,
-                @src(),
-                "No repeated file reads, error bursts, context spikes, or zero-progress turns.",
-                .{ .role = .small, .color = .muted },
-            );
-            return;
-        }
-
-        for (snap.findings, 0..) |finding, i| {
-            const card_id = try ctx.make_id(@src(), .{ .number = i });
-            const card = try elements.open(ctx).begin_and_close(ctx, div().with_id(card_id)
-                .flex_col().w(.grow).p(.xs).gap(.xs).bg(.raised).rounded(.inner));
-            defer card.end(ctx);
-            const color: titan.command.ColorToken = switch (finding.severity) {
-                .warn => .warning,
-                .err => .danger,
+            null;
+        for ([_]model_file.Kind{ .turn, .tool }) |kind| {
+            const y, const h = switch (kind) {
+                .turn => .{ sizes.turn_y, sizes.turn_h },
+                .tool => .{ sizes.tool_y, sizes.tool_h },
             };
-            var title_buf: [160]u8 = undefined;
-            const title = std.mem.print(
-                &title_buf,
-                "[{s}] {s}",
-                .{ finding.kind.label(), finding.title },
-            ) catch finding.title;
-            _ = try titan.label(ctx, @src(), title, .{
-                .key = .{ .number = i },
-                .role = .bold,
-                .color = color,
-            });
-            _ = try titan.label(ctx, @src(), finding.detail, .{
-                .key = .{ .number = i },
+            var blocks_left = view.blocks(lane, kind, area.width, sizes);
+            while (blocks_left.next()) |block| {
+                const pick: Pick = .{ .kind = kind, .lane = index, .index = block.first };
+                const one = block.count == 1;
+                const hot = one and std.meta.eql(hovered, pick);
+                const picked = one and std.meta.eql(view.picked, pick);
+                var color: ColorToken = if (index == 0) .accent else .success;
+                var bad = false;
+                var measured = true;
+                var alpha: f32 = if (!one) 0.3 else if (hot or picked) 0.75 else 0.55;
+                switch (kind) {
+                    .turn => measured = lane.turns[block.first].measured,
+                    .tool => {
+                        const tool = lane.tools[block.first];
+                        color = tool_color(tool.name);
+                        bad = tool.@"error";
+                        measured = tool.measured and tool.end > 0;
+                        if (view.tool) |only| {
+                            if (!std.mem.eql(u8, view.model.tools[only].name, tool.name))
+                                alpha *= 0.25;
+                        }
+                    },
+                }
+                const bounds: Rect = .{
+                    .x = block.x0,
+                    .y = y,
+                    .width = @max(block.x1 - block.x0, sizes.unit),
+                    .height = h,
+                };
+                const wide = bounds.width >= 4 * sizes.unit;
+                try rect(canvas, bounds, .{
+                    .fill = color,
+                    .stroke = if (picked) .strong else if (bad and one) .danger else .none,
+                    .stroke_width = sizes.unit,
+                    .alpha = alpha,
+                    .radius = if (wide and ctx.metrics.unit == .pixel) 2 * sizes.unit else 0,
+                });
+                if (one and !measured and ctx.metrics.unit == .pixel) try rect(canvas, .{
+                    .x = block.x0,
+                    .y = y,
+                    .width = @min(2 * sizes.unit, bounds.width),
+                    .height = h,
+                }, .{ .fill = .faint_text });
+                if (one) try zone_label(ctx, canvas, lane, kind, block.first, bounds, sizes);
+            }
+        }
+        for (view.model.folds) |fold| {
+            if (fold.lane != index) continue;
+            const at = view.scale.part(@floatFromInt(lane.turns[fold.turn].start));
+            if (at < 0 or at > 1) continue;
+            try rect(canvas, .{
+                .x = @as(f32, @floatCast(at)) * area.width,
+                .width = 2 * sizes.unit,
+                .height = area.height,
+            }, .{ .fill = .warning });
+        }
+    }
+
+    /// The name of a wide zone inside it.
+    fn zone_label(
+        ctx: *Context,
+        canvas: titan.Canvas,
+        lane: *const Lane,
+        kind: model_file.Kind,
+        index: u32,
+        bounds: Rect,
+        sizes: Sizes,
+    ) Error!void {
+        // The tool row is lower than a line of text.
+        if (kind == .tool and ctx.metrics.unit == .pixel) return;
+        var number: [16]u8 = undefined;
+        const name = switch (kind) {
+            .turn => std.mem.print(&number, "{d}", .{index + 1}) catch unreachable,
+            .tool => lane.tools[index].name,
+        };
+        const x = @max(bounds.x, 0);
+        const room = bounds.x + bounds.width - x - 6 * sizes.unit;
+        if (ctx.text_size(.small, name).width > room) return;
+        try text(canvas, .{ .x = x + 3 * sizes.unit, .y = bounds.y + bounds.height / 2 }, name, .{
+            .role = .small,
+            .color = .strong,
+            .baseline = .middle,
+        });
+    }
+
+    fn draw_lane_name(view: *ProfilerView, ctx: *Context, sizes: Sizes, index: u32) Error!void {
+        const lane = view.model.lanes[index];
+        const totals = view.model.totals[index];
+        const depth: f32 = @floatFromInt(std.math.clamp(lane.depth, 0, DEPTH_SHOWN_MAX));
+        const parent = view.model.has_children(index);
+        const arrow_id = try ctx.make_id(@src(), .{ .number = index });
+        const arrow = if (parent) try element.interact(ctx, @src(), arrow_id, .{}) else null;
+        if (arrow) |hit| if (hit.clicked or hit.activated) {
+            view.folded[index] = !view.folded[index];
+            ctx.refresh(@src());
+        };
+        const id = try ctx.make_id(@src(), .{ .number = index });
+        const hit = try element.interact(ctx, @src(), id, .{});
+        if (hit.clicked or hit.activated) {
+            view.focus = index;
+            ctx.refresh(@src());
+        }
+        const cell = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
+            .flex_col().w(.{ .fixed = sizes.names }).h(.grow).justify_center()
+            .inset_x(@max(depth * sizes.depth, 4 * sizes.unit)).overflow_hidden()
+            .bg(if (hit.hovered) .hover else .none));
+        defer cell.end(ctx);
+        const room = sizes.names - 2 * @max(depth * sizes.depth, 4 * sizes.unit) - 16 * sizes.unit;
+        var cut: [96]u8 = undefined;
+        {
+            const line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+                .w(.grow).items_center().gap(.xs));
+            defer line.end(ctx);
+            if (arrow) |on| {
+                const box = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(arrow_id).hit(on),
+                );
+                defer box.end(ctx);
+                _ = try titan.label(ctx, @src(), if (view.folded[index]) "▸" else "▾", .{
+                    .role = .small,
+                    .color = .muted,
+                });
+            }
+            _ = try titan.label(
+                ctx,
+                @src(),
+                sidebar.fit_text(ctx, .small, view.model.lane_name(index), room, &cut),
+                .{
+                    .role = .small,
+                    .color = if (index == 0) .accent else .strong,
+                    .wrap = .none,
+                },
+            );
+        }
+        // A lane of the terminal has one row for its name and one for its numbers.
+        var buffer: [96]u8 = undefined;
+        var w: Writer = .fixed(&buffer);
+        write_lane(&w, lane, totals) catch {
+            // A cut line is still true.
+        };
+        var cut_line: [100]u8 = undefined;
+        _ = try titan.label(
+            ctx,
+            @src(),
+            sidebar.fit_text(ctx, .small, w.buffered(), room + 16 * sizes.unit, &cut_line),
+            .{ .role = .small, .color = .faint_text, .wrap = .none },
+        );
+    }
+
+    fn write_lane(w: *Writer, lane: Lane, totals: model_file.Totals) Writer.Error!void {
+        if (lane.unreadable) return w.writeAll("not readable");
+        try w.print("{d} turns · ", .{totals.turns});
+        try model_file.write_count(w, @intFromFloat(totals.equiv));
+        try w.writeAll(" · ");
+        if (lane.depth > 0 and lane.end == 0) return w.writeAll(lane.state);
+        const end = if (lane.end > 0) lane.end else if (lane.turns.len > 0)
+            lane.turns[lane.turns.len - 1].end
+        else
+            lane.start;
+        const start = if (lane.start > 0) lane.start else if (lane.turns.len > 0)
+            lane.turns[0].start
+        else
+            end;
+        try model_file.write_duration(w, end - start);
+    }
+
+    /// The context of the focused run on the time axis of the lanes.
+    fn draw_plot(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .tag("profiler_context_plot").w(.grow).h(.{ .fixed = sizes.plot })
+            .bg(.input).rounded(.card).overflow_hidden());
+        defer row.end(ctx);
+        const lane = view.focused();
+        const totals = view.model.totals[@min(view.focus, view.model.totals.len - 1)];
+        {
+            const names = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+                .w(.{ .fixed = sizes.names }).h(.grow).px(.sm).justify_center().overflow_hidden());
+            defer names.end(ctx);
+            _ = try titan.label(ctx, @src(), "Context", .{ .role = .small, .color = .muted });
+            var cut: [96]u8 = undefined;
+            _ = try titan.label(ctx, @src(), sidebar.fit_text(
+                ctx,
+                .small,
+                view.model.lane_name(view.focus),
+                sizes.names - 16 * sizes.unit,
+                &cut,
+            ), .{ .role = .small, .color = .strong, .wrap = .none });
+            var buffer: [64]u8 = undefined;
+            var w: Writer = .fixed(&buffer);
+            write_peak(&w, totals.context_max, lane.window) catch unreachable;
+            _ = try titan.label(ctx, @src(), w.buffered(), .{
                 .role = .small,
-                .color = .muted,
-                .wrap = .words,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        }
+        const canvas = try titan.canvas_begin(ctx, @src(), .{ .label = "Context over time" });
+        defer titan.canvas_end(ctx);
+        const area = canvas.last_box orelse return;
+        if (area.width < 1 or totals.context_max == 0) return;
+        try view.draw_ruler(canvas, area, sizes, false);
+        const top: f32 = @floatFromInt(totals.context_max);
+        const high = area.height * 0.9;
+        var held: ?struct { x0: f32, x1: f32, tokens: i64 } = null;
+        for (lane.turns, 0..) |turn, i| {
+            const next = if (i + 1 < lane.turns.len) lane.turns[i + 1].start else turn.end;
+            const tokens = turn.context;
+            const x0: f32 = @floatCast(std.math.clamp(
+                view.scale.part(@floatFromInt(turn.start)),
+                0,
+                1,
+            ) * area.width);
+            const x1: f32 = @floatCast(std.math.clamp(
+                view.scale.part(@floatFromInt(next)),
+                0,
+                1,
+            ) * area.width);
+            if (x1 <= x0) continue;
+            if (held) |*h| {
+                if (h.x1 - h.x0 < 4 * sizes.unit) {
+                    h.x1 = x1;
+                    h.tokens = @max(h.tokens, tokens);
+                    continue;
+                }
+                try plot_bar(canvas, h.x0, h.x1, h.tokens, top, high, area.height, sizes);
+            }
+            held = .{ .x0 = x0, .x1 = x1, .tokens = tokens };
+        }
+        if (held) |h| try plot_bar(canvas, h.x0, h.x1, h.tokens, top, high, area.height, sizes);
+        for (view.model.folds) |fold| {
+            if (fold.lane != view.focus) continue;
+            const at = view.scale.part(@floatFromInt(lane.turns[fold.turn].start));
+            if (at < 0 or at > 1) continue;
+            try rect(canvas, .{
+                .x = @as(f32, @floatCast(at)) * area.width,
+                .width = 2 * sizes.unit,
+                .height = area.height,
+            }, .{ .fill = .warning });
+        }
+    }
+
+    fn write_peak(w: *Writer, most: i64, window: i64) Writer.Error!void {
+        try w.writeAll("max ");
+        try model_file.write_count(w, most);
+        // The model changed to one with a smaller window after the peak.
+        if (window < most) return;
+        try w.writeAll(" / ");
+        try model_file.write_count(w, window);
+    }
+
+    fn plot_bar(
+        canvas: titan.Canvas,
+        x0: f32,
+        x1: f32,
+        tokens: i64,
+        top: f32,
+        high: f32,
+        bottom: f32,
+        sizes: Sizes,
+    ) Error!void {
+        const height = @as(f32, @floatFromInt(tokens)) / top * high;
+        const box: Rect = .{ .x = x0, .y = bottom - height, .width = x1 - x0, .height = height };
+        try rect(canvas, box, .{ .fill = .accent, .alpha = 0.35 });
+        if (canvas.ctx.metrics.unit != .pixel) return;
+        try rect(canvas, .{ .x = x0, .y = box.y, .width = box.width, .height = sizes.unit }, .{
+            .fill = .accent,
+        });
+    }
+
+    fn draw_tabs(view: *ProfilerView, ctx: *Context) Error!void {
+        const tabs = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .tag("profiler_tabs").w(.grow).items_center().gap(.xs));
+        defer tabs.end(ctx);
+        for (std.enums.values(Tab)) |tab| {
+            if (!try titan.Button.wide(ctx, @src(), tab.label(), .{
+                .key = .{ .number = @backingInt(tab) },
+                .tag = tab.tag(),
+                .variant = if (view.tab == tab) .secondary else .subtle,
+            })) continue;
+            view.tab = tab;
+            ctx.refresh(@src());
+        }
+    }
+
+    // Tables
+
+    fn column_width(column: Column) f32 {
+        return switch (column) {
+            .name => 0,
+            .count => 64,
+            .total => 92,
+            .mean => 84,
+            .tokens, .cost => 76,
+        };
+    }
+
+    fn column_label(table: Table, column: Column) []const u8 {
+        return switch (column) {
+            .name => if (table == .tools) "Tool" else "Run",
+            .count => if (table == .tools) "Calls" else "Turns",
+            .total => "Total",
+            .mean => "Mean",
+            .tokens => "Tokens",
+            .cost => "Cost",
+        };
+    }
+
+    fn cell_width(ctx: *const Context, logical: f32) element.Sizing {
+        if (logical == 0) return .grow;
+        if (ctx.metrics.unit != .pixel) return .{ .fixed = @ceil(logical / 8) };
+        return .{ .fixed = logical * ctx.metrics.line / 20 };
+    }
+
+    fn draw_cell(
+        ctx: *Context,
+        key: usize,
+        logical: f32,
+        bytes: []const u8,
+        color: ColorToken,
+    ) Error!void {
+        const cell = try elements.open(ctx).begin_and_close(ctx, if (logical == 0)
+            div().at(@src()).key(key).flex_row().w(.grow).min_w(0).overflow_hidden()
+        else
+            div().at(@src()).key(key).flex_row().w(cell_width(ctx, logical)).justify_end());
+        defer cell.end(ctx);
+        _ = try titan.label(ctx, @src(), bytes, .{
+            .role = .small,
+            .color = color,
+            .wrap = .none,
+        });
+    }
+
+    fn draw_table(view: *ProfilerView, ctx: *Context, sizes: Sizes, table: Table) Error!void {
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .key(@backingInt(table)).flex_col().w(.grow).h(.grow).min_w(0)
+            .tag(if (table == .tools) "profiler_tools_body" else "profiler_runs_body"));
+        defer box.end(ctx);
+        try view.draw_table_head(ctx, sizes, table);
+        const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
+        defer body.end(ctx);
+        const arena = view.arena.?.child_allocator;
+        const rows = try view.model.order(arena, table, view.sorts.get(table));
+        defer arena.free(rows);
+        for (rows, 0..) |row, place| {
+            const id = try ctx.make_id(@src(), .{ .number = row });
+            const hit = try element.interact(ctx, @src(), id, .{});
+            const on = switch (table) {
+                .tools => view.tool == row,
+                .runs => view.focus == row,
+            };
+            if (hit.clicked or hit.activated) {
+                switch (table) {
+                    .tools => view.tool = if (on) null else row,
+                    .runs => view.focus = row,
+                }
+                ctx.refresh(@src());
+            }
+            const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
+                .flex_row().w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm)
+                .rounded(.chip).tag(if (place == 0) "profiler_first_row" else "")
+                .bg(if (on) .selection else if (hit.hovered) .hover else .none));
+            defer line.end(ctx);
+            try view.draw_dot(ctx, sizes, table, row);
+            for (std.enums.values(Column)) |column| {
+                var buffer: [32]u8 = undefined;
+                var w: Writer = .fixed(&buffer);
+                var bytes: []const u8 = undefined;
+                if (column == .name) {
+                    bytes = switch (table) {
+                        .tools => view.model.tools[row].name,
+                        .runs => view.model.lane_name(row),
+                    };
+                } else {
+                    write_value(&w, column, view.model.value(table, row, column)) catch unreachable;
+                    bytes = w.buffered();
+                }
+                const failing = table == .tools and column == .count and
+                    view.model.tools[row].errors > 0;
+                try draw_cell(
+                    ctx,
+                    @backingInt(column),
+                    column_width(column),
+                    bytes,
+                    if (failing) .danger_text else if (column == .name) .strong else .text,
+                );
+            }
+        }
+    }
+
+    fn draw_dot(
+        view: *const ProfilerView,
+        ctx: *Context,
+        sizes: Sizes,
+        table: Table,
+        row: u32,
+    ) Error!void {
+        const depth: f32 = switch (table) {
+            .tools => 0,
+            .runs => @floatFromInt(std.math.clamp(view.model.lanes[row].depth, 0, DEPTH_SHOWN_MAX)),
+        };
+        if (depth > 0) try blank(ctx, @src(), .{ .fixed = depth * sizes.depth });
+        const pixels = ctx.metrics.unit == .pixel;
+        const side = if (pixels) 8 * sizes.unit else 1;
+        const dot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .w(.{ .fixed = side }).h(.{ .fixed = side }).rounded(.round)
+            .bg(switch (table) {
+            .tools => tool_color(view.model.tools[row].name),
+            .runs => if (row == 0) .accent else .success,
+        }));
+        dot.end(ctx);
+        try blank(ctx, @src(), .{ .fixed = if (pixels) 8 * sizes.unit else 1 });
+    }
+
+    fn draw_table_head(view: *ProfilerView, ctx: *Context, sizes: Sizes, table: Table) Error!void {
+        const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm));
+        defer head.end(ctx);
+        for (std.enums.values(Column)) |column| {
+            const id = try ctx.make_id(@src(), .{ .number = @backingInt(column) });
+            const hit = try element.interact(ctx, @src(), id, .{});
+            const sort = view.sorts.get(table);
+            const by = sort != null and sort.?.column == column;
+            if (hit.clicked or hit.activated) {
+                view.sorts.set(table, .{
+                    .column = column,
+                    .descending = if (by) !sort.?.descending else column != .name,
+                });
+                ctx.refresh(@src());
+            }
+            const logical = column_width(column);
+            const window = elements.open(ctx);
+            const base = div().with_id(id).hit(hit).tag(switch (column) {
+                .name => "profiler_sort_name",
+                .count => "profiler_sort_count",
+                .total => "profiler_sort_total",
+                .mean => "profiler_sort_mean",
+                .tokens => "profiler_sort_tokens",
+                .cost => "profiler_sort_cost",
+            }).flex_row().w(cell_width(ctx, logical));
+            const cell = try window.begin_and_close(
+                ctx,
+                if (logical == 0) base else base.justify_end(),
+            );
+            defer cell.end(ctx);
+            var buffer: [24]u8 = undefined;
+            const mark = if (!by) "" else if (sort.?.descending) " ↓" else " ↑";
+            const title = column_label(table, column);
+            const name = std.mem.print(&buffer, "{s}{s}", .{ title, mark }) catch unreachable;
+            _ = try titan.label(ctx, @src(), name, .{
+                .role = .small,
+                .color = if (by or hit.hovered) .strong else .muted,
+                .wrap = .none,
+            });
+        }
+    }
+
+    fn write_value(w: *Writer, column: Column, value: f64) Writer.Error!void {
+        if (value < 0) return w.writeAll("-");
+        switch (column) {
+            .name => unreachable,
+            .count => try w.print("{d:.0}", .{value}),
+            .total, .mean => try model_file.write_duration(w, @intFromFloat(value)),
+            .tokens, .cost => try model_file.write_count(w, @intFromFloat(value)),
+        }
+    }
+
+    const AUDIT = [_]struct { name: []const u8, width: f32 }{
+        .{ .name = "Run", .width = 0 },
+        .{ .name = "Turns", .width = 56 },
+        .{ .name = "Calls", .width = 56 },
+        .{ .name = "Errors", .width = 56 },
+        .{ .name = "In", .width = 60 },
+        .{ .name = "Out", .width = 60 },
+        .{ .name = "Read", .width = 64 },
+        .{ .name = "Written", .width = 64 },
+        .{ .name = "Hit", .width = 50 },
+        .{ .name = "Context", .width = 116 },
+        .{ .name = "Growth", .width = 64 },
+        .{ .name = "Breaks", .width = 60 },
+    };
+
+    /// Per run, all runs first: the tokens, the cache hit, the context from first to last, its
+    /// mean growth and the cache breaks. Under the table, each break with its cause.
+    fn draw_audit(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_audit_body").w(.grow).h(.grow).min_w(0));
+        defer box.end(ctx);
+        {
+            const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+                .w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm));
+            defer head.end(ctx);
+            for (AUDIT, 0..) |column, i| try draw_cell(ctx, i, column.width, column.name, .muted);
+        }
+        const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
+        defer body.end(ctx);
+        for (0..view.model.totals.len + 1) |i| {
+            const t = if (i == 0) view.model.total else view.model.totals[i - 1];
+            const line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(i)
+                .flex_row().w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm)
+                .bg(if (i == view.focus + 1) .selection else .none).rounded(.chip));
+            defer line.end(ctx);
+            for (AUDIT, 0..) |column, c| {
+                var buffer: [48]u8 = undefined;
+                var w: Writer = .fixed(&buffer);
+                if (c > 0) write_audit(&w, c, t) catch unreachable;
+                const bytes = if (c > 0)
+                    w.buffered()
+                else if (i == 0) "All runs" else view.model.lane_name(i - 1);
+                const color: ColorToken = if (c == 0)
+                    .strong
+                else if (c == 8 and t.hit() != null)
+                    hit_color(t.hit().?)
+                else if (c == 3 and t.errors > 0) .danger_text else .text;
+                try draw_cell(ctx, c, column.width, bytes, color);
+            }
+        }
+        var buffer: [256]u8 = undefined;
+        const title = std.mem.print(&buffer, "Cache breaks: {d}", .{view.model.breaks.len}) catch
+            unreachable;
+        _ = try titan.label(ctx, @src(), title, .{ .role = .small, .color = .muted });
+        for (view.model.breaks, 0..) |it, i| {
+            const turn = view.model.lanes[it.lane].turns[it.turn];
+            const id = try ctx.make_id(@src(), .{ .number = i });
+            const hit = try element.interact(ctx, @src(), id, .{});
+            if (hit.clicked or hit.activated) {
+                view.focus = it.lane;
+                view.show_turns(it.turn, it.turn);
+                ctx.refresh(@src());
+            }
+            var w: Writer = .fixed(&buffer);
+            write_break(&w, view.model.lane_name(it.lane), it, turn) catch {
+                // A long run name is cut at the buffer.
+            };
+            const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
+                .flex_row().w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm)
+                .overflow_hidden().bg(if (hit.hovered) .hover else .none).rounded(.chip));
+            defer line.end(ctx);
+            _ = try titan.label(ctx, @src(), w.buffered(), .{ .role = .small, .wrap = .none });
+        }
+    }
+
+    fn write_audit(w: *Writer, column: usize, t: model_file.Totals) Writer.Error!void {
+        switch (column) {
+            1 => try w.print("{d}", .{t.turns}),
+            2 => try w.print("{d}", .{t.calls}),
+            3 => try w.print("{d}", .{t.errors}),
+            4 => try model_file.write_count(w, t.input),
+            5 => try model_file.write_count(w, t.output),
+            6 => try model_file.write_count(w, t.cache_read),
+            7 => try model_file.write_count(w, t.cache_write),
+            8 => if (t.hit()) |hit| try w.print("{d:.0}%", .{hit * 100}) else try w.writeAll("-"),
+            9 => if (t.context_last == 0) try w.writeAll("-") else {
+                try model_file.write_count(w, t.context_first);
+                try w.writeAll(" → ");
+                try model_file.write_count(w, t.context_last);
+            },
+            10 => try model_file.write_count(w, t.growth()),
+            11 => try w.print("{d}", .{t.breaks}),
+            else => unreachable,
+        }
+    }
+
+    fn write_break(
+        w: *Writer,
+        name: []const u8,
+        it: model_file.Break,
+        turn: model_file.Turn,
+    ) Writer.Error!void {
+        try model_file.write_clock(w, turn.start, true);
+        const cause = it.cause.label();
+        try w.print(" · turn {d} of {s} · {s} · read ", .{ it.turn + 1, name, cause });
+        try model_file.write_count(w, turn.cache_read);
+        try w.writeAll(", written ");
+        try model_file.write_count(w, turn.cache_write);
+        try w.writeAll(" · context ");
+        try model_file.write_count(w, it.before);
+        try w.writeAll(" → ");
+        try model_file.write_count(w, turn.context);
+    }
+
+    /// The clicked zone, and what the times are.
+    fn draw_info(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_zone_detail").w(.{ .fixed = sizes.info }).h(.grow).p(.md).gap(.xs)
+            .bg(.input).border_1().border_color(.border).rounded(.card).overflow_y_scroll());
+        defer box.end(ctx);
+        _ = try titan.label(ctx, @src(), "Zone", .{ .role = .small, .color = .muted });
+        if (view.picked) |pick| {
+            var buffer: [DETAIL_BYTES_MAX]u8 = undefined;
+            var w: Writer = .fixed(&buffer);
+            view.model.describe(&w, pick) catch {
+                // A long argument is cut at the buffer.
+            };
+            _ = try titan.label(ctx, @src(), w.buffered(), .{ .role = .small, .color = .strong });
+        } else _ = try titan.label(ctx, @src(), "Click a zone to see its details.", .{
+            .role = .small,
+            .color = .faint_text,
+        });
+        var foot: [256]u8 = undefined;
+        var w: Writer = .fixed(&foot);
+        if (view.model.gaps > 0) w.print(
+            "{d} zones have a time that the session does not record; their left edge is marked. ",
+            .{view.model.gaps},
+        ) catch unreachable;
+        w.writeAll("Wheel: zoom. Drag: move. Wheel over the names: scroll.") catch unreachable;
+        _ = try titan.label(ctx, @src(), w.buffered(), .{ .role = .small, .color = .faint_text });
+    }
+
+    /// A card beside the pointer with what is under it.
+    fn draw_tip(
+        view: *const ProfilerView,
+        ctx: *Context,
+        at: titan.metrics.Point,
+        hit: Hit,
+    ) Error!void {
+        var buffer: [DETAIL_BYTES_MAX]u8 = undefined;
+        var w: Writer = .fixed(&buffer);
+        switch (hit) {
+            .none => return,
+            .many => |count| w.print("{d} zones here: zoom in to see them", .{count}) catch
+                unreachable,
+            .zone => |pick| view.model.describe(&w, pick) catch {
+                // A long argument is cut at the buffer.
+            },
+        }
+        const sizes: Sizes = .of(&ctx.metrics);
+        const line_h = ctx.text_size(.small, "X").height;
+        const pixels = ctx.metrics.unit == .pixel;
+        const wide_max: f32 = if (pixels) 420 * sizes.unit else 50;
+        const pad: f32 = if (pixels) 8 * sizes.unit else 1;
+        var wide: f32 = 0;
+        var count: f32 = 0;
+        var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+        while (lines.next()) |line| {
+            wide = @max(wide, ctx.text_size(.small, line).width);
+            count += 1;
+        }
+        const width = @min(wide, wide_max) + 2 * pad + 2;
+        const height = count * line_h + 2 * pad;
+        const window = ctx.metrics.size;
+        const x = if (at.x + 2 * pad + width > window.width) at.x - pad - width else at.x + 2 * pad;
+        const below = at.y + 2 * pad;
+        const y = if (below + height > window.height) at.y - pad - height else below;
+        const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_tip").anchored().left(@max(x, 0)).top(@max(y, 0)).layer(.tooltip)
+            .pointer_passthrough().w(.{ .fixed = width }).inset_x(pad).inset_y(pad)
+            .bg(.raised).border_1().border_color(.border).rounded(.chip));
+        defer card.end(ctx);
+        lines.reset();
+        var index: u32 = 0;
+        while (lines.next()) |line| : (index += 1) {
+            var cut: [DETAIL_BYTES_MAX]u8 = undefined;
+            _ = try titan.label(ctx, @src(), sidebar.fit_text(ctx, .small, line, wide_max, &cut), .{
+                .key = .{ .number = index },
+                .role = .small,
+                .color = if (index == 0) .strong else .text,
+                .wrap = .none,
             });
         }
     }
 };
 
-fn draw_kpi_tile(
-    ctx: *Context,
-    key_idx: usize,
-    tag: []const u8,
-    label: []const u8,
-    value: []const u8,
-    value_color: titan.command.ColorToken,
+fn bar_cost(turns: []const model_file.Turn) f64 {
+    var sum: f64 = 0;
+    for (turns) |turn| sum += model_file.equiv(turn);
+    return sum;
+}
+
+fn hit_color(hit: f64) ColorToken {
+    return if (hit >= 0.8) .success else if (hit >= 0.5) .warning else .danger;
+}
+
+const Family = enum { bash, codemode, read, ls, edit, write, grep, find, lsp, check };
+
+fn tool_color(name: []const u8) ColorToken {
+    const family = std.meta.stringToEnum(Family, name) orelse {
+        const others = [_]ColorToken{ .tool, .focus, .muted, .border_focus };
+        var hash: u32 = 0;
+        for (name) |byte| hash = hash *% 31 +% byte;
+        return others[hash % others.len];
+    };
+    return switch (family) {
+        .bash => .warning,
+        .codemode => .accent,
+        .read, .ls => .tool,
+        .edit, .write => .success,
+        .grep, .find, .lsp => .focus,
+        .check => .muted,
+    };
+}
+
+/// An empty box of a fixed width.
+fn blank(ctx: *Context, comptime src: std.lang.SourceLocation, width: element.Sizing) Error!void {
+    const box = try elements.open(ctx).begin_and_close(ctx, div().at(src).w(width));
+    box.end(ctx);
+}
+
+/// A full canvas drops what is left: the axis stays usable.
+fn rect(canvas: titan.Canvas, bounds: Rect, options: titan.Canvas.RectOptions) Error!void {
+    canvas.draw_rect(bounds, options) catch |err| switch (err) {
+        error.CanvasFull => {},
+        else => |rest| return rest,
+    };
+}
+
+fn text(
+    canvas: titan.Canvas,
+    at: titan.metrics.Point,
+    bytes: []const u8,
+    options: titan.Canvas.TextOptions,
 ) Error!void {
-    const tile_id = try ctx.make_id(@src(), .{ .number = key_idx });
-    const tile = try elements.open(ctx).begin_and_close(ctx, div().with_id(tile_id)
-        .tag(tag).flex_col().w(.grow).p(.xs).gap(.xs).bg(.raised).rounded(.inner)
-        .child(elements.text(label).text_role(.small).text_color(.muted))
-        .child(elements.text(value).text_role(.bold).text_color(value_color)));
-    tile.end(ctx);
-}
-
-fn format_tokens_compact(buf: *[32]u8, peak: i64, total: i64) []const u8 {
-    var pk_buf: [32]u8 = undefined;
-    var tot_buf: [32]u8 = undefined;
-    if (peak > 0 and total > 0 and total != peak) {
-        return std.mem.print(
-            buf,
-            "{s} / {s}",
-            .{
-                subagent_activity.fmt_tokens(total, &tot_buf),
-                subagent_activity.fmt_tokens(peak, &pk_buf),
-            },
-        ) catch "0";
-    }
-    const v = if (peak > 0) peak else total;
-    return std.mem.print(buf, "{s}", .{subagent_activity.fmt_tokens(v, &pk_buf)}) catch "0";
-}
-
-fn format_duration(buf: []u8, ms: i64) []const u8 {
-    if (ms <= 0) return "0 ms";
-    if (ms < 1000) return std.mem.print(buf, "{d} ms", .{ms}) catch "0 ms";
-    const total_s: u64 = @intCast(@divTrunc(ms, 1000));
-    if (total_s < 60) {
-        const tenths: u64 = @intCast(@divTrunc(@mod(ms, 1000), 100));
-        return std.mem.print(buf, "{d}.{d} s", .{ total_s, tenths }) catch "0 s";
-    }
-    const mins = total_s / 60;
-    const secs = total_s % 60;
-    return std.mem.print(buf, "{d}m {d}s", .{ mins, secs }) catch "0m";
-}
-
-fn tool_stat_less(mode: ToolSort, a: ToolStat, b: ToolStat) bool {
-    return switch (mode) {
-        .calls => if (a.calls != b.calls)
-            a.calls > b.calls
-        else
-            std.mem.lessThan(u8, a.name, b.name),
-        .errors => if (a.errors != b.errors)
-            a.errors > b.errors
-        else
-            std.mem.lessThan(u8, a.name, b.name),
-        .share => if (a.share_pct != b.share_pct)
-            a.share_pct > b.share_pct
-        else
-            std.mem.lessThan(u8, a.name, b.name),
-        .name => std.mem.lessThan(u8, a.name, b.name),
+    canvas.text(at, bytes, options) catch |err| switch (err) {
+        error.CanvasFull => {},
+        else => |rest| return rest,
     };
-}
-
-fn dupe_trimmed(alloc: Allocator, raw: []const u8, max_len: usize) Allocator.Error![]const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0 or max_len == 0) return "";
-    var n = @min(trimmed.len, max_len);
-    if (n < trimmed.len) {
-        while (n > 0 and (trimmed[n] & 0xc0) == 0x80) : (n -= 1) {}
-    }
-    if (n == 0) return "";
-    const out = try alloc.alloc(u8, n);
-    for (trimmed[0..n], 0..) |ch, i| {
-        out[i] = if (ch == '\n' or ch == '\r' or ch == '\t') ' ' else ch;
-    }
-    return out;
-}
-
-fn extract_json_path(extra: []const u8) ?[]const u8 {
-    const needle = "\"path\"";
-    const idx = std.mem.indexOf(u8, extra, needle) orelse return null;
-    const rest = extra[idx + needle.len ..];
-    const colon = std.mem.indexOfScalar(u8, rest, ':') orelse return null;
-    const after = std.mem.trimStart(u8, rest[colon + 1 ..], " \t");
-    if (after.len < 2 or after[0] != '"') return null;
-    const end = std.mem.indexOfScalarPos(u8, after, 1, '"') orelse return null;
-    if (end <= 1) return null;
-    return after[1..end];
-}
-
-const READ_TOOLS = std.StaticStringMap(void).initComptime(.{
-    .{ "read", {} },
-    .{ "read_file", {} },
-    .{ "Read", {} },
-});
-
-fn is_read_tool(name: []const u8) bool {
-    return READ_TOOLS.has(name);
-}
-
-fn is_plan_tool(name: []const u8) bool {
-    return std.mem.indexOf(u8, name, "plan") != null or
-        std.mem.indexOf(u8, name, "Plan") != null;
-}
-
-/// Computes an owned, read-only profiler snapshot from the live session state.
-pub fn compute_snapshot(gpa: Allocator, source: Source) Allocator.Error!Snapshot {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const alloc = arena.allocator();
-
-    var turns: std.ArrayList(TurnPoint) = .empty;
-    var lanes: std.ArrayList(Lane) = .empty;
-    var zones: std.ArrayList(Zone) = .empty;
-    var tool_map: std.array_hash_map.String(ToolStat) = .empty;
-    var read_counts: std.array_hash_map.String(u32) = .empty;
-    var findings: std.ArrayList(AuditFinding) = .empty;
-
-    const session_id = try alloc.dupe(u8, source.session_id);
-    const model = try alloc.dupe(u8, source.model);
-
-    var main_lane: Lane = .{
-        .id = if (session_id.len > 0) session_id else "main",
-        .label = "Main session",
-        .is_main = true,
-        .state_caption = if (source.timeline.busy()) "Running" else "Idle",
-        .status = if (source.timeline.busy()) .running else .ok,
-    };
-
-    var total_tools: u32 = 0;
-    var error_count: u32 = 0;
-    var elapsed_sum_ms: i64 = 0;
-    var min_ts_ms: i64 = 0;
-    var max_ts_ms: i64 = 0;
-    var cur_turn_id: []const u8 = "";
-    var cur_turn_idx: ?u32 = null;
-    var running_ctx: i64 = 0;
-    var context_peak: i64 = source.status.context_tokens orelse 0;
-    var error_streak: u32 = 0;
-    var seq: u32 = 0;
-
-    const row_count = source.timeline.row_count();
-    for (0..row_count) |ri| {
-        const row = source.timeline.row(@intCast(ri));
-        const row_ts_ms: i64 = if (row.at_s) |s| s * 1000 else 0;
-        if (row_ts_ms > 0) {
-            if (min_ts_ms == 0 or row_ts_ms < min_ts_ms) min_ts_ms = row_ts_ms;
-            if (row_ts_ms > max_ts_ms) max_ts_ms = row_ts_ms;
-        }
-
-        const starts_turn = blk: {
-            if (cur_turn_idx == null) break :blk true;
-            if (row.turn.len > 0 and !std.mem.eql(u8, row.turn, cur_turn_id)) break :blk true;
-            if (row.turn.len == 0 and row.kind == .user_message and !row.steer) break :blk true;
-            break :blk false;
-        };
-
-        if (starts_turn) {
-            const idx: u32 = @intCast(turns.items.len);
-            cur_turn_id = if (row.turn.len > 0) try alloc.dupe(u8, row.turn) else "";
-            cur_turn_idx = idx;
-            try turns.append(alloc, .{
-                .turn_index = idx,
-                .turn_id = cur_turn_id,
-                .context_tokens = running_ctx,
-                .start_ms = row_ts_ms,
-                .end_ms = row_ts_ms,
-            });
-            seq += 1;
-            var tname_buf: [24]u8 = undefined;
-            const tname = std.mem.print(&tname_buf, "Turn {d}", .{idx + 1}) catch "Turn";
-            try zones.append(alloc, .{
-                .id = @intCast(zones.items.len),
-                .lane_index = 0,
-                .turn_index = idx,
-                .kind = .turn,
-                .status = .ok,
-                .name = try alloc.dupe(u8, tname),
-                .seq = seq,
-                .output_summary = try dupe_trimmed(alloc, row.body, SUMMARY_BYTES_MAX),
-            });
-        }
-
-        const tidx = cur_turn_idx.?;
-        const turn_ptr = &turns.items[tidx];
-        if (row_ts_ms > 0) {
-            if (turn_ptr.start_ms == 0 or row_ts_ms < turn_ptr.start_ms) {
-                turn_ptr.start_ms = row_ts_ms;
-            }
-            if (row_ts_ms > turn_ptr.end_ms) turn_ptr.end_ms = row_ts_ms;
-        }
-
-        // Approximate token growth from row bytes (~4 bytes/token) if no exact count yet
-        const est_tok: i64 = @intCast((row.body.len + row.extra.len) / 4);
-        running_ctx += est_tok;
-        if (running_ctx > context_peak) context_peak = running_ctx;
-        turn_ptr.context_tokens = running_ctx;
-
-        const is_failed = switch (row.detail) {
-            .command => |cmd| row.state == .failed or (cmd.exit != null and cmd.exit.? != 0),
-            .notice => |n| n.level == .@"error",
-            else => row.state == .failed,
-        };
-        if (is_failed) {
-            error_count += 1;
-            main_lane.error_count += 1;
-            turn_ptr.error_count += 1;
-            error_streak += 1;
-            if (error_streak == ERROR_BURST_STREAK) {
-                var d_buf: [96]u8 = undefined;
-                const detail = std.mem.print(
-                    &d_buf,
-                    "{d} consecutive failures detected on turn {d}.",
-                    .{ error_streak, tidx + 1 },
-                ) catch "Consecutive failures detected.";
-                try findings.append(alloc, .{
-                    .kind = .error_burst,
-                    .severity = .err,
-                    .title = try alloc.dupe(u8, "Consecutive tool/command failures"),
-                    .detail = try alloc.dupe(u8, detail),
-                    .turn_index = tidx,
-                });
-            }
-        } else if (row.kind == .tool_call or row.kind == .command) {
-            error_streak = 0;
-        }
-
-        switch (row.kind) {
-            .agent_message => {
-                if (std.mem.trim(u8, row.body, " \t\r\n").len > 0) {
-                    turn_ptr.has_output = true;
-                }
-            },
-            .tool_call => {
-                total_tools += 1;
-                main_lane.tool_count += 1;
-                turn_ptr.tool_count += 1;
-                const tool_name = if (row.title.len > 0)
-                    try alloc.dupe(u8, row.title)
-                else
-                    "tool";
-                var dur_ms: i64 = 0;
-                if (row.detail == .tool) {
-                    const t = row.detail.tool;
-                    if (t.duration_ms) |d| {
-                        dur_ms = @max(0, d);
-                    } else if (t.started_ms > 0 and t.ended_ms > t.started_ms) {
-                        dur_ms = t.ended_ms - t.started_ms;
-                    }
-                    if (t.started_ms > 0 and (min_ts_ms == 0 or t.started_ms < min_ts_ms)) {
-                        min_ts_ms = t.started_ms;
-                    }
-                    if (t.ended_ms > max_ts_ms) max_ts_ms = t.ended_ms;
-                }
-                elapsed_sum_ms += dur_ms;
-                main_lane.duration_ms += dur_ms;
-
-                const gop = try tool_map.getOrPut(alloc, tool_name);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = .{ .name = tool_name };
-                }
-                gop.value_ptr.calls += 1;
-                if (is_failed) gop.value_ptr.errors += 1;
-                gop.value_ptr.total_ms += dur_ms;
-
-                if (is_read_tool(tool_name)) {
-                    if (extract_json_path(row.extra)) |path| {
-                        const key = try alloc.dupe(u8, path);
-                        const rgop = try read_counts.getOrPut(alloc, key);
-                        if (!rgop.found_existing) rgop.value_ptr.* = 0;
-                        rgop.value_ptr.* += 1;
-                    }
-                }
-
-                seq += 1;
-                const z_status: ZoneStatus = if (is_failed)
-                    .failed
-                else if (row.state == .running or row.state == .pending)
-                    .running
-                else
-                    .ok;
-                try zones.append(alloc, .{
-                    .id = @intCast(zones.items.len),
-                    .lane_index = 0,
-                    .turn_index = tidx,
-                    .kind = if (is_plan_tool(tool_name)) .plan else .tool,
-                    .status = z_status,
-                    .name = tool_name,
-                    .seq = seq,
-                    .duration_ms = dur_ms,
-                    .args_summary = try dupe_trimmed(alloc, row.extra, SUMMARY_BYTES_MAX),
-                    .output_summary = try dupe_trimmed(alloc, row.body, SUMMARY_BYTES_MAX),
-                });
-            },
-            .command => {
-                total_tools += 1;
-                main_lane.tool_count += 1;
-                turn_ptr.tool_count += 1;
-                const cmd_name = "command";
-                const gop = try tool_map.getOrPut(alloc, cmd_name);
-                if (!gop.found_existing) gop.value_ptr.* = .{ .name = cmd_name };
-                gop.value_ptr.calls += 1;
-                if (is_failed) gop.value_ptr.errors += 1;
-
-                seq += 1;
-                try zones.append(alloc, .{
-                    .id = @intCast(zones.items.len),
-                    .lane_index = 0,
-                    .turn_index = tidx,
-                    .kind = .command,
-                    .status = if (is_failed) .failed else .ok,
-                    .name = if (row.title.len > 0)
-                        try dupe_trimmed(alloc, row.title, 48)
-                    else
-                        cmd_name,
-                    .seq = seq,
-                    .output_summary = try dupe_trimmed(alloc, row.body, SUMMARY_BYTES_MAX),
-                });
-            },
-            .compaction => {
-                if (row.detail == .compaction) {
-                    const c = row.detail.compaction;
-                    if (c.tokens_before > context_peak) context_peak = c.tokens_before;
-                    if (c.tokens_after >= 0) {
-                        running_ctx = c.tokens_after;
-                        turn_ptr.context_tokens = running_ctx;
-                    }
-                }
-                seq += 1;
-                try zones.append(alloc, .{
-                    .id = @intCast(zones.items.len),
-                    .lane_index = 0,
-                    .turn_index = tidx,
-                    .kind = .compaction,
-                    .status = .ok,
-                    .name = "compaction",
-                    .seq = seq,
-                    .output_summary = try dupe_trimmed(alloc, row.body, SUMMARY_BYTES_MAX),
-                });
-            },
-            .notice => {
-                if (is_failed) {
-                    seq += 1;
-                    try zones.append(alloc, .{
-                        .id = @intCast(zones.items.len),
-                        .lane_index = 0,
-                        .turn_index = tidx,
-                        .kind = .notice,
-                        .status = .failed,
-                        .name = if (row.title.len > 0)
-                            try dupe_trimmed(alloc, row.title, 48)
-                        else
-                            "error",
-                        .seq = seq,
-                        .output_summary = try dupe_trimmed(alloc, row.body, SUMMARY_BYTES_MAX),
-                    });
-                }
-            },
-            else => {},
-        }
-    }
-
-    // Anchor context curve to authoritative status.context_tokens by shifting
-    // all turns uniformly with the unmeasured baseline (system prompt / prior history).
-    var base_ctx_offset: i64 = 0;
-    if (source.status.context_tokens) |ctx_tok| {
-        if (ctx_tok > context_peak) context_peak = ctx_tok;
-        if (turns.items.len > 0) {
-            const last_est = turns.items[turns.items.len - 1].context_tokens;
-            if (ctx_tok > last_est) {
-                base_ctx_offset = ctx_tok - last_est;
-                for (turns.items) |*t| {
-                    t.context_tokens += base_ctx_offset;
-                    if (t.context_tokens > context_peak) context_peak = t.context_tokens;
-                }
-            }
-        }
-    }
-
-    const total_tokens = source.status.input + source.status.output +
-        source.status.cache_read + source.status.cache_write;
-    main_lane.tokens = if (total_tokens > 0) total_tokens else context_peak;
-    const elapsed_ms = if (max_ts_ms > min_ts_ms and min_ts_ms > 0)
-        max_ts_ms - min_ts_ms
-    else
-        elapsed_sum_ms;
-    if (main_lane.duration_ms == 0) main_lane.duration_ms = elapsed_ms;
-
-    if (turns.items.len > 0 or total_tools > 0 or source.subagents.count > 0) {
-        try lanes.append(alloc, main_lane);
-    }
-
-    // Subagent lanes
-    const sub_count = source.subagents.count;
-    for (0..sub_count) |si| {
-        const sid = source.subagents.session_id(@intCast(si));
-        const st = source.subagents.states[si];
-        const meta = &source.subagents.meta[si];
-        const lane_idx: u32 = @intCast(lanes.items.len);
-        const sub_dur: i64 = if (meta.started_ms > 0 and meta.ended_ms > meta.started_ms)
-            meta.ended_ms - meta.started_ms
-        else
-            0;
-        const raw_label = if (meta.agent.get().len > 0)
-            meta.agent.get()
-        else if (meta.task.get().len > 0)
-            meta.task.get()
-        else
-            sid;
-        const z_status: ZoneStatus = switch (st) {
-            .failed, .died => .failed,
-            .running, .queued, .sleeping => .running,
-            .done, .cancelled => .ok,
-        };
-        if (z_status == .failed) error_count += 1;
-        try lanes.append(alloc, .{
-            .id = try alloc.dupe(u8, sid),
-            .label = try dupe_trimmed(alloc, raw_label, 48),
-            .is_main = false,
-            .state_caption = st.caption(),
-            .status = z_status,
-            .depth = meta.depth,
-            .tokens = meta.input + meta.output,
-            .error_count = if (z_status == .failed) 1 else 0,
-            .duration_ms = sub_dur,
-        });
-        seq += 1;
-        const last_turn: u32 = if (turns.items.len > 0) @intCast(turns.items.len - 1) else 0;
-        try zones.append(alloc, .{
-            .id = @intCast(zones.items.len),
-            .lane_index = lane_idx,
-            .turn_index = last_turn,
-            .kind = .subagent,
-            .status = z_status,
-            .name = try dupe_trimmed(alloc, raw_label, 40),
-            .seq = seq,
-            .duration_ms = sub_dur,
-            .args_summary = try dupe_trimmed(alloc, meta.task.get(), SUMMARY_BYTES_MAX),
-            .output_summary = try dupe_trimmed(alloc, meta.result.get(), SUMMARY_BYTES_MAX),
-        });
-    }
-
-    // Audit checks: repeated reads, turn error bursts, context spikes, zero-progress turns.
-    var read_it = read_counts.iterator();
-    while (read_it.next()) |entry| {
-        if (entry.value_ptr.* >= REPEAT_READ_THRESHOLD) {
-            var d_buf: [192]u8 = undefined;
-            const detail = std.mem.print(
-                &d_buf,
-                "{s} was read {d} times in this session.",
-                .{ entry.key_ptr.*, entry.value_ptr.* },
-            ) catch "File read repeatedly.";
-            try findings.append(alloc, .{
-                .kind = .repeat_read,
-                .severity = .warn,
-                .title = try alloc.dupe(u8, entry.key_ptr.*),
-                .detail = try alloc.dupe(u8, detail),
-            });
-        }
-    }
-
-    var prev_ctx: i64 = base_ctx_offset;
-    const ctx_win = source.status.context_window;
-    for (turns.items) |turn| {
-        if (turn.error_count >= ERROR_BURST_TURN) {
-            var d_buf: [96]u8 = undefined;
-            const detail = std.mem.print(
-                &d_buf,
-                "Turn {d} recorded {d} errors.",
-                .{ turn.turn_index + 1, turn.error_count },
-            ) catch "High error count on turn.";
-            try findings.append(alloc, .{
-                .kind = .error_burst,
-                .severity = .err,
-                .title = try alloc.dupe(u8, "Error burst in turn"),
-                .detail = try alloc.dupe(u8, detail),
-                .turn_index = turn.turn_index,
-            });
-        }
-        const delta = turn.context_tokens - prev_ctx;
-        const spike_thresh = if (ctx_win > 0) @divTrunc(ctx_win, 4) else CONTEXT_SPIKE_TOKENS;
-        if (delta >= spike_thresh and delta >= CONTEXT_SPIKE_TOKENS) {
-            var d_buf: [96]u8 = undefined;
-            var tok_buf: [32]u8 = undefined;
-            const detail = std.mem.print(
-                &d_buf,
-                "Turn {d} added +{s} context tokens.",
-                .{ turn.turn_index + 1, subagent_activity.fmt_tokens(delta, &tok_buf) },
-            ) catch "Large context growth spike.";
-            try findings.append(alloc, .{
-                .kind = .context_spike,
-                .severity = .warn,
-                .title = try alloc.dupe(u8, "Context growth spike"),
-                .detail = try alloc.dupe(u8, detail),
-                .turn_index = turn.turn_index,
-            });
-        }
-        if (turn.tool_count == 0 and !turn.has_output and turn.turn_index + 1 < turns.items.len) {
-            var d_buf: [96]u8 = undefined;
-            const detail = std.mem.print(
-                &d_buf,
-                "Turn {d} finished with no tool calls and no assistant reply.",
-                .{turn.turn_index + 1},
-            ) catch "Zero-progress turn.";
-            try findings.append(alloc, .{
-                .kind = .zero_progress,
-                .severity = .warn,
-                .title = try alloc.dupe(u8, "Zero-progress turn"),
-                .detail = try alloc.dupe(u8, detail),
-                .turn_index = turn.turn_index,
-            });
-        }
-        prev_ctx = turn.context_tokens;
-    }
-
-    if (ctx_win > 0 and context_peak * 100 >= ctx_win * CONTEXT_HIGH_PCT) {
-        var d_buf: [96]u8 = undefined;
-        const pct = @divTrunc(context_peak * 100, ctx_win);
-        const detail = std.mem.print(
-            &d_buf,
-            "Context reached {d}% of the window.",
-            .{pct},
-        ) catch "Context near window limit.";
-        try findings.append(alloc, .{
-            .kind = .context_spike,
-            .severity = .warn,
-            .title = try alloc.dupe(u8, "High context utilization"),
-            .detail = try alloc.dupe(u8, detail),
-        });
-    }
-
-    // Finalize tool stats with share_pct
-    var tools: std.ArrayList(ToolStat) = .empty;
-    var t_it = tool_map.iterator();
-    while (t_it.next()) |entry| {
-        var st = entry.value_ptr.*;
-        st.share_pct = if (total_tools > 0)
-            @as(f32, @floatFromInt(st.calls)) * 100.0 / @as(f32, @floatFromInt(total_tools))
-        else
-            0;
-        try tools.append(alloc, st);
-    }
-
-    return .{
-        .arena = arena,
-        .session_id = session_id,
-        .model = model,
-        .timeline_rev = source.timeline.revision,
-        .subagent_count_seen = sub_count,
-        .total_turns = @intCast(turns.items.len),
-        .total_tools = total_tools,
-        .subagent_runs = sub_count,
-        .error_count = error_count,
-        .context_peak = context_peak,
-        .context_window = ctx_win,
-        .total_tokens = total_tokens,
-        .elapsed_ms = elapsed_ms,
-        .turns = turns.items,
-        .lanes = lanes.items,
-        .zones = zones.items,
-        .tools = tools.items,
-        .findings = findings.items,
-    };
-}
-
-const testing = std.testing;
-
-test "profiler: empty snapshot has zero KPIs and clean empty flag" {
-    var tl = Timeline.init(testing.allocator);
-    defer tl.deinit();
-    var subs = subagent_tabs.Tabs.init(testing.allocator);
-    defer subs.deinit();
-    const st: status_file.Status = .{};
-
-    var snap = try compute_snapshot(testing.allocator, .{
-        .session_id = "s-empty",
-        .model = "claude",
-        .timeline = &tl,
-        .subagents = &subs,
-        .status = &st,
-    });
-    defer snap.deinit();
-
-    try testing.expect(snap.is_empty());
-    try testing.expectEqual(@as(u32, 0), snap.total_turns);
-    try testing.expectEqual(@as(u32, 0), snap.total_tools);
-    try testing.expectEqual(@as(u32, 0), snap.error_count);
-    try testing.expectEqual(@as(usize, 0), snap.findings.len);
-}
-
-test "profiler: snapshot extracts turns, tools, errors, repeat reads, and zoom/fit" {
-    const wire = ymir_client.wire;
-    var tl = Timeline.init(testing.allocator);
-    defer tl.deinit();
-    var subs = subagent_tabs.Tabs.init(testing.allocator);
-    defer subs.deinit();
-    var st: status_file.Status = .{};
-    st.update_stats(.{
-        .context_tokens = 180_000,
-        .context_window = 200_000,
-    });
-    st.input = 150_000;
-    st.output = 30_000;
-
-    const user1 = try std.json.parseFromSlice(
-        wire.Value,
-        testing.allocator,
-        "{\"text\":\"hi\"}",
-        .{},
-    );
-    defer user1.deinit();
-    const tool1 = try std.json.parseFromSlice(
-        wire.Value,
-        testing.allocator,
-        "{\"tool\":\"read\",\"args\":{\"path\":\"src/a.zig\"},\"output\":\"ok\"}",
-        .{},
-    );
-    defer tool1.deinit();
-    const user2 = try std.json.parseFromSlice(
-        wire.Value,
-        testing.allocator,
-        "{\"text\":\"next\"}",
-        .{},
-    );
-    defer user2.deinit();
-
-    const items = [_]wire.Item{
-        .{
-            .id = "i1",
-            .turn = "t1",
-            .kind = .user_message,
-            .status = .completed,
-            .data = user1.value,
-        },
-        .{
-            .id = "i2",
-            .turn = "t1",
-            .kind = .tool_call,
-            .status = .completed,
-            .data = tool1.value,
-        },
-        .{
-            .id = "i3",
-            .turn = "t2",
-            .kind = .user_message,
-            .status = .completed,
-            .data = user2.value,
-        },
-    };
-    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
-    defer scratch.deinit();
-    try tl.load(scratch.allocator(), .{
-        .snapshot_seq = 1,
-        .session = .{ .id = "s-1", .status = .idle, .last_seq = 1 },
-        .items = &items,
-    });
-
-    var view: ProfilerView = .{};
-    defer view.deinit();
-    try view.open_modal(testing.allocator, .{
-        .session_id = "s-1",
-        .model = "m-1",
-        .timeline = &tl,
-        .subagents = &subs,
-        .status = &st,
-    });
-    const snap = view.snapshot.?;
-    try testing.expect(!snap.is_empty());
-    try testing.expectEqual(@as(u32, 2), snap.total_turns);
-    try testing.expectEqual(@as(u32, 1), snap.total_tools);
-    try testing.expectEqual(@as(i64, 180_000), snap.context_peak);
-    // High context utilization (>85%) should emit a context_spike finding.
-    try testing.expect(snap.findings.len >= 1);
-
-    view.zoom_in();
-    try testing.expectEqual(@as(u8, 2), view.zoom_level);
-    view.fit();
-    try testing.expectEqual(@as(u8, 1), view.zoom_level);
-    try testing.expectEqual(@as(u32, 0), view.range_start);
-    try testing.expectEqual(@as(u32, 1), view.range_end);
-}
-
-test "profiler: dupe_trimmed clips at UTF-8 codepoint boundary" {
-    var raw: [162]u8 = undefined;
-    @memset(raw[0..159], 'a');
-    // U+2014 em-dash: 3 UTF-8 bytes (0xE2, 0x80, 0x94) starting at index 159.
-    raw[159] = 0xE2;
-    raw[160] = 0x80;
-    raw[161] = 0x94;
-
-    const clipped = try dupe_trimmed(testing.allocator, &raw, 160);
-    defer testing.allocator.free(clipped);
-    try testing.expectEqual(@as(usize, 159), clipped.len);
-    try testing.expect(std.unicode.utf8ValidateSlice(clipped));
-
-    const full = try dupe_trimmed(testing.allocator, &raw, 162);
-    defer testing.allocator.free(full);
-    try testing.expectEqual(@as(usize, 162), full.len);
-    try testing.expect(std.unicode.utf8ValidateSlice(full));
-}
-
-test "profiler: anchored status context_tokens does not emit false context_spike" {
-    const wire = ymir_client.wire;
-    var tl = Timeline.init(testing.allocator);
-    defer tl.deinit();
-    var subs = subagent_tabs.Tabs.init(testing.allocator);
-    defer subs.deinit();
-    var st: status_file.Status = .{};
-    st.update_stats(.{
-        .context_tokens = 100_000,
-        .context_window = 200_000,
-    });
-
-    const user1 = try std.json.parseFromSlice(
-        wire.Value,
-        testing.allocator,
-        "{\"text\":\"hi\"}",
-        .{},
-    );
-    defer user1.deinit();
-    const user2 = try std.json.parseFromSlice(
-        wire.Value,
-        testing.allocator,
-        "{\"text\":\"ok\"}",
-        .{},
-    );
-    defer user2.deinit();
-    const items = [_]wire.Item{
-        .{
-            .id = "i1",
-            .turn = "t1",
-            .kind = .user_message,
-            .status = .completed,
-            .data = user1.value,
-        },
-        .{
-            .id = "i2",
-            .turn = "t2",
-            .kind = .user_message,
-            .status = .completed,
-            .data = user2.value,
-        },
-    };
-    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
-    defer scratch.deinit();
-    try tl.load(scratch.allocator(), .{
-        .snapshot_seq = 1,
-        .session = .{ .id = "s-ctx", .status = .idle, .last_seq = 1 },
-        .items = &items,
-    });
-
-    var snap = try compute_snapshot(testing.allocator, .{
-        .session_id = "s-ctx",
-        .model = "m-1",
-        .timeline = &tl,
-        .subagents = &subs,
-        .status = &st,
-    });
-    defer snap.deinit();
-
-    for (snap.findings) |f| {
-        try testing.expect(f.kind != .context_spike);
-    }
-    try testing.expectEqual(@as(i64, 100_000), snap.turns[1].context_tokens);
-    try testing.expect(snap.turns[0].context_tokens > 99_000);
-}
-
-test "profiler: refresh preserves explicit Turn 1 (0..0) selection" {
-    const wire = ymir_client.wire;
-    var tl = Timeline.init(testing.allocator);
-    defer tl.deinit();
-    var subs = subagent_tabs.Tabs.init(testing.allocator);
-    defer subs.deinit();
-    var st: status_file.Status = .{};
-
-    const user1 = try std.json.parseFromSlice(
-        wire.Value,
-        testing.allocator,
-        "{\"text\":\"a\"}",
-        .{},
-    );
-    defer user1.deinit();
-    const user2 = try std.json.parseFromSlice(
-        wire.Value,
-        testing.allocator,
-        "{\"text\":\"b\"}",
-        .{},
-    );
-    defer user2.deinit();
-    const items = [_]wire.Item{
-        .{
-            .id = "i1",
-            .turn = "t1",
-            .kind = .user_message,
-            .status = .completed,
-            .data = user1.value,
-        },
-        .{
-            .id = "i2",
-            .turn = "t2",
-            .kind = .user_message,
-            .status = .completed,
-            .data = user2.value,
-        },
-    };
-    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
-    defer scratch.deinit();
-    try tl.load(scratch.allocator(), .{
-        .snapshot_seq = 1,
-        .session = .{ .id = "s-r", .status = .idle, .last_seq = 1 },
-        .items = &items,
-    });
-
-    const src: Source = .{
-        .session_id = "s-r",
-        .model = "m-1",
-        .timeline = &tl,
-        .subagents = &subs,
-        .status = &st,
-    };
-    var view: ProfilerView = .{};
-    defer view.deinit();
-    try view.open_modal(testing.allocator, src);
-    try testing.expectEqual(@as(u32, 0), view.range_start);
-    try testing.expectEqual(@as(u32, 1), view.range_end);
-
-    view.range_start = 0;
-    view.range_end = 0;
-    view.custom_range = true;
-    try view.refresh(testing.allocator, src);
-    try testing.expectEqual(@as(u32, 0), view.range_start);
-    try testing.expectEqual(@as(u32, 0), view.range_end);
 }

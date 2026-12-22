@@ -36,7 +36,7 @@ are historical GUI shell-line and sandbox controls intentionally removed from sc
 
 ## Findings to act on first
 
-- **Recent parity milestones landed (Phase 2A–2C and `main`):** Session Profiler & Audit modal (`ui/app/pages/profiler/profiler_view.zig`),
+- **Recent parity milestones landed (Phase 2A–2C and `main`):** Profiler modal (`ui/app/pages/profiler/profiler_view.zig`),
   More → Payload and More → Profiler (`ui/app/layouts/status/status_more.zig`), sidebar `side_search` click-to-open, full tab context menu
   and right `panel_strip` overflow scroll (`ui/app/pages/diff/diff_view.zig`), per-message Copy link / Fork here / Option-all timestamps /
   full-date tooltips / inline Mermaid diagrams / task-list checkboxes / bottom fade and live queued-count tooltip
@@ -991,7 +991,7 @@ are historical GUI shell-line and sandbox controls intentionally removed from sc
 | More → Skills | `src/gui/app_statusrow.odin:731` | done | `ui/app/layouts/status/status_more.zig:98` More bar opens Skills tab (`status_more.zig:306`) with empty-state tooltip. | S | More menu |
 | More → Plugins | `src/gui/app_statusrow.odin:714` | done | `ui/app/layouts/status/status_more.zig:81` More bar opens Plugins/subscription popover (`plugins_open`). | S | More menu |
 | More → Payload | `src/gui/app_statusrow.odin:727` | done | `ui/app/layouts/status/status_more.zig:101` `StatusMore` exposes Payload action opening the last-request payload inspector popover. | S | More menu |
-| More → Profiler | `src/gui/app_statusrow.odin:723` | done | `ui/app/layouts/status/status_more.zig:104` `StatusMore` exposes Profiler action opening `ProfilerView` modal (`ui/app/pages/profiler/profiler_view.zig:285`). | S | More menu |
+| More → Profiler | `src/gui/app_statusrow.odin:723` | done | `ui/app/layouts/status/status_more.zig:104` `StatusMore` exposes Profiler action opening `ProfilerView` modal (`ui/app/pages/profiler/profiler_view.zig`). | S | More menu |
 | Dismiss More | `src/gui/app_statusrow.odin:696` | done | `ui/app/layouts/status/status_more.zig:116` Dismisses More menu and popovers on Escape or outside click. | S | More menu |
 | Extension status fields | `src/gui/app_statusrow.odin:279` | done | `ui/app/layouts/status/status_format.zig:7` Supports extension status slots in the status row. | M | extension slots |
 | Right-click hide field | `src/gui/app_statusrow.odin:293` | done | `ui/app/pages/settings/SettingsPages.zig:770` Hidden status items persist and can be restored from Settings > Status bar (`draw_status_hidden`). | S | extension slots |
@@ -1069,29 +1069,29 @@ are historical GUI shell-line and sandbox controls intentionally removed from sc
 
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
-| Modal access | `src/gui/app_profiler.odin:462` | done | `ui/app/pages/profiler/profiler_view.zig:285` `ProfilerView.open_modal` opens the Session Profiler modal from More → Profiler. | M | profiler snapshot |
-| Refresh | `src/gui/app_profiler.odin:495` | done | `ui/app/pages/profiler/profiler_view.zig:300` `ProfilerView.refresh` recomputes the profiler snapshot from live session data. | M | profiler snapshot |
-| Live | `src/gui/app_profiler.odin:501` | done | `ui/app/pages/profiler/profiler_view.zig:307` `maybe_live_refresh` auto-refreshes when `profiler_live` is enabled (`ui/app/state/state.zig:195`). | M | profiler snapshot |
-| Fit | `src/gui/app_profiler.odin:511` | done | `ui/app/pages/profiler/profiler_view.zig:322` `ProfilerView.fit` resets zoom level and turn-range brush to full session extent. | M | profiler snapshot |
-| Loading, source notes and empty | `src/gui/app_profiler.odin:520` | done | `ui/app/pages/profiler/profiler_view.zig:250` Renders empty/loading states and session/model metadata in `ProfilerView.draw`. | M | profiler snapshot |
-| Summary tiles | `src/gui/app_profiler.odin:603` | done | `ui/app/pages/profiler/profiler_view.zig:580` `draw_kpis` renders KPI summary tiles (turns, tools, subagents, errors, context, elapsed). | M | profiler snapshot |
+| Modal access | `src/gui/app_profiler.odin:462` | done | `ui/app/pages/profiler/profiler_view.zig` `open_modal` opens the Profiler from More → Profiler; the data is the reply of `x-ymir/session/profile` (`server/src/session/profile.zig`). | M | profiler snapshot |
+| Refresh | `src/gui/app_profiler.odin:495` | done | `ui/app/pages/profiler/profiler_view.zig` `refresh` asks the server again (`ui/app/services/link.zig` `sync_profiler`). | M | profiler snapshot |
+| Live | `src/gui/app_profiler.odin:501` | done | `ui/app/pages/profiler/profiler_view.zig` `draw` asks again every `LIVE_MS` while `profiler_live` is on, also after a failure or a lost reply. | M | profiler snapshot |
+| Fit | `src/gui/app_profiler.odin:511` | done | `ui/app/pages/profiler/profiler_view.zig` `fit` shows the whole session. | M | profiler snapshot |
+| Loading, source notes and empty | `src/gui/app_profiler.odin:520` | done | `ui/app/pages/profiler/profiler_view.zig` `write_state` and `draw_empty`; a zone whose time the session does not record has a marked left edge. | M | profiler snapshot |
+| Summary tiles | `src/gui/app_profiler.odin:603` | done | `ui/app/pages/profiler/profiler_view.zig` `draw_tiles`: cost, tokens, cache hit, max context, folds, turns. | M | profiler snapshot |
 
 ### Profiler: timeline and details
 
 | Feature | Reference | Status | Evidence and remaining work | Size | Dependency |
 |---|---|---|---|---|---|
-| Turn strip | `src/gui/app_profiler.odin:680` | done | `ui/app/pages/profiler/profiler_view.zig:620` `draw_turn_strip` renders interactive turn-range brush strip. | M | profiler timeline |
-| Zoom and pan | `src/gui/app_profiler.odin:555` | done | `ui/app/pages/profiler/profiler_view.zig:334` `zoom_in`, `zoom_out`, and `pan_offset` zoom and pan the profiler timeline window. | M | profiler timeline |
-| Inspect time and zones | `src/gui/app_profiler.odin:579` | done | `ui/app/pages/profiler/profiler_view.zig:672` Clickable zones update `selected_zone` and show timing/status details. | M | profiler timeline |
-| Lane tree | `src/gui/app_profiler.odin:799` | done | `ui/app/pages/profiler/profiler_view.zig:672` Main and subagent `Lane` hierarchy rendered in `draw_timeline_tab`. | M | profiler timeline |
-| Plan, turn and tool zones | `src/gui/app_profiler.odin:850` | done | `ui/app/pages/profiler/profiler_view.zig:81` `ZoneKind` renders turn, tool, command, plan, compaction, subagent, and notice zones. | M | profiler timeline |
-| Context plot | `src/gui/app_profiler.odin:912` | done | `ui/app/pages/profiler/profiler_view.zig:781` `draw_context_plot` plots per-turn context token growth. | M | profiler timeline |
-| Statistics tabs | `src/gui/app_profiler.odin:990` | done | `ui/app/pages/profiler/profiler_view.zig:31` `Tab` enum switches between Timeline, Tools, Runs, and Audit tabs. | M | profiler timeline |
-| Sort and scroll | `src/gui/app_profiler.odin:1028` | done | `ui/app/pages/profiler/profiler_view.zig:56` `ToolSort` sorts tool statistics by calls, errors, share, or name with scrollable tables. | M | profiler timeline |
-| Tool highlight | `src/gui/app_profiler.odin:1070` | done | `ui/app/pages/profiler/profiler_view.zig:394` `set_highlighted_tool` highlights matching tool zones across lanes. | M | profiler timeline |
-| Focus run | `src/gui/app_profiler.odin:1073` | done | `ui/app/pages/profiler/profiler_view.zig:408` `set_focused_run` and `Action.focus_run` focus a specific subagent run. | M | profiler timeline |
-| Zone detail | `src/gui/app_profiler.odin:1119` | done | `ui/app/pages/profiler/profiler_view.zig:849` `draw_zone_detail` displays selected zone metadata, args summary, and output summary. | M | profiler timeline |
-| Audit | `src/gui/app_profiler.odin:1148` | done | `ui/app/pages/profiler/profiler_view.zig:1039` `draw_audit_tab` surfaces repeat-read, error-burst, context-spike, and zero-progress findings. | M | profiler timeline |
+| Turn strip | `src/gui/app_profiler.odin:680` | done | `ui/app/pages/profiler/profiler_view.zig` `draw_strip` draws the cost of each turn; a drag shows its turns. | M | profiler timeline |
+| Zoom and pan | `src/gui/app_profiler.odin:555` | done | `ui/app/pages/profiler/profiler_view.zig` `take_input`: wheel and pinch zoom at the pointer, a drag moves; `ui/app/pages/profiler/profiler_model.zig` `Scale`. | M | profiler timeline |
+| Inspect time and zones | `src/gui/app_profiler.odin:579` | done | `ui/app/pages/profiler/profiler_view.zig` `draw_tip` at the pointer, `zone_at` for a click. | M | profiler timeline |
+| Lane tree | `src/gui/app_profiler.odin:799` | partial | `ui/app/pages/profiler/profiler_view.zig` `draw_lane_name` folds and focuses a run. Missing: a lane color for each role. | M | profiler timeline |
+| Plan, turn and tool zones | `src/gui/app_profiler.odin:850` | partial | `ui/app/pages/profiler/profiler_view.zig` `draw_lane` draws turns and tools; `Blocks` joins narrow ones. Missing: the plan row and the text on tool zones. | M | profiler timeline |
+| Context plot | `src/gui/app_profiler.odin:912` | done | `ui/app/pages/profiler/profiler_view.zig` `draw_plot` for the focused run, with folds and cache breaks. | M | profiler timeline |
+| Statistics tabs | `src/gui/app_profiler.odin:990` | done | `ui/app/pages/profiler/profiler_view.zig` `Tab`: Tools, Runs, Audit. | M | profiler timeline |
+| Sort and scroll | `src/gui/app_profiler.odin:1028` | done | `ui/app/pages/profiler/profiler_view.zig` `draw_table_head` and `draw_table`. | M | profiler timeline |
+| Tool highlight | `src/gui/app_profiler.odin:1070` | done | `ui/app/pages/profiler/profiler_view.zig` `tool`: the zones of the other tools are dimmed. | M | profiler timeline |
+| Focus run | `src/gui/app_profiler.odin:1073` | partial | `ui/app/pages/profiler/profiler_view.zig` `focus` from a lane or a row of Runs. Missing: fit the time axis to the run and unfold its parents. | M | profiler timeline |
+| Zone detail | `src/gui/app_profiler.odin:1119` | done | `ui/app/pages/profiler/profiler_view.zig` `draw_info`; the text is `ui/app/pages/profiler/profiler_model.zig` `describe`. | M | profiler timeline |
+| Audit | `src/gui/app_profiler.odin:1148` | partial | `ui/app/pages/profiler/profiler_view.zig` `draw_audit`: totals of each run and cache breaks with their cause. Missing: repeated reads, turns without progress, recorded causes and the calls inside a codemode script. | M | profiler timeline |
 
 ## Settings
 

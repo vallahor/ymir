@@ -49,6 +49,7 @@ pub const AsyncKind = enum(u8) {
     project_draft_read,
     session_stats,
     usage_summary,
+    session_profile,
     backlog_list,
     untitled_session_read,
     untitled_project_sessions,
@@ -65,10 +66,16 @@ pub const AsyncKind = enum(u8) {
     worktree_branches,
     worktree_remove,
     worktree_merge,
+    git_panel,
+    git_action,
     fs_exists,
     grammars_status,
     grammar_offer_read,
     turn_start,
+    /// `x-ymir/session/trash` of an unused `/btw` copy, after its tab closed.
+    side_trash,
+    /// `session/close` of a `/btw` copy, after its tab closed.
+    side_close,
 };
 pub const AsyncMeta = struct {
     tag: []const u8 = "",

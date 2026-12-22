@@ -538,6 +538,38 @@ pub const IconSize = enum(u2) {
     }
 };
 
+/// A band of `color` under the bytes `start..end` of one text.
+pub const TextMark = extern struct {
+    start: u32,
+    end: u32,
+    /// The backing integer of a `ColorToken`.
+    token: u32,
+
+    pub fn init(start: usize, end: usize, color: ColorToken) TextMark {
+        std.debug.assert(start < end);
+        return .{
+            .start = @intCast(start),
+            .end = @intCast(end),
+            .token = @backingInt(color),
+        };
+    }
+};
+
+/// The marks of one text while its label is built; marks past the limit are not painted.
+pub const TextMarkList = struct {
+    items: [256]TextMark = undefined,
+    len: u32 = 0,
+
+    pub fn add(list: *TextMarkList, start: usize, end: usize, color: ColorToken) void {
+        if (start >= end or list.len == list.items.len) return;
+        list.items[list.len] = .init(start, end, color);
+        list.len += 1;
+    }
+
+    pub fn slice(list: *const TextMarkList) []const TextMark {
+        return list.items[0..list.len];
+    }
+};
 /// What a command carries beyond Levi's data. A box and its texts each have one.
 pub const UserData = struct {
     id: Id = .none,
@@ -579,6 +611,8 @@ pub const UserData = struct {
     text_width: TextWidth = .label,
     ink_anchor: InkAnchor = .none,
     link: Span = .empty,
+    /// The `TextMark` bands under a text, as bytes in the frame's text.
+    marks: Span = .empty,
     icon: Icon = .none,
     icon_size: IconSize = .normal,
     /// Custom icon em size in logical pixels at UI scale 1 (0 uses `icon_size`).

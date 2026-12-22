@@ -1,0 +1,18 @@
+# real --text PONG
+# The "+" launcher's Git row opens the panel, and the host reads the project's repository.
+size 1400 900
+wait "=Start chat"
+click "=Start chat"
+wait "Send a prompt to start"
+type "ping"
+key enter
+wait "=PONG" 20000
+idle 30000
+click "<Plus>"
+wait "=Git"
+expect "=Files"
+type "g"
+wait "Commit message"
+wait "Changes"
+expect-not "Not a git repository"
+quit

@@ -59,7 +59,8 @@ test "diff pending: input draws within 50 ms while the Git reply takes two secon
     try testing.expectEqualStrings("typing", app.composer.text());
     try testing.expect(elapsed < 50);
     try testing.expect(app.diff.loading);
-    try testing.expect(std.mem.find(u8, frames.recorded(), "Refreshing diff…") != null);
+    // The refresh shows in the toolbar only: a row over the files would move them twice.
+    try testing.expect(ctx.find_tag("diff_refreshing") == null);
     try testing.expect(std.mem.find(u8, frames.recorded(), "prior.txt") != null);
     release.set(io);
     try future.await(io);
