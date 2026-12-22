@@ -755,7 +755,8 @@ pub const Queue = struct {
         var tree = elements.open(ctx);
         defer tree.close();
         var row = try tree.begin(ctx, div().with_id(row_id).w(.grow)
-            .h(.{ .fixed = bubble_h }).justify_end());
+            // The inset of the timeline column, so a sent prompt keeps the right edge.
+            .h(.{ .fixed = bubble_h }).pr(.xl).justify_end());
         const box_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 4 * ROWS_MAX });
         const box = try row.begin(ctx, div().with_id(box_id).tag("queue_bubble").flex_col()
             .max_w(max_w).h(.{ .fixed = bubble_h }).border(.thin)
