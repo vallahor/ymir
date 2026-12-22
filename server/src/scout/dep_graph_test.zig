@@ -569,6 +569,41 @@ test "dep_graph: bash command callers via AST" {
     try testing.expectEqual(@as(i64, 3), res.rows[0].get("line").?.int);
 }
 
+test "dep_graph: a module name resolves to the root file that build.zig gives" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "build.zig",
+        \\pub fn build(b: *std.Build) void {
+        \\    const ymui = b.createModule(.{ .root_source_file = b.path("ui/ymui/root.zig") });
+        \\    app.addImport("ymui", ymui);
+        \\    const gone = b.createModule(.{ .root_source_file = b.path("ui/gone.zig") });
+        \\    app.addImport("gone", gone);
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "ui/ymui/root.zig", "pub fn draw() void {}\n");
+    try write_file(io, tmp.dir, "ui/app/main.zig",
+        \\const std = @import("std");
+        \\const ymui = @import("ymui");
+        \\const gone = @import("gone");
+        \\
+    );
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const res = try dep_graph.execute(io, arena_state.allocator(), tmp.dir, .{
+        .table = .imports,
+        .path = "ui/app",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(3, res.rows.len);
+    for (res.rows) |row| {
+        const target = row.get("target").?.string;
+        const wanted = if (std.mem.eql(u8, target, "ymui")) "ui/ymui/root.zig" else "";
+        try testing.expectEqualStrings(wanted, row.get("resolved_path").?.string);
+    }
+}
+
 test "dep_graph: imports emit module + totals, callers emit in_test, calls resolve Lua aliases" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

@@ -369,12 +369,12 @@ pub const AstCache = struct {
                 return n + items.len * @sizeOf(universal.SymbolRow);
             },
             .calls => |items| {
-                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 7);
+                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 8);
                 const shared = if (items.len > 0) items[0].path else "";
                 n += shared.len;
                 for (items) |c| {
                     n += path_bytes(shared, c.path) + c.callee.len + c.enclosing.len +
-                        c.text.len + c.resolved_callee.len;
+                        c.text.len + c.resolved_callee.len + c.resolved_path.len;
                 }
                 return n + items.len * @sizeOf(universal.CallRow);
             },
@@ -462,13 +462,13 @@ pub const AstCache = struct {
                 return .{ .symbols = out };
             },
             .calls => |items| {
-                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 7);
+                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 8);
                 const out = try dst.alloc(universal.CallRow, items.len);
                 const shared_src = if (items.len > 0) items[0].path else "";
                 var n: usize = shared_src.len;
                 for (items) |c| {
                     n += path_bytes(shared_src, c.path) + c.callee.len + c.enclosing.len +
-                        c.text.len + c.resolved_callee.len;
+                        c.text.len + c.resolved_callee.len + c.resolved_path.len;
                 }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
@@ -480,6 +480,7 @@ pub const AstCache = struct {
                     d.enclosing = take_str(slab, &at, c.enclosing);
                     d.text = take_str(slab, &at, c.text);
                     d.resolved_callee = take_str(slab, &at, c.resolved_callee);
+                    d.resolved_path = take_str(slab, &at, c.resolved_path);
                 }
                 if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.CallRow);
                 return .{ .calls = out };
@@ -1226,12 +1227,14 @@ test "AstCache: two-generation rotation keeps previous generation warm" {
         .enclosing = "b",
         .text = "foo()",
         .resolved_callee = "b.foo",
+        .resolved_path = "b.zig",
         .in_test = false,
     }};
     try cache.put(std.testing.io, k1, .{ .calls = &row }, true);
     // Simulate generation overflow in gen 0 so next put rotates to gen 1 without dropping gen 0.
     cache.gens[0].bytes_used = AstCache.BYTES_MAX / 2;
     try cache.put(std.testing.io, k2, .{ .calls = &row }, true);
-    try std.testing.expect((try cache.get_copy(std.testing.io, arena, k2)) != null);
+    const kept = (try cache.get_copy(std.testing.io, arena, k2)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("b.zig", kept.entry.calls[0].resolved_path);
     try std.testing.expectEqual(@as(usize, 2), cache.count());
 }

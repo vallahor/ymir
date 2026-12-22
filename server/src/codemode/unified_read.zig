@@ -4668,6 +4668,36 @@ test "unified_read: standalone match without tail and specific InvalidCombinatio
     try testing.expect(std.mem.find(u8, e_range, "{10, 5}") != null);
 }
 
+test "unified_read: cut_note names a range that the byte limit cut, not a short or capped one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var content: Io.Writer.Allocating = .init(arena);
+    for (1..2001) |i| try content.writer.print("const line_{d} = \"{s}\";\n", .{ i, "0123456789abcdefghijklmnopqrstuvwxyz" });
+    try fx.write_ws("big.zig", content.written());
+    const c = fx.ctx();
+
+    const long: ReadRequest = .{ .path = "big.zig", .ranges = &.{.{ .first = 1, .last = 2000 }} };
+    const long_res = try execute(arena, &c, long);
+    const last = long_res.entries[0].last;
+    try testing.expect(last < 2000);
+    const note = (try cut_note(arena, long, long_res)) orelse return error.TestUnexpectedResult;
+    const wanted = try arena.print("cut big.zig at line {d} of 2000", .{last});
+    try testing.expect(std.mem.find(u8, note, wanted) != null);
+
+    const short: ReadRequest = .{ .path = "big.zig", .ranges = &.{.{ .first = 1, .last = 3 }} };
+    try testing.expectEqual(null, try cut_note(arena, short, try execute(arena, &c, short)));
+
+    var capped = long;
+    capped.max_bytes = 2000;
+    const capped_res = try execute(arena, &c, capped);
+    try testing.expect(capped_res.truncated);
+    try testing.expectEqual(null, try cut_note(arena, capped, capped_res));
+}
+
 test "unified_read: clamped transport cap limits output and records only emitted lines" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -4726,6 +4756,8 @@ test "unified_read: clamped transport cap limits output and records only emitted
     // Lua data view uses pre-transport read_data_bytes (40 KiB) so scripts do not lose lines.
     const r_ld = r_ranges.entries[0].lua_data.?;
     try testing.expect(!r_ld.truncated);
+    const all_lines: ReadRequest = .{ .path = "big.zig", .ranges = &.{.{ .first = 1, .last = 300 }} };
+    try testing.expectEqual(null, try cut_note(arena, all_lines, r_ranges));
     try testing.expectEqual(@as(u32, 300), r_ld.last);
     try testing.expectEqual(@as(usize, 300), r_ld.lines.?.len);
     var hist: ReadHistory = .{};

@@ -700,9 +700,16 @@ fn watched(ev: *Eval, k: Value) void {
 
 /// The value of a key that table `t` does not have: `rows` of a list that a tool or a helper made
 /// is the list, so `xs:agg(...).rows` gives the rows of a lazy collection and of a plain list.
-fn own_rows(ev: *const Eval, t: Value, k: Value) Value {
+/// `text` is the list as `text(xs)` prints it; an empty one says so, because "" or nil in a
+/// returned table shows nothing.
+fn own_rows(ev: *Eval, t: Value, k: Value) Error!Value {
     if (k.kind != .string or ev.o.tables.items(.meta)[@backingInt(t.u.t)] != .array) return NIL;
-    return if (std.mem.eql(u8, value.as_str(&ev.o, k), "rows")) t else NIL;
+    const key = value.as_str(&ev.o, k);
+    if (std.mem.eql(u8, key, "rows")) return t;
+    if (!std.mem.eql(u8, key, "text")) return NIL;
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    const empty = value.raw_len(&ev.o, t.u.t) == 0;
+    return value.str_copy(&ev.o, ev.arena, if (empty) "No rows." else try host.show(ev, t, &buf));
 }
 /// index_value for a constant string key, hashed once (eval_ast.Code).
 fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
