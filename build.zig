@@ -437,7 +437,7 @@ pub fn build(b: *std.Build) void {
     b.step("p0_driver", "Run the P1 process driver on this build's server")
         .dependOn(&p0_driver.step);
     // `zig build bench_arm -- DIR | --clean DIR`: the Zig server arm of the bench runner. The
-    // tool installs this checkout, ReleaseFast, with `--prefix DIR`.
+    // tool installs this checkout, Debug, with `--prefix DIR`.
     const bench_arm = b.addRunArtifact(tool_exe(b, "bench_arm"));
     bench_arm.setCwd(b.path("."));
     bench_arm.setEnvironmentVariable("ZIG", b.graph.zig_exe);

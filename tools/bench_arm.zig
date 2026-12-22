@@ -1,10 +1,11 @@
-//! The Zig server arm of the bench runner: one install of this checkout, built for speed.
+//! The Zig server arm of the bench runner: one Debug install of this checkout. The build mode does
+//! not change what a model does. To measure host speed, build with -Doptimize=ReleaseFast by hand.
 //!
 //!   zig build bench_arm -- DIR
 //!   zig build bench_arm -- --clean DIR
 //!
 //! Run it in the checkout of the arm (its worktree): the tool installs that checkout with
-//! `zig build -j1 -Doptimize=ReleaseFast --prefix DIR` and checks that the server starts
+//! `zig build -j1 --prefix DIR` and checks that the server starts
 //! (`DIR/bin/ymir-server --version`). It makes DIR (it must not exist):
 //!   DIR/.bench-arm          the marker: --clean removes only a dir that has it
 //!   DIR/bin/ymir-server     the server; the bench runner takes this path
@@ -135,8 +136,8 @@ const Arm = struct {
 };
 
 /// The install of the checkout into DIR: the server, the clients and fff when fetched.
-fn build_argv(zig: []const u8, dir: []const u8) [6][]const u8 {
-    return .{ zig, "build", "-j1", "-Doptimize=ReleaseFast", "--prefix", dir };
+fn build_argv(zig: []const u8, dir: []const u8) [5][]const u8 {
+    return .{ zig, "build", "-j1", "--prefix", dir };
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -197,9 +198,7 @@ test "bench arm: one DIR makes an arm of this checkout; --clean DIR removes it" 
     try testing.expectEqual(null, Command.parse(&.{ "bench_arm", "--clean" }));
     try testing.expectEqual(null, Command.parse(&.{"bench_arm"}));
     const argv = build_argv("zig", "/arms/a");
-    const expected = [_][]const u8{
-        "zig", "build", "-j1", "-Doptimize=ReleaseFast", "--prefix", "/arms/a",
-    };
+    const expected = [_][]const u8{ "zig", "build", "-j1", "--prefix", "/arms/a" };
     for (expected, argv) |want, got| try testing.expectEqualStrings(want, got);
 }
 
