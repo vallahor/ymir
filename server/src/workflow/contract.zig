@@ -130,22 +130,18 @@ pub const Contract = struct {
         if (contract.implicit_task) {
             try w.writeAll("- task (optional): the text for its stages\n");
         } else if (spec.inputs.len == 0) try w.writeAll("- none\n");
+        // One rule for each workflow: a caller that has to ask searches for it.
+        try w.writeAll("model and effort (optional): next to args, model=\"opus 5.6\" (short name " ++
+            "or full id), effort=\"low|medium|high|xhigh\"");
         const stages = try contract.model_stages(arena);
-        if (stages.len > 0) {
-            try w.writeAll("model and effort (optional, for all its agents): add " ++
-                "model=\"opus 5.6\" (short name or full id), effort=\"low|medium|high|xhigh\"");
-            if (stages.len > 1) {
-                try w.writeAll("; for one stage models={<stage>=\"...\"}: ");
-                for (stages, 0..) |stage, i| {
-                    if (i > 0) try w.writeAll(", ");
-                    try w.writeAll(stage);
-                }
+        if (stages.len > 1) {
+            try w.writeAll("; for one stage models={<stage>=\"...\"}: ");
+            for (stages, 0..) |stage, i| {
+                if (i > 0) try w.writeAll(", ");
+                try w.writeAll(stage);
             }
-            try w.writeByte('\n');
-        } else if (effect_of(arena, spec, 0) == .nested) {
-            try w.writeAll("model and effort (optional): add model=\"opus 5.6\" (short name or " ++
-                "full id), effort=\"low|medium|high|xhigh\"\n");
         }
+        try w.writeByte('\n');
         try w.print("files: {s}\ncall: ", .{effect_of(arena, spec, 0).text()});
         try contract.write_call(w);
     }

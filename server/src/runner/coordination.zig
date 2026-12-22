@@ -13869,9 +13869,11 @@ fn read_workflow_file(
         }, .model);
         switch (bound.result) {
             .allow => {
-                if (bound.resolved_path.len == 0 or
-                    !std.mem.eql(u8, bound.resolved_path, real_target) or
-                    !path_inside_workspace(bound.resolved_path, real_ws))
+                // A gate that is off allows the read and binds no path.
+                if (gate.active_mode() != .off and
+                    (bound.resolved_path.len == 0 or
+                        !std.mem.eql(u8, bound.resolved_path, real_target) or
+                        !path_inside_workspace(bound.resolved_path, real_ws)))
                 {
                     return .{ .err = .{ .policy_mismatch = .{
                         .path = path_str,
@@ -13879,7 +13881,7 @@ fn read_workflow_file(
                         .resolved = bound.resolved_path,
                     } } };
                 }
-                read_path = bound.resolved_path;
+                if (bound.resolved_path.len > 0) read_path = bound.resolved_path;
             },
             .deny => |why| return .{ .err = .{ .policy_deny = try arena.dupe(u8, why) } },
             .ask => return .{ .err = .policy_ask },
@@ -14237,12 +14239,14 @@ fn workflow_call_inner(
                                         bound.resolved_path,
                                         resolved.real_target,
                                     );
-                                    if (bound.resolved_path.len == 0 or
-                                        !matches_target or
-                                        !path_inside_workspace(
-                                            bound.resolved_path,
-                                            resolved.real_ws,
-                                        ))
+                                    // A gate that is off allows the read and binds no path.
+                                    if (gate.active_mode() != .off and
+                                        (bound.resolved_path.len == 0 or
+                                            !matches_target or
+                                            !path_inside_workspace(
+                                                bound.resolved_path,
+                                                resolved.real_ws,
+                                            )))
                                     {
                                         return .{
                                             .text = try (PathRefusal{ .policy_mismatch = .{
@@ -14253,7 +14257,8 @@ fn workflow_call_inner(
                                             .failed = true,
                                         };
                                     }
-                                    approved_path = bound.resolved_path;
+                                    if (bound.resolved_path.len > 0)
+                                        approved_path = bound.resolved_path;
                                 },
                                 .deny => |why| return .{
                                     .text = try arena.dupe(u8, why),
@@ -24225,6 +24230,21 @@ test "runner coordination: workflow.run B1 policy gate sees resolved path" {
     const res_mismatch = try read_workflow_file(&coordination, arena, "space.lua ");
     try testing.expect(res_mismatch == .err and res_mismatch.err == .policy_mismatch);
     try testing.expectEqualStrings("space.lua ", res_mismatch.err.policy_mismatch.path);
+    // 6. A gate that is off allows the read and gives no path: the workflow still loads.
+    gate.active.store(.off, .release);
+    const res_off = try read_workflow_file(&coordination, arena, "~/direct.lua");
+    try testing.expectEqualStrings("return 'tilde-direct'", res_off.ok);
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.ymir/workflows/off.zon",
+        .data = ".{ .name = \"off\", .stages = .{ .{ .id = \"s\", .kind = .script, " ++
+            ".script = \"true\" } } }",
+    });
+    const r_off = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"off\",\"args\":{\"zzz\":1}}",
+    );
+    try testing.expect(std.mem.find(u8, r_off.text, "undeclared argument \"zzz\"") != null);
 
     const runs = try db_module.run_load_all(coordination.db, arena);
     try testing.expectEqual(@as(usize, 0), runs.len);
