@@ -79,7 +79,7 @@ expect-color "false" #d16d8a
 expect-color "4" #493441
 # Ymir's UI text: text, text.muted
 expect-color "path.zig" #a98d92
-expect-color "Files" #7e706c
+expect-color "Files" #8d817e
 # a click in line 5 ("path_buf"): editor.active_line.background, editor.active_line_number,
 # editor.document_highlight.read_background (the word, also on line 10), editor.indent_guide (line 9: 8 spaces)
 click 1000 184

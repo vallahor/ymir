@@ -266,7 +266,7 @@ Replaces the 4 monochrome SGR styles (`ui/tui/screen.zig:23-37`):
 
 - **Default palette:** **Targino** (`ui/ymui/themes.zig:581-646`, Option A colors):
   - Canvas / background: `#121112`; raised / popup / card surface: `#191319`; border: `#382536`; focused border: `#715569`.
-  - Primary text: `#a98d92`; strong / headings: `#c2adb0`; muted / footer / timestamps: `#7e706c`; faint / disabled: `#5d595d`.
+  - Primary text: `#a98d92`; strong / headings: `#c2adb0`; muted / footer / timestamps: `#8d817e`; faint / disabled: `#5d595d`.
   - Accent / user label / active badge: `#995464`; tool label: `#c58d5d`; success: `#82af5f`; warning: `#af7c55`; danger / failed tool: `#d98592`; selection fill: `#291c28`.
 - **Semantic TUI style table (`ui/tui/theme.zig`, new):**
   - Maps `ymui.command.Theme` (or `ymui.themes.Preset`) to a closed `Role` enum (`text`, `strong`, `muted`, `accent`, `tool`, `success`, `warning`, `danger`, `code`, `surface`, `selection`, `border`, `diff_add`, `diff_remove`) producing `cells.Style` values (`fg`, `bg`, `mods`).

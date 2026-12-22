@@ -108,7 +108,7 @@ test "themes: Targino has the values of its source table" {
         .{ .border, "#382536" }, // border
         .{ .text, "#a98d92" }, // text
         .{ .focus, "#a98d92" }, // text (the focus ring)
-        .{ .muted, "#7e706c" }, // text.muted
+        .{ .muted, "#8d817e" }, // user decision 12-22
         .{ .faint, "#5d595d" }, // icon.disabled, text.disabled
         .{ .strong, "#c2adb0" }, // terminal.bright_foreground
         .{ .hover, "#20151f" }, // element.hover

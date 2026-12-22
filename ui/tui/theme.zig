@@ -44,7 +44,7 @@ pub const Palette = struct {
     text: Color,
     /// Strong / heading / user card text (`#c2adb0`).
     strong: Color,
-    /// Secondary / metadata text (`#7e706c`).
+    /// Secondary / metadata text (`#8d817e`).
     muted: Color,
     /// Faint / disabled / language label text (`#5d595d`).
     faint: Color,
@@ -58,7 +58,7 @@ pub const Palette = struct {
     warning: Color,
     /// Error icon, exit N badge, >90% context (`#d98592`).
     danger: Color,
-    /// Failed tool output body: 40% mix of danger over muted (`#a2787b` in Targino).
+    /// Failed tool output body: 40% mix of danger over muted (`#ab8386` in Targino).
     danger_text: Color,
     /// Foreground-only inline code tint (never reverse video).
     inline_code: Color,
@@ -118,14 +118,14 @@ pub const TARGINO: Palette = .{
     .border_focus = hex("#715569"),
     .text = hex("#a98d92"),
     .strong = hex("#c2adb0"),
-    .muted = hex("#7e706c"),
+    .muted = hex("#8d817e"),
     .faint = hex("#5d595d"),
     .accent = hex("#995464"),
     .tool = hex("#c58d5d"),
     .success = hex("#82af5f"),
     .warning = hex("#af7c55"),
     .danger = hex("#d98592"),
-    .danger_text = mix(hex("#7e706c"), hex("#d98592"), DANGER_TEXT_PERCENT),
+    .danger_text = mix(hex("#8d817e"), hex("#d98592"), DANGER_TEXT_PERCENT),
     .inline_code = hex("#c58d5d"),
     .diff_add_bg = hex("#14221d"),
     .diff_add_gutter = hex("#1a563f"),
@@ -328,8 +328,8 @@ test "tui u2 theme: Targino palette has all 40 highlight roles and derived dange
     try testing.expectEqual(Color.rgb(0x82, 0xaf, 0x5f), p.success);
     try testing.expectEqual(Color.rgb(0xaf, 0x7c, 0x55), p.warning);
     try testing.expectEqual(Color.rgb(0xd9, 0x85, 0x92), p.danger);
-    // 40% mix of #d98592 over #7e706c -> rgb(162, 120, 123).
-    try testing.expectEqual(Color.rgb(162, 120, 123), p.danger_text);
+    // 40% mix of #d98592 over #8d817e -> rgb(171, 131, 134).
+    try testing.expectEqual(Color.rgb(171, 131, 134), p.danger_text);
     try testing.expect(!std.meta.eql(p.danger, p.danger_text));
     try testing.expectEqual(Color.rgb(0x14, 0x22, 0x1d), p.diff_add_bg);
     try testing.expectEqual(Color.rgb(0x1a, 0x56, 0x3f), p.diff_add_gutter);

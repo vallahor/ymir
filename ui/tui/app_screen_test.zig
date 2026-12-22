@@ -2146,7 +2146,7 @@ test "tui u2 blocks: 120x40 user card, markdown, inline code, fenced highlights,
     const err_body = vt_find_ascii(&screen.terminal, "Provider failed") orelse
         return error.MissingErrBody;
     try testing.expectEqual(@as(u16, 2), err_body.x);
-    try vt_expect_fg_rgb(&screen.terminal, err_body.x, err_body.y, 162, 120, 123);
+    try vt_expect_fg_rgb(&screen.terminal, err_body.x, err_body.y, 171, 131, 134);
 
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
@@ -2291,7 +2291,7 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     try testing.expect(vt_find_ascii(&screen.terminal, "err3") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "err1") == null);
     const err_line = vt_find_ascii(&screen.terminal, "err8") orelse return error.MissingErrTail;
-    try vt_expect_fg_rgb(&screen.terminal, err_line.x, err_line.y, 162, 120, 123);
+    try vt_expect_fg_rgb(&screen.terminal, err_line.x, err_line.y, 171, 131, 134);
 
     // 5. Ctrl+O expands collapsed scripts/outputs; pressing Ctrl+O again collapses them.
     try write_all(pty.master, "\x0f");
@@ -2382,10 +2382,10 @@ test "tui u2 tools: 80x24 single-child codemode dedup and failed codemode error"
     try testing.expectEqual(@as(usize, 1), vt_count_ascii(&screen.terminal, "asdf current"));
     try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null); // └─
 
-    // Failed codemode displays the first line of the error in danger_text (#a2787b).
+    // Failed codemode displays the first line of the error in danger_text (#ab8386).
     const err_pos = vt_find_ascii(&screen.terminal, "attempt to call nil") orelse
         return error.MissingCodemodeErr;
-    try vt_expect_fg_rgb(&screen.terminal, err_pos.x, err_pos.y, 162, 120, 123);
+    try vt_expect_fg_rgb(&screen.terminal, err_pos.x, err_pos.y, 171, 131, 134);
     const x_pos = vt_find_codepoint(&screen.terminal, 0x2717) orelse return error.MissingX;
     try vt_expect_fg_rgb(&screen.terminal, x_pos.x, x_pos.y, 0xd9, 0x85, 0x92);
 
@@ -3095,8 +3095,8 @@ test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T 
         return error.MissingThinking;
     try testing.expectEqualStrings(REASONING_COLLAPSED_GRID, try rig.card_rows(head.y, head.y));
     try testing.expect(vt_find_ascii(&rig.screen.terminal, "Then run the tests.") == null);
-    // Muted text token of the Targino theme (#7e706c), dim.
-    try vt_expect_fg_rgb(&rig.screen.terminal, head.x, head.y, 0x7e, 0x70, 0x6c);
+    // Muted text token of the Targino theme (#8d817e), dim.
+    try vt_expect_fg_rgb(&rig.screen.terminal, head.x, head.y, 0x8d, 0x81, 0x7e);
     try testing.expect(vt_cell_style(&rig.screen.terminal, head.x, head.y).flags.faint);
 
     try write_all(rig.pty.master, "\x14");
@@ -3104,7 +3104,7 @@ test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T 
     try testing.expectEqualStrings(REASONING_EXPANDED_GRID, try rig.card_rows(head.y, head.y + 2));
     const body = vt_find_ascii(&rig.screen.terminal, "Then run the tests.") orelse
         return error.MissingThinkingBody;
-    try vt_expect_fg_rgb(&rig.screen.terminal, body.x, body.y, 0x7e, 0x70, 0x6c);
+    try vt_expect_fg_rgb(&rig.screen.terminal, body.x, body.y, 0x8d, 0x81, 0x7e);
 
     try write_all(rig.pty.master, "\x14");
     try rig.wait_for("▸ Thinking");
