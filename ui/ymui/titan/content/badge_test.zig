@@ -146,7 +146,7 @@ test "ymui badge: the geometry and the looks in pixels" {
     try std.testing.expect(probe.recorded_has("radius=pill tag=neutral"));
     try std.testing.expect(probe.recorded_has("role=small color=text \"n\""));
     try std.testing.expect(probe.recorded_has("color=accent kind=thin radius=pill"));
-    try std.testing.expect(probe.recorded_has("role=small color=accent \"3\""));
+    try std.testing.expect(probe.recorded_has("role=small color=accent_text \"3\""));
     try std.testing.expect(probe.recorded_has("radius=chip tag=kbd"));
     try std.testing.expect(probe.recorded_has("role=mono color=text \"Cmd+K\""));
 }
@@ -162,7 +162,7 @@ test "ymui badge: the geometry in cells, one line and no frame" {
     const cap = try probe.box_of("kbd");
     try std.testing.expectEqual(Rect{ .x = 9, .y = 1, .width = 5, .height = 1 }, cap);
     try std.testing.expect(!probe.recorded_has("border "));
-    try std.testing.expect(probe.recorded_has("role=small color=accent \"3\""));
+    try std.testing.expect(probe.recorded_has("role=small color=accent_text \"3\""));
 }
 
 test "ymui badge: no click, no focus, no tab stop and no ring" {

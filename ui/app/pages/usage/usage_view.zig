@@ -354,7 +354,7 @@ fn draw_website_link(
         .fill = if (hit.ring or hit.hovered) .hover else .none,
     });
     defer titan.box_end(ctx);
-    _ = try titan.label(ctx, src, title, .{ .role = role, .color = .accent });
+    _ = try titan.label(ctx, src, title, .{ .role = role, .color = .accent_text });
     return hit.fired();
 }
 

@@ -44,7 +44,7 @@ text 981,37 14x14 role=ui color=muted "⤢" icon=expand
 rectangle 458,64 540x134 color=background radius=card
 scissor_start 458,64 540x34
 text 471,73 56x16 role=ui color=text "Changes"
-text 531,75 12x12 role=small color=faint "▾" icon=chevron_down
+text 531,75 12x12 role=small color=faint_text "▾" icon=chevron_down
 text 853,74 14x14 role=ui color=muted "↻" icon=refresh
 rectangle 874,69 46x24 color=background radius=card tag=views
 rectangle 876,71 20x20 color=selection radius=round tag=stacked

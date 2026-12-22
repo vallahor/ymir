@@ -173,7 +173,10 @@ fn draw(ctx: *Context, src: SourceLocation, options: Options) Error!Result {
         });
         defer ctx.close();
         const title = if (options.title.len > 0)
-            try element.label(ctx, @src(), options.title, .{ .role = .bold, .color = tone })
+            try element.label(ctx, @src(), options.title, .{
+                .role = .bold,
+                .color = if (options.tone == .info) .accent_text else tone,
+            })
         else
             null;
         const description = if (options.description.len > 0)
@@ -188,6 +191,8 @@ fn draw(ctx: *Context, src: SourceLocation, options: Options) Error!Result {
                 .tag = options.action_tag,
                 .variant = .link,
                 .size = .compact,
+                // The danger ink of the icon and the title is near the accent text.
+                .underline = options.tone == .danger,
                 .disabled = options.disabled,
                 .tab_index = options.tab_index,
             });

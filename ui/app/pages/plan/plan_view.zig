@@ -1021,7 +1021,7 @@ pub fn draw_steps(
     for (p.steps, 0..) |s, step_idx| {
         const si = step_icon(s.state);
         const title_color: ColorToken = if (highlight_step != 0 and s.n == highlight_step)
-            .accent
+            .accent_text
         else if (s.state == .skipped)
             .faint_text
         else

@@ -58,6 +58,9 @@ pub const SPACEDUCK: themes.Preset = .{
         .line_number_active = hex("#089cc5"),
         .line_active_bg = hex("#014162"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#00a3cc"), // type/info cyan
     }),
     .code = themes.code_colors(.{

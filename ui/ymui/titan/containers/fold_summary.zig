@@ -54,7 +54,7 @@ fn lower(ctx: *Context, window: *Window, id: id_file.Id, node: Element) Error!vo
         const count = std.mem.print(&count_buffer, "{d}", .{slot.count}) catch unreachable;
         _ = try element.label(ctx, @src(), count, .{
             .role = .small,
-            .color = .faint,
+            .color = .faint_text,
             .wrap = .none,
         });
     }

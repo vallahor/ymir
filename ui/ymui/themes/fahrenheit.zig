@@ -59,6 +59,9 @@ pub const FAHRENHEIT: themes.Preset = .{
         .line_number_active = hex("#720202"),
         .line_active_bg = hex("#291a1a"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#cda074"), // type warm sand
     }),
     .code = themes.code_colors(.{

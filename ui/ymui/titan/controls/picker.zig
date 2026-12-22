@@ -117,7 +117,7 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const chevron: command.Icon = .chevron_down;
     _ = try element.label(ctx, @src(), chevron.glyph(), .{
         .role = .small,
-        .color = .faint,
+        .color = .faint_text,
         .icon = chevron,
         .icon_size = .small,
         .wrap = .none,

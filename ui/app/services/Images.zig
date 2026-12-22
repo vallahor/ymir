@@ -797,7 +797,7 @@ pub fn draw_chip(
         .icon = look.icon,
         .file_icon = look.file_icon,
         .icon_size = titan.Tag.ICON_SIZE,
-        .color = .accent,
+        .color = .accent_text,
         .wrap = .none,
     });
     lead_box.end(ctx);
@@ -822,7 +822,7 @@ pub fn draw_chip(
         _ = try titan.label(ctx, @src(), titan.command.Icon.close.glyph(), .{
             .icon = .close,
             .icon_size = titan.Tag.ICON_SIZE,
-            .color = .accent,
+            .color = .accent_text,
             .wrap = .none,
         });
         ctx.close();
