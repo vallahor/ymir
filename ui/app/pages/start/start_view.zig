@@ -495,7 +495,7 @@ fn draw_projects_column(
             .tag = tag,
             .lead = .{ .icon = .{
                 .icon = .oct_folder,
-                .color = if (is_active) .accent else .muted,
+                .color = if (is_active) .accent_text else .muted,
             } },
             .title = raw_name,
             .detail = meta,
@@ -520,7 +520,7 @@ fn draw_projects_column(
             .tag = "home_no_project",
             .lead = .{ .icon = .{
                 .icon = .archive,
-                .color = if (no_proj) .accent else .muted,
+                .color = if (no_proj) .accent_text else .muted,
             } },
             .title = "No project",
             .detail = np_meta,

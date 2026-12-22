@@ -40,6 +40,19 @@ const Screen = struct {
         _ = try screen.t.settle(screen.ctx, &screen.app);
     }
 
+    /// The color of the lead icon in the row `tag`.
+    fn icon_color(screen: *Screen, tag: []const u8) !titan.command.ColorToken {
+        const ctx = screen.ctx;
+        const row = ctx.box_of(ctx.find_tag(tag) orelse return error.NoRow) orelse
+            return error.NoBox;
+        for (ctx.commands.items) |item| {
+            if (item.kind != .text or item.data == .none) continue;
+            const data = ctx.data.items[@backingInt(item.data)];
+            if (data.icon != .none and row.contains(item.box.center())) return data.color;
+        }
+        return error.NoIcon;
+    }
+
     fn has(screen: *Screen, text: []const u8) bool {
         return std.mem.find(u8, screen.t.recorded(), text) != null;
     }
@@ -554,6 +567,10 @@ test "home hub: two-column >= 860 px, single-column below, projects focus withou
     try testing.expect(ctx.find_tag("home_main_col") != null);
     try testing.expect(ctx.find_tag("home_location_tray") != null);
     try testing.expect(ctx.find_tag("home_open_folder") != null);
+    // The accent fill is too dark for an icon on the selected row.
+    try testing.expectEqual(.accent_text, try screen.icon_color("home_project_0"));
+    try testing.expectEqual(.muted, try screen.icon_color("home_project_1"));
+    try testing.expectEqual(.muted, try screen.icon_color("home_no_project"));
     try screen.t.click_tag(ctx, "home_project_1");
     try screen.settle();
     try testing.expectEqualStrings("/repo/second-proj", app.project_root());
@@ -693,6 +710,8 @@ test "home hub: draft composer submits on Enter, No project toggle hides worktre
     try screen.t.click_tag(ctx, "home_no_project");
     try screen.settle();
     try testing.expect(app.start_worktree.no_project);
+    try testing.expectEqual(.accent_text, try screen.icon_color("home_no_project"));
+    try testing.expectEqual(.muted, try screen.icon_color("home_project_0"));
     try testing.expectEqualStrings("Explain this error", app.start_worktree.draft());
     try testing.expect(ctx.find_tag("start_worktree") == null);
     try testing.expect(screen.has("No project"));
