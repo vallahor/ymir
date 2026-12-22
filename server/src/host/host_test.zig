@@ -8142,3 +8142,113 @@ test "host: x-ymir/sessions/find gives an old session by id and by text, over 40
     const refused = try send_request(&client, &line, 200, method, both);
     try testing.expect(std.mem.find(u8, refused, "\"invalid_params\"") != null);
 }
+
+test "host: the sessions of a project that is not open are read once, a new search ends the old" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const SESSIONS = 600;
+    const PROJECT_FINDS = 6;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var grant: GrantHost = undefined;
+    try grant.start(arena);
+    defer grant.stop();
+    const sessions = try arena.print("{s}/.ymir/local/sessions", .{grant.root});
+    const store = @import("../store/store.zig");
+    var refusal: store.Refusal = .{};
+    try cwd.createDirPath(io, try arena.print("{s}/s_{x:0>16}", .{ sessions, 0 }));
+    const first = try arena.printSentinel("{s}/s_{x:0>16}/session.db", .{ sessions, 0 }, 0);
+    {
+        var db = try store.open(.session, first, .read_write, &refusal);
+        defer db.close();
+        try db.exec(
+            \\INSERT INTO meta (k, id, parent, created) VALUES (0, 's_0000000000000000', '', 100);
+            \\INSERT INTO event (seq, type, at, data) VALUES (1, 'turn.completed', 200, '{}');
+            \\INSERT INTO item (id, seq, kind, data) VALUES
+            \\ ('i1', 1, 'user_message', '{"data":{"text":"Plan"}}');
+        );
+    }
+    // Every other session is a copy with its own id.
+    const bytes = try cwd.readFileAlloc(io, first, arena, .limited(1 << 20));
+    for (1..SESSIONS) |i| {
+        try cwd.createDirPath(io, try arena.print("{s}/s_{x:0>16}", .{ sessions, i }));
+        const file = try arena.printSentinel("{s}/s_{x:0>16}/session.db", .{ sessions, i }, 0);
+        try cwd.writeFile(io, .{ .sub_path = file, .data = bytes });
+        var db = try store.open(.session, file, .read_write, &refusal);
+        defer db.close();
+        try db.exec(try arena.printSentinel("UPDATE meta SET id = 's_{x:0>16}'", .{i}, 0));
+    }
+    // The writer of session 1 could not write its pid.
+    const locked = try arena.print("{s}/s_{x:0>16}/session.db", .{ sessions, 1 });
+    const lock_file = @import("../session/session.zig").lock;
+    var lock: lock_file.WriterLock = try .acquire(testing.allocator, io, locked);
+    defer lock.release();
+    const blank = lock_file.holder_record(0);
+    try testing.expectEqual(
+        @as(isize, blank.len),
+        c.pwrite(lock.handle, &blank, blank.len, 0),
+    );
+
+    var client: LineIn = .{ .fd = try unix_socket.connect(grant.socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // The user types: a request for each project, for each of three texts.
+    const texts = [_][]const u8{ "p", "pl", "pla" };
+    var id: u32 = 10;
+    for (texts) |text| {
+        const params = try arena.print(
+            "{{\"project\":\"{s}\",\"query\":\"{s}\",\"limit\":1}}",
+            .{ grant.project, text },
+        );
+        for (0..PROJECT_FINDS) |_| {
+            try write_request(&client, &line, id, "x-ymir/sessions/find", params);
+            id += 1;
+        }
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+    var ended: u32 = 0;
+    for (10..id) |_| {
+        const reply = for (0..30) |_| {
+            break client.expect("\"id\":") catch continue;
+        } else return error.Slow;
+        try testing.expect(std.mem.find(u8, reply, "overloaded") == null);
+        if (std.mem.find(u8, reply, "\"conflict\"") != null)
+            ended += 1
+        else
+            _ = try result_of(reply);
+    }
+    try testing.expect(ended > 0);
+    try testing.expect(ended <= (texts.len - 1) * PROJECT_FINDS);
+
+    // The list now has a row for each session: it does not read their databases again.
+    {
+        const last = try arena.printSentinel(
+            "{s}/s_{x:0>16}/session.db",
+            .{ sessions, SESSIONS - 1 },
+            0,
+        );
+        var db = try store.open(.session, last, .read_write, &refusal);
+        defer db.close();
+        try db.exec("UPDATE item SET data = '{\"data\":{\"text\":\"Read again\"}}'");
+    }
+    const params = try arena.print(
+        "{{\"project\":\"{s}\",\"ids\":[\"s_{x:0>16}\",\"s_{x:0>16}\"]}}",
+        .{ grant.project, 1, SESSIONS - 1 },
+    );
+    const raw = try result_of(
+        try send_request(&client, &line, id, "x-ymir/sessions/find", params),
+    );
+    const found = try codec.decode(protocol.ProjectSessionsResult, arena, raw, null);
+    try testing.expectEqual(2, found.sessions.len);
+    for (found.sessions) |row| {
+        try testing.expectEqualStrings("Plan", row.title);
+        const is_locked = std.mem.eql(u8, row.id, "s_0000000000000001");
+        try testing.expectEqual(is_locked, row.held_outside);
+    }
+}

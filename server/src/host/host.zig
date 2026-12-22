@@ -52,6 +52,7 @@ pub const pool_settings = @import("pool_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
 pub const vcs_ops = @import("vcs_ops.zig");
 pub const wal_fold = @import("wal_fold.zig");
+pub const peer = @import("peer.zig");
 pub const gui_ops = @import("gui_ops.zig");
 const keep_awake = @import("keep_awake.zig");
 const Bell = @import("../subagent/bell.zig");
@@ -144,6 +145,8 @@ pub const Kind = enum(u5) {
     vcs_op,
     /// The WAL fold of an ended runner's database.
     wal_fold,
+    /// A peer lookup of a running agent (`peer.zig`).
+    peer_lookup,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -369,6 +372,7 @@ pub const Host = struct {
     plugin_job: ?plugin_settings.Job = null,
     vcs_ops: [vcs_ops.OPS_JOBS]vcs_ops.Job = @splat(.{}),
     wal_folds: [wal_fold.JOBS]wal_fold.Job = @splat(.{}),
+    peer_jobs: [peer.JOBS]peer.Job = @splat(.{}),
     /// The subagents of each project, by project index; `PROJECTS_MAX` slots that never move.
     subagents: []subagents.Project = &.{},
     /// The last Settings > Subagents limits a client sent; a project that opens later gets them.

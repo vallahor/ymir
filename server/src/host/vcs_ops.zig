@@ -69,17 +69,27 @@ pub const Job = struct {
     id: []const u8 = "",
     kind: OpKind = .vcs_status,
     root: []const u8 = "",
+    /// The session of the request; for `session_find` the text of the search.
     session: []const u8 = "",
     home: []const u8 = "",
     state_root: []const u8 = "",
     settings_file: []const u8 = "",
     raw_params: []const u8 = "",
-    /// The host has the project's project.db open.
-    project_open: bool = false,
+    /// The client asked for another search text: the job ends early, which frees its slot.
+    canceled: session_index.Canceled = .init(false),
     highlighter: ?*highlight.Highlighter = null,
     reply: ?Reply = null,
 };
 
+/// A client waits for one search text at a time. The searches of its older texts, one for each
+/// project, end at the next session that they read; each still gets a reply.
+pub fn cancel_searches(h: *host.Host, ref: host.Ref, query: []const u8) void {
+    for (&h.vcs_ops) |*job| {
+        if (!job.in_use or job.kind != .session_find or job.session.len == 0) continue;
+        if (!std.meta.eql(job.client, ref) or std.mem.eql(u8, job.session, query)) continue;
+        job.canceled.store(true, .release);
+    }
+}
 pub fn submit(
     h: *host.Host,
     ref: host.Ref,
@@ -141,7 +151,6 @@ pub fn submit(
         .state_root = state_copy,
         .settings_file = settings_copy,
         .raw_params = raw_copy,
-        .project_open = session_index.project_db(h, project_index) != null,
         .highlighter = h.highlighter,
         .reply = null,
     };
@@ -236,9 +245,13 @@ fn execute_sessions(job: *Job) error{OutOfMemory}!Reply {
         .root = job.root,
         .params = job.raw_params,
         .find = job.kind == .session_find,
-        .writable = job.project_open,
+        .canceled = &job.canceled,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.Canceled) return .{ .err = .{
+            .kind = .conflict,
+            .message = "a newer search text took the place of this one",
+        } };
         std.log.warn("host: the session index was not read: {t}", .{err});
         return .{ .err = .{ .kind = .internal, .message = "the session index was not read" } };
     };

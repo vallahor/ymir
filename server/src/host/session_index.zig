@@ -1,5 +1,5 @@
-//! The project session list combines the host's index with sessions found on disk. A session
-//! that has no index row is read from its own database, not added to the index.
+//! The project session list combines the index of project.db with the sessions found on disk. A
+//! session that has no index row is read from its own database, and the list adds its row.
 //!
 //! When the host writes a row:
 //! - created: one row when session/create or session/fork made the session (`created` and
@@ -300,11 +300,14 @@ fn has_id(rows: []const Listed, id: []const u8) bool {
 const USER_TEXT_CHARS_MAX = 1024;
 const TITLE_BYTES_MAX = 80;
 const TitleError = Error || store.OpenError || paths.Error;
-const ListError = TitleError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error;
+const ListError = TitleError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error ||
+    error{Canceled};
+/// Set by the loop thread when nobody waits for the page: the walk then ends at the next session.
+pub const Canceled = std.atomic.Value(bool);
 
-/// Older sessions have no index row. Read their head and title, and backfill into `project.db`
-/// when open read-write so subsequent calls avoid reopening `session.db`. The walk has no limit:
-/// every session must be reachable. `query` empty: all sessions.
+/// Older sessions have no index row. Read their head and title, and add them to `project.db`
+/// when it takes writes, so that the next call does not open their `session.db` again. The walk
+/// has no limit: every session must be reachable. `query` empty: all sessions.
 pub fn discover(
     io: std.Io,
     arena: std.mem.Allocator,
@@ -313,12 +316,13 @@ pub fn discover(
     query: []const u8,
     before: ?Cursor,
     limit: u32,
+    canceled: ?*const Canceled,
 ) ListError!Page {
     // The scan is first: a session that it adds to the index is then in the page.
     var extra: std.ArrayList(Listed) = .empty;
-    try scan_unindexed(io, arena, &extra, root, db);
+    try scan_unindexed(io, arena, &extra, root, db, canceled);
     if (query.len > 0) {
-        if (db) |index| try read_titles(arena, &extra, root, index);
+        if (db) |index| try read_titles(arena, &extra, root, index, canceled);
     }
     const page = if (db) |index| try find(index, arena, query, before, limit + 1) else Page{
         .rows = &.{},
@@ -361,6 +365,7 @@ fn scan_unindexed(
     extra: *std.ArrayList(Listed),
     root: []const u8,
     db: ?Db,
+    canceled: ?*const Canceled,
 ) ListError!void {
     const state = try paths.project_file(arena, .native, root, .state);
     const folder_path = try paths.join(arena, .native, &.{ state, "sessions" });
@@ -377,6 +382,7 @@ fn scan_unindexed(
     defer if (indexed) |*check| check.finalize();
     var iterator = folder.iterate();
     while (try iterator.next(io)) |entry| {
+        try check_canceled(canceled);
         if (entry.kind != .directory or !ids.valid_session_id(entry.name)) continue;
         if (is_side(entry.name)) continue;
         if (indexed) |*check| {
@@ -400,6 +406,7 @@ fn read_titles(
     extra: *std.ArrayList(Listed),
     root: []const u8,
     db: Db,
+    canceled: ?*const Canceled,
 ) ListError!void {
     var untitled: std.ArrayList([]const u8) = .empty;
     {
@@ -411,10 +418,14 @@ fn read_titles(
             try untitled.append(arena, try arena.dupe(u8, statement.column_text(0)));
     }
     for (untitled.items) |id| {
+        try check_canceled(canceled);
         if (!ids.valid_session_id(id) or is_side(id)) continue;
         const head = (try read_head(arena, root, id)) orelse continue;
         if (head.title.len > 0 and !keep_title(db, head)) try extra.append(arena, head);
     }
+}
+fn check_canceled(canceled: ?*const Canceled) error{Canceled}!void {
+    if (canceled) |flag| if (flag.load(.acquire)) return error.Canceled;
 }
 
 fn keep_title(db: Db, head: Listed) bool {
@@ -666,10 +677,16 @@ pub fn serve(
         host.reply_error(h, ref, id, .not_found, "no such project");
         return;
     };
+    // The text of the search; the parameters are checked by the job.
+    const query = switch (kind) {
+        .list => "",
+        .find => host.string_member(h, params, "query") orelse "",
+    };
+    if (query.len > 0) vcs_ops.cancel_searches(h, ref, query);
     vcs_ops.submit(h, ref, id, switch (kind) {
         .list => .session_list,
         .find => .session_find,
-    }, index, "", raw);
+    }, index, query, raw);
 }
 
 /// What a list job read; `reply` adds the state of the live runners on the loop thread.
@@ -683,9 +700,6 @@ pub const Found = struct {
 
 const File = struct {
     size_bytes: ?u64 = null,
-    /// The lock file names a holder. Only then the loop thread probes the lock: a probe takes
-    /// it for a moment, and must not run beside the launch of the session's own runner.
-    holder: bool = false,
 };
 
 pub const Outcome = union(enum) {
@@ -700,8 +714,7 @@ pub const Read = struct {
     params: []const u8,
     /// x-ymir/sessions/find; else project/sessions, which has no `query` and no `ids`.
     find: bool,
-    /// The host has project.db open, so the job can add rows to the index.
-    writable: bool,
+    canceled: ?*const Canceled = null,
 };
 
 pub const ReadError = ListError || codec.DecodeError;
@@ -734,19 +747,11 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, job: Read) ReadError!Outcome {
 
     var opened: ?Db = null;
     defer if (opened) |*db| db.close();
-    const db_path = try paths.project_file(arena, .native, job.root, .project_db);
-    const path_z = try arena.dupeSentinel(u8, db_path, 0);
-    var refusal: store.Refusal = .{};
-    const mode: store.Mode = if (job.writable) .read_write else .read_only;
-    opened = store.open(.project, path_z, mode, &refusal) catch |err| switch (err) {
-        error.NoMemory => return error.OutOfMemory,
-        // No index, or one that does not open: the session folders are the list.
-        else => |other| if (job.writable) return other else null,
-    };
+    opened = try open_index(arena, io, job.root);
     const page: Page = if (by_id.len > 0)
         .{ .rows = try rows_of(arena, job.root, opened, by_id), .more = false }
     else
-        try discover(io, arena, job.root, opened, query, before, limit);
+        try discover(io, arena, job.root, opened, query, before, limit, job.canceled);
 
     const files = try arena.alloc(File, page.rows.len);
     for (page.rows, files) |row, *file| {
@@ -755,7 +760,6 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, job: Read) ReadError!Outcome {
         if (std.Io.Dir.cwd().statFile(io, db_file, .{})) |stat| {
             file.size_bytes = stat.size;
         } else |_| {}
-        file.holder = session_module.lock.holder(arena, io, db_file) != 0;
     }
     var next: ?[]const u8 = null;
     if (page.more) {
@@ -769,6 +773,40 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, job: Read) ReadError!Outcome {
         .next = next,
         .on_disk = job.find,
     } };
+}
+
+/// The index of a project, also of one that the host has not opened: without it each page and
+/// each search would read every session again. A list does not migrate a file of an older
+/// version, and makes no file in a project with no session. Null: the folders are the list.
+pub fn open_index(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+) (paths.Error || error{OutOfMemory})!?Db {
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    const path_z = try arena.dupeSentinel(u8, db_path, 0);
+    var refusal: store.Refusal = .{};
+    var reader: ?Db = store.open(.project, path_z, .read_only, &refusal) catch |err|
+        switch (err) {
+            error.NoMemory => return error.OutOfMemory,
+            else => null,
+        };
+    if (reader != null and refusal.found > 0 and refusal.found < refusal.known) return reader;
+    errdefer if (reader) |*db| db.close();
+    if (reader == null) {
+        const state = try paths.project_file(arena, .native, root, .state);
+        const folder = try paths.join(arena, .native, &.{ state, "sessions" });
+        std.Io.Dir.cwd().access(io, folder, .{}) catch return null;
+    }
+    const writer = store.open(.project, path_z, .read_write, &refusal) catch |err| switch (err) {
+        error.NoMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("host: the session index of {s} takes no rows: {t}", .{ root, err });
+            return reader;
+        },
+    };
+    if (reader) |*db| db.close();
+    return writer;
 }
 
 /// The user sessions with these ids, newest first; an id with no session gives no row.
@@ -793,8 +831,8 @@ fn rows_of(
     return rows.items;
 }
 
-/// Replies with the page of a list job. On the loop thread: at most LIMIT_MAX rows, and a lock
-/// probe only for a row whose lock file names a holder.
+/// Replies with the page of a list job. On the loop thread, at most LIMIT_MAX rows: a lock probe
+/// takes the lock for a moment, and must not run beside the launch of the session's own runner.
 pub fn reply(
     h: *Host,
     arena: std.mem.Allocator,
@@ -823,7 +861,8 @@ fn page_json(
         const has_runner = runners.runner_of(h, row.id) != null;
         if (found.on_disk and file.size_bytes == null and !has_runner) continue;
         const db_file = try session_module.db_path(arena, root, row.id);
-        const held_outside = !has_runner and file.holder and
+        // The pid in the lock file is best effort: a blank one does not say that the lock is free.
+        const held_outside = !has_runner and
             (session_module.lock.probe_busy(arena, h.io, db_file) catch false);
         const time = try arena.create([24]u8);
         summaries.appendAssumeCapacity(.{

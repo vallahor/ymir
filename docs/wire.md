@@ -312,6 +312,8 @@ Notes on the served methods:
 - `x-ymir/sessions/find` gives the rows of `project/sessions` for at most 200 `ids`, or for a `query` that is in the
   title or the id (ASCII case is ignored, at most 256 bytes), newest first in pages. Not both. A session with no
   files gives no row and no error. A client uses it only when the host lists the method in `methods`.
+  A request with another `query` ends the older searches of the same client: each of them that still runs gets
+  `conflict`. `overloaded` means that all read slots are in use: the client asks again later.
 - `x-ymir/sessions/open` reads (`op: "get"`) or saves (`op: "set"`) the user's open session list in the state root
   (`sessions[].{session, project, root, active}`).
 - `x-ymir/host/summary` reports active workers, workers awaiting cleanup, dirty worktrees (`run_id`, `path`,
