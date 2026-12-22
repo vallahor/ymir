@@ -6,7 +6,7 @@ const unified_edit = @import("unified_edit.zig");
 const model_text = @import("../harness/model_text.zig");
 
 const Allocator = std.mem.Allocator;
-/// Files in memory: reads give the text, find gives every path that holds the pattern's
+/// Files in memory: reads give the text, list gives every path that ends with the glob's
 /// suffix after "*", writes are kept in order.
 const QidEntry = struct { id: []const u8, paths: []const []const u8 };
 
@@ -22,10 +22,10 @@ const Fake = struct {
     auto_claim_err: []const u8 = "",
     arena: Allocator,
 
-    const VTABLE: helpers.Files.VTable = .{ .read = read, .find = find, .write = write };
+    const VTABLE: helpers.Files.VTable = .{ .read = read, .list = list, .write = write };
     const UNIFIED_VTABLE: helpers.Files.VTable = .{
         .read = read,
-        .find = find,
+        .list = list,
         .claim = claim,
         .write = write,
         .resolve_qid = resolve_qid,
@@ -33,7 +33,7 @@ const Fake = struct {
     };
     const CLAIM_FALLBACK_VTABLE: helpers.Files.VTable = .{
         .read = read,
-        .find = find,
+        .list = list,
         .claim = claim,
         .write = write,
         .resolve_qid = resolve_qid,
@@ -61,19 +61,20 @@ const Fake = struct {
         return .{ .err = "no such file" };
     }
 
-    fn find(
+    fn list(
         context: *anyopaque,
         arena: Allocator,
-        pattern: []const u8,
+        _: []const []const u8,
+        globs: []const u8,
         _: u32,
     ) helpers.Failure!helpers.Found {
         const fake: *Fake = @ptrCast(@alignCast(context));
-        const suffix = pattern[(std.mem.findScalarLast(u8, pattern, '*') orelse 0) + 1 ..];
-        var list: std.ArrayList([]const u8) = .empty;
+        const suffix = globs[(std.mem.findScalarLast(u8, globs, '*') orelse 0) + 1 ..];
+        var paths: std.ArrayList([]const u8) = .empty;
         for (fake.paths) |p| {
-            if (std.mem.endsWith(u8, p, suffix)) try list.append(arena, p);
+            if (std.mem.endsWith(u8, p, suffix)) try paths.append(arena, p);
         }
-        return .{ .paths = list.items };
+        return .{ .paths = paths.items };
     }
 
     fn claim(

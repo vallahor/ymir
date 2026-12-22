@@ -9459,6 +9459,70 @@ test "codemode edit: unified edit separates string expect from count and takes a
     try expect_has(fail_res.text, "fail-ok");
 }
 
+test "codemode edit: a glob selects the files that grep searches, never an ignored one" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const dir = tree.tmp.dir;
+    try dir.createDirPath(io, ".git");
+    for ([_][]const u8{ "src/deep", "src/build", "src/.hidden", "other" }) |folder| {
+        try dir.createDirPath(io, folder);
+    }
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+    const kept = [_][]const u8{ "src/keep.txt", "src/deep/keep.txt" };
+    const left_out = [_][]const u8{ "src/build/out.txt", "src/.hidden/state.txt", "other/o.txt" };
+    for (kept ++ left_out) |path| {
+        try dir.writeFile(io, .{ .sub_path = path, .data = "old_name\n" });
+    }
+    // Every spelling gives the files of grep{} with the same path and glob, dry and written.
+    const same = try tree.run(
+        \\local out = {}
+        \\for _, t in ipairs{
+        \\  {glob="**/*.txt"}, {glob="*.txt"}, {glob="src/**/*.txt"}, {glob="src/**/*.txt,!*/deep/*"},
+        \\  {path="src", glob="*.txt"}, {path="src", glob="**/*.txt"}, {path={"src", "other"}, glob="*.txt"},
+        \\} do
+        \\  local want = grep{pattern="old_name", path=t.path, glob=t.glob}.paths
+        \\  local got = edit{path=t.path, glob=t.glob, find="old_name", with="new_name", dry=true}
+        \\  table.sort(want)
+        \\  table.sort(got.changed_paths)
+        \\  local a, b = table.concat(want, " "), table.concat(got.changed_paths, " ")
+        \\  out[#out + 1] = (a == b and #want > 0) and "same" or (a .. " / " .. b)
+        \\end
+        \\return table.concat(out, " ")
+    );
+    errdefer std.debug.print("{s}\n", .{same.text});
+    try testing.expect(!same.is_error);
+    try expect_has(same.text, "same same same same same same same");
+
+    const edited = try tree.run("edit{path='src', glob='**/*.txt', find='old_name', with='new_name'}");
+    try testing.expect(!edited.is_error);
+    var buffer: [64]u8 = undefined;
+    for (kept) |path| {
+        try testing.expectEqualStrings("new_name\n", try dir.readFile(io, path, &buffer));
+    }
+    for (left_out) |path| {
+        try testing.expectEqualStrings("old_name\n", try dir.readFile(io, path, &buffer));
+    }
+    // A glob with no pattern in it does not stand for every file.
+    const empty = try tree.run("return edit{glob=' , ', find='old_name', with='new_name'}");
+    try testing.expect(empty.is_error);
+
+    // An absolute folder, also below an ignored one, selects what grep{} selects there.
+    const arena = tree.memory.allocator();
+    const inner = try arena.print("{s}/src/build", .{
+        try tree.tmp.dir.realPathFileAlloc(io, ".", arena),
+    });
+    const absolute = try tree.run(try arena.print(
+        \\local want = #grep{{pattern="old_name", path="{s}", glob="**/*.txt"}}.paths
+        \\local got = edit{{path="{s}", glob="**/*.txt", find="old_name", with="x", dry=true}}
+        \\return want .. "=" .. got.files_changed
+    , .{ inner, inner }));
+    errdefer std.debug.print("{s}\n", .{absolute.text});
+    try testing.expect(!absolute.is_error);
+    try expect_has(absolute.text, "1=1");
+}
+
 test "codemode edit: a folder selects the files that grep searches" {
     var tree: GrepTree = undefined;
     try tree.init();
