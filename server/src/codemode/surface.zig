@@ -757,10 +757,10 @@ test "codemode surface: the derived field lists keep the order that the field er
     try expect_names(&(read_fields ++ [_][]const u8{"full"}), &READ_ACCEPTED);
 
     const grep_request = [_][]const u8{
-        "pattern", "patterns", "path",    "paths",     "glob",  "ext",
-        "regex",   "case",     "count",   "depth",     "max",   "limit",
-        "context", "lines",    "extract", "multiline", "kinds", "binary",
-        "exclude",
+        "pattern", "patterns", "path",  "paths",   "glob",      "ext",
+        "regex",   "case",     "icase", "count",   "depth",     "max",
+        "limit",   "context",  "lines", "extract", "multiline", "kinds",
+        "binary",  "exclude",
     };
     const grep_fields = grep_request ++ [_][]const u8{
         "expand", "body", "where", "select", "order", "group", "agg",

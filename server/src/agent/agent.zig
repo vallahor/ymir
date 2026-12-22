@@ -4395,6 +4395,8 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         const result = slots[0].result;
         if (result.is_error or result.unflagged != .none) break :candidate false;
         if (result.ops.len != 0 or result.ops_dropped != 0) break :candidate false;
+        // A native scan (grep{}) has a nested record and no op.
+        if (result.nested.len != 0) break :candidate false;
         for (last.blocks) |block| {
             if (block == .text and std.mem.trim(u8, block.text, " \t\r\n").len > 0)
                 break :candidate false;
@@ -6915,7 +6917,8 @@ test "reference: tooling mid session" {
     const folded = try prepare(native, arena);
     try testing.expectEqual(.rewrite, native.pin_why);
     try testing.expect(std.mem.find(u8, folded.system, "Tree-sitter covers .hs:") != null);
-    try testing.expect(std.mem.find(u8, folded.codemode, ts_line) != null);
+    // The tool description holds no tooling line: only the system text changes.
+    try testing.expectEqualStrings(first.codemode, folded.codemode);
     _ = try prepare(native, arena);
     try testing.expectEqual(1, notices(native));
 
@@ -7063,7 +7066,7 @@ test "reference: codemode output native recovery and outbound projection" {
                 if (shown == 0) try testing.expect(std.mem.startsWith(
                     u8,
                     line,
-                    try arena.print("  {d}\t", .{offset}),
+                    try arena.print("  {d}#", .{offset}),
                 ));
                 try recovered.appendSlice(arena, line[tab + 1 ..]);
                 try recovered.append(arena, '\n');

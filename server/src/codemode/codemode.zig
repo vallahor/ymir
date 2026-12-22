@@ -3510,6 +3510,7 @@ const OptionalField = enum {
     body,
     branch,
     by_file,
+    cache_kib,
     cached_tests,
     changed,
     changed_paths,
@@ -3541,6 +3542,9 @@ const OptionalField = enum {
     filters_source,
     first,
     fork,
+    gzip,
+    hash,
+    hashes,
     groups,
     head,
     headers,
@@ -3624,6 +3628,7 @@ const OptionalField = enum {
     tail,
     text,
     total,
+    total_bytes,
     totals,
     truncated,
     uncounted,
@@ -7968,6 +7973,22 @@ fn setup_agent(ev: *Eval) LuaFailure!void {
         try value.raw_set_str(&ev.o, ev.arena, tbl, action_name, fn_val);
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "agent", value.table_value(tbl));
+    if (@import("builtin").is_test) try setup_start_verbs(ev);
+}
+
+/// The start verbs that a test script binds with `subagent/start_verbs.zig`: no global of a
+/// released build gives them.
+fn setup_start_verbs(ev: *Eval) LuaFailure!void {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    for (std.enums.values(subagent_module.Verb)) |verb| {
+        if (verb.start_role() == null and verb != .orchestrator) continue;
+        const f = try lib.builtin(ev, @tagName(verb), lua_subagent_start);
+        const vals = try ev.arena.alloc(Value, 1);
+        vals[0] = value.int_value(@backingInt(verb));
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+        try value.raw_set_str(&ev.o, ev.arena, tbl, @tagName(verb), f);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "start_verbs", value.table_value(tbl));
 }
 
 fn payload_with_role(
@@ -8266,8 +8287,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             }
         }
     }
+    // Only the coordination query reads `_rows_limit`: a catalog tool refuses an unknown field.
+    const sets_rows_limit = is_repo_list and runner.options.coordination != null;
     const args_json = if (fields.kind == .nil)
-        if (is_repo_list)
+        if (sets_rows_limit)
             try ev.arena.print("{{\"_rows_limit\":{d}}}", .{unified_grep.LUA_DEFAULT_ROWS})
         else
             "{}"
@@ -8276,7 +8299,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (helper == .plan and fields.kind == .table and copy.kind == .table) {
             plan_arrays(ev, fields.u.t, copy.u.t);
         }
-        if (is_repo_list and !had_explicit_limit and copy.kind == .table) {
+        if (sets_rows_limit and !had_explicit_limit and copy.kind == .table) {
             try value.raw_set_str(
                 &ev.o,
                 ev.arena,
@@ -10353,9 +10376,6 @@ fn start_catalog(
         .text = try arena.print(harness_catalog.RENAMED_REFUSAL, .{ name, now, now }),
         .failed = true,
     } };
-    if (try catalog_access_refusal(runner, arena, name, args_json)) |access_text| {
-        return .{ .ready = .{ .text = access_text, .failed = true } };
-    }
     var write_target: ?WriteTarget = null;
     var target_handed_off = false;
     defer if (!target_handed_off) {
@@ -10371,6 +10391,10 @@ fn start_catalog(
             runner.gate_refused = true;
             return .{ .ready = .{ .text = checked.refused, .failed = true } };
         }
+    }
+    // After the gate, so that a call the policy refuses keeps its text and its audit row.
+    if (try catalog_access_refusal(runner, arena, name, args_json)) |access_text| {
+        return .{ .ready = .{ .text = access_text, .failed = true } };
     }
     // A call with effects drops the kept run (a tool the script names at run time too).
     if (runner.options.kept) |slot| {
@@ -11782,7 +11806,10 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
     const has_explicit_output =
         texts.len > 0 or console.len > 0 or runner.returned.len > 0;
-    if (end == .done and runner.read_issues.items.len > 0) {
+    // A script error after a failed read is often its result: the read's refusal shows too.
+    const read_refusal_hidden = end == .failed and
+        std.mem.find(u8, runner.err, runner.first_read_issue_err) == null;
+    if (runner.read_issues.items.len > 0 and (end == .done or read_refusal_hidden)) {
         var hdr: std.ArrayList(u8) = .empty;
         try hdr.print(
             arena,

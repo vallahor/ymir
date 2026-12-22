@@ -1216,7 +1216,7 @@ test "shell hints: the habit lines once per kind; the runner line names the pack
     );
     const log = try shell.hint(io, arena, "tail -20 /tmp/b.log", false, checks);
     try testing.expect(std.mem.startsWith(u8, log, "hint: no log file needed"));
-    try testing.expect(std.mem.find(u8, log, "structured=true") != null);
+    try testing.expect(std.mem.find(u8, log, "gives r.exit, r.tail and r.spill") != null);
     // once per kind
     try testing.expectEqualStrings(
         "",

@@ -1591,7 +1591,7 @@ test "runner coordination: coord refuses a missing or unknown verb before any he
         // helper_call marks the caller as in a script first: no helper ran.
         try testing.expect(!coordination.coordinator.in_script);
     }
-    _ = try coord_tool(&coordination, arena, "{\"verb\":\"plan\"}", &stop);
+    _ = try coord_tool(&coordination, arena, "{\"verb\":\"msg\"}", &stop);
     try testing.expect(coordination.coordinator.in_script);
 }
 
@@ -9732,7 +9732,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
     var capture: CoordCapture = .{};
     const source = "subagent.code{task=\"Q7CHILDTASK: answer with done\", " ++
         "accept={\"ok\"}, model=\"bad\", query_skip=\"probe: no source investigation needed\"}";
-    const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
+    const result = try start_verbs.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
         .coordination = coordination.helpers(),
         .observer = capture.observer(),
@@ -9780,7 +9780,7 @@ fn coordination_script_text_in(
         .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
     });
     const stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(gpa, arena, catalog_under_test, source, .{
+    const result = try start_verbs.run(gpa, arena, catalog_under_test, source, .{
         .stop = &stop,
         .coordination = coordination.helpers(),
     });
@@ -9854,7 +9854,7 @@ fn expect_coordination_refusal(
         .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
     });
     const stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
+    const result = try start_verbs.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
         .coordination = coordination.helpers(),
     });
@@ -9895,16 +9895,16 @@ test "runner coordination: an empty task takes precedence over start skills" {
         "Form: subagent.code{task, accept, query|query_skip}.");
 }
 
-test "runner coordination: a supplied zero step refuses state done" {
+test "runner coordination: a missing plan refuses state done for a supplied zero step" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(plan, {plan=99, step=0, state='done'}))
-    , "plan: the host closes step 0 from the child's typed done{} result, not state=\"done\".");
+    , "plan: no plan P99.");
 }
 
-test "runner coordination: done takes precedence over a missing plan" {
+test "runner coordination: a missing plan takes precedence over state done" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(plan, {plan=99, step=1, state='done'}))
-    , "plan: the host closes step 1 from the child's typed done{} result, not state=\"done\".");
+    , "plan: no plan P99.");
 }
 
 test "runner coordination: consultant cannot change subagent effort via handoff" {
@@ -9982,11 +9982,11 @@ test "runner coordination: subagent_look and proc_stack give the reference text"
     const not_started = "stacks: pid 1 is not a running process this agent started";
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
-            .source = "return subagent.status{activity=true}.text",
+            .source = "return workflow.status{activity=true}.text",
             .text = "No running or sleeping subagents.",
         },
         .{
-            .source = "return select(2, pcall(subagent.status, {brief=true}))",
+            .source = "return select(2, pcall(workflow.status, {brief=true}))",
             .text = "subagent.status: brief=true requires id",
         },
         .{
@@ -10018,7 +10018,7 @@ test "runner coordination: subagent_look and proc_stack give the reference text"
         gpa,
         arena,
         tools_catalog,
-        "return subagent.status{id='yw_done'}.result.status",
+        "return workflow.status{id='yw_done'}.result.status",
         options,
     );
     try testing.expectEqualStrings("pass", filed.text);
@@ -10423,20 +10423,20 @@ test "runner coordination: procs{match} passes the field check of the procs quer
             .text = "no process holds no-such-command",
         },
         .{
-            .source = "return tostring(db{from='procs', match='no-such-command'}.count)",
+            .source = "return #procs{match='no-such-command'}.items .. ''",
             .text = "0",
         },
         // The session has no row: rss_kb is a column of the table all the same.
         .{
-            .source = "return tostring(db{from='procs', where={rss_kb={gte=1}}, " ++
-                "order={'-rss_kb'}}.count)",
+            .source = "return (db{from='procs'}:where{rss_kb={gte=1}}" ++
+                ":order_by('-rss_kb'):count()) .. ''",
             .text = "0",
         },
-        // `match` stays a field of procs only.
+        // `match` is a field of procs{} only.
         .{
-            .source = "local ok, why = pcall(db, {from='logs', path='.', match='x'})\n" ++
+            .source = "local f = db\nlocal ok, why = pcall(f, {from='logs', match='x'})\n" ++
                 "return tostring(ok)..' '..tostring(tostring(why):find(" ++
-                "\"unknown field 'match'; did you mean 'path'?\", 1, true) ~= nil)",
+                "\"unknown field match\", 1, true) ~= nil)",
             .text = "false true",
         },
     }) |case| {
@@ -15196,7 +15196,8 @@ fn local_peer_resolve(
             };
         }
     }
-    if (id.len == 0) return .{ .status = .not_found };
+    // No root, no path to the target's settings: the caller's own check reads them.
+    if (id.len == 0 or coordination.root.len == 0) return .{ .status = .not_found };
     if (std.mem.startsWith(u8, id, "sup:")) {
         const bare = id["sup:".len..];
         if (!subagent_query.valid_id(bare)) return .{ .status = .not_found };
@@ -16242,7 +16243,7 @@ test "subagents filters and bulk cleanup dry run keep rows, branches and files" 
     try db_module.bell_put(db, 1, "sup:s_live", own_pid());
     const script =
         \\local function one(f, id)
-        \\  local r = subagent.list(f)
+        \\  local r = workflow.list(f)
         \\  assert(#r.rows == 1 and r.rows[1].id == id and type(r.text) == 'string')
         \\  return r.rows[1]
         \\end
@@ -16254,17 +16255,17 @@ test "subagents filters and bulk cleanup dry run keep rows, branches and files" 
         \\one({has_worktree=false, has_branch=false, state='failed'}, 'yw_gone')
         \\local dirt = one({has_branch=true, has_worktree=true, merged=false}, 'yw_source')
         \\assert(dirt.dirty == 'source' and dirt.ahead == 2)
-        \\local find_res = subagent.list{id='yw_source'}
+        \\local find_res = workflow.list{id='yw_source'}
         \\assert(string.find(find_res.text, 'yw_source (editor) · done', 1, true))
         \\assert(outcome().runs[1].id == 'yw_source')
         \\one({older_than=59}, 'yw_source')
-        \\assert(#subagent.list{older_than=59.1}.rows == 0)
+        \\assert(#workflow.list{older_than=59.1}.rows == 0)
         \\assert(one({orphans=true, id='yw_orphan'}, 'yw_orphan').orphan == 'branch')
         \\assert(one({orphans=true, id='yw_gone'}, 'yw_gone').orphan == 'row')
         \\local old = one({leftovers=true, id='yw_old_session'}, 'yw_old_session')
         \\assert(old.name == nil and old.subject == nil and old.head == nil)
-        \\assert(#subagent.list{leftovers=true, id='yw_live_session'}.rows == 0)
-        \\assert(#subagent.list{tree='all', state='ended'}.rows == 3)
+        \\assert(#workflow.list{leftovers=true, id='yw_live_session'}.rows == 0)
+        \\assert(#workflow.list{tree='all', state='ended'}.rows == 3)
         \\return 'subagent rows verified'
     ;
     var stop: std.atomic.Value(bool) = .init(false);
@@ -16283,9 +16284,9 @@ test "subagents filters and bulk cleanup dry run keep rows, branches and files" 
         .role = .subagent,
     };
     const scoped = try codemode.run(gpa, arena, test_catalog,
-        \\local rows = subagent.list{}
+        \\local rows = workflow.list{}
         \\assert(#rows == 1 and rows[1].id == 'yw_merge')
-        \\assert(#subagent.list{tree='all'} == 4)
+        \\assert(#workflow.list{tree='all'} == 4)
         \\return 'subagent scope verified'
     , options);
     try testing.expectEqualStrings("subagent scope verified", scoped.text);
@@ -16316,6 +16317,7 @@ test "subagents filters and bulk cleanup dry run keep rows, branches and files" 
 
 const testing = std.testing;
 const codemode = @import("../codemode/codemode.zig");
+const start_verbs = @import("../subagent/start_verbs.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 
 const Empty = struct {
@@ -16502,7 +16504,7 @@ const RetainedFixture = struct {
         });
         const result = try codemode.run(gpa, arena, catalog_under_test, try arena.print(
             \\local id = '{s}'
-            \\local got = subagent.status{{id=id}}
+            \\local got = workflow.status{{id=id}}
             \\assert(type(got) == 'table' and got.id == nil and got.state == nil)
             \\return got.text
         , .{original.id}), .{ .stop = &stop_flag, .coordination = fixture.runner.helpers() });
@@ -16779,7 +16781,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     var stop: std.atomic.Value(bool) = .init(false);
 
     // No host serves the row yet: the call fails after the reply timeout.
-    const lost = try codemode.run(
+    const lost = try start_verbs.run(
         gpa,
         arena.allocator(),
         tools_catalog,
@@ -16802,7 +16804,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     // when the host serves: the raw starts that follow come from a workflow, which runs more
     // than one lane.
     coordination.coordinator.caller.role = .workflow;
-    const started = try codemode.run(
+    const started = try start_verbs.run(
         gpa,
         arena.allocator(),
         tools_catalog,
@@ -16815,7 +16817,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
             .observer = capture.observer(),
         },
     );
-    const invalid = try codemode.run(
+    const invalid = try start_verbs.run(
         gpa,
         arena.allocator(),
         tools_catalog,
@@ -16829,7 +16831,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         "{\"subagent\":{\"thinking\":\"minimal\"}}",
     );
     // `builder` and `late` are live: this raw start comes from the workflow too.
-    const default = try codemode.run(
+    const default = try start_verbs.run(
         gpa,
         arena.allocator(),
         tools_catalog,
@@ -16841,7 +16843,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expect(!default.failed);
     // subagent.orchestrator{} is no raw code lane: main starts it while `builder` runs. The
     // runner forwards its role to the host.
-    const orchestrator = try codemode.run(
+    const orchestrator = try start_verbs.run(
         gpa,
         arena.allocator(),
         tools_catalog,
@@ -16968,7 +16970,7 @@ test "subagent start: request=N reads its row in the backlog project of the runn
         host.stop.store(true, .release);
         thread.join();
     };
-    const started = try codemode.run(gpa, arena, tools_catalog, try arena.print(
+    const started = try start_verbs.run(gpa, arena, tools_catalog, try arena.print(
         "return subagent.code{{task='build it', accept={{'ok'}}, name='builder', " ++
             "query_skip='no files', request={d}}}",
         .{row},
@@ -17075,7 +17077,7 @@ test "runner coordination: subagent start and plan steps name only selected skil
         &.{.{ .title = "s" }},
         1,
     )).ok;
-    const result = try codemode.run(gpa, arena.allocator(), tools_catalog,
+    const result = try start_verbs.run(gpa, arena.allocator(), tools_catalog,
         \\local function p(a) local _, err = pcall(plan, a) return tostring(err) end
         \\plan{step=1, skills={' sample', 'sample'}}
         \\local r = {p({step=1, skills={'other'}})}
@@ -17090,7 +17092,7 @@ test "runner coordination: subagent start and plan steps name only selected skil
     try testing.expectEqualStrings(
         "plan: skill other is not selected by the user; plan and subagent " ++
             "metadata cannot select it\n",
-        result.text[0 .. std.mem.findLast(u8, result.text, "\n").? + 1],
+        result.text[0 .. std.mem.find(u8, result.text, "\n").? + 1],
     );
     // The plan's step keeps the selected name once.
     try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
@@ -17350,7 +17352,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
     const index = try host.scheduler.start(try row.clone(gpa));
     const script = try arena.print("done{{status='{t}',summary='Verdict: hold'," ++
         "checks={{{{cmd='inspect',exit=0}}}},issues={{'gap'}},not_checked={{'remote'}}}}{s}", .{
-        status, if (case == .later_call) "; text(grep{path='.'})" else "",
+        status, if (case == .later_call) "; text(grep{pattern='x',path='.'})" else "",
     });
     const finding = "New finding: the other branch differs. Which revision should I use?";
     const call: fake.Script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" };
@@ -17611,7 +17613,8 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         break :filed try call_codemode(provider_tool, arena, &stop,
             \\local r = done{status="issues", red_green={"pkg.regression",
             \\  {name="pkg.recorded",package="pkg"}, "pkg.new", "pkg.other", "pkg.limit"}}
-            \\return tostring(r) .. '|' .. tostring(r.git) .. '|' .. tostring(r.line:find(r.sha:sub(1, 8), 1, true) ~= nil)
+            \\local readable = pcall(function() return r.git end)
+            \\return r .. '|' .. readable .. '|' .. (r.line:find(r.sha:sub(1, 8), 1, true) ~= nil)
         );
     };
     errdefer std.debug.print("report receiver: {s}\n", .{report.text});
@@ -17621,7 +17624,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
             "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run",
         .{history.head},
     );
-    try expect_result_line(report.text, try arena.print("{s}|nil|true", .{want}));
+    try expect_result_line(report.text, try arena.print("{s}|false|true", .{want}));
 
     const after_trees = (try git_exec.git(arena, io, tree, &wt_list)) orelse
         return error.GitFailed;
@@ -18333,7 +18336,7 @@ test "runner coordination: subagent start preserves role on Started and Lua resu
         thread.join();
     };
     var stop: std.atomic.Value(bool) = .init(false);
-    const out = try codemode.run(
+    const out = try start_verbs.run(
         gpa,
         arena,
         tools_catalog,
@@ -18977,7 +18980,7 @@ test "wait review: explicit empty and zero waits replace a saved wait" {
             .text = "No unread messages.",
             .tool = "msg",
         },
-        .{ .source = "return json.encode(subagent.wait{ids={}})", .text = "{}", .tool = null },
+        .{ .source = "return json.encode(workflow.wait{ids={}})", .text = "{}", .tool = null },
     }) |case| {
         try WaitReview.save(&coordination, arena);
         const result = try codemode.run(
@@ -19093,7 +19096,7 @@ test "wait review: nested native waits share one deadline" {
     const result = try codemode.run(testing.allocator, arena, tools_catalog,
         \\local ids = {}
         \\for i = 1, 10 do ids[i] = 'yw_child' end
-        \\local w = subagent.wait{ids=ids, seconds=0.15}
+        \\local w = workflow.wait{ids=ids, seconds=0.15}
         \\return w.yw_child.state
     , .{ .io = io, .stop = &stop, .coordination = coordination.helpers() });
     if (result.failed) return testing.expectEqualStrings("", result.text);
@@ -19862,21 +19865,12 @@ test "runner coordination: consult{} with context=full seeds the consultant with
         .session_db = caller_db,
     });
     defer coordination.deinit();
-    var empty: u8 = 0;
-    const tools_catalog = try coordination.catalog(.{
-        .context = &empty,
-        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
-    });
-    var stop: std.atomic.Value(bool) = .init(false);
-    const options: codemode.Options = .{ .stop = &stop, .coordination = coordination.helpers() };
-
     // Another context is refused before a run starts.
-    const bad = try codemode.run(
-        gpa,
+    const bad = try start_verbs.agent_start(
+        &coordination.coordinator,
         arena,
-        tools_catalog,
-        "local _, e = pcall(agent.oracle, {question='q', context='all'}) return e",
-        options,
+        .oracle,
+        "{\"question\":\"q\",\"context\":\"all\"}",
     );
     try testing.expectEqualStrings("consult: context is handoff or full, not \"all\"", bad.text);
     try testing.expectEqual(@as(usize, 0), host.scheduler.actor.entries.items.len);
@@ -19887,13 +19881,12 @@ test "runner coordination: consult{} with context=full seeds the consultant with
         host.stop.store(true, .release);
         thread.join();
     };
-    const got = try codemode.run(
-        gpa,
+    const got = try start_verbs.agent_start(
+        &coordination.coordinator,
         arena,
-        tools_catalog,
-        "return agent.oracle{question='how do runners wake?', handoff='see bell.zig', " ++
-            "context='full'}",
-        options,
+        .oracle,
+        "{\"question\":\"how do runners wake?\",\"handoff\":\"see bell.zig\"," ++
+            "\"context\":\"full\"}",
     );
     host.stop.store(true, .release);
     thread.join();
@@ -20332,59 +20325,61 @@ fn expect_query_both(fixture: *QueryFixture, cases: []const QueryReferenceCase) 
 
 const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
     .{
-        .code = "local r=db{from=\"runs\", where={state=\"done\", plan=7}, " ++
-            "select={\"id\",\"state\",\"cost\",\"plan.title\"}, order=\"-created\", " ++
-            "limit=2}; text(fmt(\"%d %s %s %s %s\", r.count, r.rows[1].id, " ++
-            "r.rows[1].state, r.rows[1].cost, r.rows[1][\"plan.title\"]))",
+        .code = "local r=db{from=\"runs\"}:where{state=\"done\", plan=7}" ++
+            ":order_by(\"-created\"):limit(2):select{\"id\",\"state\",\"cost\",\"plan.title\"}; " ++
+            "text(fmt(\"%d %s %s %s %s\", r.count, r.rows[1].id, r.rows[1].state, " ++
+            "r.rows[1].cost, r.rows[1][\"plan.title\"]))",
         .want = "1 yw_a done 0.5 Plan seven",
     },
     .{
-        .code = "local r=db{from=\"runs\", where={[\"plan.title\"]={like=\"Plan%\"}}, " ++
-            "select=\"id\"}; text(#r.rows .. \" \" .. r.rows[1].id)",
+        .code = "local r=db{from=\"runs\"}:where{[\"plan.title\"]={like=\"Plan%\"}}" ++
+            ":select{\"id\"}; " ++
+            "text(#r.rows .. \" \" .. r.rows[1].id)",
         .want = "1 yw_a",
     },
     .{
-        .code = "local r=db{from=\"runs\", where={parent=\"yw_a\"}, " ++
-            "select={\"id\",\"parent.name\"}}; text(r.rows[1][\"parent.name\"])",
+        .code = "local r=db{from=\"runs\"}:where{parent=\"yw_a\"}" ++
+            ":select{\"id\",\"parent.name\"}; " ++
+            "text(r.rows[1][\"parent.name\"])",
         .want = "p7-sup",
     },
     .{
-        .code = "local r=db{from=\"runs\", count=true}; text(r.rows[1].count)",
+        .code = "text(db{from=\"runs\"}:count())",
         .want = "2",
     },
     .{
-        .code = "local r=db{from=\"runs\", group=\"state\", order=\"state\"}; " ++
+        .code = "local r=db{from=\"runs\"}:agg(\"state\", {count=\"count\"}, \"state\"); " ++
             "text(fmt(\"%s %d %s\", r.rows[1].state, r.rows[1].count, " ++
             "r.rows[2].state))",
         .want = "done 1 running",
     },
     .{
-        .code = "local r=db{from=\"steps\", where={plan=7, " ++
-            "state={[\"in\"]={\"done\",\"blocked\"}}}}; text(fmt(\"%d %s %s\", " ++
-            "#r.rows, r.rows[1].state, r.rows[1].who))",
+        .code = "local r=db{from=\"steps\"}:where{plan=7, " ++
+            "state={[\"in\"]={\"done\",\"blocked\"}}}; " ++
+            "text(fmt(\"%d %s %s\", #r.rows, r.rows[1].state, r.rows[1].who))",
         .want = "1 done yw_a",
     },
     .{
-        .code = "local r=db{from=\"steps\", where={who={null=false}, " ++
-            "[\"who.state\"]=\"done\"}, select={\"n\",\"who.name\"}}; " ++
-            "text(r.rows[1][\"who.name\"])",
+        .code = "local r=db{from=\"steps\"}:where{who={null=false}, [\"who.state\"]=\"done\"}" ++
+            ":select{\"n\",\"who.name\"}; text(r.rows[1][\"who.name\"])",
         .want = "p7-sup",
     },
     .{
-        .code = "local r=db{from=\"messages\", of=\"s_one\", " ++
-            "select={\"n\",\"role\",\"tool\",\"error\",\"input\"}, order=\"n\"}; " ++
-            "text(fmt(\"%s %d %s %s\", r.rows[1].role, r.rows[1].input, " ++
-            "r.rows[2].tool, r.rows[2].error))",
+        .code = "local r=db{from=\"messages\", of=\"s_one\"}" ++
+            ":order_by(\"n\"):select{\"n\",\"role\",\"tool\",\"error\",\"input\"}; " ++
+            "text(fmt(\"%s " ++
+            "%d %s %s\", r.rows[1].role, r.rows[1].input, r.rows[2].tool, r.rows[2].error))",
         .want = "assistant 3 read 1",
     },
     .{
-        .code = "local r=db{from=\"runs\", select=\"id\", limit=1}; " ++
-            "text(tostring(r.more) .. \" \" .. #r.rows)",
+        .code = "local r=db{from=\"runs\"}:limit(1):select{\"id\"}; " ++
+            "text(r.more .. \" \" " ++
+            ".. #r.rows)",
         .want = "true 1",
     },
     .{
         .code = "text(db{from=\"kv\"})",
-        .want = "key\tvalue\nbus\tx",
+        .want = "[1]{key,value}:\n  bus,x",
     },
 };
 
@@ -20400,18 +20395,18 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
         .bad = true,
     },
     .{
-        .code = "db{from=\"runs\", select={\"cots\"}}",
+        .code = "text(db{from=\"runs\"}:select{\"cots\"}.text)",
         .want = "Error: query: all selected fields are unknown on 'runs'; did you mean 'cost'?",
         .bad = true,
     },
     .{
-        .code = "db{from=\"runs\", where={plan=\"7\"}}",
+        .code = "text(db{from=\"runs\"}:where{plan=\"7\"}.text)",
         .want = "query: runs.plan takes an integer; got text \"7\"",
         .bad = true,
     },
     .{
-        .code = "db{from=\"runs\", where={plan={eq=7}}}",
-        .want = "Error: query: unknown operator 'eq' on 'plan'",
+        .code = "text(db{from=\"runs\"}:where{plan={eq=7}}.text)",
+        .want = "filter: unknown operator \"eq\"",
         .bad = true,
     },
     .{
@@ -20420,7 +20415,7 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
         .bad = true,
     },
     .{
-        .code = "query{where={plan=7}}",
+        .code = "db{of=\"s_one\"}",
         .want = "from",
         .bad = true,
     },
@@ -20749,48 +20744,49 @@ test "query reference: session scope case 39" {
 
 const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     .{
-        .code = "text(db{from=\"runs\", where={id=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"runs\"}:where{id=\"yw_x\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"runs\", count=true}.rows[1].count)",
+        .code = "text(db{from=\"runs\"}:count())",
         .want = "2",
     },
     .{
-        .code = "text(db{from=\"events\", where={run=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"events\"}:where{run=\"yw_x\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"mail\", where={sender=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"mail\"}:where{sender=\"yw_x\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"mail\", where={recipient=\"sup:s_two\"}}.count)",
+        .code = "text(db{from=\"mail\"}:where{recipient=\"sup:s_two\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"reports\", where={run=\"yw_x\"}}.count)",
+        .code = "text(db{from=\"reports\"}:where{run=\"yw_x\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"plans\", where={id=8}}.count)",
+        .code = "text(db{from=\"plans\"}:where{id=8}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"steps\", where={plan=8}}.count)",
+        .code = "text(db{from=\"steps\"}:where{plan=8}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"entries\", where={plan=8}}.count)",
+        .code = "text(db{from=\"entries\"}:where{plan=8}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"plan_runs\", where={plan=8}}.count)",
+        .code = "text(db{from=\"plan_runs\"}:where{plan=8}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{from=\"steps\", where={plan=9, who=\"yw_x\"}, " ++
-            "select={\"plan\",\"who.task\"}}.rows[1][\"who.task\"] or \"hidden\")",
+        .code = "text(db{from=\"steps\"}:where{plan=9, who=\"yw_x\"}" ++
+            ":select{\"plan\",\"who.task\"}" ++
+            ".rows[1][\"who.task\"] or \"hidden\")",
         .want = "hidden",
     },
     .{
@@ -20917,14 +20913,14 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .want = "2",
     },
     .{
-        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
-            "role=\"subagent\"}, select={\"run\",\"at\"}}; text(r.count .. \" \" .. " ++
-            "tostring(r.rows[1].at))",
+        .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_x\", role=\"subagent\"}" ++
+            ":select{\"run\",\"at\"}; text(r.count .. \" \" .. (r.rows[1].at or \"nil\"))",
         .want = "1 nil",
     },
     .{
-        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}, " ++
-            "select={\"run\",\"at\"}}; text(tostring(r.rows[1].at ~= nil))",
+        .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_a\"}" ++
+            ":select{\"run\",\"at\"}; " ++
+            "text((r.rows[1].at ~= nil) .. \"\")",
         .want = "true",
     },
     .{
@@ -20938,39 +20934,38 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .bad = true,
     },
     .{
-        .code = "text(db{from=\"plans\", where={id=9}}.rows[1].title)",
+        .code = "text(db{from=\"plans\"}:where{id=9}.rows[1].title)",
         .want = "Plan nine",
     },
     .{
-        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
-            "role=\"subagent\"}, " ++
-            "select={\"run\",\"role\",\"state\",\"step\",\"run.task\"}}; " ++
-            "text(r.rows[1].role .. \" \" .. r.rows[1].state .. \" \" .. " ++
-            "r.rows[1].step .. \" \" .. tostring(r.rows[1][\"run.task\"]))",
+        .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_x\", role=\"subagent\"}" ++
+            ":select{\"run\",\"role\",\"state\",\"step\",\"run.task\"}; text(r.rows[1].role .. " ++
+            "\" \" .. r.rows[1].state .. \" \" .. r.rows[1].step .. \" \" .. " ++
+            "(r.rows[1][\"run.task\"] or \"nil\"))",
         .want = "subagent running 1 nil",
     },
     .{
-        .code = "local r=db{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}}; " ++
-            "text(r.rows[1].role)",
+        .code = "local r=db{from=\"plan_runs\"}:where{plan=9, run=\"yw_a\"}; text(r.rows[1].role)",
         .want = "reviewer",
     },
     .{
-        .code = "local r=db{from=\"plan_runs\", where={run=\"yw_a\"}, order=\"plan\", " ++
-            "group=\"plan\"}; text(r.rows[1].plan .. \" \" .. r.rows[2].plan)",
+        .code = "local r=db{from=\"plan_runs\"}:where{run=\"yw_a\"}" ++
+            ":agg(\"plan\", {count=\"count\"}, \"plan\"); " ++
+            "text(r.rows[1].plan .. \" \" .. r.rows[2].plan)",
         .want = "7 9",
     },
     .{
-        .code = "local r=db{from=\"plan_sessions\", where={plan=9}, order=\"role\"}; " ++
-            "text(r.rows[1].session .. \" \" .. r.rows[1].role .. \" \" .. " ++
-            "r.rows[2].session .. \" \" .. r.rows[2].role)",
+        .code = "local r=db{from=\"plan_sessions\"}:where{plan=9}:order_by(\"role\"); " ++
+            "text(r.rows[1].session .. \" \" .. r.rows[1].role .. \" \" .. r.rows[2].session .. " ++
+            "\" \" .. r.rows[2].role)",
         .want = "s_two owner s_one worked",
     },
     .{
-        .code = "text(db{from=\"plan_sessions\", where={plan=7}}.rows[1].session)",
+        .code = "text(db{from=\"plan_sessions\"}:where{plan=7}.rows[1].session)",
         .want = "s_one",
     },
     .{
-        .code = "text(db{from=\"entries\", where={plan=9}}.rows[1].author)",
+        .code = "text(db{from=\"entries\"}:where{plan=9}.rows[1].author)",
         .want = "yw_a",
     },
     .{
@@ -20989,11 +20984,11 @@ const QUERY_REFERENCE_MAIN = [_]QueryReferenceCase{
         .want = "2",
     },
     .{
-        .code = "text(db{from=\"steps\", where={plan=9}}.scope)",
+        .code = "text(db{from=\"steps\"}:where{plan=9}.scope)",
         .want = "scope: your session tree",
     },
     .{
-        .code = "text(db{from=\"steps\", where={plan=\"mine\"}}.count)",
+        .code = "text(db{from=\"steps\"}:where{plan=\"mine\"}.count)",
         .want = "2",
     },
     .{
@@ -21009,7 +21004,7 @@ const QUERY_REFERENCE_MAIN = [_]QueryReferenceCase{
         .want = "1",
     },
     .{
-        .code = "text(db{from=\"mail\", where={recipient=\"yw_a\"}}.count)",
+        .code = "text(db{from=\"mail\"}:where{recipient=\"yw_a\"}.count)",
         .want = "1",
     },
     .{
@@ -21018,7 +21013,7 @@ const QUERY_REFERENCE_MAIN = [_]QueryReferenceCase{
     },
     .{
         .code = "local r=db{from=\"kv\"}; text(r.text)",
-        .want = "scope: your session tree\nkey\tvalue\nbus\tx",
+        .want = "scope: your session tree)\nshown: all\n[1]{key,value}:\n  bus,x",
     },
 };
 
@@ -21032,7 +21027,7 @@ const QUERY_REFERENCE_SUBAGENT = [_]QueryReferenceCase{
         .want = "1",
     },
     .{
-        .code = "text(db{from=\"entries\", where={plan=9}, select=\"body\"}.rows[1].body)",
+        .code = "text(db{from=\"entries\"}:where{plan=9}:select{\"body\"}.rows[1].body)",
         .want = "looks right",
     },
     .{
@@ -21040,7 +21035,7 @@ const QUERY_REFERENCE_SUBAGENT = [_]QueryReferenceCase{
         .want = "2",
     },
     .{
-        .code = "text(db{from=\"criteria\", where={n=\"mine\"}}.count)",
+        .code = "text(db{from=\"criteria\"}:where{n=\"mine\"}.count)",
         .want = "1",
     },
     .{
@@ -21052,15 +21047,15 @@ const QUERY_REFERENCE_SUBAGENT = [_]QueryReferenceCase{
         .want = "2",
     },
     .{
-        .code = "text(db{from=\"mail\", where={sender=\"me\"}}.rows[1].recipient)",
+        .code = "text(db{from=\"mail\"}:where{sender=\"me\"}.rows[1].recipient)",
         .want = "sup:s_one",
     },
     .{
-        .code = "text(db{from=\"mail\", where={recipient=\"me\"}}.count)",
+        .code = "text(db{from=\"mail\"}:where{recipient=\"me\"}.count)",
         .want = "1",
     },
     .{
-        .code = "text(db{from=\"runs\", where={id=\"me\"}}.rows[1].name)",
+        .code = "text(db{from=\"runs\"}:where{id=\"me\"}.rows[1].name)",
         .want = "p7-sup",
     },
 };
@@ -21144,8 +21139,8 @@ test "query reference: named message projection checks its owner and preserves t
     try fixture.init();
     defer fixture.deinit();
     const script =
-        \\local q=db{from='messages',of='s_one',order='n',select={
-        \\  'ops','ops_dropped','request_start_ms','request_end_ms','first_token_ms'}}
+        \\local q=db{from='messages',of='s_one'}:order_by('n'):select{
+        \\  'ops','ops_dropped','request_start_ms','request_end_ms','first_token_ms'}
         \\local a,b=q.rows[1],q.rows[2]; assert(#q.rows==2)
         \\assert(a.request_start_ms==10 and a.request_end_ms==13 and a.first_token_ms==11)
         \\assert(type(b.ops)=='table' and #b.ops==0 and b.ops_dropped==0)
@@ -21239,8 +21234,8 @@ test "descendant conversation scope through transcript, db and messages" {
             const cases = [_][]const u8{
                 "text(transcript{{id='{s}'}}.text)",
                 "text(db{{target='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
-                "text(db{{from='messages',of='{s}',select='model'}}.rows[1].model)",
-                "text(db{{from='session_settings',of='{s}',select='value'}}.rows[1].value)",
+                "text(db{{from='messages',of='{s}'}}:select{{'model'}}.rows[1].model)",
+                "text(db{{from='session_settings',of='{s}'}}:select{{'value'}}.rows[1].value)",
             };
             inline for (cases) |source| {
                 const code = try arena.print(source, .{id});
@@ -21824,7 +21819,7 @@ test "runner coordination: subagent limit sets tree limit, asks above Settings a
         gpa,
         arena,
         tools_catalog,
-        "return subagent.handoff{limit=2}",
+        "return workflow.handoff{limit=2}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!within.failed);
@@ -22807,14 +22802,15 @@ test "ORCH-S1(d): subagent action=start accepts kind and effort like start" {
     });
     defer coordination.deinit();
 
-    // subagent schema effort enum must include "adaptive" to match EFFORT_ERROR.
+    // The schema offers no effort that the decoder below refuses.
     var subagent_schema: []const u8 = "";
     for (Coordinator.TOOLS) |tool| {
         if (std.meta.stringToEnum(Coordinator.Name, tool.name) == .subagent) {
             subagent_schema = tool.schema_json;
         }
     }
-    try testing.expect(std.mem.find(u8, subagent_schema, "\"adaptive\"") != null);
+    try testing.expect(subagent_schema.len > 0);
+    try testing.expect(std.mem.find(u8, subagent_schema, "\"adaptive\"") == null);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -29000,7 +28996,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     try testing.expectEqual(@as(?Guide.Kind, .route_loose), guide.last_route_kind);
     native_route.on_route_guide(guide.last_route_kind.?);
 
-    // 2. workflow_resolved across all 3 tiers (project_lua, user_lua, native).
+    // 2. workflow_resolved across all 3 tiers (project_lua, user_lua, bundled).
     const wf_proj = try coord.workflow_call(
         arena,
         "{\"action\":\"start\",\"name\":\"proj_wf\"}",
@@ -29017,7 +29013,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     );
     try testing.expect(!wf_nat.failed);
 
-    // 3. coord_refusal across done, deliver, workflow.start, subagent.status, agent.orchestrator.
+    // 3. coord_refusal across done, deliver, workflow.start and workflow.status.
     const ref_done = try Coordination.helper_call(
         &coord,
         arena,
@@ -29041,19 +29037,10 @@ test "runner coordination: telemetry events write and query via query{from=event
         &coord,
         arena,
         .subagent_status,
-        "{}",
+        "{\"brief\":true}",
         &stop,
     );
     try testing.expect(ref_status.failed);
-    // Include "plan" so agent_call exercises obj.swapRemove("plan") before refusal logging.
-    const ref_orch = try Coordination.helper_call(
-        &coord,
-        arena,
-        .agent,
-        "{\"action\":\"orchestrator\",\"plan\":1}",
-        &stop,
-    );
-    try testing.expect(ref_orch.failed);
 
     // 4. autofill_applied via deliver{} inferring verb from an open inline stage.
     try testing.expect((try coord.open_inline_stage(arena, .investigate)) == null);
@@ -29085,7 +29072,7 @@ test "runner coordination: telemetry events write and query via query{from=event
     try testing.expect(!q_wf.failed);
     try testing.expect(std.mem.find(u8, q_wf.details_json, "project_lua") != null);
     try testing.expect(std.mem.find(u8, q_wf.details_json, "user_lua") != null);
-    try testing.expect(std.mem.find(u8, q_wf.details_json, "native") != null);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "bundled") != null);
 
     const q_ref = try Coordination.helper_call(
         &coord,
@@ -29103,10 +29090,7 @@ test "runner coordination: telemetry events write and query via query{from=event
         std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"workflow.start\\\"") != null,
     );
     try testing.expect(
-        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"subagent.status\\\"") != null,
-    );
-    try testing.expect(
-        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"agent.orchestrator\\\"") != null,
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"workflow.status\\\"") != null,
     );
 
     const q_auto = try Coordination.helper_call(
@@ -29553,7 +29537,7 @@ test "runner coordination: a session route pin refuses a start on another model 
         &coordination,
         gpa,
         arena,
-        "return select(2, pcall(subagent.code, {task='t', accept={'ok'}, " ++
+        start_verbs.PRELUDE ++ "return select(2, pcall(subagent.code, {task='t', accept={'ok'}, " ++
             "query_skip='known', model='openai/model-b'}))",
     ));
     try testing.expectEqualStrings(

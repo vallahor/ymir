@@ -453,7 +453,7 @@ pub const SeedError = store.OpenError || paths.Error || std.Io.Dir.CreateDirPath
 /// The failures of the JSON arguments of a call.
 const ArgsError = std.json.ParseError(std.json.Scanner);
 /// The failures of one call; `call` makes the result text of each.
-const CallError = RequestError || SeedError || planner.Error || std.Io.Writer.Error ||
+pub const CallError = RequestError || SeedError || planner.Error || std.Io.Writer.Error ||
     error{Refused};
 
 pub const Control = struct {
@@ -875,7 +875,17 @@ const ConsultArgs = struct {
 
 /// Starts a read-only consultant run, waits for its end and returns its answer. With
 /// `context=full` the consultant's history is the caller's context, written before the start.
-fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallError!Result {
+pub fn consult(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args_json: []const u8,
+) CallError!Result {
+    if (removed_consult_key(arena, args_json)) |key| return coordinator.refuse(
+        arena,
+        "consult: {s} has been removed with subagent budgets",
+        .{key},
+    );
+    const args = try parse_lenient(ConsultArgs, arena, args_json);
     switch (coordinator.caller.role) {
         .oracle => return coordinator.refuse(
             arena,
@@ -1060,7 +1070,7 @@ pub fn cancel_run(coordinator: *Coordinator, arena: Allocator, id: []const u8) v
     );
 }
 
-const StartArgs = struct {
+pub const StartArgs = struct {
     task: []const u8,
     kind: ?[]const u8 = null,
     name: []const u8 = "",
@@ -1363,7 +1373,7 @@ pub fn skill_names_problem(
     return null;
 }
 
-fn start_with_options(
+pub fn start_with_options(
     coordinator: *Coordinator,
     arena: Allocator,
     args: StartArgs,

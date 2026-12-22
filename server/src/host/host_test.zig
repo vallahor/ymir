@@ -21,7 +21,8 @@ test {
     _ = @import("subagents.zig");
 }
 const WAIT_MS: c_int = 5000;
-const LINES_MAX = 32;
+/// A turn that waits for a workflow and its agent sends about 40 events.
+const LINES_MAX = 128;
 const SESSION = "s_1";
 
 /// The test's end of a socket: reads whole lines with a deadline.
@@ -912,7 +913,9 @@ test "host context/compact saves a completed fold before the reply" {
     try testing.expect(std.mem.find(u8, next, "FOLD-RECEIPT") != null);
     try testing.expect(std.mem.find(u8, next, "KEPT-ANSWER") != null);
     try testing.expect(std.mem.find(u8, next, "NEXT-TURN") != null);
-    try testing.expect(std.mem.find(u8, next, "OLD-CONTEXT") == null);
+    // The note quotes the task; the old message itself is gone.
+    try testing.expect(std.mem.find(u8, next, "Task (verbatim): OLD-CONTEXT\\n") != null);
+    try testing.expectEqual(1, std.mem.count(u8, next, "OLD-CONTEXT"));
 }
 
 test "host codemode approval: streamed write runs once and denial suppresses later cards" {
@@ -981,9 +984,12 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
-    if (stream_mode) |mode| try cwd.writeFile(io, .{
+    try cwd.writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{state}),
-        .data = try std.json.Stringify.valueAlloc(arena, .{ .codemode_stream = mode }, .{}),
+        .data = try std.json.Stringify.valueAlloc(arena, .{
+            .policy_enabled = "on",
+            .codemode_stream = stream_mode,
+        }, .{ .emit_null_optional_fields = false }),
     });
     var url: [64]u8 = undefined;
     // The host names itself the owner of its runners: the runner is hosted, not standalone.
@@ -1446,16 +1452,20 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     });
 
     const fake = @import("../providers/fake.zig");
+    // A model starts an agent through a workflow only.
     const script =
-        \\local subagent = subagent.code{task='Check the receiver', name='Receiver check',
-        \\    accept={'receiver checked'}, query_skip='No files are needed', worktree=false}
-        \\return wait{ids={subagent.run}, seconds=15}
+        \\workflow.start{code=[[local c = subagent.code{task='Check the receiver',
+        \\    name='Receiver check', accept={'receiver checked'}, query_skip='No files are needed',
+        \\    worktree=false}
+        \\return wait{runs={c.run}}]]}
+        \\return wait{mail=true, seconds=15}
     ;
     const direct_script =
-        \\local started = subagent.code{task='Check the receiver',
-        \\    name='Receiver check', accept={'receiver checked'},
-        \\    query_skip='No files are needed', worktree=true}
-        \\return wait{ids={started.run}, seconds=15}
+        \\workflow.start{code=[[local c = subagent.code{task='Check the receiver',
+        \\    name='Receiver check', accept={'receiver checked'}, query_skip='No files are needed',
+        \\    worktree=true}
+        \\return wait{runs={c.run}}]]}
+        \\return wait{mail=true, seconds=15}
     ;
     const exe_path = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
     // state_flag: a bash call of the session and a script it starts print the state root they
@@ -1596,11 +1606,15 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     const project_db = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
     var db = try store.open(.project, project_db, .read_only, &refusal);
     defer db.close();
+    // The workflow has a run of its own; the agent it started has the task.
     const runs = try @import("../subagent/db.zig").run_load(db, arena, false);
-    try testing.expectEqual(1, runs.len);
-    try testing.expectEqualStrings("loopback/m-variant", runs[0].model);
-    if (input == .one_shot) try testing.expect(runs[0].worktree);
-    const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
+    try testing.expectEqual(2, runs.len);
+    const run = for (runs) |row| {
+        if (std.mem.eql(u8, row.name, "Receiver check")) break row;
+    } else return error.NotFound;
+    try testing.expectEqualStrings("loopback/m-variant", run.model);
+    if (input == .one_shot) try testing.expect(run.worktree);
+    const run_folder = try paths.run_file(arena, .native, root, .run, run.id);
     const subagent_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     try expect_subagent_model_stats(arena, stats_path, parent_db, subagent_db);
     if (input == .state_flag) {
@@ -7888,10 +7902,11 @@ test "host: vcs/status, vcs/diff, fs/exists, grammars/status serve idle without 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var temp = testing.tmpDir(.{});
-    defer temp.cleanup();
-    const base = try temp.dir.realPathFileAlloc(io, ".", arena);
-    const listen_dir = try paths.join(arena, .native, &.{ base, "listen" });
+    // The socket path has a length limit, so the root is a short folder and not testing.tmpDir.
+    const base = try @import("safe_root").create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("vcs test: remove {s}: {t}", .{ base, err });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
     const root_dir = try paths.join(arena, .native, &.{ base, "repo" });
     try std.Io.Dir.cwd().createDirPath(io, listen_dir);
     try std.Io.Dir.cwd().createDirPath(io, root_dir);

@@ -6592,7 +6592,7 @@ test "codemode helpers: text results support concat, string.*, re.*, and utf8.*"
     });
 }
 
-test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
+test "codemode helpers: db accepts its fields and names the chain for a removed one" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6600,14 +6600,41 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
     var fake: Fake = .{ .arena = arena };
 
     const cases = [_][]const u8{
-        "return select(2, pcall(db, {target='app.db', from='items', " ++
-            "agg={n={count='*'}}, having={n={gt=1}}, format='rows'}))",
-        "return select(2, pcall(db, {from='ast', path='src', lang='zig', " ++
-            "match='(identifier)', inside='fn', captures={'fn'}}))",
-        "return select(2, pcall(db, {continue='q1-ab', limit=10}))",
-        "return select(2, pcall(db, {recall='s1-ab'}))",
-        "return select(2, pcall(db, {queries={{id='a', from='symbols', path='src'}}}))",
+        "return select(2, pcall(db, {target='app.db', sql='SELECT ?', args={1}}))",
+        "return select(2, pcall(db, {target='app.db', from='items'}))",
+        "return select(2, pcall(db, {from='runs', of='s1'}))",
+        "return select(2, pcall(db, {from='runs', schema=true}))",
     };
+    const removed = [_]struct { source: []const u8, field: []const u8 }{
+        .{ .source = "agg={n={count='*'}}", .field = "agg" },
+        .{ .source = "having={n={gt=1}}", .field = "having" },
+        .{ .source = "format='rows'", .field = "format" },
+        .{ .source = "inside='fn'", .field = "inside" },
+        .{ .source = "captures={'fn'}", .field = "captures" },
+        .{ .source = "continue='q1-ab'", .field = "continue" },
+        .{ .source = "recall='s1-ab'", .field = "recall" },
+        .{ .source = "queries={{id='a', from='symbols'}}", .field = "queries" },
+    };
+    for (removed) |case| {
+        const source = try arena.print(
+            "return select(2, pcall(db, {{from='items', {s}}}))",
+            .{case.source},
+        );
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            source,
+            .{ .stop = &stop },
+        );
+        const want = try arena.print("db: unknown field {s}", .{case.field});
+        try testing.expect(std.mem.find(u8, result.text, want) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            result.text,
+            "fields: target, from, sql, args, of, schema",
+        ) != null);
+    }
     for (cases) |source| {
         const result = try codemode.run(
             testing.allocator,
@@ -6632,7 +6659,7 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
     try testing.expect(std.mem.find(u8, bad_clone.text, "clone") != null);
     try testing.expect(std.mem.find(u8, bad_clone.text, "not available") == null);
 
-    // Missing from AND missing sql/schema/continue/recall/queries still fails field check.
+    // Missing from and sql with a removed field still fails the field check.
     const missing = try codemode.run(
         testing.allocator,
         arena,
@@ -6651,7 +6678,7 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, sig.text, "target?:") != null);
-    try testing.expect(std.mem.find(u8, sig.text, "continue?:qid") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "schema?:") != null);
 
     const ctr = try codemode.run(
         testing.allocator,
@@ -6660,14 +6687,11 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
         "return contract('db')",
         .{ .stop = &stop },
     );
-    try testing.expect(std.mem.find(u8, ctr.text, "continue") != null);
-    try testing.expect(std.mem.find(u8, ctr.text, "recall") != null);
-    try testing.expect(std.mem.find(u8, ctr.text, "queries") != null);
-    try testing.expect(std.mem.find(u8, ctr.text, "callee") != null);
-    try testing.expect(std.mem.find(u8, ctr.text, "pipe") != null);
-    try testing.expect(std.mem.find(u8, ctr.text, "tail") != null);
+    for ([_][]const u8{ "target", "from", "sql", "args", "of", "schema" }) |field| {
+        try testing.expect(std.mem.find(u8, ctr.text, field) != null);
+    }
 
-    // Virtual-table and pipeline fields pass Lua argument validation on db{}.
+    // The virtual-table and pipeline fields of the old query surface are refused too.
     const virt_fields = try codemode.run(
         testing.allocator,
         arena,
@@ -6678,7 +6702,8 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
             "tail=50, to='imports', pipe='callers', files={'a.zig'}}))",
         .{ .stop = &stop },
     );
-    try testing.expect(std.mem.find(u8, virt_fields.text, "not available") != null);
+    try testing.expect(std.mem.find(u8, virt_fields.text, "db: unknown field") != null);
+    try testing.expect(std.mem.find(u8, virt_fields.text, "not available") == null);
 }
 
 test "codemode git: staged=true stat, hunks, paths, and refusal with rev" {

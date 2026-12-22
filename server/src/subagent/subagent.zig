@@ -841,16 +841,14 @@ test "subagent shared decode enforces role, kind (subagent-only), of (reviewer),
         .refused => |msg| try testing.expectEqualStrings(KIND_REVIEW_ERROR, msg),
         .ok => return error.TestExpectedEqual,
     }
-    // Reviewer without of= -> refused with typed missing_field
+    // Reviewer without of= -> ok: a review of the workspace names no child
     switch (try decode_start(arena, .reviewer, null, "{\"task\":\"check\"}")) {
-        .refused => |msg| try testing.expectEqualStrings(
-            "subagent.review: of is required: of=\"<child_id>\" reviews a finished child run. " ++
-                "To review main-checkout changes without a child, use " ++
-                "subagent.investigate{task=...}. " ++
-                "Form: subagent.review{task, of, query|query_skip}.",
-            msg,
-        ),
-        .ok => return error.TestExpectedEqual,
+        .ok => |dec| {
+            try testing.expectEqual(SubagentRole.reviewer, dec.role);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"kind\":\"review\"") != null);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"of\"") == null);
+        },
+        .refused => return error.TestExpectedEqual,
     }
     // Reviewer with kind= -> refused
     const rev_kind =
@@ -993,7 +991,8 @@ test "orch-verbs summarize: rework inline=true refused for summarize" {
 
     switch (try decode_start(arena, .reviewer, .summarize, "{\"inline\":true,\"of\":\"yw_1\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent: inline=true is not supported for summarize",
+            "subagent.summarize: unknown field inline. " ++
+                "Form: subagent.summarize{task|of, audience?, scope?}.",
             msg,
         ),
         .ok => return error.TestExpectedEqual,
@@ -1041,13 +1040,11 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
         .ok => return error.TestExpectedEqual,
     }
 
-    // 2. missing_field (of on review/eval, name on specialist).
-    switch (try decode_start(arena, .reviewer, .review, "{\"task\":\"check\"}")) {
+    // 2. missing_field (of on eval, name on specialist).
+    switch (try decode_start(arena, .reviewer, .eval, "{\"task\":\"check\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent.review: of is required: of=\"<child_id>\" reviews a finished child run. " ++
-                "To review main-checkout changes without a child, use " ++
-                "subagent.investigate{task=...}. " ++
-                "Form: subagent.review{task, of, query|query_skip}.",
+            "subagent.eval: of is required: of=\"<run id>\". " ++
+                "Form: subagent.eval{task, of, query|query_skip}.",
             msg,
         ),
         .ok => return error.TestExpectedEqual,
@@ -1141,11 +1138,11 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
         .ok => return error.TestExpectedEqual,
     }
 
-    // 8. inline_unsupported (specialist with inline=true).
+    // 8. inline is no field of a start.
     const inline_spec = "{\"name\":\"sec\",\"task\":\"t\",\"inline\":true}";
     switch (try decode_start(arena, .specialist, null, inline_spec)) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent.specialist: inline=true needs a profile kind; none is known. " ++
+            "subagent.specialist: unknown field inline. " ++
                 "Form: subagent.specialist{name, task, query|query_skip}.",
             msg,
         ),

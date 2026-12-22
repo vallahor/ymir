@@ -565,7 +565,11 @@ test "codemode_api_descriptions: the description and the head teach plain calls"
     const arena = state.allocator();
     // The form without the outcome pieces holds the whole call-order clause.
     const plain = try description.build(arena, .{ .form = .main, .outcome = .empty });
-    try testing.expect(std.mem.find(u8, plain, "Bounded Lua 5.4 over bare Ymir globals") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        plain,
+        "Lua 5.4 over bare Ymir globals (no require/os.execute/io.popen)",
+    ) != null);
     try testing.expect(std.mem.find(u8, PROMPT_HEAD, "MUST: use codemode built-ins") != null);
 }
 

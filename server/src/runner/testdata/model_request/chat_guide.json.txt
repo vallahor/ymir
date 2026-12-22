@@ -1,75 +1,78 @@
-[{"code":"for i=1,4 do text(write{path=\"f\"..i..\".txt\",content=\"x\\n\"}) end","guide":"[ymir gui
-de] Changed since the last verification: f1.txt, f2.txt, f3.txt and 1 more. Next, one call that veri
-fies and reads a failure in the same script:\nlocal r = steps{{\"tests\", \"<the project's test comm
-and>\"}}\nif not r.ok then text(r); text(read{path=\"f1.txt\", lines={<first failing line - 5>, <fir
-st failing line + 5>}}) end\nWhy one call: each extra round trip re-reads the whole context. Safe: t
-he edits are already applied; reads run first; effects run in script order and do not run after a fa
-ilure; a failure the script does not read stops what comes after it.","checks":""},{"code":"text(wri
-te{path=\"file.txt\",content=\"one\"}); text(run{cmd=\"true\"})","guide":"[ymir guide] A verificatio
-n passed after the last edit of file.txt. If it covers the request, answer; else run the one that do
-es, once.","checks":""},{"code":"text(edit{path=\"missing.txt\",line=1,replace=\"b\"})","guide":"[ym
-ir guide] No change yet. Next: the remaining reads in one call. Edit when you can name the place, th
-e existing code it reuses and the done check. For a question, answer once each figure is confirmed b
-y a read; a figure that a result of this turn gives needs no second count.","checks":""},{"code":"text(write{path=\"file.
-txt\",content=\"one\"}); text(run{cmd=[=[printf 'printf \"file.txt:1: mismatch\\n\"; false\\n' > che
-ck.sh; sh check.sh]=],expect=\"fail\"})","guide":"[ymir guide] The verification failed at file.txt:1
- after the edits of file.txt. Next, one call: fix from this output, then rerun the same verification
- and the wider one only if it passes:\n<the fix>\nlocal r = steps{{\"tests\", \"<the project's test 
-command>\"}}\nif not r.ok then text(r) return end\nWhy one call: each extra round trip re-reads the 
-whole context. Safe: the edits are already applied; reads run first; effects run in script order and
- do not run after a failure; a failure the script does not read stops what comes after it.","checks"
-:""},{"code":"text(write{path=\"file.txt\",content=\"one\"}); text(run{cmd=[=[printf 'printf \"file.
-txt:1: mismatch\\n\"; false\\n' > check.sh; sh check.sh]=],expect=\"fail\"}); text(edit{path=\"file.
-txt\",line=1,replace=\"two\"}); text(run{cmd=[=[printf 'printf \"file.txt:1: mismatch\\n\"; false\\n
-' > check.sh; sh check.sh]=],expect=\"fail\"})","guide":"[ymir guide] Hard step: state the cause you
- now believe and the observation that would refute it, before the next edit.","checks":""},{"code":"
-text(run{cmd=\"sleep 6\",background=true})","guide":"[ymir guide] If this command waits for a job or
- a file: wait_for returns as soon as the line appears and stops at its timeout; a fixed sleep always
- waits the whole time.\nlocal r = wait_for{path=\"<the file it waits for>\", match=\"<the line that 
-means done>\", seconds=120}\ntext(r.tail)","checks":""},{"code":"text(write{path=\"probe_test.zig\",
-content=\"test {}\\n\"})","guide":"[ymir guide] Changed since the last verification: probe_test.zig.
- If the new test reproduces a bug that is not fixed yet: one call sees it fail, applies the fix and 
-sees it pass. With expect=\"fail\", a pass before the fix stops the script before the edit.\ntests{p
-ackages={\".\"}, names={\"<the new test>\"}, expect=\"fail\"}\nedit{path=\"<the file with the bug>\"
-, lines={<first>, <last>}, replace=[=[<the fix>]=]}\ntext(tests{packages={\".\"}, names={\"<the new 
-test>\"}})\nWhy one call: each extra round trip re-reads the whole context. Safe: the edits are alre
-ady applied; reads run first; effects run in script order and do not run after a failure; a failure 
-the script does not read stops what comes after it.","checks":"{}"},{"code":"text(write{path=\"a\",c
-ontent=\"same\"}); text(write{path=\"b\",content=\"same\"}); text(edit{path=\"a\",line=1,replace=\"n
-ew\"}); text(edit{path=\"b\",line=1,replace=\"new\"})","guide":"[ymir guide] Changed since the last 
-verification: a, b. Next, one call that verifies and reads a failure in the same script:\nlocal r = 
-steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); text(read{path=\"a\"
-, lines={<first failing line - 5>, <first failing line + 5>}}) end\nWhy one call: each extra round t
-rip re-reads the whole context. Safe: the edits are already applied; reads run first; effects run in
- script order and do not run after a failure; a failure the script does not read stops what comes af
-ter it.","checks":""},{"code":"text(write{path=\"file.txt\",content=\"one\"}); local ok,r=check{path
-s={\"file.txt\"}}; text(r)","guide":"[ymir guide] The verification failed at file.txt:1 after the ed
-its of file.txt. If the fix is clear from the check output: one call with the fix, the same check, t
-hen the tests. On a failed check the script prints the report, reads the failing lines, then revert(
-m) undoes the fix, so the next call starts from the file as it is now.\nlocal p = \"file.txt\"\nloca
-l m = mark{}\nedit{path=p, lines={1, 1}, replace=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"fi
-le.txt\"}}\nif not ok then text(rep); text(read{path=p, lines={1, 11}}); revert(m) return end\nlocal
- r = tests{<the tests that cover the changed files>}\nif not r.ok then text(r) end\nWhy one call: ea
-ch extra round trip re-reads the whole context. Safe: the edits are already applied; reads run first
-; effects run in script order and do not run after a failure; a failure the script does not read sto
-ps what comes after it.","checks":"{\"checks\":[{\"id\":\"probe\",\"include\":[\"*.txt\"],\"run\":[\
-"/bin/sh\",\"-c\",\"printf \\\"file.txt:1: mismatch\\\\n\\\"; exit 1\"]}]}"},{"code":"text(write{pat
-h=\"probe_test.txt\",content=\"one\"}); local ok,r=check{paths={\"probe_test.txt\"}}; text(r)","guid
-e":"[ymir guide] Changed since the last verification: probe_test.txt. The check passed after the las
-t edit, so it does not run again. Run tests{packages=...} once; if ok=true, stop and answer concisel
-y.\nlocal r = tests{<the tests that cover the changed files>}\ntext(r)\nif r.ok then text(tests{pack
-ages={\".\"}}) end\nWhy one call: each 
-extra round trip re-reads the whole context. Safe: the edits are already applied; reads run first; e
-ffects run in script order and do not run after a failure; a failure the script does not read stops 
-what comes after it.","checks":"{\"checks\":[{\"id\":\"probe\",\"include\":[\"*.txt\"],\"run\":[\"/u
-sr/bin/true\"]}]}"},{"code":"text(write{path=\"file.txt\",content=\"one\"}); text(gate{wait=2})","gu
-ide":"[ymir guide] Done: a declared check that covers the changed files passed after the last edit o
-f file.txt. Next: the steps the request still asks for, then answer; a wider run repeats a passed ch
-eck and costs a round trip.","checks":"{\"gate\":[\"/usr/bin/true\"]}"},{"code":"text(write{path=\"f
-ile.txt\",content=\"one\"}); text(run{cmd=[=[printf \"file.txt:1: mismatch\\n\"; false]=],expect=\"f
-ail\"})","guide":"[ymir guide] Changed since the last verification: file.txt. Next, one call that ve
-rifies and reads a failure in the same script:\nlocal r = steps{{\"tests\", \"<the project's test co
-mmand>\"}}\nif not r.ok then text(r); text(read{path=\"file.txt\", lines={<first failing line - 5>, 
-<first failing line + 5>}}) end\nWhy one call: each extra round trip re-reads the whole context. Saf
-e: the edits are already applied; reads run first; effects run in script order and do not run after 
-a failure; a failure the script does not read stops what comes after it.","checks":""}]
+[{"code":"for i=1,4 do text(write{path=\"f\"..i..\".txt\",content=\"x\\n\"}) end","guide":"[ymir
+ guide] Changed since the last verification: f1.txt, f2.txt, f3.txt and 1 more. Next, one call t
+hat verifies and reads a failure in the same script:\nlocal r = steps{{\"tests\", \"<the project
+'s test command>\"}}\nif not r.ok then text(r); text(read{path=\"f1.txt\", lines={<first failing
+ line - 5>, <first failing line + 5>}}) end\nWhy one call: each extra round trip re-reads the wh
+ole context. Safe: the edits are already applied; reads run first; effects run in script order a
+nd do not run after a failure; a failure the script does not read stops what comes after it.","c
+hecks":""},{"code":"text(write{path=\"file.txt\",content=\"one\"}); text(run{cmd=\"true\"})","gu
+ide":"[ymir guide] A verification passed after the last edit of file.txt. If it covers the reque
+st, answer; else run the one that does, once.","checks":""},{"code":"text(edit{path=\"missing.tx
+t\",line=1,replace=\"b\"})","guide":"[ymir guide] No change yet. Next: the remaining reads in on
+e call. Edit when you can name the place, the existing code it reuses and the done check. For a 
+question, answer once each figure is confirmed by a read; a figure that a result of this turn gi
+ves needs no second count.","checks":""},{"code":"text(write{path=\"file.txt\",content=\"one\"})
+; text(run{cmd=[=[printf 'printf \"file.txt:1: mismatch\\n\"; false\\n' > check.sh; sh check.sh]
+=],expect=\"fail\"})","guide":"[ymir guide] The verification failed at file.txt:1 after the edit
+s of file.txt. Next, one call: fix from this output, then rerun the same verification and the wi
+der one only if it passes:\n<the fix>\nlocal r = steps{{\"tests\", \"<the project's test command
+>\"}}\nif not r.ok then text(r) return end\nWhy one call: each extra round trip re-reads the who
+le context. Safe: the edits are already applied; reads run first; effects run in script order an
+d do not run after a failure; a failure the script does not read stops what comes after it.","ch
+ecks":""},{"code":"text(write{path=\"file.txt\",content=\"one\"}); text(run{cmd=[=[printf 'print
+f \"file.txt:1: mismatch\\n\"; false\\n' > check.sh; sh check.sh]=],expect=\"fail\"}); text(edit
+{path=\"file.txt\",line=1,replace=\"two\"}); text(run{cmd=[=[printf 'printf \"file.txt:1: mismat
+ch\\n\"; false\\n' > check.sh; sh check.sh]=],expect=\"fail\"})","guide":"[ymir guide] Hard step
+: state the cause you now believe and the observation that would refute it, before the next edit
+.","checks":""},{"code":"text(run{cmd=\"sleep 6; echo long\",background=true})","guide":"[ymir g
+uide] If this command waits for a job or a file: wait_for returns as soon as the line appears an
+d stops at its timeout; a fixed sleep always waits the whole time.\nlocal r = wait_for{path=\"<t
+he file it waits for>\", match=\"<the line that means done>\", seconds=120}\ntext(r.tail)","chec
+ks":""},{"code":"text(write{path=\"probe_test.zig\",content=\"test {}\\n\"})","guide":"[ymir gui
+de] Changed since the last verification: probe_test.zig. If the new test reproduces a bug that i
+s not fixed yet: one call sees it fail, applies the fix and sees it pass. With expect=\"fail\", 
+a pass before the fix stops the script before the edit.\ntests{packages={\".\"}, names={\"<the n
+ew test>\"}, expect=\"fail\"}\nedit{path=\"<the file with the bug>\", lines={<first>, <last>}, r
+eplace=[=[<the fix>]=]}\ntext(tests{packages={\".\"}, names={\"<the new test>\"}})\nWhy one call
+: each extra round trip re-reads the whole context. Safe: the edits are already applied; reads r
+un first; effects run in script order and do not run after a failure; a failure the script does 
+not read stops what comes after it.","checks":"{}"},{"code":"text(write{path=\"a\",content=\"sam
+e\"}); text(write{path=\"b\",content=\"same\"}); text(edit{path=\"a\",line=1,replace=\"new\"}); 
+text(edit{path=\"b\",line=1,replace=\"new\"})","guide":"[ymir guide] Changed since the last veri
+fication: a, b. Next, one call that verifies and reads a failure in the same script:\nlocal r = 
+steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); text(read{path=\
+"a\", lines={<first failing line - 5>, <first failing line + 5>}}) end\nWhy one call: each extra
+ round trip re-reads the whole context. Safe: the edits are already applied; reads run first; ef
+fects run in script order and do not run after a failure; a failure the script does not read sto
+ps what comes after it.","checks":""},{"code":"text(write{path=\"file.txt\",content=\"one\"}); l
+ocal r=check{paths={\"file.txt\"}}; text(r)","guide":"[ymir guide] The verification failed at fi
+le.txt:1 after the edits of file.txt. If the fix is clear from the check output: one call with t
+he fix, the same check, then the tests. On a failed check the script prints the report, reads th
+e failing lines, then revert(m) undoes the fix, so the next call starts from the file as it is n
+ow.\nlocal p = \"file.txt\"\nlocal m = mark{}\nedit{path=p, lines={1, 1}, replace=[=[<the fix>]=
+]}\nlocal c = check{paths={\"file.txt\"}}\nif not c.ok then text(c); text(read{path=p, lines={1,
+ 11}}); revert(m) return end\nlocal r = tests{<the tests that cover the changed files>}\nif not 
+r.ok then text(r) end\nWhy one call: each extra round trip re-reads the whole context. Safe: the
+ edits are already applied; reads run first; effects run in script order and do not run after a 
+failure; a failure the script does not read stops what comes after it.","checks":"{\"checks\":[{
+\"id\":\"probe\",\"include\":[\"*.txt\"],\"run\":[\"/bin/sh\",\"-c\",\"printf \\\"file.txt:1: mi
+smatch\\\\n\\\"; exit 1\"]}]}"},{"code":"text(write{path=\"probe_test.txt\",content=\"one\"}); l
+ocal r=check{paths={\"probe_test.txt\"}}; text(r)","guide":"[ymir guide] Changed since the last 
+verification: probe_test.txt. The check passed after the last edit, so it does not run again. Ru
+n tests{packages=...} once; if ok=true, stop and answer concisely.\nlocal r = tests{<the tests t
+hat cover the changed files>}\ntext(r)\nif r.ok then text(tests{packages={\".\"}}) end\nWhy one 
+call: each extra round trip re-reads the whole context. Safe: the edits are already applied; rea
+ds run first; effects run in script order and do not run after a failure; a failure the script d
+oes not read stops what comes after it.","checks":"{\"checks\":[{\"id\":\"probe\",\"include\":[\
+"*.txt\"],\"run\":[\"/usr/bin/true\"]}]}"},{"code":"text(write{path=\"file.txt\",content=\"one\"
+}); text(gate{wait=2})","guide":"[ymir guide] Done: a declared check that covers the changed fil
+es passed after the last edit of file.txt. Next: the steps the request still asks for, then answ
+er; a wider run repeats a passed check and costs a round trip.","checks":"{\"gate\":[\"/usr/bin/
+true\"]}"},{"code":"text(write{path=\"file.txt\",content=\"one\"}); text(run{cmd=[=[printf \"fil
+e.txt:1: mismatch\\n\"; false]=],expect=\"fail\"})","guide":"[ymir guide] Changed since the last
+ verification: file.txt. Next, one call that verifies and reads a failure in the same script:\nl
+ocal r = steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); text(re
+ad{path=\"file.txt\", lines={<first failing line - 5>, <first failing line + 5>}}) end\nWhy one 
+call: each extra round trip re-reads the whole context. Safe: the edits are already applied; rea
+ds run first; effects run in script order and do not run after a failure; a failure the script d
+oes not read stops what comes after it.","checks":""}]

@@ -6022,7 +6022,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
         try testing.expect(std.mem.find(u8, strip_trace(r_write.text), "Blocked") != null);
 
         const r_git_w = try run_session_cm(arena, tools, &stop,
-            \\local ok, err = pcall(run, {command = "git commit --allow-empty -m no"})
+            \\local ok, err = pcall(git, {"commit", "--allow-empty", "-m", "no"})
             \\assert(not ok)
             \\return tostring(err)
         );
@@ -6030,7 +6030,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
         try testing.expect(std.mem.find(u8, strip_trace(r_git_w.text), "Blocked") != null);
 
         const r_git_push = try run_session_cm(arena, tools, &stop,
-            \\local ok, err = pcall(run, {command = "git push origin main"})
+            \\local ok, err = pcall(git, {"push", "origin", "main"})
             \\assert(not ok)
             \\return tostring(err)
         );
@@ -7115,7 +7115,7 @@ test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback,
     errdefer std.debug.print("fallback run err: {s}\n", .{fb_res.text});
     try testing.expect(!fb_res.failed);
     try testing.expect(
-        std.mem.indexOf(u8, fb_res.text, "'echo' 'hi '\\''there'\\'' $HOME'") != null,
+        std.mem.indexOf(u8, fb_res.text, "bash-ran:echo 'hi '\\''there'\\'' $HOME'") != null,
     );
     try testing.expect(std.mem.indexOf(u8, fb_res.text, "bash-ran:echo hi | wc -c") != null);
 
@@ -9545,9 +9545,9 @@ test "codemode expect: http and namespaces honor expect/always and check keys" {
     try testing.expect(!http_res.is_error);
     try expect_has(http_res.text, "http-ok");
 
-    // D-03: subagent.*, agent.*, workflow.* honor expect="any" and always=true.
+    // D-03: agent.*, workflow.* honor expect="any" and always=true.
     const ns_res = try tree.run(
-        \\local e1 = subagent.code{task="x", expect="any", always=true}
+        \\local e1 = workflow.status{id="x", expect="any", always=true}
         \\assert(tostring(e1):find("unknown field expect", 1, true) == nil, tostring(e1))
         \\assert(tostring(e1):find("unknown field always", 1, true) == nil, tostring(e1))
         \\local e2 = agent.status{expect="any", always=true}
@@ -9720,7 +9720,8 @@ test "codemode edit and grep: scoped read invalidation, refusal retry, and grep 
     const ed_b = try tree.run("text(edit{path='b.txt', line=2, replace='LINE2'})");
     try testing.expect(!ed_b.is_error);
     try testing.expect(std.mem.find(u8, ed_b.text, "changed since last read") == null);
-    // Modified a.txt was invalidated and changed on disk -> positional edit refuses with changed.
+    // A change of a.txt outside the edit tools -> positional edit refuses with changed.
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "other_a\nkeep_a\n" });
     const ed_a_stale = try tree.run("edit{path='a.txt', line=1, replace='STALE'}");
     try testing.expect(ed_a_stale.is_error);
     try expect_has(ed_a_stale.text, "changed since last read");
@@ -11722,7 +11723,7 @@ test "codemode run: failed expect=ok includes bounded output tail" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const prefix = try arena.alloc(u8, 1000);
+    const prefix = try arena.alloc(u8, 2000);
     @memset(prefix, 'X');
     const err_out = try std.fmt.allocPrint(arena, "{s}\nFATAL_MARKER_AT_END: exit 1", .{prefix});
     const details = try std.fmt.allocPrint(
@@ -13986,11 +13987,11 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("0|false", r.result.text);
 
-    // 4. symbols{kind="callers", glob="*.zig"} folds glob into path; kind="calls" maps name->callee.
+    // 4. symbols{kind="callers", glob="*.zig"} keeps path and glob; kind="calls" maps name->callee.
     try r.go("symbols{kind='callers', name='parse', path='src', glob='*.zig'}", o);
     try testing.expect(!r.result.failed);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"path\":\"src/**/*.zig\"") != null);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\"") == null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"path\":\"src\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\":\"*.zig\"") != null);
 
     try r.go("symbols{kind='calls', name='parse', path='src'}", o);
     try testing.expect(!r.result.failed);
@@ -14004,23 +14005,27 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\":\"*.zig,!*_test.zig\"") != null);
 
-    try r.go("symbols{path='src', where={kind='fn'}}", o);
+    try r.go("return symbols{path='src'}:where{kind='fn'}", o);
     try testing.expect(!r.result.failed);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"one_of\":[\"function\",\"method\"]") != null);
-    try r.go("symbols{path='src', where={kind='const'}}", o);
+    try testing.expect(std.mem.find(
+        u8,
+        coord.last_args(),
+        "\"one_of\":[\"function\",\"method\",\"procedure\"]",
+    ) != null);
+    try r.go("return symbols{path='src'}:where{kind='const'}", o);
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"one_of\":[\"constant\",\"variable\"]") != null);
-    try r.go("symbols{path='src', where={kind='var'}}", o);
+    try r.go("return symbols{path='src'}:where{kind='var'}", o);
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"kind\":\"variable\"") != null);
 
-    // 6. Positional grep captures serialize as TOON array, not string-keyed "1" object.
+    // 6. Positional grep captures print as one list cell, not a string-keyed "1" object.
     const r_caps = try tree.run(
         \\local g = grep{pattern=[=[const (\w+) = (\d+)]=], path="src/demo.zig"}
         \\return g.rows:take(1)
     );
     try testing.expect(!r_caps.is_error);
-    try expect_has(r_caps.text, "captures[2]:");
+    try expect_has(r_caps.text, "\"[a;1]\"");
     try testing.expect(std.mem.find(u8, r_caps.text, "\"1\":") == null);
 }
 
@@ -14069,13 +14074,9 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
             @memcpy(self.last[0..n], args_json[0..n]);
             self.last_len = n;
             const is_off12 = std.mem.find(u8, args_json, "\"offset\":12") != null;
-            const is_cont_off = std.mem.find(u8, args_json, "\"continue\":\"s1-cont\"") != null;
-            const is_cont_nf = std.mem.find(u8, args_json, "\"continue\":\"s1-nf\"") != null;
-            const is_cont_nf_next = std.mem.find(
-                u8,
-                args_json,
-                "\"continue\":\"s1-nf-next\"",
-            ) != null;
+            const is_cont_off = std.mem.find(u8, args_json, "src/cont\"") != null;
+            const is_cont_nf = std.mem.find(u8, args_json, "src/nf\"") != null;
+            const is_cont_nf_next = std.mem.find(u8, args_json, "src/nf-next\"") != null;
             if (is_off12 or is_cont_off or is_cont_nf or is_cont_nf_next) {
                 var jb: std.Io.Writer.Allocating = .init(arena);
                 jb.writer.writeAll("{\"rows\":[") catch return error.OutOfMemory;
@@ -14150,29 +14151,25 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
     o.session_store = &store;
     o.store_allocator = testing.allocator;
     o.coordination = .{ .context = &coord, .call = SymCoord.call };
-    // 1. names={} routes to where.name.one_of for defs/refs, callee for calls,
+    // 1. name={...} routes to where.name.one_of for defs/refs, callee for calls,
     // callees for callers.
-    try r.go("symbols{path='src', names={'alpha','beta'}}", o);
+    try r.go("symbols{path='src', name={'alpha','beta'}}", o);
     try testing.expect(!r.result.failed);
     const args1 = coord.last_args();
     try testing.expect(std.mem.find(u8, args1, "\"one_of\":[\"alpha\",\"beta\"]") != null);
 
-    try r.go("symbols{kind='callers', path='src', names={'alpha','beta'}}", o);
+    try r.go("symbols{kind='callers', path='src', name={'alpha','beta'}}", o);
     try testing.expect(!r.result.failed);
     const args2 = coord.last_args();
     try testing.expect(std.mem.find(u8, args2, "\"callees\":[\"alpha\",\"beta\"]") != null);
 
-    try r.go("symbols{kind='calls', path='src', names={'alpha','beta'}}", o);
+    try r.go("symbols{kind='calls', path='src', name={'alpha','beta'}}", o);
     try testing.expect(!r.result.failed);
     const args3 = coord.last_args();
     try testing.expect(
         std.mem.find(u8, args3, "\"callee\":{\"one_of\":[\"alpha\",\"beta\"]}") != null,
     );
-    // 1b. Unified name={...} list form and match="a|b" -> where.<col>.icontains routing.
-    try r.go("symbols{path='src', name={'alpha','beta'}}", o);
-    try testing.expect(!r.result.failed);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"one_of\":[\"alpha\",\"beta\"]") != null);
-
+    // 1b. match="a|b" -> where.<col>.icontains routing.
     try r.go("symbols{path='src', match='retry|backoff'}", o);
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"icontains\":[\"retry\",\"backoff\"]") != null);
@@ -14189,12 +14186,12 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "0..10") != null);
 
-    // 2. Rejects name + names together, empty names, and body=true on non-defs kinds.
+    // 2. Rejects the removed names field, an empty name list, and body=true on non-defs kinds.
     try r.go("symbols{path='src', name='alpha', names={'beta'}}", o);
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "pass name={") != null);
 
-    try r.go("symbols{path='src', names={}}", o);
+    try r.go("symbols{path='src', name={}}", o);
     try testing.expect(r.result.failed);
 
     try r.go("symbols{kind='refs', path='src', name='alpha', body=true}", o);
@@ -14205,9 +14202,9 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "select") != null);
 
-    try r.go("symbols{kind='callers', path='src', names={'alpha'}, callee='beta'}", o);
+    try r.go("symbols{kind='callers', path='src', name={'alpha'}, callee='beta'}", o);
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "callee") != null);
 
     // 3. body=true attaches raw row.body, preserves summary/shown and post-table
     // note:/fallback: lines, formats N#tag lines, and records exact read_history spans.
@@ -14258,10 +14255,9 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         7,
     );
     try testing.expect(unshown_res == .not_shown);
-    // 4. body=true cap cut uses backend offset (explicit offset=12 -> 52,
-    // continue=qid with backend offset=200 -> 240, next_file-resumed uses continue+offset
-    // when batch has next offset, or omits offset when continue would advance files).
-    try r.go("return symbols{path='src', offset=12, body=true}.text", o);
+    // 4. The body=true cap names the backend offset (:offset(12) -> 52, a backend offset of
+    // 200 -> 240). A page resumed from a file batch has no offset to give: it asks to narrow.
+    try r.go("return symbols{path='src', body=true}:offset(12).text", o);
     errdefer std.debug.print("symbols body cut test err: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try testing.expect(
@@ -14272,11 +14268,12 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         ) != null,
     );
     // Programmatic Lua `row.body` is still populated past the 40-body display `.text` cap.
-    try r.go("local s = symbols{path='src', offset=12, body=true}; return s:count(function(d) return type(d.body) == 'string' and #d.body > 0 end)", o);
+    try r.go("local s = symbols{path='src', body=true}:offset(12); " ++
+        "return s:count(function(d) return type(d.body) == 'string' and #d.body > 0 end)", o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("45", std.mem.trim(u8, r.result.text, " \t\r\n"));
 
-    try r.go("return symbols{continue='s1-cont', body=true}.text", o);
+    try r.go("return symbols{path='src/cont', body=true}.text", o);
     errdefer std.debug.print("symbols continue cut err: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try testing.expect(
@@ -14287,7 +14284,7 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         ) != null,
     );
 
-    try r.go("return symbols{continue='s1-nf', body=true}.text", o);
+    try r.go("return symbols{path='src/nf', body=true}.text", o);
     errdefer std.debug.print("symbols next_file cut err: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try testing.expect(
@@ -14298,7 +14295,8 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         ) != null,
     );
 
-    try r.go("return symbols{continue='s1-nf-next', body=true}.text", o);
+    try r.go("return symbols{path='src/nf-next', body=true}.text", o);
+    try testing.expect(!r.result.failed);
     try testing.expect(
         std.mem.find(
             u8,
@@ -14307,8 +14305,13 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
                 "pass continue=\"s2-nfn\", offset=50,",
         ) != null,
     );
+
+    // The page fields left the call: the refusal names the chained methods.
+    try r.go("return symbols{continue='s1-cont', body=true}.text", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, ":next()") != null);
 }
-test "codemode symbols: qid validation and Lua-level imports -> calls/callers routing" {
+test "codemode symbols: qid is refused and Lua-level imports -> calls routing" {
     const cm_helpers = @import("helpers.zig");
     const QidCoord = struct {
         last: [1024]u8 = undefined,
@@ -14355,36 +14358,22 @@ test "codemode symbols: qid validation and Lua-level imports -> calls/callers ro
     r.fake.tools = &Fake.WIDE;
     var o = r.opts();
     o.coordination = .{ .context = &coord, .call = QidCoord.call };
-    try r.go("return symbols{qid=''}", o);
-    try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "non-empty string") != null);
-
+    // 1. qid is no field of symbols{}: a result goes on by its own rows.
     try r.go("return symbols{qid='q_imp_1', path='src'}", o);
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "unknown field qid") != null);
 
-    try r.go("return symbols{qid='q_imp_1', paths={'src/a.zig'}}", o);
-    try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "not both") != null);
-
-    // 2. Flagship Lua recipe: imports -> calls with qid=imp.qid and group="callee".
+    // 2. Flagship Lua recipe: imports -> calls over the files of the imports, grouped by callee.
     try r.go(
-        \\local imp = symbols{kind="imports", path="src", where={target="core"}}
-        \\local top = symbols{kind="calls", qid=imp.qid, group="callee", order="-count", limit=20}
-        \\return imp.qid .. "|" .. top.rows[1].callee
+        \\local imp = symbols{kind="imports", path="src"}:where{target="core"}
+        \\local calls = symbols{kind="calls", path=imp:pluck("path")}
+        \\local top = calls:agg("callee", {count="count"}, "-count"):take(20)
+        \\return top.rows[1].callee
     , o);
-    errdefer std.debug.print("qid recipe err: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
-    try testing.expectEqualStrings("q_imp_1|core.run", r.result.text);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"qid\":\"q_imp_1\"") != null);
+    try testing.expectEqualStrings("core.run", r.result.text);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "src/a.zig") != null);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"group\":\"callee\"") != null);
-
-    // 3. callers with qid + glob keeps glob explicit (does not fold into nonexistent path).
-    try r.go("return symbols{kind='callers', qid='q_imp_1', glob='*.zig'}", o);
-    errdefer std.debug.print("callers qid glob err: {s}\n", .{r.result.text});
-    try testing.expect(!r.result.failed);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"qid\":\"q_imp_1\"") != null);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"glob\":\"*.zig\"") != null);
 }
 
 test "codemode filter: flat negative string ops work on tables and string lists" {
@@ -14525,7 +14514,7 @@ test "codemode grep: named captures, group/agg pushdown, kinds, multiline, and [
     try r.go(
         \\local g = grep{
         \\  pattern = [=[\b(?<fn>vim\.[a-zA-Z0-9_.]+)\s*[\(\{"']]=],
-        \\  glob = "*.lua",
+        \\  glob = "*.lua", extract = true,
         \\}:agg("fn", { calls = "count", files = "count_distinct(path)" }, "-calls")
         \\return g:map(function(x) return x.fn .. ":" .. x.calls .. "/" .. x.files end):join(",")
     ,
@@ -14604,6 +14593,7 @@ test "codemode grep: upper(col) grouping, uniq(col)/first(col) agg, multi-key or
     try r.go(
         \\local g = grep{
         \\  pattern = [=[\b(?<v>0x[0-9a-fA-F]+)\b]=],
+        \\  extract = true,
         \\}:agg("path", { distinct = "count_distinct(v)", hits = "count" }, "path")
         \\return g:map(function(x) return x.path .. ":" .. x.hits .. "/" .. x.distinct end):join("|")
     ,

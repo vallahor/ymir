@@ -721,7 +721,7 @@ test "query: obs and ymir errors keep the model's own args: obs unknown table" {
     try testing.expect(res.failed);
     try testing.expectEqualStrings(
         "Error: obs_query: unknown table \"log\"; did you mean \"logs\"?\n" ++
-            "Next step: query{from=\"logs\", path=\"build.log\", limit=5}",
+            "Next step: db{from=\"logs\", path=\"build.log\", limit=5}",
         res.error_text,
     );
 }
