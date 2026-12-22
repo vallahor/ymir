@@ -349,6 +349,8 @@ const USAGE =
     \\                             (all: not edit and not oss)
     \\  --task ID                  Run a single task ID
     \\  --dir PATH                 Override target directory for selected tasks (default: .)
+    \\                             (oss: folder of the clones, default: ~/.cache/ymir-oss; each
+    \\                             run resets the clones; a folder with other files is refused)
     \\  --model SPEC               Model spec (default: claude-subscription/claude-sonnet-5-5)
     \\  --thinking LEVEL           Thinking effort: low|medium|high|xhigh (default: low)
     \\  --bin PATH                 Path to ymir-server binary (default: ./zig-out/bin/ymir-server)

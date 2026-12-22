@@ -350,19 +350,21 @@ pub fn run_suite(
             if (options.verify_graders) {
                 if (task.grader == .answer) continue;
                 tally.ran += 1;
-                const reason = try grade(arena, io, dir, task.grader, "");
+                const graded = grade(arena, io, dir, task.grader, "");
+                try restore_clone(arena, io, repo, dir);
+                const reason = try graded;
                 if (reason != null) tally.passed += 1;
                 try out.print("GRADER {s}: {s}\n", .{
                     task.id, reason orelse "FAIL: it passes with no change",
                 });
                 try out.flush();
-                try restore_clone(arena, io, repo, dir);
                 continue;
             }
             for (1..options.repeats + 1) |repeat| {
                 tally.ran += 1;
-                const passed = try run_task(arena, io, out, repo, task, dir, options, repeat);
-                if (passed) tally.passed += 1;
+                const passed = run_task(arena, io, out, repo, task, dir, options, repeat);
+                try restore_clone(arena, io, repo, dir);
+                if (try passed) tally.passed += 1;
             }
         }
     }
@@ -370,6 +372,12 @@ pub fn run_suite(
 }
 
 const CommandResult = struct { ok: bool, stdout: []const u8, stderr: []const u8 };
+
+/// One deadline for a whole command. `std.process.run` starts a duration again at each read.
+fn deadline_after(io: Io, seconds: i64) Io.Timeout {
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(seconds), .clock = .awake } };
+    return timeout.toDeadline(io);
+}
 
 fn run_command(
     arena: Allocator,
@@ -382,10 +390,7 @@ fn run_command(
         .cwd = .{ .path = dir },
         .stdout_limit = .limited(COMMAND_BYTES_MAX),
         .stderr_limit = .limited(COMMAND_BYTES_MAX),
-        .timeout = .{ .duration = .{
-            .raw = .fromSeconds(COMMAND_TIMEOUT_S_MAX),
-            .clock = .awake,
-        } },
+        .timeout = deadline_after(io, COMMAND_TIMEOUT_S_MAX),
     });
     return .{ .ok = res.term.eql(.success), .stdout = res.stdout, .stderr = res.stderr };
 }
@@ -399,6 +404,7 @@ fn git(arena: Allocator, io: Io, dir: []const u8, args: []const []const u8) ![]c
 }
 
 /// Make the clone when it is absent, then put it at the pinned commit with no other files.
+/// A folder that has files and is not a clone of this suite stays as it is.
 fn prepare_clone(arena: Allocator, io: Io, repo: Repo, dir: []const u8) !void {
     const git_dir = try arena.print("{s}/.git", .{dir});
     const present = if (Io.Dir.cwd().access(io, git_dir, .{})) |_| true else |err| switch (err) {
@@ -407,9 +413,11 @@ fn prepare_clone(arena: Allocator, io: Io, repo: Repo, dir: []const u8) !void {
     };
     if (!present) {
         try Io.Dir.cwd().createDirPath(io, dir);
+        if (!try is_empty(io, dir)) return refuse(dir);
         _ = try git(arena, io, dir, &.{ "init", "-q" });
         _ = try git(arena, io, dir, &.{ "config", CLONE_MARK, "true" });
     }
+    try check_mark(arena, io, dir);
     const has_commit = try run_command(arena, io, dir, &.{
         "git", "cat-file", "-e", try arena.print("{s}^{{commit}}", .{repo.commit}),
     });
@@ -419,14 +427,27 @@ fn prepare_clone(arena: Allocator, io: Io, repo: Repo, dir: []const u8) !void {
     try restore_clone(arena, io, repo, dir);
 }
 
-fn restore_clone(arena: Allocator, io: Io, repo: Repo, dir: []const u8) !void {
+fn is_empty(io: Io, path: []const u8) !bool {
+    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    return (try entries.next(io)) == null;
+}
+
+fn refuse(dir: []const u8) error{ForeignRepository} {
+    std.debug.print("{s} is not a clone of this suite; it stays as it is\n", .{dir});
+    return error.ForeignRepository;
+}
+
+fn check_mark(arena: Allocator, io: Io, dir: []const u8) !void {
     const mark = try run_command(arena, io, dir, &.{
         "git", "config", "--local", "--get", CLONE_MARK,
     });
-    if (!mark.ok) {
-        std.debug.print("{s} is not a clone of this suite; it stays as it is\n", .{dir});
-        return error.ForeignRepository;
-    }
+    if (!mark.ok) return refuse(dir);
+}
+
+fn restore_clone(arena: Allocator, io: Io, repo: Repo, dir: []const u8) !void {
+    try check_mark(arena, io, dir);
     _ = try git(arena, io, dir, &.{ "checkout", "-q", "--force", "--detach", repo.commit });
     _ = try git(arena, io, dir, &.{ "clean", "-ffdxq" });
 }
@@ -456,7 +477,8 @@ fn grade(
                 });
             for (edit.gone) |word| {
                 const found = try run_command(arena, io, dir, &.{
-                    "git", "grep", "-lw", "--untracked", "-e", word, "--", ":!*CHANGELOG*",
+                    "git", "grep", "-lw", "--untracked",   "-e",
+                    word,  "--",   ".",   ":!*CHANGELOG*", ":!.ymir",
                 });
                 if (found.stdout.len > 0)
                     return try arena.print("{s} is still in {s}", .{ word, found.stdout });
@@ -542,7 +564,7 @@ fn run_task(
         .argv = &argv,
         .stdout_limit = .limited(STREAM_BYTES_MAX),
         .stderr_limit = .limited(COMMAND_BYTES_MAX),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(RUN_TIMEOUT_S_MAX), .clock = .awake } },
+        .timeout = deadline_after(io, RUN_TIMEOUT_S_MAX),
     }) catch |err| switch (err) {
         error.Timeout => null,
         else => |rest| return rest,
@@ -550,15 +572,6 @@ fn run_task(
     const wall_ms: i64 = @intCast(
         @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms),
     );
-    const trace: Trace = if (run) |res| try measure(arena, res.stdout) else .{};
-    const reason: ?[]const u8 = if (run == null)
-        "timeout"
-    else if (!trace.completed)
-        try arena.print("the run did not complete: {s}", .{tail(run.?.stderr)})
-    else
-        try grade(arena, io, dir, task.grader, trace.answer);
-    try restore_clone(arena, io, repo, dir);
-
     if (run) |res| {
         const model_slug = try arena.dupe(u8, options.model);
         std.mem.replaceScalar(u8, model_slug, '/', '-');
@@ -567,6 +580,23 @@ fn run_task(
         });
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = res.stdout });
     }
+    var failure: ?[]const u8 = if (run == null) "timeout" else null;
+    const trace: Trace = if (run) |res| measure(arena, res.stdout) catch |err| switch (err) {
+        error.OutOfMemory => |rest| return rest,
+        else => |rest| invalid: {
+            failure = try arena.print("the stream is not valid: {t}", .{rest});
+            break :invalid .{};
+        },
+    } else .{};
+    const reason: ?[]const u8 = if (failure) |text|
+        text
+    else if (!trace.completed)
+        try arena.print("the run did not complete: {s}", .{tail(run.?.stderr)})
+    else
+        grade(arena, io, dir, task.grader, trace.answer) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |rest| return rest,
+            else => |rest| try arena.print("the grader failed: {t}", .{rest}),
+        };
     try append_row(arena, io, options.out_dir, .{
         .task = task.id,
         .repo = repo.name,
@@ -826,6 +856,48 @@ test "oss: an answer word is not a part of a longer word" {
     try std.testing.expect(!has_word("116 classes, 160 methods", "16"));
     try std.testing.expect(has_word("GenericFileField, FileField", "FileField"));
     try std.testing.expect(!has_word("GenericFileField", "FileField"));
+}
+
+/// A repository that no fetch can reach, so that a test does not use the network.
+fn test_repo() Repo {
+    var repo = REPOS[0];
+    repo.url = "absent";
+    return repo;
+}
+
+test "oss: a folder with files and no .git stays as it is" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "mine" });
+
+    const prepared = prepare_clone(arena, io, test_repo(), dir);
+    try std.testing.expectError(error.ForeignRepository, prepared);
+    const kept = try tmp.dir.readFileAlloc(io, "keep.txt", arena, .limited(64));
+    try std.testing.expectEqualStrings("mine", kept);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git", .{}));
+}
+
+test "oss: a repository without the mark gets no fetch and no restore" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    _ = try git(arena, io, dir, &.{ "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "mine" });
+
+    const prepared = prepare_clone(arena, io, test_repo(), dir);
+    try std.testing.expectError(error.ForeignRepository, prepared);
+    const kept = try tmp.dir.readFileAlloc(io, "keep.txt", arena, .limited(64));
+    try std.testing.expectEqualStrings("mine", kept);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git/FETCH_HEAD", .{}));
 }
 
 fn test_event(
