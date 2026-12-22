@@ -343,10 +343,19 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
         .environ_map = &child_env,
     };
     return switch (try app_loop(&renderer, &app, &client, &arena_state, external)) {
-        .quit => 0,
+        .quit => if (app.link_try == 0) 0 else fail_link(err_out, &app),
         .start_failed => fail_start(err_out, app.notice()),
-        .host_lost => fail(err_out, "ymir: lost the link to the host at {s}\n", .{socket_path}),
     };
+}
+
+/// The user quit while the host was lost: the line says how to go on with the session.
+fn fail_link(err_out: *std.Io.Writer, app: *const App) std.Io.Writer.Error!u8 {
+    if (app.session_len == 0) return fail(err_out, "ymir: the host is not connected\n", .{});
+    return fail(
+        err_out,
+        "ymir: the host is not connected; continue with: ymir --session {s}\n",
+        .{app.session()},
+    );
 }
 
 fn fail_start(err_out: *std.Io.Writer, message: []const u8) std.Io.Writer.Error!u8 {
@@ -413,7 +422,7 @@ fn signal_terminal(renderer: *Renderer, app: *App) void {
     renderer.title_set(app.window_title(&buffer));
     if (app.take_alert()) |alert| renderer.notify(app.alert_text(alert, &buffer));
     renderer.blocked_set(app.blocked_kind());
-    renderer.progress_set(app.busy);
+    renderer.progress_set(app.busy and app.link_try == 0);
 }
 fn draw_frame(
     screen: *tui.Screen,
@@ -455,7 +464,7 @@ fn leave(
     };
 }
 
-const LoopEnd = enum { quit, start_failed, host_lost };
+const LoopEnd = enum { quit, start_failed };
 
 /// Ctrl+G: the program that edits the prompt, and the folder of the prompt file.
 const ExternalEditor = struct {
@@ -540,16 +549,16 @@ fn edit_externally(
     try app.end_external_edit(.{ .done = trimmed });
 }
 
-/// The tries to link to the host again after the link ended; then the loop ends.
-const RECONNECT_TRIES_MAX = 5;
-/// The wait after the first failed try; each next wait is twice as long.
+/// The wait after the first failed try to link to the host again; each next wait is twice as
+/// long, up to the maximum. The tries have no limit: the user ends them with the quit keys.
 const RECONNECT_DELAY_MS = 250;
+const RECONNECT_DELAY_MS_MAX = 4000;
 
 /// The link to the host.
 const Link = union(enum) {
     up,
     /// The link ended: `tries` tries failed, the next one is at `at_ms`.
-    lost: struct { tries: u8, at_ms: i64 },
+    lost: struct { tries: u32, at_ms: i64 },
 };
 
 fn clock_ms(io: std.Io) i64 {
@@ -568,7 +577,7 @@ fn read_link(
     return app.read_host(client, arena, again) catch |err| switch (err) {
         error.Closed, error.NotConnected => {
             link.* = .{ .lost = .{ .tries = 0, .at_ms = clock_ms(client.io) } };
-            app.link_lost(1, RECONNECT_TRIES_MAX);
+            app.link_try = 1;
             return true;
         },
         else => |rest| return rest,
@@ -583,7 +592,6 @@ fn relink(app: *App, client: *Client, arena: std.mem.Allocator, link: *Link) !bo
     };
     const now_ms = clock_ms(client.io);
     if (now_ms < lost.at_ms) return false;
-    assert(lost.tries < RECONNECT_TRIES_MAX);
     if (client.reconnect(arena)) |_| {
         link.* = .up;
         try app.relinked(client);
@@ -594,21 +602,17 @@ fn relink(app: *App, client: *Client, arena: std.mem.Allocator, link: *Link) !bo
     }
     // A try that failed after the connect leaves no half-open link.
     client.close_link();
-    const tries = lost.tries + 1;
-    const delay_ms = @as(i64, RECONNECT_DELAY_MS) << @intCast(tries - 1);
+    const tries = lost.tries +| 1;
+    const doublings: u5 = @intCast(@min(tries - 1, 4));
+    const delay_ms = @min(@as(i64, RECONNECT_DELAY_MS) << doublings, RECONNECT_DELAY_MS_MAX);
     link.* = .{ .lost = .{ .tries = tries, .at_ms = now_ms + delay_ms } };
-    if (tries < RECONNECT_TRIES_MAX) {
-        app.link_lost(tries + 1, RECONNECT_TRIES_MAX);
-    } else {
-        app.link_gone(RECONNECT_TRIES_MAX);
-    }
+    app.link_try = tries +| 1;
     return true;
 }
 
 /// Draw on key, resize and host events. Ctrl+C or Ctrl+D on an empty prompt and the end of
 /// the terminal exit the loop; so
-/// do the failed load of the session the launch opened, the host when it closes, and a link
-/// that stays lost after `RECONNECT_TRIES_MAX` tries.
+/// do the failed load of the session the launch opened and the host when it closes.
 fn app_loop(
     renderer: *Renderer,
     app: *App,
@@ -632,10 +636,6 @@ fn app_loop(
         const arena = arena_state.allocator();
         var again = false;
         const relinked = try relink(app, client, arena, &link);
-        if (link == .lost and link.lost.tries == RECONNECT_TRIES_MAX) {
-            try leave(&screen, arena, renderer, app, client);
-            return .host_lost;
-        }
         const changed = try read_link(app, client, arena, &again, &link) or relinked;
         if (app.host_closing) {
             try leave(&screen, arena, renderer, app, client);
@@ -695,7 +695,9 @@ fn app_loop(
         const clock = ymir_client.ProviderUsage.Clock.read(client.io);
         const usage_changed = link == .up and try app.update_usage(client, clock);
         app.track_turn(clock.elapsed_ms);
-        const turn_tick = if (app.turn_started_ms) |started_ms|
+        // No turn clock shows while the link is down.
+        const turn_started_ms = if (link == .up) app.turn_started_ms else null;
+        const turn_tick = if (turn_started_ms) |started_ms|
             tui.activity.tick(started_ms, clock.elapsed_ms)
         else
             null;
@@ -731,7 +733,7 @@ fn app_loop(
         else
             usage_delay;
         // The tick of a running turn wakes the loop; it stops when the turn completes.
-        const tick_delay = if (app.turn_started_ms) |started_ms|
+        const tick_delay = if (turn_started_ms) |started_ms|
             tui.activity.wait_ms(started_ms, clock.elapsed_ms)
         else
             null;

@@ -2815,6 +2815,26 @@ const RequestRig = struct {
         try send(rig.peer, line);
     }
 
+    /// Sends the next event of the session.
+    fn event(rig: *RequestRig, kind: []const u8, data: []const u8) !void {
+        rig.seq += 1;
+        try send(rig.peer, try rig.arena_state.allocator().print(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+                REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"{s}\",\"data\":{s}}}}}\n",
+            .{ rig.seq, kind, data },
+        ));
+    }
+
+    /// The host goes away: its socket is not in the folder any more, and the link ends.
+    fn host_away(rig: *RequestRig) !void {
+        const arena = rig.arena_state.allocator();
+        const cwd = std.Io.Dir.cwd();
+        const folder = try arena.print("{s}/run/host", .{rig.h.state_path()});
+        const away = try arena.print("{s}/run/away", .{rig.h.state_path()});
+        try cwd.rename(folder, cwd, away, testing.io);
+        try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
+    }
+
     /// Reads the `request/respond` call for `id`, checks its answer and replies.
     fn expect_respond(rig: *RequestRig, id: []const u8, answer: Answer) !void {
         const arena = rig.arena_state.allocator();
@@ -3794,6 +3814,84 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
     try rig.quit();
 }
+
+test "tui reconnect: a host that stays away keeps the client; the quit line resumes" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for(" Working ");
+    try rig.host_away();
+    // Five tries failed; the turn clock does not show while the link is down.
+    try rig.wait_for("── Disconnected, try 6 ─");
+    try rig.wait_gone(" Working ");
+    try rig.wait_gone("ask  running");
+    try write_all(rig.pty.master, "more\r");
+    try rig.wait_for("Not connected to the host: this action did not run");
+    try expect_prompt(&rig, "more");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try write_all(rig.pty.master, "\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, rig.tui.term());
+    const gpa = testing.allocator;
+    const shown = try rig.screen.terminal.screens.active.dumpStringAlloc(gpa, .{ .screen = .{} });
+    defer gpa.free(shown);
+    const line = "ymir: the host is not connected; continue with: ymir --session " ++
+        REQUEST_SESSION;
+    try testing.expectEqual(1, std.mem.count(u8, shown, line));
+}
+
+test "tui retry: the rule counts the attempts; the end is one sentence and a key" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for(" Working ");
+    try rig.event("item.completed", RETRY_PROMPT);
+    try rig.event("status.updated", RETRY_STATUS);
+    try rig.wait_for(" Retrying (attempt 2 of 10) ");
+    try rig.event("item.started", RETRY_STARTED);
+    try rig.wait_for(" Working ");
+    try rig.event("status.updated", RETRY_STATUS);
+    try rig.wait_for(" Retrying (attempt 2 of 10) ");
+    try rig.event("item.completed", RETRY_NOTICE);
+    try rig.event("item.completed", RETRY_FAILED);
+    // A frame draws between the failed answer and the end of the turn.
+    try rig.wait_for(RETRY_ERROR);
+    try rig.event("turn.completed", "{\"status\":\"failed\"}");
+    try exchange(rig.peer, rig.arena_state.allocator(), .@"session/stats", STATS);
+    try rig.wait_gone("Esc to interrupt");
+    const shown = try rig.card_rows(0, 21);
+    try testing.expectEqual(1, std.mem.count(u8, shown, RETRY_ERROR));
+    try testing.expectEqual(0, std.mem.count(u8, shown, "retry_exhausted"));
+    try testing.expectEqual(0, std.mem.count(u8, shown, "retries exhausted"));
+    const key = "\n  Up: edit the last prompt and send it again\n";
+    try testing.expectEqual(1, std.mem.count(u8, shown, key));
+    try write_all(rig.pty.master, "\x1b[A");
+    try expect_prompt(&rig, "start");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+const RETRY_ERROR = "The provider did not answer";
+const RETRY_PROMPT = "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"start\"}}";
+const RETRY_STATUS = "{\"busy\":true,\"retry\":{\"attempt\":2,\"max\":10,\"delay_ms\":500," ++
+    "\"x-ymir/error\":\"" ++ RETRY_ERROR ++ "\",\"x-ymir/cause\":\"transient\"}}";
+const RETRY_STARTED = "{\"id\":\"m1\",\"kind\":\"agent_message\",\"status\":\"running\"," ++
+    "\"data\":{\"text\":\"\"}}";
+const RETRY_NOTICE = "{\"id\":\"n1\",\"kind\":\"notice\",\"status\":\"completed\",\"data\":{" ++
+    "\"level\":\"error\",\"code\":\"retry_exhausted\"," ++
+    "\"text\":\"retries exhausted (transient): " ++ RETRY_ERROR ++ "\"}}";
+const RETRY_FAILED = "{\"id\":\"m1\",\"kind\":\"agent_message\",\"status\":\"failed\"," ++
+    "\"data\":{\"text\":\"\",\"x-ymir/error\":\"" ++ RETRY_ERROR ++ "\"}}";
 
 /// A command of about 1500 bytes: it starts with FIRST and ends with LAST.
 const LONG_COMMAND = "FIRST " ++ LONG_WORDS ++ LONG_WORDS ++ LONG_WORDS ++ LONG_WORDS ++ " LAST";

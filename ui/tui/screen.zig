@@ -44,6 +44,8 @@ const KEY_HINT_TINY = "/ cmds · ? help";
 const PROMPT_PLACEHOLDER = "Ask anything… (/ for commands)";
 /// The chat line while the snapshot of the session has not come.
 const LOADING_LINE = "Loading session…";
+/// The line below a turn that failed: the key that takes its prompt back.
+const SEND_AGAIN_LINE = "Up: edit the last prompt and send it again";
 
 fn hint_line_for_width(usable: u16) []const u8 {
     if (usable >= 79) return KEY_HINT_LINE;
@@ -1078,6 +1080,7 @@ const ChatCacheKey = struct {
     subagent_session_hash: u64 = 0,
     subagent_session_len: u8 = 0,
     loading_session: bool = false,
+    turn_running: bool = false,
     notice_hash: u64 = 0,
     notice_len: usize = 0,
     request_hash: u64 = 0,
@@ -1554,6 +1557,14 @@ fn layout_chat(
             prev_parts = @intCast(emitted);
         }
     }
+    const failed_last = prev_kind == .agent_message and source.row(prev_item).state == .failed;
+    const own_chat = source == &app.timeline;
+    if (failed_last and own_chat and source.turn_status != .running) {
+        lines.key = .{ .item = count, .part = 0 };
+        if (lines.width > 4) try lines.put_spaces(2, .{});
+        try lines.put(SEND_AGAIN_LINE, lines.s_dim(), false);
+        try lines.newline();
+    }
     if (app.loading_session()) {
         if (lines.lines.items.len > 0) {
             lines.key = .{ .item = prev_item, .part = prev_parts };
@@ -1620,6 +1631,8 @@ fn draw_row(
                 const head = app.open_request();
                 if (head != null and std.mem.eql(u8, head.?.id, row.id)) return;
             }
+            // The failed answer below this notice says the same error.
+            if (std.meta.stringToEnum(wire.NoticeCode, row.title) == .retry_exhausted) return;
             try draw_notice_card(lines, row, body);
         },
         else => return,
@@ -3611,12 +3624,14 @@ fn line_one(text: []const u8) []const u8 {
 }
 
 /// The clock of a running turn, on the awake clock: the rule shows its activity.
-const Running = struct { started_ms: i64, now_ms: i64 };
+const Running = struct { started_ms: i64, now_ms: i64, retry: ?timeline.Retry };
 
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
     running: ?Running,
+    /// The next try to reach a lost host; 0 while the link is up.
+    link_try: u32,
     overflow_lines: usize,
     scroll_offset: u32,
 ) !void {
@@ -3624,10 +3639,19 @@ fn layout_editor_rule(
     const rule_style: Style = .{ .fg = border_color };
     var label_buf: [activity.LABEL_BYTES_MAX + 48]u8 = undefined;
     var lw: Writer = .fixed(&label_buf);
-    if (running) |turn| {
+    if (link_try > 0) {
+        buf_print(&lw, "Disconnected, try {d}", .{link_try});
+    } else if (running) |turn| {
         var act_buf: [activity.LABEL_BYTES_MAX]u8 = undefined;
-        buf_write(&lw, activity.label(&act_buf, turn.started_ms, turn.now_ms, overflow_lines));
-    } else if (overflow_lines > 0) {
+        buf_write(&lw, activity.label(
+            &act_buf,
+            turn.started_ms,
+            turn.now_ms,
+            turn.retry,
+        ));
+    }
+    if (overflow_lines > 0) {
+        if (lw.end > 0) buf_write(&lw, " · ");
         buf_print(&lw, "↑ {d} more", .{overflow_lines});
     }
     if (scroll_offset > 0) {
@@ -3635,7 +3659,9 @@ fn layout_editor_rule(
         buf_print(&lw, "↑ {d} lines · End", .{scroll_offset});
     }
     const label = lw.buffered();
-    const label_style: Style = if (running != null)
+    const label_style: Style = if (link_try > 0)
+        .{ .fg = lines.palette.warning, .mods = .{ .bold = true } }
+    else if (running != null)
         .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
     else if (scroll_offset > 0)
         .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }
@@ -5458,7 +5484,7 @@ fn footer_two_line(lines: *Lines, app: *const App, hits: ?*hit.HitMap) !void {
     if (tools_all) buf_write(&cw, "[tools:all]  ");
     if (sub_badge.len > 0) buf_print(&cw, "{s}  ", .{sub_badge});
     buf_write(&cw, mode_text);
-    if (app.busy) buf_write(&cw, "  running");
+    if (app.busy and app.link_try == 0) buf_write(&cw, "  running");
     const chips_width = lines.measure(cw.buffered());
     const show_chips = inner_right > margin + chips_width + 4;
     const left_cap: u16 = if (show_chips) inner_right - chips_width - 2 else inner_right;
@@ -5946,6 +5972,7 @@ pub fn draw(
             .subagent_session_hash = sub_key.hash,
             .subagent_session_len = sub_key.len,
             .loading_session = app.loading_session(),
+            .turn_running = source.turn_status == .running,
             .notice_hash = std.hash.Wyhash.hash(0, notice_text),
             .notice_len = notice_text.len,
             .request_hash = if (app.open_request()) |head| std.hash.Wyhash.hash(0, head.id) else 0,
@@ -6013,13 +6040,20 @@ pub fn draw(
             const overflow = prompt.lines.items.len -| prompt_rows;
             var top_rule = Lines.init(arena, width, method, depth, pal);
             const running: ?Running = if (app.turn_started_ms) |started_ms|
-                .{ .started_ms = started_ms, .now_ms = awake_ms }
+                .{ .started_ms = started_ms, .now_ms = awake_ms, .retry = app.retry }
             else
                 null;
-            try layout_editor_rule(&top_rule, focused, running, overflow, app.page_offset);
+            try layout_editor_rule(
+                &top_rule,
+                focused,
+                running,
+                app.link_try,
+                overflow,
+                app.page_offset,
+            );
             paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&bottom_rule, focused, null, 0, 0);
+            try layout_editor_rule(&bottom_rule, focused, null, 0, 0, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
         if (prompt_rows > 0) {
