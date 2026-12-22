@@ -6452,7 +6452,10 @@ test "unified_grep: a regex limit is an error, never a search with fewer rows" {
         try words.appendSlice(arena, try arena.print("name{d}", .{number}));
     }
     try words.appendSlice(arena, ")\\b");
-    try fixture.write("wide/long.txt", try std.mem.concat(arena, u8, &.{ lines.items, "name7\n" }));
+    var long: std.ArrayList(u8) = .empty;
+    for (0..32) |_| try long.appendSlice(arena, lines.items);
+    try long.appendSlice(arena, "name7\n");
+    try fixture.write("wide/long.txt", long.items);
     try fixture.write("wide/short.txt", "name8\n");
     var request: GrepRequest = .{
         .pattern = words.items,

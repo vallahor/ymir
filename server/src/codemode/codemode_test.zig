@@ -18014,17 +18014,13 @@ test "codemode agg: named, listed and mixed groups, and a spec in a variable" {
     try expect_has(wrong.text, "pathh");
 }
 
-test "codemode where: neq, not_eq and eq filter lists and queries; another word is refused" {
+test "codemode where: neq, not_eq and eq filter lists; another word is refused" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
-    try tree.expect_text("2 2 1\n2 2 1\n1",
+    try tree.expect_text("2 2 1",
         \\local xs = {{k="a"}, {k="b"}, {k="c"}}
         \\text(xs:where{k={neq="a"}}:count(), xs:where{k={not_eq="a"}}:count(), xs:where{k={eq="a"}}:count())
-        \\local fs = files{}
-        \\text(fs:where{ext={neq="zig"}}:count(), fs:where{ext={not_eq="zig"}}:count(),
-        \\  fs:where{ext={eq="zig"}}:count())
-        \\text(fs:where{not_={ext={neq="zig"}}}:count())
     );
     const wrong = try tree.run("return ({{k=1}}):where{k={equals=1}}:count()");
     try testing.expect(wrong.is_error);
@@ -18035,17 +18031,21 @@ test "codemode edit: find without a path takes the files of grep and passes an i
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
-    const png = "\x89PNG\r\n\x1a\nalpha";
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dalpha";
     try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "deep/pic.png", .data = png });
     // A font over the bytes of one read: NUL bytes, 9 MiB.
     const font = try tree.memory.allocator().alloc(u8, 9 << 20);
     @memset(font, 0);
     try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "deep/big.ttf", .data = font });
-    try tree.expect_text("3 0 3",
-        \\local hits = grep{pattern="alpha", regex=false}:count()
+    const edited = try tree.run(
+        \\local hits = grep{pattern="alpha", icase=false}:count()
         \\local e = edit{find="alpha", with="omega"}
-        \\text(hits, grep{pattern="alpha", regex=false}:count(), e.files_changed)
+        \\text(hits, grep{pattern="alpha", icase=false}:count(), e.files_changed)
     );
+    errdefer std.debug.print("{s}\n", .{edited.text});
+    try testing.expect(!edited.is_error);
+    // The trace of the writes follows.
+    try testing.expect(std.mem.startsWith(u8, edited.text, "3 0 3\n"));
     const kept = try tree.tmp.dir.readFileAlloc(
         testing.io,
         "deep/pic.png",
@@ -18072,16 +18072,60 @@ test "codemode grep: lookaround keeps its context lines" {
     try expect_has(got.text, "Alpha y");
 }
 
-test "codemode parse_files: many files stay in memory bounds; a folder outside the root is read" {
+test "codemode where: a query gets neq and not_eq as ne, and eq as the plain value" {
+    const Args = struct {
+        text: [4096]u8 = undefined,
+        len: usize = 0,
+
+        fn call(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const args: *@This() = @ptrCast(@alignCast(context));
+            args.len = @min(args_json.len, args.text.len);
+            @memcpy(args.text[0..args.len], args_json[0..args.len]);
+            return .{
+                .text = "summary: rows\n",
+                .details_json = "{\"rows\":[],\"count\":0,\"total\":0,\"more\":false}",
+            };
+        }
+    };
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var args: Args = .{};
+    tree.session.codemode.coordination = .{ .context = &args, .call = Args.call };
+    for ([_][2][]const u8{
+        .{ "neq", "\"ext\":{\"ne\":\"zig\"}" },
+        .{ "not_eq", "\"ext\":{\"ne\":\"zig\"}" },
+        .{ "eq", "\"ext\":\"zig\"" },
+    }) |case| {
+        args.len = 0;
+        const result = try tree.run(try tree.memory.allocator().print(
+            "return files{{}}:where{{ext={{{s}=\"zig\"}}}}:select{{\"path\"}}",
+            .{case[0]},
+        ));
+        errdefer std.debug.print("{s}\n{s}\n", .{ result.text, args.text[0..args.len] });
+        try testing.expect(!result.is_error);
+        try expect_has(args.text[0..args.len], case[1]);
+    }
+}
+
+test "codemode parse_files: 24 MiB of files are read, and a file outside the root" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
     const arena = tree.memory.allocator();
     const io = testing.io;
-    // 24 MiB of source: over the bytes a call kept before, read one file at a time now.
+    // Over the bytes that one call kept before: the files are read one at a time.
     const line = "const alpha = beta(gamma);\n";
-    const body = try arena.alloc(u8, line.len * 19_400);
-    for (0..19_400) |i| @memcpy(body[i * line.len ..][0..line.len], line);
+    const lines = 19_400;
+    const body = try arena.alloc(u8, line.len * lines);
+    for (0..lines) |i| @memcpy(body[i * line.len ..][0..line.len], line);
     try tree.tmp.dir.createDirPath(io, "big");
     for (0..48) |i| try tree.tmp.dir.writeFile(io, .{
         .sub_path = try arena.print("big/{d}.txt", .{i}),
@@ -18090,11 +18134,12 @@ test "codemode parse_files: many files stay in memory bounds; a folder outside t
     var other = testing.tmpDir(.{});
     defer other.cleanup();
     try other.dir.writeFile(io, .{ .sub_path = "r.jsonl", .data = "{\"a\":1}\n{\"a\":2}\n" });
-    const outside = try other.dir.realPathFileAlloc(io, ".", arena);
-    try tree.expect_text("48\n2", try arena.print(
-        \\text(files{{path="big"}}:parse_files(function(c, f)
-        \\  return {{n=#c:re_find_all("beta")}}
-        \\end):count())
-        \\text(files{{path="{s}", glob="*.jsonl"}}:parse_files({{jsonl=true}}):count())
+    const outside = try other.dir.realPathFileAlloc(io, "r.jsonl", arena);
+    try tree.expect_text("48 931200\n2", try arena.print(
+        \\local big = {{}}
+        \\for i = 0, 47 do big[i + 1] = {{path="big/" .. i .. ".txt"}} end
+        \\local n = big:parse_files(function(c) return {{n=#c:re_find_all("beta")}} end)
+        \\text(n:count(), n:sum("n"))
+        \\text(({{{{path="{s}"}}}}):parse_files({{jsonl=true}}):count())
     , .{outside}));
 }

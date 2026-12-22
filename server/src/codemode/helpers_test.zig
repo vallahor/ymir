@@ -2299,15 +2299,19 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     try testing.expect(!fail.failed);
     const passed, _ = try run_once(arena, "steps{'make', expect='fail'}");
     try testing.expectEqualStrings("[outcome] line 1: steps passed (expected fail)", passed.text);
-    // check's false is its outcome: a read of the local that holds it handles it.
+    // A failed check stops no later call, read or not.
     const unread_check, const unread_check_calls = try run_once(arena,
         \\local ok = check('a.zig')
         \\steps{'make'}
     );
-    try testing.expect(unread_check.failed);
-    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n", unread_check_calls);
-    try testing.expect(std.mem.startsWith(u8, unread_check.text, "[script error]\n" ++
-        "line 1: check failed (expected ok); steps{'make'} not run"));
+    try testing.expect(!unread_check.failed);
+    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n" ++ RUNNERS ++
+        "bash {\"command\":\"make\"}\n", unread_check_calls);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        unread_check.text,
+        "[outcome] line 1: check failed (expected ok)",
+    ));
     const read_check, const read_check_calls = try run_once(arena,
         \\local r = check('a.zig')
         \\if not r.ok then print('bad') end
