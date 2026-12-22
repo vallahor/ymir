@@ -18,7 +18,7 @@ scissor_start 2,32 256x866
 rectangle 2,34 256x864 color=surface radius=card
 rectangle 14,46 160x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
-text 48,54 48x16 role=ui color=muted "Search"
+text 50,54 48x16 role=ui color=muted "Search"
 text 179,55 14x14 role=ui color=muted "◉" icon=eye
 text 201,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen

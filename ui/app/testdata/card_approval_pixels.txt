@@ -13,7 +13,7 @@ scissor_start 2,32 256x466
 rectangle 2,34 256x464 color=surface radius=card
 rectangle 14,46 160x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
-text 48,54 48x16 role=ui color=muted "Search"
+text 50,54 48x16 role=ui color=muted "Search"
 text 179,55 14x14 role=ui color=muted "◉" icon=eye
 text 201,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
@@ -65,15 +65,15 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 268,234 622x156 z=20
-rectangle 268,234 622x156 z=20 color=raised radius=card tag=card
-scissor_start 272,238 614x148 z=20
-text 272,238 168x16 z=20 role=bold color=warning "Allow this tool call?"
-text 272,254 144x16 z=20 role=ui color=text "bash: rm -rf build" tag=card_reason
-rectangle 272,270 614x32 z=20 color=selection radius=round
-text 280,278 104x16 z=20 role=ui color=strong "y  Allow once"
-text 280,312 200x16 z=20 role=ui color=text "s  Allow for this session"
-text 280,346 56x16 z=20 role=ui color=text "n  Deny"
-text 272,370 224x16 z=20 role=ui color=faint "↑↓ Enter choose · Esc cancel"
+popup_shadow 268,226 622x164 z=20
+rectangle 268,226 622x164 z=20 color=input radius=card tag=card
+scissor_start 276,234 606x148 z=20
+text 276,234 168x16 z=20 role=bold color=warning "Allow this tool call?"
+text 276,250 144x16 z=20 role=ui color=text "bash: rm -rf build" tag=card_reason
+rectangle 276,266 606x32 z=20 color=selection radius=round
+text 284,274 104x16 z=20 role=ui color=strong "y  Allow once"
+text 284,308 200x16 z=20 role=ui color=text "s  Allow for this session"
+text 284,342 56x16 z=20 role=ui color=text "n  Deny"
+text 276,366 224x16 z=20 role=ui color=faint "↑↓ Enter choose · Esc cancel"
 scissor_end 0,0 0x0
-border 268,234 622x156 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card
+border 268,226 622x164 color=focus kind=thin radius=card width=1,1,1,1 tag=card

@@ -9,76 +9,78 @@ rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
 rectangle 751,7 20x20 color=selection radius=inner tag=toggle_side
 text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
-scissor_start 2,32 160x686
-rectangle 2,34 160x684 color=surface radius=card
-rectangle 14,46 64x32 color=title_bar radius=round tag=side_search
+scissor_start 2,32 208x686
+rectangle 2,34 208x684 color=surface radius=card
+rectangle 14,46 112x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
-text 48,54 16x16 role=ui color=muted "S…"
-text 83,55 14x14 role=ui color=muted "◉" icon=eye
-text 105,55 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 127,55 14x14 role=ui color=muted "✎" icon=square_pen
-scissor_start 10,84 144x590
-rectangle 10,84 144x132 color=background radius=card
+text 50,54 48x16 role=ui color=muted "Search"
+text 131,55 14x14 role=ui color=muted "◉" icon=eye
+text 153,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 175,55 14x14 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,84 192x590
+rectangle 10,84 192x132 color=background radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
-scissor_start 50,92 66x16
+scissor_start 50,92 114x16
 text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 127,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 175,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 text 33,126 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,125 84x16
-text 58,125 80x16 role=medium color=text "Fix the p…"
+scissor_start 58,125 73x16
+text 58,125 72x16 role=medium color=text "Fix the …"
 scissor_end 0,0 0x0
-rectangle 14,150 136x30 color=selection radius=round tag=session_1
+text 141,126 49x14 role=small color=accent "running"
+rectangle 14,150 184x30 color=selection radius=round tag=session_1
 text 33,158 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,157 84x16
-text 58,157 80x16 role=medium color=strong "New sessi…"
+scissor_start 58,157 94x16
+text 58,157 88x16 role=medium color=strong "New session"
 scissor_end 0,0 0x0
+text 162,158 28x14 role=small color=faint "idle"
 text 33,190 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,189 84x16
-text 58,189 80x16 role=medium color=text "Write the…"
+scissor_start 58,189 132x16
+text 58,189 112x16 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 13,689 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 137,689 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+text 185,689 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
 scissor_end 0,0 0x0
-scissor_start 164,32 634x686
-rectangle 164,32 634x32 color=tab_bar radius=none tag=center_tabs
-rectangle 164,34 48x30 color=tab_active radius=round tag=main_tab
-text 174,41.5 28x14 role=small color=text "Main"
-text 218,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 164,64 634x654 color=background radius=card
-scissor_start 188,80 586x510
-text 188,80 48x24 role=h1 color=strong "Plan"
-text 188,127 50x20 role=h2 color=strong "Steps"
-text 188,170.5 45x18 role=h3 color=strong "Notes"
-text 192,207.25 8x16 role=ui color=muted "•"
-text 212,204.5 24x16 role=ui color=text "Run"
-rectangle 244,206.5 82x17.5 color=text radius=chip
-text 249,207.25 72x16 role=mono color=text "zig build"
-text 334,204.5 24x16 role=bold color=strong "now"
-text 208,232.75 8x16 role=ui color=muted "•"
-text 228,230 24x16 role=ui color=text "see"
-text 260,230 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
-text 192,258.25 16x16 role=ui color=muted "2."
-text 212,255.5 32x16 role=ui color=text "done"
-text 188,287 8x16 role=ui color=text "A"
-rectangle 204,289 106x17.5 color=text radius=chip
-text 209,289.75 96x16 role=mono color=text "**not bold**"
-text 310,287 144x16 role=ui color=text " and an open `tick"
-scissor_start 188,318.5 586x65.5
-rectangle 188,318.5 586x65.5 color=title_bar radius=card tag=markdown_fence
-text 202,352.5 120x16 role=mono color=text "# not a heading"
+scissor_start 212,32 586x686
+rectangle 212,32 586x32 color=tab_bar radius=none tag=center_tabs
+rectangle 212,34 48x30 color=tab_active radius=round tag=main_tab
+text 222,41.5 28x14 role=small color=text "Main"
+text 266,41.5 14x14 role=ui color=muted "+" icon=plus
+rectangle 212,64 586x654 color=background radius=card
+scissor_start 236,80 538x510
+text 236,80 48x24 role=h1 color=strong "Plan"
+text 236,127 50x20 role=h2 color=strong "Steps"
+text 236,170.5 45x18 role=h3 color=strong "Notes"
+text 240,207.25 8x16 role=ui color=muted "•"
+text 260,204.5 24x16 role=ui color=text "Run"
+rectangle 292,206.5 82x17.5 color=text radius=chip
+text 297,207.25 72x16 role=mono color=text "zig build"
+text 382,204.5 24x16 role=bold color=strong "now"
+text 256,232.75 8x16 role=ui color=muted "•"
+text 276,230 24x16 role=ui color=text "see"
+text 308,230 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
+text 240,258.25 16x16 role=ui color=muted "2."
+text 260,255.5 32x16 role=ui color=text "done"
+text 236,287 8x16 role=ui color=text "A"
+rectangle 252,289 106x17.5 color=text radius=chip
+text 257,289.75 96x16 role=mono color=text "**not bold**"
+text 358,287 144x16 role=ui color=text " and an open `tick"
+scissor_start 236,318.5 538x65.5
+rectangle 236,318.5 538x65.5 color=title_bar radius=card tag=markdown_fence
+text 250,352.5 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-composer_hill 465,592 32x18
-text 474,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
-scissor_start 172,610 618x96
-rectangle 172,610 618x96 color=input radius=pill tag=prompt_card
-scissor_start 178,614 606x56
+composer_hill 489,592 32x18
+text 498,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
+scissor_start 220,610 570x96
+rectangle 220,610 570x96 color=input radius=pill tag=prompt_card
+scissor_start 226,614 558x56
 scissor_end 0,0 0x0
-scissor_start 172,670 618x36
-scissor_start 180,670 28x28
-text 186,676 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 220,670 570x36
+scissor_start 228,670 28x28
+text 234,676 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
 scissor_start 640,670 74x28
 text 648,677 56x14 role=small color=muted "Access ▾"
@@ -91,6 +93,6 @@ rectangle 754,670 28x28 color=off radius=pill tag=send
 text 760,676 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 172,610 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+border 220,610 570x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
