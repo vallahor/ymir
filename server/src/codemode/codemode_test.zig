@@ -9512,7 +9512,8 @@ test "codemode edit: a folder selects the files that grep searches" {
     try testing.expect(!edited.is_error);
     var buffer: [64]u8 = undefined;
     for (kept) |path| {
-        try testing.expectEqualStrings("const new_name = 1;\n", try dir.readFile(io, path, &buffer));
+        const after = try dir.readFile(io, path, &buffer);
+        try testing.expectEqualStrings("const new_name = 1;\n", after);
     }
     for (left_out) |path| {
         errdefer std.debug.print("written: {s}\n", .{path});
