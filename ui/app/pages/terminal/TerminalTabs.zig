@@ -355,6 +355,12 @@ pub fn restore_tab(tabs: *TerminalTabs, number: u32) ?Id {
     return null;
 }
 
+/// Whether each slot holds a terminal: `create` then gives none.
+pub fn full(tabs: *const TerminalTabs) bool {
+    for (tabs.slots) |slot| if (slot == null) return false;
+    return true;
+}
+
 pub fn latest(tabs: *const TerminalTabs) ?Id {
     var last: u32 = 0;
     for (tabs.slots) |slot| {
@@ -393,6 +399,19 @@ pub fn close(tabs: *TerminalTabs, gpa: Allocator, id: Id) void {
             if (tabs.selected == id) tabs.selected = tabs.latest();
             return;
         }
+    }
+}
+
+/// Scrolls the active terminal under the pointer while another pane has the keys.
+pub fn take_wheel(tabs: *TerminalTabs, ctx: *titan.Context) void {
+    const tab = tabs.active() orelse return;
+    const target = ctx.target_of(tab.view) orelse return;
+    for (ctx.frame_events()) |*event| {
+        if (event.handled or event.data != .wheel) continue;
+        const wheel = event.data.wheel;
+        if (wheel.delta.y == 0 or ctx.match_point(wheel.position, target) != .yes) continue;
+        tab.scroll(ctx, wheel.delta.y);
+        ctx.handle(event, @src());
     }
 }
 
@@ -483,6 +502,8 @@ pub fn input(tabs: *TerminalTabs, ctx: *titan.Context, gpa: Allocator) Error!voi
             .paste, .compose => if (find_focused) continue,
             else => {},
         }
+        // The keys of an ended shell go to its Restart and Close buttons.
+        if (!tab.accepts_input()) continue;
         var control: [1]u8 = undefined;
         const bytes = switch (event.data) {
             .key => |key| key_bytes(ctx, key, &control) orelse continue,

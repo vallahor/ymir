@@ -2464,11 +2464,13 @@ fn view_launcher(
         }
         if (terminals) |tabs| {
             if (ctx.metrics.unit == .pixel and tabs.available) {
+                const full = tabs.full();
                 items[count] = .{
-                    .label = "Terminal",
+                    .label = if (full) "Terminal (3 of 3 open)" else "Terminal",
                     .shortcut = "T",
                     .tag = "view_terminal",
                     .icon = .terminal,
+                    .disabled = full,
                 };
                 actions[count] = .terminal;
                 count += 1;
@@ -2868,13 +2870,15 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
         right = right.child(div().tag("diff_counts").flex_row().items_center().child(stat))
             .child(Gap.w(m.gap(.xs)));
     }
+    var tip: [64]u8 = undefined;
     const refresh = IconButton.fixed("refresh", .refresh, sizes.tool_button)
-        .loading(view.loading);
+        .accessible_label(tool_tip(view, .refresh, &tip)).loading(view.loading);
     right = right.child(refresh.tag("refresh").no_tab_stop().on_click(cx.listener(refresh_now)));
     if (view.count > 0) {
         const icon: Icon = if (view.any_open()) .collapse_all else .expand_all;
         right = right.child(IconButton.fixed("all", icon, sizes.tool_button).tag("all")
-            .no_tab_stop().on_click(cx.listener(toggle_all)));
+            .accessible_label(tool_tip(view, .all, &tip)).no_tab_stop()
+            .on_click(cx.listener(toggle_all)));
     }
     row = row.child(right);
     if (pass.part == .items) return row;
@@ -2949,6 +2953,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
     const view = pass.view;
     const sizes = pass.sizes;
     const gap: titan.metrics.Space = if (window.metrics_of().unit == .pixel) .sm else .xs;
+    var tip: [64]u8 = undefined;
     // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
     const branch = view.pick == .changes;
     var row = div().tag("diff_toolbar_views").flex_row().gap(gap).items_center()
@@ -2958,6 +2963,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
                 .child(
                     IconButton.fixed("stacked", .stacked, sizes.segment)
                         .tag("stacked")
+                        .accessible_label(tool_tip(view, .stacked, &tip))
                         .no_tab_stop()
                         .selected(!view.split)
                         .on_click(cx.listener(pick_stacked)),
@@ -2965,6 +2971,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
                 .child(
                 IconButton.fixed("split", .split, sizes.segment)
                     .tag("split")
+                    .accessible_label(tool_tip(view, .split, &tip))
                     .no_tab_stop()
                     .selected(view.split)
                     .on_click(cx.listener(pick_split)),
@@ -2973,6 +2980,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
         .child(
             IconButton.fixed("wrap", .wrap, sizes.tool_button)
                 .tag("wrap")
+                .accessible_label(tool_tip(view, .wrap, &tip))
                 .no_tab_stop()
                 .selected(view.wrap)
                 .on_click(cx.listener(toggle_wrap)),
@@ -2980,6 +2988,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
         .child(
         IconButton.fixed("ws", .whitespace, sizes.tool_button)
             .tag("ws")
+            .accessible_label(tool_tip(view, .ws, &tip))
             .no_tab_stop()
             .selected(!view.whitespace and branch)
             .disabled(!branch)
@@ -2989,6 +2998,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
         row = row.child(
             IconButton.fixed("tests", .flask_conical_off, sizes.tool_button)
                 .tag("tests")
+                .accessible_label(if (view.hide_tests) "Show test files" else "Hide test files")
                 .no_tab_stop()
                 .selected(view.hide_tests)
                 .on_click(cx.listener(toggle_tests)),
@@ -2997,6 +3007,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
     return row.child(
         IconButton.fixed("tree", .tree, sizes.tool_button)
             .tag("tree")
+            .accessible_label(tool_tip(view, .tree, &tip))
             .no_tab_stop()
             .selected(view.tree)
             .on_click(cx.listener(toggle_tree)),
@@ -4462,7 +4473,8 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
         const fold_icon: Icon = if (pass.any_dir_open) .collapse_all else .expand_all;
         const tip = if (pass.any_dir_open) "Collapse all folders" else "Expand all folders";
         head = head.child(IconButton.fixed("tree_folds", fold_icon, pass.sizes.tool_button)
-            .tag("tree_folds").no_tab_stop().tooltip(tip).on_click(cx.listener(fold_all)));
+            .tag("tree_folds").no_tab_stop().accessible_label(tip).tooltip(tip)
+            .on_click(cx.listener(fold_all)));
     }
     var column = div().tag("files_tree").flex_col().w(.{ .fixed = pass.sizes.tree }).h(.grow)
         .p(.md).py(.sm).border(.thin)
@@ -4748,6 +4760,13 @@ fn square(
 ) Error!bool {
     return IconButton.button(ctx, src, icon, .{
         .tag = tag,
+        .accessible_label = switch (icon) {
+            .chevron_left => "Scroll tabs left",
+            .chevron_right => "Scroll tabs right",
+            .expand => "Maximize panel",
+            .plus => "Add view",
+            else => "",
+        },
         .shape = .fixed,
         .side = size,
         .tab = false,

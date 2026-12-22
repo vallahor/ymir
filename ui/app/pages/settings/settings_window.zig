@@ -343,10 +343,25 @@ pub const Window = struct {
         }
     }
 
-    fn ensure_project_thinking_root(window: *Window, project_root: []const u8, now_ms: u64) void {
+    /// Takes the project's own thinking level from the settings of the session. A session value
+    /// covers it: then the last known one stays.
+    fn sync_project_thinking(
+        window: *Window,
+        palette: *const Palette,
+        main_session: bool,
+        project_root: []const u8,
+        now_ms: u64,
+    ) void {
         const root = if (project_root.len > 0) project_root else "project";
-        if (!std.mem.eql(u8, window.thinking_project.root(), root)) {
-            window.thinking_project.read(root, "", now_ms);
+        const view = &window.thinking_project;
+        if (!std.mem.eql(u8, view.root(), root)) view.read(root, "", now_ms);
+        if (!main_session) return;
+        const row = palette.schema.find("thinking") orelse return;
+        const entry = &palette.schema.entries[row];
+        switch (entry.layer orelse return) {
+            .project, .project_shared => view.write(entry.value()),
+            .global, .default => view.write(null),
+            .session => {},
         }
     }
 
@@ -1265,24 +1280,41 @@ pub const Window = struct {
             return null;
         }
         if (page == .projects and pixel) {
-            window.ensure_project_thinking_root(subagent_opts.project_root, ctx.now_ms);
+            window.sync_project_thinking(
+                palette,
+                main_session,
+                subagent_opts.project_root,
+                ctx.now_ms,
+            );
             const project_name = if (subagent_opts.project_root.len > 0)
                 std.fs.path.basename(subagent_opts.project_root)
             else
                 "project";
-            switch (try thinking_levels.draw_project_row(
-                ctx,
-                &window.thinking_project,
-                project_name,
-                window.general_thinking_of(palette, main_session),
-            )) {
-                .none => {},
-                .reset, .set => ctx.refresh(@src()),
+            var action: ?Action = null;
+            // The write goes through the main session: with none, the row can keep no value.
+            const thinking_row = if (main_session) palette.schema.find("thinking") else null;
+            if (thinking_row) |entry| {
+                switch (try thinking_levels.draw_project_row(
+                    ctx,
+                    &window.thinking_project,
+                    project_name,
+                    window.general_thinking_of(palette, main_session),
+                )) {
+                    .none => {},
+                    .reset => action = .{ .chosen = .{
+                        .reset = .{ .entry = entry, .scope = .project },
+                    } },
+                    .set => |name| if (std.meta.stringToEnum(status_file.Thinking, name)) |level| {
+                        action = .{ .chosen = .{
+                            .thinking_of = .{ .entry = entry, .level = level, .scope = .project },
+                        } };
+                    },
+                }
             }
-            const action = if (main_session and page_has_schema_rows(palette, page))
-                try window.schema_rows(ctx, palette, status, page)
-            else
-                null;
+            if (main_session and page_has_schema_rows(palette, page)) {
+                const picked = try window.schema_rows(ctx, palette, status, page);
+                if (action == null) action = picked;
+            }
             try SettingsPages.draw_projects(ctx, gpa, client_settings, hidden_projects);
             return action;
         }
@@ -1324,7 +1356,12 @@ pub const Window = struct {
             return action;
         }
         if (page == .subagents and pixel) {
-            window.ensure_project_thinking_root(subagent_opts.project_root, ctx.now_ms);
+            window.sync_project_thinking(
+                palette,
+                main_session,
+                subagent_opts.project_root,
+                ctx.now_ms,
+            );
             subagent_opts.general_thinking = window.general_thinking_of(palette, main_session);
             subagent_opts.project_thinking = &window.thinking_project;
             const action = if (main_session)

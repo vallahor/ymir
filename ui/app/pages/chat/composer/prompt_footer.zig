@@ -276,6 +276,7 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         const cancel_btn = div().id("voice_cancel").tag("voice_cancel").semantic(.button)
             .w(.{ .fixed = d }).h_full().items_center().justify_center()
             .rounded(.pill).text_color(.muted).hover(HOVER)
+            .accessible_label("Cancel dictation")
             .tooltip_with("Cancel dictation · Esc", .{ .side = .above })
             .on_click(cx.listener_with(pick, @backingInt(Action.mic_cancel)))
             .child(elements.text("×").text_role(.small).whitespace_nowrap());
@@ -330,7 +331,7 @@ fn control(which: Control, width: f32, tip: []const u8) Element {
 
 /// A round target with a centered glyph: attach, mic, send and stop.
 fn glyph(which: Control, icon: Icon, d: f32, tip: []const u8) Element {
-    return control(which, d, tip).justify_center().rounded(.pill)
+    return control(which, d, tip).accessible_label(tip).justify_center().rounded(.pill)
         .child(elements.text(icon.glyph()).icon(icon).whitespace_nowrap());
 }
 

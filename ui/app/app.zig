@@ -4375,10 +4375,13 @@ pub const App = struct {
             app.diff.launcher == .closed)
         {
             app.terminal_shortcut(ctx);
-            if (app.focus == .diff_view and app.terminals.selected != null and
-                app.panels.shown(.right) and !app.composer.image_preview.shown)
+            if (app.terminals.selected != null and app.panels.shown(.right) and
+                !app.composer.image_preview.shown)
             {
-                try app.terminals.input(ctx, app.gpa);
+                if (app.focus == .diff_view)
+                    try app.terminals.input(ctx, app.gpa)
+                else
+                    app.terminals.take_wheel(ctx);
             }
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
@@ -5542,6 +5545,7 @@ pub const App = struct {
         else
             .none;
         try app.files.draw(app.gpa, ctx, width, .{
+            .images = &app.images,
             .font = app.code_font,
             .focused = app.focus == .diff_view,
             .composer = ctx.find_tag("prompt_card") orelse .none,
@@ -5766,6 +5770,7 @@ pub const App = struct {
                     .tag("diff_view").flex_col().size_full());
                 defer view.end(ctx);
                 const opts: @TypeOf(app.files).Options = .{
+                    .images = &app.images,
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
                     .composer = ctx.find_tag("prompt_card") orelse .none,
@@ -6702,21 +6707,10 @@ pub const App = struct {
                 var hasher = std.hash.Wyhash.init(0);
                 for (kinds, 0..) |kind, row_idx| {
                     if (masked_n >= masked_buf.len) break;
-                    const body_slice = app.timeline.store.items[bodies[row_idx].start..][0..bodies[row_idx].len];
                     const should_mask = switch (kind) {
                         .request => switch (details[row_idx].request.kind) {
                             .tool, .command, .file_change => false,
                             .select, .confirm, .input, .editor => app.popup_style == .modal,
-                        },
-                        .notice => details[row_idx].notice.level == .@"error" and blk: {
-                            if (app.toasts.is_dismissed_error(body_slice)) break :blk true;
-                            var err_buf: [512]u8 = undefined;
-                            const condensed = timeline_layout.condense_error_notice(
-                                body_slice,
-                                &err_buf,
-                            );
-                            break :blk condensed.has_details and
-                                app.toasts.is_dismissed_error(condensed.summary);
                         },
                         else => false,
                     };
@@ -7281,6 +7275,12 @@ pub const App = struct {
             app.layout_dialog.open or app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.quick_switcher.shown or app.files.finder_shown or
             app.status.more.card != .none;
+    }
+
+    /// Whether the open session draws its timeline where the user can read it.
+    pub fn chat_in_view(app: *const App) bool {
+        return !app.chat_covered and !app.panel_maxed and !app.dialog_open() and
+            app.active_subagent_tab() == null;
     }
 
     /// The one rule for the keys of an overlay (a dialog, a menu or a popup). It has them while

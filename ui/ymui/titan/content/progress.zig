@@ -121,6 +121,7 @@ fn tick_mark(ctx: *Context, bar: id_file.Id, at: f32, track: Track) Error!void {
     declaration.floating = .{
         .offset = .{ .x = @round(@max(0, box.width - mark) * at) },
         .attach_to = .parent,
+        .clip_to = .attached_parent,
         .pointer_capture_mode = .passthrough,
         .z_index = ctx.layer.z(),
     };

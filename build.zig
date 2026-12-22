@@ -1939,6 +1939,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .root_module = icon_glyphs_mod,
     }));
     icon_glyphs.setCwd(b.path("."));
+    icon_glyphs.addFileArg(b.path("ui/gui/icons/lucide.ttf"));
     icon_glyphs.has_side_effects = true;
     icon_step.dependOn(&icon_glyphs.step);
 

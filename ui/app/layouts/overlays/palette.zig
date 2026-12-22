@@ -149,6 +149,8 @@ pub const Chosen = union(enum) {
     /// The model setting at this index of the schema list (`model`, `fallback`) takes the
     /// model at entry `model`, at `scope`.
     model_of: struct { entry: u8, model: u32, scope: wire.WriteScope },
+    /// The thinking setting at this index of the schema list takes `level`, at `scope`.
+    thinking_of: struct { entry: u8, level: Thinking, scope: wire.WriteScope },
     /// Change one member of the global context object.
     context: schema_file.ContextEdit,
     model_tools: model_tools.Edit,
@@ -690,6 +692,7 @@ pub const Palette = struct {
                 .setting => |setting| @fromBackingInt(setting.value),
                 .context, .model_tools, .sandbox => null,
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
+                .thinking_of => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page, .usage => null,
             .toggle_changes, .compact, .copy_session_path, .manage_skills => null,
@@ -1582,6 +1585,14 @@ pub const Palette = struct {
                 if (reset.entry >= schema.len) return null;
                 const entry = &schema.entries[reset.entry];
                 return .{ .key = entry.key(), .value = .null, .scope = reset.scope };
+            },
+            .thinking_of => |pick| {
+                if (pick.entry >= schema.len) return null;
+                return .{
+                    .key = schema.entries[pick.entry].key(),
+                    .value = .{ .string = @tagName(pick.level) },
+                    .scope = pick.scope,
+                };
             },
             .context, .model_tools, .sandbox => return null,
             .model_of => |pick| {

@@ -508,6 +508,8 @@ fn draw_tree(files: *Files, ctx: *titan.Context, pane: titan.Id, options: Option
     if (refresh) {
         files.menu = null;
         files.result = .loading;
+        // The keys go to the new list, not to the button again.
+        ctx.focus = .none;
         ctx.refresh(@src());
         return;
     }

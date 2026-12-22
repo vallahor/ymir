@@ -178,26 +178,6 @@ pub const Toasts = struct {
         return toasts.history[0..toasts.history_count];
     }
 
-    /// True when `text` was recorded as an error toast that is no longer active on screen.
-    pub fn is_dismissed_error(toasts: *const Toasts, text: []const u8) bool {
-        if (text.len == 0 or toasts.history_count == 0) return false;
-        const shown = clip_utf8(text, TEXT_BYTES_MAX);
-        var in_history = false;
-        for (toasts.history[0..toasts.history_count]) |entry| {
-            if (std.mem.eql(u8, entry.text(), shown)) {
-                in_history = true;
-                break;
-            }
-        }
-        if (!in_history) return false;
-        for (toasts.list[0..toasts.count]) |toast| {
-            if (toast.kind == .failure and std.mem.eql(u8, toast.text(), shown)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /// Adds a toast at the bottom; with `TOAST_MAX` shown, the oldest goes.
     pub fn push(toasts: *Toasts, kind: Kind, text: []const u8, until_ms: u64) void {
         if (kind == .success) assert(text.len <= PATH_BYTES_MAX);
@@ -364,9 +344,10 @@ pub const Toasts = struct {
     }
 
     /// Only newly completed items of the open session reach this path, never snapshot rows.
-    pub fn observe_item(toasts: *Toasts, row: *const RowView, now_ms: u64) void {
+    /// `in_view`: the timeline shows the error, so a toast would be a second copy.
+    pub fn observe_item(toasts: *Toasts, row: *const RowView, in_view: bool, now_ms: u64) void {
         switch (row.kind) {
-            .agent_message => if (row.state == .failed) {
+            .agent_message => if (row.state == .failed and !in_view) {
                 const reason = if (row.extra.len == 0) "Agent message failed" else row.extra;
                 toasts.push_error(reason, now_ms);
             },
@@ -377,7 +358,7 @@ pub const Toasts = struct {
                 const shown = if (condensed.has_details) condensed.summary else row.body;
                 switch (row.detail.notice.level) {
                     .info, .warning => toasts.push(.info, shown, now_ms +| ERROR_MS),
-                    .@"error" => toasts.push_error(shown, now_ms),
+                    .@"error" => if (!in_view) toasts.push_error(shown, now_ms),
                 }
             },
             else => {},
@@ -798,9 +779,11 @@ test "toasts: a retry_exhausted notice gives no toast; the failed answer after i
     const snapshot = try std.json.parseFromSliceLeaky(Snapshot, arena.allocator(), json, .{});
     try timeline.load(arena.allocator(), snapshot);
     var toasts: Toasts = .{};
-    toasts.observe_item(&timeline.row(0), 0);
+    toasts.observe_item(&timeline.row(0), false, 0);
     try std.testing.expectEqual(0, toasts.count);
-    toasts.observe_item(&timeline.row(1), 0);
+    toasts.observe_item(&timeline.row(1), true, 0);
+    try std.testing.expectEqual(0, toasts.count);
+    toasts.observe_item(&timeline.row(1), false, 0);
     try std.testing.expectEqual(1, toasts.count);
 }
 
@@ -975,7 +958,7 @@ test "toasts: observe_item condenses retry proxy JSON notices without leaking ra
     try timeline.load(arena, snap);
 
     var toasts: Toasts = .{};
-    toasts.observe_item(&timeline.row(0), 100);
+    toasts.observe_item(&timeline.row(0), false, 100);
     try std.testing.expectEqual(@as(u32, 1), toasts.count);
     const shown = toasts.items()[0].text();
     try std.testing.expect(

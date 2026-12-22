@@ -1476,6 +1476,7 @@ pub fn draw(
         if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 10 })
             .tag("access_policy_enabled")
+            .accessible_label("Policy gate")
             .show(ctx, @src()) and picked != at and edit == null)
         {
             const val: Value = switch (picked) {
@@ -1513,6 +1514,7 @@ pub fn draw(
         if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 11 })
             .tag("access_policy_default")
+            .accessible_label("Policy default")
             .show(ctx, @src()) and picked != at and edit == null)
         {
             const val: Value = switch (picked) {
@@ -1829,6 +1831,7 @@ pub fn draw(
         if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 20 })
             .tag("access_sandbox_enabled")
+            .accessible_label("OS sandbox")
             .show(ctx, @src()) and picked != at and edit == null)
         {
             const val: Value = switch (picked) {
@@ -1920,6 +1923,7 @@ pub fn draw(
             try titan.Segmented.new(&picked, &opts)
                 .key(.{ .number = 22 })
                 .tag("access_sandbox_net")
+                .accessible_label("Sandbox network")
                 .show(ctx, @src());
         if (net_changed and picked != at and edit == null) {
             const val: Value = switch (picked) {
@@ -2033,6 +2037,7 @@ pub fn draw(
         if (try titan.Segmented.new(&picked, &opts)
             .key(.{ .number = 24 })
             .tag("access_sandbox_bash")
+            .accessible_label("Bash without asking")
             .show(ctx, @src()) and picked != at and edit == null)
         {
             const val: Value = switch (picked) {

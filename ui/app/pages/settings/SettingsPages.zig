@@ -81,7 +81,7 @@ pub const HARD_LOCKS = [_][]const u8{
 };
 
 /// Client-side settings edited directly in Settings pages and persisted via state_bridge.zig.
-pub const StartAt = enum(u8) { cwd, git_root, home };
+pub const StartAt = enum(u8) { cwd, git_root };
 
 pub const SpeechEngine = enum(u8) { sherpa, apple_speech };
 pub const Model = enum(u8) { @"parakeet-v3", @"whisper-turbo" };
@@ -254,7 +254,7 @@ pub fn draw_general(
     ctx: *Context,
     cs: *ClientSettings,
 ) Error!void {
-    const start_labels = [_][]const u8{ "Launch folder", "Git root", "Home" };
+    const start_labels = [_][]const u8{ "Launch folder", "Git root" };
     const start_row = try SettingsRow.new("Start at")
         // src/gui/app_settings.odin:405
         .description("The working folder of a session opened on a folder: the launch " ++

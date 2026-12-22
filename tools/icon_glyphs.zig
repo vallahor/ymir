@@ -169,6 +169,11 @@ fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
         .{ .path = tri_pts },
     });
 
+    // 0xe90b minus: the horizontal stroke of `plus`.
+    const minus = try arena.dupe(Shape, &.{
+        .{ .path = try arena.dupe(Point, &.{ .{ .x = 5, .y = 12 }, .{ .x = 19, .y = 12 } }) },
+    });
+
     return arena.dupe(NewGlyph, &.{
         .{ .codepoint = 0xe902, .shapes = triangle },
         .{ .codepoint = 0xe903, .shapes = dot },
@@ -179,6 +184,7 @@ fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
         .{ .codepoint = 0xe908, .shapes = geist_square },
         .{ .codepoint = 0xe909, .shapes = geist_circle },
         .{ .codepoint = 0xe90a, .shapes = geist_triangle },
+        .{ .codepoint = 0xe90b, .shapes = minus },
     });
 }
 

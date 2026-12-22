@@ -3184,27 +3184,27 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     const toast = try box_of(ctx, "toast");
     try testing.expectEqual(380, toast.width);
     try testing.expectEqual(36, toast.height);
-    try testing.expectEqual(1400 - 16, toast.x + toast.width);
-    try testing.expectEqual(900 - 16, toast.y + toast.height);
+    try testing.expectEqual(1400 - 24, toast.x + toast.width);
+    try testing.expectEqual(900 - 24, toast.y + toast.height);
     try expect_right_pane_pixels(t.recorded());
 }
 
 fn expect_right_pane_pixels(record: []const u8) !void {
-    // The reference insets the 380 px card by 16 px on each side, then cuts off
+    // The reference insets the 380 px card content by 16 px on each side, then cuts off
     // the 20 px close control, two 12 px gaps and the measured 136 px action.
     // That leaves 168 px for the message. Levi stops distributing space within
     // 0.01 px of the target. Check those three coordinates, and no others, with
     // that tolerance: both records paint the same pixels at density 1.
-    const message_x = 1004 + 16;
+    const message_x = 996 + 16;
     const message_width = 380 - 2 * 16 - 20 - 2 * 12 - 136;
     const action_x = message_x + message_width + 12;
     const close_x = action_x + 136 + 12 + (20 - 16) / 2;
     var expected: []const u8 = @embedFile("../testdata/right_pane_pixels.txt");
     var actual = record;
     const coordinates = [_]struct { golden: []const u8, end: u8, pixel: f32 }{
-        .{ .golden = "168.00684x16 z=5", .end = 'x', .pixel = message_width },
-        .{ .golden = "1200.0068,858", .end = ',', .pixel = action_x },
-        .{ .golden = "1350.0068,858", .end = ',', .pixel = close_x },
+        .{ .golden = "168x16 z=5", .end = 'x', .pixel = message_width },
+        .{ .golden = "1192,850", .end = ',', .pixel = action_x },
+        .{ .golden = "1342,850", .end = ',', .pixel = close_x },
     };
     for (coordinates) |coordinate| {
         const prefix = std.mem.find(u8, expected, coordinate.golden) orelse unreachable;
@@ -3380,9 +3380,8 @@ test "view launcher: every row shares the same icon and label x with aligned sho
     const menu = try box_of(ctx, "view_menu");
     const frame = try titan.renderer.run_frame(ctx, &t, &app);
 
-    const labels = [_][]const u8{ "Diff", "Files", "Git", "Plan", "Terminal", "Image", "/btw" };
+    const labels = [_][]const u8{ "Diff", "Files", "Git", "Plan", "Terminal", "/btw" };
     var label_x: [labels.len]?f32 = @splat(null);
-    var label_color: [labels.len]?titan.command.Rgba = @splat(null);
     var shortcut_p: ?titan.metrics.Rect = null;
     var shortcut_t: ?titan.metrics.Rect = null;
     var icon_x: ?f32 = null;
@@ -3403,7 +3402,6 @@ test "view launcher: every row shares the same icon and label x with aligned sho
         for (labels, 0..) |want, i| {
             if (std.mem.eql(u8, text, want)) {
                 label_x[i] = cmd.box.x;
-                label_color[i] = cmd.kind.text.color;
             }
         }
         if (std.mem.eql(u8, text, "P")) shortcut_p = cmd.box;
@@ -3423,9 +3421,17 @@ test "view launcher: every row shares the same icon and label x with aligned sho
     try testing.expect(p_box.x > expected_x);
     try testing.expect(t_box.x > expected_x);
     try testing.expectApproxEqAbs(p_box.x + p_box.width, t_box.x + t_box.width, 1.0);
-    // Disabled Image row stays dimmed compared to enabled Diff row.
-    try testing.expect(!std.meta.eql(label_color[0].?, label_color[5].?));
-    try testing.expectEqual(ctx.options.theme.rgba(.faint), label_color[5].?);
+
+    // With each terminal slot in use, the Terminal row says why it is dimmed.
+    for (1..4) |number| try testing.expect(app.terminals.restore_tab(@intCast(number)) != null);
+    const limited = try titan.renderer.run_frame(ctx, &t, &app);
+    var limit_color: ?titan.command.Rgba = null;
+    for (limited.commands) |*cmd| {
+        if (cmd.kind != .text or cmd.z <= 0) continue;
+        const text = limited.bytes(cmd.kind.text.text);
+        if (std.mem.eql(u8, text, "Terminal (3 of 3 open)")) limit_color = cmd.kind.text.color;
+    }
+    try testing.expectEqual(ctx.options.theme.rgba(.faint), limit_color.?);
 }
 
 test "app right pane: refresh requests the open session diff once" {
@@ -3499,6 +3505,7 @@ fn expect_toast_record(
     close_tag: []const u8,
     page_tag: []const u8,
     message: []const u8,
+    margin: f32,
 ) !void {
     const theme = titan.themes.theme(.catppuccin_mocha);
     const ctx = try Context.create(gpa, .{ .theme = theme, .reduce_motion = true });
@@ -3511,7 +3518,12 @@ fn expect_toast_record(
     const page = try box_of(ctx, page_tag);
     const card = try box_of(ctx, "toast");
     const close = try box_of(ctx, close_tag);
-    const expected: titan.metrics.Rect = .{ .x = 1004, .y = 848, .width = 380, .height = 36 };
+    const expected: titan.metrics.Rect = .{
+        .x = 1400 - 380 - margin,
+        .y = 900 - 36 - margin,
+        .width = 380,
+        .height = 36,
+    };
     try testing.expectEqual(expected, card);
     try testing.expectApproxEqAbs(card.x + card.width - 36, close.x, 0.02);
     try testing.expectEqual(card.y, close.y);
@@ -3573,10 +3585,11 @@ test "app toasts: the card keeps text and the dismiss target inside both pixel s
         app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
         app.toasts.observe_disk(15 << 30);
         const note = "Only 15.0 GB left on the disk";
-        try expect_toast_record(.{ .app = &app }, density, "toast_x", "center_card", note);
+        try expect_toast_record(.{ .app = &app }, density, "toast_x", "center_card", note, 24);
         try testing.expectEqual(0, app.toasts.count);
         var gallery: titan.gallery.Gallery = .{};
-        try expect_toast_record(.{ .gallery = &gallery }, density, "toast_close", "save", "Saved");
+        const saved: ToastScreen = .{ .gallery = &gallery };
+        try expect_toast_record(saved, density, "toast_close", "save", "Saved", 16);
         try testing.expectEqualSlices(titan.gallery.Action, &.{.toast_close}, gallery.log());
     }
 }
@@ -3687,8 +3700,8 @@ test "app toasts: a live information notice has only a close button" {
     try testing.expect(ctx.find_tag("toast_button") == null);
     try testing.expect(ctx.find_tag("toast_x") != null);
     const toast = try box_of(ctx, "toast");
-    try testing.expectEqual(1400 - 16, toast.x + toast.width);
-    try testing.expectEqual(900 - 16, toast.y + toast.height);
+    try testing.expectEqual(1400 - 24, toast.x + toast.width);
+    try testing.expectEqual(900 - 24, toast.y + toast.height);
     for (regions, before) |tag, box| try testing.expectEqual(box, try box_of(ctx, tag));
     t.clock_ms += toasts_file.ERROR_MS;
     _ = try t.settle(ctx, &app);
@@ -3731,6 +3744,8 @@ test "app toasts: only a fresh live failure of the open session reaches Copy" {
     try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
     try testing.expectEqual(0, app.toasts.count);
     event.session = "s_beta";
+    // A toast is for an error that the open chat does not show.
+    app.chat_covered = true;
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(1, app.toasts.count);

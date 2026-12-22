@@ -537,18 +537,31 @@ pub const ProfilerView = struct {
         }
         const still = view.model.empty();
         const middle = view.scale.at(0.5);
+        const pixels = ctx.metrics.unit == .pixel;
         inline for (.{
-            .{ "Zoom -", "profiler_zoom_out" },
-            .{ "Zoom +", "profiler_zoom_in" },
-            .{ "Fit", "profiler_fit" },
-            .{ "Refresh", "profiler_refresh" },
+            .{ "Zoom -", "profiler_zoom_out", titan.command.Icon.minus, "Zoom out" },
+            .{ "Zoom +", "profiler_zoom_in", titan.command.Icon.plus, "Zoom in" },
+            .{ "Fit", "profiler_fit", null, "" },
+            .{ "Refresh", "profiler_refresh", null, "" },
         }, 0..) |button, i| {
-            if (try titan.Button.wide(ctx, @src(), button[0], .{
-                .key = .{ .number = i },
-                .tag = button[1],
-                .variant = .subtle,
-                .disabled = i < 3 and still,
-            })) {
+            const icon: ?titan.command.Icon = button[2];
+            const pressed = if (pixels and icon != null)
+                try titan.IconButton.button(ctx, @src(), icon.?, .{
+                    .key = .{ .number = i },
+                    .shape = .fixed,
+                    .side = titan.IconButton.side_of(&ctx.metrics, .medium),
+                    .tag = button[1],
+                    .tooltip_text = button[3],
+                    .disabled = still,
+                })
+            else
+                try titan.Button.wide(ctx, @src(), button[0], .{
+                    .key = .{ .number = i },
+                    .tag = button[1],
+                    .variant = .subtle,
+                    .disabled = i < 3 and still,
+                });
+            if (pressed) {
                 switch (i) {
                     0 => view.zoom(middle, 1 / BUTTON_ZOOM),
                     1 => view.zoom(middle, BUTTON_ZOOM),

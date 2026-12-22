@@ -18,12 +18,6 @@ wait "Delete pasted texts?"
 key escape
 wait-gone "Delete pasted texts?"
 expect "=3 KB"
-click "=Delete"
-wait "Delete pasted texts?"
-click "=Delete" #2
-wait-gone "=3 KB"
-click "=Show"
-quit
 # The question keeps the keys: "/" does not reach the settings search behind it.
 click "=Delete"
 wait "Delete pasted texts?"
@@ -40,4 +34,12 @@ key cmd+,
 settle
 key cmd+,
 settle
+click "=Storage"
+wait "Pasted texts"
 expect-not "Delete pasted texts?"
+click "=Delete"
+wait "Delete pasted texts?"
+click "=Delete" #2
+wait-gone "=3 KB"
+click "=Show"
+quit

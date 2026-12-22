@@ -131,6 +131,7 @@ test "gui font: every action icon has ink and every file layer has an atlas entr
         .{ .icon = .square, .cp = 0xe908 },
         .{ .icon = .circle, .cp = 0xe909 },
         .{ .icon = .triangle, .cp = 0xe90a },
+        .{ .icon = .minus, .cp = 0xe90b },
     };
     for (hierarchy) |item| {
         try std.testing.expectEqual(item.cp, map.codepoint(item.icon));
