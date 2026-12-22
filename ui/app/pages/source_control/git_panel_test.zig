@@ -445,7 +445,8 @@ test "git_panel: Worktrees tab lists entries, badges, open, merge, and dirty for
     try testing.expect(h.panel.take_worktrees_refresh());
 
     try h.draw();
-    try testing.expect(h.shows("Worktrees 3"));
+    try testing.expect(h.shows("Worktrees"));
+    try testing.expect(h.shows("role=small color=muted \"3\""));
     try testing.expect(h.shows("feat/clean"));
     try testing.expect(h.shows("↑2 ↓1"));
     try testing.expect(h.shows("feat/dirty"));

@@ -1165,7 +1165,8 @@ pub const Panel = struct {
             .discard_file, .discard_all => Strings.discard,
         };
 
-        try kit.CutLabel.show(ctx, @src(), msg, .{ .tag = "git_confirm_msg", .role = .small });
+        // The whole warning stays readable: it wraps, it is not cut.
+        _ = try titan.label(ctx, @src(), msg, .{ .tag = "git_confirm_msg", .role = .small });
 
         if (try titan.Button.draw(ctx, @src(), Strings.cancel, .{
             .tag = "git_confirm_no",

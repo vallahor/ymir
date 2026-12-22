@@ -46,6 +46,9 @@ const TILES_WIDTH = 760;
 const TILES_CELLS = 90;
 const SIDE_WIDTH = 1040;
 const SIDE_CELLS = 110;
+/// The height of the title, the toolbar, the totals, the tabs and the gaps around the parts.
+const FRAME_HEIGHT = 216;
+const FRAME_LINES = 14;
 const FAILED_BYTES_MAX = 160;
 const WHEEL_ZOOM = 1.25;
 const BUTTON_ZOOM = 0.5;
@@ -492,7 +495,10 @@ pub const ProfilerView = struct {
         try view.draw_timeline(ctx, sizes);
         try view.draw_plot(ctx, sizes);
         try view.draw_tabs(ctx);
-        const high = @min(sizes.bottom, size.height * 0.28);
+        // A low window shortens the table first, down to its head and three rows.
+        const above = ctx.metrics.px(FRAME_HEIGHT, FRAME_LINES) + sizes.strip + sizes.ruler +
+            2 * sizes.lane + sizes.plot;
+        const high = @max(4 * sizes.row, @min(sizes.bottom, size.height * 0.28, size.height - above));
         const bottom = try elements.open(ctx).begin_and_close(ctx, if (narrow)
             div().at(@src()).flex_col().w(.grow).gap(.sm)
         else

@@ -72,6 +72,12 @@ const Screen = struct {
         _ = try s.renderer.settle(s.ctx, &s.app);
     }
 
+    fn resize(s: *Screen, height: f32) !void {
+        s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = height }, 1);
+        try s.renderer.push(.{ .resize = .{ .width = 1400, .height = height } });
+        try s.draw();
+    }
+
     fn answer(s: *Screen) !bool {
         var work: gh.Work = undefined;
         if (!s.app.pulls.take(&work)) return false;
@@ -104,6 +110,11 @@ const Screen = struct {
     }
 
     fn authenticate(s: *Screen) !void {
+        try s.sign_in();
+        try testing.expect(try s.answer());
+    }
+
+    fn sign_in(s: *Screen) !void {
         const credential = "fixture_only_never_secret";
         try s.click("pr_settings");
         try s.click("github_token");
@@ -114,7 +125,6 @@ const Screen = struct {
         try testing.expect(try s.answer());
         try testing.expect(s.shows("Signed in as fixture-user"));
         try s.press(.escape, .{});
-        try testing.expect(try s.answer());
     }
 };
 
@@ -180,7 +190,10 @@ test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbere
     defer s.deinit();
     try s.open_pulls();
     try testing.expect(try s.answer());
-    try s.authenticate();
+    try s.sign_in();
+    try s.resize(170);
+    try testing.expect(try s.answer());
+    try testing.expect(s.shows("Add login"));
     try testing.expect(!s.shows("Bump deps"));
     try s.press(.tab, .{ .shift = true });
     try testing.expect(s.shows("Bump deps"));
@@ -204,18 +217,14 @@ test "Pull requests: shrinking keeps the list end; reverse Tabs reveal the first
     var s: Screen = undefined;
     try s.init(true);
     defer s.deinit();
-    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
-    try s.renderer.push(.{ .resize = .{ .width = 1400, .height = 900 } });
-    try s.draw();
+    try s.resize(900);
     try s.open_pulls();
     try testing.expect(try s.answer());
     try s.authenticate();
     try testing.expect(s.shows("Add login"));
     try testing.expect(s.shows("Bump deps"));
 
-    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 290 }, 1);
-    try s.renderer.push(.{ .resize = .{ .width = 1400, .height = 290 } });
-    try s.draw();
+    try s.resize(170);
     try testing.expect(s.shows("Bump deps"));
     try testing.expect(!s.shows("Add login"));
     for (0..5) |_| try s.press(.tab, .{ .shift = true });

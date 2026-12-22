@@ -172,11 +172,16 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List) Error!Action {
     const body = try tree.begin_free(ctx, div().with_id(pane).flex_col().w(.grow).h(.grow)
         .overflow_hidden());
     defer body.end(ctx);
-    const height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
+    const pane_box = ctx.box_of(pane);
+    const height = if (pane_box) |box| box.height else ctx.metrics.size.height;
     const last_height = try ctx.state(f32, pane, 0, -1);
     if (last_height.* != height) {
         last_height.* = height;
         ctx.refresh(@src());
+    }
+    for (ctx.frame_events()) |event| {
+        // The pane has its new size only after this frame's layout.
+        if (event.data == .resize) ctx.refresh(@src());
     }
     const gap = ctx.metrics.gap(.menu_row_gap);
     const row_height = ctx.metrics.control_height(.medium);
@@ -187,7 +192,7 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List) Error!Action {
         @backingInt(state.filters.who);
     const list_src = @src();
     const row_src = @src();
-    const list = try ctx.make_id(list_src, .{ .number = key });
+    const list = titan.id.make(pane, list_src, .{ .number = key });
     var reveal: ?u32 = null;
     var activate: ?gh.Number = null;
     // A row out of view keeps its Tab stop, with the id that it has when it draws.
@@ -208,7 +213,8 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List) Error!Action {
         .reveal = if (keep_end) @intCast(rows.len - 1) else reveal,
         .key = .{ .number = key },
     });
-    previous.* = .{ .shown = shown, .at_end = window.end == rows.len };
+    // The first frame has no pane size yet: its window says nothing about the end.
+    previous.* = .{ .shown = shown, .at_end = pane_box != null and window.end == rows.len };
     defer titan.scroll.scroll_list_end(ctx);
     for (window.first..window.end) |at| {
         const row = rows.get(at);
