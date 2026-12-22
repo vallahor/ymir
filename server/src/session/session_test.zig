@@ -1185,6 +1185,156 @@ test "session: a writer makes the snapshot indexes on an old file; a cut keeps s
     try testing.expect(std.mem.endsWith(u8, result.snapshot, "\"history_cursor\":\"7\"}"));
 }
 
+/// Adds `count` items of `kind` before the last 200 messages of the history, each with `data`
+/// and a pad of `pad_bytes` in it.
+fn add_items(
+    writer: *session.Writer,
+    kind: protocol.ItemKind,
+    count: u32,
+    data: []const u8,
+    pad_bytes: u32,
+) !void {
+    var insert = try writer.db.prepare("WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 " ++
+        "FROM k WHERE i < ?1) INSERT INTO item (id, seq, kind, data) SELECT ?2 || i, 0, ?2, " ++
+        "json_object('id', ?2 || i, 'data', json_set(?3, '$.pad', hex(zeroblob(?4 / 2)))) FROM k");
+    defer insert.finalize();
+    try insert.bind_int(1, count);
+    try insert.bind_text(2, @tagName(kind));
+    try insert.bind_text(3, data);
+    try insert.bind_int(4, pad_bytes);
+    try testing.expect(!try insert.step());
+}
+
+/// A file with a history that a snapshot cuts: 201 items after the one that loads `alpha`.
+fn cut_history(writer: *session.Writer) !void {
+    try append_kind(writer, "m_0", .user_message,
+        \\{"text":"<skill name=\"alpha\">body</skill>"}
+    );
+    for (0..201) |index| {
+        var id_buffer: [16]u8 = undefined;
+        const id = try std.mem.print(&id_buffer, "it_{d}", .{index + 1});
+        try append_kind(writer, id, .agent_message, "{}");
+    }
+}
+
+const SkillBaseline = enum { known, absent };
+
+/// Opens the history on a connection that fails when a statement reads a text of more than
+/// `text_bytes_max`: the open must succeed, with or without the skill of `cut_history`.
+fn expect_open(path: [:0]const u8, text_bytes_max: u31, skills: SkillBaseline) !void {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, path, .read_only, &refusal);
+    defer db.close();
+    db.limit_value_bytes(text_bytes_max);
+    var result = try session.read_subscribe_on(
+        testing.allocator,
+        db,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1" },
+    );
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.none, result.failure);
+    try testing.expect(std.mem.find(u8, result.snapshot, "\"id\":\"it_201\"") != null);
+    try testing.expect(std.mem.find(u8, result.snapshot, "\"history_cursor\":") != null);
+    const mark = std.mem.find(u8, result.snapshot, "\"x-ymir/skills\":[{\"name\":\"alpha\"");
+    try testing.expectEqual(skills == .known, mark != null);
+}
+
+const LONG_TEXT_BYTES = 100_000;
+const TEXT_READ_MAX = 60_000;
+const LONG_TEXTS = 50;
+
+test "session: the open of a long file with no skill index reads no long user message" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try cut_history(&writer);
+    try add_items(&writer, .user_message, LONG_TEXTS, "{\"text\":\"long\"}", LONG_TEXT_BYTES);
+    try expect_open(path, TEXT_READ_MAX, .known);
+    try writer.db.exec("DROP INDEX IF EXISTS item_skill_message");
+    try expect_open(path, TEXT_READ_MAX, .absent);
+}
+
+test "session: the open reads no long skill message or custom item over the read limit" {
+    const Kind = protocol.ItemKind;
+    for ([_]Kind{ .user_message, .@"x-ymir/custom" }) |kind| {
+        var dir = try TestDir.init();
+        defer dir.deinit();
+        const path = try dir.db("s_1");
+        defer testing.allocator.free(path);
+        var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+        defer writer.close();
+        try cut_history(&writer);
+        try expect_open(path, TEXT_READ_MAX, .known);
+        const data = if (kind == .user_message)
+            "{\"text\":\"<skill name=\\\"beta\\\">\"}"
+        else
+            "{\"custom_type\":\"ymir-skill\",\"details\":{\"name\":\"beta\"}}";
+        try add_items(&writer, kind, LONG_TEXTS, data, LONG_TEXT_BYTES);
+        try expect_open(path, TEXT_READ_MAX, .absent);
+    }
+}
+
+test "session: the skill baseline is absent over the item limit of a source" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try cut_history(&writer);
+    try writer.db.exec("DROP INDEX IF EXISTS item_skill_message");
+    try add_items(&writer, .user_message, 255, "{\"text\":\"short\"}", 0);
+    try add_items(&writer, .@"x-ymir/custom", 256, "{\"custom_type\":\"note\"}", 0);
+    try expect_open(path, TEXT_READ_MAX, .known);
+    try writer.db.exec("INSERT INTO item (id, seq, kind, data) " ++
+        "VALUES ('one', 0, 'user_message', '{}')");
+    try expect_open(path, TEXT_READ_MAX, .absent);
+    try writer.db.exec("UPDATE item SET kind = 'x-ymir/custom' WHERE id = 'one'");
+    try expect_open(path, TEXT_READ_MAX, .absent);
+}
+
+test "session: an index of another build under the skill index name does not fail the open" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try cut_history(&writer);
+    try writer.db.exec("DROP INDEX IF EXISTS item_skill_message; " ++
+        "CREATE INDEX item_skill_message ON item (seq) WHERE kind = 'user_message' " ++
+        "AND instr(data, '<skill name=') > 0");
+    try expect_open(path, TEXT_READ_MAX, .known);
+    try writer.db.exec("DROP INDEX item_kind_seq");
+    try expect_open(path, TEXT_READ_MAX, .absent);
+}
+
+test "session: a writer makes the skill index only in a file of few items and few bytes" {
+    const Size = enum { short, many_items, many_bytes };
+    for (std.enums.values(Size)) |size| {
+        var dir = try TestDir.init();
+        defer dir.deinit();
+        const path = try dir.db("s_1");
+        defer testing.allocator.free(path);
+        {
+            var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+            defer writer.close();
+            try writer.db.exec("DROP INDEX IF EXISTS item_skill_message");
+            switch (size) {
+                .short => try add_items(&writer, .agent_message, 1000, "{}", 5000),
+                .many_items => try add_items(&writer, .agent_message, 1001, "{}", 0),
+                .many_bytes => try add_items(&writer, .user_message, 50, "{}", LONG_TEXT_BYTES),
+            }
+        }
+        var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+        defer writer.close();
+        try testing.expectEqual(size == .short, try has_object(&writer, "item_skill_message"));
+    }
+}
+
 /// The seq and `data` of each `subagent.updated` or `worker.updated` row, oldest first.
 fn subagent_rows(gpa: std.mem.Allocator, db: session.Db) ![]const []const u8 {
     var statement = try db.prepare("SELECT seq, json_extract(data, '$.data.state') FROM event " ++

@@ -609,7 +609,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | Name | Where | Meaning |
 |---|---|---|
 | `x-ymir/exit` | `status.updated` data | how a runner that ended by itself exited: `{code, signal}` or `{}` |
-| `x-ymir/skills` | snapshot | the skill state before the first item of a cut snapshot: `name`, `off`, `drop` |
+| `x-ymir/skills` | snapshot | the skill state before the first item of a cut snapshot: `name`, `off`, `drop`; also absent when more than 256 items or 4 MB of text can hold that state |
 | `x-ymir/work_dir` | the session's `setting` table, not in `session/read` | the session's working folder |
 | `x-ymir/project_root` | the session's `setting` table, not in `session/read` | the session's project root |
 | `x-ymir/usable` | `session/read` `x-ymir/state` model | `false`: the agent cannot run the model that it is set to run (no key, or no such provider). Before the agent runs a model, `session/read` shows the model that it is set to run; a claude-code session with none shows `claude-code/default` |
