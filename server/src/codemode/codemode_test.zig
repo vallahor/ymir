@@ -14936,6 +14936,26 @@ test "codemode lazy collections: a join, a function and an unused map read compl
         \\end}:agg({"path", "class"}, {places="count"}, "path")
         \\return {n=list:count(), list=list:select{"path", "places"}}
         ,
+        \\local by_path = right:where{kind="fn"}:group_by("path")
+        \\local list = refs:where{enclosing={ne=""}}:extend{class=function(r)
+        \\  local f = (by_path[r.path] or {}):where(function(d) return d.line <= r.line end)
+        \\    :max_by("line")
+        \\  return f and f.name
+        \\end}:agg({"path"}, {places="count"}, "path")
+        \\return {n=list:count(), list=list}
+        ,
+        \\local by_path = right:where{kind="fn"}:group_by("path")
+        \\local list = refs:where{enclosing={ne=""}}:extend{class=function(r)
+        \\  local f = (by_path[r.path] or {}):where(function(d) return d.line <= r.line end)
+        \\    :max_by("line")
+        \\  return f and f.name
+        \\end}:agg({"path", "enclosing"}, {places="count"}, "-places")
+        \\return {n=list:count(), list=list:map(function(r) return r.path .. "," .. r.places end)}
+        ,
+        \\local list = refs:extend{class=function(r) return right:count() end}
+        \\  :agg({"path"}, {places="count"}, "path")
+        \\return {n=list:count(), list=list}
+        ,
     };
     var wrong: u32 = 0;
     for ([_][]const u8{ "defs", "imports" }) |right| {
