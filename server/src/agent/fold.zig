@@ -827,13 +827,10 @@ pub fn codemode_digest(
                 if (!has(errors.items, failure)) try errors.append(arena, failure);
             pending.clearRetainingCapacity();
             const count = result.script_calls;
-            if (count >= CODEMODE_MIN_CALLS) try scripts.append(
-                arena,
-                .{ .calls = count, .code = try script_cut(
-                    arena,
-                    code_of(arena, block.tool_call.args_json),
-                ) },
-            );
+            if (count < CODEMODE_MIN_CALLS) continue;
+            const code = code_of(arena, block.tool_call.args_json);
+            if (walks_list(code)) continue;
+            try scripts.append(arena, .{ .calls = count, .code = try script_cut(arena, code) });
         }
     }
     // The most calls first; equal ones in span order (insertion sort is stable).
@@ -842,6 +839,7 @@ pub fn codemode_digest(
     errors.shrinkRetainingCapacity(@min(errors.items.len, CODEMODE_ERRORS));
     for (prev.scripts) |script| {
         if (scripts.items.len >= CODEMODE_SCRIPTS or script.code.len == 0) continue;
+        if (walks_list(script.code)) continue;
         const dup = for (scripts.items) |kept| {
             if (std.mem.eql(u8, kept.code, script.code)) break true;
         } else false;
@@ -1415,6 +1413,14 @@ fn harness_error(arena: Allocator, result: types.ToolResult) Allocator.Error![]c
     return "";
 }
 
+/// Whether `code` walks a list or a table with a loop. The digest leaves such a script out: the
+/// agent after the fold copies the form of these scripts, and the form to copy is `xs:map(fn)`.
+fn walks_list(code: []const u8) bool {
+    for ([_][]const u8{ " in ipairs", " in pairs", " in next," }) |iterator| {
+        if (std.mem.find(u8, code, iterator) != null) return true;
+    }
+    return false;
+}
 /// `code` without empty lines, cut to CODEMODE_SCRIPT_MAX bytes on whole lines, with a CUT_MARK
 /// line when cut. A first line over the cap is cut itself.
 fn script_cut(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
@@ -1808,6 +1814,20 @@ test "fold note puts the anchor first and appends sections in reference order" {
             memory.allocator(),
             "\nDone.\nskill x was loaded; reload it with skill{load=\"x\"} if needed\n\nNext. \n",
         ),
+    );
+}
+
+test "fold digest leaves out a script that loops over a list, new or from the last note" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var span: Span = .{ .arena = arena };
+    try span.add("loop", "for _, f in ipairs(fs) do run{cmd=f} end", 40, false, "ok");
+    try span.add("map", "fs:map(function(f) return run{cmd=f} end)", 5, false, "ok");
+    const old = [_]Script{.{ .calls = 30, .code = "for k, v in pairs(t) do g(v) end" }};
+    try testing.expectEqualStrings(
+        CODEMODE_HEAD ++ "\n- 5 calls:\n  fs:map(function(f) return run{cmd=f} end)",
+        try codemode_digest(arena, span.messages.items, .{ .scripts = &old }),
     );
 }
 

@@ -17498,4 +17498,15 @@ test "codemode collections: a callback reads the derived columns; a missing path
     , o);
     errdefer std.debug.print("missing: {s}\n", .{r.result.text});
     try expect_has(r.result.text, "note: path not found: src/nope");
+    // A group result has `.rows` for a lazy source (the fake gives its two rows) and for a list.
+    try r.go(
+        \\local xs = symbols{path="src"}
+        \\local lazy = xs:agg("kind", {n="count"}).rows
+        \\local list = xs:map(function(r) return {kind=r.kind} end)
+        \\local again = list:agg("kind", {n="count"}).rows
+        \\local own = {1, 2}
+        \\return #lazy .. " " .. again[1].n .. " " .. (own.rows == nil and "nil" or "set")
+    , o);
+    errdefer std.debug.print("list rows: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "2 2 nil");
 }

@@ -2821,7 +2821,12 @@ fn adapt_result(ev: *Eval, decoded: Value, mode: AdaptMode) LuaFailure!Value {
     switch (mode) {
         .raw_source => return decoded,
         .rows_list, .agg_rows => {
-            if (rows_of(ev, decoded)) |rt| return value.table_value(rt);
+            if (rows_of(ev, decoded)) |rt| {
+                // Rows of a decoded result are a list as those of a helper are.
+                const tag = &ev.o.tables.items(.meta)[@backingInt(rt)];
+                if (tag.* == .none) tag.* = .array;
+                return value.table_value(rt);
+            }
             return value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array));
         },
         .pluck => |col| {
