@@ -17346,7 +17346,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
     const index = try host.scheduler.start(try row.clone(gpa));
     const script = try arena.print("done{{status='{t}',summary='Verdict: hold'," ++
         "checks={{{{cmd='inspect',exit=0}}}},issues={{'gap'}},not_checked={{'remote'}}}}{s}", .{
-        status, if (case == .later_call) "; text(grep{path='.'})" else "",
+        status, if (case == .later_call) "; text(grep{pattern='x',path='.'})" else "",
     });
     const finding = "New finding: the other branch differs. Which revision should I use?";
     const call: fake.Script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" };

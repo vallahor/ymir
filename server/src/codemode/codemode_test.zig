@@ -14196,7 +14196,8 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         ) != null,
     );
     // Programmatic Lua `row.body` is still populated past the 40-body display `.text` cap.
-    try r.go("local s = symbols{path='src', body=true}:offset(12); return s:count(function(d) return type(d.body) == 'string' and #d.body > 0 end)", o);
+    try r.go("local s = symbols{path='src', body=true}:offset(12); " ++
+        "return s:count(function(d) return type(d.body) == 'string' and #d.body > 0 end)", o);
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("45", std.mem.trim(u8, r.result.text, " \t\r\n"));
 
@@ -14292,10 +14293,10 @@ test "codemode symbols: qid is refused and Lua-level imports -> calls routing" {
     // 2. Flagship Lua recipe: imports -> calls over the files of the imports, grouped by callee.
     try r.go(
         \\local imp = symbols{kind="imports", path="src"}:where{target="core"}
-        \\local top = symbols{kind="calls", path=imp:pluck("path")}:agg("callee", {count="count"}, "-count"):take(20)
+        \\local calls = symbols{kind="calls", path=imp:pluck("path")}
+        \\local top = calls:agg("callee", {count="count"}, "-count"):take(20)
         \\return top.rows[1].callee
     , o);
-    errdefer std.debug.print("imports recipe err: {s}\n{s}\n", .{ r.result.text, coord.last_args() });
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("core.run", r.result.text);
     try testing.expect(std.mem.find(u8, coord.last_args(), "src/a.zig") != null);

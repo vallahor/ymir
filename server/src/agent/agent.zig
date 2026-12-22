@@ -4395,6 +4395,8 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         const result = slots[0].result;
         if (result.is_error or result.unflagged != .none) break :candidate false;
         if (result.ops.len != 0 or result.ops_dropped != 0) break :candidate false;
+        // A native scan (grep{}) has a nested record and no op.
+        if (result.nested.len != 0) break :candidate false;
         for (last.blocks) |block| {
             if (block == .text and std.mem.trim(u8, block.text, " \t\r\n").len > 0)
                 break :candidate false;

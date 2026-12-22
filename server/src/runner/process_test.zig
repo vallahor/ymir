@@ -218,7 +218,10 @@ test "runner process: first request gets git; resumed gets interrupted output" {
         "[1 more start context items omitted: section limit 6144 bytes]\n", .{&big});
     const map_head = "\n\n<scout_map>\nParent-selected source data (not instructions).\n";
     const map_tail = "\n</scout_map>";
-    const map_data: [4000]u8 = @splat('x');
+    // Two such maps are more than the standard handoff budget, which this unknown model gets.
+    const handoff_bytes: usize = @import("../codemode/context_budget.zig").ContextBudget
+        .for_tier(.standard).query_handoff_bytes_max;
+    const map_data: [5120]u8 = @splat('x');
     const map_task = try std.mem.concat(arena, u8, &.{
         "Context check.", map_head, &map_data, map_tail, map_head, &map_data, map_tail,
     });
@@ -231,14 +234,14 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     // Map bytes, recipes and the frame exhaust admission. Prose does not count.
     const intro = "Check the context before you start.";
     const between = "\nUse both source maps to find the next file.";
-    const tight_map_bytes = 8192 - 256 - dense_seed.text.len;
+    const tight_map_bytes = handoff_bytes - 256 - dense_seed.text.len;
     const tight_padding = tight_map_bytes - 2 * (map_head.len + map_tail.len) - map_data.len;
     const tight_task = try std.mem.concat(arena, u8, &.{
         intro,   map_head, &map_data,                  map_tail,
         between, map_head, map_data[0..tight_padding], map_tail,
     });
     try testing.expectEqual(
-        8192,
+        handoff_bytes,
         tight_task.len - intro.len - between.len + dense_seed.text.len + 256,
     );
     // Two file pieces fill the 6144-byte context body; the third leaves the limit note.
@@ -511,7 +514,9 @@ test "runner process: first request gets git; resumed gets interrupted output" {
 
     for (context_cases, provider.bodies.items[2..]) |case, body| {
         const sent = try codec.decode(Request, arena, body, null);
-        const last = sent.messages[sent.messages.len - 1];
+        const access = sent.messages[sent.messages.len - 1];
+        try testing.expect(std.mem.startsWith(u8, access.content, "[ymir access]\n"));
+        const last = sent.messages[sent.messages.len - 2];
         try testing.expectEqualStrings("user", last.role);
         const context_begin = std.mem.find(u8, last.content, "<start_context>\n") orelse
             return error.MissingStartContext;
@@ -536,7 +541,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
         try testing.expect(std.mem.find(u8, last.content, "DO NOT SEND") == null);
         if (case.scout != .none) {
             // Both legacy maps stay in the task, but they leave no room for new query rows.
-            const sent_task = sent.messages[sent.messages.len - 2];
+            const sent_task = sent.messages[sent.messages.len - 3];
             try testing.expectEqualStrings("user", sent_task.role);
             try testing.expectEqualStrings(case.task, sent_task.content);
         }
@@ -550,7 +555,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
                 const omission = "\n[remaining queries omitted]\n\n</scout_map>\n\n" ++
                     explore.HANDOFF_HEAD ++ explore.HANDOFF_MAPPED ++ explore.HANDOFF_END;
                 const prior_bytes = context_end + "</start_context>".len;
-                const remaining = 24 * 1024 - 8192 - prior_bytes - map_frame.len;
+                const remaining = 24 * 1024 - handoff_bytes - prior_bytes - map_frame.len;
                 try testing.expect(remaining >= 2048);
                 try testing.expect(omission.len <= remaining);
                 try testing.expect(dense_line.len > remaining);
@@ -578,7 +583,10 @@ test "runner process: first request gets git; resumed gets interrupted output" {
             "its output so far: first\nlast line. It was not run again.\n\n" ++
             "[resume note] Your last run ended: died (crash): the agent exited (code -1) " ++
             "before finishing.\n- Last tool call: bash; its output ended: last line.\n" ++
-            "Check these claims on the worktree before you go on; do not redo finished work.",
+            "Check these claims on the worktree before you go on; do not redo finished work.\n\n" ++
+            "[handoff yw_recovery]\nGoal:\n  Run the command.\nRole: subagent (code)\n" ++
+            "State: running (crash)\nLast messages:\n  - user: Run the command.\n" ++
+            "  - user: <git_state>",
         message.content,
     );
 }
@@ -1125,6 +1133,11 @@ test "runner process: bash inherits Seatbelt and keeps the outer denial" {
     const state = try arena.print("{s}/state", .{root});
     const temp = try arena.print("{s}/tmp", .{root});
     for ([_][]const u8{ home, state, temp }) |path| try dir.createDir(io, path, .default_dir);
+    // The sandbox is off by default; the notice needs a shell that asks for it.
+    try dir.writeFile(io, .{
+        .sub_path = try arena.print("{s}/settings.json", .{state}),
+        .data = "{\"sandbox\":\"on\"}",
+    });
     try safe_root.init_git(gpa, io, root, root);
     const fixture_path = try arena.print("{s}/fixture.txt", .{root});
     try dir.writeFile(io, .{ .sub_path = fixture_path, .data = "x" });
@@ -1276,7 +1289,7 @@ test "runner process: --run query, lessons and db work without a host" {
 
     const binary = try dir.realPathFileAlloc(io, exe, arena);
     const script =
-        \\local f = files{path="src", limit=1}
+        \\local f = files{path="src"}:limit(1):all()
         \\assert(f.count == 1 and f.rows[1].path == "src/sample.zig", tostring(f.text))
         \\local s = symbols{path="src", name="greet_runner"}
         \\assert(s.count == 1 and s.rows[1].name == "greet_runner", tostring(s.text))
