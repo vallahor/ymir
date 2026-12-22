@@ -1035,7 +1035,7 @@ test "components: IconButton.fixed takes its side; row has no fill at rest and l
     try std.testing.expectApproxEqAbs(@as(f32, 20), tool.width, 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 20), tool.height, 0.01);
     try expect(!has(&t, "tag=copy"));
-    try expect(has(&t, "color=faint \"⧉\" icon=copy"));
+    try expect(has(&t, "color=faint_text \"⧉\" icon=copy"));
     try t.push(.{ .motion = .{ .position = try Testing.center_of(ctx, "copy") } });
     _ = try t.settle(ctx, root);
     try expect(has(&t, "color=hover radius=chip tag=copy"));
@@ -1072,7 +1072,7 @@ test "components: Picker shows its label and a faint chevron and fires on click"
     _ = try t.settle(ctx, root);
     try expect(has(&t, "role=small"));
     try expect(has(&t, "\"main\""));
-    try expect(has(&t, "color=faint \"▾\" icon=chevron_down"));
+    try expect(has(&t, "color=faint_text \"▾\" icon=chevron_down"));
     const box = ctx.box_of(ctx.find_tag("base").?).?;
     try std.testing.expectApproxEqAbs(@as(f32, 22), box.height, 0.01);
     try t.click_tag(ctx, "base");

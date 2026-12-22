@@ -40,7 +40,7 @@ pub fn marker_begin(
     text: []const u8,
     options: MarkerOptions,
 ) context.Error!Id {
-    const color = if (options.disabled) .faint else badge.tone_color(options.tone);
+    const color = if (options.disabled) .faint else badge.tone_ink(options.tone);
     const id = try element.box_begin(ctx, src, .{
         .key = options.key,
         .tag = options.tag,

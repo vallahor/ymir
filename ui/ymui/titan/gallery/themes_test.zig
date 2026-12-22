@@ -7,6 +7,7 @@ const themes = @import("ymui").themes;
 const command = @import("ymui").command;
 const context = @import("ymui").context;
 const renderer = @import("ymui").renderer;
+const style = @import("ymui").style;
 const text_input = TextField;
 const Testing = @import("ymui").testing.Testing;
 
@@ -77,6 +78,60 @@ test "themes: each theme has a danger_text of muted with danger, apart from dang
             },
         }
     }
+}
+
+// User decision 12-22 (docs/lessons/decisions/targino-readable-ink-option-a.md).
+test "themes: only Targino names its accent roles; the others repeat accent, strong and focus" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        errdefer std.debug.print("theme {t}\n", .{id});
+        const theme = themes.theme(id);
+        if (id == .targino) {
+            try testing.expectEqual(try parse_hex("#c07585"), theme.rgba(.accent_text));
+            try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
+            try testing.expectEqual(try parse_hex("#7d4351"), theme.rgba(.accent_active));
+            try testing.expect(!std.meta.eql(theme.rgba(.focus), theme.rgba(.accent_active)));
+        } else {
+            try testing.expectEqual(theme.rgba(.accent), theme.rgba(.accent_text));
+            try testing.expectEqual(theme.rgba(.strong), theme.rgba(.accent_ink));
+            try testing.expectEqual(theme.rgba(.focus), theme.rgba(.accent_active));
+        }
+    }
+}
+
+test "themes: each enabled style state of Targino has readable ink on its composited fill" {
+    const theme = themes.theme(.targino);
+    const states = [_]style.States{
+        .{},
+        .{ .hover = true },
+        .{ .hover = true, .active = true },
+        .{ .focus = true },
+        .{ .on = true },
+        .{ .invalid = true },
+    };
+    for (std.enums.values(style.StyleId)) |id| {
+            if (style.paints_knob(id)) continue;
+        for (states) |state| {
+            const look = theme.style_of(id).resolve(state);
+            if (look.text == .none) continue;
+            // Below the minimum before the accent roles too: the danger tints of the reference
+            // (4.1 under the pointer or on, 3.3 pressed) and a pressed segment (4.3).
+            if (id == .danger and (state.hover or state.on)) continue;
+            if (id == .segment and state.active) continue;
+            for ([_]ColorToken{ .background, .surface, .raised }) |canvas| {
+                errdefer std.debug.print("{t} {any} on {t}\n", .{ id, state, canvas });
+                const below = theme.rgba(canvas);
+                const fill = if (look.fill == .none)
+                    below
+                else
+                    composite(theme.rgba(look.fill), look.fill_opacity, below);
+                try testing.expect(contrast(theme.rgba(look.text), fill) >= TEXT_CONTRAST_MIN);
+            }
+        }
+    }
+}
+
+fn composite(over: Rgba, opacity: u8, below: Rgba) Rgba {
+    return themes.mix(below, over, @intCast(@as(u32, opacity) * 100 / 255));
 }
 
 test "themes: each preset has a tool ink distinct from muted" {

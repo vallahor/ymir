@@ -24,6 +24,10 @@ pub fn tone_color(tone: Tone) ColorToken {
         .danger => .danger,
     };
 }
+/// The color of text in a tone: the accent fill is too dark for text in some themes.
+pub fn tone_ink(tone: Tone) ColorToken {
+    return if (tone == .accent) .accent_text else tone_color(tone);
+}
 
 /// The chip look. A frame takes a whole cell on each side in a terminal: there the raised fill
 /// alone marks the chip, so it stays one line high.
