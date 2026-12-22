@@ -16493,7 +16493,14 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
     const pat = if (pattern_val.kind == .string) value.as_str(&ev.o, pattern_val) else "";
     var implicit_fallback = false;
     if (!saw_regex and !saw_literal and pat.len > 0) {
-        if (!try unified_grep.is_valid_regex(ev.arena, pat, false)) {
+        const valid = unified_grep.is_valid_regex(ev.arena, pat, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PatternTooLarge => return eval.throw_at_caller(
+                ev,
+                try unified_grep.format_error(ev.arena, err, ""),
+            ),
+        };
+        if (!valid) {
             implicit_fallback = true;
         }
     }
