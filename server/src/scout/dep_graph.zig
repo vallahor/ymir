@@ -776,32 +776,31 @@ fn discover_roots(
     }
     return .{ .files = files.items, .truncated = truncated };
 }
+/// The files of `glob_pat` below `path_spec`, as one glob over whole paths.
 fn combine_path_and_glob(
     arena: Allocator,
     path_spec: []const u8,
     glob_pat: []const u8,
     has_explicit_files: bool,
 ) Allocator.Error![]const u8 {
-    if (has_explicit_files or glob_pat.len == 0 or std.mem.findAny(u8, path_spec, "*?[") != null) {
-        return path_spec;
+    if (has_explicit_files or std.mem.findAny(u8, path_spec, "*?[") != null) return path_spec;
+    var scoped: std.ArrayList([]const u8) = .empty;
+    var has_positive = false;
+    var patterns: repo_query.GlobPatterns = .{ .rest = std.mem.trimStart(u8, glob_pat, "/") };
+    while (patterns.next()) |pattern| {
+        const excludes = pattern[0] == '!';
+        if (!excludes) has_positive = true;
+        const deep = if (excludes or std.mem.findScalar(u8, pattern, '/') != null)
+            pattern
+        else
+            try std.fmt.allocPrint(arena, "**/{s}", .{pattern});
+        try scoped.append(arena, try repo_query.glob_pattern_in(arena, path_spec, deep));
     }
-    const g_clean = std.mem.trimStart(u8, glob_pat, "/");
-    if (g_clean.len == 0) return path_spec;
-    const p_str = if (std.mem.eql(u8, path_spec, "/"))
-        "/"
-    else
-        std.mem.trimEnd(u8, path_spec, "/");
-    if (p_str.len == 0 or std.mem.eql(u8, p_str, ".")) {
-        if (std.mem.findScalar(u8, g_clean, '/') != null) return g_clean;
-        return std.fmt.allocPrint(arena, "**/{s}", .{g_clean});
+    if (scoped.items.len == 0) return path_spec;
+    if (!has_positive) {
+        try scoped.append(arena, try repo_query.glob_pattern_in(arena, path_spec, "**/*"));
     }
-    if (std.mem.eql(u8, p_str, "/")) {
-        return std.fmt.allocPrint(arena, "/{s}", .{g_clean});
-    }
-    if (std.mem.findScalar(u8, g_clean, '/') != null) {
-        return std.fmt.allocPrint(arena, "{s}/{s}", .{ p_str, g_clean });
-    }
-    return std.fmt.allocPrint(arena, "{s}/**/{s}", .{ p_str, g_clean });
+    return std.mem.join(arena, ",", scoped.items);
 }
 
 fn matches_lang_filter(path: []const u8, lang_filter: []const u8) bool {

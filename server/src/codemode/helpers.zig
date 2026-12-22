@@ -1857,34 +1857,8 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         get(ev, t, "qid").kind == .nil and get(ev, t, "paths").kind == .nil)
     {
         const glob_val = get(ev, t, "glob");
-        if (glob_val.kind != .nil) {
-            if (glob_val.kind != .string) {
-                return eval.throw_at_caller(ev, "symbols{}: glob must be a string");
-            }
-            const g_clean = std.mem.trimStart(u8, value.as_str(&ev.o, glob_val), "/");
-            if (g_clean.len > 0 and std.mem.findAny(u8, g_clean, "!,") == null) {
-                try put(ev, t, "glob", NIL);
-                const path_val = get(ev, t, "path");
-                const raw_p = if (path_val.kind == .string) value.as_str(&ev.o, path_val) else "";
-                if (std.mem.findAny(u8, raw_p, "*?[") == null) {
-                    const p_str = if (std.mem.eql(u8, raw_p, "/"))
-                        "/"
-                    else
-                        std.mem.trimEnd(u8, raw_p, "/");
-                    const combined = if (p_str.len == 0 or std.mem.eql(u8, p_str, "."))
-                        (if (std.mem.findScalar(u8, g_clean, '/') != null)
-                            g_clean
-                        else
-                            try std.fmt.allocPrint(ev.arena, "**/{s}", .{g_clean}))
-                    else if (std.mem.eql(u8, p_str, "/"))
-                        try std.fmt.allocPrint(ev.arena, "/{s}", .{g_clean})
-                    else if (std.mem.findScalar(u8, g_clean, '/') != null)
-                        try std.fmt.allocPrint(ev.arena, "{s}/{s}", .{ p_str, g_clean })
-                    else
-                        try std.fmt.allocPrint(ev.arena, "{s}/**/{s}", .{ p_str, g_clean });
-                    try put_text(ev, t, "path", combined);
-                }
-            }
+        if (glob_val.kind != .nil and glob_val.kind != .string) {
+            return eval.throw_at_caller(ev, "symbols{}: glob must be a string");
         }
     }
 }

@@ -747,11 +747,30 @@ fn trim_leading_dot_slash(s: []const u8) []const u8 {
     return out;
 }
 
+/// The deepest folder that holds every file the patterns of `spec` can name.
 fn glob_static_prefix(spec: []const u8) []const u8 {
-    const clean = trim_leading_dot_slash(spec);
-    const meta = std.mem.findAny(u8, clean, "*?[{") orelse return clean;
-    const slash = std.mem.lastIndexOfScalar(u8, clean[0..meta], '/') orelse return "";
-    return clean[0..slash];
+    var common: ?[]const u8 = null;
+    var patterns: repo_query.GlobPatterns = .{ .rest = spec };
+    while (patterns.next()) |pattern| {
+        if (pattern[0] == '!') continue;
+        const clean = trim_leading_dot_slash(pattern);
+        const meta = std.mem.findAny(u8, clean, "*?[{") orelse clean.len;
+        const slash = std.mem.findScalarLast(u8, clean[0..meta], '/') orelse return "";
+        const folder = clean[0..slash];
+        common = if (common) |other| common_folder(other, folder) else folder;
+    }
+    return common orelse "";
+}
+
+fn common_folder(a: []const u8, b: []const u8) []const u8 {
+    var end: usize = 0;
+    for (0..@min(a.len, b.len) + 1) |at| {
+        const a_ends = at == a.len or a[at] == '/';
+        const b_ends = at == b.len or b[at] == '/';
+        if (a_ends and b_ends) end = at;
+        if (at == a.len or at == b.len or a[at] != b[at]) break;
+    }
+    return a[0..end];
 }
 
 fn is_env_basename(path: []const u8) bool {

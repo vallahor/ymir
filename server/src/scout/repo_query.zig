@@ -1329,7 +1329,7 @@ fn run_batch_parallel(
             .request => |r| r.roots,
             .failure => &.{},
         };
-        const glob_pat = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+        const glob_pat = try request_glob(scout, arena, obj, roots);
         const lang_filter = if (obj.get("lang")) |v| (if (v == .string) v.string else "") else "";
         const where_val = obj.get("where");
         const path_prefix: []const u8 = if (where_val) |wv| extract_where_path_prefix(wv) else "";
@@ -2108,8 +2108,8 @@ fn execute_single(
             }
         }
 
-        const glob_pat = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
-        if (glob_brace_error(glob_pat)) |why| {
+        const raw_glob = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+        if (glob_brace_error(raw_glob)) |why| {
             return .{
                 .entity_name = from_name,
                 .request = request,
@@ -2126,6 +2126,7 @@ fn execute_single(
                 .issues = issues.items,
             };
         }
+        const glob_pat = try request_glob(scout, arena, obj, roots);
         const lang_filter = if (obj.get("lang")) |v| (if (v == .string) v.string else "") else "";
 
         // Collect literal pre-filters from `where` + `contains` + `literal` + `match`
@@ -2419,10 +2420,7 @@ fn execute_single(
             const has_filter = obj.get("where") != null or obj.get("contains") != null or
                 obj.get("literal") != null or obj.get("match") != null;
             if (entity != .ast and has_filter) {
-                const glob_pat = if (obj.get("glob")) |v|
-                    (if (v == .string) v.string else "")
-                else
-                    "";
+                const glob_pat = try request_glob(scout, arena, obj, roots);
                 const lang_filter = if (obj.get("lang")) |v|
                     (if (v == .string) v.string else "")
                 else
@@ -9398,6 +9396,109 @@ pub fn glob_brace_error(pattern: []const u8) ?[]const u8 {
     return null;
 }
 
+/// `pattern` with its `{a,b}` groups written out, for a matcher that has no groups.
+pub fn expand_glob(arena: Allocator, pattern: []const u8) Allocator.Error![]const []const u8 {
+    var expanded: std.ArrayList([]const u8) = .empty;
+    const braces = GlobBraces.parse(pattern) catch return expanded.items;
+    var buffer: [GLOB_PATTERN_BYTES_MAX]u8 = undefined;
+    for (0..braces.pattern_count) |index| {
+        const plain = braces.expand(pattern, @intCast(index), &buffer) orelse continue;
+        try expanded.append(arena, try arena.dupe(u8, plain));
+    }
+    return expanded.items;
+}
+
+/// The patterns of a glob: its parts between commas outside `{...}`, trimmed, none empty.
+pub const GlobPatterns = struct {
+    rest: []const u8,
+
+    pub fn next(patterns: *GlobPatterns) ?[]const u8 {
+        while (patterns.rest.len > 0) {
+            var brace_depth: u32 = 0;
+            const end = for (patterns.rest, 0..) |byte, at| {
+                switch (byte) {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -|= 1,
+                    ',' => if (brace_depth == 0) break at,
+                    else => {},
+                }
+            } else patterns.rest.len;
+            const pattern = std.mem.trim(u8, patterns.rest[0..end], " \t");
+            patterns.rest = patterns.rest[@min(end + 1, patterns.rest.len)..];
+            if (pattern.len > 0) return pattern;
+        }
+        return null;
+    }
+};
+
+/// One pattern (`!` allowed) that holds a `/`, read from `folder`. A pattern that already starts
+/// with `folder` stays as it is, and so does one without `/`: that matches a name at any depth.
+pub fn glob_pattern_in(
+    arena: Allocator,
+    folder: []const u8,
+    pattern: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, pattern, '/') == null) return pattern;
+    if (folder.len == 0 or std.mem.eql(u8, folder, ".")) return pattern;
+    const base = std.mem.trimEnd(u8, folder, "/");
+    const bang: []const u8 = if (pattern[0] == '!') "!" else "";
+    var body = pattern[bang.len..];
+    if (base.len > 0 and std.mem.startsWith(u8, body, base)) {
+        if (body.len > base.len and body[base.len] == '/') return pattern;
+    }
+    while (std.mem.startsWith(u8, body, "./")) body = body[2..];
+    body = std.mem.trimStart(u8, body, "/");
+    return std.fmt.allocPrint(arena, "{s}{s}/{s}", .{ bang, base, body });
+}
+
+/// `glob` with each pattern that holds a `/` read from every folder of `folders`.
+pub fn scope_glob(
+    arena: Allocator,
+    folders: []const []const u8,
+    glob: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, glob, '/') == null) return glob;
+    var scoped: std.ArrayList([]const u8) = .empty;
+    var patterns: GlobPatterns = .{ .rest = glob };
+    while (patterns.next()) |pattern| {
+        if (std.mem.findScalar(u8, pattern, '/') == null) {
+            try scoped.append(arena, pattern);
+        } else for (folders) |folder| {
+            try scoped.append(arena, try glob_pattern_in(arena, folder, pattern));
+        }
+    }
+    return std.mem.join(arena, ",", scoped.items);
+}
+
+/// The `glob` of a request, read from its roots. A root that is a file has nothing below it, so
+/// there the glob is matched with the whole path.
+fn request_glob(
+    scout: *Scout,
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    roots: []const []const u8,
+) Allocator.Error![]const u8 {
+    const glob = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+    if (roots.len == 0 or std.mem.findScalar(u8, glob, '/') == null) return glob;
+    const checkout = scout.access_tree().checkout;
+    var folders: std.ArrayList([]const u8) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
+    for (roots) |root| {
+        const full = if (std.fs.path.isAbsolute(root))
+            root
+        else
+            try std.fs.path.join(arena, &.{ checkout, root });
+        const is_file = if (std.Io.Dir.cwd().statFile(scout.io, full, .{})) |stat|
+            stat.kind == .file
+        else |_|
+            false;
+        const folder = if (is_file) "" else root;
+        if ((try seen.getOrPut(arena, folder)).found_existing) continue;
+        try folders.append(arena, folder);
+    }
+    return scope_glob(arena, folders.items, glob);
+}
+
 /// Glob matcher supporting `*`, `**`, `?`, `{a,b}`, and top-level comma-separated includes /
 /// `!excludes` (outside `{...}`) over slash-separated paths.
 /// A pattern without `/` matches either the full path or the basename (like `*.zig`).
@@ -9406,24 +9507,8 @@ pub fn glob_match(pattern: []const u8, path: []const u8) bool {
     if (pattern.len == 0) return false;
     var has_positive = false;
     var matched_positive = false;
-    var brace_depth: u32 = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i <= pattern.len) : (i += 1) {
-        if (i < pattern.len) {
-            if (pattern[i] == '{') {
-                brace_depth += 1;
-                continue;
-            }
-            if (pattern[i] == '}') {
-                brace_depth -|= 1;
-                continue;
-            }
-            if (pattern[i] != ',' or brace_depth > 0) continue;
-        }
-        const raw = std.mem.trim(u8, pattern[start..i], " \t");
-        start = i + 1;
-        if (raw.len == 0) continue;
+    var patterns: GlobPatterns = .{ .rest = pattern };
+    while (patterns.next()) |raw| {
         if (raw[0] == '!') {
             if (raw.len > 1 and glob_match_single(raw[1..], path)) return false;
         } else {

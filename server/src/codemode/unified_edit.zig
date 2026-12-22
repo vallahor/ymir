@@ -13,6 +13,7 @@ const file_helpers = @import("file_helpers.zig");
 const surface = @import("surface.zig");
 const edit_match = @import("../harness/edit_match.zig");
 const model_text = @import("../harness/model_text.zig");
+const repo_query = @import("../scout/repo_query.zig");
 const Failure = file_helpers.Failure;
 const Files = file_helpers.Files;
 const Kind = file_helpers.Kind;
@@ -677,21 +678,16 @@ fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!un
         var patterns: std.ArrayList([]const u8) = .empty;
         const append_scoped = struct {
             fn add(a: Allocator, out: *std.ArrayList([]const u8), dir: []const u8, raw_pat: []const u8) Allocator.Error!void {
-                var it = std.mem.splitScalar(u8, raw_pat, ',');
-                while (it.next()) |part| {
-                    const p = std.mem.trim(u8, part, " \t");
-                    if (p.len == 0) continue;
-                    const neg = p[0] == '!';
-                    const body = if (neg) p[1..] else p;
-                    if (dir.len == 0) {
-                        try out.append(a, p);
-                    } else if (std.mem.findScalar(u8, body, '/') != null) {
-                        const joined = try a.print("{s}{s}/{s}", .{ if (neg) "!" else "", dir, body });
-                        try out.append(a, joined);
-                    } else {
-                        const joined = try a.print("{s}{s}/**/{s}", .{ if (neg) "!" else "", dir, body });
-                        try out.append(a, joined);
-                    }
+                var it: repo_query.GlobPatterns = .{ .rest = raw_pat };
+                while (it.next()) |p| {
+                    const has_slash = std.mem.findScalar(u8, p, '/') != null;
+                    const deep = if (dir.len == 0 or has_slash)
+                        p
+                    else if (p[0] == '!')
+                        try a.print("!**/{s}", .{p[1..]})
+                    else
+                        try a.print("**/{s}", .{p});
+                    try out.append(a, try repo_query.glob_pattern_in(a, dir, deep));
                 }
             }
         }.add;
@@ -1143,11 +1139,22 @@ fn resolve_targets(
     var excludes: std.ArrayList([]const u8) = .empty;
     switch (spec) {
         .glob => |patterns| {
+            var plain: std.ArrayList([]const u8) = .empty;
             for (patterns) |pattern| {
+                if (repo_query.glob_brace_error(pattern)) |why| {
+                    return .{ .err = try arena.print(
+                        "Error: edit{{}}: glob \"{s}\" is refused: {s}.\n" ++
+                            "Next step: pass glob=\"src/{{a,b}}/*.zig\" or explicit paths={{...}}.",
+                        .{ pattern, why },
+                    ) };
+                }
                 if (pattern.len > 0 and pattern[0] == '!') {
                     try excludes.append(arena, pattern[1..]);
-                    continue;
+                } else {
+                    try plain.appendSlice(arena, try repo_query.expand_glob(arena, pattern));
                 }
+            }
+            for (plain.items) |pattern| {
                 const found = try files.find(arena, pattern, file_helpers.FILES_MAX);
                 if (found.err.len > 0) {
                     return .{ .err = try arena.print(
@@ -1197,7 +1204,7 @@ fn resolve_targets(
         }
         var excluded = false;
         for (excludes.items) |ex| {
-            if (glob_matches_path(ex, path)) {
+            if (glob_matches_path(ex, path) or repo_query.glob_match(ex, path)) {
                 excluded = true;
                 break;
             }

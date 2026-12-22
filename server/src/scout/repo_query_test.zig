@@ -638,6 +638,59 @@ test "repo_query: glob_match expands {a,b} groups within the limits" {
     try std.testing.expect(!glob_match(wide, "aaa"));
 }
 
+test "repo_query: a glob with a slash is read from path" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_][3][]const u8{
+        .{ "src", "git/*.zig", "src/git/*.zig" },
+        .{ "src", "src/git/*.zig", "src/git/*.zig" },
+        .{ "src/", "/git/*.zig", "src/git/*.zig" },
+        .{ "src", "*.zig,!git/{a,b}.zig", "*.zig,!src/git/{a,b}.zig" },
+        .{ "src", "srcs/*.zig", "src/srcs/*.zig" },
+        .{ ".", "git/*.zig", "git/*.zig" },
+        .{ "/opt/lib", "a/*.md", "/opt/lib/a/*.md" },
+    };
+    for (cases) |case| {
+        const scoped = try repo_query.scope_glob(arena, &.{case[0]}, case[1]);
+        try std.testing.expectEqualStrings(case[2], scoped);
+    }
+    const two = try repo_query.scope_glob(arena, &.{ "a", "b" }, "x/*.zig,*.md");
+    try std.testing.expectEqualStrings("a/x/*.zig,b/x/*.zig,*.md", two);
+    const plain = try repo_query.expand_glob(arena, "src/{a,b}.zig");
+    try std.testing.expectEqual(@as(usize, 2), plain.len);
+    try std.testing.expectEqualStrings("src/a.zig", plain[0]);
+    try std.testing.expectEqualStrings("src/b.zig", plain[1]);
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "lib/git/a.txt", "a\n");
+    try TestFixture.write_file(fx.tmp.dir, "lib/log/b.txt", "b\n");
+    const requests = [_]struct { args: []const u8, path: []const u8 }{
+        .{
+            .args = "{\"from\":\"files\",\"path\":\"lib\",\"glob\":\"git/*.txt\"}",
+            .path = "lib/git/a.txt",
+        },
+        .{
+            .args = "{\"from\":\"files\",\"path\":\"lib\",\"glob\":\"*.txt,!git/*\"}",
+            .path = "lib/log/b.txt",
+        },
+        // A root that is a file is matched with its whole path.
+        .{
+            .args = "{\"from\":\"files\",\"path\":\"lib/git/a.txt\",\"glob\":\"lib/**/*.txt\"}",
+            .path = "lib/git/a.txt",
+        },
+    };
+    for (requests) |request| {
+        const res = try run_repo_query(&fx.scout, arena, request.args, true);
+        try std.testing.expect(!res.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, res.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings(request.path, rows[0].object.get("path").?.string);
+    }
+}
 test "repo_query: path_depth counts from an absolute root as from a relative one" {
     try std.testing.expectEqual(1, repo_query.path_depth("docs", "docs/a.md"));
     try std.testing.expectEqual(2, repo_query.path_depth("docs/", "docs/api/a.md"));

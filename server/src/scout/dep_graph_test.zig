@@ -382,6 +382,39 @@ test "dep_graph: callers and imports on grammar-less language report enclosing a
     try testing.expect(std.mem.find(u8, exact_imp.text, "fallback:") == null);
 }
 
+test "dep_graph: each pattern of a glob is read from path" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = "const core = @import(\"core\");\n";
+    for ([_][]const u8{ "src/git", "src/log", "log" }) |folder| {
+        try tmp.dir.createDirPath(io, folder);
+        const file = try std.fmt.allocPrint(arena, "{s}/a.zig", .{folder});
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = source });
+    }
+    const cases = [_]struct { glob: []const u8, total: usize }{
+        .{ .glob = "git/*.zig", .total = 1 },
+        .{ .glob = "src/git/*.zig", .total = 1 },
+        .{ .glob = "git/*.zig,log/*.zig", .total = 2 },
+        .{ .glob = "*.zig,!git/*", .total = 1 },
+        .{ .glob = "!git/*", .total = 1 },
+    };
+    for (cases) |case| {
+        const args = try std.fmt.allocPrint(
+            arena,
+            "{{\"from\":\"imports\",\"path\":\"src\",\"glob\":\"{s}\"}}",
+            .{case.glob},
+        );
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{});
+        const res = try dep_graph.execute_json(io, arena, tmp.dir, request, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(case.total, res.total);
+    }
+}
 test "dep_graph: glob, lang, full, and imports target prefilter" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -1411,7 +1411,11 @@ fn collect_candidates_single(
         .folder => |dir| blk: {
             var d = dir;
             d.close(ctx.io);
-            break :blk try discover_files(arena, ctx, root_dir, norm_base, req);
+            var scoped = req;
+            if (req.glob) |glob| {
+                scoped.glob = try repo_query.scope_glob(arena, &.{norm_base}, glob);
+            }
+            break :blk try discover_files(arena, ctx, root_dir, norm_base, scoped);
         },
     };
 }
@@ -1774,45 +1778,10 @@ fn matches_filters(
     }
     if (glob_opt) |glob_pat| {
         if (glob_pat.len > 0) {
-            if (!matches_glob_expr(glob_pat, rel_path)) return false;
+            if (!repo_query.glob_match(glob_pat, rel_path)) return false;
         }
     }
     return true;
-}
-
-/// Evaluates `glob_pat`, splitting on top-level commas (outside `{...}`).
-/// Parts starting with `!` are exclusions; remaining parts are positive alternatives.
-fn matches_glob_expr(glob_pat: []const u8, rel_path: []const u8) bool {
-    var has_positive = false;
-    var matched_positive = false;
-    var brace_depth: u32 = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i <= glob_pat.len) : (i += 1) {
-        if (i < glob_pat.len) {
-            if (glob_pat[i] == '{') {
-                brace_depth += 1;
-                continue;
-            }
-            if (glob_pat[i] == '}') {
-                brace_depth -|= 1;
-                continue;
-            }
-            if (glob_pat[i] != ',' or brace_depth > 0) continue;
-        }
-        const raw = std.mem.trim(u8, glob_pat[start..i], " \t");
-        start = i + 1;
-        if (raw.len == 0) continue;
-        if (raw[0] == '!') {
-            if (raw.len > 1 and repo_query.glob_match(raw[1..], rel_path)) return false;
-        } else {
-            has_positive = true;
-            if (!matched_positive and repo_query.glob_match(raw, rel_path)) {
-                matched_positive = true;
-            }
-        }
-    }
-    return !has_positive or matched_positive;
 }
 
 fn discover_files(
