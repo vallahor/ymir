@@ -965,7 +965,15 @@ fn resolve_import_target(
     });
     if (cache.get(cache_key)) |cached| return cached;
 
-    const resolved = try resolve_import_uncached(io, arena, root_dir, base_dir, target, kind, modules);
+    const resolved = try resolve_import_uncached(
+        io,
+        arena,
+        root_dir,
+        base_dir,
+        target,
+        kind,
+        modules,
+    );
     try cache.put(arena, cache_key, resolved);
     return resolved;
 }

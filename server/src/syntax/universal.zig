@@ -393,7 +393,11 @@ fn resolve_import_module_name(arena: Allocator, file_path: []const u8, raw: []co
 }
 
 /// The `CallRow.resolved_path` of `@import(raw)` in `file_path`.
-fn import_path(arena: Allocator, file_path: []const u8, raw: []const u8) Allocator.Error![]const u8 {
+fn import_path(
+    arena: Allocator,
+    file_path: []const u8,
+    raw: []const u8,
+) Allocator.Error![]const u8 {
     for ([_][]const u8{ "std", "builtin", "root" }) |name| {
         if (std.mem.eql(u8, raw, name)) return "";
     }

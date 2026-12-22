@@ -7065,7 +7065,10 @@ test "unified_grep: match, captures, extract, multiline, kinds, and exclude" {
     try testing.expectEqualStrings("load", res3.rows.content[0].captures[0].?);
 
     // 4. `^` is the start of a line, also when `\n` turns on the search over lines.
-    const r4 = try parse_request_json(arena, "{\"pattern\":\"^    gpa.*\\\\n^\\\\) !void\",\"glob\":\"a.zig\"}");
+    const r4 = try parse_request_json(
+        arena,
+        "{\"pattern\":\"^    gpa.*\\\\n^\\\\) !void\",\"glob\":\"a.zig\"}",
+    );
     const res4 = try execute(arena, &ctx, r4);
     try testing.expectEqual(1, res4.total);
     try testing.expectEqual(2, res4.rows.content[0].line);

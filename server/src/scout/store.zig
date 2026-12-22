@@ -369,7 +369,8 @@ pub const AstCache = struct {
                 return n + items.len * @sizeOf(universal.SymbolRow);
             },
             .calls => |items| {
-                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 8);
+                const call_info = @typeInfo(universal.CallRow).@"struct";
+                comptime std.debug.assert(call_info.field_names.len == 8);
                 const shared = if (items.len > 0) items[0].path else "";
                 n += shared.len;
                 for (items) |c| {
@@ -462,7 +463,8 @@ pub const AstCache = struct {
                 return .{ .symbols = out };
             },
             .calls => |items| {
-                comptime std.debug.assert(@typeInfo(universal.CallRow).@"struct".field_names.len == 8);
+                const call_info = @typeInfo(universal.CallRow).@"struct";
+                comptime std.debug.assert(call_info.field_names.len == 8);
                 const out = try dst.alloc(universal.CallRow, items.len);
                 const shared_src = if (items.len > 0) items[0].path else "";
                 var n: usize = shared_src.len;
@@ -1234,7 +1236,8 @@ test "AstCache: two-generation rotation keeps previous generation warm" {
     // Simulate generation overflow in gen 0 so next put rotates to gen 1 without dropping gen 0.
     cache.gens[0].bytes_used = AstCache.BYTES_MAX / 2;
     try cache.put(std.testing.io, k2, .{ .calls = &row }, true);
-    const kept = (try cache.get_copy(std.testing.io, arena, k2)) orelse return error.TestUnexpectedResult;
+    const kept = (try cache.get_copy(std.testing.io, arena, k2)) orelse
+        return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("b.zig", kept.entry.calls[0].resolved_path);
     try std.testing.expectEqual(@as(usize, 2), cache.count());
 }

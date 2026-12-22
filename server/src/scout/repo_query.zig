@@ -3463,7 +3463,10 @@ const StreamDistinct = struct {
 fn entity_slot_names(entity: RepoEntity) ?[]const []const u8 {
     return switch (entity) {
         .symbols => &.{ "path", "line", "end_line", "lines", "name", "kind", "enclosing", "signature", "text" },
-        .calls => &.{ "path", "line", "callee", "receiver", "leaf", "resolved_callee", "in_test", "enclosing", "text", "resolved_path" },
+        .calls => &.{
+            "path",            "line",    "callee",    "receiver", "leaf",
+            "resolved_callee", "in_test", "enclosing", "text",     "resolved_path",
+        },
         .imports => &.{ "path", "line", "target", "alias", "text" },
         .refs => &.{ "path", "line", "name", "enclosing", "kind", "text" },
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
@@ -3791,7 +3794,11 @@ const LazyModules = struct {
     roots: ?ModuleRoots = null,
 
     /// The file of a `CallRow.resolved_path`: a module name becomes its root file, or "".
-    fn file_of(modules: *LazyModules, arena: Allocator, import: []const u8) Allocator.Error![]const u8 {
+    fn file_of(
+        modules: *LazyModules,
+        arena: Allocator,
+        import: []const u8,
+    ) Allocator.Error![]const u8 {
         if (import.len == 0 or std.mem.endsWith(u8, import, ".zig") or
             std.mem.findScalar(u8, import, '/') != null) return import;
         if (modules.roots == null) {
@@ -4721,7 +4728,15 @@ fn scan_entity(
                         files_parsed += 1;
                         syntax_files += 1;
                         const filtered = try filter_cached_scan(arena, hit.scan, scan_name_filter);
-                        try append_scan_rows(arena, &rows, &scratch_row, &gate, filtered, &modules, false);
+                        try append_scan_rows(
+                            arena,
+                            &rows,
+                            &scratch_row,
+                            &gate,
+                            filtered,
+                            &modules,
+                            false,
+                        );
                         continue;
                     }
                 }
@@ -5266,7 +5281,8 @@ fn append_fallback_rows(
             try r.put(arena, "in_test", .{ .boolean = c.in_test });
             try r.put(arena, "enclosing", .{ .string = c.enclosing });
             try r.put(arena, "text", .{ .string = c.text });
-            try r.put(arena, HIDDEN_PATH_KEY, .{ .string = try modules.file_of(arena, c.resolved_path) });
+            const import = try modules.file_of(arena, c.resolved_path);
+            try r.put(arena, HIDDEN_PATH_KEY, .{ .string = import });
             try rows.append(arena, r);
         },
         .strings => for (try universal.fallback_extract_strings(arena, path, data)) |s| {

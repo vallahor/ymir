@@ -4676,7 +4676,9 @@ test "unified_read: cut_note names a range that the byte limit cut, not a short 
     try fx.init();
     defer fx.deinit();
     var content: Io.Writer.Allocating = .init(arena);
-    for (1..2001) |i| try content.writer.print("const line_{d} = \"{s}\";\n", .{ i, "0123456789abcdefghijklmnopqrstuvwxyz" });
+    for (1..2001) |i| {
+        try content.writer.print("const line_{d} = \"0123456789abcdefghijklmnopqrstuvwxyz\";\n", .{i});
+    }
     try fx.write_ws("big.zig", content.written());
     const c = fx.ctx();
 
@@ -4756,7 +4758,10 @@ test "unified_read: clamped transport cap limits output and records only emitted
     // Lua data view uses pre-transport read_data_bytes (40 KiB) so scripts do not lose lines.
     const r_ld = r_ranges.entries[0].lua_data.?;
     try testing.expect(!r_ld.truncated);
-    const all_lines: ReadRequest = .{ .path = "big.zig", .ranges = &.{.{ .first = 1, .last = 300 }} };
+    const all_lines: ReadRequest = .{
+        .path = "big.zig",
+        .ranges = &.{.{ .first = 1, .last = 300 }},
+    };
     try testing.expectEqual(null, try cut_note(arena, all_lines, r_ranges));
     try testing.expectEqual(@as(u32, 300), r_ld.last);
     try testing.expectEqual(@as(usize, 300), r_ld.lines.?.len);

@@ -218,7 +218,9 @@ test "module roots: literal roots by name, and none for a name with two or a hid
         \\    two.addImport("png", b.dependency("png", .{}).module("png"));
         \\}
         \\fn shared_modules(b: *std.Build) Shared {
-        \\    const client = b.addModule("wire", .{ .root_source_file = b.path("ui/client/root.zig") });
+        \\    const client = b.addModule("wire", .{
+        \\        .root_source_file = b.path("ui/client/root.zig"),
+        \\    });
         \\    return .{ .client = client };
         \\}
     );
