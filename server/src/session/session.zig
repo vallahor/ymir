@@ -970,12 +970,16 @@ fn write_subagents(
 /// The skill state before `before`: per skill name its last mark (on, off or dropped), by
 /// name. Null when the baseline is over its limits: an incomplete baseline would replace
 /// real state. Empty text when there is no mark, or when the marks are not known: the history
-/// does not wait for a read of every user message of a long session.
+/// does not wait for a read of more item text than `skill_read` permits.
 fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
-    var statement = try db.prepare(switch (try skill_messages(db, before)) {
-        .indexed => skill_baseline_sql(" INDEXED BY item_skill_message"),
-        .few => skill_baseline_sql(""),
-        .unknown => return "",
+    if (try skill_read(db, .custom_items, before) != .fits) return "";
+    var statement = try db.prepare(switch (try skill_read(db, .skill_messages, before)) {
+        .fits => skill_baseline_sql(.skill_messages),
+        .over => return "",
+        .no_index => if (try skill_read(db, .user_messages, before) == .fits)
+            skill_baseline_sql(.user_messages)
+        else
+            return "",
     });
     defer statement.finalize();
     try statement.bind_int(1, before);
@@ -1007,41 +1011,77 @@ fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
 /// The most items of a file that gets the `item_skill_message` index when a writer opens it.
 const SKILL_INDEX_ITEMS_MAX = 1000;
 
+/// Makes the index of the skill messages in a short file. SQLite reads the text of each user
+/// message for it, so the file is short in items and in the bytes of its user messages.
 fn ensure_skill_index(db: Db, refusal: *store.Refusal) !void {
     var items = try db.prepare("SELECT count(*) FROM (SELECT 1 FROM item LIMIT ?)");
     defer items.finalize();
     try items.bind_int(1, SKILL_INDEX_ITEMS_MAX + 1);
     if (!try items.step() or items.column_int(0) > SKILL_INDEX_ITEMS_MAX) return;
     items.reset();
+    var index = try db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'item_skill_message'");
+    defer index.finalize();
+    if (try index.step()) return;
+    index.reset();
+    if (try skill_read(db, .user_messages, std.math.maxInt(i64)) != .fits) return;
     try store.ensure(db, store.schema.in_place.item_skill_message, refusal);
 }
 
-/// The most user messages that the skill baseline reads in a file with no
-/// `item_skill_message` index (it was long before the index existed).
-const SKILL_SCAN_ROWS_MAX = 256;
+/// The most items, and the most bytes of their text, that the skill baseline reads from one
+/// source: the host reads the baseline before the history of a session shows. A cold file gives
+/// each size with a read of its own page, and 1,024 sizes took 150 ms.
+const SKILL_READ_ITEMS_MAX = 256;
+const SKILL_READ_BYTES_MAX = 4 << 20;
 
-/// How the skill baseline finds the user messages that load a skill.
-const SkillMessages = enum { indexed, few, unknown };
+/// The items that can hold a skill mark, by the index that finds them.
+const SkillSource = enum {
+    custom_items,
+    /// Only the user messages that load a skill.
+    skill_messages,
+    /// Each user message, for a file with no usable `item_skill_message`.
+    user_messages,
 
-fn skill_messages(db: Db, before: i64) !SkillMessages {
-    var index = try db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'item_skill_message'");
-    defer index.finalize();
-    if (try index.step()) return .indexed;
-    var messages = try db.prepare("SELECT count(*) FROM (SELECT 1 FROM item " ++
-        "WHERE kind = 'user_message' AND seq < ? LIMIT ?)");
-    defer messages.finalize();
-    try messages.bind_int(1, before);
-    try messages.bind_int(2, SKILL_SCAN_ROWS_MAX + 1);
-    if (!try messages.step()) return .unknown;
-    return if (messages.column_int(0) <= SKILL_SCAN_ROWS_MAX) .few else .unknown;
+    /// The table with its index. SQLite prefers `item_kind_seq` for each source and then reads
+    /// each user message, so the query names the index.
+    fn from(comptime source: SkillSource) []const u8 {
+        return switch (source) {
+            .custom_items, .user_messages => " FROM item INDEXED BY item_kind_seq",
+            .skill_messages => " FROM item INDEXED BY item_skill_message",
+        } ++ switch (source) {
+            .custom_items => " WHERE kind = 'x-ymir/custom'",
+            .user_messages => " WHERE kind = 'user_message'",
+            .skill_messages => " WHERE kind = 'user_message'" ++
+                " AND instr(substr(data, 1, 2048), '<skill name=') > 0",
+        };
+    }
+};
+
+/// `no_index`: the file does not have the index of the source, or has another index of its name.
+const SkillRead = enum { fits, over, no_index };
+
+/// Whether the items of `source` before `before` are in the read limits. `octet_length` takes
+/// the size from the row header: no item text is read.
+fn skill_read(db: Db, comptime source: SkillSource, before: i64) !SkillRead {
+    var size = db.prepare("SELECT count(*), sum(bytes) FROM (SELECT octet_length(data) AS bytes" ++
+        comptime source.from() ++ " AND seq < ? LIMIT ?)") catch |err| switch (err) {
+        // "no such index" and "no query solution" have no code of their own.
+        error.Sqlite => return .no_index,
+        else => |other| return other,
+    };
+    defer size.finalize();
+    try size.bind_int(1, before);
+    try size.bind_int(2, SKILL_READ_ITEMS_MAX + 1);
+    if (!try size.step()) return .over;
+    const fits = size.column_int(0) <= SKILL_READ_ITEMS_MAX and
+        size.column_int(1) <= SKILL_READ_BYTES_MAX;
+    return if (fits) .fits else .over;
 }
 
 /// The skill marks before `?1` (= `?2`), the last per name, at most `?3` rows. Each item read
-/// is one of two kinds at a seq below the cut: `item_kind_seq` gives the custom items and
-/// `item_skill_message` the skill messages, so the read opens no other text of the session.
-/// SQLite prefers `item_kind_seq` for both kinds, so `messages_by` names the index.
-fn skill_baseline_sql(comptime messages_by: []const u8) [:0]const u8 {
-    return SKILL_BASELINE_HEAD ++ messages_by ++ "\n" ++ SKILL_BASELINE_TAIL;
+/// comes from an index of its source, so the read opens no other text of the session.
+fn skill_baseline_sql(comptime messages: SkillSource) [:0]const u8 {
+    return comptime (SKILL_BASELINE_HEAD ++ SkillSource.custom_items.from() ++
+        SKILL_BASELINE_MARKS ++ messages.from() ++ SKILL_BASELINE_TAIL);
 }
 
 const SKILL_BASELINE_HEAD =
@@ -1049,18 +1089,19 @@ const SKILL_BASELINE_HEAD =
     \\ SELECT seq, json_extract(data, '$.data.details.name') AS name,
     \\  json_extract(data, '$.data.custom_type') AS type,
     \\  json_quote(json_extract(data, '$.data.details.names')) AS names
-    \\ FROM item WHERE seq < ? AND kind = 'x-ymir/custom'
-    \\  AND instr(data, 'ymir-skill') > 0 AND json_valid(data) LIMIT -1
+;
+const SKILL_BASELINE_MARKS =
+    \\
+    \\  AND seq < ? AND instr(data, 'ymir-skill') > 0 AND json_valid(data) LIMIT -1
     \\), marks AS (
     \\ SELECT seq, name, type FROM custom WHERE type IN ('ymir-skill', 'ymir-skill-off')
     \\ UNION ALL
     \\ SELECT seq, substr(body, 1, instr(body, '"') - 1), 'ymir-skill'
     \\ FROM (SELECT seq, substr(json_extract(data, '$.data.text'), 14) AS body
-    \\  FROM item
 ;
 const SKILL_BASELINE_TAIL =
-    \\  WHERE seq < ? AND kind = 'user_message'
-    \\   AND instr(substr(data, 1, 2048), '<skill name=') > 0 AND json_valid(data)
+    \\
+    \\   AND seq < ? AND json_valid(data)
     \\   AND substr(json_extract(data, '$.data.text'), 1, 13) = '<skill name="')
     \\ WHERE instr(body, '"') > 1
     \\ UNION ALL
@@ -1104,7 +1145,7 @@ test "session: the skill baseline reads only the marks through its two indexes" 
     for (store.schema.of(.session).objects) |object| try db.exec(object.sql);
     try db.exec(store.schema.in_place.item_kind_seq.sql);
     try db.exec(store.schema.in_place.item_skill_message.sql);
-    const sql = comptime skill_baseline_sql(" INDEXED BY item_skill_message");
+    const sql = comptime skill_baseline_sql(.skill_messages);
     var statement = try db.prepare("EXPLAIN QUERY PLAN " ++ sql);
     defer statement.finalize();
     var kinds: u32 = 0;

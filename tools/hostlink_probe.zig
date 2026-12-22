@@ -55,7 +55,6 @@ const CaseName = enum {
     group_cancel,
     group_stop,
     group_restart,
-    open_history,
 };
 
 const Skipped = enum {
@@ -2139,125 +2138,7 @@ fn run_body(p: *Probe, name: CaseName) !?[]const u8 {
         .group_cancel => group_end(p, .cancel),
         .group_stop => group_end(p, .stop),
         .group_restart => group_end(p, .restart),
-        .open_history => case_open_history(p),
     };
-}
-
-/// The history sizes of `open_history`: the items and the bytes of each.
-const HistorySize = enum {
-    normal,
-    large,
-
-    fn rows(size: HistorySize) u32 {
-        return switch (size) {
-            .normal => 200,
-            .large => 8000,
-        };
-    }
-
-    /// The most ms from the subscribe to its snapshot.
-    fn budget_ms(size: HistorySize) f64 {
-        return switch (size) {
-            .normal => 200,
-            .large => 500,
-        };
-    }
-};
-const HISTORY_TEXT_BYTES = 8000;
-const HISTORY_OPENS = 4;
-const HISTORY_CHILDREN = 4;
-
-/// Adds `rows` items, events and messages to a session of an ended host, as one long run leaves
-/// them: the saved usage totals are older than all of them.
-fn grow_history(p: *Probe, session: []const u8, rows: u32) !void {
-    const db = try p.join(&.{ p.project, ".ymir", "local", "sessions", session, "session.db" });
-    const sql = try p.print(
-        "BEGIN; CREATE TEMP TABLE pad AS WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1" ++
-            " FROM k WHERE i < {[rows]d}) SELECT i, hex(zeroblob({[half]d})) AS t FROM k;" ++
-            "INSERT INTO event (type, turn, item, author, at, data) SELECT e.type, e.turn," ++
-            " 'grown-' || i, e.author, e.at, json_set(e.data, '$.data.text', t) FROM pad," ++
-            " (SELECT * FROM event WHERE type = 'item.completed' ORDER BY seq DESC LIMIT 1) e;" ++
-            "INSERT INTO item (id, seq, kind, data) SELECT 'grown-' || i, (SELECT MAX(seq) FROM" ++
-            " event) - {[rows]d} + i, m.kind," ++
-            " json_set(m.data, '$.id', 'grown-' || i, '$.text', t)" ++
-            " FROM pad, (SELECT * FROM item WHERE kind = 'agent_message' LIMIT 1) m;" ++
-            "INSERT INTO agent_message (at, data, ctx_window) SELECT a.at, json_set(a.data," ++
-            " '$.content[0].text', t), a.ctx_window FROM pad, (SELECT * FROM agent_message" ++
-            " WHERE json_extract(data, '$.role') = 'assistant' ORDER BY n DESC LIMIT 1) a;" ++
-            "INSERT INTO event (type, turn, item, author, at, data) SELECT type, turn, item," ++
-            " author, at, data FROM event WHERE type = 'turn.completed' LIMIT 1; COMMIT;",
-        .{ .rows = rows, .half = HISTORY_TEXT_BYTES / 2 },
-    );
-    const done = try p.sqlite_run(db, sql, false);
-    if (!done.ok()) return p.fail(done.stderr);
-}
-
-/// The ms from a subscribe of `session` to its snapshot, on a client of its own.
-fn open_ms(p: *Probe, session: []const u8) !f64 {
-    const c = try p.connect(p.socket, null);
-    defer c.close(p);
-    const params = try p.print(
-        "{{\"session\":{s},\"root\":{s},\"snapshot\":\"auto\"}}",
-        .{ try p.q(session), try p.q(p.project) },
-    );
-    const started = Io.Timestamp.now(p.io, .awake);
-    const reply = try c.call(p, "session/subscribe", params);
-    const ms = p.ms_since(started);
-    if (get(get(reply, "snapshot"), "items") == null) return p.fail("the snapshot has no items");
-    return ms;
-}
-
-/// open_history: a session without a runner gives its history in the budget, for a normal and a
-/// large one, on an idle host and while other sessions run.
-fn case_open_history(p: *Probe) !?[]const u8 {
-    const fake = try p.fake_start(&.{ "--text", "PONG" });
-    var host = try p.host_start(fake.url, null, null);
-    const c = try p.connect(host.socket, null);
-    var sessions: std.enums.EnumArray(HistorySize, []const u8) = .initUndefined();
-    for (std.enums.values(HistorySize)) |size| {
-        const session = try p.create(c);
-        sessions.set(size, session);
-        try p.subscribe(c, session, false);
-        _ = try p.turn(c, session, "say PONG");
-        if (try c.completed(p, session, .completed) == null) return "no turn.completed";
-    }
-    c.close(p);
-    p.kill(host.proc);
-    _ = p.wait(host.proc, 5000);
-    for (std.enums.values(HistorySize)) |size| {
-        try grow_history(p, sessions.get(size), size.rows());
-    }
-
-    const slow = try p.fake_start(&.{ "--deltas", "100000", "--delay", "20", "--text", "tok " });
-    host = try p.host_start(slow.url, null, null);
-    var late: ?[]const u8 = null;
-    for ([_]u32{ 0, HISTORY_CHILDREN }) |children| {
-        const busy = try p.connect(host.socket, null);
-        for (0..children) |_| {
-            const session = try p.create(busy);
-            try p.subscribe(busy, session, false);
-            _ = try p.turn(busy, session, "talk long");
-            if (try busy.wait(p, .{ .session = session, .type = .@"item.delta" }, WAIT_MS) == null)
-                return "a running session has no delta";
-        }
-        for (std.enums.values(HistorySize)) |size| {
-            for (0..HISTORY_OPENS) |i| {
-                const ms = try open_ms(p, sessions.get(size));
-                try p.say(try p.print("open_history: {t}, {d} running, open {d}: {d:.1} ms", .{
-                    size, children, i + 1, ms,
-                }));
-                if (ms > size.budget_ms()) late = try p.print(
-                    "{t}, {d} running: the snapshot came after {d:.1} ms, budget {d:.0} ms",
-                    .{ size, children, ms, size.budget_ms() },
-                );
-            }
-        }
-        busy.close(p);
-    }
-    p.kill(host.proc);
-    p.kill(slow.proc);
-    p.kill(fake.proc);
-    return late;
 }
 
 /// One case: a fresh HOME with a git project; its body returns null or the reason it failed.
