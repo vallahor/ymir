@@ -101,32 +101,37 @@ pub fn progress_bar(
         if (offset > 0) try segment(ctx, src, .{ .text = "lead" }, offset, .none);
         try segment(ctx, src, .{ .text = "band" }, band_part, fill);
     }
-    if (options.tick) |at| try tick_mark(ctx, id, clamp_part(at), options.track);
+    if (options.tick) |at| try tick_mark(ctx, clamp_part(at), options.track);
     ctx.close();
 }
 
-/// A mark that floats over the track, so it does not move the fill. It stays inside the track.
-fn tick_mark(ctx: *Context, bar: id_file.Id, at: f32, track: Track) Error!void {
-    const box = ctx.box_of(bar) orelse {
-        ctx.refresh(@src()); // The place needs the width of the track from the last layout.
-        return;
-    };
+/// A mark that floats over the track, so it does not move the fill. A space before it takes
+/// `at` of the track without the mark, so it stays inside the track at every width.
+fn tick_mark(ctx: *Context, at: f32, track: Track) Error!void {
     const mark = ctx.metrics.px(2, 1);
-    const id = try ctx.make_id(@src(), .none);
+    const height: element.Sizing = .{ .fixed = track.height(&ctx.metrics) };
     var declaration = element.box_declaration(ctx, .{
-        .width = .{ .fixed = mark },
-        .height = .{ .fixed = track.height(&ctx.metrics) },
-        .fill = .strong,
+        .width = .{ .percent = 1 },
+        .height = height,
     });
+    declaration.layout.padding.right = @intFromFloat(@ceil(mark));
     declaration.floating = .{
-        .offset = .{ .x = @round(@max(0, box.width - mark) * at) },
         .attach_to = .parent,
         .clip_to = .attached_parent,
         .pointer_capture_mode = .passthrough,
         .z_index = ctx.layer.z(),
     };
-    try ctx.open(id, declaration, .{ .color = .strong });
-    ctx.close();
+    const id = try ctx.make_id(@src(), .none);
+    try ctx.open(id, declaration, .{});
+    defer ctx.close();
+    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .percent = at }, .height = height });
+    element.box_end(ctx);
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = mark },
+        .height = height,
+        .fill = .strong,
+    });
+    element.box_end(ctx);
 }
 
 pub const RingOptions = struct {

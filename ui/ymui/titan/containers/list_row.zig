@@ -40,6 +40,7 @@ pub const Lead = union(enum) {
     space,
     icon: struct { icon: command.Icon, color: command.ColorToken = .muted },
     status: struct { tone: badges.Tone, name: []const u8 },
+    file: command.FileIcon,
 };
 
 pub const Options = struct {
@@ -55,11 +56,16 @@ pub const Options = struct {
     disabled: bool = false,
     size: metrics.ControlSize = .medium,
     tab_index: u16 = 0,
+    /// False: the list or the popover owns the one Tab stop and the keys, and marks its row with
+    /// `selected`.
+    tab_stop: bool = true,
 };
 
 pub const Row = struct {
     id: Id,
     disabled: bool,
+    /// A press on the row takes the focus.
+    focusable: bool,
     /// Enter or Space on the row.
     activated: bool,
     /// The pointer is over the row, also over a trailing control.
@@ -71,11 +77,13 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, options: Options) Erro
     assert(options.title.len > 0);
     assert(options.detail_part > 0 and options.detail_part < 1);
     const id = try ctx.make_id(src, options.key);
-    // `end` reads the click, after the trailing controls took theirs.
+    // `end` reads the press, after the trailing controls took their click and focus.
     const hit = try element.interact(ctx, src, id, .{
+        .tab = if (options.tab_stop) .stop else null,
         .disabled = options.disabled,
         .tab_index = options.tab_index,
         .click = false,
+        .focus = false,
     });
     const states = hit.states(options.selected, options.disabled);
     const look = try element.resolve_hover(ctx, src, id, .list, states);
@@ -109,6 +117,7 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, options: Options) Erro
     return .{
         .id = id,
         .disabled = options.disabled,
+        .focusable = options.tab_stop,
         .activated = hit.activated,
         .hovered = hit.hovered,
     };
@@ -122,6 +131,7 @@ pub fn end(ctx: *Context, row: Row) Error!bool {
     const hit = try element.interact(ctx, @src(), row.id, .{
         .tab = null,
         .disabled = row.disabled,
+        .focus = row.focusable,
     });
     return row.activated or hit.clicked;
 }
@@ -138,6 +148,10 @@ fn draw_lead(ctx: *Context, lead: Lead) Error!void {
         .icon => |face| _ = try element.label(ctx, @src(), face.icon.glyph(), .{
             .icon = face.icon,
             .color = face.color,
+            .wrap = .none,
+        }),
+        .file => |icon| _ = try element.label(ctx, @src(), "", .{
+            .file_icon = icon,
             .wrap = .none,
         }),
         .status => |state| try status_dot.show(ctx, @src(), state.tone, state.name, .{}),

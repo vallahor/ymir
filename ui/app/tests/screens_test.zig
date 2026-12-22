@@ -3567,7 +3567,8 @@ fn expect_toast_record(
     }
     try testing.expect(found_message and found_icon and found_fill and found_border);
     // The inset is not a button. The top of the button, outside the painted ×, is.
-    try t.click(.{ .x = close.x - 2, .y = close.y + 2 });
+    const hit_area = ctx.hit_area_of(ctx.find_tag(close_tag).?).?;
+    try t.click(.{ .x = hit_area.x - 1, .y = close.y + 2 });
     _ = try t.settle(ctx, screen);
     try testing.expect(ctx.find_tag(close_tag) != null);
     try t.click(.{ .x = close.x + 1, .y = close.y + 2 });

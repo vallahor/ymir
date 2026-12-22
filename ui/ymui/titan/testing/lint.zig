@@ -23,12 +23,12 @@ pub const Rule = enum(u8) {
     overlap,
     /// A control or a Tab stop with no label and no text inside it.
     unnamed,
-    /// A hit box under `HIT_SIDE_MIN` points on a side.
+    /// A hit area under `HIT_SIDE_MIN` points on a side.
     small_target,
 };
 
 /// WCAG 2.2, success criterion 2.5.8 (Target Size, Minimum), in points.
-pub const HIT_SIDE_MIN: f32 = 24;
+pub const HIT_SIDE_MIN: f32 = ymui.hit_area.SIDE_MIN;
 /// The part of a line's height that a clip may take: the leading, not the ink.
 const LINE_CUT_MAX: f32 = 0.3;
 /// The ancestors that a walk visits.
@@ -134,38 +134,6 @@ pub const Report = struct {
     }
 };
 
-fn is_control(role: Role) bool {
-    return switch (role) {
-        .button,
-        .toggle,
-        .list_item,
-        .segmented,
-        .text_field,
-        .link,
-        .choice,
-        .checkbox,
-        .radio,
-        .slider,
-        .tab,
-        .menu_item,
-        .tree_item,
-        => true,
-        .none,
-        .group,
-        .text,
-        .menu,
-        .dialog,
-        .heading,
-        .image,
-        .table,
-        .row,
-        .cell,
-        .progress,
-        .status,
-        => false,
-    };
-}
-
 const Control = struct {
     id: Id,
     role: Role,
@@ -223,7 +191,7 @@ const Lint = struct {
     fn collect(lint: *Lint) Allocator.Error!void {
         const ctx = lint.ctx;
         for (lint.frame.data) |data| {
-            if (data.id == .none or !is_control(data.semantic)) continue;
+            if (data.id == .none or !data.semantic.is_control()) continue;
             try lint.add_control(data.id, data.semantic, lint.frame.bytes(data.label));
         }
         for (ctx.tabs.stops.items) |stop| {
@@ -277,8 +245,9 @@ const Lint = struct {
         if (control.name.len == 0) try lint.add(.unnamed, control, null);
         if (lint.ctx.metrics.unit == .cell) return;
         // A Tab stop with no control role (a pane that scrolls) is not a pointer target.
-        if (!is_control(control.role)) return;
-        const side = @min(control.rect.width, control.rect.height);
+        if (!control.role.is_control()) return;
+        const area = lint.ctx.hit_area_of(control.id) orelse control.rect;
+        const side = @min(area.width, area.height);
         if (side < HIT_SIDE_MIN - 0.01) try lint.add(.small_target, control, null);
     }
 
@@ -286,11 +255,11 @@ const Lint = struct {
         const controls = lint.controls.values();
         const slack = lint.tolerance();
         for (controls, 0..) |*first, index| {
-            if (!is_control(first.role)) continue;
+            if (!first.role.is_control()) continue;
             const a = first.shown orelse continue;
             const layer = lint.ctx.ids.get(first.id).?.layer;
             for (controls[index + 1 ..]) |*second| {
-                if (!is_control(second.role)) continue;
+                if (!second.role.is_control()) continue;
                 const b = second.shown orelse continue;
                 const width = @min(a.x + a.width, b.x + b.width) - @max(a.x, b.x);
                 const height = @min(a.y + a.height, b.y + b.height) - @max(a.y, b.y);
@@ -652,12 +621,12 @@ const ModalScreen = struct {
     open: bool,
 
     pub fn run(screen: *ModalScreen, ctx: *Context) Error!void {
-        try RuleScreen.button(ctx, @src(), "page", "Page", 16, 24);
+        try RuleScreen.button(ctx, @src(), "page", "Page", 8, 24);
         if (!screen.open) return;
         const id = try element.box_begin(ctx, @src(), .{});
         try ctx.layer_push(.modal, id, 1, true, .block);
         defer ctx.layer_pop();
-        try RuleScreen.button(ctx, @src(), "modal", "Modal", 16, 24);
+        try RuleScreen.button(ctx, @src(), "modal", "Modal", 8, 24);
     }
 };
 
