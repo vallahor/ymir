@@ -1182,8 +1182,9 @@ pub const Store = struct {
         if (!reads_rows or count.kind != .int or total.kind != .int) return;
         if (total.u.i <= count.u.i) return;
         return eval.throw(ev, try ev.arena.print(
-            "{s}{{}}: a function step needs every row, but {d} of {d} rows were read (the row limit). " ++
-                "Next step: narrow path= or glob=, or put :where{{col=value}} before the function.",
+            "{s}{{}}: a function step needs every row, but {d} of {d} rows were read " ++
+                "(the row limit). Next step: narrow path= or glob=, or put " ++
+                ":where{{col=value}} before the function.",
             .{ @tagName(target.source.helper), count.u.i, total.u.i },
         ));
     }

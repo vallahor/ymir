@@ -4618,7 +4618,8 @@ fn exec_all(
     var start: i64 = @intCast(from);
     var last_end: i64 = -1;
     var left = matches_max;
-    // Bounded: a full pass has new matches, and each one ends after the last one of the pass before.
+    // Bounded: a full pass has new matches, and each one ends after the last one of the pass
+    // before.
     while (true) {
         const pass_max = @min(left, REGEX_PASS_MATCHES);
         const before = offsets.items.len;

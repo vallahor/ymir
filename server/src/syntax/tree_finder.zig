@@ -1282,7 +1282,11 @@ fn item_signature(
 
 /// `export const ` for a declarator of an exported JS or TS variable: the outline item is the
 /// declarator, and its signature must show the export as the one of a function does.
-fn export_prefix(arena: Allocator, data: []const u8, declarator: ts.Node) Allocator.Error![]const u8 {
+fn export_prefix(
+    arena: Allocator,
+    data: []const u8,
+    declarator: ts.Node,
+) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, ts.kind(declarator), "variable_declarator")) return "";
     const list = ts.ts_node_parent(declarator);
     if (ts.ts_node_is_null(list)) return "";

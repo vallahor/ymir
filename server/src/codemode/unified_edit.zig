@@ -1165,7 +1165,8 @@ fn resolve_targets(
             }
             if (found.truncated) {
                 return .{ .err = try arena.print(
-                    "Error: edit{{}}: glob \"{s}\" matches over {d} files. No file was written.\n" ++
+                    "Error: edit{{}}: glob \"{s}\" matches over {d} files. " ++
+                        "No file was written.\n" ++
                         "Next step: narrow the glob pattern or pass explicit paths={{...}}.",
                     .{ globs, file_helpers.FILES_MAX },
                 ) };

@@ -9479,8 +9479,10 @@ test "codemode edit: a glob selects the files that grep searches, never an ignor
     const same = try tree.run(
         \\local out = {}
         \\for _, t in ipairs{
-        \\  {glob="**/*.txt"}, {glob="*.txt"}, {glob="src/**/*.txt"}, {glob="src/**/*.txt,!*/deep/*"},
-        \\  {path="src", glob="*.txt"}, {path="src", glob="**/*.txt"}, {path={"src", "other"}, glob="*.txt"},
+        \\  {glob="**/*.txt"}, {glob="*.txt"},
+        \\  {glob="src/**/*.txt"}, {glob="src/**/*.txt,!*/deep/*"},
+        \\  {path="src", glob="*.txt"}, {path="src", glob="**/*.txt"},
+        \\  {path={"src", "other"}, glob="*.txt"},
         \\} do
         \\  local want = grep{pattern="old_name", path=t.path, glob=t.glob}.paths
         \\  local got = edit{path=t.path, glob=t.glob, find="old_name", with="new_name", dry=true}
@@ -9495,7 +9497,9 @@ test "codemode edit: a glob selects the files that grep searches, never an ignor
     try testing.expect(!same.is_error);
     try expect_has(same.text, "same same same same same same same");
 
-    const edited = try tree.run("edit{path='src', glob='**/*.txt', find='old_name', with='new_name'}");
+    const edited = try tree.run(
+        \\edit{path='src', glob='**/*.txt', find='old_name', with='new_name'}
+    );
     try testing.expect(!edited.is_error);
     var buffer: [64]u8 = undefined;
     for (kept) |path| {
@@ -14968,7 +14972,8 @@ test "codemode lazy collections: a join, a function and an unused map read compl
     try testing.expect(r.result.failed);
     try expect_has(r.result.text, "1 of 70000 rows were read");
     try r.go(
-        \\return symbols{kind="calls", path="."}:limit(1):where(function(r) return r.leaf == "f" end)
+        \\return symbols{kind="calls", path="."}:limit(1)
+        \\  :where(function(r) return r.leaf == "f" end)
     , o);
     try testing.expect(!r.result.failed);
 }
@@ -14985,8 +14990,8 @@ test "codemode lazy collections: files joined with counts of grep have the count
         ) std.mem.Allocator.Error!Result {
             return .{ .text = "summary: rows\n", .details_json = try a.dupe(
                 u8,
-                "{\"rows\":[{\"path\":\"a.txt\"},{\"path\":\"b.zig\"},{\"path\":\"deep/one/c.txt\"}]," ++
-                    "\"count\":3,\"total\":3,\"more\":false}",
+                "{\"rows\":[{\"path\":\"a.txt\"},{\"path\":\"b.zig\"}," ++
+                    "{\"path\":\"deep/one/c.txt\"}],\"count\":3,\"total\":3,\"more\":false}",
             ) };
         }
     };

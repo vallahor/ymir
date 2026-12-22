@@ -2278,8 +2278,8 @@ fn extract_import_node(
             }
             if (import_kind == .call_expression) {
                 const callee = callee_of(node, kind, source) orelse return null;
-                const callee_kind: ImportKind = switch (std.meta.stringToEnum(RequireCallee, callee) orelse
-                    return null) {
+                const known = std.meta.stringToEnum(RequireCallee, callee) orelse return null;
+                const callee_kind: ImportKind = switch (known) {
                     .import => .dynamic,
                     .require => .require,
                     .require_relative => return null,
