@@ -11615,8 +11615,7 @@ fn draw_card(
                 .child(div().w(.grow).h(.grow))
                 .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
                 .child(kit.Gap.w(if (pixels)
-                @max(0, ctx.metrics.gap(.sm) + kit.Chevron.icon_of(false).side(&ctx.metrics) -
-                    @as(f32, @floatFromInt(ctx.metrics.border(.thin))))
+                ctx.metrics.gap(.sm) + kit.Chevron.icon_of(false).side(&ctx.metrics)
             else
                 1)));
         }

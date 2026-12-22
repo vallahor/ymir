@@ -461,7 +461,7 @@ test "timeline find: reveal opens the work group and scrolls to the matched outp
     defer s.deinit();
     try t.expect(std.mem.find(u8, s.renderer.recorded(), "at end") == null);
     try s.open("ONE at end");
-    try s.see("1/1");
+    try s.see("1 of 1");
     try s.see("role=mono color=muted \"ONE at end\"");
     // no reference test: app_tools.odin:705-718 (a tall output shows its end: the hit there
     // needs no Show all); `git grep -n tfind_out_line a0301b53d -- 'src/gui/*test*'` (none)
