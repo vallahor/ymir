@@ -490,6 +490,26 @@ pub fn route_pin_get(
     return kv_get(db, buffer, key);
 }
 
+const WORKFLOW_MODELS_KEY = "workflow_models";
+
+/// Keeps the models that the last workflow start of the project could select; the host resolves
+/// the short model names of nested starts from them.
+pub fn workflow_models_put(db: Db, value: []const u8) Error!void {
+    try kv_put(db, WORKFLOW_MODELS_KEY, value);
+}
+
+/// The value of the last `workflow_models_put`; "" when there is none.
+pub fn workflow_models_get(
+    db: Db,
+    arena: std.mem.Allocator,
+) (Error || error{OutOfMemory})![]const u8 {
+    var statement = try db.prepare("SELECT value FROM kv WHERE key = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, WORKFLOW_MODELS_KEY);
+    if (!try statement.step()) return "";
+    return arena.dupe(u8, statement.column_text(0));
+}
+
 /// An open inline stage started by `subagent.<verb>{inline=true}` for a main or oracle caller.
 pub const InlineStageRow = struct {
     owner: []const u8,

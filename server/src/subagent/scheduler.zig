@@ -4142,16 +4142,32 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
 
         /// The args of a nested `.zon` workflow after the checks of its contract.
         fn nested_args(
+            self: *@This(),
             arena: std.mem.Allocator,
             spec: workflow_runtime.WorkflowChildSpec,
             zon_source: ?[]const u8,
-        ) error{OutOfMemory}!NestedArgs {
-            const source = zon_source orelse return .{ .ok = spec.args_json };
-            const contract = (try workflow_contract.Contract.parse(
+        ) workflow_runtime.CallbackError!NestedArgs {
+            const call = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                spec.call_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .refused = "workflow.start: the call is not valid JSON" },
+            };
+            const choice: workflow_contract.Choice =
+                if (call == .object) .from(call.object) else .{};
+            const known = if (zon_source) |source| try workflow_contract.Contract.parse(
                 arena,
                 if (spec.name.len > 0) spec.name else std.fs.path.stem(spec.path),
                 source,
-            )) orelse return .{ .ok = spec.args_json };
+            ) else null;
+            var contract = known orelse return if (choice.is_empty())
+                .{ .ok = spec.args_json }
+            else
+                .{ .refused = "workflow.start: " ++ workflow_contract.LUA_CHOICE_REFUSAL };
+            if (spec.name.len == 0) contract.path = spec.path;
             const args: ?std.json.Value = if (spec.args_json.len == 0) null else parsed: {
                 break :parsed std.json.parseFromSliceLeaky(
                     std.json.Value,
@@ -4163,7 +4179,13 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     else => return .{ .refused = "workflow.start: args is not valid JSON" },
                 };
             };
-            return switch (try contract.admit(arena, .nested, args, .{}, &.{})) {
+            const stored = db_module.workflow_models_get(self.scheduler.db, arena) catch |err|
+                return map_err(err);
+            const available: workflow_contract.Available = .{
+                .models = try workflow_contract.stored_models(arena, stored),
+                .current = self.model,
+            };
+            return switch (try contract.admit(arena, .nested, args, choice, available)) {
                 .ok => |value| .{ .ok = try std.json.Stringify.valueAlloc(arena, value, .{}) },
                 .refused => |why| .{
                     .refused = try arena.print("workflow.start: {s}", .{why}),
@@ -4251,7 +4273,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (wf_code.len == 0) {
                 return .{ .refused = "workflow.start: nested workflow resolved empty code" };
             }
-            const wf_args = switch (try nested_args(arena, spec, zon_source)) {
+            const wf_args = switch (try self.nested_args(arena, spec, zon_source)) {
                 .ok => |json| json,
                 .refused => |why| return .{ .refused = why },
             };
