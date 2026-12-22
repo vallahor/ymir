@@ -148,14 +148,6 @@ pub const ClientSettings = struct {
         cs.update_url_len = @intCast(len);
     }
 
-    pub fn has_focused_trigger(cs: *const ClientSettings, focus: titan.Id) bool {
-        if (focus == .none) return false;
-        for (cs.trig_field_id) |id| {
-            if (id == focus) return true;
-        }
-        return false;
-    }
-
     pub fn reset_triggers(cs: *ClientSettings) void {
         cs.triggers = state.TRIGGERS_DEFAULT;
         cs.trig_bad = @splat(false);

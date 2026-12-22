@@ -712,29 +712,23 @@ fn draw_subtle_segmented(
     tag: []const u8,
 ) Error!bool {
     const group = try elements.open(ctx).begin_and_close(ctx, div().at(src).tag(tag)
+        .semantic(.segmented)
         .flex_row().items_center().p(.xs).gap(.xs).rounded(.group).bg(.surface));
     defer group.end(ctx);
     var changed = false;
     for (labels, 0..) |text_label, at| {
         const active = selected.* == at;
-        const key: titan.id.Key = .{ .number = at };
-        const id = try ctx.make_id(src, key);
         var item_tag: Message = .{};
         item_tag.print("{s}.{d}", .{ tag, at });
-        const item = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
-            .tag(item_tag.get())
-            .flex_row().items_center().px(.sm).py(.xs).rounded(.inner)
-            .bg(if (active) .raised else .none)
-            .hover(.{ .bg = if (active) .raised else .hover }));
-        _ = try titan.label(ctx, @src(), text_label, .{
-            .key = key,
+        const fired = try titan.Button.draw(ctx, src, text_label, .{
+            .key = .{ .number = at },
+            .tag = item_tag.get(),
+            .variant = .subtle,
+            .size = .medium,
             .role = .small,
-            .color = if (active) .strong else .muted,
-            .wrap = .none,
+            .on = active,
         });
-        item.end(ctx);
-        const hit = try titan.element.interact(ctx, src, id, .{ .click = true });
-        if (hit.clicked and !active) {
+        if (fired and !active) {
             selected.* = @intCast(at);
             changed = true;
         }
@@ -2158,7 +2152,7 @@ fn draw_breakdown(
                     .rounded(.pill).fill_override(prov_style.color));
             }
             name_stack.end(ctx);
-            if (can_inspect and line_hit.clicked) {
+            if (can_inspect and line_hit.fired()) {
                 const cost_share = if (page.summary.cost.total > 0)
                     row.cost.total / page.summary.cost.total
                 else
@@ -2239,7 +2233,7 @@ fn draw_breakdown(
                     .h(.{ .fixed = layout.row_bar_h })
                     .rounded(.pill).fill_override(prov_style.color));
             }
-            if (can_inspect and line_hit.clicked) {
+            if (can_inspect and line_hit.fired()) {
                 const cost_share = if (page.summary.cost.total > 0)
                     row.cost.total / page.summary.cost.total
                 else
