@@ -5954,6 +5954,115 @@ test "workflow contract: the call in the chip directive starts each bundled work
     }
 }
 
+test "workflow contract: pipeline runs a script-only child that does not declare task" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir/workflows");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/workflows/layout_probe.zon", .data =
+        \\.{
+        \\    .name = "layout_probe",
+        \\    .stages = .{
+        \\        .{ .id = "probe", .kind = .script, .script = "return { ok = true }" },
+        \\    },
+        \\}
+    });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(cwd);
+    const entry = bundled.lookup("pipeline") orelse return error.TestUnexpectedResult;
+    var compiled = try zon_workflow.parse_and_compile(gpa, entry.source, entry.name);
+    defer compiled.deinit(gpa);
+    const code = switch (compiled) {
+        .ok => |text| text,
+        .invalid => return error.TestUnexpectedResult,
+    };
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(16);
+    defer s.deinit();
+    var wf = try make_workflow("yw_pipe_probe0001", "session:s1", entry.name, code);
+    try wf.set(gpa, "cwd", cwd);
+    try wf.set(
+        gpa,
+        "workflow_args",
+        "{\"task\":\"check\",\"workflows\":[\"layout_probe\",\"layout_probe\"]}",
+    );
+    const root = try s.start(wf);
+    for (0..8) |_| {
+        if (!s.actor.get(root).state.live()) break;
+        rig.fake_clock.wall += 50;
+        try s.send(.tick);
+    }
+    const result = s.actor.get(root);
+    errdefer std.debug.print("{s} {s}\n", .{ result.result, result.@"error" });
+    try testing.expectEqual(run_module.State.done, result.state);
+    try testing.expect(std.mem.find(u8, result.result, "\"ok\":true") != null);
+    var children: u32 = 0;
+    for (s.actor.entries.items) |item| {
+        if (!std.mem.eql(u8, item.run.workflow_name, "layout_probe")) continue;
+        children += 1;
+        try testing.expectEqual(run_module.State.done, item.run.state);
+    }
+    try testing.expectEqual(2, children);
+}
+
+test "workflow contract: parallel branches get the task and the model of their stage id" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\.{
+        \\    .name = "split",
+        \\    .stages = .{
+        \\        .{
+        \\            .id = "both",
+        \\            .kind = .parallel,
+        \\            .branches = .{
+        \\                .{ .id = "left", .role = .review, .task = "A" },
+        \\                .{ .id = "right", .role = .review, .task = "B" },
+        \\                .{ .id = "sub", .workflow = "docs" },
+        \\            },
+        \\        },
+        \\    },
+        \\}
+    ;
+    const known = (try contract.Contract.parse(arena, "split", source)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(known.implicit_task);
+
+    var compiled = try zon_workflow.parse_and_compile(gpa, source, "split");
+    defer compiled.deinit(gpa);
+    const code = switch (compiled) {
+        .ok => |text| text,
+        .invalid => return error.TestUnexpectedResult,
+    };
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(16);
+    defer s.deinit();
+    var wf = try make_workflow("yw_split_model001", "session:s1", "split", code);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"ROOT\",\"model\":\"all/model\"," ++
+        "\"models\":{\"left\":\"left/model\",\"sub\":\"sub/model\"}}");
+    _ = try s.start(wf);
+    var agents: u32 = 0;
+    for (s.actor.entries.items) |item| {
+        if (item.run.role == .workflow) continue;
+        agents += 1;
+        const want = if (std.mem.endsWith(u8, item.run.task, "\n\nA"))
+            "left/model"
+        else if (std.mem.endsWith(u8, item.run.task, "\n\nB"))
+            "all/model"
+        else
+            "sub/model";
+        try testing.expectEqualStrings(want, item.run.model);
+        if (std.mem.eql(u8, want, "sub/model")) {
+            try testing.expect(std.mem.find(u8, item.run.task, "ROOT") != null);
+        }
+    }
+    try testing.expectEqual(3, agents);
+}
+
 test "workflow project .zon starters: zig_lane, pr_review, ralph_loop validate and catalog" {
     const gpa = testing.allocator;
     const io = testing.io;

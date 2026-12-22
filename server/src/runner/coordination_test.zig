@@ -1844,6 +1844,10 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
         .{ .args = "{\"task\":\"x\",\"sync\":1}", .why = "undeclared argument \"sync\" (declared" },
         .{ .args = "{}", .why = "missing required input \"task\"" },
         .{
+            .args = "{\"task\":\"x\",\"_inherited\":true}",
+            .why = "undeclared argument \"_inherited\"",
+        },
+        .{
             .args = "{\"task\":\"x\",\"effort\":\"most\"}",
             .why = "effort must",
             .contract = false,

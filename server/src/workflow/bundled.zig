@@ -682,7 +682,8 @@ const PIPELINE_ZON =
     \\                \\    local hdr = "\n\nPrevious (" .. prev_name .. "):\n"
     \\                \\    step_task = step_task .. hdr .. prev_out
     \\                \\  end
-    \\                \\  local wf_args = _nested("run_chain", { task = step_task })
+    \\                \\  local defaults = { task = step_task, _inherited = true }
+    \\                \\  local wf_args = _nested("run_chain", defaults)
     \\                \\  local s = workflow.start{ name = wf_name, args = wf_args }
     \\                \\  stage_runs[wf_name] = s.run
     \\                \\  ctx.runs[wf_name] = s.run

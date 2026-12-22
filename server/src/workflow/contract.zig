@@ -29,9 +29,12 @@ const NEST_DEPTH_MAX: u32 = 8;
 const ChoiceKey = enum { model, effort, models };
 /// Keys that the compiled script reads in each workflow: the run label and the backlog query.
 const RuntimeKey = enum { query, query_skip, name, title, label };
-/// Set by the compiler on the default args of a nested stage, which can hold more than the nested
-/// workflow declares.
+/// Set on the default args of a nested stage, which can hold more than the nested workflow
+/// declares. Only a call of a running workflow may use it.
 pub const INHERITED_KEY = "_inherited";
+
+/// Who makes the call that `admit` checks.
+pub const Origin = enum { caller, nested };
 
 /// What a workflow does to files.
 pub const Effect = enum {
@@ -99,6 +102,10 @@ pub const Contract = struct {
             if (std.mem.find(u8, source, use) != null) break true;
         } else for (spec.stages) |stage| {
             if (stage.workflow != null and stage.args == null) break true;
+            for (stage.branches) |branch| {
+                if (branch.workflow != null and branch.args == null) break;
+            } else continue;
+            break true;
         } else false;
         return .{
             .name = name,
@@ -181,6 +188,7 @@ pub const Contract = struct {
     pub fn admit(
         contract: Contract,
         arena: Allocator,
+        origin: Origin,
         args: ?Value,
         choice: Choice,
         available: []const agent_module.Model,
@@ -195,7 +203,7 @@ pub const Contract = struct {
             ),
             else => return contract.refuse(arena, "args must be a table with named inputs"),
         } else .empty;
-        const inherited = given.contains(INHERITED_KEY);
+        const inherited = origin == .nested and given.contains(INHERITED_KEY);
         var merged = choice;
         var out: std.json.ObjectMap = .empty;
         for (given.keys(), given.values()) |key, value| {
@@ -552,7 +560,12 @@ test "workflow contract: admit refuses undeclared and missing inputs and keeps t
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const contract = (try Contract.parse(arena, "judge", bundled.lookup("judge").?.source)).?;
-    const Case = struct { args: []const u8, choice: []const u8 = "{}", want: []const u8 };
+    const Case = struct {
+        args: []const u8,
+        choice: []const u8 = "{}",
+        origin: Origin = .caller,
+        want: []const u8,
+    };
     const cases = [_]Case{
         .{ .args = "{\"task\":\"x\"}", .want = "{\"task\":\"x\"}" },
         .{
@@ -562,7 +575,24 @@ test "workflow contract: admit refuses undeclared and missing inputs and keeps t
                 "\"effort\":\"low\",\"models\":" ++
                 "{\"score\":\"claude-subscription/claude-fable-5-2\"}}",
         },
-        .{ .args = "{\"task\":\"x\",\"item\":1,\"_inherited\":true}", .want = "{\"task\":\"x\"}" },
+        .{
+            .args = "{\"task\":\"x\",\"item\":1,\"_inherited\":true}",
+            .origin = .nested,
+            .want = "{\"task\":\"x\"}",
+        },
+        .{
+            .args = "{\"task\":\"x\",\"_inherited\":true}",
+            .want = "undeclared argument \"_inherited\" (declared: task); nothing started\n",
+        },
+        .{
+            .args = "{\"_inherited\":true,\"task\":\"x\",\"item\":1}",
+            .want = "undeclared argument \"_inherited\" (declared: task); nothing started\n",
+        },
+        .{
+            .args = "{\"task\":\"x\",\"item\":1}",
+            .origin = .nested,
+            .want = "undeclared argument \"item\" (declared: task); nothing started\n",
+        },
         .{ .args = "{\"task\":\"x\",\"of\":\"y\"}", .want = "undeclared argument \"of\" " ++
             "(declared: task); nothing started\nworkflow judge: " },
         .{ .args = "[]", .want = "missing required input \"task\"; nothing started\nworkflow " },
@@ -576,7 +606,14 @@ test "workflow contract: admit refuses undeclared and missing inputs and keeps t
     for (cases) |case| {
         const args = try std.json.parseFromSliceLeaky(Value, arena, case.args, .{});
         const choice = try std.json.parseFromSliceLeaky(Value, arena, case.choice, .{});
-        switch (try contract.admit(arena, args, .from(choice.object), &TEST_MODELS)) {
+        const got = try contract.admit(
+            arena,
+            case.origin,
+            args,
+            .from(choice.object),
+            &TEST_MODELS,
+        );
+        switch (got) {
             .ok => |value| try testing.expectEqualStrings(
                 case.want,
                 try std.json.Stringify.valueAlloc(arena, value, .{}),

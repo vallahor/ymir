@@ -4163,7 +4163,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     else => return .{ .refused = "workflow.start: args is not valid JSON" },
                 };
             };
-            return switch (try contract.admit(arena, args, .{}, &.{})) {
+            return switch (try contract.admit(arena, .nested, args, .{}, &.{})) {
                 .ok => |value| .{ .ok = try std.json.Stringify.valueAlloc(arena, value, .{}) },
                 .refused => |why| .{
                     .refused = try arena.print("workflow.start: {s}", .{why}),

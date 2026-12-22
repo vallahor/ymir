@@ -2947,11 +2947,13 @@ pub fn step(runner: *Runner) !void {
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const directive = try runner.workflow_directive(arena, user.input.text);
-        const prefix = if (directive.len == 0)
-            ""
-        else
-            try std.mem.concat(arena, u8, &.{ directive, "\n\n" });
+        const prefix = entry.steer_prefix orelse made: {
+            const directive = try runner.workflow_directive(arena, user.input.text);
+            const gap = if (directive.len == 0) "" else "\n\n";
+            const text = try std.mem.concat(runner.gpa, u8, &.{ directive, gap });
+            entry.steer_prefix = text;
+            break :made text;
+        };
         // A turn can finish before its final output reaches the runner.
         const tracked = try runner.agent.submit(user, .steer, prefix);
         if (tracked orelse try runner.agent.steer(.{

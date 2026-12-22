@@ -13926,7 +13926,7 @@ fn workflow_args(
             (keys != null and (keys.?.contains("model") or keys.?.contains("models")));
         const agent = if (selects) coordination.agent else null;
         const available = if (agent) |source| try source.models(arena) else &.{};
-        return known.admit(arena, args, choice, available);
+        return known.admit(arena, .caller, args, choice, available);
     }
     if (!choice.is_empty()) return .{
         .refused = "model, effort and models are for .zon workflows; a Lua workflow gets " ++
