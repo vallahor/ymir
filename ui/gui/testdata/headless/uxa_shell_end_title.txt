@@ -1,0 +1,12 @@
+# SHELL-08: the End session dialog must name the session by its title, not by its id.
+size 1400 900
+wait "Send a prompt to start"
+click "alpha one"
+agent-expect get_messages 3000
+wait-session aaa 3000
+settle
+rclick "=alpha one" #3
+wait "=End session"
+click "=End session"
+wait "End this session?"
+expect-not "aaa"

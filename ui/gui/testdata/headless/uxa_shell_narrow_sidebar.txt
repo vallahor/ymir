@@ -1,0 +1,7 @@
+# SHELL-03: a sidebar that shows must keep a usable width.
+size 1400 900
+wait "Send a prompt to start"
+size 740 700
+settle
+expect "<Oct_Chevron_Down>"
+expect "Search"

@@ -91,9 +91,10 @@ const USES = [_]Uses{
         "menu_covers", "dismiss_subagents", "sidebar_reason_arrow",
     } },
     .{ .builder = .sidebar_menus, .scripts = &.{
-        "sidebar_menus",    "a11y_keys_tips",      "a11y_keys_palette", "sidebar_hide",
-        "wave2_menus",      "wave3_end_shortcuts", "tooltip",           "a11y_keys_menus",
-        "audit_menu_inset",
+        "sidebar_menus",            "a11y_keys_tips",          "a11y_keys_palette",          "sidebar_hide",
+        "wave2_menus",              "wave3_end_shortcuts",     "tooltip",                    "a11y_keys_menus",
+        "audit_menu_inset",         "uxa_shell_menus",         "uxa_shell_palette",          "uxa_shell_end_title",
+        "uxa_shell_switcher_focus", "uxa_shell_switcher_jump", "uxa_shell_switcher_columns", "uxa_shell_switcher_clip",
     } },
     .{ .builder = .btw, .scripts = &.{
         "btw", "oracle", "tabs_follow", "queue_images_btw", "queue_images_sessions",
@@ -144,7 +145,9 @@ const USES = [_]Uses{
     .{ .builder = .subagent_review_nest, .scripts = &.{"subagent_review_nest"} },
     .{ .builder = .subagent_spawn_hierarchy, .scripts = &.{"subagent_spawn_hierarchy"} },
     .{ .builder = .tabs_order, .scripts = &.{"tabs_order"} },
-    .{ .builder = .tabs_scroll, .scripts = &.{ "tabs_scroll", "tabs_scroll_reverse" } },
+    .{ .builder = .tabs_scroll, .scripts = &.{
+        "tabs_scroll", "tabs_scroll_reverse", "uxa_shell_tabs", "uxa_shell_crumb_id",
+    } },
     .{ .builder = .ymir_subagent_model, .scripts = &.{"ymir_subagent_model"} },
     .{ .builder = .subagent_diff_source, .scripts = &.{
         "subagent_diff_source", "subagent_diff_header",

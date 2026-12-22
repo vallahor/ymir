@@ -1,0 +1,20 @@
+# The palette: no match, Escape, and a small window.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+k
+wait "Actions"
+type "zzzzqq"
+settle
+expect "No match"
+key esc
+wait-gone "No match"
+size 600 420
+key cmd+k
+wait "Actions"
+key esc
+wait-gone "Actions"
+size 1400 900
+settle
+type "focus check"
+settle
+expect "focus check"

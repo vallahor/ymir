@@ -1,0 +1,9 @@
+# SHELL-05: the quick switcher must fit a small window, with its footer.
+size 1400 900
+wait "Send a prompt to start"
+size 480 420
+click "Send a prompt to start"
+key cmd+p
+wait "Commands"
+settle
+expect "Esc close"

@@ -1,0 +1,7 @@
+# SHELL-10 (D3): the titles of all result rows share one left edge.
+size 1400 900
+wait "Send a prompt to start"
+click "Search"
+wait "Commands"
+settle
+expect-x "alpha one" 2 "Open folder" 1 1

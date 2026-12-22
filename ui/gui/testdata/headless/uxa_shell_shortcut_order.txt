@@ -1,0 +1,8 @@
+# SHELL-14: one order of the modifier signs in the palette.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+k
+wait "Actions"
+type "usage"
+settle
+expect-not "⇧⌘U"

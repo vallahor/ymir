@@ -1,0 +1,9 @@
+# SHELL-09: the search field must stay in place while the results shrink.
+size 1400 900
+wait "Send a prompt to start"
+click "Search"
+wait "Commands"
+expect-y "Commands" 1 "Send a prompt to start" 1 200
+type "beta"
+wait 300
+expect-y "Commands" 1 "Send a prompt to start" 1 200

@@ -1,0 +1,10 @@
+# SHELL-06: Escape in the Usage window gives the keyboard back to the composer.
+size 1400 900
+wait "Send a prompt to start"
+click 240 876
+wait "All providers"
+key esc
+wait-gone "All providers"
+type "a1"
+settle
+expect "a1"
