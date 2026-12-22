@@ -54,10 +54,13 @@ pub const LoadedWorkflow = struct {
     path: []u8,
     code: []u8,
     format: WorkflowFormat = .lua,
+    /// The `.zon` bytes that `code` was compiled from; null for a Lua workflow.
+    zon_source: ?[]u8 = null,
     pub fn deinit(self: *LoadedWorkflow, gpa: Allocator) void {
         gpa.free(self.name);
         gpa.free(self.path);
         gpa.free(self.code);
+        if (self.zon_source) |source| gpa.free(source);
         self.* = undefined;
     }
 };
@@ -137,6 +140,8 @@ pub const CatalogEntry = struct {
     when: []u8,
     tags: [][]u8,
     target: ?[]u8,
+    /// The `.zon` bytes, from which `contract.zig` renders the inputs; null for Lua.
+    zon_source: ?[]u8 = null,
 
     pub fn deinit(self: *CatalogEntry, gpa: Allocator) void {
         gpa.free(self.name);
@@ -145,6 +150,7 @@ pub const CatalogEntry = struct {
         for (self.tags) |t| gpa.free(t);
         gpa.free(self.tags);
         if (self.target) |t| gpa.free(t);
+        if (self.zon_source) |source| gpa.free(source);
         self.* = undefined;
     }
 };
@@ -587,6 +593,8 @@ pub fn read_and_validate_workflow(
     };
     var owned_code: ?[]u8 = code;
     errdefer if (owned_code) |buf| gpa.free(buf);
+    var zon_source: ?[]u8 = null;
+    errdefer if (zon_source) |buf| gpa.free(buf);
 
     if (code.len > run_module.WORKFLOW_CODE_MAX) {
         const detail = try gpa.print(
@@ -725,15 +733,21 @@ pub fn read_and_validate_workflow(
                 rel_path,
                 cb_lua,
             );
-            gpa.free(code);
+            zon_source = code;
             owned_code = null;
             switch (compiled) {
-                .invalid => |diag| return make_refused(gpa, .syntax_error, diag),
+                .invalid => |diag| {
+                    gpa.free(code);
+                    zon_source = null;
+                    return make_refused(gpa, .syntax_error, diag);
+                },
                 .ok => |lua_code| {
                     owned_code = lua_code;
                     if (try validate_lua_syntax(gpa, lua_code)) |diag| {
                         gpa.free(lua_code);
                         owned_code = null;
+                        gpa.free(code);
+                        zon_source = null;
                         return make_refused(gpa, .syntax_error, diag);
                     }
                 },
@@ -755,6 +769,7 @@ pub fn read_and_validate_workflow(
         .path = owned_path,
         .code = final_code,
         .format = format,
+        .zon_source = zon_source,
     } };
 }
 
@@ -968,11 +983,13 @@ pub fn load_bundled_workflow(
         .ok => |lua_code| {
             errdefer gpa.free(lua_code);
             const owned_name = try gpa.dupe(u8, entry.name);
+            errdefer gpa.free(owned_name);
             return .{ .ok = .{
                 .name = owned_name,
                 .path = display,
                 .code = lua_code,
                 .format = .zon,
+                .zon_source = try gpa.dupe(u8, entry.source),
             } };
         },
     }
@@ -1050,7 +1067,13 @@ fn read_catalog_entry(
         var meta = try zon_workflow.parse_meta(gpa, entry.source, entry.name);
         defer meta.deinit(gpa);
         switch (meta) {
-            .ok => |m| return try catalog_from_meta(gpa, entry.name, .bundled, m),
+            .ok => |m| return try catalog_from_meta(
+                gpa,
+                entry.name,
+                .bundled,
+                m,
+                entry.source,
+            ),
             .invalid => return null,
         }
     }
@@ -1087,7 +1110,7 @@ fn read_file_catalog_entry(
         var meta = try zon_workflow.parse_meta(gpa, bytes, resolved.rel_path);
         defer meta.deinit(gpa);
         switch (meta) {
-            .ok => |m| return try catalog_from_meta(gpa, name, tier, m),
+            .ok => |m| return try catalog_from_meta(gpa, name, tier, m, bytes),
             .invalid => return null,
         }
     }
@@ -1119,6 +1142,7 @@ fn catalog_from_meta(
     name: []const u8,
     tier: CatalogTier,
     m: zon_workflow.WorkflowMeta,
+    source: []const u8,
 ) error{OutOfMemory}!CatalogEntry {
     const owned_name = try gpa.dupe(u8, name);
     errdefer gpa.free(owned_name);
@@ -1137,6 +1161,8 @@ fn catalog_from_meta(
         done = i + 1;
     }
     const owned_target = if (m.target) |t| try gpa.dupe(u8, t) else null;
+    errdefer if (owned_target) |t| gpa.free(t);
+    const owned_source = try gpa.dupe(u8, source);
     return .{
         .name = owned_name,
         .tier = tier,
@@ -1145,6 +1171,7 @@ fn catalog_from_meta(
         .when = owned_when,
         .tags = tags,
         .target = owned_target,
+        .zon_source = owned_source,
     };
 }
 

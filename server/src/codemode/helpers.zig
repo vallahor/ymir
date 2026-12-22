@@ -439,9 +439,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .workflow = .{
         .fields = &.{
-            "action",          "code",  "path", "name",   "args",
-            "ref",             "run",   "id",   "inline", "idempotency_key",
-            "source_revision", "match", "tag",  "tier",
+            "action",          "code",   "path", "name",   "args",
+            "ref",             "run",    "id",   "inline", "idempotency_key",
+            "source_revision", "match",  "tag",  "tier",   "model",
+            "effort",          "models",
         },
         .usage = "workflow.start{name=|path=|code=, args?}, " ++
             "workflow.run{name=|path=|code=, args?, inline?}, " ++
@@ -1012,7 +1013,8 @@ fn lua_workflow_action(
         try lib.check_table(ev, args, 0, fn_name);
     const allowed: []const []const u8 = switch (action) {
         .run, .start => &.{
-            "code", "path", "name", "args", "inline", "idempotency_key", "source_revision",
+            "code",            "path",            "name", "args", "model", "effort", "models", "inline",
+            "idempotency_key", "source_revision",
         },
         .@"resume" => &.{ "ref", "run", "id" },
         .patch => &.{ "run", "ref", "id", "code" },

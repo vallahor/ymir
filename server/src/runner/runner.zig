@@ -2823,14 +2823,7 @@ fn begin_prompt(
     // The model sees the restart ledger, shell lines, and workflow chip directives first;
     // the user item keeps clean user text.
     defer runner.command_context.clearRetainingCapacity();
-    const wf_chips = @import("../workflow/prompt_chips.zig");
-    const wf_directive = try wf_chips.build_directive(
-        arena,
-        runner.io,
-        runner.work,
-        runner.home,
-        input.text,
-    );
+    const wf_directive = try runner.workflow_directive(arena, input.text);
     var prefix_parts: std.ArrayList([]const u8) = .empty;
     if (restart_ledger.len > 0) try prefix_parts.append(arena, restart_ledger);
     if (runner.command_context.items.len > 0) {
@@ -2858,6 +2851,16 @@ fn begin_prompt(
     if (model_prefix.len == 0) return runner.agent.prompt(input);
     const text = try std.mem.concat(arena, u8, &.{ model_prefix, input.text });
     try runner.agent.prompt(.{ .text = text, .images = input.images });
+}
+
+/// The directive for the `/workflow:<name>` chips of a user message; "" when it has none.
+fn workflow_directive(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    text: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const chips = @import("../workflow/prompt_chips.zig");
+    return chips.build_directive(arena, runner.io, runner.work, runner.home, text);
 }
 
 /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
@@ -2941,17 +2944,26 @@ pub fn step(runner: *Runner) !void {
             .mode = entry.mode,
             .author = entry.author,
         };
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const directive = try runner.workflow_directive(arena, user.input.text);
+        const prefix = if (directive.len == 0)
+            ""
+        else
+            try std.mem.concat(arena, u8, &.{ directive, "\n\n" });
         // A turn can finish before its final output reaches the runner.
-        const tracked = try runner.agent.submit(user, .steer, "");
-        if (tracked orelse try runner.agent.steer(user.input)) {
+        const tracked = try runner.agent.submit(user, .steer, prefix);
+        if (tracked orelse try runner.agent.steer(.{
+            .text = try std.mem.concat(arena, u8, &.{ prefix, user.input.text }),
+            .images = user.input.images,
+        })) {
             var accepted = runner.queue.entries.orderedRemove(index);
             defer accepted.deinit(runner.gpa);
             if (accepted.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
             if (tracked == null) try runner.publish_user_item(user);
             try Queue.discard(runner.writer.db, accepted.id);
-            var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-            defer arena_state.deinit();
-            _ = try runner.publish_queue(arena_state.allocator());
+            _ = try runner.publish_queue(arena);
             return;
         }
     }

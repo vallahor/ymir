@@ -40,6 +40,21 @@ const ACCEPT_LUA =
     \\end
     \\
 ;
+/// The caller's `model`, `effort` and `models` (by stage id) win over the values of a stage; a
+/// nested workflow gets them in its args (`contract.zig` checks and resolves them).
+const CALLER_CHOICE_LUA =
+    \\local function _model(id)
+    \\  return (type(args.models) == "table" and args.models[id]) or args.model
+    \\end
+    \\local function _nested(id, a)
+    \\  local c = {}
+    \\  for k, v in pairs(a or {}) do c[k] = v end
+    \\  c.model = _model(id) or c.model
+    \\  c.effort = args.effort or c.effort
+    \\  return c
+    \\end
+    \\
+;
 /// Maximum discovery tags on a workflow.
 pub const TAGS_MAX: u32 = 16;
 /// Maximum length in bytes of a stage, branch, or input identifier.
@@ -72,6 +87,8 @@ pub const InputSpec = struct {
     description: []const u8 = "",
     required: bool = false,
     default: ?[]const u8 = null,
+    /// A Lua value for the ready-to-use call when the input is not a text.
+    example: ?[]const u8 = null,
 };
 
 /// Workflow-wide defaults inherited by agent stages and parallel branches.
@@ -380,12 +397,13 @@ pub fn peek_callbacks_path(gpa: Allocator, source: []const u8) error{OutOfMemory
     return try gpa.dupe(u8, cb);
 }
 
-const ParseSpecResult = union(enum) {
+pub const ParseSpecResult = union(enum) {
     ok: WorkflowSpec,
     invalid: []u8,
 };
 
-fn parse_spec(
+/// Parses a `.zon` workflow to its declared fields; `compile` does the validation.
+pub fn parse_spec(
     gpa: Allocator,
     arena: Allocator,
     source: []const u8,
@@ -479,6 +497,15 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
                 "input #{d}: invalid identifier \"{s}\"",
                 .{ ii + 1, inp.name },
             );
+        }
+        if (inp.example) |example| {
+            if ((try classify_lua_snippet(gpa, example)) != .expr) {
+                return try std.fmt.allocPrint(
+                    gpa,
+                    "input \"{s}\": example must be a Lua expression",
+                    .{inp.name},
+                );
+            }
         }
         for (spec.inputs[0..ii]) |prev| {
             if (std.mem.eql(u8, prev.name, inp.name)) {
@@ -1008,7 +1035,7 @@ fn compile_spec(
     }
 
     // Apply declared input defaults and enforce required inputs (bracket-indexed for Lua safety).
-    try out.appendSlice(gpa, "args = args or {}\n");
+    try out.appendSlice(gpa, "args = args or {}\n" ++ CALLER_CHOICE_LUA);
     for (spec.inputs) |inp| {
         if (inp.default) |def_val| {
             try out.appendSlice(gpa, "if args[");
@@ -1271,6 +1298,7 @@ fn emit_agent_opts(
     gpa: Allocator,
     out: *std.ArrayList(u8),
     defaults: AgentDefaults,
+    stage_id: []const u8,
     model_opt: ?[]const u8,
     effort_opt: ?provider_types.Effort,
     worktree_opt: ?bool,
@@ -1281,12 +1309,15 @@ fn emit_agent_opts(
     commands: []const []const u8,
     skills: []const []const u8,
 ) error{OutOfMemory}!void {
+    try out.appendSlice(gpa, ", model = _model(");
+    try append_lua_string(gpa, out, stage_id);
     if (model_opt orelse defaults.model) |model| {
-        try out.appendSlice(gpa, ", model = ");
+        try out.appendSlice(gpa, ") or ");
         try append_lua_string(gpa, out, model);
-    }
+    } else try out.append(gpa, ')');
+    try out.appendSlice(gpa, ", effort = args.effort");
     if (effort_opt orelse defaults.effort) |effort| {
-        try out.appendSlice(gpa, ", effort = ");
+        try out.appendSlice(gpa, " or ");
         try append_lua_string(gpa, out, @tagName(effort));
     }
     if (worktree_opt orelse defaults.worktree) |wt| {
@@ -1327,6 +1358,20 @@ fn emit_agent_opts(
     }
     try emit_str_list_field(gpa, out, "commands", defaults.commands, commands, replace_defaults);
     try emit_str_list_field(gpa, out, "skills", defaults.skills, skills, replace_defaults);
+}
+
+/// The args of a nested `workflow.start` from the Lua table `var_name`, with the caller's choice.
+fn emit_nested_args(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    stage_id: []const u8,
+    var_name: []const u8,
+) error{OutOfMemory}!void {
+    try out.appendSlice(gpa, ", args = _nested(");
+    try append_lua_string(gpa, out, stage_id);
+    try out.appendSlice(gpa, ", ");
+    try out.appendSlice(gpa, var_name);
+    try out.append(gpa, ')');
 }
 
 fn emit_stage_body(
@@ -1370,6 +1415,7 @@ fn emit_agent_stage(
         gpa,
         out,
         defaults,
+        stage.id,
         stage.model,
         stage.effort,
         stage.worktree,
@@ -1442,11 +1488,11 @@ fn emit_workflow_stage(
     if (stage.args) |args_src| {
         try emit_callback_call(gpa, out, args_src, "ctx, args, cb", "ctx, args, cb");
     } else {
-        try out.appendSlice(gpa, "{ task = _task, item = ctx.item }");
+        try out.appendSlice(gpa, "{ task = _task, item = ctx.item, _inherited = true }");
     }
     try out.appendSlice(gpa, "\n    local _wf_call = { name = ");
     try append_lua_string(gpa, out, stage.workflow.?);
-    try out.appendSlice(gpa, ", args = _wargs");
+    try emit_nested_args(gpa, out, stage.id, "_wargs");
     if (eff_target) |t| {
         try out.appendSlice(gpa, ", target = ");
         try append_lua_string(gpa, out, t);
@@ -1579,11 +1625,11 @@ fn emit_parallel_stage(
             if (br.args) |args_src| {
                 try emit_callback_call(gpa, out, args_src, "ctx, args, cb", "ctx, args, cb");
             } else {
-                try out.appendSlice(gpa, "{ task = _task }");
+                try out.appendSlice(gpa, "{ task = _task, _inherited = true }");
             }
             try out.appendSlice(gpa, "\n      local _s = workflow.start{ name = ");
             try append_lua_string(gpa, out, wf_name);
-            try out.appendSlice(gpa, ", args = _bargs");
+            try emit_nested_args(gpa, out, br.id, "_bargs");
             if (br_target) |t| {
                 try out.appendSlice(gpa, ", target = ");
                 try append_lua_string(gpa, out, t);
@@ -1605,6 +1651,7 @@ fn emit_parallel_stage(
                 gpa,
                 out,
                 defaults,
+                br.id,
                 br.model,
                 br.effort,
                 br.worktree,
@@ -1902,12 +1949,12 @@ fn emit_loop_body(
             try out.appendSlice(
                 gpa,
                 "{ task = (type(ctx.item) == \"string\" and ctx.item) or _task, " ++
-                    "item = ctx.item, prev = _prev }",
+                    "item = ctx.item, prev = _prev, _inherited = true }",
             );
         }
         try out.appendSlice(gpa, "\n      local _ls = workflow.start{ name = ");
         try append_lua_string(gpa, out, wf_name);
-        try out.appendSlice(gpa, ", args = _largs");
+        try emit_nested_args(gpa, out, stage.id, "_largs");
         if (eff_target) |t| {
             try out.appendSlice(gpa, ", target = ");
             try append_lua_string(gpa, out, t);
@@ -1936,6 +1983,7 @@ fn emit_loop_body(
             gpa,
             out,
             defaults,
+            stage.id,
             stage.model,
             stage.effort,
             stage.worktree,

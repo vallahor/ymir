@@ -6335,11 +6335,11 @@ test "workflow W2 help and contract: signature and contract golden" {
     try testing.expect(!con.failed);
     try testing.expectEqualStrings(
         "workflow.run args 1 (helper check): {code, name?, args?, inline?, " ++
-            "idempotency_key?, source_revision?}\n" ++
+            "idempotency_key?, source_revision?, model?, effort?, models?}\n" ++
             "workflow.run args 2 (helper check): {path, name?, args?, inline?, " ++
-            "idempotency_key?, source_revision?}\n" ++
+            "idempotency_key?, source_revision?, model?, effort?, models?}\n" ++
             "workflow.run args 3 (helper check): {name, args?, inline?, " ++
-            "idempotency_key?, source_revision?}\n" ++
+            "idempotency_key?, source_revision?, model?, effort?, models?}\n" ++
             "workflow.run returns data (always): {run, text}",
         con.text,
     );

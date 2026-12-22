@@ -13701,6 +13701,7 @@ const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const project_workflows = @import("../workflow/project_workflows.zig");
+const workflow_contract = @import("../workflow/contract.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 
@@ -13901,6 +13902,37 @@ fn read_workflow_file(
 /// The receipt of a resume or a patch whose resume waits for the cleanup check of the run.
 const HELD_RECEIPT = "{s} {s}; the run waits for its cleanup check and goes on when it ends.";
 
+/// The args of a workflow call after the checks of its contract; `.null` when it has none.
+fn workflow_args(
+    coordination: *Coordination,
+    arena: Allocator,
+    call: std.json.ObjectMap,
+    name: []const u8,
+    zon_source: ?[]const u8,
+) Allocator.Error!workflow_contract.Admission {
+    const choice: workflow_contract.Choice = .from(call);
+    const args = call.get("args");
+    const contract = if (zon_source) |source|
+        try workflow_contract.Contract.parse(arena, name, source)
+    else
+        null;
+    if (contract) |known| {
+        // Only a call that selects a model needs the list.
+        const keys: ?std.json.ObjectMap =
+            if (args != null and args.? == .object) args.?.object else null;
+        const selects = !choice.is_empty() or
+            (keys != null and (keys.?.contains("model") or keys.?.contains("models")));
+        const agent = if (selects) coordination.agent else null;
+        const available = if (agent) |source| try source.models(arena) else &.{};
+        return known.admit(arena, args, choice, available);
+    }
+    if (!choice.is_empty()) return .{
+        .refused = "model, effort and models are for .zon workflows; a Lua workflow gets " ++
+            "them in args when it reads them",
+    };
+    return .{ .ok = args orelse .null };
+}
+
 /// Coordination route for `workflow.run{code=|path=, name=?, args=?}`, `workflow.resume{ref=}`,
 /// `workflow.patch{run=, code=}`, and native `workflow{action="run"|"resume"|"patch", ...}`.
 pub fn workflow_call(
@@ -14002,6 +14034,9 @@ fn workflow_call_inner(
                 tags: []const []const u8,
                 target: ?[]const u8 = null,
             };
+            // The entry that `match` selects: its contract ends the text.
+            var best: ?project_workflows.CatalogEntry = null;
+            var same_name = false;
             var rows: std.ArrayList(Row) = .empty;
             var out: std.ArrayList(u8) = .empty;
             for (entries) |entry| {
@@ -14023,6 +14058,9 @@ fn workflow_call_inner(
                         std.ascii.findIgnoreCase(entry.description, match_filter) != null or
                         std.ascii.findIgnoreCase(entry.when, match_filter) != null;
                     if (!hit) continue;
+                    const equal = std.ascii.eqlIgnoreCase(entry.name, match_filter);
+                    if (best == null or equal) best = entry;
+                    same_name = same_name or equal;
                 }
                 try rows.append(arena, .{
                     .name = entry.name,
@@ -14049,7 +14087,10 @@ fn workflow_call_inner(
             if (rows.items.len == 0) {
                 try out.appendSlice(arena, "No workflows matched.\n");
             }
-            try out.appendSlice(
+            const single = if (rows.items.len == 1 or same_name) best else null;
+            if (single) |entry| {
+                try out.appendSlice(arena, try workflow_contract.of_entry(arena, entry));
+            } else try out.appendSlice(
                 arena,
                 "Run with workflow.start{name=\"<name>\", args={task=\"...\"}}. " ++
                     "Load help{load=\"workflow\"} or skill{load=\"workflow-authoring\"} " ++
@@ -14132,6 +14173,7 @@ fn workflow_call_inner(
                 coordination.root;
             var wf_code: []const u8 = "";
             var wf_path: []const u8 = "";
+            var zon_source: ?[]const u8 = null;
             if (code_opt) |code_val| {
                 if (code_val != .string or code_val.string.len == 0) return .{
                     .text = try arena.print("{s}: code must be a non-empty string", .{fn_name}),
@@ -14239,6 +14281,7 @@ fn workflow_call_inner(
                             .ok => |loaded| {
                                 wf_code = loaded.code;
                                 wf_path = loaded.path;
+                                zon_source = loaded.zon_source;
                                 resolved_lua = true;
                                 coordination.record_workflow_resolved(
                                     arena,
@@ -14267,6 +14310,7 @@ fn workflow_call_inner(
                         .ok => |loaded| {
                             wf_code = loaded.code;
                             wf_path = loaded.path;
+                            zon_source = loaded.zon_source;
                             resolved_lua = true;
                             coordination.record_workflow_resolved(
                                 arena,
@@ -14287,6 +14331,7 @@ fn workflow_call_inner(
                             .ok => |loaded| {
                                 wf_code = loaded.code;
                                 wf_path = loaded.path;
+                                zon_source = loaded.zon_source;
                                 resolved_lua = true;
                                 coordination.record_workflow_resolved(
                                     arena,
@@ -14327,6 +14372,18 @@ fn workflow_call_inner(
                     }
                 }
             }
+            const wf_args = switch (try coordination.workflow_args(
+                arena,
+                obj,
+                if (obj.get("name")) |name_val| (if (name_val == .string) name_val.string else "") else "",
+                zon_source,
+            )) {
+                .ok => |args| args,
+                .refused => |why| return .{
+                    .text = try arena.print("{s}: {s}", .{ fn_name, why }),
+                    .failed = true,
+                },
+            };
             // C7: main starts with workflow.start{} or runs inline; an orchestrator runs.
             // A leading `--- inline=true` runs the stages inline unless inline=false says no.
             const inline_stages = inline_flag orelse workflow_runtime.parse_inline_pragma(wf_code);
@@ -14397,10 +14454,10 @@ fn workflow_call_inner(
                     }
                 }
             }
-            const wf_args_json: []const u8 = if (obj.get("args")) |av|
-                try std.json.Stringify.valueAlloc(arena, av, .{})
+            const wf_args_json: []const u8 = if (wf_args == .null)
+                ""
             else
-                "";
+                try std.json.Stringify.valueAlloc(arena, wf_args, .{});
 
             var chain_diagnostics: policy_layers.ChainDiagnostics = .{};
             const chain = coordination.coordinator.subagent_chain(

@@ -8,10 +8,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const contract = @import("contract.zig");
+const file_query = @import("../scout/file_query.zig");
 const project_workflows = @import("project_workflows.zig");
 
 pub const WORKFLOW_CHIP_PREFIX = "/workflow:";
 pub const CHIPS_MAX: usize = 8;
+/// Names that the directive gives for a chip with an unknown name.
+const NEAREST_MAX: usize = 3;
 
 /// Extracts unique workflow names referenced by `/workflow:<name>` tokens in `text`, preserving
 /// first-seen order and skipping fenced code blocks and inline backtick spans.
@@ -124,89 +128,86 @@ pub fn build_directive(
     const names = try parse_names(arena, text);
     if (names.len == 0) return "";
 
-    var catalog = try project_workflows.list_catalog(arena, io, workspace, home);
+    const catalog = try project_workflows.list_catalog(arena, io, workspace, home);
     defer {
         for (catalog) |*entry| entry.deinit(arena);
         arena.free(catalog);
     }
 
-    var resolved_names: std.ArrayList([]const u8) = .empty;
-    var unknown_names: std.ArrayList([]const u8) = .empty;
-
     var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    w.writeAll("<workflow_directive>\n") catch return error.OutOfMemory;
-    if (names.len == 1) {
-        w.writeAll(
-            "The user attached 1 workflow chip to this prompt. " ++
-                "Launch it via workflow.start{} instead of doing the delegated work inline:\n",
-        ) catch
-            return error.OutOfMemory;
-    } else {
-        w.print(
-            "The user attached {d} workflow chips to this prompt. Combine them in order " ++
-                "(sequentially via workflow.start{{name=\"pipeline\", args={{workflows={{...}}, " ++
-                "task=\"...\"}}}} when chained, or concurrently via workflow.start{{}} + " ++
-                "workflow.wait{{ids={{...}}}} when independent):\n",
-            .{names.len},
-        ) catch return error.OutOfMemory;
-    }
+    write_directive(arena, &out.writer, catalog, names) catch return error.OutOfMemory;
+    return out.written();
+}
 
+fn write_directive(
+    arena: Allocator,
+    w: *std.Io.Writer,
+    catalog: []const project_workflows.CatalogEntry,
+    names: []const []const u8,
+) !void {
+    try w.writeAll("<workflow_directive>\n");
+    var known: std.ArrayList([]const u8) = .empty;
+    for (names) |name| {
+        if (find_in_catalog(catalog, name) != null) try known.append(arena, name);
+    }
+    if (known.items.len > 0) try w.writeAll(
+        "The user selected this with a chip. Write the task and make the call, not the work " ++
+            "itself. This text is complete: do not search files, read the workflow source or " ++
+            "call workflow.catalog first.\n",
+    );
     for (names) |name| {
         if (find_in_catalog(catalog, name)) |entry| {
-            try resolved_names.append(arena, entry.name);
-            w.print("- /workflow:{s} [{s}/{s}]", .{
-                entry.name,
-                @tagName(entry.tier),
-                @tagName(entry.format),
-            }) catch return error.OutOfMemory;
-            if (entry.description.len > 0) {
-                w.print(": {s}", .{entry.description}) catch return error.OutOfMemory;
-            }
-            if (entry.when.len > 0) {
-                w.print(" (when: {s})", .{entry.when}) catch return error.OutOfMemory;
-            }
-            w.writeAll("\n") catch return error.OutOfMemory;
-        } else {
-            try unknown_names.append(arena, name);
-            w.print(
-                "- /workflow:{s} [UNKNOWN — not found in project, user, or bundled catalog]\n",
-                .{name},
-            ) catch
-                return error.OutOfMemory;
+            try w.writeAll(try contract.of_entry(arena, entry.*));
+            try w.writeByte('\n');
+            continue;
         }
-    }
-
-    if (resolved_names.items.len == 1) {
-        w.print(
-            "Launch call: workflow.start{{name=\"{s}\", args={{task=\"...\"}}}}\n",
-            .{resolved_names.items[0]},
-        ) catch
-            return error.OutOfMemory;
-    } else if (resolved_names.items.len > 1) {
-        w.writeAll(
-            "Sequential pipeline call: workflow.start{name=\"pipeline\", args={workflows={",
-        ) catch
-            return error.OutOfMemory;
-        for (resolved_names.items, 0..) |rn, idx| {
-            if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
-            w.print("\"{s}\"", .{rn}) catch return error.OutOfMemory;
+        try w.print("/workflow:{s} does not exist; nearest names: ", .{name});
+        for (try nearest_names(arena, catalog, name), 0..) |near, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.writeAll(near);
         }
-        w.writeAll("}, task=\"...\"}}\n") catch return error.OutOfMemory;
+        try w.writeAll(". Ask the user which one; do not start another workflow.\n");
     }
-
-    if (unknown_names.items.len > 0 and catalog.len > 0) {
-        w.writeAll("Available workflows: ") catch return error.OutOfMemory;
-        const limit = @min(catalog.len, 20);
-        for (catalog[0..limit], 0..) |entry, idx| {
-            if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
-            w.writeAll(entry.name) catch return error.OutOfMemory;
+    if (known.items.len > 1) {
+        try w.writeAll("In sequence: workflow.start{name=\"pipeline\", args={task=\"...\", " ++
+            "workflows={");
+        for (known.items, 0..) |name, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.print("\"{s}\"", .{name});
         }
-        w.writeAll("\n") catch return error.OutOfMemory;
+        try w.writeAll("}}}. Independent: one call each, then workflow.wait{ids={...}}.\n");
     }
+    try w.writeAll("</workflow_directive>");
+}
 
-    w.writeAll("</workflow_directive>") catch return error.OutOfMemory;
-    return out.written();
+/// The names of `catalog` with the least edit distance to `name`; a name that contains it, or
+/// that it contains, is nearer than any other.
+fn nearest_names(
+    arena: Allocator,
+    catalog: []const project_workflows.CatalogEntry,
+    name: []const u8,
+) Allocator.Error![]const []const u8 {
+    const Near = struct {
+        name: []const u8,
+        distance: usize,
+
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return a.distance < b.distance;
+        }
+    };
+    var all: std.ArrayList(Near) = .empty;
+    for (catalog) |entry| {
+        const inside = std.ascii.findIgnoreCase(entry.name, name) != null or
+            std.ascii.findIgnoreCase(name, entry.name) != null;
+        try all.append(arena, .{
+            .name = entry.name,
+            .distance = if (inside) 0 else file_query.edit_distance_ci(name, entry.name),
+        });
+    }
+    std.mem.sort(Near, all.items, {}, Near.less);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (all.items[0..@min(all.items.len, NEAREST_MAX)]) |near| try names.append(arena, near.name);
+    return names.items;
 }
 
 fn find_in_catalog(
@@ -261,11 +262,15 @@ test "prompt_chips: builds directive for single, multi-workflow composition, and
         "",
         "/workflow:adversarial /workflow:review_panel harden parser",
     );
-    try testing.expect(std.mem.find(u8, multi, "2 workflow chips") != null);
+    try testing.expect(std.mem.find(u8, multi, "call: workflow.start{name=\"adversarial\"") != null);
     try testing.expect(std.mem.find(u8, multi, "name=\"pipeline\"") != null);
     try testing.expect(std.mem.find(u8, multi, "\"adversarial\", \"review_panel\"") != null);
 
-    const unknown = try build_directive(arena, io, "", "", "/workflow:nonexistent_xyz fix");
-    try testing.expect(std.mem.find(u8, unknown, "[UNKNOWN") != null);
-    try testing.expect(std.mem.find(u8, unknown, "Available workflows:") != null);
+    const unknown = try build_directive(arena, io, "", "", "/workflow:adversaril fix");
+    try testing.expect(std.mem.find(
+        u8,
+        unknown,
+        "/workflow:adversaril does not exist; nearest names: adversarial, ",
+    ) != null);
+    try testing.expect(std.mem.find(u8, unknown, "workflow.start{") == null);
 }
