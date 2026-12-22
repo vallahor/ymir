@@ -208,8 +208,8 @@ pub const AskCard = struct {
     /// Scroll position and wheel remainder for the scrollable card body.
     body_scroll: f32 = 0,
     body_scroll_rem: f32 = 0,
-    /// The estimated height and the height cap of the body in the last frame: a change needs
-    /// one more frame to settle.
+    /// The estimated height and the height cap of the body in the last frame: a change
+    /// builds the frame again.
     body_seen: [2]f32 = @splat(0),
     /// Row index to bring into view on the next draw (option row or Other row).
     reveal_row: ?u32 = null,
@@ -567,6 +567,7 @@ pub const AskCard = struct {
         card.field_caret_seen = 0;
         card.field_len_seen = 0;
         card.field_scroll_again = false;
+        card.body_seen = .{ 0, 0 };
         card.sync_shown();
     }
 
@@ -729,7 +730,7 @@ pub const AskCard = struct {
     ) Error!?Outcome {
         assert(card.active());
         card.sync_shown();
-        const q = card.questions[card.cur];
+        var q = card.questions[card.cur];
         const cells = ctx.metrics.unit == .cell;
         const scale: f32 = if (cells) 1 else ctx.metrics.line / 20;
         const char_width = ctx.text_size(.ui, "x").width;
@@ -758,6 +759,9 @@ pub const AskCard = struct {
             card_box.end(ctx);
             return null;
         }
+        // A click on a dot of the header moves to its question.
+        q = card.questions[card.cur];
+        const shown = card.cur;
         const head_rule = titan.components.Rule.hairline(ctx);
         if (head_rule > 0) try titan.components.Rule.put_h(ctx, @src(), head_rule);
         const share_cap = body_height_cap(ctx, scale, cells);
@@ -807,7 +811,9 @@ pub const AskCard = struct {
         const body_seen: [2]f32 = .{ layout.content_h, body_cap };
         if (!std.mem.eql(f32, &card.body_seen, &body_seen)) {
             card.body_seen = body_seen;
-            ctx.refresh(@src());
+            // The boxes that give the height come from the last build: this build has the old
+            // ones, so it must not reach the screen.
+            ctx.redo_frame(@src());
         }
         const scrolls = content_h > body_cap;
         const view_h = if (scrolls) body_cap else content_h;
@@ -919,6 +925,8 @@ pub const AskCard = struct {
         }
         wrap.end(ctx);
         if (try card.draw_footer(ctx, q, width)) |footer| outcome = footer;
+        // This frame has the body of the question that an answer or a button left.
+        if (card.cur != shown) ctx.refresh(@src());
         card_box.end(ctx);
         return outcome;
     }
@@ -2458,19 +2466,50 @@ fn why_text(arena: Allocator, q: ask.Question) Allocator.Error![]const u8 {
         picks.writer.writeAll(option.label) catch return error.OutOfMemory;
     }
     const recommended = picks.written();
-    if (recommended.len == 0 or q.recommend_why.len == 0) return plain_text(arena, q.why);
+    if (recommended.len == 0 or q.recommend_why.len == 0) return without_bold(arena, q.why);
+    // A label stays as its option row shows it.
     const line = try arena.print("{s}: {s} — {s}", .{
         TEXT_RECOMMENDED,
         recommended,
-        q.recommend_why,
+        try without_bold(arena, q.recommend_why),
     });
-    if (q.why.len == 0) return plain_text(arena, line);
-    return plain_text(arena, try arena.print("{s}\n\n{s}", .{ q.why, line }));
+    if (q.why.len == 0) return line;
+    return arena.print("{s}\n\n{s}", .{ try without_bold(arena, q.why), line });
 }
 
-/// The note draws as plain text, so its Markdown markers go.
-fn plain_text(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    ask.plain(&out.writer, text) catch return error.OutOfMemory;
-    return out.written();
+/// `text` without the `**` around its bold words, because the note draws as plain text. All else
+/// stays: code spans, the `**` of a glob or a power, and `__`, which a Python name has.
+fn without_bold(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    var start: usize = 0;
+    while (next_bold(text, start, .open)) |open| {
+        const close = next_bold(text, open + 2, .close) orelse break;
+        out.appendSliceAssumeCapacity(text[start..open]);
+        out.appendSliceAssumeCapacity(text[open + 2 .. close]);
+        start = close + 2;
+    }
+    out.appendSliceAssumeCapacity(text[start..]);
+    return out.items;
+}
+
+/// The next `**` from `start`, outside the code spans, that can open or close bold words.
+fn next_bold(text: []const u8, start: usize, side: enum { open, close }) ?usize {
+    var at = start;
+    while (at < text.len) : (at += 1) {
+        if (text[at] == '`') {
+            at = std.mem.findScalarPos(u8, text, at + 1, '`') orelse at;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, text[at..], "**")) continue;
+        const before = if (at > 0) text[at - 1] else ' ';
+        const after = if (at + 2 < text.len) text[at + 2] else ' ';
+        const outer, const inner = switch (side) {
+            .open => .{ before, after },
+            .close => .{ after, before },
+        };
+        const in_word = std.ascii.isAlphanumeric(outer) or outer == '/' or outer == '*';
+        const at_word = !std.ascii.isWhitespace(inner) and inner != '/' and inner != '*';
+        if (at_word and !in_word) return at;
+    }
+    return null;
 }

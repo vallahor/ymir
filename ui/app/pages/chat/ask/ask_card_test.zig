@@ -97,11 +97,16 @@ const Screen = struct {
     }
 
     fn apply(screen: *Screen, line: []const u8) !void {
+        try screen.feed(line);
+        try screen.settle();
+    }
+
+    /// Takes the event of `line` and draws nothing yet.
+    fn feed(screen: *Screen, line: []const u8) !void {
         const arena = screen.arena.allocator();
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         const event = try std.json.parseFromSliceLeaky(wire.Event, arena, line, options);
         _ = try screen.app.timeline.apply(arena, event);
-        try screen.settle();
     }
 
     /// The `value` of `request/respond` for the answer the frame asked for.
@@ -912,4 +917,74 @@ test "ask card: a small window shows all three options above the buttons" {
         try testing.expect(screen.shows("Recommended: Shared cache"));
         try testing.expect(!screen.shows("**"));
     }
+}
+
+test "ask card: the note keeps globs, dunder names and code; only paired bold marks go" {
+    const GLOBS = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_globs\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"What to skip?\\\"," ++
+        "\\\"context\\\":\\\"Skip src/**/*.zig, lib/**/*.c and __init__.py in **each** run.\\\"," ++
+        "\\\"recommendation\\\":\\\"**`a ** b`** and 2**8 stay, **kwargs too\\\"," ++
+        "\\\"options\\\":[{\\\"label\\\":\\\"**/*.zig and __main__\\\"," ++
+        "\\\"recommended\\\":true},{\\\"label\\\":\\\"None\\\"}]}]}\"," ++
+        "\"options\":[\"None\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(GLOBS);
+    try testing.expectEqualStrings(
+        "Skip src/**/*.zig, lib/**/*.c and __init__.py in each run.\n\n" ++
+            "Recommended: **/*.zig and __main__ — `a ** b` and 2**8 stay, **kwargs too",
+        screen.app.card.ask.notes[0],
+    );
+    try testing.expect(screen.shows("src/**/*.zig"));
+    try testing.expect(screen.shows("__init__.py"));
+}
+
+/// Draws until the window rests. Each painted card has the box `before` or the box at rest: no
+/// frame shows a height between them.
+fn expect_one_step(screen: *Screen, before: ?titan.Rect) !void {
+    var boxes: [16]titan.Rect = undefined;
+    var count: usize = 0;
+    while (true) {
+        const frame = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        if (rect_of(screen, "ask_card")) |box| {
+            if (count == boxes.len) return error.NotSettled;
+            boxes[count] = box;
+            count += 1;
+        } else |_| {}
+        if (frame.refresh == null) break;
+    }
+    try testing.expect(count > 0);
+    const rest = boxes[count - 1];
+    for (boxes[0..count]) |box| {
+        if (before) |old| if (std.meta.eql(old, box)) continue;
+        try testing.expectEqual(rest, box);
+    }
+}
+
+test "ask card: the first painted frame of a question has its final height" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.feed(THREE);
+    try expect_one_step(&screen, null);
+    const first = try rect_of(&screen, "ask_card");
+    // An unanswered question has no next one.
+    try screen.t.type_char('1');
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "ask_next");
+    try expect_one_step(&screen, first);
+    const second = try rect_of(&screen, "ask_card");
+    try testing.expect(second.height < first.height);
+    try screen.t.click_tag(screen.ctx, "ask_prev");
+    try expect_one_step(&screen, second);
+    try testing.expectEqual(first, try rect_of(&screen, "ask_card"));
+    // The dot of the first question, from the second.
+    try screen.t.click_tag(screen.ctx, "ask_next");
+    try screen.settle();
+    try testing.expectEqual(1, screen.app.card.ask.cur);
+    try screen.t.click_tag(screen.ctx, "ask_dot");
+    try expect_one_step(&screen, second);
+    try testing.expectEqual(first, try rect_of(&screen, "ask_card"));
 }
