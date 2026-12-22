@@ -3295,6 +3295,27 @@ test "tui request question: a long text gives way to the answers and the keys" {
     }
 }
 
+test "tui request question: the marks in a name stay in the question and the context" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const question = "Delete __init__.py and src/**/*.zig?";
+    const context = "`rm` takes `a__b.py`, **not** 2**8 files.";
+    for ([_][2]u16{ .{ 80, 24 }, .{ 120, 40 } }) |size| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .cols = size[0], .rows = size[1] });
+        defer rig.deinit();
+        const terminal = &rig.screen.terminal;
+
+        try ask_long(&rig, question, context);
+        try rig.wait_for("Esc: cancel");
+        try testing.expectEqual(1, vt_count_ascii(terminal, question));
+        try testing.expectEqual(1, vt_count_ascii(terminal, context));
+        try write_all(rig.pty.master, "\x1b");
+        try rig.expect_respond("q1", .cancelled);
+        try rig.quit();
+    }
+}
+
 test "tui request question: Enter checks no option of several" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;

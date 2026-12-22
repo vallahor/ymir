@@ -3406,7 +3406,6 @@ fn layout_question(
     // The rule, one row of text and the hint stay beside the answers.
     const shown: u32 = @min(count, REQUEST_OPTION_ROWS_MAX, @max(1, rows_max -| 3));
     var text_rows: u32 = @max(1, rows_max -| shown -| 2);
-    var plain_buffer: [client_file.ask.TEXT_BYTES_MAX]u8 = undefined;
     if (q.header.len > 0 and text_rows > 1) {
         try lines.put_spaces(2, .{ .bg = bg });
         try put_ellipsized(lines, q.header, muted_style);
@@ -3414,12 +3413,11 @@ fn layout_question(
         text_rows -= 1;
     }
     const before: u32 = @intCast(lines.lines.items.len);
-    const question = client_file.ask.plain_slice(q.question, &plain_buffer);
-    try put_card_rows(lines, question, strong_style, text_rows);
+    // The marks stay: `__init__.py` and `src/**` are names, as in the labels of the answers.
+    try put_card_rows(lines, q.question, strong_style, text_rows);
     text_rows -|= @as(u32, @intCast(lines.lines.items.len)) - before;
     if (q.why.len > 0) {
-        const why = client_file.ask.plain_slice(q.why, &plain_buffer);
-        try put_card_rows(lines, why, muted_style, @min(text_rows, REQUEST_WHY_ROWS_MAX));
+        try put_card_rows(lines, q.why, muted_style, @min(text_rows, REQUEST_WHY_ROWS_MAX));
     }
 
     var cursor: ?Position = null;
