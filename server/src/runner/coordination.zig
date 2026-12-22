@@ -2133,7 +2133,11 @@ fn subagent(
                                     std.json.Value{ .object = wf_payload },
                                     .{},
                                 );
-                                const wf_res = try workflow_call(coordination, arena, wf_json);
+                                const wf_res = try coordination.workflow_call_from(
+                                    arena,
+                                    wf_json,
+                                    .strategy,
+                                );
                                 if (wf_res.failed) return wf_res;
                                 const combined = try arena.print(
                                     "{s}\n{s}",
@@ -13911,6 +13915,7 @@ fn workflow_args(
     call: std.json.ObjectMap,
     name: []const u8,
     zon_source: ?[]const u8,
+    origin: workflow_contract.Origin,
 ) Allocator.Error!workflow_contract.Admission {
     const choice: workflow_contract.Choice = .from(call);
     const args = call.get("args");
@@ -13926,7 +13931,7 @@ fn workflow_args(
             (keys != null and (keys.?.contains("model") or keys.?.contains("models")));
         const agent = if (selects) coordination.agent else null;
         const available = if (agent) |source| try source.models(arena) else &.{};
-        return known.admit(arena, .caller, args, choice, available);
+        return known.admit(arena, origin, args, choice, available);
     }
     if (!choice.is_empty()) return .{
         .refused = "model, effort and models are for .zon workflows; a Lua workflow gets " ++
@@ -13942,7 +13947,16 @@ pub fn workflow_call(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    const res = try coordination.workflow_call_inner(arena, args_json);
+    return coordination.workflow_call_from(arena, args_json, .caller);
+}
+
+fn workflow_call_from(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    origin: workflow_contract.Origin,
+) Allocator.Error!catalog_module.Result {
+    const res = try coordination.workflow_call_inner(arena, args_json, origin);
     if (res.failed) {
         coordination.record_coord_refusal(
             arena,
@@ -13957,6 +13971,7 @@ fn workflow_call_inner(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
+    origin: workflow_contract.Origin,
 ) Allocator.Error!catalog_module.Result {
     coordination.coordinator.may_call(arena, .workflow) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -14386,6 +14401,7 @@ fn workflow_call_inner(
                 obj,
                 wf_name,
                 zon_source,
+                origin,
             )) {
                 .ok => |args| args,
                 .refused => |why| return .{

@@ -33,8 +33,9 @@ const RuntimeKey = enum { query, query_skip, name, title, label };
 /// declares. Only a call of a running workflow may use it.
 pub const INHERITED_KEY = "_inherited";
 
-/// Who makes the call that `admit` checks.
-pub const Origin = enum { caller, nested };
+/// Who makes the call that `admit` checks. A `strategy` call forwards all fields of subagent{}, so
+/// its args can hold more than the workflow declares; they stay in the args.
+pub const Origin = enum { caller, nested, strategy };
 
 /// What a workflow does to files.
 pub const Effect = enum {
@@ -209,7 +210,8 @@ pub const Contract = struct {
         for (given.keys(), given.values()) |key, value| {
             if (declared(contract.spec, key) or
                 (contract.implicit_task and std.mem.eql(u8, key, "task")) or
-                std.meta.stringToEnum(RuntimeKey, key) != null)
+                std.meta.stringToEnum(RuntimeKey, key) != null or
+                (origin == .strategy and std.meta.stringToEnum(ChoiceKey, key) == null))
             {
                 try out.put(arena, key, value);
             }
