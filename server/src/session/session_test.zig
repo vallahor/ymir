@@ -1304,8 +1304,9 @@ test "session: an index of another build under the skill index name does not fai
     var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
     defer writer.close();
     try cut_history(&writer);
-    try writer.db.exec("DROP INDEX IF EXISTS item_skill_message; CREATE INDEX item_skill_message ON " ++
-        "item (seq) WHERE kind = 'user_message' AND instr(data, '<skill name=') > 0");
+    try writer.db.exec("DROP INDEX IF EXISTS item_skill_message; " ++
+        "CREATE INDEX item_skill_message ON item (seq) WHERE kind = 'user_message' " ++
+        "AND instr(data, '<skill name=') > 0");
     try expect_open(path, TEXT_READ_MAX, .known);
     try writer.db.exec("DROP INDEX item_kind_seq");
     try expect_open(path, TEXT_READ_MAX, .absent);
