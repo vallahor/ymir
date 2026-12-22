@@ -321,9 +321,8 @@ pub fn receive_source(
         files.widest = @max(files.widest, columns);
     }
     if (files.lines.getLast() < text.len) files.lines.appendAssumeCapacity(@intCast(text.len));
-    const count: u32 = if (files.lines.items.len > 1) @intCast(files.lines.items.len - 1) else 0;
     if (files.body.selection) |s| {
-        if (@max(s.anchor.row, s.end.row) >= count) files.body.clear_selection();
+        if (!s.fits_lines(files.source.items, files.lines.items)) files.body.clear_selection();
     }
     files.find.invalidate();
     files.preview = .{ .ready = cut };
