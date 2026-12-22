@@ -3273,7 +3273,13 @@ test "tui request question: a long text gives way to the answers and the keys" {
         try ask_long(&rig, case.question, case.context);
         try rig.wait_for("Esc: cancel");
         const rule = vt_find_ascii(terminal, "Question") orelse return error.MissingRule;
-        const labels = [_][]const u8{ "SQLite", "Postgres", "Memory", "You decide", "Up/Down: move" };
+        const labels = [_][]const u8{
+            "SQLite",
+            "Postgres",
+            "Memory",
+            "You decide",
+            "Up/Down: move",
+        };
         for (labels, 1..) |label, below| {
             const at = vt_find_ascii(terminal, label) orelse return error.MissingRow;
             try testing.expectEqual(rule.y + case.text_rows + below, at.y);
@@ -3287,6 +3293,54 @@ test "tui request question: a long text gives way to the answers and the keys" {
         try rig.expect_respond("q1", .cancelled);
         try rig.quit();
     }
+}
+
+test "tui request question: Enter checks no option of several" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const checks =
+        \\{\"question\":\"Which checks?\",\"multi\":true,\"options\":[
+    ++
+        \\{\"label\":\"unit\",\"recommended\":true},\"smoke\"]}
+    ;
+    const open = "\"kind\":\"select\",\"options\":[]," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[";
+
+    // The user unchecks the recommended option: Enter keeps the card open and says why.
+    try rig.ask("request/dialog", "q1", open ++ checks ++ "]}\"");
+    try rig.wait_for("▸ [x] unit");
+    try write_all(rig.pty.master, " ");
+    try rig.wait_for("▸ [ ] unit");
+    try write_all(rig.pty.master, "\r");
+    try rig.wait_for("Check an option first");
+    try rig.wait_for("▸ [ ] unit");
+    try write_all(rig.pty.master, "\x1b[B ");
+    try rig.wait_for("▸ [x] smoke");
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("q1", .{
+        .text = "{\"answers\":[{\"picked\":[1],\"text\":\"\"}]}",
+    });
+    try rig.wait_gone("Which checks?");
+
+    // "You decide" stays the answer when Enter leaves the question from another row.
+    const note = ",{\\\"question\\\":\\\"Any note?\\\",\\\"kind\\\":\\\"text\\\"}";
+    try rig.ask("request/dialog", "q2", open ++ checks ++ note ++ "]}\"");
+    try rig.wait_for("Question 1 of 2");
+    try write_all(rig.pty.master, "\x1b[B\x1b[B\r");
+    try rig.wait_for("Question 2 of 2");
+    try write_all(rig.pty.master, "\x1b[Z");
+    try rig.wait_for("▸ (x) You decide");
+    try write_all(rig.pty.master, "\x1b[A\r");
+    try rig.wait_for("Question 2 of 2");
+    try write_all(rig.pty.master, "\x1b[Z");
+    try rig.wait_for("▸ (x) You decide");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.expect_respond("q2", .cancelled);
+    try rig.wait_gone("Question 1 of 2");
+    try rig.quit();
 }
 
 test "tui request resolved: another client's answer drops the card" {

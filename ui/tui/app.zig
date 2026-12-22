@@ -1466,8 +1466,12 @@ fn choose_ask_row(app: *App, client: *Client, arena: Allocator) Error!void {
     switch (ask_row(q, draft, app.request_choice)) {
         .option => |option| if (q.kind == .rank) {
             draft.delegated = false;
-        } else if (!q.multi or draft.delegated or !ask.answered(q, draft)) {
+        } else if (!q.multi) {
             _ = ask.toggle(q, draft, option);
+        } else if (!ask.answered(q, draft)) {
+            // Only Space and a click check an option of several.
+            app.set_notice("Check an option first");
+            return;
         },
         .number => {
             draft.delegated = false;
