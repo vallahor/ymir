@@ -11,11 +11,11 @@ text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x466
 rectangle 2,34 256x464 color=surface radius=card
-rectangle 14,46 160x32 color=title_bar radius=round tag=side_search
+rectangle 14,46 154x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 50,54 48x16 role=ui color=muted "Search"
-text 179,55 14x14 role=ui color=muted "◉" icon=eye
-text 201,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 175,55 14x14 role=ui color=muted "◉" icon=eye
+text 199,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 240x370
 rectangle 10,84 240x68 color=background radius=card
@@ -58,22 +58,16 @@ rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
 scissor_start 274,394 610x56
 scissor_end 0,0 0x0
 scissor_start 268,450 622x36
-scissor_start 276,450 28x28
 text 282,456 16x16 role=ui color=muted "&" icon=paperclip
-scissor_end 0,0 0x0
 scissor_start 309,450 39x28
 text 317,457 21x14 role=small color=muted "m ▾"
 scissor_end 0,0 0x0
 scissor_start 761,450 53x28
 text 769,457 35x14 role=small color=muted "Ask ▾"
 scissor_end 0,0 0x0
-scissor_start 815,450 28x28
 text 821,456 16x16 role=ui color=muted "♪" icon=mic
-scissor_end 0,0 0x0
-scissor_start 854,450 28x28
 rectangle 854,450 28x28 color=text radius=pill tag=stop
 text 860,456 16x16 role=ui color=surface "■" icon=square
-scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0

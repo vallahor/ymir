@@ -11,11 +11,11 @@ text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 208x766
 rectangle 2,34 208x764 color=surface radius=card
-rectangle 14,46 112x32 color=title_bar radius=round tag=side_search
+rectangle 14,46 106x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 50,54 48x16 role=ui color=muted "Search"
-text 131,55 14x14 role=ui color=muted "◉" icon=eye
-text 153,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 127,55 14x14 role=ui color=muted "◉" icon=eye
+text 151,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 175,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 192x670
 rectangle 10,84 192x132 color=background radius=card
@@ -96,16 +96,16 @@ rectangle 236,371 538x21.5 color=diff_add radius=none
 rectangle 236,371 2x21.5 color=success radius=none
 text 256,371 8x16 role=mono color=success "+"
 text 272,371 144x16 role=mono color=text "fn third() void {}"
-scissor_start 236,396.5 538x43.5
 rectangle 236,396.5 538x43.5 color=title_bar radius=card tag=tool_output
 text 250,408.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
-scissor_end 0,0 0x0
-text 702,446.25 28x14 role=small color=faint_text "Wrap"
+text 698,445.25 32x16 role=ui color=text "Wrap"
 text 742,446.25 28x14 role=small color=faint_text "Copy"
 text 240,475.25 16x16 role=ui color=danger "✎" icon=square_pen
 text 264,475.25 112x16 role=ui color=tool "Failed to edit"
+scissor_start 380,475.25 374x16
 text 384,475.25 16x16 role=ui color=muted "▯" icon=file
 text 406,475.25 40x16 role=ui color=text "b.zig"
+scissor_end 0,0 0x0
 text 758,475.25 16x16 role=ui color=danger "×" icon=close
 text 240,498.75 16x16 role=ui color=muted "±" icon=file_diff
 text 264,498.75 40x16 role=bold color=text "c.zig"
@@ -128,19 +128,13 @@ rectangle 220,690 570x96 color=input radius=pill tag=prompt_card
 scissor_start 226,694 558x56
 scissor_end 0,0 0x0
 scissor_start 220,750 570x36
-scissor_start 228,750 28x28
 text 234,756 16x16 role=ui color=muted "&" icon=paperclip
-scissor_end 0,0 0x0
 scissor_start 640,750 74x28
 text 648,757 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 715,750 28x28
 text 721,756 16x16 role=ui color=muted "♪" icon=mic
-scissor_end 0,0 0x0
-scissor_start 754,750 28x28
 rectangle 754,750 28x28 color=off radius=pill tag=send
 text 760,756 16x16 role=ui color=surface "↑" icon=arrow_up
-scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 220,690 570x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0

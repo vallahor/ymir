@@ -46,9 +46,11 @@ text 6,16 6x1 role=small color=muted "Edited"
 text 13,16 5x1 role=small color=faint_text "a.zig"
 text 1,17 1x1 role=ui color=muted "✎" icon=square_pen
 text 3,17 6x1 role=ui color=tool "Edited"
+scissor_start 10,17 63x1
 rectangle 10,17 6x1 color=raised radius=round
 text 10,17 1x1 role=ui color=muted "▯" icon=file
 text 11,17 5x1 role=ui color=text "c.zig"
+scissor_end 0,0 0x0
 text 74,17 2x1 role=mono color=success "+1"
 text 77,17 2x1 role=mono color=danger "-1"
 text 4,18 15x1 role=mono color=faint "@@ -3,3 +3,3 @@"
@@ -86,19 +88,13 @@ rectangle 1,35 78x4 color=background radius=pill tag=prompt_card
 scissor_start 2,36 76x1
 scissor_end 0,0 0x0
 scissor_start 2,37 76x1
-scissor_start 2,37 1x1
 text 2,37 1x1 role=ui color=muted "&" icon=paperclip
-scissor_end 0,0 0x0
 scissor_start 64,37 10x1
 text 65,37 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 75,37 1x1
 text 75,37 1x1 role=ui color=muted "♪" icon=mic
-scissor_end 0,0 0x0
-scissor_start 77,37 1x1
 rectangle 77,37 1x1 color=border radius=pill tag=send
 text 77,37 1x1 role=ui color=surface "↑" icon=arrow_up
-scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 1,35 78x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0

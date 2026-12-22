@@ -11,11 +11,11 @@ text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x266
 rectangle 2,34 256x264 color=surface radius=card
-rectangle 14,46 160x32 color=title_bar radius=round tag=side_search
+rectangle 14,46 154x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 50,54 48x16 role=ui color=muted "Search"
-text 179,55 14x14 role=ui color=muted "◉" icon=eye
-text 201,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 175,55 14x14 role=ui color=muted "◉" icon=eye
+text 199,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 240x170
 rectangle 10,84 240x68 color=background radius=card
@@ -41,7 +41,9 @@ text 270,41.5 28x14 role=small color=text "Main"
 rectangle 260,63 48x1 color=accent radius=none tag=active_tab_line
 text 314,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x234 color=background radius=card
-text 491,106 176x16 role=ui color=muted "Send a prompt to start"
+scissor_start 260,64 638x102
+text 480,94 198x18 role=h3 color=strong "Send a prompt to start"
+scissor_end 0,0 0x0
 composer_hill 563,168 32x18
 text 572,172 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,186 622x100
@@ -52,22 +54,16 @@ text 280,212 48x16 role=ui color=text "parser"
 text 280,228 24x16 role=ui color=text "now"
 scissor_end 0,0 0x0
 scissor_start 268,250 622x36
-scissor_start 276,250 28x28
 text 282,256 16x16 role=ui color=muted "&" icon=paperclip
-scissor_end 0,0 0x0
 scissor_start 309,250 116x28
 text 317,257 98x14 role=small color=muted "Select model ▾"
 scissor_end 0,0 0x0
 scissor_start 740,250 74x28
 text 748,257 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 815,250 28x28
 text 821,256 16x16 role=ui color=muted "♪" icon=mic
-scissor_end 0,0 0x0
-scissor_start 854,250 28x28
 rectangle 854,250 28x28 color=text radius=pill tag=send
 text 860,256 16x16 role=ui color=surface "↑" icon=arrow_up
-scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 268,186 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0

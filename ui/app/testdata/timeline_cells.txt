@@ -37,19 +37,13 @@ rectangle 1,11 78x4 color=background radius=pill tag=prompt_card
 scissor_start 2,12 76x1
 scissor_end 0,0 0x0
 scissor_start 2,13 76x1
-scissor_start 2,13 1x1
 text 2,13 1x1 role=ui color=muted "&" icon=paperclip
-scissor_end 0,0 0x0
 scissor_start 64,13 10x1
 text 65,13 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 75,13 1x1
 text 75,13 1x1 role=ui color=muted "♪" icon=mic
-scissor_end 0,0 0x0
-scissor_start 77,13 1x1
 rectangle 77,13 1x1 color=border radius=pill tag=send
 text 77,13 1x1 role=ui color=surface "↑" icon=arrow_up
-scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 1,11 78x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
