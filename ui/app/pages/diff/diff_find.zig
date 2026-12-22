@@ -11,9 +11,9 @@ const DiffFind = @This();
 const Context = titan.Context;
 const Error = titan.context.Error;
 
-/// The bar's size in logical pixels at a line of 20.
+/// The width of the bar, in logical pixels and in cells.
 const WIDTH = 320;
-const HEIGHT = 34;
+const WIDTH_CELLS = 32;
 /// The hits kept; the count shows a "+" at the limit.
 pub const HITS_MAX = 5000;
 pub const QUERY_BYTES_MAX = 256;
@@ -159,30 +159,17 @@ pub fn marks(find: *const DiffFind, row: u32) Marks {
     };
 }
 
-/// Esc, Enter, Shift+Enter, Up and Down while the field has the focus.
-fn keys(find: *DiffFind, ctx: *Context) i2 {
+/// Up and Down while the field has the focus; the find bar of the kit reads the other keys.
+fn keys(find: *const DiffFind, ctx: *Context) i2 {
     if (find.field == .none or ctx.focus != find.field) return 0;
     var direction: i2 = 0;
     for (ctx.frame_events()) |*event| {
         if (event.handled or event.data != .key) continue;
         const key = event.data.key;
+        if (!key.mods.is_none()) continue;
         switch (key.code) {
-            .escape => if (key.mods.is_none()) {
-                find.shown = false;
-            } else continue,
-            .enter => if (key.action != .press) {
-                continue;
-            } else if (key.mods.is_none()) {
-                direction = 1;
-            } else if (key.mods.eql(.{ .shift = true })) {
-                direction = -1;
-            } else continue,
-            .down => if (key.mods.is_none()) {
-                direction = 1;
-            } else continue,
-            .up => if (key.mods.is_none()) {
-                direction = -1;
-            } else continue,
+            .down => direction = 1,
+            .up => direction = -1,
             else => continue,
         }
         ctx.handle(event, @src());
@@ -228,90 +215,58 @@ fn draw_bar(
     ctx: *Context,
     src: Source,
     area: titan.metrics.Rect,
-    placeholder: []const u8,
+    label: []const u8,
 ) Error!void {
     if (!find.shown) return;
     var direction = find.keys(ctx);
-    if (!find.shown) return find.close(ctx);
     find.sync(src);
-    const pixels = ctx.metrics.unit == .pixel;
-    const scale = ctx.metrics.line / 20;
-    const width = if (pixels) @min(WIDTH * scale, area.width - 16 * scale) else @min(
-        WIDTH / 10,
-        area.width - 2,
-    );
-    const height = if (pixels) HEIGHT * scale else ctx.metrics.line;
-    const right = if (pixels) 12 * scale else 1;
-    const top = if (pixels) 6 * scale else 0;
+    const m = &ctx.metrics;
+    const inset = m.gap(.md);
+    const width = @min(m.px(WIDTH, WIDTH_CELLS), area.width - 2 * inset);
     _ = try titan.Overlay.new()
         .placement(.top_right)
-        .origin(.{ .x = area.x + area.width - width - right, .y = area.y + top })
+        .origin(.{ .x = area.x + area.width - width - inset, .y = area.y + m.gap(.sm) })
         .occlusion(.block)
         .card(.{
             .tag = "diff_find",
-            .direction = .row,
-            .align_y = .center,
             .width = .{ .fixed = width },
-            .height = .{ .fixed = height },
-            .padding = if (pixels) .xs else .none,
-            .fill = if (pixels) .surface else .raised,
-            .border = if (pixels) .thin else .none,
+            .border = if (m.unit == .pixel) .thin else .none,
             .border_color = .border_focus,
-            .radius = .card,
-            .popup_shadow = pixels,
+            .radius = .group,
+            .popup_shadow = m.unit == .pixel,
         })
         .begin(ctx, @src());
-    const icon: titan.command.Icon = .oct_search;
-    _ = try titan.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
     var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-    const edited = try titan.TextField.new(.none).value(&buffer)
-        .tag("diff_find_query")
-        .placeholder(placeholder)
-        .placeholder_focused(true)
-        .embedded(true)
-        .height(.grow)
-        .focus(if (find.focus) true else null)
-        .show(ctx, @src());
-    find.focus = false;
-    find.field = edited.id;
-    find.len = buffer.len;
-    if (edited.changed) find.synced = false;
-    find.sync(src);
-    var bytes: [32]u8 = undefined; // Two u32 counts and their separators.
-    const count = std.mem.print(&bytes, "{d}/{d}{s}", .{
-        find.current + 1,
-        find.count,
-        if (find.count >= HITS_MAX) "+" else "",
-    }) catch unreachable;
-    const label = if (find.len == 0) "" else if (find.count == 0) "No results" else count;
-    if (label.len > 0) _ = try titan.label(ctx, @src(), label, .{
-        .tag = "find_count",
-        .role = .small,
-        .color = if (find.count == 0) .danger else .muted,
-        .wrap = .none,
+    const result = try titan.components.FindBar.show(ctx, @src(), &buffer, .{
+        .input_tag = "diff_find_query",
+        .count_tag = "find_count",
+        .previous_tag = "find_up",
+        .next_tag = "find_dn",
+        .close_tag = "find_x",
+        .label = label,
+        .matches = .{
+            .at = if (find.count > 0) find.current + 1 else 0,
+            .total = find.count,
+            .capped = find.count >= HITS_MAX,
+        },
+        .focus = if (find.focus) true else null,
     });
-    const Button = struct { icon: titan.command.Icon, tag: []const u8, tip: []const u8 };
-    const buttons = [_]Button{
-        .{ .icon = .chevron_up, .tag = "find_up", .tip = "Previous match (⇧↩)" },
-        .{ .icon = .chevron_down, .tag = "find_dn", .tip = "Next match (↩)" },
-        .{ .icon = .close, .tag = "find_x", .tip = "Close (Esc)" },
-    };
-    var closed = false;
-    for (buttons, 0..) |button, i| {
-        const clicked = try titan.IconButton.button(ctx, @src(), button.icon, .{
-            .key = .{ .number = i },
-            .tag = button.tag,
-            .tooltip_text = button.tip,
-        });
-        if (!clicked) continue;
-        switch (i) {
-            0 => direction = -1,
-            1 => direction = 1,
-            else => closed = true,
-        }
-    }
     titan.Overlay.end(ctx);
-    if (closed) return find.close(ctx);
+    find.focus = false;
+    find.field = result.input.id;
+    find.len = buffer.len;
+    if (result.changed) {
+        find.synced = false;
+        // The count of the new query shows in the next frame.
+        ctx.refresh(@src());
+    }
+    find.sync(src);
+    switch (result.action) {
+        .none => {},
+        .previous => direction = -1,
+        .next => direction = 1,
+        .close => return find.close(ctx),
+    }
     if (find.go) ctx.refresh(@src());
     if (direction != 0) find.step(ctx, direction);
 }

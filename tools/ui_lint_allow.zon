@@ -27,7 +27,7 @@
     .{ .path = "app/pages/chat/timeline/timeline_rail.zig", .count = 13, .raw_scale = 14 },
     .{ .path = "app/pages/chat/timeline/timeline_view.zig", .count = 12, .raw_scale = 43, .raw_fixed = 6 },
     .{ .path = "app/pages/diff/diff_body.zig", .count = 6, .raw_scale = 6 },
-    .{ .path = "app/pages/diff/diff_find.zig", .count = 2, .raw_scale = 3 },
+    .{ .path = "app/pages/diff/diff_find.zig", .count = 2 },
     .{ .path = "app/pages/diff/diff_view.zig", .count = 3 },
     .{ .path = "app/pages/files/files_view.zig", .count = 6 },
     .{ .path = "app/pages/plan/plan_view.zig", .count = 1 },

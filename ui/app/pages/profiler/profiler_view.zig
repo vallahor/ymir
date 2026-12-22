@@ -116,7 +116,7 @@ const Sizes = struct {
             .plot = 84 * s,
             .bottom = 230 * s,
             .info = 420 * s,
-            .row = metrics.control_height(.compact),
+            .row = metrics.control_height(.default),
             .narrow = 6 * s,
             .tick = 80 * s,
         };
@@ -1005,10 +1005,13 @@ pub const ProfilerView = struct {
             if (arrow) |on| {
                 const box = try elements.open(ctx).begin_and_close(
                     ctx,
-                    div().with_id(arrow_id).hit(on),
+                    div().with_id(arrow_id).hit(on).semantic(.button)
+                        .accessible_label(if (view.folded[index]) "Show runs" else "Hide runs"),
                 );
                 defer box.end(ctx);
-                _ = try titan.label(ctx, @src(), if (view.folded[index]) "▸" else "▾", .{
+                const icon = components.Chevron.icon_of(!view.folded[index]);
+                _ = try titan.label(ctx, @src(), icon.glyph(), .{
+                    .icon = icon,
                     .role = .small,
                     .color = .muted,
                 });
@@ -1226,7 +1229,8 @@ pub const ProfilerView = struct {
         defer box.end(ctx);
         try view.draw_table_head(ctx, sizes, table);
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
+            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).pt(.xs).gap(.menu_row_gap)
+            .overflow_y_scroll());
         defer body.end(ctx);
         const arena = view.arena.?.child_allocator;
         const rows = try view.model.order(arena, table, view.sorts.get(table));
@@ -1248,6 +1252,10 @@ pub const ProfilerView = struct {
             const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
                 .flex_row().w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm)
                 .rounded(.chip).tag(if (place == 0) "profiler_first_row" else "")
+                .semantic(.list_item).accessible_label(switch (table) {
+                    .tools => view.model.tools[row].name,
+                    .runs => view.model.lane_name(row),
+                })
                 .bg(if (on) .selection else if (hit.hovered) .hover else .none));
             defer line.end(ctx);
             try view.draw_dot(ctx, sizes, table, row);
@@ -1319,14 +1327,15 @@ pub const ProfilerView = struct {
             }
             const logical = column_width(column);
             const window = elements.open(ctx);
-            const base = div().with_id(id).hit(hit).tag(switch (column) {
-                .name => "profiler_sort_name",
-                .count => "profiler_sort_count",
-                .total => "profiler_sort_total",
-                .mean => "profiler_sort_mean",
-                .tokens => "profiler_sort_tokens",
-                .cost => "profiler_sort_cost",
-            }).flex_row().w(cell_width(ctx, logical));
+            const base = div().with_id(id).hit(hit).semantic(.button)
+                .accessible_label(column_label(table, column)).tag(switch (column) {
+                    .name => "profiler_sort_name",
+                    .count => "profiler_sort_count",
+                    .total => "profiler_sort_total",
+                    .mean => "profiler_sort_mean",
+                    .tokens => "profiler_sort_tokens",
+                    .cost => "profiler_sort_cost",
+                }).flex_row().w(cell_width(ctx, logical));
             const cell = try window.begin_and_close(
                 ctx,
                 if (logical == 0) base else base.justify_end(),
@@ -1391,7 +1400,8 @@ pub const ProfilerView = struct {
             }
         }
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
+            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).pt(.xs).gap(.menu_row_gap)
+            .overflow_y_scroll());
         defer body.end(ctx);
         for (0..view.model.totals.len + 1) |i| {
             const t = if (i == 0) view.model.total else view.model.totals[i - 1];

@@ -1109,20 +1109,28 @@ pub fn draw(
     defer gpa.free(prog);
 
     // Header bar: "P3 · Title", "open · Done ...", Copy, Export.
-    const pad_x: f32 = @floatFromInt(ctx.metrics.space(.md));
-    const gap_x: f32 = @floatFromInt(ctx.metrics.space(.sm));
-    const copy_w = ctx.text_size(.ui, TEXT_COPY).width + 44;
-    const export_w = ctx.text_size(.ui, TEXT_EXPORT).width + 44;
-    const title_w = @max(40, width - 2 * pad_x - 2 * gap_x - copy_w - export_w);
     const header_id = try ctx.make_id(@src(), .none);
     var header_tree = elements.open(ctx);
-    const title = div().flex_col().w(.{ .fixed = title_w }).gap(.xs).overflow_x_hidden()
-        .child(elements.fmt_text("P{d} · {s}", .{ plan.id, plan.title }).text_role(.h3)
-            .text_color(.strong).whitespace_nowrap())
-        .child(elements.fmt_text("{s} · {s}", .{ plan_state_text(plan.state), prog })
-        .text_role(.small).text_color(.faint_text).whitespace_nowrap());
     const header = try header_tree.begin_free(ctx, div().with_id(header_id).tag("plan_header")
-        .w(.grow).p(.md).gap(.sm).items_center().child(title));
+        .w(.grow).p(.md).gap(.sm).items_center());
+    {
+        const title = try gpa.print("P{d} · {s}", .{ plan.id, plan.title });
+        defer gpa.free(title);
+        const state = try gpa.print("{s} · {s}", .{ plan_state_text(plan.state), prog });
+        defer gpa.free(state);
+        var title_tree = elements.open(ctx);
+        const column = try title_tree.begin_free(ctx, div().at(@src()).flex_col()
+            .flex_1().min_w(0).gap(.xs));
+        defer column.end(ctx);
+        try titan.components.CutLabel.show(ctx, @src(), title, .{
+            .role = .h3,
+            .color = .strong,
+        });
+        try titan.components.CutLabel.show(ctx, @src(), state, .{
+            .role = .small,
+            .color = .faint_text,
+        });
+    }
 
     if (try titan.Button.draw(ctx, @src(), TEXT_COPY, .{
         .tag = "plan_copy",
