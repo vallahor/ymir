@@ -1945,10 +1945,9 @@ const Runner = struct {
         while (left > 0) {
             left -= 1;
             if (try runner.press_tab(true) == stops.items[left]) continue;
-            return runner.fail(try runner.scratch().print("Shift+Tab goes to {s}, not to stop {d}", .{
-                runner.focused_name(),
-                left + 1,
-            }));
+            const name = runner.focused_name();
+            const reason = "Shift+Tab goes to {s}, not to stop {d}";
+            return runner.fail(try runner.scratch().print(reason, .{ name, left + 1 }));
         }
         if (stops.items.len < stops_min) return runner.fail(try runner.scratch().print(
             "{d} Tab stops, want {d}",
@@ -4374,7 +4373,7 @@ const Runner = struct {
             .expect_value => |item| {
                 const node = try runner.node_of(item.target, 1);
                 if (!std.mem.eql(u8, node.value, runner.text(item.value))) return runner.fail(
-                    try runner.scratch().print("the value is {f}", .{std.json.fmt(node.value, .{})}),
+                    try runner.scratch().print("the value is \"{s}\"", .{node.value}),
                 );
             },
             .expect_tab_walk => |stops_min| try runner.expect_tab_walk(stops_min),
