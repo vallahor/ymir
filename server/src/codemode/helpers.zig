@@ -1803,7 +1803,13 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             .callers, .calls => "callee",
             .defs, .refs => "name",
         };
-        const ic_val: Value = if (match_val.kind == .string) blk: {
+        const is_regex = match_val.kind == .string and
+            is_name_regex(value.as_str(&ev.o, match_val));
+        const ic_val: Value = if (is_regex) blk: {
+            const raw = value.as_str(&ev.o, match_val);
+            const pattern = try ev.arena.print("(?i){s}", .{raw});
+            break :blk try value.str_copy(&ev.o, ev.arena, pattern);
+        } else if (match_val.kind == .string) blk: {
             const raw = value.as_str(&ev.o, match_val);
             if (raw.len == 0) {
                 return eval.throw_at_caller(ev, "symbols{}: match must be a non-empty string or list");
@@ -1837,7 +1843,7 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             return eval.throw_at_caller(ev, "symbols{}: match must be a non-empty string or list");
         };
         const op = try new_table(ev);
-        try put(ev, op, "icontains", ic_val);
+        try put(ev, op, if (is_regex) "match" else "icontains", ic_val);
         try merge_where_field(ev, t, col, value.table_value(op));
     }
     if (kind == .callers and
@@ -1981,6 +1987,17 @@ fn merge_where_one_of(
     const op = try new_table(ev);
     try put(ev, op, "one_of", value.table_value(list_tbl));
     try merge_where_field(ev, t, col, value.table_value(op));
+}
+
+/// True for a symbols{match=} text that only a regular expression can mean. `.`, a `$` before a
+/// name and a `?` after one occur in names, so alone they keep the literal search.
+fn is_name_regex(text: []const u8) bool {
+    if (std.mem.findAny(u8, text, "^*+\\([{") != null) return true;
+    var branches = std.mem.splitScalar(u8, text, '|');
+    while (branches.next()) |branch| {
+        if (branch.len > 1 and branch[branch.len - 1] == '$') return true;
+    }
+    return false;
 }
 
 fn merge_where_field(ev: *Eval, t: TableId, col: []const u8, val: Value) LuaFailure!void {
