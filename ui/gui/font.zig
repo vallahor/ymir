@@ -1430,6 +1430,33 @@ pub const Atlas = struct {
         atlas.page_used[area.page] = atlas.use_clock;
     }
 
+    /// Where the ink of `area` starts and ends, in pixels from its left side. A pale edge column
+    /// counts for the part that its coverage fills. Null where nothing shows.
+    pub fn ink_span(atlas: *const Atlas, area: Area) ?struct { f32, f32 } {
+        if (area.is_empty()) return null;
+        if (area.kind != .alpha) return .{ 0, @floatFromInt(area.width) };
+        var first: usize = area.width;
+        var last: usize = 0;
+        var first_coverage: u8 = 0;
+        var last_coverage: u8 = 0;
+        for (0..area.height) |y| for (atlas.row_of(area, y), 0..) |coverage, x| {
+            if (coverage == 0) continue;
+            if (x < first) first_coverage = 0;
+            if (x > last) last_coverage = 0;
+            first = @min(first, x);
+            last = @max(last, x);
+            if (x == first) first_coverage = @max(first_coverage, coverage);
+            if (x == last) last_coverage = @max(last_coverage, coverage);
+        };
+        if (first == area.width) return null;
+        const left: f32 = @floatFromInt(first + 1);
+        const right: f32 = @floatFromInt(last);
+        return .{
+            left - @as(f32, @floatFromInt(first_coverage)) / 255,
+            right + @as(f32, @floatFromInt(last_coverage)) / 255,
+        };
+    }
+
     /// Room in the entry table for one more entry: a full table takes the entries of the least
     /// recently used pages. Only a table full of entries with no page starts the atlas empty.
     fn room_for_one(atlas: *Atlas) void {

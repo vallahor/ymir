@@ -63,6 +63,8 @@ fn lower(ctx: *Context, window: *Window, id: id_file.Id, node: Element) Error!vo
         .role = .mono,
         .color = look.text(),
         .wrap = .none,
+        // The ink of the name takes the middle of the cap, not its line box.
+        .ink_anchor = .{ .box = id },
     });
     ctx.close();
 }

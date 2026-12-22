@@ -61,6 +61,7 @@ test {
     _ = @import("damage.zig");
     _ = @import("replay.zig");
     _ = @import("paint_test.zig");
+    _ = @import("key_hint_ink_test.zig");
     _ = @import("measure_cache_test.zig");
     _ = @import("input_test.zig");
     _ = @import("font_test.zig");
