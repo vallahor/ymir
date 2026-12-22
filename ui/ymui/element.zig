@@ -135,6 +135,8 @@ pub const LabelOptions = struct {
     code: command.CodeRole = .none,
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
+    /// Where each line of a wrapped text sits in the text box.
+    text_align: Align = .start,
     text_width: command.TextWidth = .label,
     ink_anchor: command.InkAnchor = .none,
     opacity: u8 = 255,
@@ -397,6 +399,11 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
             .words => .words,
             .newlines => .newlines,
             .none => .none,
+        },
+        .text_alignment = switch (options.text_align) {
+            .start => .left,
+            .center => .center,
+            .end => .right,
         },
     }, .{
         .parent = parent,

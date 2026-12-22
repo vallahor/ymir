@@ -367,3 +367,15 @@ test "ymui tabs: an entirely disabled strip does not take focus" {
     try probe.key(.end);
     try expectEqual(0, probe.screen.selected);
 }
+test "titan tabs: the icon and the count draw in the tab, and a count of 0 shows" {
+    for ([_]metrics.Metrics{ .cells(60, 6), PIXELS }) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        const slots = [_]Tabs.Content{ .{ .icon = .search }, .{ .count = 0 }, .{ .count = 42 } };
+        probe.screen.options.content = &slots;
+        try probe.settle();
+        try expect(probe.recorded("icon=search"));
+        try expect(probe.recorded("\"0\""));
+        try expect(probe.recorded("\"42\""));
+    }
+}

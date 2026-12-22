@@ -54,6 +54,20 @@ pub const ControlSize = enum(u8) {
     pub const lg: ControlSize = .large;
 };
 
+/// The width of a control in a settings row or a form, by what it holds.
+pub const ControlWidth = enum(u8) {
+    /// A number of a few digits.
+    number,
+    /// One short word: a select of modes.
+    short,
+    /// A name: the default select.
+    medium,
+    /// A long name or a model id.
+    long,
+    /// A path, a URL or a command.
+    field,
+};
+
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus, hairline };
 
@@ -337,6 +351,17 @@ pub const Metrics = struct {
 
     pub fn radius(metrics: *const Metrics, token: Radius) f32 {
         return metrics.radii.get(token);
+    }
+
+    /// The width of a control column in the unit; it follows the line (the UI scale).
+    pub fn control_width(metrics: *const Metrics, width: ControlWidth) f32 {
+        return switch (width) {
+            .number => metrics.px(56, 7),
+            .short => metrics.px(120, 14),
+            .medium => metrics.px(160, 20),
+            .long => metrics.px(240, 30),
+            .field => metrics.px(336, 42),
+        };
     }
 
     /// The height of a control of `size` in the unit; it follows the line (the UI scale).
