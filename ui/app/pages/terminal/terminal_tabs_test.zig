@@ -226,3 +226,97 @@ test "terminal: Cmd+F opens search, steps matches without PTY input, and Esc clo
     try screen.settle();
     try testing.expectEqualStrings("ls", screen.tab().input.items);
 }
+/// "line 0" to "line 199". All lines but the last `shown` are above the screen of the shell.
+fn fill_history(screen: *Screen, shown: u32) !void {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (0..200) |i| {
+        if (i > 0) try out.writer.writeByte('\n');
+        try out.writer.print("line {d}", .{i});
+    }
+    const tab = screen.tab();
+    gpa.free(tab.screen.?);
+    tab.screen = null;
+    tab.screen = try out.toOwnedSlice();
+    tab.history = 200 - shown;
+    screen.ctx.refresh(@src());
+    try screen.settle();
+}
+
+fn drawn(screen: *Screen, text: []const u8) bool {
+    return std.mem.find(u8, screen.t.recorded(), text) != null;
+}
+
+// no reference test: docs/design/gui-audit/work.md WORK-05
+test "terminal: the wheel shows earlier output, and typing goes back to the end" {
+    var screen: Screen = undefined;
+    try screen.init(1);
+    defer screen.deinit();
+    try fill_history(&screen, screen.tab().grid.?.rows);
+    try testing.expect(drawn(&screen, "\"line 199\""));
+    try testing.expect(!drawn(&screen, "\"line 0\""));
+
+    const box = screen.output();
+    const middle: titan.metrics.Point = .{ .x = box.x + 30, .y = box.y + box.height / 2 };
+    try screen.t.push(.{ .wheel = .{ .position = middle, .delta = .{ .x = 0, .y = -500 } } });
+    try screen.settle();
+    try testing.expect(drawn(&screen, "\"line 0\""));
+    try testing.expect(!drawn(&screen, "\"line 199\""));
+
+    try screen.t.write_text("l");
+    try screen.settle();
+    try testing.expect(drawn(&screen, "\"line 199\""));
+}
+
+// no reference test: docs/design/gui-audit/work.md WORK-06 and WORK-04
+test "terminal: find shows a match above the screen, and a press selects the row under it" {
+    var screen: Screen = undefined;
+    try screen.init(1);
+    defer screen.deinit();
+    try fill_history(&screen, screen.tab().grid.?.rows);
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'f',
+        .mods = .{ .super = true },
+    } });
+    try screen.settle();
+    try screen.t.write_text("line 42");
+    try screen.settle();
+    try testing.expectEqual(1, screen.tab().find.count);
+    try testing.expect(drawn(&screen, "\"line 42\""));
+
+    // The press goes to the place where the frame drew the line.
+    const frame = screen.t.recorded();
+    const at = std.mem.findLast(u8, frame, "\"line 42\"").?;
+    const start = std.mem.findScalarLast(u8, frame[0..at], '\n').? + 1;
+    var words = std.mem.tokenizeAny(u8, frame[start..at], " ,");
+    try testing.expectEqualStrings("text", words.next().?);
+    const x = try std.fmt.parseFloat(f32, words.next().?);
+    const y = try std.fmt.parseFloat(f32, words.next().?);
+    try screen.t.click(.{ .x = x + 1, .y = y + 4 });
+    try screen.settle();
+    const text = screen.tab().screen.?;
+    try testing.expectEqual(std.mem.find(u8, text, "line 42").?, screen.tab().caret);
+
+    // The bar takes its own presses.
+    try screen.pick("terminal_find_x");
+    try testing.expect(!screen.tab().find.shown);
+}
+
+// no reference test: docs/design/gui-audit/work.md WORK-21
+test "terminal: Restart shell opens a new shell in the place of the ended one" {
+    var screen: Screen = undefined;
+    try screen.init(1);
+    defer screen.deinit();
+    try testing.expect(screen.ctx.find_tag("terminal_restart") == null);
+    const ended = screen.tab().id;
+    screen.tab().state = .{ .exited = 3 };
+    screen.ctx.refresh(@src());
+    try screen.settle();
+    try screen.pick("terminal_restart");
+    try testing.expect(screen.tab().id != ended);
+    try testing.expectEqual(.opening, std.meta.activeTag(screen.tab().state));
+    try testing.expectEqual(null, screen.tab().screen);
+    try testing.expect(screen.tab().grid != null);
+    try testing.expect(screen.ctx.find_tag("terminal_restart") == null);
+}

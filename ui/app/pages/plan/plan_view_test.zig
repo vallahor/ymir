@@ -401,3 +401,45 @@ test "plan view: opens from add-view menu, renders empty and populated states, c
     try s.char_key('p');
     try testing.expectEqual(.plan, s.app.dock.leaf(s.app.dock.find(.plan).leaf).?.shown());
 }
+// no reference test: docs/design/gui-audit/work.md WORK-25
+test "plan view: the last row of a plan whose steps wrap is in reach" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click_tag("center_plus");
+    try s.click_tag("view_plan");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var long: [600]u8 = @splat('a');
+    for (0..long.len / 6) |i| long[i * 6 + 5] = ' ';
+    var steps: [10]wire.PlanStep = undefined;
+    for (&steps, 1..) |*step, n| step.* = .{
+        .step = @intCast(n),
+        .title = &long,
+        .state = .todo,
+    };
+    const plans = [_]wire.Plan{
+        .{ .id = 5, .title = "Long", .state = .open, .steps = &steps },
+        .{ .id = 2, .title = "Other", .state = .done, .steps = &.{} },
+    };
+    const out = try s.app.plan.apply_wire(
+        gpa,
+        arena_state.allocator(),
+        "/project",
+        s.app.current(),
+        .{ .plans = &plans },
+    );
+    try s.app.apply_plan_outcome(out);
+    try s.draw();
+    const pane = s.ctx.box_of(s.ctx.find_tag("plan_view").?).?;
+    for (0..4) |_| {
+        try s.renderer.push(.{ .wheel = .{
+            .position = .{ .x = pane.x + 40, .y = pane.y + pane.height / 2 },
+            .delta = .{ .x = 0, .y = 1000 },
+        } });
+        try s.draw();
+    }
+    const last = s.ctx.box_of(s.ctx.find_tag("plan_other_2").?).?;
+    try testing.expect(last.y >= pane.y);
+    try testing.expect(last.y + last.height <= pane.y + pane.height);
+}

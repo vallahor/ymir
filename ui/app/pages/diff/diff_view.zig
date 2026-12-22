@@ -2411,7 +2411,7 @@ fn view_launcher(
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
-    const EntryAction = enum { diff, files, git, plan, pulls, terminal, image, btw };
+    const EntryAction = enum { diff, files, git, plan, pulls, terminal, btw };
     const items_max = @typeInfo(EntryAction).@"enum".field_names.len;
     comptime assert(items_max <= titan.Menu.ITEMS_MAX);
     var open = view.launcher == owner and view.launcher_leaf == leaf;
@@ -2475,9 +2475,6 @@ fn view_launcher(
             }
         }
         const can_btw = if (app) |current| current.current() != null else false;
-        items[count] = .{ .label = "Image", .icon = .file, .disabled = true };
-        actions[count] = .image;
-        count += 1;
         items[count] = .{
             .label = "/btw",
             .icon = .message_square,
@@ -2529,7 +2526,6 @@ fn view_launcher(
                 launch(view, ctx, owner, leaf, .pulls);
             },
             .terminal => launch(view, ctx, owner, leaf, .terminal),
-            .image => {},
             .btw => if (app) |current| {
                 current.ask(.{ .btw = .side });
                 current.focus = .composer;
@@ -4020,6 +4016,9 @@ const RowPass = struct {
     view: *DiffView,
     index: u32,
     percent: u8,
+    /// The box of the path and the buttons, and its width in the last frame.
+    lead_id: titan.Id,
+    lead_width: ?f32,
     action: RowAction = .none,
 };
 const RowAction = enum(u8) { none, toggle, copy, open, stage, toggle_viewed };
@@ -4032,7 +4031,16 @@ fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum 
     changed,
     open,
 } {
-    var pass: RowPass = .{ .view = view, .index = index, .percent = percent };
+    const lead_id = try ctx.make_id(@src(), .{ .number = index });
+    const lead_box = ctx.box_of(lead_id);
+    if (lead_box == null) ctx.refresh(@src());
+    var pass: RowPass = .{
+        .view = view,
+        .index = index,
+        .percent = percent,
+        .lead_id = lead_id,
+        .lead_width = if (lead_box) |box| box.width else null,
+    };
     try elements.mount(ctx, RowPass, &pass, render_file_row);
     const file = &view.files[index];
     switch (pass.action) {
@@ -4093,32 +4101,42 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     else
         icon_cell(pixels, titan.components.Chevron.new(file.open), sizes.row_icon);
     const name_color: ColorToken = if (file.viewed) .muted else path_color(view, index);
+    const overhang = m.gap(.label_overhang);
+    const buttons: f32 = if (view.stage_buttons) 4 else 3;
+    const path_room = if (pass.lead_width) |width|
+        width - buttons * (gap + button) - overhang
+    else
+        null;
+    const full = view.path(index);
+    const path = fit_path(window, full, path_room);
+    if (path.cut) row = row.tooltip(full);
+    var lead_part = div().with_id(pass.lead_id).flex_row().flex_1().min_w(0).items_center()
+        .child(row_path(path, name_color))
+        .child(Gap.w(gap))
+        .child(IconButton.row("copy", if (copied) .check else .copy, button)
+            .tag(frame_tag(window, "copy", index)).selected(copied)
+            .tooltip(if (copied) "Copied" else "Copy path")
+            .on_click(row_listener(cx, .copy)))
+        .child(Gap.w(gap))
+        .child(IconButton.row("open", .file, button)
+            .tag(frame_tag(window, "open", index)).tooltip("Open")
+            .on_click(row_listener(cx, .open)))
+        .child(Gap.w(gap))
+        .child(IconButton.row("viewed", .check, button)
+        .tag(frame_tag(window, "viewed", index)).selected(file.viewed)
+        .tooltip(if (file.viewed) "Marked as viewed (v)" else "Mark as viewed (v)")
+        .on_click(row_listener(cx, .toggle_viewed)));
+    if (view.stage_buttons) {
+        lead_part = lead_part.child(Gap.w(gap)).child(IconButton.row("stage", .plus, button)
+            .tag(frame_tag(window, "stage", index)).tooltip("Stage file")
+            .on_click(row_listener(cx, .stage)));
+    }
+    const count_gap = if (pixels) m.gap(.toolbar_pad) + overhang else 0;
     row = row
         .child(lead)
         .child(icon_cell(pixels, titan.components.Icon.file(file.icon), sizes.row_icon))
         .child(Gap.w(if (pixels) m.gap(.toolbar_pad) else 0))
-        .child(row_path(view.path(index), name_color))
-        .child(Gap.w(gap))
-        .child(IconButton.row("copy", if (copied) .check else .copy, button)
-            .tag(frame_tag(window, "copy", index)).no_tab_stop().selected(copied)
-            .on_click(row_listener(cx, .copy)))
-        .child(Gap.w(gap))
-        .child(IconButton.row("open", .file, button)
-            .tag(frame_tag(window, "open", index)).no_tab_stop()
-            .on_click(row_listener(cx, .open)))
-        .child(Gap.w(gap))
-        .child(IconButton.row("viewed", .check, button)
-        .tag(frame_tag(window, "viewed", index)).no_tab_stop().selected(file.viewed)
-        .tooltip(if (file.viewed) "Marked as viewed (v)" else "Mark as viewed (v)")
-        .on_click(row_listener(cx, .toggle_viewed)));
-    if (view.stage_buttons) {
-        row = row.child(Gap.w(gap)).child(IconButton.row("stage", .plus, button)
-            .tag(frame_tag(window, "stage", index)).no_tab_stop()
-            .on_click(row_listener(cx, .stage)));
-    }
-    const overhang = m.gap(.label_overhang);
-    const count_gap = if (pixels) m.gap(.toolbar_pad) + overhang else 0;
-    row = row.child(div().flex_1());
+        .child(lead_part);
     if (file.omitted) {
         const note = if (file.binary) "Binary · patch omitted" else "Patch omitted";
         row = row.child(elements.text(note).tag(frame_tag(window, "omitted", index))
@@ -4167,12 +4185,49 @@ fn render_empty(_: *DiffView, _: *elements.Window, _: *Cx) Element {
 }
 
 /// A file row's path: its folder, then its name in the color of its change.
-fn row_path(full: []const u8, color: ColorToken) Element {
-    const cut = std.mem.findScalarLast(u8, full, '/');
-    const folder = if (cut) |at| path_text(full[0 .. at + 1], .muted) else .none;
-    const name = if (cut) |at| full[at + 1 ..] else full;
+fn row_path(path: FitPath, color: ColorToken) Element {
     return div().flex_row().overflow_x_hidden().pr(.label_overhang)
-        .child(folder).child(path_text(name, color));
+        .child(if (path.folder.len > 0) path_text(path.folder, .muted) else .none)
+        .child(path_text(path.name, color));
+}
+
+const FitPath = struct { folder: []const u8, name: []const u8, cut: bool };
+
+/// The parts of a path that fit in `room`. The folder gives way first, then the name; a cut
+/// part ends with "…". A null room is not measured yet: the path stays whole.
+fn fit_path(window: *elements.Window, full: []const u8, room: ?f32) FitPath {
+    const start = if (std.mem.findScalarLast(u8, full, '/')) |at| at + 1 else 0;
+    const folder = full[0..start];
+    const name = full[start..];
+    const width = room orelse return .{ .folder = folder, .name = name, .cut = false };
+    const kind: titan.metrics.LabelType = .{ .style = .body };
+    const ctx = window.context();
+    const name_width = ctx.metrics.text_width(ctx.label_size(kind, name).width);
+    const fit_name = fit_text(window, kind, name, width);
+    const fit_folder = if (folder.len == 0)
+        folder
+    else
+        fit_text(window, kind, folder, width - name_width);
+    return .{
+        .folder = fit_folder,
+        .name = fit_name,
+        .cut = fit_folder.len != folder.len or fit_folder.ptr != folder.ptr or
+            fit_name.ptr != name.ptr,
+    };
+}
+
+/// `bytes`, or its head with "…" in the frame's text store.
+fn fit_text(
+    window: *elements.Window,
+    kind: titan.metrics.LabelType,
+    bytes: []const u8,
+    room: f32,
+) []const u8 {
+    const store = window.bytes.unusedCapacitySlice();
+    if (store.len < Picker.ELLIPSIS.len) return bytes;
+    const made = Picker.clip_head_utf8(window.context(), kind, bytes, room, store);
+    if (made.ptr == store.ptr) window.bytes.items.len += made.len;
+    return made;
 }
 
 fn path_text(bytes: []const u8, color: ColorToken) Element {
@@ -4414,6 +4469,12 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
         .border_sides(.{ .right = false, .top = false, .bottom = false })
         .overflow_x_hidden().child(head);
     const scale = if (pixels) m.line / PIXEL_LINE else 1;
+    const ctx = window.context();
+    const gap = m.gap(.xs);
+    // The names have the width of the column without its insets and its left border.
+    const row_width = pass.sizes.tree - 2 * m.gap(.md) - scale;
+    const small: titan.metrics.LabelType = .{ .role = .small };
+    const mono: titan.metrics.LabelType = .{ .role = .mono };
     var closed_depth: ?u8 = null;
     for (pass.nodes, 0..) |node, node_i| {
         if (closed_depth) |cd| {
@@ -4433,16 +4494,25 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
         var row = div().key(index).tag(tag).flex_row().w(.grow).gap(.xs).items_center()
             .bg(if (picked) .selection else .none).rounded(.inner).overflow_x_hidden()
             .on_click(cx.listener_with(tree_pick, index));
+        var room = row_width;
         if (node.depth > 0) {
-            row = row.child(Gap.w(if (pixels)
+            const indent = if (pixels)
                 @as(f32, @floatFromInt(@min(node.depth, 8))) * TREE_INDENT_PX * scale
             else
-                @as(f32, @floatFromInt(@min(node.depth, 4)))));
+                @as(f32, @floatFromInt(@min(node.depth, 4)));
+            row = row.child(Gap.w(indent));
+            room -= indent + gap;
         }
         if (node.is_dir) {
+            const chevron = if (pixels)
+                titan.command.IconSize.small.pixels(.chevron_down) * scale
+            else
+                1;
+            const shown = fit_text(window, small, node_name, room - chevron - gap);
+            if (shown.ptr != node_name.ptr) row = row.tooltip(node_path);
             row = row.child(titan.components.Chevron.new(!shut).text_role(.small).text_color(.faint)
                 .icon_size(.small))
-                .child(elements.text(node_name).text_role(.small).text_color(.muted)
+                .child(elements.text(shown).text_role(.small).text_color(.muted)
                 .whitespace_nowrap());
         } else {
             const file = view.files[node.file_index];
@@ -4452,12 +4522,28 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
             // tree_line_counts (:674): both counts, or none when the file has no line counts.
             var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
             var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
-            const counts = if (file.add > 0 or file.del > 0) cx.fmt("+{s} -{s}", .{
-                DiffStat.compact_count(&add_buffer, file.add),
-                DiffStat.compact_count(&del_buffer, file.del),
-            }).text_role(.mono).text_color(.muted).whitespace_nowrap() else Element.none;
+            var counts_buffer: [2 * COUNT_BYTES_MAX + 3]u8 = undefined;
+            const counts_text = if (file.add > 0 or file.del > 0)
+                std.mem.print(&counts_buffer, "+{s} -{s}", .{
+                    DiffStat.compact_count(&add_buffer, file.add),
+                    DiffStat.compact_count(&del_buffer, file.del),
+                }) catch unreachable
+            else
+                "";
+            const counts = if (counts_text.len > 0)
+                cx.fmt("{s}", .{counts_text}).text_role(.mono).text_color(.muted)
+                    .whitespace_nowrap()
+            else
+                Element.none;
+            // The spacer and the letter always follow the name; the icon slot leads it.
+            room -= m.text_width(ctx.label_size(mono, badge.letter).width) + 2 * gap;
+            if (pixels) room -= gap;
+            if (counts_text.len > 0) {
+                room -= m.text_width(ctx.label_size(mono, counts_text).width) + gap;
+            }
+            const shown = fit_text(window, small, node_name, room);
             row = row.tooltip(node_path)
-                .child(elements.text(node_name).text_role(.small).text_color(badge.color)
+                .child(elements.text(shown).text_role(.small).text_color(badge.color)
                     .whitespace_nowrap())
                 .child(div().flex_1())
                 .child(counts)
@@ -5276,4 +5362,43 @@ test {
     _ = @import("../source_control/jj_panel_test.zig");
     _ = @import("diff_toolbar_test.zig");
     _ = @import("diff_wrap_test.zig");
+}
+test "diff view: a long path keeps the header buttons and the tree counts in the pane" {
+    const gpa = std.testing.allocator;
+    const name = "component_registry_generated_with_a_very_long_name_that_does_not_fit.zig";
+    var view: DiffView = .{ .gpa = gpa, .tree = true, .stage_buttons = true };
+    defer view.clear();
+    try view.load(&.{.{
+        .path = "src/a/very/long/folder/path/" ++ name,
+        .add = 1,
+        .del = 1,
+        .patch = "@@ -1 +1 @@\n-old\n+new\n",
+    }}, "feat", "main");
+    const Screen = struct {
+        v: *DiffView,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            _ = try draw(self.v, c, false, null, .{
+                .width = c.metrics.size.width,
+                .code_font = 13,
+            });
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    defer t.deinit();
+    var screen: Screen = .{ .v = &view };
+    _ = try t.settle(ctx, &screen);
+    const row = ctx.box_of(ctx.find_tag("file_0") orelse return error.TagNotFound).?;
+    for ([_][]const u8{ "copy_0", "open_0", "viewed_0", "stage_0" }) |tag| {
+        const box = ctx.box_of(ctx.find_tag(tag) orelse return error.TagNotFound).?;
+        try std.testing.expect(box.width > 0);
+        try std.testing.expect(box.x + box.width <= row.x + row.width);
+    }
+    const tree = ctx.box_of(ctx.find_tag("files_tree") orelse return error.TagNotFound).?;
+    const node = ctx.box_of(ctx.find_tag("tree_0") orelse return error.TagNotFound).?;
+    try std.testing.expect(node.x + node.width <= tree.x + tree.width);
+    // The whole name is not drawn: the tree and the header both end their cut in "…".
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"" ++ name ++ "\"") == null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"+1 -1\"") != null);
 }
