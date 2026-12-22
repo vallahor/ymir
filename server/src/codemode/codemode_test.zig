@@ -14866,16 +14866,18 @@ test "codemode lazy collections: a join, a function and an unused map read compl
         }
 
         fn call(
-            _: *anyopaque,
+            context: *anyopaque,
             a: std.mem.Allocator,
             _: @import("helpers.zig").Helper,
             args_json: []const u8,
             _: *const std.atomic.Value(bool),
             _: ?i64,
         ) std.mem.Allocator.Error!Result {
+            const agg_reads: *u32 = @ptrCast(@alignCast(context));
             const request = std.json.parseFromSliceLeaky(Request, a, args_json, .{
                 .ignore_unknown_fields = true,
             }) catch return .{ .text = "bad request", .details_json = "", .failed = true };
+            if (request.agg != null) agg_reads.* += 1;
             if (request.queries.len == 0) return .{
                 .text = "summary: rows\n",
                 .details_json = try a.dupe(u8, try details(a, .{
@@ -14888,6 +14890,7 @@ test "codemode lazy collections: a join, a function and an unused map read compl
             var text: std.ArrayList(u8) = .empty;
             try out.appendSlice(a, "{\"queries\":[");
             for (request.queries, 1..) |query, number| {
+                if (query.agg != null) agg_reads.* += 1;
                 if (number > 1) try out.append(a, ',');
                 try out.appendSlice(a, try details(a, query));
                 try text.appendSlice(a, try a.print("=== q{d} ===\nsummary: rows\n", .{number}));
@@ -14896,12 +14899,12 @@ test "codemode lazy collections: a join, a function and an unused map read compl
             return .{ .text = text.items, .details_json = out.items };
         }
     };
-    var unused: u8 = 0;
+    var agg_reads: u32 = 0;
     var r: Run = .init();
     defer r.deinit();
     r.fake.tools = &Fake.WIDE;
     var o = r.opts();
-    o.coordination = .{ .context = &unused, .call = TwoSources.call };
+    o.coordination = .{ .context = &agg_reads, .call = TwoSources.call };
     const sources =
         \\local refs = symbols{kind="refs", path="."}
         \\
@@ -14986,6 +14989,16 @@ test "codemode lazy collections: a join, a function and an unused map read compl
         \\  :where(function(r) return r.leaf == "f" end)
     , o);
     try testing.expect(!r.result.failed);
+    // The rows that an offset skips are not cut rows.
+    try r.go(
+        \\return symbols{kind="calls", path="."}:offset(69999):map(function(r) return r.leaf end)
+    , o);
+    try testing.expect(!r.result.failed);
+    try r.go(
+        \\return symbols{kind="calls", path="."}:offset(5):map(function(r) return r.leaf end)
+    , o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "1 of 69995 rows were read");
 }
 
 test "codemode lazy collections: files joined with counts of grep have the count column" {

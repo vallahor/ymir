@@ -233,6 +233,8 @@ const CompiledTarget = struct {
     wrap_grep_collection: bool = false,
     wrap_sql_collection: bool = false,
     explicit_limit: bool = false,
+    /// Rows that the source skips before the ones it returns.
+    offset: i64 = 0,
 };
 
 pub const Store = struct {
@@ -1180,12 +1182,14 @@ pub const Store = struct {
         const count = value.raw_get_str(&ev.o, rows, "count");
         const total = value.raw_get_str(&ev.o, rows, "total");
         if (!reads_rows or count.kind != .int or total.kind != .int) return;
-        if (total.u.i <= count.u.i) return;
+        // `total` counts the rows before the offset too; the script asked to skip those.
+        const wanted = total.u.i -| target.offset;
+        if (wanted <= count.u.i) return;
         return eval.throw(ev, try ev.arena.print(
             "{s}{{}}: a function step needs every row, but {d} of {d} rows were read " ++
                 "(the row limit). Next step: narrow path= or glob=, or put " ++
                 ":where{{col=value}} before the function.",
-            .{ @tagName(target.source.helper), count.u.i, total.u.i },
+            .{ @tagName(target.source.helper), count.u.i, wanted },
         ));
     }
 
@@ -1769,6 +1773,7 @@ pub const Store = struct {
                 try helpers.normalize_defs_where_kind(ev, fields);
             }
         }
+        const offset = value.raw_get_str(&ev.o, fields, "offset");
         const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
         const target_tbl: TableId = if (sink != null)
             .none
@@ -1789,6 +1794,7 @@ pub const Store = struct {
             .sink = rem_sink,
             .batchable = source_spec.is_repo_batchable,
             .explicit_limit = explicit_limit,
+            .offset = if (offset.kind == .int) offset.u.i else 0,
         };
     }
 };
