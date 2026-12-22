@@ -561,7 +561,7 @@ const CORE_QUERY =
     "is_external(std/builtin/ext),enclosing,text\n" ++
     "  callers: enclosing,callee,text | refs: name,enclosing,kind(definition|call|use),text; " ++
     "also imported names, functions passed as values, JSX <Tag> (calls has none of these)\n" ++
-    "  imports: target(module as written; also `export .. from`, not `import(\"x\")`),alias," ++
+    "  imports: target(module as written; also `export .. from`),alias," ++
     "kind,module; resolved_path,resolved_dir,is_external are right for Zig only\n" ++
     "  Syntax only, no types: a join on leaf also counts same-named functions of other modules " ++
     "(recipe).\n" ++
