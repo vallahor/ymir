@@ -553,13 +553,20 @@ const CORE_QUERY =
     "match=\"a|b\"; " ++
     "body=true adds N#tag .text + raw d.body; context=0..10).\n" ++
     "  All kinds have {path,dir,line,in_test} plus:\n" ++
-    "  defs: end_line,lines,name,kind(fn|struct|enum|const|var|test; fn=methods)," ++
-    "enclosing(top=\"\"),pub(bool)\n" ++
-    "  calls: resolved_callee(imports+local aliases),resolved_path(imported path or \"\" for " ++
-    "local/method--don't prefix-filter)," ++
-    "callee,receiver,leaf(->defs.name),is_external(std/builtin/ext),enclosing,text\n" ++
-    "  callers: enclosing,callee,text | refs: name,enclosing,kind(definition|call|use),text\n" ++
-    "  imports: target,alias,kind,resolved_path,resolved_dir,module,is_external\n" ++
+    "  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|" ++
+    "constant|variable|module|test|section(Rust mod, impl); kind=\"fn\" = function+method)," ++
+    "enclosing(parent type; top=\"\"),pub(bool)\n" ++
+    "  calls: callee(as written),receiver(text before the last . or ::; \"\" for a bare call)," ++
+    "leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee),resolved_path," ++
+    "is_external(std/builtin/ext),enclosing,text\n" ++
+    "  callers: enclosing,callee,text | refs: name,enclosing,kind(definition|call|use),text; " ++
+    "also imported names, functions passed as values, JSX <Tag> (calls has none of these)\n" ++
+    "  imports: target(module as written; also `export .. from`, not `import(\"x\")`),alias," ++
+    "kind,module; resolved_path,resolved_dir,is_external are right for Zig only\n" ++
+    "  Syntax only, no types: a join on leaf also counts same-named functions of other modules " ++
+    "(recipe).\n" ++
+    "  Grammars: Zig C C++ C# Go Rust Python JS TS TSX Java PHP Ruby Lua Odin Bash (no refs: " ++
+    "PHP, Bash; no imports: Odin, Bash).\n" ++
     "- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, sql?, " ++
     "args?, of?, schema?} -> " ++
     "#ref:Collection (full ORM pushdown; NEVER pass target= with from=; args={...} binds ?; " ++
@@ -581,9 +588,11 @@ pub const DIRECT_INTRO =
     "v)/load(k) persists).\n" ++
     "Flow: 1-stmt/line, no comments; consecutive read/grep/files/symbols run parallel, effects " ++
     "in order; " ++
-    "end `return {k=v}` (nil omitted; text()/print()->nil). Compute exact answers in 1 call " ++
-    "(ORM pushdown+Lua), " ++
-    "then act. Cap output (:count()/:limit(20)/narrow path/glob; no >100-row/L raw dumps beside " ++
+    "end `return {k=v}` (nil omitted; text()/print()->nil). " ++
+    "If you can name every path, module and column now, send one exact script. If you cannot, " ++
+    "first send one scout: 2-4 different cheap queries in one call (not variants of one " ++
+    "query), each `:limit(12)`; then the exact script. Full list if asked, else top 15. Cap " ++
+    "output (:count()/:limit(20)/narrow path/glob; no >100-row/L raw dumps beside " ++
     "summaries).\n" ++
     "Rules & Traps:\n" ++
     "- `:` methods work on any list, string, tool result, or nil (nil->safe write-tainted empty;" ++
@@ -671,14 +680,21 @@ pub const DIRECT_QUERY =
     DIRECT_SHAPE;
 
 const RECIPE_QUERY =
-    "- ORM rank (0 blacklists): local defs = symbols{kind=\"defs\", path=\"src/mod\"}:where{in_t" ++
-    "est=false, kind=\"fn\"}; " ++
-    "return { top = symbols{kind=\"calls\"}:where{in_test=false, is_external=false, " ++
-    "leaf={one_of=defs:pluck(\"name\")}}" ++
-    ":agg({\"resolved_callee\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\", " ++
-    "ext=\"count_if(!path:starts_with('src/mod/'))\"}, \"-calls\"):limit(20)" ++
-    ":left_join(defs:agg(\"name\", {path=\"first(path)\", line=\"first(line)\"}), " ++
-    "{on={leaf=\"name\"}, prefix=\"def_\"}) }\n" ++
+    "- Most used functions of module kit, by files that import it (Zig, Go; for named imports, " ++
+    "as in Python, JS or TS, count the import lists as below: an importer can have its own " ++
+    "function of that name): local api = symbols{path=\"src/kit\"}:where{kind=\"fn\", " ++
+    "in_test=false}; local users = symbols{kind=\"imports\", " ++
+    "path=\"src\"}:where{in_test=false, target={contains=\"kit\"}}; return { top = " ++
+    "symbols{kind=\"calls\", path=\"src\"}:where{in_test=false, is_external=false, " ++
+    "leaf={one_of=api:pluck(\"name\")}, path={one_of=users:pluck(\"path\")}}:agg({\"receiver\"," ++
+    "\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):limit(15) }\n" ++
+    "- Never used, in the whole repository; a use is a name in an import list, not an equal " ++
+    "word: local icons = grep{pattern=[=r[^export const (?<name>\\w+)]=r], " ++
+    "path=\"src/icons.ts\", extract=true}; local used = " ++
+    "grep{pattern=[=r[(?s)\\{([^{}]*)\\}\\s*from\\s*[\"'][^\"']*/icons[\"']]=r], " ++
+    "kinds={\"code\"}, extract=true}:flat_map(function(r) return " ++
+    "r.cap1:re_find_all([=r[\\w+]=r]) end); return { dead = " ++
+    "icons:where{name={not_in=used}}:select{\"name\",\"line\"} }\n" ++
     "- NO->DO: for/ipairs->xs:where(p):map(f) | " ++
     "scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | " ++
     "count/map->:agg()/:entries() | io->path=ps\n";
