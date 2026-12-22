@@ -870,7 +870,8 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "- ORM rank (0 blacklists):") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "- Most used functions of module kit") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "- Never used, in the whole ") != null);
     try testing.expect(std.mem.find(u8, main_desc, "NEVER poll") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
     try testing.expect(std.mem.find(u8, main_desc, "re.find_all(s,pat,flags?)->list") != null);
@@ -889,7 +890,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "select?, group?, agg?, order?, limit?") == null);
     try testing.expect(std.mem.find(u8, main_desc, "Shared QueryOpts") == null);
     try testing.expect(std.mem.find(u8, main_desc, "-> #ref:Collection") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "Compute exact answers in 1 call") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "now, send one exact script. If you") != null);
     try testing.expect(std.mem.find(u8, main_desc, "never re-run") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":where(fn(r))") != null);
     try testing.expect(std.mem.find(u8, main_desc, "any-of list") != null);
@@ -1022,7 +1023,10 @@ test "codemode description: error forms, result states and the cuts of their rec
             });
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
-            try testing.expect(std.mem.find(u8, desc, "- ORM rank (0 blacklists):") != null);
+            for ([_][]const u8{
+                "- Most used functions of module kit, by files that import it (Zig, Go; ",
+                "- Never used, in the whole repository; a use is a name in an import list",
+            }) |recipe| try testing.expect(std.mem.find(u8, desc, recipe) != null);
         }
     }
 
