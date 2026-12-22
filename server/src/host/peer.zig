@@ -179,7 +179,8 @@ fn find_in_project(
 
     // 2. Run folder or run row in project.db: never treat a run id as its own session.
     const run_path = try std.fs.path.join(arena, &.{ local, "runs", id, "session.db" });
-    const has_run_file = if (std.Io.Dir.cwd().access(view.io, run_path, .{})) |_| true else |_| false;
+    const run_file = std.Io.Dir.cwd().access(view.io, run_path, .{});
+    const has_run_file = if (run_file) |_| true else |_| false;
     if (run_owner_session(arena, local, id)) |owner| {
         return .{ .session = owner };
     } else |err| switch (err) {
