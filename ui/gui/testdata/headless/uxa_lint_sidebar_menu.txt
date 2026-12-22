@@ -1,0 +1,7 @@
+# Layout lint of the menu of a session row.
+size 1400 900
+wait "alpha one"
+rclick "alpha one"
+wait "Move to Trash"
+expect-layout
+quit

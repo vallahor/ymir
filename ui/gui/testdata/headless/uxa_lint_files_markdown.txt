@@ -1,0 +1,9 @@
+# Layout lint of a Markdown file in the Files page.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+shift+e
+wait "=README.md"
+click "=README.md"
+wait "Title here"
+expect-layout sizes
+quit

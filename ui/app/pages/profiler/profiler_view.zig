@@ -20,6 +20,7 @@ const elements = titan.elements;
 const element = titan.element;
 const div = elements.div;
 const DialogHeader = titan.components.DialogHeader;
+const Picker = titan.components.Picker;
 const Model = model_file.Model;
 const Pick = model_file.Pick;
 const Scale = model_file.Scale;
@@ -39,6 +40,8 @@ const LIVE_MS = 5_000;
 const REPLY_MS_MAX = 30_000;
 const DEPTH_SHOWN_MAX = 8;
 const DETAIL_BYTES_MAX = 1024;
+/// The bytes of a name that a table cell can show.
+const NAME_BYTES_MAX = 256;
 const FAILED_BYTES_MAX = 160;
 const WHEEL_ZOOM = 1.25;
 const BUTTON_ZOOM = 0.5;
@@ -534,18 +537,31 @@ pub const ProfilerView = struct {
         }
         const still = view.model.empty();
         const middle = view.scale.at(0.5);
+        const pixels = ctx.metrics.unit == .pixel;
         inline for (.{
-            .{ "Zoom -", "profiler_zoom_out" },
-            .{ "Zoom +", "profiler_zoom_in" },
-            .{ "Fit", "profiler_fit" },
-            .{ "Refresh", "profiler_refresh" },
+            .{ "Zoom -", "profiler_zoom_out", titan.command.Icon.minus, "Zoom out" },
+            .{ "Zoom +", "profiler_zoom_in", titan.command.Icon.plus, "Zoom in" },
+            .{ "Fit", "profiler_fit", null, "" },
+            .{ "Refresh", "profiler_refresh", null, "" },
         }, 0..) |button, i| {
-            if (try titan.Button.wide(ctx, @src(), button[0], .{
-                .key = .{ .number = i },
-                .tag = button[1],
-                .variant = .subtle,
-                .disabled = i < 3 and still,
-            })) {
+            const icon: ?titan.command.Icon = button[2];
+            const pressed = if (pixels and icon != null)
+                try titan.IconButton.button(ctx, @src(), icon.?, .{
+                    .key = .{ .number = i },
+                    .shape = .fixed,
+                    .side = titan.IconButton.side_of(&ctx.metrics, .medium),
+                    .tag = button[1],
+                    .tooltip_text = button[3],
+                    .disabled = still,
+                })
+            else
+                try titan.Button.wide(ctx, @src(), button[0], .{
+                    .key = .{ .number = i },
+                    .tag = button[1],
+                    .variant = .subtle,
+                    .disabled = i < 3 and still,
+                });
+            if (pressed) {
                 switch (i) {
                     0 => view.zoom(middle, 1 / BUTTON_ZOOM),
                     1 => view.zoom(middle, BUTTON_ZOOM),
@@ -586,17 +602,26 @@ pub const ProfilerView = struct {
         const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("profiler_empty").w(.grow).p(.md).gap(.xs).bg(.input).rounded(.card));
         defer box.end(ctx);
-        const reading = view.loading and view.failed_len == 0;
+        const read_failed = view.failed_len > 0;
+        const reading = view.loading and !read_failed;
         _ = try titan.label(
             ctx,
             @src(),
-            if (reading) "Reading the session…" else "No model calls to show",
+            if (reading)
+                "Reading the session…"
+            else if (read_failed)
+                "The profile is not available"
+            else
+                "No model calls to show",
             .{ .role = .bold, .color = .strong },
         );
         if (!reading) _ = try titan.label(
             ctx,
             @src(),
-            "Send a prompt, then press Refresh.",
+            if (read_failed)
+                "Press Refresh to read it again."
+            else
+                "Send a prompt, then press Refresh.",
             .{ .role = .small, .color = .muted },
         );
     }
@@ -1170,6 +1195,7 @@ pub const ProfilerView = struct {
                 .key = .{ .number = @backingInt(tab) },
                 .tag = tab.tag(),
                 .variant = if (view.tab == tab) .secondary else .subtle,
+                .on = view.tab == tab,
             })) continue;
             view.tab = tab;
             ctx.refresh(@src());
@@ -1205,8 +1231,10 @@ pub const ProfilerView = struct {
         return .{ .fixed = logical * ctx.metrics.line / 20 };
     }
 
+    /// `row` holds the pointer for the tooltip of a cut text; `.none`: a head cell.
     fn draw_cell(
         ctx: *Context,
+        row: Id,
         key: usize,
         logical: f32,
         bytes: []const u8,
@@ -1217,11 +1245,22 @@ pub const ProfilerView = struct {
         else
             div().at(@src()).key(key).flex_row().w(cell_width(ctx, logical)).justify_end());
         defer cell.end(ctx);
-        _ = try titan.label(ctx, @src(), bytes, .{
+        var buffer: [NAME_BYTES_MAX + Picker.ELLIPSIS.len]u8 = undefined;
+        var shown = bytes;
+        if (logical == 0) {
+            if (ctx.box_of(cell.id)) |cell_box| {
+                const room = cell_box.width;
+                shown = Picker.clip_head_utf8(ctx, .{ .role = .small }, bytes, room, &buffer);
+            } else ctx.refresh(@src());
+        }
+        _ = try titan.label(ctx, @src(), shown, .{
             .role = .small,
             .color = color,
             .wrap = .none,
         });
+        if (row != .none and shown.ptr != bytes.ptr) {
+            try titan.Tooltip.new(row).text(bytes).side(.above).show(ctx);
+        }
     }
 
     fn draw_table(view: *ProfilerView, ctx: *Context, sizes: Sizes, table: Table) Error!void {
@@ -1273,6 +1312,7 @@ pub const ProfilerView = struct {
                     view.model.tools[row].errors > 0;
                 try draw_cell(
                     ctx,
+                    id,
                     @backingInt(column),
                     column_width(column),
                     bytes,
@@ -1384,7 +1424,9 @@ pub const ProfilerView = struct {
             const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
                 .w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm));
             defer head.end(ctx);
-            for (AUDIT, 0..) |column, i| try draw_cell(ctx, i, column.width, column.name, .muted);
+            for (AUDIT, 0..) |column, i| {
+                try draw_cell(ctx, .none, i, column.width, column.name, .muted);
+            }
         }
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("profiler_rows").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
@@ -1407,7 +1449,7 @@ pub const ProfilerView = struct {
                 else if (c == 8 and t.hit() != null)
                     hit_color(t.hit().?)
                 else if (c == 3 and t.errors > 0) .danger_text else .text;
-                try draw_cell(ctx, c, column.width, bytes, color);
+                try draw_cell(ctx, line.id, c, column.width, bytes, color);
             }
         }
         var buffer: [256]u8 = undefined;
@@ -1609,4 +1651,27 @@ fn text(
         error.CanvasFull => {},
         else => |rest| return rest,
     };
+}
+test "profiler view: a failed read names the failure, not an empty profile" {
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 900, .height = 600 }, 1));
+    defer t.deinit();
+    var view: ProfilerView = .{};
+    defer view.deinit();
+    const Screen = struct {
+        view: *ProfilerView,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            try self.view.draw_empty(c);
+        }
+    };
+    var screen: Screen = .{ .view = &view };
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "No model calls to show") != null);
+    view.failed_len = 1;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "The profile is not available") != null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "No model calls to show") == null);
 }

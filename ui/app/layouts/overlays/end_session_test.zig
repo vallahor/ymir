@@ -21,7 +21,7 @@ const Screen = struct {
     taken: ?EndSession.Taken = null,
 
     pub fn run(screen: *Screen, ctx: *Context) titan.context.Error!void {
-        try screen.end.draw(ctx);
+        try screen.end.draw(ctx, "The title");
         if (screen.end.take()) |taken| screen.taken = taken;
     }
 };
@@ -74,7 +74,8 @@ test "end session: the dialog shows the title, the name, why it is busy and the 
     try expect(probe.screen.end.ask("s_1", EndSession.why_text(.turn), false));
     try probe.settle();
     try expect(probe.shows("\"End this session?\""));
-    try expect(probe.shows("\"s_1\""));
+    try expect(probe.shows("\"The title\""));
+    try expect(!probe.shows("\"s_1\""));
     try expect(probe.shows("\"It is busy: a turn runs.\""));
     try expect(try probe.reads("Its running turn stops, its open questions are cancelled and " ++
         "its agent ends. Its history stays."));

@@ -4,6 +4,8 @@ const std = @import("std");
 const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const Tabs = @import("../../pages/chat/subagents/subagent_tabs.zig").Tabs;
+const App = @import("../../app.zig").App;
+const subagent_activity = @import("../../pages/chat/subagents/subagent_activity.zig");
 const Sizes = @import("frame_layout.zig").Sizes;
 const elements = titan.elements;
 const div = elements.div;
@@ -223,7 +225,7 @@ pub const Menu = struct {
         menu: *Menu,
         ctx: *Context,
         sizes: Sizes,
-        subagents: *const Tabs,
+        app: *const App,
         session: []const u8,
         main_note: []const u8,
         btw_active: bool,
@@ -236,7 +238,7 @@ pub const Menu = struct {
             .subagents => menu.draw_subagents(
                 ctx,
                 sizes,
-                subagents,
+                app,
                 session,
                 main_note,
                 btw_active,
@@ -251,12 +253,13 @@ pub const Menu = struct {
         menu: *Menu,
         ctx: *Context,
         sizes: Sizes,
-        subagents: *const Tabs,
+        app: *const App,
         session: []const u8,
         main_note: []const u8,
         btw_active: bool,
         parent: ?ParentInfo,
     ) Error!?Choice {
+        const subagents = &app.subagents;
         const anchor = ctx.box_of(menu.anchor) orelse return null;
         const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
         const width = @min(ctx.metrics.size.width, sizes.crumb_max);
@@ -304,8 +307,13 @@ pub const Menu = struct {
         for (first..@min(count, first + visible)) |i| {
             const row: u32 = @intCast(i);
             const main = row == 0;
-            const name = if (main) "Main" else subagents.session_id(row - 1);
-            const key: titan.id.Key = if (main) .none else .{ .text = name };
+            var name_buffer: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const name = if (main)
+                "Main"
+            else
+                app.subagent_display_title(row - 1, &name_buffer);
+            const session_id = if (main) "" else subagents.session_id(row - 1);
+            const key: titan.id.Key = if (main) .none else .{ .text = session_id };
             const id = try ctx.make_id(@src(), key);
             const hit = try titan.element.interact(ctx, @src(), id, .{
                 .tab = null,
@@ -316,7 +324,7 @@ pub const Menu = struct {
             const tag = if (main) "crumb_main" else std.mem.print(
                 &tag_bytes,
                 SUBAGENT_TAG_PREFIX ++ "{s}",
-                .{name},
+                .{session_id},
             ) catch unreachable; // Sized for the prefix and the longest accepted id.
             const note = if (main) main_note else @tagName(subagents.states[row - 1]);
             {

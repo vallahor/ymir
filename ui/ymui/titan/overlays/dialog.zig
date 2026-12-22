@@ -100,6 +100,14 @@ pub const Dialog = struct {
         return next;
     }
 
+    /// Whether a dialog above the one that draws now was in front in the last frame. The keys
+    /// of the lower dialog wait while it is.
+    pub fn is_covered(ctx: *Context) Error!bool {
+        const order = try ctx.state(ModalOrder, .none, 2, .{});
+        if (order.frame != ctx.frame_index) return false;
+        return order.previous != .none and order.previous != order.top;
+    }
+
     /// Fill the viewport except for an equal margin at each edge.
     pub fn inset_size(m: *const metrics.Metrics, token: metrics.Space) metrics.Size {
         const frame = m.size;

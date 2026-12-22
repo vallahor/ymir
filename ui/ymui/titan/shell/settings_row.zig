@@ -10,6 +10,7 @@ const element = @import("ymui").element;
 const event = @import("ymui").event;
 const id_file = @import("ymui").id;
 const metrics = @import("ymui").metrics;
+const cut_label = @import("../content/cut_label.zig");
 const tooltip = @import("../overlays/tooltip.zig");
 
 const SettingsRow = @This();
@@ -28,6 +29,12 @@ pub const PAGE_WIDTH_MAX: f32 = 720;
 const ROW_HEIGHT_MIN: f32 = 36;
 /// A row's text keeps this much beside its control, else the control goes under the text.
 const TEXT_WIDTH_MIN: f32 = 160;
+/// A description that needs more than one line keeps this much: a thinner column wraps it to a
+/// tall stack of short lines.
+const DESCRIPTION_WIDTH_MIN: f32 = 240;
+/// The same two limits in cells.
+const TEXT_CELLS_MIN: f32 = 18;
+const DESCRIPTION_CELLS_MIN: f32 = 30;
 const CUT_BYTES_MAX = 512;
 const NESTED_ROWS_MAX = Context.SETTINGS_ROWS_MAX;
 
@@ -155,7 +162,13 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
     }
     const control_gap: f32 = if (m.unit == .pixel) m.gap(.xxl) else 2;
     const stack_gap: f32 = if (m.unit == .pixel) m.gap(.md) else 0;
-    const room = if (m.unit == .pixel) control_gap + m.px(TEXT_WIDTH_MIN, 0) else 20;
+    const text_min = m.px(TEXT_WIDTH_MIN, TEXT_CELLS_MIN);
+    const description_min = m.px(DESCRIPTION_WIDTH_MIN, DESCRIPTION_CELLS_MIN);
+    const room = control_gap + if (options.description.len > 0) std.math.clamp(
+        ctx.text_size(.small, options.description).width,
+        text_min,
+        description_min,
+    ) else text_min;
     const stacked = options.control_below or
         (options.title.len > 0 and measured + room > row_width);
     const gap = if (stacked) stack_gap else control_gap;
@@ -320,10 +333,7 @@ fn reset_button(ctx: *Context) Error!bool {
     return hit.fired();
 }
 
-pub const WordCut = struct {
-    text: []const u8,
-    cut: bool,
-};
+pub const WordCut = cut_label.Cut;
 
 /// Shorten one unbreakable word (no spaces) wider than `room`.
 /// Paths keep their end (with leading "…"); other text keeps its start (with trailing "…").
@@ -361,17 +371,5 @@ pub fn word_cut(
         @memcpy(buf[ellipsis.len..][0..clamped.len], clamped);
         return .{ .text = buf[0 .. ellipsis.len + clamped.len], .cut = true };
     }
-    var n: usize = 0;
-    var index: usize = 0;
-    while (index < value.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(value[index]) catch 1;
-        const next = @min(value.len, index + seq_len);
-        if (next > buf.len - ellipsis.len) break;
-        if (ctx.text_size(role, value[0..next]).width > left) break;
-        n = next;
-        index = next;
-    }
-    @memcpy(buf[0..n], value[0..n]);
-    @memcpy(buf[n..][0..ellipsis.len], ellipsis);
-    return .{ .text = buf[0 .. n + ellipsis.len], .cut = true };
+    return cut_label.cut_end(ctx, role, value, room, buf);
 }

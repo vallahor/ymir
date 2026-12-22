@@ -41,6 +41,10 @@ pub const NotifyMode = enum {
     flash,
     system,
 };
+pub const SpeechEngine = enum {
+    sherpa,
+    apple_speech,
+};
 pub const StartAt = enum {
     launch,
     git_root,
@@ -110,6 +114,7 @@ pub const Settings = struct {
     status_format: []const u8 = "",
     mic_enabled: bool = true,
     mic_device: u32 = 0,
+    mic_engine: SpeechEngine = .sherpa,
     mic_model: ids.MicModelId = .{},
     mic_language: ids.LanguageId = .{},
     projects_last: bool = false,
@@ -122,6 +127,7 @@ pub const Settings = struct {
     diff_show_ws: bool = false,
     diff_hide_tests: bool = false,
     images_folded: bool = false,
+    images_full_resolution: bool = false,
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
     subagent_bar_bottom: bool = false,

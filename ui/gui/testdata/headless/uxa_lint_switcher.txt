@@ -1,0 +1,7 @@
+# Layout lint of the quick switcher.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+p
+wait "Commands"
+expect-layout sizes
+quit

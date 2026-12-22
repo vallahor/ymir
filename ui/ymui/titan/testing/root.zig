@@ -41,12 +41,15 @@ pub const TestHarness = harness.TestHarness;
 pub const SimRenderer = harness.SimRenderer;
 
 pub const animation = @import("animation.zig");
+pub const lint = @import("lint.zig");
 pub const oracle = @import("oracle.zig");
 pub const story = @import("story.zig");
 pub const perf = @import("perf.zig");
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
+const elements = ymui.elements;
+const components = @import("../components.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -324,4 +327,91 @@ test "oracle: a warm context and a cold one draw the same frame" {
     }.check, &d);
     try std.testing.expectEqual(2, report.passed);
     try std.testing.expectEqual(1, report.first_failed.?);
+}
+
+/// A popover on its opener button, and two fields.
+const LayerView = struct {
+    open: bool = false,
+    /// The fault of `expect_escape_returns`: the button opens nothing.
+    dead: bool = false,
+    name: components.TextField.TextBuffer,
+    note: components.TextField.TextBuffer,
+
+    pub const Cx = elements.Cx(LayerView);
+    const Root = elements.Root(LayerView);
+
+    pub fn render(view: *LayerView, _: *elements.Window, cx: *Cx) elements.Element {
+        return elements.div().flex_col().gap(.md)
+            .child(components.Popover.new().tag("card").width(160).height(60).element(
+                "popover",
+                &view.open,
+                components.Button.new("open").tag("open").label("Open")
+                    .on_click(cx.listener(LayerView.toggle)),
+            )
+                .child(components.Label.new("Body"))
+                .on_close(cx.listener(LayerView.close)))
+            .child(components.TextField.new(.{ .text = "name" }).value(&view.name).tag("name")
+                .accessible_name("Name").element())
+            .child(components.TextField.new(.{ .text = "note" }).value(&view.note).tag("note")
+            .accessible_name("Note").element());
+    }
+
+    fn toggle(view: *LayerView, cx: *Cx) void {
+        view.open = !view.open and !view.dead;
+        cx.notify();
+    }
+
+    fn close(view: *LayerView, cx: *Cx) void {
+        view.open = false;
+        cx.notify();
+    }
+};
+
+test "harness: Tab walks the stops in order, Shift+Tab in reverse, and text goes to its field" {
+    var h: TestHarness(LayerView.Root) = try .init(std.testing.allocator, .{});
+    defer h.deinit();
+    var name_bytes: [32]u8 = undefined;
+    var note_bytes: [32]u8 = undefined;
+    var view: LayerView = .{ .name = .init(&name_bytes), .note = .init(&note_bytes) };
+    var root: LayerView.Root = .{ .view = &view };
+    var diag: Diagnostics = .{};
+    _ = try h.settle(&root);
+
+    var stops: [8]ymui.Id = undefined;
+    const walk = try h.focus_walk(&root, .forward, &stops);
+    try std.testing.expectEqual(3, walk.len);
+    for (walk, [_][]const u8{ "open", "name", "note" }) |id, tag| {
+        try std.testing.expectEqualStrings(tag, h.ctx.tag_of(id).?);
+    }
+    // The walk ends on its first stop again.
+    var back: [8]ymui.Id = undefined;
+    const reverse = try h.focus_walk(&root, .backward, &back);
+    try std.testing.expectEqualSlices(ymui.Id, &.{ walk[2], walk[1], walk[0] }, reverse);
+    var short: [2]ymui.Id = undefined;
+    try std.testing.expectError(error.FocusWalkFull, h.focus_walk(&root, .forward, &short));
+
+    _ = try h.click(&root, .by_tag("name"));
+    try h.expect_typed(&root, .by_tag("name"), "Ada", &diag);
+    try std.testing.expectError(
+        error.ExpectationFailed,
+        h.expect_typed(&root, .by_tag("note"), "Ada", &diag),
+    );
+}
+
+test "harness: Escape closes the popover and gives the focus back to its opener" {
+    var h: TestHarness(LayerView.Root) = try .init(std.testing.allocator, .{});
+    defer h.deinit();
+    var bytes: [32]u8 = undefined;
+    var view: LayerView = .{ .name = .init(&bytes), .note = .init(&bytes) };
+    var root: LayerView.Root = .{ .view = &view };
+    var diag: Diagnostics = .{};
+    _ = try h.settle(&root);
+    _ = try h.key(&root, .tab, .none);
+    try h.expect_escape_returns(&root, .by_tag("open"), &diag);
+
+    view.dead = true;
+    try std.testing.expectError(
+        error.ExpectationFailed,
+        h.expect_escape_returns(&root, .by_tag("open"), &diag),
+    );
 }

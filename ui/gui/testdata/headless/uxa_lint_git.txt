@@ -1,0 +1,7 @@
+# Layout lint of the git sources of the Changes page: the source picker is open.
+size 1400 900
+wait "Send a prompt to start"
+click "=Changes"
+wait "=Uncommitted"
+expect-layout
+quit

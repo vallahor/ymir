@@ -216,7 +216,7 @@ pub const FrameSnapshot = struct {
                     .state = item.state,
                     .provenance = .semantic,
                     .rect = item.rect,
-                    .clip = everything,
+                    .clip = clip_of(ctx, item.id),
                     .z = 0,
                     .paint_order = std.math.maxInt(u32),
                 });
@@ -247,7 +247,7 @@ pub const FrameSnapshot = struct {
                 .state = .{},
                 .provenance = .tagged,
                 .rect = box,
-                .clip = everything,
+                .clip = clip_of(ctx, tagged.id),
                 .z = 0,
                 .paint_order = std.math.maxInt(u32),
                 .tag = try add(arena, &text, tag),
@@ -272,6 +272,27 @@ pub const FrameSnapshot = struct {
             .refresh = frame.refresh != null,
             .wake_at_ms = frame.wake_at_ms,
         };
+    }
+
+    /// The clip of an element that paints nothing: the window, cut by each clip around it.
+    fn clip_of(ctx: *const ymui.Context, id: Id) Rect {
+        const size = ctx.metrics.size;
+        var clip: Rect = .{ .width = size.width, .height = size.height };
+        var at = (ctx.ids.get(id) orelse return clip).clip_parent;
+        for (0..CLIP_DEPTH_MAX) |_| {
+            const declared = ctx.ids.get(at) orelse break;
+            if (ctx.box_of(at)) |box| {
+                const cut: Rect = .{
+                    .x = if (declared.clip_x) box.x else clip.x,
+                    .y = if (declared.clip_y) box.y else clip.y,
+                    .width = if (declared.clip_x) box.width else clip.width,
+                    .height = if (declared.clip_y) box.height else clip.height,
+                };
+                clip = intersect(clip, cut) orelse return .{ .x = clip.x, .y = clip.y };
+            }
+            at = declared.clip_parent;
+        }
+        return clip;
     }
 
     pub fn view(s: *const FrameSnapshot, index: NodeIndex) NodeView {

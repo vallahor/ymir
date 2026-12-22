@@ -556,11 +556,12 @@ pub fn zone_span(lane: *const Lane, kind: Kind, index: u32) struct { i64, i64 } 
 // Text
 
 pub fn write_count(w: *Writer, n: i64) Writer.Error!void {
+    // A limit is where the rounded text would reach the next unit: 999,999 is "1.0M".
     const size = @abs(n);
     if (size < 1000) return w.print("{d}", .{n});
-    if (size < 10_000) return w.print("{d:.1}k", .{float(n) / 1e3});
-    if (size < 1_000_000) return w.print("{d:.0}k", .{float(n) / 1e3});
-    if (size < 1_000_000_000) return w.print("{d:.1}M", .{float(n) / 1e6});
+    if (size < 9_950) return w.print("{d:.1}k", .{float(n) / 1e3});
+    if (size < 999_500) return w.print("{d:.0}k", .{float(n) / 1e3});
+    if (size < 999_950_000) return w.print("{d:.1}M", .{float(n) / 1e6});
     return w.print("{d:.1}B", .{float(n) / 1e9});
 }
 
@@ -697,4 +698,17 @@ test "profiler model: zoom keeps the time under the pointer and narrow zones joi
     tight.width = 4;
     try testing.expectEqual(3, tight.next().?.count);
     try testing.expectEqual(null, tight.next());
+}
+test "profiler model: a count that rounds up to 1000 takes the next unit" {
+    const Case = struct { n: i64, text: []const u8 };
+    for ([_]Case{
+        .{ .n = 999, .text = "999" },
+        .{ .n = 999_499, .text = "999k" },
+        .{ .n = 999_999, .text = "1.0M" },
+    }) |case| {
+        var buffer: [32]u8 = undefined;
+        var w: Writer = .fixed(&buffer);
+        try write_count(&w, case.n);
+        try testing.expectEqualStrings(case.text, w.buffered());
+    }
 }
