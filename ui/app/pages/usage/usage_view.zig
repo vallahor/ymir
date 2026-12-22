@@ -183,43 +183,21 @@ fn meter_width(ctx: *Context) f32 {
 }
 
 fn draw_meter(ctx: *Context, index: usize, meter: ProviderUsage.Meter, stale: bool) Error!void {
-    const pixels = ctx.metrics.unit == .pixel;
-    const width = meter_width(ctx);
-    const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
-    var tree = elements.open(ctx);
-    defer tree.close();
-    const track = div().key(index).w(.{ .fixed = width }).h(.{ .fixed = height }).bg(.border)
-        .rounded(.round);
-    if (!pixels) {
-        const used = div().w(.{ .percent = meter.fraction }).h(.grow).bg(.accent).rounded(.round);
-        return tree.lower(ctx, track.child(used));
-    }
-    const box = try tree.begin(ctx, track.tag("usage_meter"));
-    defer box.end(ctx);
-    const canvas = try titan.canvas_begin(ctx, @src(), .{
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = height },
+    return titan.progress_bar(ctx, @src(), meter.fraction, .{
+        .key = .{ .number = index },
+        .tag = "usage_meter",
+        .width = .{ .fixed = meter_width(ctx) },
+        .tone = if (stale) .neutral else meter_tone(meter.tone),
+        .tick = meter.tick,
     });
-    defer titan.canvas_end(ctx);
-    if (meter.fraction > 0) {
-        const fill: titan.command.ColorToken = if (stale) .muted else switch (meter.tone) {
-            .quiet => .muted,
-            .warning => .warning,
-            .danger => .danger,
-        };
-        const used = @min(width, @max(height, width * meter.fraction));
-        try canvas.draw_rect(.{ .width = used, .height = height }, .{
-            .fill = fill,
-            .radius = height / 2,
-        });
-    }
-    if (meter.tick) |tick| {
-        const tick_width = 1 / @max(1, ctx.metrics.density);
-        const x = std.math.clamp(width * tick - tick_width / 2, 0, width - tick_width);
-        try canvas.draw_rect(.{ .x = x, .width = tick_width, .height = height }, .{
-            .fill = .strong,
-        });
-    }
+}
+
+fn meter_tone(tone: ProviderUsage.Tone) titan.badges.Tone {
+    return switch (tone) {
+        .quiet => .neutral,
+        .warning => .warning,
+        .danger => .danger,
+    };
 }
 
 const POPUP_WIDTH = 280;
@@ -327,7 +305,7 @@ fn draw_usage_popup(
             .child(elements.text(ProviderUsage.detail(item, &buffer)).text_color(color)
             .whitespace_nowrap()));
         const meter = compact orelse continue;
-        try draw_bar(ctx, index, meter, color, .{ .width = width - 2 * pad, .height = bar_height });
+        try draw_bar(ctx, index, meter, stale, bar_height);
         try draw_timing(usage, ctx, item, index, small_height);
     }
     if (failed_note) |text| {
@@ -337,45 +315,24 @@ fn draw_usage_popup(
     return id;
 }
 
-/// The popover's bar: a 6 px track, what is used, and a tick at the time gone.
+/// The popover's bar, centred in its line: what is used, and a tick at the time gone.
 fn draw_bar(
     ctx: *Context,
     index: usize,
     meter: ProviderUsage.Meter,
-    color: titan.command.ColorToken,
-    size: titan.metrics.Size,
+    stale: bool,
+    height: f32,
 ) Error!void {
-    const scale = ctx.metrics.line / 20;
-    const canvas = try titan.canvas_begin(ctx, @src(), .{
+    const id = try ctx.make_id(@src(), .{ .number = index });
+    const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).w(.grow)
+        .h(.{ .fixed = height }).items_center());
+    defer line.end(ctx);
+    try titan.progress_bar(ctx, @src(), meter.fraction, .{
         .key = .{ .number = index },
-        .width = .{ .fixed = size.width },
-        .height = .{ .fixed = size.height },
+        .track = .medium,
+        .tone = if (stale) .neutral else meter_tone(meter.tone),
+        .tick = meter.tick,
     });
-    defer titan.canvas_end(ctx);
-    const track_height = 6 * scale;
-    const track: titan.metrics.Rect = .{
-        .y = (size.height - track_height) / 2,
-        .width = size.width,
-        .height = track_height,
-    };
-    try canvas.draw_rect(track, .{ .fill = .border, .radius = 3 * scale });
-    if (meter.fraction > 0) {
-        var used = track;
-        used.width = @min(track.width, @max(track.height, track.width * meter.fraction));
-        try canvas.draw_rect(used, .{ .fill = color, .radius = 3 * scale });
-    }
-    const tick = meter.tick orelse return;
-    const x = track.width * tick;
-    try canvas.draw_rect(.{
-        .x = x - 3 * scale,
-        .width = 6 * scale,
-        .height = size.height,
-    }, .{ .fill = .surface });
-    try canvas.draw_rect(.{
-        .x = x - scale,
-        .width = 2 * scale,
-        .height = size.height,
-    }, .{ .fill = .strong, .radius = scale });
 }
 
 fn draw_website_link(

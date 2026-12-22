@@ -13,6 +13,10 @@ const PageColumn = titan.components.PageColumn;
 const SettingsRow = titan.components.SettingsRow;
 const EmptyState = titan.components.EmptyState;
 const Tooltip = titan.components.Tooltip;
+const LoadingRow = titan.components.LoadingRow;
+const SectionHeader = titan.components.SectionHeader;
+const StatTile = titan.components.StatTile;
+const DialogHeader = titan.components.DialogHeader;
 const elements = titan.elements;
 const div = elements.div;
 const chart = titan.chart;
@@ -33,6 +37,8 @@ pub const Query = struct {
     include_subagents: bool,
     provider: ?[]const u8,
 };
+/// The model details and the model prices, in the same unit.
+const DIALOG_MAX_W: f32 = 740;
 
 /// Compact floating modal bounds in logical pixels at scale 1 (`metrics.line == 20`).
 pub const MODAL_MAX_W: f32 = 980;
@@ -496,8 +502,6 @@ const Layout = struct {
     action_side: f32,
     scope_select_w: f32,
     provider_select_w: f32,
-    section_gap: f32,
-    hero_gap: f32,
     hero_left_w: f32,
     dot_side: f32,
     share_bar_h: f32,
@@ -505,14 +509,11 @@ const Layout = struct {
     share_seg_min: f32,
     share_bar_min_w: f32,
     share_bar_max_w: f32,
-    row_bar_h: f32,
     row_bar_w: f32,
-    row_bar_min_w: f32,
     col_rank_w: f32,
     col_cost_w: f32,
     col_share_w: f32,
     col_tokens_w: f32,
-    limit_gap: f32,
     single_row_header: bool,
     stacked_controls_header: bool,
     wide_window_labels: bool,
@@ -533,10 +534,8 @@ const Layout = struct {
             .inner_width = inner_width,
             .header_min_h = em * 2.2,
             .action_side = IconButton.side_of(m, .default),
-            .scope_select_w = em * 5.2,
-            .provider_select_w = em * 7.0,
-            .section_gap = em * 1.4,
-            .hero_gap = em * 0.5,
+            .scope_select_w = m.control_width(.short),
+            .provider_select_w = m.control_width(.medium),
             .hero_left_w = em * 13.8,
             .dot_side = m.px(8, 1),
             .share_bar_h = m.px(8, 1),
@@ -544,14 +543,11 @@ const Layout = struct {
             .share_seg_min = m.px(4, 1),
             .share_bar_min_w = em * 2,
             .share_bar_max_w = @min(inner_width, em * 26),
-            .row_bar_h = m.px(2, 1),
-            .row_bar_w = m.px(192, 12),
-            .row_bar_min_w = m.px(8, 1),
+            .row_bar_w = m.control_width(.medium),
             .col_rank_w = em * 1.4,
             .col_cost_w = em * 4.4,
             .col_share_w = em * 3.4,
             .col_tokens_w = em * 4.2,
-            .limit_gap = em * 0.4,
             .single_row_header = width >= em * 40,
             .stacked_controls_header = width < em * 23,
             .wide_window_labels = width >= em * 53,
@@ -593,7 +589,7 @@ pub fn draw(page: *UsagePage, ctx: *titan.Context, panel_width: f32) Error!void 
 
     try page.draw_body(ctx, layout);
     if (page.model_dialog.open) try page.draw_model_dialog(ctx, layout);
-    if (page.overrides_open) try page.draw_overrides_modal(ctx, layout);
+    if (page.overrides_open) try page.draw_overrides_modal(ctx);
 }
 
 fn draw_header(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
@@ -798,20 +794,19 @@ fn draw_body(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
                 .show(ctx, @src());
             return;
         },
-        .failed => _ = try titan.label(ctx, @src(), page.failure.get(), .{
-            .tag = "usage_error",
-            .role = .small,
-            .color = .danger,
-        }),
+        .failed => {
+            if (try EmptyState.failure("Cannot read the usage")
+                .description(page.failure.get())
+                .variant(.compact)
+                .tag("usage_error")
+                .action_tag("usage_retry")
+                .show(ctx, @src())) page.request(ctx);
+        },
         .idle, .requested, .loading, .ready => {},
     }
     if (page.summary_arena == null) {
         if (page.fetch != .failed) {
-            _ = try titan.label(ctx, @src(), "Reading usage…", .{
-                .tag = "usage_loading",
-                .role = .small,
-                .color = .muted,
-            });
+            try LoadingRow.show(ctx, @src(), "Reading usage…", .{ .tag = "usage_loading" });
         }
         return;
     }
@@ -819,7 +814,7 @@ fn draw_body(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     switch (page.tab) {
         .cost => try page.draw_metric_view(ctx, .cost, layout),
         .tokens => try page.draw_metric_view(ctx, .tokens, layout),
-        .limits => try page.draw_limits(ctx, layout),
+        .limits => try page.draw_limits(ctx),
     }
 }
 
@@ -995,22 +990,34 @@ fn draw_metric_view(
     try page.draw_hero(ctx, metric, rollups, layout);
 
     // 2. Flat horizontal Totals strip.
-    try Gap.put_h(ctx, @src(), layout.section_gap);
     try page.draw_totals_strip(ctx, metric, layout);
 
     // 3. Slim rounded Cost-by-type / Tokens-by-type pill bar + legend.
-    try Gap.put_h(ctx, @src(), layout.section_gap);
     try page.draw_type_share(ctx, metric, layout);
 
     // 4. Breakdown table with Model | Day toggle.
-    try Gap.put_h(ctx, @src(), layout.section_gap);
     try page.draw_breakdown(ctx, metric, rollups, layout);
 
     // 5. Optional unlisted models notice.
     if (page.summary.unlisted_models.len > 0) {
-        try Gap.put_h(ctx, @src(), layout.section_gap);
+        try Gap.put_h(ctx, @src(), ctx.metrics.gap(.lg));
         try page.draw_unlisted_notice(ctx, layout);
     }
+}
+
+/// The mark that ties a name to its color in a chart or a share bar.
+fn color_dot(
+    ctx: *titan.Context,
+    src: std.lang.SourceLocation,
+    key: titan.id.Key,
+    color: titan.command.Rgba,
+    layout: Layout,
+) Error!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().with_id(try ctx.make_id(src, key))
+        .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
+        .rounded(.pill).fill_override(color));
 }
 
 fn draw_hero(
@@ -1029,9 +1036,9 @@ fn draw_hero(
     // Left column (~276 px when wide): total headline + provider breakdown rows.
     const left = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
         div().at(@src()).tag("usage_hero_left").flex_col()
-            .w(.{ .fixed = layout.hero_left_w }).gap(.xs)
+            .w(.{ .fixed = layout.hero_left_w }).gap(.md)
     else
-        div().at(@src()).tag("usage_hero_left").flex_col().w_full().gap(.xs));
+        div().at(@src()).tag("usage_hero_left").flex_col().w_full().gap(.md));
     {
         const summary = page.summary;
         var val_buf: [format.TEXT_MAX]u8 = undefined;
@@ -1042,11 +1049,6 @@ fn draw_hero(
             "sessions";
         switch (metric) {
             .cost => {
-                _ = try titan.label(ctx, @src(), format.money(&val_buf, summary.cost.total), .{
-                    .tag = "usage_kpi_cost",
-                    .role = .h1,
-                    .color = .strong,
-                });
                 if (summary.totals.sessions_count > 0 or summary.totals.model_calls == 0) {
                     subtitle.print("{d} {s} · API estimate", .{
                         summary.totals.sessions_count,
@@ -1055,32 +1057,27 @@ fn draw_hero(
                 } else {
                     subtitle.print("{d} calls · API estimate", .{summary.totals.model_calls});
                 }
+                const total = format.money(&val_buf, summary.cost.total);
+                try StatTile.show(ctx, @src(), "Total cost", total, .{
+                    .tag = "usage_kpi_cost",
+                    .detail = subtitle.get(),
+                });
             },
             .tokens => {
-                _ = try titan.label(
-                    ctx,
-                    @src(),
-                    format.tokens(&val_buf, summary.totals.total_tokens),
-                    .{
-                        .tag = "usage_kpi_tokens",
-                        .role = .h1,
-                        .color = .strong,
-                    },
-                );
                 subtitle.print("{d} calls · {d} {s}", .{
                     summary.totals.model_calls,
                     summary.totals.sessions_count,
                     sess_word,
                 });
+                const total = format.tokens(&val_buf, summary.totals.total_tokens);
+                try StatTile.show(ctx, @src(), "Total tokens", total, .{
+                    .tag = "usage_kpi_tokens",
+                    .detail = subtitle.get(),
+                });
             },
         }
-        _ = try titan.label(ctx, @src(), subtitle.get(), .{
-            .role = .small,
-            .color = .muted,
-        });
 
         if (rollups.len > 0) {
-            try Gap.put_h(ctx, @src(), layout.hero_gap);
             const list = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                 .tag("usage_providers").flex_col().w_full().gap(.sm));
             defer list.end(ctx);
@@ -1117,13 +1114,7 @@ fn draw_hero(
                     ctx,
                     div().with_id(row_id).flex_row().w_full().items_center().gap(.sm),
                 );
-                {
-                    var tree = elements.open(ctx);
-                    defer tree.close();
-                    try tree.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = at }))
-                        .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
-                        .rounded(.pill).fill_override(style.color));
-                }
+                try color_dot(ctx, @src(), key, style.color, layout);
                 _ = try titan.label(ctx, @src(), style.label, .{
                     .key = key,
                     .role = .ui,
@@ -1194,11 +1185,7 @@ fn draw_totals_strip(
         .tag("usage_totals_strip").flex_col().w_full().gap(.sm));
     defer section.end(ctx);
 
-    _ = try titan.label(ctx, @src(), "Totals", .{
-        .role = .ui,
-        .color = .strong,
-        .mods = .{ .bold = true },
-    });
+    try SectionHeader.new("Totals").show(ctx, @src());
 
     var in_tok: [format.TEXT_MAX]u8 = undefined;
     var cr_tok: [format.TEXT_MAX]u8 = undefined;
@@ -1210,7 +1197,6 @@ fn draw_totals_strip(
         label: []const u8,
         value: []const u8,
         tag: []const u8 = "",
-        color: titan.command.ColorToken = .strong,
     };
 
     const cells = [_]Cell{
@@ -1235,7 +1221,6 @@ fn draw_totals_strip(
             .label = "Cache savings",
             .value = format.money(&sav_usd, cost.cache_savings),
             .tag = "usage_kpi_savings",
-            .color = .strong,
         },
     };
 
@@ -1249,26 +1234,10 @@ fn draw_totals_strip(
             div().with_id(row_id).flex_row().w_full().gap(.md),
         );
         for (cells[start..end], start..) |cell, at| {
-            const key: titan.id.Key = .{ .number = at };
-            const col_id = try ctx.make_id(@src(), key);
-            const col = try elements.open(ctx).begin_and_close(
-                ctx,
-                div().with_id(col_id).flex_col().flex_1().min_w(0).gap(.xs),
-            );
-            _ = try titan.label(ctx, @src(), cell.label, .{
-                .key = key,
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            _ = try titan.label(ctx, @src(), cell.value, .{
-                .key = key,
+            try StatTile.show(ctx, @src(), cell.label, cell.value, .{
+                .key = .{ .number = at },
                 .tag = cell.tag,
-                .role = .h3,
-                .color = cell.color,
-                .wrap = .none,
             });
-            col.end(ctx);
         }
         row.end(ctx);
     }
@@ -1335,12 +1304,7 @@ fn draw_share_bar(
         .flex_col().w_full().gap(.sm));
     defer col.end(ctx);
 
-    _ = try titan.label(ctx, @src(), title, .{
-        .key = .{ .number = key_seed },
-        .role = .ui,
-        .color = .strong,
-        .mods = .{ .bold = true },
-    });
+    try SectionHeader.new(title).key(.{ .number = key_seed }).show(ctx, @src());
 
     var visible: [8]Part = undefined;
     var visible_len: usize = 0;
@@ -1353,11 +1317,10 @@ fn draw_share_bar(
         }
     }
     if (total <= 0 or visible_len == 0) {
-        _ = try titan.label(ctx, @src(), "Nothing in this window", .{
-            .key = .{ .number = key_seed },
-            .role = .small,
-            .color = .muted,
-        });
+        _ = try EmptyState.new("Nothing in this window")
+            .key(.{ .number = key_seed })
+            .variant(.compact)
+            .show(ctx, @src());
         return;
     }
     const shown_parts = visible[0..visible_len];
@@ -1441,13 +1404,7 @@ fn draw_share_bar(
                 ctx,
                 div().with_id(item_id).flex_row().items_center().gap(.xs),
             );
-            {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                try tree.lower(ctx, div().with_id(try ctx.make_id(@src(), key))
-                    .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
-                    .rounded(.checkbox).fill_override(part.color));
-            }
+            try color_dot(ctx, @src(), key, part.color, layout);
             _ = try titan.label(ctx, @src(), part.name, .{
                 .key = key,
                 .role = .small,
@@ -1990,18 +1947,9 @@ fn draw_breakdown(
         .tag("usage_breakdown").flex_col().w_full().gap(.sm));
     defer section.end(ctx);
 
-    // Header: "Breakdown" left, Model | Day (or Model | Hour for 24h) segmented toggle right.
-    const head = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_table)
-        div().at(@src()).flex_row().w_full().items_center().gap(.sm)
-    else
-        div().at(@src()).flex_col().w_full().gap(.xs));
-    _ = try titan.label(ctx, @src(), "Breakdown", .{
-        .role = .ui,
-        .color = .strong,
-        .mods = .{ .bold = true },
-        .wrap = .none,
-    });
-    if (layout.wide_table) try titan.spacer(ctx, @src(), .none);
+    // "Breakdown", with Model | Day (or Model | Hour for 24h) at the end of the row.
+    const head = SectionHeader.new("Breakdown");
+    try head.begin(ctx, @src());
     const groups = groups_for(page.window);
     const labels = group_labels_for(page.window);
     var selected: u32 = 0;
@@ -2009,20 +1957,17 @@ fn draw_breakdown(
         if (group == page.group_by) selected = @intCast(at);
     }
     if (try draw_subtle_segmented(ctx, @src(), &selected, labels, "usage_group")) {
-        if (selected < groups.len) {
-            page.group_by = groups[selected];
-            page.request(ctx);
-        }
+        page.group_by = groups[selected];
+        page.request(ctx);
     }
-    head.end(ctx);
+    try head.end(ctx);
 
     const rows = page.summary.rows;
     if (rows.len == 0) {
-        _ = try titan.label(ctx, @src(), "No model calls in this window", .{
-            .tag = "usage_rows_empty",
-            .role = .small,
-            .color = .muted,
-        });
+        _ = try EmptyState.new("No model calls in this window")
+            .variant(.compact)
+            .tag("usage_rows_empty")
+            .show(ctx, @src());
         return;
     }
 
@@ -2087,7 +2032,6 @@ fn draw_breakdown(
         var bar_tag: Message = .{};
         bar_tag.print("usage_row_bar_{d}", .{at});
         const key: titan.id.Key = .{ .number = at };
-        const fill_w = if (rel > 0) @max(layout.row_bar_min_w, layout.row_bar_w * rel) else 0;
 
         if (layout.wide_table) {
             const line_id = try ctx.make_id(@src(), key);
@@ -2127,14 +2071,7 @@ fn draw_breakdown(
                 ctx,
                 div().with_id(title_row_id).flex_row().w_full().items_center().gap(.sm),
             );
-            {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                const dot_id = try ctx.make_id(@src(), key);
-                try tree.lower(ctx, div().with_id(dot_id)
-                    .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
-                    .rounded(.pill).fill_override(prov_style.color));
-            }
+            try color_dot(ctx, @src(), key, prov_style.color, layout);
             _ = try titan.label(ctx, @src(), title, .{
                 .key = key,
                 .role = .ui,
@@ -2143,14 +2080,12 @@ fn draw_breakdown(
             });
             title_row.end(ctx);
 
-            if (fill_w > 0) {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                const bar_id = try ctx.make_id(@src(), key);
-                try tree.lower(ctx, div().with_id(bar_id).tag(bar_tag.get())
-                    .w(.{ .fixed = fill_w }).h(.{ .fixed = layout.row_bar_h })
-                    .rounded(.pill).fill_override(prov_style.color));
-            }
+            try titan.progress_bar(ctx, @src(), rel, .{
+                .key = key,
+                .tag = bar_tag.get(),
+                .width = .{ .fixed = layout.row_bar_w },
+                .accessible_label = share_text,
+            });
             name_stack.end(ctx);
             if (can_inspect and line_hit.fired()) {
                 const cost_share = if (page.summary.cost.total > 0)
@@ -2202,13 +2137,7 @@ fn draw_breakdown(
                 .color = .muted,
                 .wrap = .none,
             });
-            {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                try tree.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = at }))
-                    .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
-                    .rounded(.pill).fill_override(prov_style.color));
-            }
+            try color_dot(ctx, @src(), key, prov_style.color, layout);
             _ = try titan.label(ctx, @src(), title, .{
                 .key = key,
                 .role = .ui,
@@ -2224,15 +2153,11 @@ fn draw_breakdown(
             });
             top.end(ctx);
 
-            if (fill_w > 0) {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                const bar_id = try ctx.make_id(@src(), key);
-                try tree.lower(ctx, div().with_id(bar_id).tag(bar_tag.get())
-                    .w(.{ .fixed = @min(fill_w, layout.inner_width) })
-                    .h(.{ .fixed = layout.row_bar_h })
-                    .rounded(.pill).fill_override(prov_style.color));
-            }
+            try titan.progress_bar(ctx, @src(), rel, .{
+                .key = key,
+                .tag = bar_tag.get(),
+                .accessible_label = share_text,
+            });
             if (can_inspect and line_hit.fired()) {
                 const cost_share = if (page.summary.cost.total > 0)
                     row.cost.total / page.summary.cost.total
@@ -2327,7 +2252,7 @@ fn draw_unlisted_notice(page: *UsagePage, ctx: *titan.Context, layout: Layout) E
     row.end(ctx);
 }
 
-fn draw_limits(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
+fn draw_limits(page: *UsagePage, ctx: *titan.Context) Error!void {
     const limits = page.summary.limits;
     if (limits.len == 0) {
         _ = try EmptyState.new("No provider limits")
@@ -2346,11 +2271,16 @@ fn draw_limits(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void
             else
                 raw;
         } else null;
-        _ = try SettingsRow.new(if (limit.provider.len > 0) limit.provider else "Unknown")
-            .key(.{ .number = key })
-            .description(problem orelse limit.state)
-            .begin(ctx, @src());
-        SettingsRow.end(ctx);
+        const provider = if (limit.provider.len > 0) limit.provider else "Unknown";
+        try SectionHeader.new(provider).key(.{ .number = key }).show(ctx, @src());
+        const note = problem orelse limit.state;
+        if (note.len > 0) {
+            _ = try titan.label(ctx, @src(), note, .{
+                .key = .{ .number = key },
+                .role = .small,
+                .color = if (problem != null) .danger else .muted,
+            });
+        }
         for (limit.windows) |window| {
             key += 1;
             var reset: Message = .{};
@@ -2381,7 +2311,7 @@ fn draw_limits(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void
             try titan.progress_bar(ctx, @src(), @floatCast(std.math.clamp(used, 0, 1)), .{
                 .key = .{ .number = key },
                 .tag = tag.get(),
-                .width = .{ .fixed = ctx.metrics.line * 8 },
+                .width = .{ .fixed = ctx.metrics.control_width(.medium) },
                 .tone = tone,
                 .accessible_label = used_text,
             });
@@ -2396,12 +2326,6 @@ fn draw_limits(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void
                 .role = .small,
                 .color = .muted,
             });
-        }
-        {
-            var gap_tree = elements.open(ctx);
-            defer gap_tree.close();
-            const gap_id = try ctx.make_id(@src(), .{ .number = key });
-            try gap_tree.lower(ctx, div().with_id(gap_id).h(.{ .fixed = layout.limit_gap }));
         }
     }
 }
@@ -2433,7 +2357,7 @@ fn snapshot_rate(snapshot: wire.Value, name: []const u8) ?f64 {
 fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
     const dlg = &page.model_dialog;
     var modal_open = dlg.open;
-    const dialog_w = @min(ctx.metrics.px(740, ctx.metrics.size.width), ctx.metrics.size.width - 32);
+    const dialog_w = dialog_width(ctx);
     const modal = titan.Dialog.new()
         .tag("usage_model_dialog")
         .close_on_escape(true)
@@ -2460,36 +2384,14 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
         dlg.cost;
     const cost_unknown = totals.unpriced_tokens >= totals.total_tokens and cost.total <= 0;
 
-    // Header: provider dot + model title + close button.
-    const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .flex_row().w_full().items_center().gap(.sm));
-    {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, div().at(@src())
-            .w(.{ .fixed = ctx.metrics.px(12, 1) }).h(.{ .fixed = ctx.metrics.px(12, 1) })
-            .rounded(.pill).fill_override(style.color));
-    }
-    _ = try titan.label(ctx, @src(), dlg.label.get(), .{
-        .tag = "usage_model_dialog_title",
-        .role = .h2,
-        .color = .strong,
-        .wrap = .none,
-    });
-    try titan.spacer(ctx, @src(), .none);
-    if (try IconButton.button(ctx, @src(), .close, .{
-        .shape = .action,
-        .side = layout.action_side,
-        .tag = "usage_model_dialog_close",
-        .tooltip_text = "Close",
-        .accessible_label = "Close model details",
+    if (try DialogHeader.show(ctx, @src(), dlg.label.get(), .{
+        .title_tag = "usage_model_dialog_title",
+        .close_tag = "usage_model_dialog_close",
     })) {
         dlg.deinit();
         ctx.refresh(@src());
-        head.end(ctx);
         return;
     }
-    head.end(ctx);
 
     var sub: Message = .{};
     var share_buf: [format.TEXT_MAX]u8 = undefined;
@@ -2499,9 +2401,13 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
         const pct = format.percent(&share_buf, dlg.cost_share);
         sub.print("{s} · {s} of cost", .{ style.label, pct });
     }
+    const provider_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .flex_row().w_full().items_center().gap(.sm));
+    try color_dot(ctx, @src(), .none, style.color, layout);
     _ = try titan.label(ctx, @src(), sub.get(), .{ .role = .small, .color = .muted });
+    provider_row.end(ctx);
 
-    try Gap.put_h(ctx, @src(), ctx.metrics.line * 0.75);
+    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.lg));
 
     // 4 summary stats: Cost, Tokens, Per 1M tokens, Cache hit.
     var cost_buf: [format.TEXT_MAX]u8 = undefined;
@@ -2534,29 +2440,11 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
     const stat_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .flex_row().w_full().gap(.md));
     for (stats, 0..) |stat, at| {
-        const key: titan.id.Key = .{ .number = at };
-        const sc_id = try ctx.make_id(@src(), key);
-        const sc = try elements.open(ctx).begin_and_close(
-            ctx,
-            div().with_id(sc_id).flex_col().flex_1().min_w(0).gap(.xs),
-        );
-        _ = try titan.label(ctx, @src(), stat.label, .{
-            .key = key,
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        _ = try titan.label(ctx, @src(), stat.value, .{
-            .key = key,
-            .role = .h2,
-            .color = .strong,
-            .wrap = .none,
-        });
-        sc.end(ctx);
+        try StatTile.show(ctx, @src(), stat.label, stat.value, .{ .key = .{ .number = at } });
     }
     stat_row.end(ctx);
 
-    try Gap.put_h(ctx, @src(), ctx.metrics.line * 0.9);
+    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.lg));
 
     // Smooth single-provider area chart for this model.
     const chart_metric: Metric = if (cost_unknown or page.tab == .tokens) .tokens else .cost;
@@ -2579,13 +2467,8 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
             ctx.metrics.line * 8.5,
         );
     } else if (dlg.fetch == .loading or dlg.fetch == .requested) {
-        _ = try titan.label(ctx, @src(), "Loading model history…", .{
-            .role = .small,
-            .color = .muted,
-        });
+        try LoadingRow.show(ctx, @src(), "Loading model history…", .{});
     }
-
-    try Gap.put_h(ctx, @src(), ctx.metrics.line * 0.9);
 
     // Side-by-side monochrome Cost by type + Tokens by type share bars.
     const inner_w = @max(240, dialog_w - ctx.metrics.px(48, 2));
@@ -2629,7 +2512,7 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
     bars.end(ctx);
 
     if (totals.unpriced_tokens > 0) {
-        try Gap.put_h(ctx, @src(), ctx.metrics.line * 0.75);
+        try Gap.put_h(ctx, @src(), ctx.metrics.gap(.lg));
         const foot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w_full().items_center());
         try titan.spacer(ctx, @src(), .none);
@@ -2645,10 +2528,15 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
         foot.end(ctx);
     }
 }
+/// The width of the dialogs of this page: one size, less in a window that is too narrow.
+fn dialog_width(ctx: *const titan.Context) f32 {
+    const m = &ctx.metrics;
+    return @min(m.px(DIALOG_MAX_W, m.size.width), m.size.width - m.gap(.xxxl));
+}
 
-fn draw_overrides_modal(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
+fn draw_overrides_modal(page: *UsagePage, ctx: *titan.Context) Error!void {
     var modal_open = page.overrides_open;
-    const dialog_w = @min(ctx.metrics.px(640, ctx.metrics.size.width), ctx.metrics.size.width - 32);
+    const dialog_w = dialog_width(ctx);
     const modal = titan.Dialog.new()
         .tag("usage_overrides_dialog")
         .close_on_escape(true)
@@ -2663,27 +2551,13 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *titan.Context, layout: Layout) E
     _ = result.card orelse return;
     defer modal.end(ctx);
 
-    const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .flex_row().w_full().items_center().gap(.sm));
-    _ = try titan.label(ctx, @src(), "Model prices", .{
-        .role = .h2,
-        .color = .strong,
-        .wrap = .none,
-    });
-    try titan.spacer(ctx, @src(), .none);
-    if (try IconButton.button(ctx, @src(), .close, .{
-        .shape = .action,
-        .side = layout.action_side,
-        .tag = "usage_overrides_close",
-        .tooltip_text = "Close",
-        .accessible_label = "Close model prices",
+    if (try DialogHeader.show(ctx, @src(), "Model prices", .{
+        .close_tag = "usage_overrides_close",
     })) {
         page.overrides_open = false;
         ctx.refresh(@src());
-        head.end(ctx);
         return;
     }
-    head.end(ctx);
 
     if (page.overrides_state == .idle) {
         page.overrides_state = .requested;
@@ -2704,17 +2578,13 @@ fn draw_overrides_modal(page: *UsagePage, ctx: *titan.Context, layout: Layout) E
         });
     }
     switch (page.overrides_state) {
-        .idle, .requested => _ = try titan.label(ctx, @src(), "Reading the prices…", .{
-            .role = .small,
-            .color = .muted,
-        }),
+        .idle, .requested => try LoadingRow.show(ctx, @src(), "Reading the prices…", .{}),
         .failed => {},
         .ready => if (page.overrides.len == 0) {
-            _ = try titan.label(ctx, @src(), "No manual prices", .{
-                .tag = "usage_overrides_empty",
-                .role = .small,
-                .color = .muted,
-            });
+            _ = try EmptyState.new("No manual prices")
+                .variant(.compact)
+                .tag("usage_overrides_empty")
+                .show(ctx, @src());
         },
     }
     for (page.overrides, 0..) |row, at| {
