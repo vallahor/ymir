@@ -1054,10 +1054,12 @@ test "components: IconButton.fixed takes its side; row has no fill at rest and l
 test "components: Picker shows its label and a faint chevron and fires on click" {
     const Pick = struct {
         opened: u32 = 0,
+        off: bool = false,
         pub const Cx = elements.Cx(@This());
-        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
             return div().p(.md).child(Picker.new("base").tag("base").label("main")
-                .text_role(.small).h(.{ .fixed = 22 }).on_click(cx.listener(@This().open)));
+                .text_role(.small).h(.{ .fixed = 22 }).disabled(v.off)
+                .on_click(cx.listener(@This().open)));
         }
         fn open(v: *@This(), _: *Cx) void {
             v.opened += 1;
@@ -1075,6 +1077,16 @@ test "components: Picker shows its label and a faint chevron and fires on click"
     try expect(has(&t, "color=faint_text \"▾\" icon=chevron_down"));
     const box = ctx.box_of(ctx.find_tag("base").?).?;
     try std.testing.expectApproxEqAbs(@as(f32, 22), box.height, 0.01);
+    try t.click_tag(ctx, "base");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.opened);
+
+    // Disabled: the chevron is as faint as the label, and a click does nothing.
+    view.off = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=faint \"main\""));
+    try expect(has(&t, "color=faint \"▾\" icon=chevron_down"));
     try t.click_tag(ctx, "base");
     _ = try t.settle(ctx, root);
     try expect_equal(@as(u32, 1), view.opened);
