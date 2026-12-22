@@ -111,11 +111,10 @@ const REQUEST_CONTENT_LINES_MAX = 6;
 const REQUEST_CALL_ROWS_MAX = 64;
 const LONG_ANSWER_NOTICE = "Answer is too long";
 const HOST_CLOSING_NOTICE = "Host is shutting down";
-const LINK_LOST_NOTICE = "Host link lost; reconnecting (try {d} of {d})";
-const LINK_GONE_NOTICE = "Host link lost; no reply after {d} tries";
 const LINK_BACK_NOTICE = "Reconnected to the host";
-/// Two `u8` numbers fit in the longest link notice.
-const LINK_NOTICE_BYTES_MAX = LINK_LOST_NOTICE.len + 6;
+const LINK_DOWN_NOTICE = "Not connected to the host: this action did not run";
+/// The link ended after the request could have reached the host.
+const NO_REPLY_NOTICE = "No reply from the host: this action may have run";
 
 const RESUME_PAGE_LIMIT: i64 = 50;
 const RESUME_INITIAL_PAGES_MAX: u32 = 8;
@@ -294,6 +293,10 @@ focused: bool = true,
 alert: ?Alert = null,
 /// When the client saw the running turn start, on the awake clock; null while none runs.
 turn_started_ms: ?i64 = null,
+/// The provider retry that the running turn waits for; null when the model answers again.
+retry: ?client_file.timeline.Retry = null,
+/// The next try to reach a lost host; 0 while the link is up.
+link_try: u32 = 0,
 editor: Editor = .{},
 draft: Editor = .{},
 /// The kills of the prompt and the dialog editors; it outlives a prompt.
@@ -334,6 +337,10 @@ request_count: u8 = 0,
 request_choice: u32 = 0,
 /// The question that the card of an `ask_user` request shows.
 request_question: u32 = 0,
+/// The first row that shows of a card text that is longer than its rows.
+request_scroll: u32 = 0,
+/// The rows of that text in the last frame; 0 when the whole text shows.
+request_text_rows: u32 = 0,
 /// The text of an input or editor dialog, or of the user's own answer to a question.
 request_editor: Editor = .{},
 /// Waiting on an external browser/provider login flow initiated by `/login`.
@@ -391,7 +398,7 @@ pub fn deinit(app: *App) void {
     app.* = undefined;
 }
 
-fn session(app: *const App) []const u8 {
+pub fn session(app: *const App) []const u8 {
     return app.session_bytes[0..app.session_len];
 }
 
@@ -630,30 +637,21 @@ fn set_notice(app: *App, value: []const u8) void {
     @memcpy(app.notice_bytes[0..app.notice_len], value[0..app.notice_len]);
 }
 
-/// The link to the host ended: try `try_number` of `tries_max` comes next.
-pub fn link_lost(app: *App, try_number: u8, tries_max: u8) void {
-    var buffer: [LINK_NOTICE_BYTES_MAX]u8 = undefined;
-    const text = std.mem.print(&buffer, LINK_LOST_NOTICE, .{ try_number, tries_max }) catch
-        unreachable;
-    app.set_notice(text);
-}
-
-/// The link to the host stayed lost after `tries_max` tries: the loop ends.
-pub fn link_gone(app: *App, tries_max: u8) void {
-    var buffer: [LINK_NOTICE_BYTES_MAX]u8 = undefined;
-    const text = std.mem.print(&buffer, LINK_GONE_NOTICE, .{tries_max}) catch unreachable;
-    app.set_notice(text);
-}
-
 /// The link to the host is back and its subscriptions replay. A session whose snapshot did not
 /// come loads again: its reply went with the old link.
 pub fn relinked(app: *App, client: *Client) Error!void {
+    app.link_try = 0;
     app.set_notice(LINK_BACK_NOTICE);
     if (app.loading_session()) try app.open(client, app.session());
 }
 
 pub fn report(app: *App, client: *const Client, err: Error) void {
-    app.set_notice(if (err == error.Remote) client.last_error.message() else @errorName(err));
+    app.set_notice(switch (err) {
+        error.Remote => client.last_error.message(),
+        error.Closed => NO_REPLY_NOTICE,
+        error.NotConnected => LINK_DOWN_NOTICE,
+        else => @errorName(err),
+    });
 }
 
 pub fn start(
@@ -996,6 +994,7 @@ fn take_snapshot(
     if (snapshot.stats) |stats| app.apply_session_stats(stats);
     app.set_title(snapshot.session.title);
     app.busy = app.timeline.turn_status == .running;
+    app.retry = null;
     app.recall_index = null;
     app.page_offset = 0;
     for (snapshot.subagents) |subagent| app.update_subagent(subagent);
@@ -1164,6 +1163,11 @@ fn refresh_vcs(app: *App, client: *Client, arena: Allocator) Error!void {
 fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     switch (update.type) {
+        // The model answers again, or the turn is over.
+        .@"turn.started", .@"turn.completed", .@"item.started", .@"item.delta" => app.retry = null,
+        else => {},
+    }
+    switch (update.type) {
         .@"turn.started" => {
             app.busy = true;
             app.clear_login_state();
@@ -1201,6 +1205,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 options,
             ) catch return error.BadMessage;
             app.busy = data.busy;
+            if (data.retry != null) app.retry = app.timeline.retry;
             if (data.title) |value| app.set_title(value);
             if (data.status_line) |value| app.set_notice(value);
         },
@@ -1400,6 +1405,8 @@ fn clear_requests(app: *App) void {
 fn focus_request(app: *App) void {
     app.request_choice = 0;
     app.request_question = 0;
+    app.request_scroll = 0;
+    app.request_text_rows = 0;
     app.request_editor = .{};
     app.hover = null;
     const head = app.open_request() orelse return;
@@ -1622,6 +1629,26 @@ fn answer_dialog(app: *App, client: *Client, arena: Allocator, value: ?wire.Valu
     try app.answer_request(client, arena, .{ .object = object });
 }
 
+/// Moves the text of a card that is longer than its rows. True when the key moved it.
+fn scroll_request(app: *App, form: RequestForm, key: event.Key) bool {
+    // The next frame limits the offset to the last part of the text.
+    const page = app.request_text_rows;
+    if (page == 0) return false;
+    const by_row = form == .approval or form == .confirm;
+    switch (key.code) {
+        .page_up => app.request_scroll -|= page,
+        .page_down => app.request_scroll +|= page,
+        .up => if (by_row) {
+            app.request_scroll -|= 1;
+        } else return false,
+        .down => if (by_row) {
+            app.request_scroll +|= 1;
+        } else return false,
+        else => return false,
+    }
+    return true;
+}
+
 fn request_input(
     app: *App,
     client: *Client,
@@ -1633,6 +1660,7 @@ fn request_input(
     const count = head.choice_count();
     const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
     const form = head.form();
+    if (app.scroll_request(form, key)) return;
     switch (form) {
         .approval => switch (key.code) {
             .escape => {
