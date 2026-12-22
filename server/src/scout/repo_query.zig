@@ -7988,6 +7988,15 @@ fn default_columns(entity: RepoEntity) []const []const u8 {
 
 pub const split_callee_parts = universal.split_callee_parts;
 
+/// True for `name.test.EXT` and `name.spec.EXT` with an extension of the JS and TS family.
+fn is_js_test_name(base: []const u8) bool {
+    const ext = std.fs.path.extension(base);
+    const Extension = enum { @".ts", @".tsx", @".mts", @".cts", @".js", @".jsx", @".mjs", @".cjs" };
+    if (std.meta.stringToEnum(Extension, ext) == null) return false;
+    const stem = base[0 .. base.len - ext.len];
+    return std.mem.endsWith(u8, stem, ".test") or std.mem.endsWith(u8, stem, ".spec");
+}
+
 pub fn is_test_path(path: []const u8) bool {
     const base = file_basename(path);
     if (std.mem.endsWith(u8, base, "_test.zig") or
@@ -7996,10 +8005,7 @@ pub fn is_test_path(path: []const u8) bool {
         std.mem.endsWith(u8, base, "_test.py") or
         std.mem.endsWith(u8, base, "_test.ts") or
         std.mem.endsWith(u8, base, "_test.js") or
-        std.mem.endsWith(u8, base, ".test.ts") or
-        std.mem.endsWith(u8, base, ".test.js") or
-        std.mem.endsWith(u8, base, ".spec.ts") or
-        std.mem.endsWith(u8, base, ".spec.js") or
+        is_js_test_name(base) or
         std.mem.endsWith(u8, base, "_bench.zig") or
         std.mem.eql(u8, base, "testing.zig") or
         std.mem.startsWith(u8, base, "test_"))
