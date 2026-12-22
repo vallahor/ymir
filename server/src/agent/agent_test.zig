@@ -9703,6 +9703,65 @@ test "image input: the runner sends prompt, steer and queue images and stores th
     try testing.expectEqual(3, std.mem.count(u8, reopened, url));
 }
 
+test "workflow chip: prompt, steer and queued prompt give the model the directive, not the user" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "one", .deltas = 8 } },
+        .{ .script = .{ .text = "two" } },
+        .{ .script = .{ .text = "three" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.server.frame_delay_ms = 25;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    {
+        var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+            .root = root,
+            .session = "s_test",
+            .launch_folder = root,
+            .settings_files = .{},
+            .agent = h.native.agent(),
+            .clock = h.clock.clock(),
+            .lock_wait_ms = 0,
+        });
+        defer runner.close();
+        const request = "{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":";
+        const params = ",\"params\":{\"session\":\"s_test\",";
+        try runner.handle_line(request ++ "1" ++ params ++
+            "\"input\":{\"text\":\"first /workflow:judge\"}}}");
+        try runner.handle_line(request ++ "2" ++ params ++
+            "\"mode\":\"queue\",\"input\":{\"text\":\"later /workflow:lane\"}}}");
+        try runner.handle_line(request ++ "3" ++ params ++
+            "\"mode\":\"steer\",\"input\":{\"text\":\"now /workflow:adversarial\"}}}");
+        var steps: u32 = 0;
+        while (runner.busy() and steps < 10_000) : (steps += 1) {
+            if (!try step_runner(&runner, &h.wake)) break;
+        }
+        try testing.expect(!runner.busy());
+    }
+    h.native.deinit();
+    h.finished = true;
+    h.serving.cancel(testing.io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => |other| return other,
+    };
+    const bodies = h.server.bodies.items;
+    const last = bodies[bodies.len - 1];
+    for ([_][]const u8{ "judge", "adversarial", "lane" }) |name| {
+        const call = try gpa.print("call: workflow.start{{name=\\\"{s}\\\"", .{name});
+        defer gpa.free(call);
+        try testing.expectEqual(1, std.mem.count(u8, last, call));
+    }
+    try testing.expect(std.mem.find(u8, out.written(), "now /workflow:adversarial") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "workflow_directive") == null);
+}
+
 test "runner restart restores saved answer usage for session stats and read" {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});

@@ -429,15 +429,32 @@ const JUDGE_ZON =
 const ADVERSARIAL_ZON =
     \\.{
     \\    .name = "adversarial",
-    \\    .description = "Red-Team / Blue-Team: build, attack, patch exploits, check, and judge",
+    \\    .description = "Red-Team / Blue-Team: build or take existing work, attack, patch, judge",
     \\    .when = "Security-sensitive, concurrent, parser, or high-risk changes needing hardening",
     \\    .inputs = .{
     \\        .{ .name = "task", .description = "Scope to implement and red-team",
     \\           .required = true },
+    \\        .{ .name = "existing",
+    \\           .description = "Commit, branch or run id to attack; skips the build" },
     \\    },
     \\    .max_revisions = 2,
-    \\    .entry = "build",
+    \\    .entry = "start",
     \\    .stages = .{
+    \\        .{
+    \\            .id = "start",
+    \\            .kind = .script,
+    \\            .before =
+    \\                \\local work = args.existing
+    \\                \\if not work then return end
+    \\                \\if work:find("^yw_%x+$") then ctx.runs.build = work end
+    \\                \\ctx.task = ctx.task .. "\n\nExisting work: " .. work ..
+    \\                \\  ". Attack and fix this work; do not build it again. " ..
+    \\                \\  "If your worktree does not contain it, merge it there first."
+    \\            ,
+    \\            .script = "return true",
+    \\            .next = "args.existing and 'red_team' or 'build'",
+    \\            .on_ok = "build",
+    \\        },
     \\        .{
     \\            .id = "build",
     \\            .kind = .agent,
@@ -459,6 +476,7 @@ const ADVERSARIAL_ZON =
     \\                \\fallbacks. Report concrete exploit/repro scenarios with path:line.
     \\            ,
     \\            .task = "Red-team audit and attempt to break implementation for: {task}",
+    \\            .next = "(ok and args.existing) and 'done' or ''",
     \\            .on_ok = "verify",
     \\            .on_fail = "blue_team",
     \\        },
@@ -473,6 +491,7 @@ const ADVERSARIAL_ZON =
     \\                \\then patch all root causes cleanly.
     \\            ,
     \\            .task = "Patch red-team findings for: {task}\n\nFindings:\n{stage.red_team}",
+    \\            .next = "ctx.runs.build = ctx.runs.build or ctx.runs.blue_team",
     \\            .on_ok = "verify",
     \\            .on_fail = "block",
     \\        },
@@ -634,7 +653,7 @@ const PIPELINE_ZON =
     \\        .{ .name = "task", .description = "Overall task goal across pipeline stages",
     \\           .required = true },
     \\        .{ .name = "workflows", .description = "Ordered workflow names to run",
-    \\           .required = true },
+    \\           .required = true, .example = "{\"lane\", \"review\"}" },
     \\    },
     \\    .max_revisions = 0,
     \\    .entry = "run_chain",
@@ -663,7 +682,9 @@ const PIPELINE_ZON =
     \\                \\    local hdr = "\n\nPrevious (" .. prev_name .. "):\n"
     \\                \\    step_task = step_task .. hdr .. prev_out
     \\                \\  end
-    \\                \\  local s = workflow.start{ name = wf_name, args = { task = step_task } }
+    \\                \\  local defaults = { task = step_task, _inherited = true }
+    \\                \\  local wf_args = _nested("run_chain", defaults)
+    \\                \\  local s = workflow.start{ name = wf_name, args = wf_args }
     \\                \\  stage_runs[wf_name] = s.run
     \\                \\  ctx.runs[wf_name] = s.run
     \\                \\  ctx.runs[i .. "_" .. wf_name] = s.run
