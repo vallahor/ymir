@@ -308,6 +308,7 @@ test {
     _ = @import("syntax/lua_display_test.zig");
     _ = @import("syntax/lua_display_wire.zig");
     _ = @import("scout/store.zig");
+    _ = @import("scout/ModuleRoots.zig");
     _ = @import("store/private.zig");
     _ = @import("store/plan_profile.zig");
     _ = @import("scout/tree.zig");

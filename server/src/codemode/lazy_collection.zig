@@ -2764,8 +2764,9 @@ const DerivedColumn = enum {
 };
 
 /// Lets a callback read the derived columns of the rows in `tbl`: `r.pub` has the value that
-/// `:where{pub=...}` compares. The rows print as before, because no key is added to them.
-fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
+/// `:where{pub=...}` compares. The rows print as before, because no key is added to them. The
+/// `resolved_path` of a calls row moves from its hidden key to the metatable: one for each path.
+pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
     const rows = value.raw_get_str(&ev.o, tbl, "rows");
     if (rows.kind != .table) return;
     const count = value.raw_len(&ev.o, rows.u.t);
@@ -2773,12 +2774,26 @@ fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     const index = try lib.builtin(ev, "__index", derived_index);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
+    const hidden_key = repo_query.HIDDEN_PATH_KEY;
+    var by_path: std.hash_map.String(TableId) = .empty;
     var i: i64 = 1;
     while (i <= count) : (i += 1) {
         const row = value.raw_get(&ev.o, rows.u.t, value.int_value(i));
         if (row.kind != .table) continue;
+        const import = value.raw_get_str(&ev.o, row.u.t, hidden_key);
+        if (import.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, row.u.t, hidden_key, NIL);
         if (value.raw_get_str(&ev.o, row.u.t, "path").kind != .string) continue;
-        ev.o.tables.items(.mt)[@backingInt(row.u.t)] = mt;
+        var row_mt = mt;
+        if (import.kind == .string) {
+            const entry = try by_path.getOrPut(ev.arena, value.as_str(&ev.o, import));
+            if (!entry.found_existing) {
+                entry.value_ptr.* = try value.new_table(&ev.o, ev.arena, 0, .none);
+                try value.raw_set_str(&ev.o, ev.arena, entry.value_ptr.*, "__index", index);
+                try value.raw_set_str(&ev.o, ev.arena, entry.value_ptr.*, hidden_key, import);
+            }
+            row_mt = entry.value_ptr.*;
+        }
+        ev.o.tables.items(.mt)[@backingInt(row.u.t)] = row_mt;
     }
 }
 
@@ -2791,11 +2806,19 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     // Only a files{} row has `ext`; the name of another row is not the name of its file.
     if (column == .name and value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil)
         return lib.ret1(ev, NIL);
+    if (column == .resolved_path) {
+        if (value.raw_get_str(&ev.o, row.u.t, "resolved_callee").kind != .string) {
+            return lib.ret1(ev, NIL);
+        }
+        const mt = ev.o.tables.items(.mt)[@backingInt(row.u.t)];
+        return lib.ret1(ev, value.raw_get_str(&ev.o, mt, repo_query.HIDDEN_PATH_KEY));
+    }
     const source = value.raw_get_str(&ev.o, row.u.t, switch (column) {
         .in_test, .dir, .name => "path",
         .@"pub" => "signature",
         .leaf, .receiver => "callee",
-        .is_external, .resolved_path => "resolved_callee",
+        .is_external => "resolved_callee",
+        .resolved_path => unreachable,
     });
     if (source.kind != .string) return lib.ret1(ev, NIL);
     const text = value.as_str(&ev.o, source);
@@ -2807,11 +2830,7 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
             text,
         )),
         .is_external => value.bool_value(repo_query.is_external_callee(text)),
-        .resolved_path => try value.str_copy(
-            &ev.o,
-            ev.arena,
-            repo_query.extract_resolved_path(text),
-        ),
+        .resolved_path => unreachable,
         .dir => try value.str_copy(&ev.o, ev.arena, repo_query.file_dir(text)),
         .name => try value.str_copy(&ev.o, ev.arena, std.fs.path.basename(text)),
         .leaf => try value.str_copy(&ev.o, ev.arena, repo_query.split_callee_parts(text).leaf),

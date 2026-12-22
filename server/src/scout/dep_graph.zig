@@ -15,6 +15,7 @@ const query_next = @import("query_next.zig");
 const repo_query = @import("repo_query.zig");
 const grammars = @import("../syntax/grammars.zig");
 const Finder = @import("finder.zig");
+const ModuleRoots = @import("ModuleRoots.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 
 pub const CellValue = file_query.CellValue;
@@ -244,6 +245,7 @@ pub fn execute(
                 req.stop,
             );
             var resolve_cache: std.hash_map.String([]const u8) = .empty;
+            var modules: ?ModuleRoots = null;
             for (filtered_files, extracted) |file, imp_res| {
                 if (raw_rows.items.len >= disc_bounds.rows_max) {
                     scan_truncated = true;
@@ -270,6 +272,7 @@ pub fn execute(
                         target_copy,
                         imp.kind,
                         &resolve_cache,
+                        &modules,
                     );
                     const module_name = if (resolved.len > 0) resolved else target_copy;
                     var row: Row = .empty;
@@ -951,6 +954,7 @@ fn resolve_import_target(
     target: []const u8,
     kind: universal.ImportKind,
     cache: *std.hash_map.String([]const u8),
+    modules: *?ModuleRoots,
 ) Allocator.Error![]const u8 {
     if (target.len == 0) return "";
     const base_dir = dir_name(importer_path);
@@ -961,9 +965,31 @@ fn resolve_import_target(
     });
     if (cache.get(cache_key)) |cached| return cached;
 
-    const resolved = try resolve_import_uncached(io, arena, root_dir, base_dir, target, kind);
+    const resolved = try resolve_import_uncached(
+        io,
+        arena,
+        root_dir,
+        base_dir,
+        target,
+        kind,
+        modules,
+    );
     try cache.put(arena, cache_key, resolved);
     return resolved;
+}
+
+/// No build file, or one that is too large, names no module.
+fn load_module_roots(io: Io, arena: Allocator, root_dir: Io.Dir) Allocator.Error!ModuleRoots {
+    const source = root_dir.readFileAlloc(
+        io,
+        ModuleRoots.BUILD_FILE,
+        arena,
+        .limited(ModuleRoots.BUILD_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    return .parse(arena, source);
 }
 
 fn resolve_import_uncached(
@@ -973,13 +999,19 @@ fn resolve_import_uncached(
     base_dir: []const u8,
     target: []const u8,
     kind: universal.ImportKind,
+    modules: *?ModuleRoots,
 ) Allocator.Error![]const u8 {
     switch (kind) {
         .zig_import => {
             if (!std.mem.endsWith(u8, target, ".zig") and
                 std.mem.findScalar(u8, target, '/') == null)
             {
-                return ""; // module/stdlib import like "std", "builtin"
+                for ([_][]const u8{ "std", "builtin", "root" }) |name| {
+                    if (std.mem.eql(u8, target, name)) return "";
+                }
+                if (modules.* == null) modules.* = try load_module_roots(io, arena, root_dir);
+                const root = modules.*.?.root_of(target);
+                return if (root.len > 0 and is_regular_file(io, root_dir, root)) root else "";
             }
             const cand = try join_confined_rel(arena, base_dir, target) orelse return "";
             if (is_regular_file(io, root_dir, cand)) return cand;

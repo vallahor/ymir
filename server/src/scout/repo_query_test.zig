@@ -3420,6 +3420,58 @@ test "repo_query: calls receiver/leaf prefilter, non-code txt skip, array not_pr
     try std.testing.expectEqualStrings("titan.spacer", arr_rows[0].object.get("callee").?.string);
 }
 
+test "repo_query: calls resolved_path is a file, filters by folder and is not a default column" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "build.zig",
+        \\pub fn build(b: *std.Build) void {
+        \\    const ymui = b.createModule(.{ .root_source_file = b.path("ui/ymui/root.zig") });
+        \\    app.addImport("ymui", ymui);
+        \\}
+        \\
+    );
+    try TestFixture.write_file(fx.tmp.dir, "ui/app/root.zig", "pub fn start() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "ui/app/view.zig",
+        \\const ymui = @import("ymui");
+        \\const app = @import("root.zig");
+        \\pub fn show() void {
+        \\    ymui.draw();
+        \\    app.start();
+        \\}
+        \\
+    );
+    const by_folder = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"ui/app\"," ++
+            "\"where\":{\"resolved_path\":{\"prefix\":\"ui/ymui/\"}}}",
+        true,
+    );
+    try std.testing.expect(!by_folder.failed);
+    try std.testing.expect(std.mem.find(u8, by_folder.text, "ymui.draw") != null);
+    try std.testing.expect(std.mem.find(u8, by_folder.text, "app.start") == null);
+    try std.testing.expect(std.mem.find(u8, by_folder.text, "resolved_path") == null);
+
+    const grouped = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"calls\",\"path\":\"ui/app\",\"group\":\"resolved_path\"," ++
+            "\"agg\":{\"n\":\"count\"},\"order\":\"resolved_path\"}",
+        true,
+    );
+    try std.testing.expect(!grouped.failed);
+    const json = try std.json.parseFromSliceLeaky(JsonValue, arena, grouped.details_json, .{});
+    const rows = json.object.get("rows").?.array.items;
+    try std.testing.expectEqual(2, rows.len);
+    const app_path = rows[0].object.get("resolved_path").?.string;
+    try std.testing.expectEqualStrings("ui/app/root.zig", app_path);
+    const module_path = rows[1].object.get("resolved_path").?.string;
+    try std.testing.expectEqualStrings("ui/ymui/root.zig", module_path);
+}
+
 test "repo_query: structured explicit limit keeps all page_rows under tight inline_bytes" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
