@@ -4526,6 +4526,8 @@ fn scan_entity(
     };
     var scratch_row: Row = .empty;
     var modules: LazyModules = .{ .tree = scout.access_tree() };
+    // The file bytes that this scan reads itself, bounded as the walk that reads the files is.
+    var read_left: u32 = scout.effective_bounds().source_bytes_max;
 
     for (sources, 0..) |listed, idx| {
         if (idx < start_file_index) continue;
@@ -4749,17 +4751,21 @@ fn scan_entity(
                     }
                 }
                 // The pre-scan has no rows of this file (no grammar, its parse bound, a stop),
-                // and the walk did not read it: read it here, or its rows are lost.
-                const read = try scout.access_tree().read(
+                // and the walk did not read it: read it here, or its rows are lost. A file with no
+                // room left in the bound is unread, and the result says so.
+                const file_limit = scout.effective_bounds().file_limit(src.alone);
+                const read = try scout.access_tree().read_text(
                     arena,
                     src.path,
-                    scout.effective_bounds().file_limit(src.alone),
+                    @min(file_limit, read_left),
                 );
+                const read_len: u32 = if (read.binary)
+                    tree_module.BINARY_PROBE_BYTES
+                else
+                    @intCast(read.data.len);
+                read_left -|= read_len;
                 src.source_limit = read.too_big;
-                const probe = read.data[0..@min(read.data.len, 4096)];
-                if (!read.too_big and !read.missing and
-                    std.mem.findScalar(u8, probe, 0) == null)
-                {
+                if (read.data.len > 0) {
                     src.data = read.data;
                     src.stamp = read.stamp;
                     src.measured = true;

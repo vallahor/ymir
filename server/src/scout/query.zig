@@ -49,7 +49,7 @@ const UNSEARCHED_MAX: u32 = 8;
 const HEAD_LINES_MAX: u32 = 160;
 const EXCERPT_BYTES_MAX: u32 = 480;
 /// A file with a zero byte in its first bytes is binary: listed, never searched.
-const BINARY_PROBE_BYTES: u32 = 8000;
+const BINARY_PROBE_BYTES = tree_module.BINARY_PROBE_BYTES;
 /// The rendered bytes of one packet at most.
 pub const PACKET_BYTES_MAX: u32 = 24 * 1024;
 /// Default per-file syntax parse cap for unscaled directory scans (scales via `ContextBudget`).

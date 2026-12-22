@@ -3788,6 +3788,39 @@ test "repo_query: a batch reads files up to the limit of the scoped budget" {
     }
 }
 
+test "repo_query: a warm batch reads files without rows only up to the byte bound of the scan" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const module = "defmodule A do\n  def run do\n    go()\n  end\nend\n";
+    try TestFixture.write_file(fx.tmp.dir, "lib/a.ex", module);
+    try TestFixture.write_file(fx.tmp.dir, "lib/b.ex", module);
+    try TestFixture.write_file(fx.tmp.dir, "lib/c.go", "package c\n\nfunc Run() {}\n");
+    const query = "\"from\":\"symbols\",\"path\":\"lib\"";
+    const batch = "{\"queries\":[{" ++ query ++ ",\"select\":[\"name\"]},{" ++ query ++
+        ",\"select\":[\"path\"]},{" ++ query ++ ",\"select\":[\"line\"]}]}";
+    const warm = try run_repo_query(&fx.scout, arena, batch, true);
+    try std.testing.expect(!warm.failed);
+    try std.testing.expect(std.mem.find(u8, warm.details_json, "\"files_unread\"") == null);
+
+    // The stamps of the first batch let the next one start with no file read. The bound has room
+    // for one of the two files that the pre-scan has no rows of; the result names the other one.
+    fx.scout.bounds.source_bytes_max = module.len + module.len / 2;
+    const bounded = try run_repo_query(&fx.scout, arena, batch, true);
+    errdefer std.debug.print("{s}\n", .{bounded.details_json});
+    try std.testing.expect(!bounded.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, bounded.details_json, .{});
+    const results = parsed.object.get("queries").?.array.items;
+    try std.testing.expectEqual(3, results.len);
+    for (results) |result| {
+        try std.testing.expectEqual(3, result.object.get("rows").?.array.items.len);
+        const unread = result.object.get("files_unread") orelse return error.UnreadNotReported;
+        try std.testing.expectEqual(1, unread.integer);
+    }
+}
+
 test "repo_query: an exported TypeScript constant is pub" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

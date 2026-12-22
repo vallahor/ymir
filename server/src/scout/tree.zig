@@ -39,6 +39,13 @@ pub const FileStamp = struct {
     }
 };
 
+/// Bytes at the start of a file that decide if it is binary: one of them is NUL.
+pub const BINARY_PROBE_BYTES: u32 = 8000;
+
+fn is_binary(data: []const u8) bool {
+    return std.mem.findScalar(u8, data[0..@min(data.len, BINARY_PROBE_BYTES)], 0) != null;
+}
+
 pub const Read = struct {
     data: []const u8 = "",
     stamp: ?FileStamp = null,
@@ -48,6 +55,8 @@ pub const Read = struct {
     missing: bool = false,
     /// The path did not open as a regular file. This is not a missing ignore file.
     refused: bool = false,
+    /// `read_text` found a binary file; data is empty.
+    binary: bool = false,
 };
 /// An empty reason admits a canonical path. A denial is not a grant to reveal the path.
 pub const ReadScope = struct {
@@ -133,6 +142,19 @@ pub const Tree = struct {
         bytes_max: u32,
     ) Allocator.Error!Read {
         return tree.vtable.read(tree.context, arena, path, bytes_max);
+    }
+
+    /// As `read`, but a binary file gives `binary` and no data. On disk only its first
+    /// `BINARY_PROBE_BYTES` are read, and `arena` holds none of them.
+    pub fn read_text(
+        tree: Tree,
+        arena: Allocator,
+        path: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!Read {
+        if (tree.as_disk()) |disk| return disk.read_file(arena, path, bytes_max, .text);
+        const got = try tree.read(arena, path, bytes_max);
+        return if (is_binary(got.data)) .{ .binary = true, .stamp = got.stamp } else got;
     }
 };
 
@@ -250,6 +272,16 @@ pub const DiskTree = struct {
         bytes_max: u32,
     ) Allocator.Error!Read {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
+        return disk.read_file(arena, path, bytes_max, .any);
+    }
+
+    fn read_file(
+        disk: *const DiskTree,
+        arena: Allocator,
+        path: []const u8,
+        bytes_max: u32,
+        content: enum { any, text },
+    ) Allocator.Error!Read {
         const location = disk.locate(path) orelse return .{ .missing = true, .refused = true };
         const file = confine.open_regular_path(
             disk.io,
@@ -265,11 +297,17 @@ pub const DiskTree = struct {
             const stamp = FileStamp.from_stat(st);
             if (st.size == 0) return .{ .data = "", .stamp = stamp };
             const exact_len: usize = @intCast(st.size);
-            const buf = try arena.alloc(u8, exact_len);
             var reader = file.reader(disk.io, &.{});
-            const got = reader.interface.readSliceShort(buf) catch |e| switch (e) {
-                else => return .{ .missing = true, .refused = true },
-            };
+            var probe: [BINARY_PROBE_BYTES]u8 = undefined;
+            const probe_len = if (content == .text) @min(exact_len, probe.len) else 0;
+            const probed = reader.interface.readSliceShort(probe[0..probe_len]) catch
+                return .{ .missing = true, .refused = true };
+            if (is_binary(probe[0..probed])) return .{ .binary = true, .stamp = stamp };
+            const buf = try arena.alloc(u8, exact_len);
+            @memcpy(buf[0..probed], probe[0..probed]);
+            const rest = reader.interface.readSliceShort(buf[probed..]) catch
+                return .{ .missing = true, .refused = true };
+            const got = probed + rest;
             // Check whether the file grew past `bytes_max` while being read.
             if (got == exact_len and exact_len == bytes_max) {
                 var extra: [1]u8 = undefined;
@@ -288,9 +326,32 @@ pub const DiskTree = struct {
             else => return .{ .missing = true, .refused = true },
         };
         if (data.len > bytes_max) return .{ .too_big = true };
+        if (content == .text and is_binary(data)) return .{ .binary = true };
         return .{ .data = data };
     }
 };
+
+test "scout tree: a text read of a binary file allocates nothing" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [BINARY_PROBE_BYTES + 100]u8 = @splat('a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = &bytes });
+    bytes[BINARY_PROBE_BYTES - 1] = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.bin", .data = &bytes });
+    var disk: DiskTree = .{ .io = io, .root = tmp.dir };
+    const tree = disk.tree();
+    const binary = try tree.read_text(testing.failing_allocator, "a.bin", bytes.len);
+    try testing.expect(binary.binary);
+    try testing.expectEqual(0, binary.data.len);
+    const cut = try tree.read_text(testing.failing_allocator, "a.txt", bytes.len - 1);
+    try testing.expect(cut.too_big);
+    const text = try tree.read_text(testing.allocator, "a.txt", bytes.len);
+    defer testing.allocator.free(text.data);
+    bytes[BINARY_PROBE_BYTES - 1] = 'a';
+    try testing.expectEqualStrings(&bytes, text.data);
+}
 
 test "scout tree: disk listing examines and allocates only within the entry bound" {
     const testing = std.testing;
