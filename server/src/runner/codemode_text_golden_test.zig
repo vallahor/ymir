@@ -498,9 +498,11 @@ test "codemode check: a file over the formatter's input limit is not formatted, 
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\".ymir/checks.json\":\"{checks:[{id:'fixture',include:['*.fixture']," ++
+    const files_json =
+        "{\".ymir/checks.json\":\"{checks:[{id:'fixture',include:['*.fixture']," ++
         "run:['true'],format:['sed','s/^ *//'],format_on:true,format_stdin:true}]}\"," ++
-        "\"a.fixture\":\"first\\n\"}", .{});
+        "\"a.fixture\":\"first\\n\"}";
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena, files_json, .{});
     const got = try run_case(arena, fixture.object,
         \\write{path="a.fixture",content=("  long line\n"):rep(2000)}
         \\local c = check{"a.fixture"}
