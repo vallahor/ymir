@@ -1793,10 +1793,14 @@ fn run_batch_parallel(
         outcomes: []QueryOutcome,
         arenas: *[BATCH_QUERIES_MAX]std.heap.ArenaAllocator,
         opts: RunOptions,
+        /// The caller's budget, which holds the scan limits: it is local to a thread.
+        budget_inputs: context_budget.BudgetInputs,
         oom: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This(), idx: usize) void {
             if (ctx.oom.load(.acquire)) return;
+            const guard = context_budget.WindowGuard.enter_with_budget(ctx.budget_inputs);
+            defer guard.exit();
             var empty_refs: std.hash_map.String([]Row) = .empty;
             var outcome = execute_single(
                 ctx.scout,
@@ -1823,6 +1827,7 @@ fn run_batch_parallel(
         .outcomes = outcomes,
         .arenas = query_arenas,
         .opts = opts,
+        .budget_inputs = context_budget.active_inputs(),
     };
     var qgroup: std.Io.Group = .init;
     defer qgroup.cancel(scout.io);
@@ -4522,8 +4527,9 @@ fn scan_entity(
     var scratch_row: Row = .empty;
     var modules: LazyModules = .{ .tree = scout.access_tree() };
 
-    for (sources, 0..) |src, idx| {
+    for (sources, 0..) |listed, idx| {
         if (idx < start_file_index) continue;
+        var src = listed;
         if (src.kind != .file and !view.wide) continue;
         if (gate.stream_distinct) |sd| {
             sd.current_file_counted = false;
@@ -4742,7 +4748,25 @@ fn scan_entity(
                         continue;
                     }
                 }
+                // The pre-scan has no rows of this file (no grammar, its parse bound, a stop),
+                // and the walk did not read it: read it here, or its rows are lost.
+                const read = try scout.access_tree().read(
+                    arena,
+                    src.path,
+                    scout.effective_bounds().file_limit(src.alone),
+                );
+                src.source_limit = read.too_big;
+                const probe = read.data[0..@min(read.data.len, 4096)];
+                if (!read.too_big and !read.missing and
+                    std.mem.findScalar(u8, probe, 0) == null)
+                {
+                    src.data = read.data;
+                    src.stamp = read.stamp;
+                    src.measured = true;
+                }
             }
+        }
+        if (src.data.len == 0) {
             if (src.source_limit and entity != .files) {
                 try unread.append(arena, src.path);
             }
@@ -7988,6 +8012,15 @@ fn default_columns(entity: RepoEntity) []const []const u8 {
 
 pub const split_callee_parts = universal.split_callee_parts;
 
+/// True for `name.test.EXT` and `name.spec.EXT` with an extension of the JS and TS family.
+fn is_js_test_name(base: []const u8) bool {
+    const ext = std.fs.path.extension(base);
+    const Extension = enum { @".ts", @".tsx", @".mts", @".cts", @".js", @".jsx", @".mjs", @".cjs" };
+    if (std.meta.stringToEnum(Extension, ext) == null) return false;
+    const stem = base[0 .. base.len - ext.len];
+    return std.mem.endsWith(u8, stem, ".test") or std.mem.endsWith(u8, stem, ".spec");
+}
+
 pub fn is_test_path(path: []const u8) bool {
     const base = file_basename(path);
     if (std.mem.endsWith(u8, base, "_test.zig") or
@@ -7996,10 +8029,7 @@ pub fn is_test_path(path: []const u8) bool {
         std.mem.endsWith(u8, base, "_test.py") or
         std.mem.endsWith(u8, base, "_test.ts") or
         std.mem.endsWith(u8, base, "_test.js") or
-        std.mem.endsWith(u8, base, ".test.ts") or
-        std.mem.endsWith(u8, base, ".test.js") or
-        std.mem.endsWith(u8, base, ".spec.ts") or
-        std.mem.endsWith(u8, base, ".spec.js") or
+        is_js_test_name(base) or
         std.mem.endsWith(u8, base, "_bench.zig") or
         std.mem.eql(u8, base, "testing.zig") or
         std.mem.startsWith(u8, base, "test_"))
@@ -10051,7 +10081,9 @@ fn try_fff_prefilter_sources(
         if (tree.kind(cand.rel_path) != .file) continue;
         if (sources.items.len >= bounds.entries_max) return .fallback;
         const read = try tree.read(arena, cand.rel_path, bounds.file_bytes_max);
-        if (read.missing or read.refused or read.too_big) continue;
+        // The native walk reports a file over the limit; a skip here would lose it silently.
+        if (read.too_big) return .fallback;
+        if (read.missing or read.refused) continue;
         // Never silently truncate prefiltered sources with `partial = false`; fall back to the
         // paginated native walk when `source_bytes_max` would be exceeded.
         if (total_bytes + read.data.len > bounds.source_bytes_max) return .fallback;
@@ -10481,6 +10513,15 @@ fn fff_hit_to_row(
         },
     }
     return r;
+}
+
+test "repo query: a test file of the JS and TS family is a test path" {
+    for ([_][]const u8{ "web/a.test.ts", "web/a.browser.test.tsx", "web/a.spec.mjs" }) |path| {
+        try std.testing.expect(is_test_path(path));
+    }
+    for ([_][]const u8{ "web/a.tsx", "web/latest.ts", "web/a.test.css" }) |path| {
+        try std.testing.expect(!is_test_path(path));
+    }
 }
 
 test "repo query: pub follows the visibility rule of the language" {

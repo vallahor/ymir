@@ -44,8 +44,8 @@ pub const DETAILS_MAX_MIB: u32 = 64;
 pub const AGG_SCAN_CAP: u32 = 50_000;
 /// Maximum `exclude` glob patterns in one request.
 pub const EXCLUDE_MAX: usize = 32;
-/// Maximum matches extracted from a single line when `extract=true`.
-const LINE_MATCHES_MAX: usize = 1024;
+/// The matches of one run of the regex engine; a text with more takes more runs.
+const REGEX_PASS_MATCHES: usize = 512;
 /// Default max rows in `.content` / `.count` modes when `max` is omitted.
 pub const DEFAULT_MAX_CONTENT: u32 = 100;
 /// Default max rows in `.files` mode when `max` is omitted.
@@ -204,6 +204,8 @@ pub const GrepError = Allocator.Error || error{
     SkippedFile,
     /// The pattern needs too much work even on the smallest part of a long run of text.
     RegexTooLarge,
+    /// The pattern is over a limit of the regex engine, so it cannot be compiled.
+    PatternTooLarge,
 };
 
 /// Typed request for unified `grep{}` (content search, file finding and listing).
@@ -305,8 +307,12 @@ const SkipLog = struct {
     gpa: Allocator,
     mutex: Io.Mutex = .init,
     files: std.hash_map.String(SkipReason) = .empty,
+    /// The files with a text that needs more regex work than a run may do: their matches are not
+    /// known, so the call fails and names them.
+    over_limit: std.hash_map.String(void) = .empty,
 
     fn deinit(log: *SkipLog) void {
+        log.over_limit.deinit(log.gpa);
         log.files.deinit(log.gpa);
     }
 
@@ -315,6 +321,24 @@ const SkipLog = struct {
         log.mutex.lockUncancelable(io);
         defer log.mutex.unlock(io);
         try log.files.put(log.gpa, path, reason);
+    }
+
+    fn add_over_limit(log: *SkipLog, io: Io, path: []const u8) Allocator.Error!void {
+        log.mutex.lockUncancelable(io);
+        defer log.mutex.unlock(io);
+        try log.over_limit.put(log.gpa, path, {});
+    }
+
+    /// The first path in `over_limit`, with the count of the others; null when it is empty.
+    fn over_limit_text(log: *const SkipLog, arena: Allocator) Allocator.Error!?[]const u8 {
+        var paths = log.over_limit.keyIterator();
+        var first = (paths.next() orelse return null).*;
+        while (paths.next()) |path| {
+            if (path_less({}, path.*, first)) first = path.*;
+        }
+        const others = log.over_limit.count() - 1;
+        if (others == 0) return first;
+        return try arena.print("{s} and {d} more files", .{ first, others });
     }
 
     fn counts(log: *const SkipLog) SkipCounts {
@@ -1024,6 +1048,11 @@ pub fn format_error(
                 "Next step: use a shorter pattern, or patterns={{...}} for the alternatives.",
             .{last_error_detail.take(err, target_path) orelse target_path},
         ),
+        error.PatternTooLarge => arena.print(
+            "Error: the pattern is over a regex limit ({d} bytes, {d} groups).\n" ++
+                "Next step: split the alternatives over pattern={{...}}, or use fewer groups.",
+            .{ regex.PATTERN_MAX, regex.GROUPS_MAX },
+        ),
         error.OutOfMemory => error.OutOfMemory,
     };
 }
@@ -1335,6 +1364,10 @@ pub fn execute(
             u8,
             &.{ "note: invalid regex, searched literally\n", result.text },
         );
+    }
+    if (try skips.over_limit_text(arena)) |files| {
+        last_error_detail.set(error.RegexTooLarge, "", files);
+        return error.RegexTooLarge;
     }
     const skipped = skips.counts();
     if (skipped.total() > 0 and !effective_req.binary) {
@@ -1719,7 +1752,7 @@ pub fn is_valid_regex(
     arena: Allocator,
     pattern: []const u8,
     ignore_case: bool,
-) Allocator.Error!bool {
+) (Allocator.Error || error{PatternTooLarge})!bool {
     var cache: regex.Cache = .init(arena);
     defer cache.deinit();
     var offsets: std.ArrayList(i64) = .empty;
@@ -1739,6 +1772,9 @@ pub fn is_valid_regex(
         .{ .hash_comments = false },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooLong, error.TooManyGroups, error.NestTooDeep, error.ProgramTooBig => {
+            return error.PatternTooLarge;
+        },
         else => return false,
     };
     return true;
@@ -1767,6 +1803,9 @@ fn validate_regex(
         .{ .hash_comments = false },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooLong, error.TooManyGroups, error.NestTooDeep, error.ProgramTooBig => {
+            return error.PatternTooLarge;
+        },
         else => {
             if (regex.pattern_mistake_hint(pattern)) |hint| {
                 last_error_detail.set(error.InvalidRegex, "", hint);
@@ -2417,13 +2456,19 @@ fn scan_content_shard_inner(
                 const line_text = lines[idx];
                 if ((idx & 255) == 0) try check_limits(ctx);
                 defer _ = match_arena_state.reset(.retain_capacity);
-                const hit_opt = try match_line_first(
+                const hit_opt = match_line_first(
                     match_arena_state.allocator(),
                     line_text,
                     matcher,
                     ignore_case,
                     &local_cache,
-                );
+                ) catch |err| switch (err) {
+                    error.RegexTooLarge => {
+                        try add_over_limit(ctx, cand.rel_path);
+                        break;
+                    },
+                    else => |rest| return rest,
+                };
                 const lm = hit_opt orelse continue;
                 file_hits_count +|= 1;
                 if (collected_hits >= max_rows) continue;
@@ -2807,7 +2852,7 @@ fn run_content_mode(
             if ((idx & 255) == 0) try check_limits(ctx);
             defer _ = match_arena_state.reset(.retain_capacity);
             var line_matches: std.ArrayList(LineMatch) = .empty;
-            try match_line_rich(
+            match_line_rich(
                 match_arena_state.allocator(),
                 line_text,
                 matcher,
@@ -2815,7 +2860,13 @@ fn run_content_mode(
                 regex_cache,
                 req.extract,
                 &line_matches,
-            );
+            ) catch |err| switch (err) {
+                error.RegexTooLarge => {
+                    try add_over_limit(ctx, cand.rel_path);
+                    break;
+                },
+                else => |rest| return rest,
+            };
             if (line_matches.items.len == 0) continue;
 
             const line_num: u32 = @intCast(idx + 1);
@@ -3012,13 +3063,19 @@ fn scan_count_shard_inner(
                 const line_text = lines[idx];
                 if ((idx & 255) == 0) try check_limits(ctx);
                 defer _ = match_arena_state.reset(.retain_capacity);
-                const col_opt = try match_line(
+                const col_opt = match_line(
                     match_arena_state.allocator(),
                     line_text,
                     matcher,
                     ignore_case,
                     &local_cache,
-                );
+                ) catch |err| switch (err) {
+                    error.RegexTooLarge => {
+                        try add_over_limit(ctx, cand.rel_path);
+                        break;
+                    },
+                    else => |rest| return rest,
+                };
                 if (col_opt != null) file_hits += 1;
             }
         }
@@ -3219,13 +3276,19 @@ fn run_count_mode(
                 const line_text = lines[idx];
                 if ((idx & 255) == 0) try check_limits(ctx);
                 defer _ = match_arena_state.reset(.retain_capacity);
-                const col_opt = try match_line(
+                const col_opt = match_line(
                     match_arena_state.allocator(),
                     line_text,
                     matcher,
                     ignore_case,
                     regex_cache,
-                );
+                ) catch |err| switch (err) {
+                    error.RegexTooLarge => {
+                        try add_over_limit(ctx, cand.rel_path);
+                        break;
+                    },
+                    else => |rest| return rest,
+                };
                 if (col_opt != null) file_hits += 1;
             }
         }
@@ -3326,6 +3389,11 @@ fn read_text(
     const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
     if (std.mem.findScalar(u8, probe, 0) != null) return skip_file(ctx, rel_path, .binary);
     return bytes;
+}
+
+/// Records that the matches of `path` are not known: a text in it needs too much regex work.
+fn add_over_limit(ctx: *const GrepContext, path: []const u8) Allocator.Error!void {
+    if (ctx.skips) |skips| try skips.add_over_limit(ctx.io, path);
 }
 
 fn skip_file(
@@ -4407,10 +4475,10 @@ fn match_line_rich(
     all_matches: bool,
     out: *std.ArrayList(LineMatch),
 ) GrepError!void {
-    const matches_max: usize = if (all_matches) LINE_MATCHES_MAX else 1;
+    const matches_max: usize = if (all_matches) line_text.len + 1 else 1;
     match_from(arena, line_text, 0, matcher, ignore_case, cache, matches_max, out) catch |err|
         switch (err) {
-            error.MatchLimit => return,
+            error.MatchLimit => return error.RegexTooLarge,
             else => |other| return other,
         };
 }
@@ -4488,31 +4556,17 @@ fn match_from(
     };
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
-    const groups = regex.exec_cached_options(
+    const groups = try exec_all(
         arena,
         line_text,
         pattern,
         if (ignore_case) "i" else "",
-        @intCast(from),
+        from,
         matches_max,
         &offsets,
-        false,
-        regex.INTS_MAX,
-        -1,
         cache,
         .{ .hash_comments = false },
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.PatternTooLong,
-        error.UnknownFlag,
-        error.Backreference,
-        error.TooManyGroups,
-        error.NestTooDeep,
-        error.ProgramTooBig,
-        error.BadRegex,
-        => return error.InvalidRegex,
-        else => return error.MatchLimit,
-    };
+    );
     if (groups == 0 or offsets.items.len < 2 * groups) return;
     const stride = 2 * groups;
     const match_count = offsets.items.len / stride;
@@ -4542,6 +4596,63 @@ fn match_from(
             .match = line_text[au..bu],
             .captures = caps,
         });
+    }
+}
+
+/// Adds the offsets of at most `matches_max` matches of `pattern` in `text` at or after `from`,
+/// and returns the number of groups. It runs the engine again after each pass of matches, so the
+/// limits of one engine call do not cut a text with many matches.
+fn exec_all(
+    arena: Allocator,
+    text: []const u8,
+    pattern: []const u8,
+    flags: []const u8,
+    from: usize,
+    matches_max: usize,
+    offsets: *std.ArrayList(i64),
+    cache: *regex.Cache,
+    options: regex.ExecOptions,
+) (GrepError || error{MatchLimit})!usize {
+    comptime assert(REGEX_PASS_MATCHES * 2 * (regex.GROUPS_MAX + 1) <= regex.INTS_MAX);
+    assert(offsets.items.len == 0);
+    var start: i64 = @intCast(from);
+    var last_end: i64 = -1;
+    var left = matches_max;
+    // Bounded: a full pass has new matches, and each one ends after the last one of the pass
+    // before.
+    while (true) {
+        const pass_max = @min(left, REGEX_PASS_MATCHES);
+        const before = offsets.items.len;
+        const groups = regex.exec_cached_options(
+            arena,
+            text,
+            pattern,
+            flags,
+            @intCast(start),
+            pass_max,
+            offsets,
+            false,
+            before + regex.INTS_MAX,
+            @intCast(last_end),
+            cache,
+            options,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PatternTooLong,
+            error.UnknownFlag,
+            error.Backreference,
+            error.TooManyGroups,
+            error.NestTooDeep,
+            error.ProgramTooBig,
+            error.BadRegex,
+            => return error.InvalidRegex,
+            else => return error.MatchLimit,
+        };
+        const found = @divExact(offsets.items.len - before, 2 * groups);
+        left -= found;
+        if (found < pass_max or left == 0) return groups;
+        last_end = offsets.items[offsets.items.len - 2 * groups + 1];
+        start = last_end;
     }
 }
 
@@ -4614,31 +4725,23 @@ fn run_multiline_mode(
         defer offsets.deinit(file_arena);
         var groups: usize = 1;
         if (req.regex) {
-            groups = regex.exec_cached_options(
+            groups = exec_all(
                 file_arena,
                 bytes,
                 pattern,
                 // `^` and `$` are the ends of a line, as in a grep line by line.
                 if (ignore_case) "im" else "m",
                 0,
-                @min(@as(usize, max_rows) + 1, regex.MATCHES_MAX),
+                @as(usize, max_rows) + 1,
                 &offsets,
-                false,
-                regex.INTS_MAX,
-                -1,
                 regex_cache,
                 .{ .hash_comments = false, .dotall = false },
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.PatternTooLong,
-                error.UnknownFlag,
-                error.Backreference,
-                error.TooManyGroups,
-                error.NestTooDeep,
-                error.ProgramTooBig,
-                error.BadRegex,
-                => return error.InvalidRegex,
-                else => continue,
+                error.MatchLimit => {
+                    try add_over_limit(ctx, cand.rel_path);
+                    continue;
+                },
+                else => |rest| return rest,
             };
         } else {
             var pos: usize = 0;
@@ -5993,12 +6096,12 @@ test "unified_grep: binary=true finds each match once across windows and in long
     });
     try testing.expectEqual(@as(u32, 1024), words.total);
     // More matches in one run than one pass of the line search returns.
-    const dense = try arena.alloc(u8, 1 + 3 * (2 * LINE_MATCHES_MAX + 1));
+    const dense = try arena.alloc(u8, 1 + 3 * (2 * REGEX_PASS_MATCHES + 1));
     dense[0] = 0;
     for (0..(dense.len - 1) / 3) |n| @memcpy(dense[1 + 3 * n ..][0..3], "ab.");
     try fixture.write("app.bin", dense);
     const found = try execute(arena, &ctx, .{ .pattern = "ab", .path = "app.bin", .binary = true });
-    try testing.expectEqual(@as(u32, 2 * LINE_MATCHES_MAX + 1), found.total);
+    try testing.expectEqual(@as(u32, 2 * REGEX_PASS_MATCHES + 1), found.total);
 }
 
 test "unified_grep: skip counts, errors and binary=true show no denied, hidden or secret file" {
@@ -6312,6 +6415,69 @@ test "unified_grep: implicit invalid regex falls back to literal; explicit regex
     try testing.expect(explicit.regex_explicit);
     try testing.expectError(error.InvalidRegex, execute(arena, &ctx, explicit));
 }
+test "unified_grep: a regex limit is an error, never a search with fewer rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const ctx = fixture.ctx();
+
+    // More matches than one run of the engine gives: in a file, and in one line.
+    const matches = 8000;
+    var lines: std.ArrayList(u8) = .empty;
+    for (0..matches) |_| try lines.appendSlice(arena, "abcd\n");
+    try fixture.write("many/lines.txt", lines.items);
+    std.mem.replaceScalar(u8, lines.items, '\n', ' ');
+    try fixture.write("many/one_line.txt", lines.items);
+    for ([_][]const u8{ "many/lines.txt", "many/one_line.txt" }) |path| {
+        for ([_]bool{ false, true }) |multiline| {
+            const found = try execute(arena, &ctx, .{
+                .pattern = "(a)(b)(c)(d)",
+                .path = path,
+                .extract = true,
+                .multiline = multiline,
+                .scan_max = 2 * matches,
+            });
+            try testing.expectEqual(@as(u32, matches), found.total);
+        }
+    }
+
+    // A long alternation over a long text needs too much work: the file is named.
+    var words: std.ArrayList(u8) = .empty;
+    try words.appendSlice(arena, "\\b(?<w>");
+    for (0..300) |number| {
+        if (number > 0) try words.append(arena, '|');
+        try words.appendSlice(arena, try arena.print("name{d}", .{number}));
+    }
+    try words.appendSlice(arena, ")\\b");
+    try fixture.write("wide/long.txt", try std.mem.concat(arena, u8, &.{ lines.items, "name7\n" }));
+    try fixture.write("wide/short.txt", "name8\n");
+    var request: GrepRequest = .{
+        .pattern = words.items,
+        .path = "wide",
+        .extract = true,
+        .multiline = true,
+    };
+    const failed = execute(arena, &ctx, request);
+    try testing.expectError(error.RegexTooLarge, failed);
+    try testing.expect(std.mem.find(
+        u8,
+        try format_error(arena, error.RegexTooLarge, "wide"),
+        "wide/long.txt",
+    ) != null);
+    request.path = "wide/short.txt";
+    try testing.expectEqual(@as(u32, 1), (try execute(arena, &ctx, request)).total);
+
+    // A pattern over the size limit is not searched as a literal text.
+    while (words.items.len <= regex.PATTERN_MAX) try words.appendSlice(arena, "|name8");
+    request.pattern = words.items;
+    request.multiline = null;
+    request.regex_explicit = false;
+    try testing.expectError(error.PatternTooLarge, execute(arena, &ctx, request));
+}
+
 test "unified_grep: a literal a|b that matches nothing searches its | alternatives" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

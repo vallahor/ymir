@@ -244,10 +244,13 @@ test "universal: imports across Zig, TS/JS, Python, Rust, Go, and C/C++ (tree-si
             \\export { bar } from "./bar";
             \\export * from "./baz";
             \\const fs = require("fs");
+            \\const zip = async () => (await import("jszip")).default;
             \\
         ;
         const rows = try universal.extract_imports_with_fallback(arena, "src/index.ts", src, null);
-        try std.testing.expectEqual(@as(usize, 4), rows.len);
+        try std.testing.expectEqual(@as(usize, 5), rows.len);
+        try std.testing.expectEqualStrings("jszip", rows[4].target);
+        try std.testing.expectEqualStrings("dynamic", @tagName(rows[4].kind));
         try std.testing.expectEqualStrings("./foo", rows[0].target);
         try std.testing.expectEqual(universal.ImportKind.import, rows[0].kind);
         try std.testing.expectEqualStrings("./bar", rows[1].target);
@@ -320,10 +323,13 @@ test "universal: fallback_extract_imports covers all supported languages and ski
             \\import { a } from "./a";
             \\export { b } from './b';
             \\const c = require("./c");
+            \\export const load = () => import('./d');
             \\
         ;
         const rows = try universal.fallback_extract_imports(arena, "a.ts", src);
-        try std.testing.expectEqual(@as(usize, 3), rows.len);
+        try std.testing.expectEqual(@as(usize, 4), rows.len);
+        try std.testing.expectEqualStrings("./d", rows[3].target);
+        try std.testing.expectEqualStrings("dynamic", @tagName(rows[3].kind));
         try std.testing.expectEqualStrings("./a", rows[0].target);
         try std.testing.expectEqual(universal.ImportKind.import, rows[0].kind);
         try std.testing.expectEqualStrings("./b", rows[1].target);

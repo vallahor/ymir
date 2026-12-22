@@ -7279,28 +7279,14 @@ const Link = struct {
     ev: *Eval,
     runner: *Runner,
 
-    const VTABLE: file_helpers.Files.VTable = .{ .read = read, .find = find, .write = write };
-
-    const REPLACE_VTABLE: file_helpers.Files.VTable = .{
-        .read = read_replacement,
-        .find = find,
-        .write = write_replacement,
-        .claim = claim,
-    };
-
     const UNIFIED_VTABLE: file_helpers.Files.VTable = .{
         .read = read,
-        .find = find,
-        .list_folder = list_folder,
+        .list = list,
         .write = write,
         .claim = claim,
         .auto_claim = claim,
         .resolve_qid = resolve_qid,
     };
-
-    fn files(link: *Link, replace: bool) file_helpers.Files {
-        return .{ .context = link, .vtable = if (replace) &REPLACE_VTABLE else &VTABLE };
-    }
 
     fn unified_files(link: *Link) file_helpers.Files {
         return .{ .context = link, .vtable = &UNIFIED_VTABLE };
@@ -7363,40 +7349,6 @@ const Link = struct {
         return .{ .content = details.content };
     }
 
-    // reference: src/cm_lib/data.odin:169
-    fn read_replacement(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
-        const link: *Link = @ptrCast(@alignCast(context));
-        var data: std.ArrayList(u8) = .empty;
-        // The declared file size and page cap bound the loop; each non-final page adds bytes.
-        var pages: u32 = 0;
-        while (data.items.len <= file_helpers.READ_WHOLE_MAX and
-            pages < WHOLE_READ_PAGES_MAX) : (pages += 1)
-        {
-            const args = try std.json.Stringify.valueAlloc(arena, .{
-                .byte = data.items.len,
-                .path = path,
-                .whole = true,
-            }, .{});
-            const result = try nested_call(link.ev, link.runner, .{ .builtin = .read }, args, false, link.effect_of(.read), .ok);
-            if (result.failed) {
-                if (std.mem.find(u8, result.text, "is a binary file") != null) return .{
-                    .binary = true,
-                };
-                return .{ .err = result.text };
-            }
-            const header, const chunk = std.mem.cutScalar(u8, result.text, '\n') orelse break;
-            const size = std.fmt.parseInt(usize, header, 10) catch break;
-            if (size > file_helpers.READ_WHOLE_MAX) return .{
-                .err = try file_helpers.over_whole(arena, path, size),
-            };
-            if (chunk.len > size -| data.items.len) break;
-            try data.appendSlice(arena, chunk);
-            if (data.items.len == size) return .{ .content = data.items };
-            if (chunk.len == 0) break;
-        }
-        return .{ .err = try arena.print("{s}: incomplete whole read", .{path}) };
-    }
-
     fn claim(context: *anyopaque, arena: Allocator, paths: []const []const u8) LuaFailure![]const u8 {
         const link: *Link = @ptrCast(@alignCast(context));
         // An absent scheduler cannot hold a path. The write still goes through its gate.
@@ -7406,33 +7358,6 @@ const Link = struct {
         if (result.failed) return if (result.text.len > 0) result.text else "claim failed";
         const why = (try claim_failure(arena, result)) orelse return "";
         return if (why.len > 0) why else "claim did not grant the paths";
-    }
-
-    fn write_replacement(
-        context: *anyopaque,
-        arena: Allocator,
-        path: []const u8,
-        content: []const u8,
-    ) LuaFailure![]const u8 {
-        const link: *Link = @ptrCast(@alignCast(context));
-        const previous_internal = link.runner.internal_write;
-        link.runner.internal_write = true;
-        defer link.runner.internal_write = previous_internal;
-        const args = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .content = content, .path = path },
-            .{},
-        );
-        const result = try nested_call(
-            link.ev,
-            link.runner,
-            .{ .builtin = .write },
-            args,
-            false,
-            link.effect_of(.write),
-            .ok,
-        );
-        return if (result.failed) result.text else "";
     }
 
     /// Consume the page details, not the internal read text with its continuation header.
@@ -7488,56 +7413,23 @@ const Link = struct {
         };
     }
 
-    fn find(
+    /// The scan of grep{path=folders, glob=globs}: the same walk, ignore rules and read gate. A
+    /// pattern of the find tool is an override of the ignore rules, so it cannot select files here.
+    fn list(
         context: *anyopaque,
         arena: Allocator,
-        pattern: []const u8,
-        limit: u32,
-    ) LuaFailure!file_helpers.Found {
-        const link: *Link = @ptrCast(@alignCast(context));
-        const args = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .limit = limit, .pattern = pattern },
-            .{},
-        );
-        const result = try nested_call(
-            link.ev,
-            link.runner,
-            .{ .builtin = .find },
-            args,
-            true,
-            link.effect_of(.find),
-            .ok,
-        );
-        if (result.failed) return .{ .err = result.text };
-        const Details = struct { paths: []const []const u8 = &.{}, truncated: bool = false };
-        const details =
-            std.json.parseFromSliceLeaky(
-                Details,
-                arena,
-                result.details_json,
-                .{ .ignore_unknown_fields = true },
-            ) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .err = "find gave no file list" },
-            };
-        return .{ .paths = details.paths, .truncated = details.truncated };
-    }
-
-    /// The scan of grep{path=folder}: the same walk, ignore rules and read gate. A find pattern
-    /// is an override of the ignore rules, so it cannot stand for a folder.
-    fn list_folder(
-        context: *anyopaque,
-        arena: Allocator,
-        folder: []const u8,
+        folders: []const []const u8,
+        globs: []const u8,
         limit: u32,
     ) LuaFailure!file_helpers.Found {
         const link: *Link = @ptrCast(@alignCast(context));
         const runner = link.runner;
         const io = runner.options.io orelse return .{ .err = "no workspace to list" };
         if (runner.options.root.len == 0) return .{ .err = "no workspace to list" };
-        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = folder }, .{});
-        if (try gate_check(link.ev, "find", args)) |why| return .{ .err = why };
+        for (folders) |folder| {
+            const args = try std.json.Stringify.valueAlloc(arena, .{ .path = folder }, .{});
+            if (try gate_check(link.ev, "find", args)) |why| return .{ .err = why };
+        }
         var read_filter: capability.ReadFilter = undefined;
         const ctx: unified_grep.GrepContext = .{
             .io = io,
@@ -7549,15 +7441,17 @@ const Link = struct {
             .allows_read = try grep_read_gate(runner, arena, &read_filter),
         };
         const found = unified_grep.execute(arena, &ctx, .{
-            .path = folder,
+            .paths = folders,
+            .glob = if (globs.len > 0) globs else null,
             .scan_max = limit,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |rest| {
                 // The script's deadline passed in the scan: the run stops as at any point.
                 if (rest == error.Timeout) try eval.check_stop(link.ev, 0);
+                const scope = try std.mem.join(arena, ", ", folders);
                 return .{
-                    .err = try unified_grep.format_error_with_context(arena, &ctx, rest, folder),
+                    .err = try unified_grep.format_error_with_context(arena, &ctx, rest, scope),
                 };
             },
         };
@@ -16626,7 +16520,14 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
     const pat = if (pattern_val.kind == .string) value.as_str(&ev.o, pattern_val) else "";
     var implicit_fallback = false;
     if (!saw_regex and !saw_literal and pat.len > 0) {
-        if (!try unified_grep.is_valid_regex(ev.arena, pat, false)) {
+        const valid = unified_grep.is_valid_regex(ev.arena, pat, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PatternTooLarge => return eval.throw_at_caller(
+                ev,
+                try unified_grep.format_error(ev.arena, err, ""),
+            ),
+        };
+        if (!valid) {
             implicit_fallback = true;
         }
     }

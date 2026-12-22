@@ -21,6 +21,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
+const json = @import("../lua/json.zig");
 const lib = @import("../lua/lib.zig");
 const meta = @import("../lua/meta.zig");
 const table_meta = @import("../lua/table_meta.zig");
@@ -2206,8 +2207,15 @@ fn lib_uniq(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     while (i <= l.n) : (i += 1) {
         try eval.tick(ev, 0);
         const item = try table_meta.tget(ev, l.t, i);
-        const key = try select(ev, selector, item, i);
-        if (key.kind == .nil or is_nan(key)) continue;
+        const selected = try select(ev, selector, item, i);
+        if (selected.kind == .nil or is_nan(selected)) continue;
+        // Two rows with the same content are equal, also when they are not the same table. The NUL
+        // keeps the text of a row apart from a string item.
+        const content = if (selected.kind == .table) try json.content_text(ev, selected) else null;
+        const key = if (content) |text|
+            try value.str_copy(&ev.o, ev.arena, try ev.arena.print("\x00{s}", .{text}))
+        else
+            selected;
         if (value.raw_get(&ev.o, seen, key).kind != .nil) continue;
         try value.raw_set(&ev.o, ev.arena, seen, key, value.TRUE);
         try push(ev, &out, name, item);
@@ -5283,6 +5291,18 @@ test "data helpers: group_by with no key groups each item by its own value" {
             "0 0\n" ++
             "false [string \"codemode\"]:8: group_by: the group key of item 1 is a table; " ++
             "use a string or a number\n",
+    );
+}
+
+test "data helpers: distinct with no key compares the content of the rows" {
+    try expect_output(
+        \\local rows = {{a = 1, b = {2}}, {b = {2}, a = 1}, {a = 1, b = {3}}, '{"a":1}', {a = 1}}
+        \\print(#distinct(rows), #uniq(rows))
+        \\print(#distinct({{f = print}, {f = print}}))
+    ,
+        \\4 4
+        \\2
+        \\
     );
 }
 

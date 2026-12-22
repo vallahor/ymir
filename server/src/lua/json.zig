@@ -233,6 +233,16 @@ pub fn encode_with_limits(ev: *Eval, args: []const Value, limits: EncodeLimits) 
     return ev.json_buf.items;
 }
 
+/// The JSON text of `v`, equal for values with equal content, in `ev.json_buf` until the next call.
+/// Null when `v` has no JSON text (it holds a function, or it is over a limit).
+pub fn content_text(ev: *Eval, v: Value) Error!?[]const u8 {
+    try eval.force_values_lazy(ev, &.{v});
+    var w: Walk = .{ .null_table = ev.json_null, .text_max = text_max(ev), .limits = .{} };
+    if (v.kind != .table or extract(&ev.o, &w, v, 0) != null or w.late != null) return null;
+    ev.json_buf.clearRetainingCapacity();
+    return if (try write(ev, v)) ev.json_buf.items else null;
+}
+
 /// Writes v (checked by extract) to `ev.json_buf`; false past the JSON value limit. Recursion is
 /// bounded by DEPTH_MAX, as extract checked.
 fn write(ev: *Eval, v: Value) Error!bool {

@@ -332,6 +332,12 @@ pub fn active_window() u64 {
     return thread_inputs.context_window;
 }
 
+/// The scoped inputs, to enter again (`WindowGuard.enter_with_budget`) on a worker thread: a
+/// task of `std.Io.Group` does not see the budget of the thread that started it.
+pub fn active_inputs() BudgetInputs {
+    return thread_inputs;
+}
+
 /// Returns the thread-local budget policy (`.tier` when none is scoped).
 pub fn active_policy() BudgetPolicy {
     return thread_inputs.policy;
