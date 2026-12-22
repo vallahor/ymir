@@ -551,7 +551,20 @@ runtime refused. About 10 were errors of the model.
 | A folder `edit` stops at an image | 6 | runtime |
 | A failed `check{}` stops the script, but the text says "no throw" | 5 | text and runtime differ |
 | Others: `stat` has no `found`, regex limits, mixed `agg` groups, look-around with `context=` | 12 | runtime |
-| Syntax, an operator that does not exist, a wrong `expect=` | 10 | model |
+| `x:method and ...` without a call | 3 | model |
+| A guessed `expect=` count | 2 | model, after its guard was removed |
+| `python3 -c` in `run{}` | 2 | model |
+| An operator that does not exist, a raw string not closed, a guessed path | 3 | model |
+
+**Guards that say what the model must not do.** They are for the errors of the model, not for our
+defects. A history check of `server/src/prompts/codemode.zig` found that most guards were moved or
+made shorter, not lost. One lost guard has the same error in this evidence: "omit expect unless
+guarding an exact known count (never guess)" was removed in `61e25799d` (2026-12-19), and two runs
+then guessed `expect=13` and `expect=16` where 18 was correct.
+- Before you remove a guard, find the failure that it prevents and run a task that causes it.
+- Add a guard only for an error that was seen. Put it beside the call that it limits, with the
+  correct form.
+- If the wrong form has only one meaning, accept it in the runtime and write no guard.
 
 Rules for the next runs:
 1. **Read each failure of the complete tasks before a new round of wording.** Group them by message.
