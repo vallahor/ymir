@@ -168,6 +168,7 @@ pub const host = struct {
 
 pub const cli = struct {
     pub const pool = @import("cli/pool_cli.zig");
+    pub const storage = @import("cli/storage_cli.zig");
 };
 
 test {
@@ -205,6 +206,7 @@ test {
     _ = host.serve;
     _ = host.work;
     _ = host.gui_ops;
+    _ = host.host.wal_fold;
     _ = host.peer;
     _ = wire.codec;
     _ = wire.document;
@@ -330,11 +332,13 @@ test {
     _ = providers;
     _ = host.pool_settings;
     _ = cli.pool;
+    _ = cli.storage;
     _ = harness;
     _ = mcp;
     _ = plugin;
     _ = session;
     _ = session.lock;
+    _ = session.fold;
     _ = file_lock;
     _ = @import("session/session_test.zig");
     _ = @import("session/export.zig");

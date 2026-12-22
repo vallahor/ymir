@@ -799,7 +799,9 @@ runner never takes a `seq` that another one owns. Readers (the host's subscribe 
 
 **WAL.** Read-write connections use WAL and `synchronous = NORMAL`, and wait up to 3 seconds for another writer's
 lock. A reader opens the file read-only and query-only, and creates nothing; it sees the last committed state while
-the writer goes on.
+the writer goes on. A session.db folds its WAL into the database when its writer closes it, and the host folds the
+WAL of a runner that was killed (`server/src/session/fold.zig`). `ymir-server storage-cleanup DIR` folds the WAL
+files that ended runs and sessions of one project left; it takes each writer lock first and skips a live one.
 
 **The state root.** Global files live in the state root: `~/.ymir` on macOS and Linux, `%LOCALAPPDATA%\ymir` on
 Windows, or the folder of `--state DIR` or `YMIR_STATE_DIR` (`server/src/platform/paths.zig:state_layout`). The

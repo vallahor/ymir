@@ -12,6 +12,7 @@ const USAGE =
     "[--repeat N]] [--root DIR] [--state DIR]\n" ++
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
     \\       ymir-server pool [--state DIR] <action> [ARG...]
+    \\       ymir-server storage-cleanup DIR
     \\       ymir-server vault set|list|delete|grant|revoke|status [ARG...] (vault help)
     \\       ymir-server mcp ... (mcp --help)
     \\       ymir-server --mcp-stdio SOCKET
@@ -32,6 +33,7 @@ const Command = enum {
     @"plugin-check",
     plugin,
     pool,
+    @"storage-cleanup",
     vault,
     mcp,
     @"--mcp-stdio",
@@ -102,6 +104,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .pool => return ymir_server.cli.pool.run(init, rest, out, err),
+        .@"storage-cleanup" => return ymir_server.cli.storage.run(init, rest, out, err),
         .vault => return ymir_server.vault.cli.run(init, rest, out, err),
         .mcp => return ymir_server.mcp.cli.run(init, rest, out, err),
         .@"--mcp-stdio" => return ymir_server.backend.mcp_server.run_stdio_relay(io, rest, err),

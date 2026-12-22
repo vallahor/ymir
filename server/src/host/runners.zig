@@ -1478,6 +1478,7 @@ fn maybe_free(h: *Host, slot: u32) void {
     }
     cancel_timer(h, &entry.exit_timer);
     cancel_timer(h, &entry.reap_timer);
+    host.wal_fold.submit(h, entry.project, .sessions, entry.session);
     h.gpa.free(entry.session);
     const gen = entry.gen;
     entry.* = .{ .gen = gen };

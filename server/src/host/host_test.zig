@@ -3697,6 +3697,12 @@ fn start_subagent_and_mail(exit: ?SubagentExitFixture) !void {
         try testing.expectEqual(0, c.chmod(try arena.dupeSentinel(u8, next, 0), 0o755));
         try cwd.rename(next, cwd, subagent_exe, io);
     }
+    // The runner below ends with no close: the WAL of its session.db has every row.
+    const fold_test = @import("../session/fold_test.zig");
+    const killed_db: ?[:0]const u8 = if (exit != null)
+        try fold_test.write_killed_run(arena, root, "yw_host1")
+    else
+        null;
     var run: Run = .{ .restart = .temporary, .worktree = false };
     defer run.deinit(gpa);
     try run.set(gpa, "id", "yw_host1");
@@ -3746,6 +3752,11 @@ fn start_subagent_and_mail(exit: ?SubagentExitFixture) !void {
             try testing.expectEqualStrings(expected, mails[0].text);
             break;
         } else return error.NoNotice;
+        const fold_waits_max = 1_000;
+        for (0..fold_waits_max) |_| {
+            if (store.db_disk_bytes(io, arena, killed_db.?).wal == 0) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.WalNotFolded;
         if (fixture.agent) {
             // The agent got the run's arguments alone, and nothing was pinned.
             const argv_path = try paths.join(arena, .native, &.{ root, "agent_argv" });
