@@ -1,0 +1,15 @@
+# A path typed in the policy rule field must keep its slash.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Security"
+wait "=Configuration scope"
+wheel 800 700 -30
+settle
+click "/path/to/dir"
+type "/tmp"
+settle
+expect "Search settings"
+expect "/tmp"
+quit

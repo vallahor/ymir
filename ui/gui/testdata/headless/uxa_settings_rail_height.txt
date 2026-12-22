@@ -1,0 +1,7 @@
+# Every page name is in view in the default window size.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+expect "=About"
+quit

@@ -1,0 +1,18 @@
+# Escape cancels the armed Delete of a subagent profile; Settings stays open.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Subagents"
+wait "=Restore defaults"
+wheel 800 700 -14
+settle
+wait "=Delete"
+click "=Delete"
+settle
+expect "Click again"
+key escape
+settle
+expect "Search settings"
+expect-not "Click again"
+quit

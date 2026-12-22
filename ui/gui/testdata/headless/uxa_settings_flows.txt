@@ -1,0 +1,55 @@
+# Flows that work: a level that stays, search with no hit, Escape order, segmented keys, the price form.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=adaptive (default)"
+wait "=xhigh"
+key escape
+wait-gone "=xhigh"
+expect "Search settings"
+click "=adaptive (default)"
+wait "=xhigh"
+click "=high"
+settle
+key escape
+wait-gone "Search settings"
+key cmd+,
+wait "Search settings"
+settle
+expect "=high"
+click "Search settings"
+type "zzqqx"
+wait "No settings found"
+key escape
+wait "Search settings"
+click "=Chat"
+wait "=Show images in the chat"
+click "=Show images in the chat" x=1130
+settle
+click "=Restore defaults"
+wait "Restore the defaults of"
+key escape
+wait-gone "Restore the defaults of"
+click "=Security"
+wait "=Configuration scope"
+click "=Session"
+settle
+key left
+wait "Editing Project"
+key escape
+wait-gone "Search settings"
+key cmd+shift+u
+wait "Reading usage"
+click "=Global"
+wait "=Model prices"
+click "=Model prices"
+wait "=Save override"
+click "=Save override"
+wait "Enter a provider and a model"
+key escape
+wait-gone "=Save override"
+expect "=Usage"
+key escape
+wait-gone "=Usage"
+quit

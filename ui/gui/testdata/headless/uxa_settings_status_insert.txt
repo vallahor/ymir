@@ -1,0 +1,17 @@
+# The note says "click one to insert it": a click on a field adds it to the format.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Status bar"
+wait "=Fields"
+click "=Default" x=900
+key cmd+a
+key backspace
+type "Q"
+settle
+expect "=Q"
+click "={cost}"
+settle
+expect "Q{cost}"
+quit

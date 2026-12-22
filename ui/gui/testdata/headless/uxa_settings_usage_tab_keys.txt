@@ -1,0 +1,14 @@
+# The focused Usage tab reacts to Enter as it reacts to a click (selected label color).
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+shift+u
+wait "Reading usage"
+settle
+click "=Limits"
+move 10 10
+settle
+expect-color "=Limits" #c2adb0
+key shift+tab enter
+settle
+expect-color "=Tokens" #c2adb0
+quit

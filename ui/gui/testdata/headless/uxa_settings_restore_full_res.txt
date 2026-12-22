@@ -1,0 +1,14 @@
+# Restore defaults includes "Keep full-resolution images" when it is the only changed row.
+size 1400 1000
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Chat"
+wait "=Keep full-resolution images"
+click "=Keep full-resolution images" x=1130
+settle
+expect "<Rotate_Ccw>"
+click "=Restore defaults"
+settle
+expect "Restore the defaults of"
+quit

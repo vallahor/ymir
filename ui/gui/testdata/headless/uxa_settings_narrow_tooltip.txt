@@ -1,0 +1,12 @@
+# Narrow Settings shows page icons only: hover must name the page.
+size 600 700
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+settle
+move 33 200
+settle
+advance 1500
+wait 300
+expect "=Keyboard"
+quit
