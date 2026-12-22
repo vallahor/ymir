@@ -938,7 +938,8 @@ pub const Body = struct {
         var plus_x: f32 = 0;
         var plus_y: f32 = 0;
         const scale = ctx.metrics.line / 20;
-        const sz = @round(PLUS_DIAMETER * scale);
+        const density = if (ctx.metrics.density > 0) ctx.metrics.density else 1;
+        var sz: f32 = 0;
         if (!body.comment_open and !dragging) {
             if (ctx.target_of(list)) |target| {
                 if (ctx.hovered(target)) {
@@ -954,8 +955,16 @@ pub const Body = struct {
                             if (ly < hit.y or ly >= hit.y + hit.height) continue;
                             if (lx < hit.x or lx >= hit.x + hit.width) continue;
                             const gutter = hit.text_x - g.separator - g.text_pad;
-                            const px = @round(gutter + (g.separator - sz) / 2);
-                            const py = @round(hit.y + (g.pitch - sz) / 2);
+                            // The painter rounds each edge to a physical pixel: the badge
+                            // takes its center from the separator as painted.
+                            const line_x = @round((target.box.x + gutter) * density);
+                            const line_end = (target.box.x + gutter + g.separator) * density;
+                            const line_w = @round(line_end) - line_x;
+                            const side = @round((PLUS_DIAMETER * scale * density - line_w) / 2);
+                            sz = (line_w + 2 * side) / density;
+                            const px = (line_x - side) / density - target.box.x;
+                            const badge_top = target.box.y + hit.y + (g.pitch - sz) / 2;
+                            const py = @round(badge_top * density) / density - target.box.y;
                             // A cut line has no room for the button.
                             if (py >= 0 and py + sz <= hit.y + hit.height + 1) {
                                 next_row = hit.row;
@@ -1002,13 +1011,19 @@ pub const Body = struct {
             .tag = tag,
         });
         ctx.close();
-        const t = @max(@round(PLUS_ARM_THICKNESS * scale), 1);
-        const l = @round(PLUS_ARM_LENGTH * scale);
+        // Equal insets of whole physical pixels: an arm cannot fall half a pixel off the center.
+        const across = @min(
+            @round((sz - PLUS_ARM_THICKNESS * scale) * density / 2),
+            @floor((sz * density - 1) / 2),
+        ) / density;
+        const along = @round((sz - PLUS_ARM_LENGTH * scale) * density / 2) / density;
+        const t = sz - 2 * across;
+        const l = sz - 2 * along;
         const cross_color: Color = if (next_plus) .strong else .text;
-        const x0 = plus_x + @round((sz - l) / 2);
-        const y0 = plus_y + @round((sz - l) / 2);
-        const m0 = plus_x + @round((sz - t) / 2);
-        const n0 = plus_y + @round((sz - t) / 2);
+        const x0 = plus_x + along;
+        const y0 = plus_y + along;
+        const m0 = plus_x + across;
+        const n0 = plus_y + across;
         try draw_plus_bar(ctx, @src(), 0, x0, n0, l, t, cross_color, z + 1);
         try draw_plus_bar(ctx, @src(), 1, m0, y0, t, l, cross_color, z + 1);
     }

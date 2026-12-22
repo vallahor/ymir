@@ -2866,6 +2866,55 @@ test "app Diff pixels: hovering a diff line shows the round + marker on the sepa
     try testing.expect(ctx.find_tag("diff_line_plus") == null);
 }
 
+test "app Diff pixels: the + marker, its bars and the separator share one center" {
+    const Edge = struct {
+        /// The sum of the two edges as painted: each edge rounds to a physical pixel.
+        fn sum(start: f32, length: f32, density: f32) f32 {
+            return @round(start * density) + @round((start + length) * density);
+        }
+    };
+    for ([_][2]f32{ .{ 1, 1 }, .{ 1, 2 }, .{ 1.25, 1 }, .{ 1.25, 2 }, .{ 1.5, 1.5 } }) |pair| {
+        const zoom, const density = pair;
+        errdefer std.debug.print("zoom {d}, density {d}\n", .{ zoom, density });
+        var app: App = undefined;
+        try frame_app(&app);
+        defer app.deinit();
+        try with_hunks(&app);
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var metrics: Metrics = .pixels(.{ .width = 1400 * zoom, .height = 900 * zoom }, zoom);
+        metrics.density = density;
+        var t: Testing = .init(gpa, metrics);
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        const row = try box_of(ctx, "diff_line_1");
+        const over: titan.event.Point = .{ .x = row.x + 80 * zoom, .y = row.center().y };
+        try t.push(.{ .motion = .{ .position = over } });
+        _ = try t.settle(ctx, &app);
+        const frame = try titan.renderer.run_frame(ctx, &t, &app);
+        const plus = try box_of(ctx, "diff_line_plus");
+        const plus_x = Edge.sum(plus.x, plus.width, density);
+        const plus_y = Edge.sum(plus.y, plus.height, density);
+        var bars: u32 = 0;
+        var lines: u32 = 0;
+        for (frame.commands) |command| {
+            if (command.kind != .rectangle) continue;
+            const box = command.box;
+            if (box.x <= plus.x or box.x + box.width >= plus.x + plus.width) continue;
+            const inside = box.y > plus.y and box.y + box.height < plus.y + plus.height;
+            const middle = plus.center().y;
+            if (!inside and (box.y > middle or box.y + box.height < middle)) continue;
+            try testing.expectEqual(plus_x, Edge.sum(box.x, box.width, density));
+            if (inside) {
+                try testing.expectEqual(plus_y, Edge.sum(box.y, box.height, density));
+                bars += 1;
+            } else lines += 1;
+        }
+        try testing.expectEqual(2, bars);
+        try testing.expect(lines > 0);
+    }
+}
+
 // reference: src/gui/app_diff_text.odin:145-149 (a triple click selects a line's text, not
 // a line pick) and :199-203 (Cmd+C copies it without the mark).
 test "app Diff pixels: a triple click on code selects the line's text and Cmd+C copies it" {
