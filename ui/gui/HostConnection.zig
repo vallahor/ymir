@@ -265,7 +265,12 @@ pub fn wait_ms(connection: *const HostConnection, app: *const App, now: u64) ?u3
     }
     if (connection.future != null) return POLL_MS;
     if (app.host_status.state == .retrying) return @intCast(connection.retry_at_ms -| now);
-    if (online(app)) return connection.client.async_wait_ms();
+    if (online(app)) {
+        const client = &connection.client;
+        const again_ms = link.sessions_wait_ms(app, client, now) orelse
+            return client.async_wait_ms();
+        return @min(again_ms, client.async_wait_ms() orelse again_ms);
+    }
     return null;
 }
 

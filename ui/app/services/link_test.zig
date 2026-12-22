@@ -5381,6 +5381,103 @@ test "link: a pin older than the first page is asked for by id; a deleted one gi
     // A later first page keeps the old pin.
     try rig.app.refresh_sessions(&page, 0, "1763715600000:s_new");
     try testing.expect(rig.app.find_session("s_old") != null);
+    // So does one that the host gave no time for.
+    try rig.app.append_sessions(&.{.{ .id = "s_undated", .status = .idle }}, 0);
+    try rig.app.refresh_sessions(&page, 0, "1763715600000:s_new");
+    try testing.expect(rig.app.find_session("s_undated") != null);
+}
+
+/// The host of `ListRig` with 17 projects: the last one has the session that `kind` asks for, and
+/// refuses the first `refusals` requests. Returns the most requests that were out at a time.
+fn serve_finds(rig: *ListRig, kind: ymir_client.client.AsyncKind, refusals: u32) !u32 {
+    const ROUNDS_MAX = 100;
+    var left = refusals;
+    var most: u32 = 0;
+    var now_ms: u64 = rig.app.session_search.due_ms;
+    for (0..ROUNDS_MAX) |_| {
+        try rig.poll(now_ms);
+        var out: u32 = 0;
+        for (rig.client.async_slots) |slot| {
+            if (!slot.active or slot.kind != kind) continue;
+            out += 1;
+            if (slot.aux_u8 != 16) {
+                try rig.reply(slot.id, "");
+            } else if (left > 0) {
+                left -= 1;
+                var buffer: [256]u8 = undefined;
+                var writer = rig.peer.writer(testing.io, &.{});
+                try writer.interface.writeAll(try std.mem.print(
+                    &buffer,
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000," ++
+                        "\"message\":\"too many reads\"}}}}\n",
+                    .{slot.id},
+                ));
+            } else {
+                try rig.reply(slot.id, "{\"id\":\"s_old\",\"title\":\"Old\",\"status\":\"idle\"}");
+            }
+        }
+        most = @max(most, out);
+        if (out > 0) {
+            try rig.settle(kind);
+        } else {
+            now_ms += link.sessions_wait_ms(&rig.app, &rig.client, now_ms) orelse return most;
+        }
+    }
+    return error.NoEnd;
+}
+
+fn open_projects(rig: *ListRig) !void {
+    try rig.open();
+    errdefer rig.close();
+    const side = &rig.app.side;
+    side.project_count = 17;
+    for (side.projects[0..17], 0..) |*project, index| {
+        var buffer: [16]u8 = undefined;
+        project.cwd.set(try std.mem.print(&buffer, "/repo/p{d}", .{index}));
+        project.paging.listed = true;
+    }
+}
+
+test "link: 17 projects: a refused read of a pin is asked for again, a few at a time" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: ListRig = undefined;
+    try open_projects(&rig);
+    defer rig.close();
+    try state_file.add_pin(testing.allocator, &rig.app.ui_state.pinned_sessions, "s_old");
+    const read = &rig.app.side.projects[16].paging.pins;
+
+    // No reply is good: the read ends, and the section can tell of it.
+    try testing.expectEqual(link.FINDS_MAX, try serve_finds(&rig, .pinned_sessions, 100));
+    try testing.expectEqual(.failed, read.state);
+    try testing.expectEqual(null, rig.app.find_session("s_old"));
+
+    // One refusal, and one request that its link lost.
+    read.* = .start;
+    try rig.poll(0);
+    rig.client.cancel_async(.pinned_sessions);
+    _ = try serve_finds(&rig, .pinned_sessions, 1);
+    const index = rig.app.find_session("s_old") orelse return error.PinLost;
+    try testing.expectEqual(16, rig.app.sessions.items[index].project);
+    try testing.expectEqual(0, rig.app.toasts.count);
+}
+
+test "link: 17 projects: a refused search is asked for again, a few at a time" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: ListRig = undefined;
+    try open_projects(&rig);
+    defer rig.close();
+    const search = &rig.app.session_search;
+    _ = search.set_query("ol", 0);
+    try testing.expectEqual(link.FINDS_MAX, try serve_finds(&rig, .find_sessions, 100));
+    try testing.expectEqual(.failed, search.state);
+    try testing.expectEqual(0, rig.app.session_count());
+
+    _ = search.set_query("old", 0);
+    _ = try serve_finds(&rig, .find_sessions, 1);
+    try testing.expectEqual(.done, search.state);
+    try testing.expect(rig.app.find_session("s_old") != null);
 }
 
 test "link: a search finds a session that is not loaded; the reply to an older text is dropped" {

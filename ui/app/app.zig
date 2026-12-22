@@ -2084,12 +2084,14 @@ pub const App = struct {
         mode: SessionWrite,
         project: u8,
     ) SessionsError!void {
-        // A newer page of a listed group moves rows; the cursor stays on its session.
+        // A newer page of a listed group moves rows, also of the other groups; the cursor stays
+        // on its session.
         var selected: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined;
         const has_selected = app.selected < app.session_count();
         const selected_id = if (has_selected) app.session_id(app.selected) else "";
-        const keeps = mode == .refresh and app.side.projects[project].paging.listed and
-            selected_id.len <= selected.len;
+        const keeps = has_selected and mode != .replace and selected_id.len <= selected.len and
+            (app.sessions.items[app.selected].project != project or
+                app.side.projects[project].paging.listed);
         const selected_len = if (keeps) selected_id.len else 0;
         @memcpy(selected[0..selected_len], selected_id[0..selected_len]);
         try app.store_sessions(summaries, mode, project);
@@ -2135,7 +2137,7 @@ pub const App = struct {
         const older_s: ?i64 = if (mode != .refresh)
             null
         else
-            sidebar.epoch_seconds(summaries[summaries.len - 1].last_active);
+            sidebar.epoch_seconds(summaries[summaries.len - 1].last_active) orelse 0;
         var kept: u32 = 0;
         var kept_bytes: usize = 0;
         if (mode == .group or mode == .refresh) for (app.sessions.items) |entry| {
@@ -2203,7 +2205,8 @@ pub const App = struct {
     ) bool {
         if (entry.project == project) {
             const limit_s = older_s orelse return false;
-            if (entry.active_s == 0 or entry.active_s > limit_s) return false;
+            // A row with no time is older than every page.
+            if (entry.active_s > limit_s) return false;
         }
         const id = app.text(entry.id);
         for (summaries) |summary| if (std.mem.eql(u8, summary.id, id)) return false;

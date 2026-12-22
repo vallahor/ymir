@@ -28,6 +28,7 @@ const sidebar_actions = @import("sidebar_actions.zig");
 const sidebar_plan = @import("sidebar_plan.zig");
 const ctx_menu_file = @import("../overlays/ctx_menu.zig");
 const CleanupDialog = @import("../overlays/CleanupDialog.zig");
+const PinRead = @import("../../state/PinRead.zig");
 const state_file = @import("../../state/state.zig");
 pub const SidebarSort = state_file.SidebarSort;
 pub const SidebarFilter = state_file.SidebarFilter;
@@ -290,9 +291,8 @@ pub const Paging = struct {
     request: Request = .idle,
     /// The newest page came; `cursor` null then means that every row is loaded.
     listed: bool = false,
-    /// The place in the pin list from which the host is still to be asked for rows that are not
-    /// loaded; null: all were asked for.
-    pins_at: ?u32 = 0,
+    /// The rows of the pins that no page has.
+    pins: PinRead = .start,
 
     pub fn cursor(paging: *const Paging) ?[]const u8 {
         return if (paging.len == 0) null else paging.bytes[0..paging.len];
@@ -381,6 +381,8 @@ pub const More = struct {
     count: u32,
     next_page: bool,
     request: Paging.Request = .idle,
+    /// The line of the Pinned section: some pins did not load.
+    pins: bool = false,
 };
 
 pub const Child = struct {
@@ -1862,14 +1864,24 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         },
     );
     var jump_n: u32 = 0;
-    if (planned.pins.len > 0) {
+    const pins_failed = for (side.projects[0..side.project_count]) |*project| {
+        if (project.paging.pins.state == .failed) break true;
+    } else false;
+    const pinned = planned.pins.len > 0 or pins_failed;
+    if (pinned) {
         try side.add(app.gpa, .{ .line = .pinned_head });
         for (planned.pins) |ref| {
             const s_idx = project_indices[ref.project].items[ref.session];
             try add_session(app, arena, s_idx, true, false, &jump_n);
         }
+        if (pins_failed) try side.add(app.gpa, .{ .line = .{ .more = .{
+            .project = 0,
+            .count = 0,
+            .next_page = false,
+            .pins = true,
+        } } });
     }
-    var card = planned.pins.len > 0;
+    var card = pinned;
 
     for (planned.projects) |prow| {
         const project: u8 = @intCast(prow.project);
@@ -3518,6 +3530,10 @@ const PlainLine = struct {
                 const more = cx.listener(pick_more);
                 var links = row.h(.{ .fixed = s.more }).gap(.xs)
                     .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0));
+                if (line.more.pins) {
+                    const text = elements.text("Could not load all pinned sessions. Try again");
+                    return links.child(kit.TextLink.new(text).tag("retry_pins").on_click(more));
+                }
                 if (line.more.count > 0) {
                     const text = elements.fmt_text("Show {d} more", .{line.more.count});
                     links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
@@ -5652,7 +5668,12 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at:
     switch (line.picked) {
         .none, .need_you => {},
         // Each step doubles the rows, so that thousands are a few clicks away.
-        .more => if (more.count > 0) {
+        .more => if (more.pins) {
+            for (app.side.projects[0..app.side.project_count]) |*project| {
+                if (project.paging.pins.state == .failed) project.paging.pins = .start;
+            }
+            ctx.refresh(@src());
+        } else if (more.count > 0) {
             const shown = if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS;
             shown_ptr.* = shown +| @max(PROJECT_MORE, if (shown_ptr.* > 0) shown else 0);
             ctx.refresh(@src());

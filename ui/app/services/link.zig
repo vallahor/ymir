@@ -1638,16 +1638,47 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting);
 }
 
+/// The `x-ymir/sessions/find` requests of one kind at a time, one for each group: with many
+/// projects the host refuses the rest.
+pub const FINDS_MAX = 4;
+
 /// Sends the list requests that the sidebar and the session search wait for: the next page of
 /// a group, the pinned sessions that no page has, and the text of the search. A full request
 /// table leaves the rest for the next call. True: something on screen changed.
 pub fn poll_sessions(app: *App, client: *Client, project: Project, now_ms: u64) Error!bool {
+    var pins_out = finds_out(app, client, .pinned_sessions, "");
     for (0..app.side.project_count) |index| {
         const group: u8 = @intCast(index);
         try poll_more(app, client, project, group);
-        try poll_pins(app, client, project, group);
+        if (try poll_pins(app, client, project, group, now_ms, pins_out < FINDS_MAX)) pins_out += 1;
     }
     return poll_search(app, client, project, now_ms);
+}
+
+/// The time until `poll_sessions` asks again for what the host refused; null: nothing waits.
+pub fn sessions_wait_ms(app: *const App, client: *const Client, now_ms: u64) ?u32 {
+    if (!client.serves(.@"x-ymir/sessions/find")) return null;
+    const search = &app.session_search;
+    var due_ms: ?u64 = if (search.state == .loading and search.due_ms > 0) search.due_ms else null;
+    for (app.side.projects[0..app.side.project_count]) |*project| {
+        const read = &project.paging.pins;
+        if (read.state == .waiting) due_ms = @min(due_ms orelse read.due_ms, read.due_ms);
+    }
+    return @intCast((due_ms orelse return null) -| now_ms);
+}
+
+/// The groups that have a request of `kind` with `tag` out.
+fn finds_out(
+    app: *const App,
+    client: *const Client,
+    kind: ymir_client.client.AsyncKind,
+    tag: []const u8,
+) u32 {
+    var count: u32 = 0;
+    for (0..app.side.project_count) |group| {
+        if (client.has_async_tag_u8(kind, tag, @intCast(group))) count += 1;
+    }
+    return count;
 }
 
 /// The project of a sidebar group; a group with no folder is the app's project.
@@ -1693,34 +1724,49 @@ const FIND_IDS_MAX = 200;
 
 /// Asks each group for the pinned sessions that are not loaded: the pin list does not name the
 /// project of a pin. The host leaves out an id that the project does not have.
-fn poll_pins(app: *App, client: *Client, project: Project, group: u8) Error!void {
+/// True: a request went out, which `room` allows.
+fn poll_pins(
+    app: *App,
+    client: *Client,
+    project: Project,
+    group: u8,
+    now_ms: u64,
+    room: bool,
+) Error!bool {
     const paging = &app.side.projects[group].paging;
+    const read = &paging.pins;
     const pins = app.ui_state.pinned_sessions.items;
-    const from = paging.pins_at orelse return;
-    if (!paging.listed or !client.serves(.@"x-ymir/sessions/find")) return;
-    if (client.has_async_tag_u8(.pinned_sessions, "", group)) return;
+    if (!paging.listed or !client.serves(.@"x-ymir/sessions/find")) return false;
+    if (client.has_async_tag_u8(.pinned_sessions, "", group)) return false;
+    // The request that was out had no good reply, or was lost with its link.
+    read.refused(now_ms);
+    if (!read.is_due(now_ms) or !room) return false;
     var ids: [FIND_IDS_MAX][]const u8 = undefined;
     var count: usize = 0;
-    var at: usize = @min(from, pins.len);
+    var at: usize = @min(read.at.?, pins.len);
     while (at < pins.len and count < ids.len) : (at += 1) {
         if (app.find_session(pins[at]) != null) continue;
         ids[count] = pins[at];
         count += 1;
     }
-    if (count > 0) {
-        const wanted = ids[0..count];
-        const params: wire.SessionsFindParams = switch (group_project(app, group, project)) {
-            .id => |id| .{ .project = id, .ids = wanted, .limit = FIND_IDS_MAX },
-            .root => |root| .{ .root = root, .ids = wanted, .limit = FIND_IDS_MAX },
-        };
-        _ = client.begin_async(.pinned_sessions, .@"x-ymir/sessions/find", params, .{
-            .aux_u8 = group,
-        }) catch |err| switch (err) {
-            error.Backlog => return,
-            else => return err,
-        };
+    const next: ?u32 = if (at < pins.len) @intCast(at) else null;
+    if (count == 0) {
+        read.at = next;
+        return false;
     }
-    paging.pins_at = if (at < pins.len) @intCast(at) else null;
+    const wanted = ids[0..count];
+    const params: wire.SessionsFindParams = switch (group_project(app, group, project)) {
+        .id => |id| .{ .project = id, .ids = wanted, .limit = FIND_IDS_MAX },
+        .root => |root| .{ .root = root, .ids = wanted, .limit = FIND_IDS_MAX },
+    };
+    _ = client.begin_async(.pinned_sessions, .@"x-ymir/sessions/find", params, .{
+        .aux_u8 = group,
+    }) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => return err,
+    };
+    read.sent(next, @intCast(pins.len));
+    return true;
 }
 
 fn poll_search(app: *App, client: *Client, project: Project, now_ms: u64) Error!bool {
@@ -1739,8 +1785,11 @@ fn poll_search(app: *App, client: *Client, project: Project, now_ms: u64) Error!
         .loading => {},
     }
     const text = search.query();
-    while (search.next_group < app.side.project_count) : (search.next_group += 1) {
-        const group = search.next_group;
+    if (now_ms < search.due_ms) return false;
+    search.due_ms = 0;
+    var out = finds_out(app, client, .find_sessions, text);
+    while (out < FINDS_MAX) : (out += 1) {
+        const group = search.next(app.side.project_count) orelse break;
         const params: wire.SessionsFindParams = switch (group_project(app, group, project)) {
             .id => |id| .{ .project = id, .query = text, .limit = SESSIONS_PAGE },
             .root => |root| .{ .root = root, .query = text, .limit = SESSIONS_PAGE },
@@ -1752,10 +1801,9 @@ fn poll_search(app: *App, client: *Client, project: Project, now_ms: u64) Error!
             error.Backlog => return false,
             else => return err,
         };
+        search.sent(group);
     }
-    if (client.has_async(.find_sessions)) return false;
-    search.state = if (search.failed) .failed else .done;
-    return true;
+    return out == 0 and search.end_round(now_ms);
 }
 
 /// The rows of a finished `x-ymir/sessions/find`, for the pins or for the search, join their
@@ -1771,18 +1819,18 @@ fn take_found(
     const search = &app.session_search;
     const current = !searched or std.mem.eql(u8, view.tag, search.query());
     const found = client.take_async(arena, view.id, .@"x-ymir/sessions/find") catch |err| {
-        if (searched) {
-            if (current) search.failed = true;
-            switch (err) {
-                // The picker shows it.
-                error.Remote, error.Timeout => return,
-                else => {},
-            }
-        }
+        // `poll_sessions` asks again; the picker or the Pinned section shows the end of that.
+        if (err == error.Remote or err == error.Timeout) return;
         const action: ReportAction = .{ .method = .@"x-ymir/sessions/find" };
         return report_with(app, client, .background, .project, action, err);
     };
     if (!current or group >= app.side.project_count) return;
+    if (searched)
+        search.answered(group)
+    else
+        app.side.projects[group].paging.pins.answered(@intCast(
+            app.ui_state.pinned_sessions.items.len,
+        ));
     try app.append_sessions(found.sessions, group);
 }
 
@@ -2531,9 +2579,9 @@ fn list_sessions(app: *App, client: *Client, arena: Allocator, project: Project)
         );
     const group = sidebar.current_project(app);
     try app.refresh_sessions(listed.sessions, group, listed.next);
-    // A lost link can have dropped a request for pins.
+    // A lost link can have dropped a request for pins; a failed read gets a new chance.
     for (app.side.projects[0..app.side.project_count]) |*project_group| {
-        project_group.paging.pins_at = 0;
+        project_group.paging.pins = .start;
     }
     drop_group_rosters(app, &.{ .sessions = &.{} });
 }
