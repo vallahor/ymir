@@ -14926,6 +14926,16 @@ test "codemode lazy collections: a join, a function and an unused map read compl
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "seen 3");
 
+    // A function over rows that the row limit cut is refused; an explicit limit asks for the cut.
+    try r.go(
+        \\return symbols{kind="calls", path="."}:where(function(r) return r.leaf == "f" end):count()
+    , o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "1 of 70000 rows were read");
+    try r.go(
+        \\return symbols{kind="calls", path="."}:limit(1):where(function(r) return r.leaf == "f" end)
+    , o);
+    try testing.expect(!r.result.failed);
 }
 
 test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim, effect barrier, and try" {

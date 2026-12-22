@@ -1167,6 +1167,27 @@ pub const Store = struct {
         if (self.get(target.plan_id)) |p| p.state = .materialized;
     }
 
+    /// Refuses a Lua function over rows that the row limit cut: its result would look complete.
+    fn refuse_cut_input(
+        ev: *Eval,
+        target: *const CompiledTarget,
+        rows: TableId,
+    ) LuaFailure!void {
+        if (target.explicit_limit or target.source.had_explicit_limit) return;
+        if (target.source.is_sql or target.source.helper == .db) return;
+        var reads_rows = if (target.sink) |sink| takes_function(ev, sink.args) else false;
+        for (target.post_steps) |step| reads_rows = reads_rows or takes_function(ev, step.args);
+        const count = value.raw_get_str(&ev.o, rows, "count");
+        const total = value.raw_get_str(&ev.o, rows, "total");
+        if (!reads_rows or count.kind != .int or total.kind != .int) return;
+        if (total.u.i <= count.u.i) return;
+        return eval.throw(ev, try ev.arena.print(
+            "{s}{{}}: a function step needs every row, but {d} of {d} rows were read (the row limit). " ++
+                "Next step: narrow path= or glob=, or put :where{{col=value}} before the function.",
+            .{ @tagName(target.source.helper), count.u.i, total.u.i },
+        ));
+    }
+
     fn finish_grep_target(
         self: *Store,
         ev: *Eval,
@@ -1176,6 +1197,7 @@ pub const Store = struct {
         assert(self.is_due(target));
         self.set_state(target, .running);
         errdefer self.set_state(target, .pending);
+        if (grep_val.kind == .table) try refuse_cut_input(ev, target, grep_val.u.t);
         var cur: Value = grep_val;
         const orig_totals: Value = if (grep_val.kind == .table)
             value.raw_get_str(&ev.o, grep_val.u.t, "totals")
@@ -1280,6 +1302,7 @@ pub const Store = struct {
                 try value.raw_set_str(&ev.o, ev.arena, decoded.u.t, "text", try value.str_copy(&ev.o, ev.arena, text));
                 _ = helpers.text_result(ev, decoded.u.t);
             }
+            try refuse_cut_input(ev, target, decoded.u.t);
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
