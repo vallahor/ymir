@@ -347,13 +347,18 @@ pub const Slot = struct {
     }
 };
 
+/// The end of each text about a run that is gone: a second send must not repeat its edits.
+const GONE_NEXT =
+    "edits that ran stay applied: send only the statements that did not run";
 fn gone(arena: Allocator, id: u32, why: []const u8) Allocator.Error![]const u8 {
-    return arena.print("run r{d} is gone ({s}); send the whole script again", .{ id, why });
+    return arena.print("run r{d} is gone ({s}); " ++ GONE_NEXT, .{ id, why });
 }
 
 fn no_kept(arena: Allocator, why: Why) Allocator.Error![]const u8 {
-    if (why == .none) return arena.dupe(u8, "no kept run to resume; send the whole script again");
-    return arena.print("no kept run to resume ({s}); send the whole script again", .{why.text()});
+    if (why == .none) return arena.dupe(u8, "no kept run to resume; " ++ GONE_NEXT);
+    return arena.print("no kept run to resume ({s}); " ++ GONE_NEXT, .{
+        why.text(),
+    });
 }
 
 fn gone_with_available(
@@ -1443,13 +1448,22 @@ pub fn failed_edit_index(
             if (k >= 1) return k;
         }
     }
-    // Single-edit call (no `edits=` field): item 1 failed.
+    // Single-edit call (no `edits=` field): item 1 failed, if it is an edit by position.
     if (find_table_field_value_tokens(stmt_src, tokens, edit_tbl.open, edit_tbl.close, "edits") !=
         null)
     {
         return null;
     }
-    return 1;
+    for ([_][]const u8{ "lines", "line" }) |field| {
+        if (find_table_field_entry_tokens(
+            stmt_src,
+            tokens,
+            edit_tbl.open,
+            edit_tbl.close,
+            field,
+        ) != null) return 1;
+    }
+    return null;
 }
 
 fn format_line_ref(arena: Allocator, line: u32, tag: ?[2]u8) Allocator.Error![]const u8 {
@@ -1954,7 +1968,8 @@ test "codemode resume: a fold, the session's end and the TTL drop the kept run w
     slot.put(first);
     slot.drop(.fold);
     try testing.expectEqualStrings(
-        "run r1 is gone (a fold dropped it); send the whole script again",
+        "run r1 is gone (a fold dropped it); " ++
+            "edits that ran stay applied: send only the statements that did not run",
         (try slot.take(arena, 1, null)).refused,
     );
     const second = try Kept.create(testing.allocator, 1 << 20);
@@ -1962,7 +1977,8 @@ test "codemode resume: a fold, the session's end and the TTL drop the kept run w
     second.stamp_ms = 1000;
     slot.put(second);
     try testing.expectEqualStrings(
-        "run r2 is gone (10 minutes passed since the stop); send the whole script again",
+        "run r2 is gone (10 minutes passed since the stop); " ++
+            "edits that ran stay applied: send only the statements that did not run",
         (try slot.take(arena, 2, 1000 + KEEP_TTL_MS + 1)).refused,
     );
     try testing.expect(slot.kept == null);
@@ -1993,7 +2009,8 @@ test "codemode resume: a refused resume puts the run back, unless its memory pas
     slot.put_back((try slot.take(arena, 2, null)).kept);
     try testing.expect(slot.kept == null);
     try testing.expectEqualStrings(
-        "run r2 is gone (its memory passed 64 MiB); send the whole script again",
+        "run r2 is gone (its memory passed 64 MiB); " ++
+            "edits that ran stay applied: send only the statements that did not run",
         (try slot.take(arena, 2, null)).refused,
     );
 }
@@ -2161,7 +2178,8 @@ test "codemode resume: waiting run drops on fold, WAIT_TTL_MS, and effects" {
 
     // Past WAIT_TTL_MS (30 min), take drops with Why.wait_ttl.
     try testing.expectEqualStrings(
-        "run r1 is gone (30 minutes passed since the wait paused); send the whole script again",
+        "run r1 is gone (30 minutes passed since the wait paused); " ++
+            "edits that ran stay applied: send only the statements that did not run",
         (try slot.take(arena, 1, 1_000 + WAIT_TTL_MS + 1)).refused,
     );
     try testing.expect(slot.kept == null);
@@ -2463,7 +2481,8 @@ test "codemode resume: 4-slot FIFO ring retains older runs, allows omitted run, 
     // Empty ring with omitted run gives a clean refusal.
     const empty_ref = (try slot.take(arena, null, null)).refused;
     try testing.expectEqualStrings(
-        "no kept run to resume; send the whole script again",
+        "no kept run to resume; " ++
+            "edits that ran stay applied: send only the statements that did not run",
         empty_ref,
     );
 }

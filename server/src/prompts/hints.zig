@@ -104,8 +104,8 @@ pub const codemode = struct {
         .string_lines_index = "string.lines(s) is an iterator, not a table, so it cannot be " ++
             "indexed. First line: local root; for l in string.lines(r) do root = l; break end.",
         .iterator_not_table = "lines, string.lines and gmatch return an iterator (a function), " ++
-            "not a table: collect it first " ++
-            "(local t = {}; for l in lines(p) do t[#t + 1] = l end), then #t and t[i] work.",
+            "not a table: use the list read{path=p}.lines or s:split(\"\\n\"), " ++
+            "then #t, t[i] and t:map(fn) work.",
         .tool_call_limit = "a script has a tool call limit: do many files in one call " ++
             "(grep{} over a folder, edit{glob=..., steps={{find=..., with=...}}}, one run{} " ++
             "with a loop), or split the list over scripts with store(key, value) and load(key).",
@@ -134,8 +134,9 @@ pub const codemode = struct {
             "{path, first, last, total, lines, text} (or {items} for symbol/outline/region); " ++
             "use r.text or text(r) for text output, and r.lines (list of strings, not " ++
             "{line,text} objects) for line data. grep{} returns {rows, paths, qid, total, text}.",
-        .for_in_table = "a for-in loop takes an iterator, not a table: for _, v in " ++
-            "ipairs(list) do (a list) or for k, v in pairs(t) do (keys).",
+        .for_in_table = "a for-in loop takes an iterator, not a table: write " ++
+            "list:map(function(v) ... end), or t:entries():map(function(e) ... end) with " ++
+            "e.key and e.value.",
         .check_returns_tuple = "check{...} returns one table {ok, report, items, text}: " ++
             "local r = check{...}; text(r); if not r.ok then ... end.",
         .string_lines_single_value = "string.lines(s) gives one value per line: for l in " ++
@@ -211,10 +212,11 @@ pub const codemode = struct {
         .json_parse = "Lua uses json.decode(s), not json.parse(s).",
         .json_stringify = "Lua uses json.encode(t), not json.stringify(t).",
         .table_len = "Lua has no table.len: use #t for list length (or count pairs(t) for maps).",
-        .table_push = "Lua has no table.push/append: use table.insert(t, v) or t[#t + 1] = v.",
+        .table_push = "Lua has no table.push/append: build the list with xs:map(fn) or " ++
+            "xs:flat_map(fn); for one value use table.insert(t, v).",
         .table_join = "Lua has no table.join: use table.concat(t, sep).",
-        .table_contains = "Lua has no table.contains: loop with " ++
-            "for _, v in ipairs(t) do if v == x then ... end end.",
+        .table_contains = "Lua has no table.contains: use t:contains(x) or " ++
+            "t:any(function(v) return v == x end).",
     });
 
     /// Global function hint families for other-language names.
@@ -235,7 +237,8 @@ pub const codemode = struct {
     };
 
     pub const OTHER_GLOBAL_HINT = std.enums.EnumArray(OtherGlobalHint, []const u8).init(.{
-        .append = "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
+        .append = "Lua has no append: build a list with xs:map(fn); one value: " ++
+            "table.insert(t, v).",
         .len = "Lua has no len: #t gives the length of a list or a string.",
         .join = "Lua has no join: table.concat(list, sep).",
         .split = SPLIT_HINT,
@@ -350,6 +353,9 @@ pub const codemode = struct {
         invalid_ast,
     };
 
+    pub const READ_RANGES_LINES =
+        "read{lines={{a,b},...}} has no top-level .lines: use r.entries[i].lines for the raw " ++
+        "lines of range i, or r.text for all ranges with their #tags.";
     pub const BUILTIN_FUNC_INDEX_FMT =
         "{s} is a built-in function, not a namespace table: call {s}{{...}} directly " ++
         "(use signature(\"{s}\") for fields).";

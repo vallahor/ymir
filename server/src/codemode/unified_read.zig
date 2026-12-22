@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const platform_paths = @import("../platform/paths.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -1723,6 +1724,30 @@ pub const ReadResult = struct {
     truncated: bool,
     text: []const u8,
 };
+/// A note when the byte limit cut the lines that `req` names: `.content` has no sign of it.
+pub fn cut_note(arena: Allocator, req: ReadRequest, res: ReadResult) Allocator.Error!?[]const u8 {
+    if (req.max_bytes != null) return null;
+    for (res.entries) |entry| {
+        const last = if (entry.lua_data) |data| data.last else entry.last;
+        const truncated = if (entry.lua_data) |data| data.truncated else entry.truncated;
+        const cut = truncated and switch (res.mode) {
+            .whole, .ranges, .batch => true,
+            // A shorter range than the file is no cut: only lines that the call names count.
+            .slice, .lines => if (req.limit) |limit|
+                entry.first > 0 and last < @min(entry.total, entry.first +| limit -| 1)
+            else
+                false,
+            else => false,
+        };
+        if (!cut) continue;
+        return try arena.print(
+            "note: read{{}} cut {s} at line {d} of {d}: .content and .lines end there; " ++
+                "read the rest with lines={{{d}, N}}",
+            .{ entry.path, last, entry.total, last + 1 },
+        );
+    }
+    return null;
+}
 
 /// Formats an actionable `Error:` / `Next step:` message without leaking absolute root paths.
 pub fn format_request_error(
@@ -2428,7 +2453,12 @@ fn read_file_at(
     path: []const u8,
     lease: file_cache.Lease,
 ) ReadError![]const u8 {
-    const opened = confine.open_entry_path(io, base_dir, path) catch |err| switch (err) {
+    // The policy and the sandbox checked the path with each `..` removed by name: open that one.
+    const checked = if (root_path.len > 0 and platform_paths.has_parent_step(path))
+        try platform_paths.tool_path(arena, root_path, "", path)
+    else
+        path;
+    const opened = confine.open_entry_path(io, base_dir, checked) catch |err| switch (err) {
         error.Missing, error.NulByte => return error.MissingFile,
         else => return error.IoError,
     };
@@ -3997,6 +4027,22 @@ test "unified_read: slice, whole, and lines modes" {
     try testing.expectEqual(@as(usize, 2), items.len);
     try testing.expectEqualStrings("line4", items[0]);
     try testing.expectEqualStrings("line5", items[1]);
+}
+
+test "unified_read: a `..` after a link opens the file that the policy checks by name" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("note.txt", "by name\n");
+    try fx.write_outside("vault/note.txt", "by link\n");
+    try fx.write_outside("vault/sub/a.txt", "a\n");
+    try fx.tmp.dir.symLink(testing.io, "../vault/sub", "workspace/out", .{ .is_directory = true });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+    const read = try execute(arena, &c, .{ .path = "out/../note.txt", .whole = true });
+    try testing.expectEqualStrings("by name\n", read.entries[0].payload.text);
 }
 
 test "unified_read: json and jsonl modes with invalid JSON rejection" {

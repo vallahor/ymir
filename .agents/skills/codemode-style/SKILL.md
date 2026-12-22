@@ -147,7 +147,7 @@ Key Collection & `symbols{}` rules that prevent silent 0-row queries and OOMs:
 - Collections include `r.totals = {rows, files, groups?}` across all scanned matches (no duplicate 2nd query needed).
 - For indexed filter+map over lines without `for i, l in ipairs(...)` loops, return a scalar (or `nil` to skip) directly from `:flat_map`:
   `r.lines:flat_map(function(l, i) if l:contains("FAIL") then return i .. ": " .. l end end)`.
-- Exclude test files via `glob="*.zig,!*_test.zig"` on `files`/`symbols`/`grep`/`edit` (and exclude multiple prefixes with list operators `:where{path={not_prefix={"ui/app/","ui/ymui/titan/"}}}`); exclude Zig inline `test "..."` blocks with `:where{enclosing={not_prefix="\""}}`.
+- Exclude test files via `glob="*.zig,!*_test.zig"` on `files`/`symbols`/`grep`/`edit`; a pattern with `/` is read from `path` (`path="server/src", glob="git/*.zig"`) (and exclude multiple prefixes with list operators `:where{path={not_prefix={"ui/app/","ui/ymui/titan/"}}}`); exclude Zig inline `test "..."` blocks with `:where{enclosing={not_prefix="\""}}`.
 - `defs.kind` values are `function`, `method`, `variable`, `test` (`:where{kind="fn"}` auto-expands to `function`+`method`; top-level defs have `enclosing=""`).
 - Always guard `path` lists (`#ps > 0`) before `symbols{path=ps}` and never `read{}` hundreds of files into Lua memory.
 

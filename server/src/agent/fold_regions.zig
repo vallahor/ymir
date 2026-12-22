@@ -1,19 +1,25 @@
 //! Current on-disk text around the folded span's edits and reads of files then edited.
 const std = @import("std");
 const files = @import("fold_file.zig");
+const model_text = @import("../harness/model_text.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const Def = @import("../scout/finder.zig").Def;
 const Message = @import("../providers/types.zig").Message;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
 
-pub const HEAD = "[current text] the code you were editing, as the files are now at this fold " ++
-    "(newer than your earlier reads; copy old from here, not from memory):";
+/// The start of the block in each version, so that a fold also cuts a block of an older session.
+const MARK = "[current text] the code you were editing, as the files are now at this fold ";
+pub const HEAD = MARK ++ "(newer than your earlier reads). Edit it by position: " ++
+    "edit{path=p, lines={\"12#ab\",\"14#cd\"}, replace=...} with these N#tag values, which are " ++
+    "current; do not paste old text in find=:";
 pub const END = "[end of current text]";
-const BLOCK_BYTES_MAX = 6000;
+const BLOCK_BYTES_MAX = 7500;
 const REGION_BYTES_MAX = 2500;
 const PAD_LINES = 3;
 const ITEM = "== {s} lines {d}-{d}:";
+/// One line as read{} shows it, so that edit{} accepts its position.
+const LINE = "\n{d}#{s}\t{s}";
 
 pub const BuildError = files.Error;
 
@@ -106,8 +112,8 @@ pub fn regions_with(
 
 /// Remove the previous block, including its closing marker if present.
 pub fn regions_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    const at = mem.find(u8, text, HEAD) orelse return text;
-    const block = text[at + HEAD.len ..];
+    const at = mem.find(u8, text, MARK) orelse return text;
+    const block = text[at + MARK.len ..];
     const tail = if (mem.find(u8, block, END)) |end| block[end + END.len ..] else "";
     return files.cut_text(arena, text[0..at], tail);
 }
@@ -185,6 +191,14 @@ fn byte_count(lines: []const []const u8, range: Range) usize {
     return bytes;
 }
 
+/// The bytes that `format` writes for the lines of `range`.
+fn shown_count(lines: []const []const u8, range: Range) usize {
+    var bytes: usize = 0;
+    for (lines[range.first - 1 .. range.last], range.first..) |line, row|
+        bytes += std.fmt.count(LINE, .{ row, "00", line });
+    return bytes;
+}
+
 fn expand(file: *const Snapshot, range: Range) ?Range {
     if (file.lines.len == 0) return null;
     const first = std.math.clamp(range.first, 1, file.lines.len);
@@ -232,14 +246,14 @@ fn retain(
             .first = @min(range.first, previous.first),
             .last = @max(range.last, previous.last),
         };
-        const cost = byte_count(file.lines, merged) - byte_count(file.lines, previous);
+        const cost = shown_count(file.lines, merged) - shown_count(file.lines, previous);
         if (cost > left.*) return;
         left.* -= cost;
         item.range = merged;
         return;
     }
     const head = std.fmt.count(ITEM, .{ path, range.first, range.last });
-    const cost = byte_count(file.lines, range) + head + 1;
+    const cost = shown_count(file.lines, range) + head + 1;
     if (cost > left.*) return;
     left.* -= cost;
     try kept.append(arena, .{ .path = path, .range = range, .lines = file.lines });
@@ -252,8 +266,8 @@ fn format(arena: Allocator, kept: []const Region) Allocator.Error![]const u8 {
     for (kept) |item| {
         const range = item.range;
         try out.print(arena, "\n" ++ ITEM, .{ item.path, range.first, range.last });
-        for (item.lines[range.first - 1 .. range.last]) |line|
-            try out.print(arena, "\n{s}", .{line});
+        for (item.lines[range.first - 1 .. range.last], range.first..) |line, row|
+            try out.print(arena, LINE, .{ row, &model_text.line_tag(line), line });
     }
     try out.appendSlice(arena, "\n" ++ END);
     return out.items;
@@ -262,6 +276,21 @@ const testing = std.testing;
 const ToolBlock = @import("../providers/types.zig").Block;
 const harness_files = @import("../harness/files.zig");
 
+/// One region of the block: `text` is at line `first` of `path`.
+fn shown(
+    arena: Allocator,
+    path: []const u8,
+    first: usize,
+    text: []const u8,
+) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "\n" ++ ITEM, .{ path, first, first + mem.count(u8, text, "\n") });
+    var lines = mem.splitScalar(u8, text, '\n');
+    var row = first;
+    while (lines.next()) |line| : (row += 1)
+        try out.print(arena, LINE, .{ row, &model_text.line_tag(line), line });
+    return out.items;
+}
 test "fold regions: current edit text and earlier reads of the edited file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -338,26 +367,17 @@ test "fold regions: current edit text and earlier reads of the edited file" {
             .{ .tool_result = .{ .call_id = "3", .parts = &.{} } },
         } },
     };
-    const expected =
-        \\[current text] the code you were editing, as the files are now at this fold (newer than
-    ;
-    const head = expected ++ " your earlier reads; copy old from here, not from memory):\n";
-    const body =
-        \\== a.zig lines 8-11:
-        \\/// Last edit.
-        \\fn changed() u8 {
-        \\    return 2;
-        \\}
-        \\== a.zig lines 1-4:
-        \\/// Earlier read.
-        \\fn helper() u8 {
-        \\    return 7;
-        \\}
-        \\[end of current text]
-    ;
     const got = try regions(io, arena, cwd, span, .{ .gate = &gate });
-    try testing.expectEqualStrings(head ++ body, got);
+    try testing.expectEqualStrings(try mem.concat(arena, u8, &.{
+        HEAD,
+        try shown(arena, "a.zig", 8, "/// Last edit.\nfn changed() u8 {\n    return 2;\n}"),
+        try shown(arena, "a.zig", 1, "/// Earlier read.\nfn helper() u8 {\n    return 7;\n}"),
+        "\n" ++ END,
+    }), got);
     const previous = try mem.concat(arena, u8, &.{ "summary\n\n", got, "\n\nafter" });
+    // A block that an older version wrote has another head text and the same start.
+    const older = "summary\n\n" ++ MARK ++ "(newer; copy old from here):\nold\n" ++ END;
+    try testing.expectEqualStrings("summary", try regions_cut(arena, older));
     try testing.expectEqualStrings("summary\n\nafter", try regions_cut(arena, previous));
     try testing.expectEqualStrings("summary", try regions_cut(arena, "summary\n\n" ++ HEAD));
     try testing.expectEqualStrings("", try regions(io, arena, cwd, &.{}, .{ .gate = &gate }));
@@ -428,9 +448,11 @@ test "fold regions: merge padded spans and find an unapplied edit by its first l
             },
         } }} },
     };
+    const notes = "one\ntwo\n three\nfour\nfive\nsix\nSEVEN\neight\nnine\nten";
     try testing.expectEqualStrings(
-        HEAD ++ "\n== notes.txt lines 1-10:\none\ntwo\n three\nfour\nfive\nsix\n" ++
-            "SEVEN\neight\nnine\nten\n" ++ END,
+        try mem.concat(arena, u8, &.{
+            HEAD, try shown(arena, "notes.txt", 1, notes), "\n" ++ END,
+        }),
         try regions(io, arena, cwd, span, .{ .gate = &gate }),
     );
 }
@@ -525,9 +547,13 @@ test "reference: fold regions" {
         },
     });
     const got = try regions(io, arena, cwd, span, access);
-    try testing.expectEqualStrings(HEAD ++ "\n== src/a.odin lines 7-10:\n" ++
-        "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n" ++
-        "== src/a.odin lines 3-5:\nPoint :: struct {\n\tx, y: int,\n}\n" ++ END, got);
+    try testing.expectEqualStrings(try mem.concat(arena, u8, &.{
+        HEAD,
+        try shown(arena, "src/a.odin", 7, "scale :: proc(p: Point, k: int) -> Point {\n" ++
+            "\tq := p\n\treturn {q.x * k, q.y * k}\n}"),
+        try shown(arena, "src/a.odin", 3, "Point :: struct {\n\tx, y: int,\n}"),
+        "\n" ++ END,
+    }), got);
 
     // a failed edit (native tool): its first line is found, indentation ignored
     const failed = try region_span(arena, &.{.{
@@ -537,7 +563,9 @@ test "reference: fold regions" {
         .failed = true,
     }});
     try testing.expectEqualStrings(
-        HEAD ++ "\n== src/a.odin lines 12-12:\nkeep :: proc() {}\n" ++ END,
+        try mem.concat(arena, u8, &.{
+            HEAD, try shown(arena, "src/a.odin", 12, "keep :: proc() {}"), "\n" ++ END,
+        }),
         try regions(io, arena, cwd, failed, access),
     );
     try testing.expectEqualStrings("", try regions(io, arena, cwd, &.{}, access));
@@ -555,7 +583,7 @@ test "reference: fold regions" {
 }
 
 // The reference passes a budget of the head, the end and 60 bytes. Zig has one fixed limit
-// (BLOCK_BYTES_MAX, 6000 bytes), so three large definitions edited later fill the block: the
+// (BLOCK_BYTES_MAX, 7500 bytes), so three large definitions edited later fill the block: the
 // older failed edit does not fit, and the field edit, the newest, comes first as "lines 4-4".
 // reference: src/agent_core/fold_regions_test.odin:52
 test "reference: fold regions keep the newest regions under the block limit" {
@@ -585,7 +613,7 @@ test "reference: fold regions keep the newest regions under the block limit" {
     var b_body: std.ArrayList(u8) = .empty;
     for (0..30) |_| try old_body.appendSlice(arena, line_old ++ "\n");
     for (0..30) |_| try a_body.appendSlice(arena, line_a ++ "\n");
-    for (0..12) |_| try b_body.appendSlice(arena, line_b ++ "\n");
+    for (0..26) |_| try b_body.appendSlice(arena, line_b ++ "\n");
     const a_region = try std.mem.concat(arena, u8, &.{ "a_big :: proc() {\n", a_body.items, "}" });
     const b_region = try std.mem.concat(arena, u8, &.{ "b_big :: proc() {\n", b_body.items, "}" });
     const source = try std.mem.concat(arena, u8, &.{
@@ -629,10 +657,10 @@ test "reference: fold regions keep the newest regions under the block limit" {
     });
     const got = try regions(io, arena, cwd, span, .{ .gate = &gate });
     const expected = try std.mem.concat(arena, u8, &.{
-        HEAD ++ "\n== src/a.odin lines 4-4:\n\tx, y: int,\n== src/a.odin lines 80-93:\n",
-        b_region,
-        "\n== src/a.odin lines 47-78:\n",
-        a_region,
+        HEAD,
+        try shown(arena, "src/a.odin", 4, "\tx, y: int,"),
+        try shown(arena, "src/a.odin", 80, b_region),
+        try shown(arena, "src/a.odin", 47, a_region),
         "\n" ++ END,
     });
     try testing.expectEqualStrings(expected, got);

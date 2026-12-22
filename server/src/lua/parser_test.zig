@@ -479,6 +479,30 @@ test "arena reuse" {
     try testing.expect(try p.parse("return 1", .{}));
 }
 
+// Section 3.3.1 joins a line that starts with `(` to the call above it; this parser starts a new
+// statement when the parenthesis takes a method, a field or a call.
+test "a parenthesis that starts a line and takes a suffix starts a statement" {
+    var p: Parser = undefined;
+    p.init(testing.allocator);
+    defer p.deinit();
+    const cases = [_]struct { []const u8, usize }{
+        .{ "f(1)\n({1, 2}):map(g)", 2 },
+        .{ "local x = y\n(x or {}):map(g)", 2 },
+        .{ "f(1) -- note\n(function() return ')' end)()", 2 },
+        .{ "f(1)\n([=e[)]=e]):upper()", 2 },
+        .{ "f(1)\n(\"a\\\")\" --[[ ) ]] .. 'b'):upper()", 2 },
+        .{ "f\n(1)", 1 },
+        .{ "f\n(1) x = 2", 2 },
+        .{ "f(1)({1}):map(g)", 1 },
+        .{ "f\n  :map(g)\n  :first()", 1 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("source {s}\n", .{case[0]});
+        try testing.expect(try p.parse(case[0], .{}));
+        try testing.expectEqual(case[1], p.ast.get(p.ast.body, .list).len);
+    }
+}
+
 // The source and node bounds.
 test "refusal" {
     var p: Parser = undefined;

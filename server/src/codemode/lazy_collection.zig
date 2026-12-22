@@ -27,6 +27,7 @@ const helpers = @import("helpers.zig");
 const data_helpers = @import("data_helpers.zig");
 const unified_grep = @import("unified_grep.zig");
 const model_text = @import("../harness/model_text.zig");
+const repo_query = @import("../scout/repo_query.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -40,7 +41,7 @@ pub const MAX_CHAIN_DEPTH: u32 = 32;
 pub const MAX_BATCH_SIZE: usize = 16;
 const WALK_DEPTH_MAX: u32 = 32;
 pub const LUA_AGG_ROWS_MAX: i64 = 65_536;
-const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 16_384;
+const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 65_536;
 
 pub const ExecResult = struct {
     text: []const u8,
@@ -705,7 +706,7 @@ pub const Store = struct {
         const res = try cbs.exec(ev, source_spec.helper, encoded);
         if (res.failed or res.details_json.len == 0) return null;
         const prev_mib = ev.json_text_max_mib;
-        ev.json_text_max_mib = @max(prev_mib, 8);
+        ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
         defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         if (decoded.kind != .table) return null;
@@ -751,7 +752,9 @@ pub const Store = struct {
                 const first_e = value.table_next(&ev.o, key_src.u.t, NIL) orelse return false;
                 if (first_e.k.kind != .string or first_e.v.kind != .string) return false;
                 // Only push single-key join maps here; multi-key maps fall back to Lua hash join.
-                if (value.table_next(&ev.o, key_src.u.t, first_e.k) != null) return false;
+                const second_e = value.table_next(&ev.o, key_src.u.t, first_e.k) orelse
+                    return false;
+                if (second_e.k.kind != .nil) return false;
                 lk_v = first_e.k;
                 rk_v = first_e.v;
             } else return false;
@@ -773,9 +776,10 @@ pub const Store = struct {
         var keys: std.ArrayList(Value) = .empty;
 
         if (eval.is_lazy_table(ev, rhs_v.u.t)) {
-            var rhs_complete = false;
-            const rows_t = try self.materialize_distinct_keys_inner(ev, rhs_v.u.t, rk, &rhs_complete) orelse return false;
-            if (!rhs_complete) return false;
+            // Rows of a scan that left files out are the same rows for a join in Lua, and the scan
+            // has its own note, so a partial key list is pushed down too.
+            const rows_t = try self.materialize_distinct_keys_inner(ev, rhs_v.u.t, rk, null) orelse
+                return false;
             const n = value.raw_len(&ev.o, rows_t);
             if (n > @as(i64, @intCast(SEMI_JOIN_PUSHDOWN_KEYS_MAX))) return false;
             var ri: i64 = 1;
@@ -934,7 +938,7 @@ pub const Store = struct {
             }
             const decoded = if (res.details_json.len > 0) blk: {
                 const prev_mib = ev.json_text_max_mib;
-                ev.json_text_max_mib = @max(prev_mib, 8);
+                ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
                 defer ev.json_text_max_mib = prev_mib;
                 break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
             } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
@@ -963,7 +967,7 @@ pub const Store = struct {
             return;
         }
         const prev_mib = ev.json_text_max_mib;
-        ev.json_text_max_mib = @max(prev_mib, 8);
+        ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
         defer ev.json_text_max_mib = prev_mib;
         const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, batch_res.details_json));
         const q_arr = if (decoded.kind == .table)
@@ -1097,7 +1101,7 @@ pub const Store = struct {
         }
         const decoded = if (res.details_json.len > 0) blk: {
             const prev_mib = ev.json_text_max_mib;
-            ev.json_text_max_mib = @max(prev_mib, 8);
+            ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
             defer ev.json_text_max_mib = prev_mib;
             break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
         } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
@@ -1153,6 +1157,10 @@ pub const Store = struct {
             value.raw_get_str(&ev.o, grep_val.u.t, "qid")
         else
             NIL;
+        const orig_skipped: Value = if (grep_val.kind == .table)
+            value.raw_get_str(&ev.o, grep_val.u.t, "skipped")
+        else
+            NIL;
         var post_truncated = false;
         for (target.post_steps) |step| {
             const before_len: i64 = if (cur.kind == .table) blk: {
@@ -1171,7 +1179,14 @@ pub const Store = struct {
             cur.kind == .table and !value.is_soft_error(&ev.o, cur))
         {
             const eff_more = if (post_truncated) value.bool_value(true) else orig_more;
-            cur = try wrap_rows_as_collection(ev, cur.u.t, orig_totals, eff_more, orig_qid);
+            cur = try wrap_rows_as_collection(
+                ev,
+                cur.u.t,
+                orig_totals,
+                eff_more,
+                orig_qid,
+                orig_skipped,
+            );
         }
         if (target.target_table == .none) {
             target.sink_result = cur;
@@ -1213,6 +1228,7 @@ pub const Store = struct {
         if (decoded.kind == .table) {
             try helpers.rows_without_null(ev, decoded.u.t);
             try ensure_tabular_fields(ev, decoded.u.t);
+            try add_derived_columns(ev, decoded.u.t);
             if (target.adapt == .raw_source or target.source.symbols_body or target.source.symbols_context > 0) {
                 try cbs.enrich(
                     ev,
@@ -1232,8 +1248,12 @@ pub const Store = struct {
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
-                if (!is_raw or has_post) {
-                    const warn_more = has_post and !target.explicit_limit;
+                const has_limit = target.explicit_limit or target.source.had_explicit_limit;
+                // A raw result that is only printed shows its own cut; a script that reads its
+                // rows does not see it.
+                const script_reads = is_raw and !ev.lazy_shows and !has_limit;
+                if (!is_raw or has_post or script_reads) {
+                    const warn_more = script_reads or (has_post and !target.explicit_limit);
                     try note_fn(ev, decoded.u.t, target.source.fields_table, target.source.helper, warn_more, is_raw);
                 }
             }
@@ -1667,7 +1687,9 @@ pub const Store = struct {
         const has_lua_post = (pushed < steps.len) or (rem_sink != null);
         const is_db_src = source_spec.is_sql or source_spec.helper == .db;
         if (!explicit_limit) {
-            const row_cap: i64 = if (has_agg or has_lua_post) LUA_AGG_ROWS_MAX else unified_grep.LUA_DEFAULT_ROWS;
+            // The script reads every row; a value that is only printed needs the first ones.
+            const reads_all = has_agg or has_lua_post or adapt == .pluck or !ev.lazy_shows;
+            const row_cap: i64 = if (reads_all) LUA_AGG_ROWS_MAX else unified_grep.LUA_DEFAULT_ROWS;
             try value.raw_set_str(&ev.o, ev.arena, fields, "_rows_limit", value.int_value(row_cap));
             if (is_db_src and has_lua_post and value.raw_get_str(&ev.o, fields, "limit").kind == .nil) {
                 try value.raw_set_str(&ev.o, ev.arena, fields, "limit", value.int_value(@min(LUA_AGG_ROWS_MAX, 2000)));
@@ -1827,7 +1849,7 @@ fn deep_copy_into(ev: *Eval, dst: TableId, src: TableId, depth: u32) LuaFailure!
         ev.o.tables.items(.soft_error)[@backingInt(dst)] = true;
     }
     var k = NIL;
-    for (0..256) |_| {
+    while (true) {
         const e = value.table_next(&ev.o, src, k) orelse break;
         if (e.k.kind == .nil) break;
         const val = if (e.v.kind == .table) blk: {
@@ -2454,6 +2476,7 @@ fn wrap_rows_as_collection(
     orig_totals: Value,
     orig_more: Value,
     orig_qid: Value,
+    orig_skipped: Value,
 ) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     const n = value.raw_len(&ev.o, rows_tbl);
@@ -2541,6 +2564,15 @@ fn wrap_rows_as_collection(
             }
             w.writeByte('\n') catch return error.OutOfMemory;
         }
+    }
+    if (orig_skipped.kind == .table) {
+        try value.raw_set_str(&ev.o, ev.arena, out, "skipped", orig_skipped);
+        var skipped: unified_grep.SkipCounts = .{};
+        inline for (comptime std.enums.values(unified_grep.SkipReason)) |reason| {
+            const count = value.raw_get_str(&ev.o, orig_skipped.u.t, @tagName(reason));
+            if (count.kind == .int) @field(skipped, @tagName(reason)) = @intCast(count.u.i);
+        }
+        w.writeAll(try unified_grep.skip_note(ev.arena, skipped)) catch return error.OutOfMemory;
     }
     try value.raw_set_str(&ev.o, ev.arena, out, "text", try value.str_copy(&ev.o, ev.arena, txt.written()));
     ev.o.tables.items(.meta)[@backingInt(out)] = .text;
@@ -2719,6 +2751,83 @@ fn ensure_tabular_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
         try value.raw_set_str(&ev.o, ev.arena, tbl, "more", value.bool_value(false));
     }
 }
+/// Columns that a filter computes and that a default row does not print.
+const DerivedColumn = enum {
+    in_test,
+    dir,
+    name,
+    @"pub",
+    leaf,
+    receiver,
+    is_external,
+    resolved_path,
+};
+
+/// Lets a callback read the derived columns of the rows in `tbl`: `r.pub` has the value that
+/// `:where{pub=...}` compares. The rows print as before, because no key is added to them.
+fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
+    const rows = value.raw_get_str(&ev.o, tbl, "rows");
+    if (rows.kind != .table) return;
+    const count = value.raw_len(&ev.o, rows.u.t);
+    if (count == 0) return;
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const index = try lib.builtin(ev, "__index", derived_index);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const row = value.raw_get(&ev.o, rows.u.t, value.int_value(i));
+        if (row.kind != .table) continue;
+        if (value.raw_get_str(&ev.o, row.u.t, "path").kind != .string) continue;
+        ev.o.tables.items(.mt)[@backingInt(row.u.t)] = mt;
+    }
+}
+
+fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const row = lib.arg(args, 0);
+    const key = lib.arg(args, 1);
+    if (row.kind != .table or key.kind != .string) return lib.ret1(ev, NIL);
+    const column = std.meta.stringToEnum(DerivedColumn, value.as_str(&ev.o, key)) orelse
+        return lib.ret1(ev, NIL);
+    // Only a files{} row has `ext`; the name of another row is not the name of its file.
+    if (column == .name and value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil)
+        return lib.ret1(ev, NIL);
+    const source = value.raw_get_str(&ev.o, row.u.t, switch (column) {
+        .in_test, .dir, .name => "path",
+        .@"pub" => "signature",
+        .leaf, .receiver => "callee",
+        .is_external, .resolved_path => "resolved_callee",
+    });
+    if (source.kind != .string) return lib.ret1(ev, NIL);
+    const text = value.as_str(&ev.o, source);
+    return lib.ret1(ev, switch (column) {
+        .in_test => value.bool_value(repo_query.is_test_path(text)),
+        .@"pub" => value.bool_value(repo_query.is_public(
+            row_string(ev, row.u.t, "path"),
+            row_string(ev, row.u.t, "name"),
+            text,
+        )),
+        .is_external => value.bool_value(repo_query.is_external_callee(text)),
+        .resolved_path => try value.str_copy(
+            &ev.o,
+            ev.arena,
+            repo_query.extract_resolved_path(text),
+        ),
+        .dir => try value.str_copy(&ev.o, ev.arena, repo_query.file_dir(text)),
+        .name => try value.str_copy(&ev.o, ev.arena, std.fs.path.basename(text)),
+        .leaf => try value.str_copy(&ev.o, ev.arena, repo_query.split_callee_parts(text).leaf),
+        .receiver => try value.str_copy(
+            &ev.o,
+            ev.arena,
+            repo_query.split_callee_parts(text).receiver,
+        ),
+    });
+}
+
+/// The string in the field `key` of a row, or "".
+fn row_string(ev: *Eval, row: TableId, key: []const u8) []const u8 {
+    const cell = value.raw_get_str(&ev.o, row, key);
+    return if (cell.kind == .string) value.as_str(&ev.o, cell) else "";
+}
 
 fn rows_of(ev: *const Eval, decoded: Value) ?TableId {
     if (decoded.kind != .table) return null;
@@ -2731,7 +2840,12 @@ fn adapt_result(ev: *Eval, decoded: Value, mode: AdaptMode) LuaFailure!Value {
     switch (mode) {
         .raw_source => return decoded,
         .rows_list, .agg_rows => {
-            if (rows_of(ev, decoded)) |rt| return value.table_value(rt);
+            if (rows_of(ev, decoded)) |rt| {
+                // Rows of a decoded result are a list as those of a helper are.
+                const tag = &ev.o.tables.items(.meta)[@backingInt(rt)];
+                if (tag.* == .none) tag.* = .array;
+                return value.table_value(rt);
+            }
             return value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array));
         },
         .pluck => |col| {

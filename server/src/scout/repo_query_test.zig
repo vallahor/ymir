@@ -451,6 +451,64 @@ test "repo_query: agg, having, formats, where operators, and queries batching" {
     }
 }
 
+test "repo_query: a guessed row obeys where, a computed count and a row count" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "ios/App.swift",
+        \\public func bootApp() {
+        \\    launchEngine(1)
+        \\}
+        \\public func stopApp() {
+        \\    launchEngine(2)
+        \\}
+    );
+    const kept = try run_repo_query(&fx.scout, arena,
+        \\{"from":"symbols","path":"ios","where":{"name":"bootApp"}}
+    , true);
+    try std.testing.expect(std.mem.find(u8, kept.details_json, "bootApp") != null);
+    try std.testing.expect(std.mem.find(u8, kept.details_json, "stopApp") == null);
+    const calls = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"ios","where":{"callee":"absent"}}
+    , true);
+    errdefer std.debug.print("{s}\n", .{calls.details_json});
+    try std.testing.expect(std.mem.find(u8, calls.details_json, "\"rows\":[]") != null);
+}
+
+test "repo_query: a call names the function that holds it, for each grammar" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const files = [_][2][]const u8{
+        .{ "poly/a.c", "void holder(struct buf *b) { b->go(1); }\n" },
+        .{
+            "poly/b.cpp",
+            "struct S { int n; };\nint holder(S *s) { int t = 0; t += s->go(); return t; }\n",
+        },
+        .{ "poly/c.cs", "class C {\n  int holder() { int x = go(); return x; }\n}\n" },
+        .{ "poly/d.php", "<?php\nclass C { function holder() { return $this->go(); } }\n" },
+        .{ "poly/e.js", "const o = 1;\nfunction holder() {\n  const x = go();\n  return x;\n}\n" },
+        .{ "poly/f.java", "class C {\n  int holder() { int x = go(); return x; }\n}\n" },
+        .{ "poly/g.lua", "local M = {}\nM.holder = function()\n  return go()\nend\n" },
+    };
+    for (files) |file| try TestFixture.write_file(fx.tmp.dir, file[0], file[1]);
+    const calls = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"poly","where":{"leaf":"go"},"select":["path","enclosing"]}
+    , true);
+    errdefer std.debug.print("{s}\n", .{calls.details_json});
+    var held: u32 = 0;
+    var at: usize = 0;
+    while (std.mem.findPos(u8, calls.details_json, at, "holder\"")) |found| {
+        at = found + 1;
+        held += 1;
+    }
+    try std.testing.expectEqual(files.len, held);
+}
+
 test "repo_query: grammar-less and uninstalled-grammar fallback and install hint" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -580,6 +638,59 @@ test "repo_query: glob_match expands {a,b} groups within the limits" {
     try std.testing.expect(!glob_match(wide, "aaa"));
 }
 
+test "repo_query: a glob with a slash is read from path" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_][3][]const u8{
+        .{ "src", "git/*.zig", "src/git/*.zig" },
+        .{ "src", "src/git/*.zig", "src/git/*.zig" },
+        .{ "src/", "/git/*.zig", "src/git/*.zig" },
+        .{ "src", "*.zig,!git/{a,b}.zig", "*.zig,!src/git/{a,b}.zig" },
+        .{ "src", "srcs/*.zig", "src/srcs/*.zig" },
+        .{ ".", "git/*.zig", "git/*.zig" },
+        .{ "/opt/lib", "a/*.md", "/opt/lib/a/*.md" },
+    };
+    for (cases) |case| {
+        const scoped = try repo_query.scope_glob(arena, &.{case[0]}, case[1]);
+        try std.testing.expectEqualStrings(case[2], scoped);
+    }
+    const two = try repo_query.scope_glob(arena, &.{ "a", "b" }, "x/*.zig,*.md");
+    try std.testing.expectEqualStrings("a/x/*.zig,b/x/*.zig,*.md", two);
+    const plain = try repo_query.expand_glob(arena, "src/{a,b}.zig");
+    try std.testing.expectEqual(@as(usize, 2), plain.len);
+    try std.testing.expectEqualStrings("src/a.zig", plain[0]);
+    try std.testing.expectEqualStrings("src/b.zig", plain[1]);
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "lib/git/a.txt", "a\n");
+    try TestFixture.write_file(fx.tmp.dir, "lib/log/b.txt", "b\n");
+    const requests = [_]struct { args: []const u8, path: []const u8 }{
+        .{
+            .args = "{\"from\":\"files\",\"path\":\"lib\",\"glob\":\"git/*.txt\"}",
+            .path = "lib/git/a.txt",
+        },
+        .{
+            .args = "{\"from\":\"files\",\"path\":\"lib\",\"glob\":\"*.txt,!git/*\"}",
+            .path = "lib/log/b.txt",
+        },
+        // A root that is a file is matched with its whole path.
+        .{
+            .args = "{\"from\":\"files\",\"path\":\"lib/git/a.txt\",\"glob\":\"lib/**/*.txt\"}",
+            .path = "lib/git/a.txt",
+        },
+    };
+    for (requests) |request| {
+        const res = try run_repo_query(&fx.scout, arena, request.args, true);
+        try std.testing.expect(!res.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, res.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings(request.path, rows[0].object.get("path").?.string);
+    }
+}
 test "repo_query: path_depth counts from an absolute root as from a relative one" {
     try std.testing.expectEqual(1, repo_query.path_depth("docs", "docs/a.md"));
     try std.testing.expectEqual(2, repo_query.path_depth("docs/", "docs/api/a.md"));

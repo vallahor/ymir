@@ -270,6 +270,8 @@ pub const Eval = struct {
     on_force_lazy: ?*const fn (ev: *Eval, target: TableId) Error!void = null,
     on_force_values: ?*const fn (ev: *Eval, values: []const Value) Error!void = null,
     on_force_all_lazy: ?*const fn (ev: *Eval) Error!void = null,
+    /// A lazy result is made only to be printed, so its first rows are enough.
+    lazy_shows: bool = false,
     on_lazy_distinct_keys: ?*const fn (ev: *Eval, target: TableId, key: []const u8) Error!?TableId = null,
     lazy_created: u32 = 0,
     lazy_store: ?*anyopaque = null,
@@ -662,7 +664,7 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
                 k,
                 site,
             );
-            return v;
+            return own_rows(ev, t, k);
         },
         .string => {
             assert(ev.string_mt != .none);
@@ -696,6 +698,12 @@ fn watched(ev: *Eval, k: Value) void {
     if (ev.on_watch) |on_watch| on_watch(ev, k);
 }
 
+/// The value of a key that table `t` does not have: `rows` of a list that a tool or a helper made
+/// is the list, so `xs:agg(...).rows` gives the rows of a lazy collection and of a plain list.
+fn own_rows(ev: *const Eval, t: Value, k: Value) Value {
+    if (k.kind != .string or ev.o.tables.items(.meta)[@backingInt(t.u.t)] != .array) return NIL;
+    return if (std.mem.eql(u8, value.as_str(&ev.o, k), "rows")) t else NIL;
+}
 /// index_value for a constant string key, hashed once (eval_ast.Code).
 fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
     switch (t.kind) {
@@ -710,7 +718,7 @@ fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
                 value.str_value(key.s),
                 site,
             );
-            return v;
+            return own_rows(ev, t, value.str_value(key.s));
         },
         .string => {
             assert(ev.string_mt != .none);

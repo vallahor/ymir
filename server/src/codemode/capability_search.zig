@@ -190,11 +190,13 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "grep",
         .kind = .builtin,
         .summary = "Search literal or regex patterns across files; returns Collection ({rows, paths, qid, total, totals, text}); chain :where/:select/:agg/:take/:read/:edit.",
-        .signature = "grep{pattern, path?, glob?, regex?, extract?, multiline?, kinds?, context?, body?}",
+        .signature = "grep{pattern, path?, glob?, regex?, extract?, multiline?, kinds?, " ++
+            "context?, body?, binary?}",
         .example = "local g = grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"}; text(g:read())",
         .tags = &.{ "search", "rg", "find", "match", "regex", "text" },
         .args = &.{
-            "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
+            "pattern", "path",    "glob", "regex",  "extract", "multiline",
+            "kinds",   "context", "body", "binary",
         },
     },
     .{

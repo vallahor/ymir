@@ -11,22 +11,32 @@
 
 (struct_specifier
   "struct" @context
-  name: (_) @name) @item
+  name: (_) @name
+  body: (_)) @item
 
 (union_specifier
   "union" @context
-  name: (_) @name) @item
+  name: (_) @name
+  body: (_)) @item
 
 (enum_specifier
   "enum" @context
-  name: (_) @name) @item
+  name: (_) @name
+  body: (_)) @item
 
 (enumerator
   name: (_) @name) @item
 
 (field_declaration
   type: (_) @context
-  declarator: (field_identifier) @name) @item
+  declarator: [
+    (field_identifier) @name
+    (array_declarator
+      declarator: (field_identifier) @name)
+    (pointer_declarator
+      "*" @context
+      declarator: (field_identifier) @name)
+  ]) @item
 
 (type_definition
   "typedef" @context

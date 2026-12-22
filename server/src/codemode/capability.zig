@@ -159,6 +159,126 @@ fn floor_in(
     return null;
 }
 
+/// Folders under the home, in lower case, that hold the login databases of the system, of
+/// browsers, of mail programs and of password managers. A search reads binary files, so it must
+/// not open them.
+const CREDENTIAL_STORES = [_][]const u8{
+    // macOS.
+    "library/keychains",
+    "library/cookies",
+    "library/httpstorages",
+    "library/accounts",
+    "library/webkit",
+    "library/safari",
+    "library/thunderbird",
+    "library/containers/com.apple.safari",
+    "library/containers/com.1password",
+    "library/containers/com.bitwarden",
+    "library/group containers/2bua8c4s2c.com.1password",
+    "library/application support/google/chrome",
+    "library/application support/chromium",
+    "library/application support/bravesoftware",
+    "library/application support/microsoft edge",
+    "library/application support/arc",
+    "library/application support/vivaldi",
+    "library/application support/firefox",
+    "library/application support/com.operasoftware",
+    "library/application support/orion",
+    "library/application support/zen",
+    "library/application support/librewolf",
+    "library/application support/1password",
+    "library/application support/bitwarden",
+    "library/application support/keepassxc",
+    // Linux.
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/bravesoftware",
+    ".config/microsoft-edge",
+    ".config/vivaldi",
+    ".config/opera",
+    ".config/1password",
+    ".config/bitwarden",
+    ".config/keepassxc",
+    ".cache/keepassxc",
+    ".mozilla",
+    ".librewolf",
+    ".zen",
+    ".thunderbird",
+    ".pki/nssdb",
+    ".local/share/keyrings",
+    ".local/share/kwalletd",
+    "snap/firefox",
+    "snap/chromium",
+    "snap/brave",
+    "snap/opera",
+    "snap/thunderbird",
+    "snap/bitwarden",
+    "snap/keepassxc",
+    ".var/app/org.mozilla",
+    ".var/app/org.chromium",
+    ".var/app/com.google.chrome",
+    ".var/app/com.brave.browser",
+    ".var/app/com.microsoft.edge",
+    ".var/app/com.vivaldi",
+    ".var/app/com.opera",
+    ".var/app/io.gitlab.librewolf",
+    ".var/app/app.zen_browser",
+    ".var/app/com.bitwarden",
+    ".var/app/com.onepassword",
+    ".var/app/org.keepassxc",
+    // Windows.
+    "appdata/local/google/chrome",
+    "appdata/local/chromium",
+    "appdata/local/bravesoftware",
+    "appdata/local/microsoft/edge",
+    "appdata/local/vivaldi",
+    "appdata/local/opera software",
+    "appdata/local/packages/thebrowsercompany.arc",
+    "appdata/local/1password",
+    "appdata/local/keepassxc",
+    "appdata/local/microsoft/credentials",
+    "appdata/local/microsoft/vault",
+    "appdata/roaming/mozilla",
+    "appdata/roaming/opera software",
+    "appdata/roaming/librewolf",
+    "appdata/roaming/zen",
+    "appdata/roaming/thunderbird",
+    "appdata/roaming/bitwarden",
+    "appdata/roaming/keepassxc",
+    "appdata/roaming/microsoft/credentials",
+    "appdata/roaming/microsoft/protect",
+    "appdata/roaming/microsoft/vault",
+    "appdata/roaming/microsoft/systemcertificates",
+};
+
+/// Whether the lower case path `low` is in a credential store of one of `homes`, or in the
+/// keychain folder of the system.
+fn credential_store(homes: [2][]const u8, low: []const u8) bool {
+    if (SandboxProfile.in_tree(low, "/library/keychains")) return true;
+    for (homes) |home| {
+        if (home.len == 0 or !SandboxProfile.in_tree(low, home)) continue;
+        const rest = std.mem.trimStart(u8, low[home.len..], "/\\");
+        for (CREDENTIAL_STORES) |store| {
+            if (rest.len < store.len or !same_path(rest[0..store.len], store)) continue;
+            // A channel or a package adds a suffix: `chrome beta`, `google-chrome-beta`.
+            if (rest.len == store.len) return true;
+            if (std.mem.findScalar(u8, "/\\ -_.", rest[store.len]) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn same_path(path: []const u8, store: []const u8) bool {
+    for (path, store) |a, b| {
+        if (a != b and !(b == '/' and is_separator(a))) return false;
+    }
+    return true;
+}
+
+fn is_separator(byte: u8) bool {
+    return byte == '/' or byte == '\\';
+}
+
 /// The floor secret the real path `abs` names, else null.
 fn floor_name(arena: Allocator, profile: Profile, abs: []const u8) Allocator.Error!?[]const u8 {
     return floor_in(arena, try home_lows(arena, profile), abs);
@@ -265,8 +385,8 @@ pub const ReadFilter = struct {
     }
 
     /// Whether a search may read the absolute path `abs`: no `.env*` file, no hidden tree, no
-    /// floor secret, and the policy's read rules, on the path as written and on its real path.
-    /// A path that does not resolve is not read.
+    /// floor secret, no credential store, and the policy's read rules, on the path as written
+    /// and on its real path. A path that does not resolve is not read.
     pub fn allows(
         filter: *const ReadFilter,
         arena: Allocator,
@@ -279,14 +399,31 @@ pub const ReadFilter = struct {
             error.PathUnresolved, error.NotAbsolute => return false,
         };
         for ([_][]const u8{ lexical, real }) |path| {
-            if (policy_rules.env_file(path)) return false;
-            for (filter.hide_roots) |root| {
-                if (SandboxProfile.in_tree(path, root)) return false;
-            }
-            if (try floor_in(arena, filter.homes, path) != null) return false;
-            if (filter.policy) |policy| if (!try policy.allows(arena, path)) return false;
+            if (!try filter.allows_path(arena, path)) return false;
         }
-        return true;
+        // The system follows a link before the `..` after it; `lexical` does not.
+        const io = filter.profile.io orelse return true;
+        if (!paths.has_parent_step(abs)) return true;
+        const opened = std.Io.Dir.cwd().realPathFileAlloc(io, abs, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        return filter.allows_path(arena, opened);
+    }
+
+    fn allows_path(
+        filter: *const ReadFilter,
+        arena: Allocator,
+        path: []const u8,
+    ) Allocator.Error!bool {
+        if (policy_rules.env_file(path)) return false;
+        for (filter.hide_roots) |root| {
+            if (SandboxProfile.in_tree(path, root)) return false;
+        }
+        if (try floor_in(arena, filter.homes, path) != null) return false;
+        const low = try std.ascii.allocLowerString(arena, path);
+        if (credential_store(filter.homes, low)) return false;
+        return if (filter.policy) |policy| policy.allows(arena, path) else true;
     }
 };
 
@@ -402,6 +539,20 @@ test "capability: the search read filter skips .env, hide trees, home secrets an
         "/repo/secrets/key.txt", "/home/user/.aws/credentials", "/home/user/.ssh/id_rsa",
     };
     for (denied) |path| try std.testing.expect(!try filter.allows(arena, path));
+    const stores = [_][]const u8{
+        "Library/Application Support/Google/Chrome Beta/Default/Login Data",
+        ".config/google-chrome-unstable/Default/Login Data",
+        "snap/firefox/common/.mozilla/firefox/x/logins.json",
+        ".var/app/org.mozilla.firefox/x/key4.db",
+        "AppData/Local/Google/Chrome SxS/User Data/Default/Login Data",
+        "AppData/Roaming/Microsoft/Protect/S-1/key",
+        ".thunderbird/x/logins.json",
+    };
+    for (stores) |store| {
+        const path = try std.fs.path.join(arena, &.{ "/home/user", store });
+        try std.testing.expect(!try filter.allows(arena, path));
+    }
+    try std.testing.expect(try filter.allows(arena, "/home/user/.config/operator/a.txt"));
     try std.testing.expect(try filter.allows(arena, "/repo/src/main.zig"));
     try std.testing.expect(try filter.allows(arena, "/repo/.env.example"));
 }
@@ -503,6 +654,9 @@ test "capability: links, `..` and a linked home cannot reach a hidden path or a 
     try tmp.dir.symLink(io, "real_home", "home", .{ .is_directory = true });
     try tmp.dir.symLink(io, ".env", "repo/innocent.txt", .{});
     try tmp.dir.symLink(io, "private", "repo/view", .{ .is_directory = true });
+    // `out/../.ssh/id_rsa` is `repo/.ssh/id_rsa` by name, and the key by the link.
+    try tmp.dir.createDirPath(io, "real_home/docs");
+    try tmp.dir.symLink(io, "../real_home/docs", "repo/out", .{ .is_directory = true });
     const top = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const repo = try std.fs.path.join(arena, &.{ top, "repo" });
     const roots = [_][]const u8{repo};
@@ -526,7 +680,8 @@ test "capability: links, `..` and a linked home cannot reach a hidden path or a 
 
     const filter: ReadFilter = try .init(arena, profile, null);
     const denied = [_][]const u8{
-        "innocent.txt", "view/a.txt", "src/../private/a.txt", "src/../.env",
+        "innocent.txt",       "view/a.txt", "src/../private/a.txt", "src/../.env",
+        "out/../.ssh/id_rsa",
     };
     for (denied) |rel| {
         errdefer std.debug.print("allowed: {s}\n", .{rel});

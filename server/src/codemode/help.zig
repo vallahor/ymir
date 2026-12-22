@@ -763,8 +763,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "with dry=true; skips files >1 MiB); force=true accepts syntax-guard refusals." },
     .{ "grep", "grep{pattern:string|string[], path?:string|string[], glob?:string, " ++
         "regex?:boolean, icase?:boolean, extract?:boolean, multiline?:boolean, kinds?:{\"code\"|\"comment\"|\"string\"}, " ++
-        "context?:integer, body?:boolean} -> Collection ({rows, count, total, totals, more, qid, paths, text}): " ++
+        "context?:integer, body?:boolean, binary?:boolean} -> " ++
+        "Collection ({rows, count, total, totals, more, qid, paths, skipped?, text}): " ++
         "text/regex search with match/captures/named fields, multiline, kinds, and enclosing body=true. " ++
+        "Skips binary and >4 MiB files: a folder counts them in skipped, a direct path " ++
+        "is an error; binary=true searches them, 1 row/match with a short excerpt " ++
+        "(no context/body/kinds/multiline). " ++
         "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...), :read(), :edit{} on the returned Collection." },
     .{ "http", "http{url:string, " ++
         "method?:\"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|\"HEAD\", " ++
@@ -1018,7 +1022,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "grep", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "pattern", "path", "glob", "regex", "extract", "multiline", "kinds", "context", "body",
+                "pattern", "path",    "glob", "regex",  "extract", "multiline",
+                "kinds",   "context", "body", "binary",
             },
             .required = &.{"pattern"},
         },
@@ -1758,7 +1763,9 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "grep",
         \\[
-        \\    {"mode":"data","optional":["groups","qid","total","totals","truncated"],"required":["rows","count","more","paths","mode","text"],"shape":"table","when":"default (without context, expand, or body)"},
+        \\    {"mode":"data","optional":["groups","qid","skipped","total","totals","truncated"],
+        \\     "required":["rows","count","more","paths","mode","text"],
+        \\     "shape":"table","when":"default (without context, expand, or body)"},
         \\    {"mode":"text","shape":"string","when":"with context, expand, or body"},
         \\    {"item":{"optional":["col","symbol","kind","last","def","before","after"],
         \\      "required":["path","line","text"]},"mode":"lines",

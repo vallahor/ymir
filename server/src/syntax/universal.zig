@@ -192,6 +192,12 @@ pub fn split_callee_parts(callee: []const u8) CalleeParts {
             sep_len = 1;
         }
     }
+    if (std.mem.findLast(u8, callee, "->")) |pos| {
+        if (best_pos == null or pos > best_pos.?) {
+            best_pos = pos;
+            sep_len = 2;
+        }
+    }
     if (best_pos) |pos| {
         return .{ .receiver = callee[0..pos], .leaf = callee[pos + sep_len ..] };
     }
@@ -427,6 +433,17 @@ fn extract_file_aliases(arena: Allocator, file_path: []const u8, source: []const
     return map;
 }
 
+/// Whether `wanted` names the callee `candidate`: the same text, or a plain name that is the
+/// last member of it (`foo` for `mod.foo`, `ns::foo` and `ptr->foo`).
+pub fn names_callee(candidate: []const u8, wanted: []const u8) bool {
+    if (std.mem.eql(u8, candidate, wanted)) return true;
+    if (wanted.len == 0 or std.mem.findAny(u8, wanted, ".:>") != null) return false;
+    if (!std.mem.endsWith(u8, candidate, wanted)) return false;
+    const before = candidate[0 .. candidate.len - wanted.len];
+    return std.mem.endsWith(u8, before, ".") or std.mem.endsWith(u8, before, ":") or
+        std.mem.endsWith(u8, before, "->");
+}
+
 /// Optional pushdown filter for `extract_refs_filtered` / `extract_calls_filtered`.
 /// Filtering before `rows.append` avoids saturating `ROWS_PER_FILE_MAX` on unrelated
 /// identifiers in large files.
@@ -468,18 +485,9 @@ pub const NameFilter = struct {
             } else {
                 var ok = false;
                 for (self.names) |wanted| {
-                    if (std.mem.eql(u8, candidate, wanted)) {
+                    if (names_callee(candidate, wanted)) {
                         ok = true;
                         break;
-                    }
-                    if (std.mem.findAny(u8, wanted, ".:") == null and
-                        candidate.len > wanted.len and std.mem.endsWith(u8, candidate, wanted))
-                    {
-                        const sep = candidate[candidate.len - wanted.len - 1];
-                        if (sep == '.' or sep == ':') {
-                            ok = true;
-                            break;
-                        }
                     }
                 }
                 if (!ok) return false;
@@ -2589,41 +2597,63 @@ const EnclosingCursor = struct {
             }
         }
         var write: usize = 0;
-        var best: []const u8 = "";
-        var best_span: u32 = std.math.maxInt(u32);
-        var in_test = false;
+        var nearest: Nearest = .{};
         for (self.active[0..self.active_len]) |idx| {
             const def = self.defs[idx];
             if (def.last < line) continue;
             self.active[write] = idx;
             write += 1;
-            if (def.kind == .@"test") in_test = true;
-            const span = def.last - def.first;
-            if (span <= best_span) {
-                best_span = span;
-                best = def.name;
-            }
+            nearest.add(def);
         }
         self.active_len = write;
-        return .{ .name = best, .in_test = in_test };
+        return nearest.info();
+    }
+};
+
+/// The definition that encloses a line. Inside a function, a variable or a constant that spans
+/// the line is a local and encloses nothing; two definitions with the same lines give the function.
+const Nearest = struct {
+    scope: Pick = .{},
+    any: Pick = .{},
+    in_function: bool = false,
+    in_test: bool = false,
+
+    const Pick = struct {
+        name: []const u8 = "",
+        span: u32 = std.math.maxInt(u32),
+        function: bool = false,
+
+        fn offer(pick: *Pick, def: Finder.Def, function: bool) void {
+            const span = def.last - def.first;
+            if (span > pick.span) return;
+            if (span == pick.span and pick.function and !function) return;
+            pick.* = .{ .name = def.name, .span = span, .function = function };
+        }
+    };
+
+    fn add(nearest: *Nearest, def: Finder.Def) void {
+        const function = switch (def.kind) {
+            .function, .method, .procedure, .@"test" => true,
+            else => false,
+        };
+        nearest.in_function = nearest.in_function or function;
+        nearest.in_test = nearest.in_test or def.kind == .@"test";
+        nearest.any.offer(def, function);
+        if (def.kind != .variable and def.kind != .constant) nearest.scope.offer(def, function);
+    }
+
+    fn info(nearest: *const Nearest) EnclosingCursor.EnclosingInfo {
+        const pick = if (nearest.in_function) nearest.scope else nearest.any;
+        return .{ .name = pick.name, .in_test = nearest.in_test };
     }
 };
 
 fn enclosing_info(defs: []const Finder.Def, line: u32) EnclosingCursor.EnclosingInfo {
-    var best: []const u8 = "";
-    var best_span: u32 = std.math.maxInt(u32);
-    var in_test = false;
+    var nearest: Nearest = .{};
     for (defs) |def| {
-        if (def.first <= line and line <= def.last) {
-            if (def.kind == .@"test") in_test = true;
-            const span = def.last - def.first;
-            if (span <= best_span) {
-                best_span = span;
-                best = def.name;
-            }
-        }
+        if (def.first <= line and line <= def.last) nearest.add(def);
     }
-    return .{ .name = best, .in_test = in_test };
+    return nearest.info();
 }
 
 /// One-pass newline offset index for O(1) `line_text(line_1based)` lookups.

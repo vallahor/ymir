@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const assert = std.debug.assert;
+const def_kind = @import("def_kind.zig");
 const universal = @import("../syntax/universal.zig");
 const ast_query = @import("../syntax/ast_query.zig");
 const ts = @import("../syntax/ts.zig");
@@ -272,6 +273,8 @@ pub const RunOptions = struct {
     /// Scan workers; null: one per core up to `SCAN_THREADS_MAX`. Tests set 1 for the serial
     /// reference.
     scan_workers: ?u32 = null,
+    /// The rows go to a step of the script, so the scan takes the bounds of a grouped query.
+    reads_all: bool = false,
 };
 
 fn resolve_searcher(scout: *Scout, opts: RunOptions) ?*Searcher {
@@ -313,7 +316,11 @@ const DEFAULT_SCOUT_PARSES_MAX: u32 = (scout_query.Bounds{}).parses_max;
 const REPO_PARSES_MAX: u32 = 512;
 const FULL_PARSES_MAX: u32 = 4096;
 
-fn effective_repo_parses_max(scout: *const Scout, obj: std.json.ObjectMap) u32 {
+fn effective_repo_parses_max(
+    scout: *const Scout,
+    obj: std.json.ObjectMap,
+    opts: RunOptions,
+) u32 {
     const configured = scout.effective_bounds().parses_max;
     // Honor explicit low test overrides (e.g. `fx.scout.bounds.parses_max = 1`).
     if (configured < DEFAULT_SCOUT_PARSES_MAX) return configured;
@@ -322,20 +329,20 @@ fn effective_repo_parses_max(scout: *const Scout, obj: std.json.ObjectMap) u32 {
     const has_group = obj.get("group") != null or obj.get("agg") != null;
     const has_where = obj.get("where") != null;
     const has_explicit_paths = obj.get("paths") != null;
-    if (is_full or is_count or has_group or has_where or has_explicit_paths) {
+    if (is_full or is_count or has_group or has_where or has_explicit_paths or opts.reads_all) {
         return @max(configured, FULL_PARSES_MAX);
     }
     return @max(configured, REPO_PARSES_MAX);
 }
-fn effective_scan_rows_max(obj: std.json.ObjectMap) usize {
+fn effective_scan_rows_max(obj: std.json.ObjectMap, opts: RunOptions) usize {
     const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
     const is_agg = obj.get("group") != null or obj.get("agg") != null;
-    return if (is_full or is_agg) SCAN_ROWS_AGG_MAX else SCAN_ROWS_MAX;
+    return if (is_full or is_agg or opts.reads_all) SCAN_ROWS_AGG_MAX else SCAN_ROWS_MAX;
 }
-fn effective_parse_deadline_ms(obj: std.json.ObjectMap) u64 {
+fn effective_parse_deadline_ms(obj: std.json.ObjectMap, opts: RunOptions) u64 {
     const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
     const is_agg = obj.get("group") != null or obj.get("agg") != null;
-    return if (is_full or is_agg) PARSE_DEADLINE_AGG_MS else PARSE_DEADLINE_MS;
+    return if (is_full or is_agg or opts.reads_all) PARSE_DEADLINE_AGG_MS else PARSE_DEADLINE_MS;
 }
 
 /// Runs a unified repository/AST query from raw JSON arguments.
@@ -1322,7 +1329,7 @@ fn run_batch_parallel(
             .request => |r| r.roots,
             .failure => &.{},
         };
-        const glob_pat = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+        const glob_pat = try request_glob(scout, arena, obj, roots);
         const lang_filter = if (obj.get("lang")) |v| (if (v == .string) v.string else "") else "";
         const where_val = obj.get("where");
         const path_prefix: []const u8 = if (where_val) |wv| extract_where_path_prefix(wv) else "";
@@ -1353,7 +1360,7 @@ fn run_batch_parallel(
             .icase_any_groups = icase_any_groups.items,
         };
         const has_literals = literals.items.len > 0 or any_groups.items.len > 0;
-        const parses_max = effective_repo_parses_max(scout, obj);
+        const parses_max = effective_repo_parses_max(scout, obj, opts);
         const valid_glob = glob_brace_error(glob_pat) == null;
         var admitted = roots.len > 0 and valid_glob;
         if (admitted) {
@@ -1881,8 +1888,9 @@ fn execute_single(
     cache: *ScanCache,
     batch_rows: *const std.hash_map.String([]Row),
     start_file_index: usize,
-    opts: RunOptions,
+    run_opts: RunOptions,
 ) Allocator.Error!QueryOutcome {
+    var opts = run_opts;
     var request = request_in;
     var obj = request.object;
     var issues: std.ArrayList(Issue) = .empty;
@@ -1979,7 +1987,10 @@ fn execute_single(
         scout_query.option(obj.get("_rows_limit"), 0, 1)
     else
         null;
-    const lua_cap: u32 = if (obj.get("group") != null) LUA_AGG_ROWS_MAX else LUA_ROWS_MAX;
+    // More rows than a shown page: a step of the script reads them all.
+    opts.reads_all = if (lua_rows_limit) |lr| lr > LUA_ROWS_MAX else false;
+    const wide = opts.reads_all or obj.get("group") != null;
+    const lua_cap: u32 = if (wide) LUA_AGG_ROWS_MAX else LUA_ROWS_MAX;
     const capped_limit: u32 = if (lua_rows_limit) |lr|
         @min(@max(lr, text_limit_capped), lua_cap)
     else
@@ -2097,8 +2108,8 @@ fn execute_single(
             }
         }
 
-        const glob_pat = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
-        if (glob_brace_error(glob_pat)) |why| {
+        const raw_glob = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+        if (glob_brace_error(raw_glob)) |why| {
             return .{
                 .entity_name = from_name,
                 .request = request,
@@ -2115,6 +2126,7 @@ fn execute_single(
                 .issues = issues.items,
             };
         }
+        const glob_pat = try request_glob(scout, arena, obj, roots);
         const lang_filter = if (obj.get("lang")) |v| (if (v == .string) v.string else "") else "";
 
         // Collect literal pre-filters from `where` + `contains` + `literal` + `match`
@@ -2408,10 +2420,7 @@ fn execute_single(
             const has_filter = obj.get("where") != null or obj.get("contains") != null or
                 obj.get("literal") != null or obj.get("match") != null;
             if (entity != .ast and has_filter) {
-                const glob_pat = if (obj.get("glob")) |v|
-                    (if (v == .string) v.string else "")
-                else
-                    "";
+                const glob_pat = try request_glob(scout, arena, obj, roots);
                 const lang_filter = if (obj.get("lang")) |v|
                     (if (v == .string) v.string else "")
                 else
@@ -3322,7 +3331,8 @@ const StreamDistinct = struct {
                     }
                 },
                 .count_if => {
-                    if (eval_count_if_cell(row_cell(row, sp.field), sp.count_if_pred)) {
+                    const cell = row_cell(row, sp.field);
+                    if (eval_count_if_field(sp.field, cell, sp.count_if_pred)) {
                         b.counts[si] += 1;
                     }
                 },
@@ -3416,7 +3426,8 @@ const StreamDistinct = struct {
                     }
                 },
                 .count_if => {
-                    if (eval_count_if_cell(vals[self.agg_slots[si].?], sp.count_if_pred)) {
+                    const cell = vals[self.agg_slots[si].?];
+                    if (eval_count_if_field(sp.field, cell, sp.count_if_pred)) {
                         b.counts[si] += 1;
                     }
                 },
@@ -4339,8 +4350,8 @@ fn scan_entity(
     const GrepCandidate = struct { path: []const u8, data: []const u8 };
     const FALLBACK_GREP_CANDIDATES_MAX: usize = 64;
     var grep_candidates: std.ArrayList(GrepCandidate) = .empty;
-    const parses_max = effective_repo_parses_max(scout, obj);
-    const scan_rows_max = effective_scan_rows_max(obj);
+    const parses_max = effective_repo_parses_max(scout, obj, opts);
+    const scan_rows_max = effective_scan_rows_max(obj, opts);
     const view: FilesView = if (entity == .files) .of(obj) else .{};
     const where_prefilter: ?JsonValue = if (prefilter_where) obj.get("where") else null;
     const path_prefix: []const u8 = if (where_prefilter) |wv|
@@ -4407,7 +4418,7 @@ fn scan_entity(
         while (it.next()) |cq| cq.deinit();
     }
     var compile_failed_langs: std.hash_map.Auto(grammars.Builtin, void) = .empty;
-    const parse_deadline_ms = effective_parse_deadline_ms(obj);
+    const parse_deadline_ms = effective_parse_deadline_ms(obj, opts);
     const parse_stop: Stop = blk: {
         const limit_ms = opts.deadline_ms orelse break :blk Stop.after_ms(
             scout.io,
@@ -4804,7 +4815,9 @@ fn scan_entity(
                 );
                 break :blk merged;
             };
-            try append_symbol_rows(arena, &rows, syms);
+            var symbol_rows: std.ArrayList(Row) = .empty;
+            try append_symbol_rows(arena, &symbol_rows, syms);
+            for (symbol_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
             continue;
         }
 
@@ -4827,14 +4840,16 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (no tree-sitter grammar)",
                 );
+                var fb_rows: std.ArrayList(Row) = .empty;
                 try append_fallback_rows(
                     arena,
                     entity,
                     src.path,
                     src.data,
                     scan_name_filter,
-                    &rows,
+                    &fb_rows,
                 );
+                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
             } else if (entity == .ast or entity == .pairs) {
                 fallback_files += 1;
                 try record_fallback_note(
@@ -4981,13 +4996,9 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (tree-sitter parse failed)",
                 );
-                if (gate.stream_distinct != null and !gate.stream_distinct.?.aborted) {
-                    var fb_rows: std.ArrayList(Row) = .empty;
-                    try append_symbol_rows(arena, &fb_rows, fb_syms);
-                    for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
-                } else {
-                    try append_symbol_rows(arena, &rows, fb_syms);
-                }
+                var fb_rows: std.ArrayList(Row) = .empty;
+                try append_symbol_rows(arena, &fb_rows, fb_syms);
+                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
             } else if (entity == .calls or entity == .strings or entity == .comments or
                 entity == .imports or entity == .refs)
             {
@@ -4999,27 +5010,16 @@ fn scan_entity(
                     src.path,
                     "line/text fallback (tree-sitter parse failed)",
                 );
-                if (gate.stream_distinct != null and !gate.stream_distinct.?.aborted) {
-                    var fb_rows: std.ArrayList(Row) = .empty;
-                    try append_fallback_rows(
-                        arena,
-                        entity,
-                        src.path,
-                        src.data,
-                        scan_name_filter,
-                        &fb_rows,
-                    );
-                    for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
-                } else {
-                    try append_fallback_rows(
-                        arena,
-                        entity,
-                        src.path,
-                        src.data,
-                        scan_name_filter,
-                        &rows,
-                    );
-                }
+                var fb_rows: std.ArrayList(Row) = .empty;
+                try append_fallback_rows(
+                    arena,
+                    entity,
+                    src.path,
+                    src.data,
+                    scan_name_filter,
+                    &fb_rows,
+                );
+                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
             } else if (entity == .ast or entity == .pairs) {
                 fallback_files += 1;
                 try record_fallback_note(
@@ -5039,9 +5039,11 @@ fn scan_entity(
     // Query-level text/grep fallback: only when a named symbols query found zero matching defs
     // across all scanned files, scan recognized grammar-less code files so calls are never lost
     // without polluting exact results or matching plain text files.
+    const streamed_rows = if (gate.stream_distinct) |sd| sd.matched_rows else 0;
     if (entity == .symbols and
         scan_name_filter.active() and
         grep_candidates.items.len > 0 and
+        streamed_rows == 0 and
         !rows_match_name_filter(rows.items, scan_name_filter))
     {
         const RankedHit = struct {
@@ -5064,7 +5066,9 @@ fn scan_entity(
         }
         for (hits.items) |hit| {
             if (hit.tier != best_tier) continue;
-            try append_symbol_rows(arena, &rows, hit.rows);
+            var hit_rows: std.ArrayList(Row) = .empty;
+            try append_symbol_rows(arena, &hit_rows, hit.rows);
+            for (hit_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
             try upsert_fallback_note(
                 arena,
                 scout.finder,
@@ -6526,6 +6530,15 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
     }
 }
 
+/// `eval_count_if_cell` of the column `field`; `kind` accepts the short kind names.
+fn eval_count_if_field(field: []const u8, c: CellValue, pred: CountIfPred) bool {
+    if (c == .string and std.mem.eql(u8, field, "kind")) switch (pred) {
+        .eq_str => |want| return def_kind.is_kind_of(c.string, want),
+        .ne_str => |want| return !def_kind.is_kind_of(c.string, want),
+        else => {},
+    };
+    return eval_count_if_cell(c, pred);
+}
 pub fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
     const truthy = switch (c) {
         .null => false,
@@ -7918,7 +7931,7 @@ fn default_columns(entity: RepoEntity) []const []const u8 {
     };
 }
 
-const split_callee_parts = universal.split_callee_parts;
+pub const split_callee_parts = universal.split_callee_parts;
 
 pub fn is_test_path(path: []const u8) bool {
     const base = file_basename(path);
@@ -7966,7 +7979,7 @@ pub fn is_external_callee(resolved: []const u8) bool {
     return false;
 }
 
-fn extract_resolved_path(resolved: []const u8) []const u8 {
+pub fn extract_resolved_path(resolved: []const u8) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, resolved, '/') orelse return "";
     if (std.mem.findScalarPos(u8, resolved, slash, '.')) |dot| {
         return resolved[0..dot];
@@ -7984,6 +7997,91 @@ pub fn file_dir(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     if (trimmed.len == 0) return "";
     return std.fs.path.dirname(trimmed) orelse "";
+}
+
+/// How a language says that a definition is public.
+const Visibility = enum {
+    /// Only a modifier makes it public (Zig, Rust, Java, TypeScript).
+    modifier,
+    /// The first letter of the name is a capital (Go).
+    capital_name,
+    /// The name does not start with `_`; `__init__` is public (Python, Dart).
+    underscore_name,
+    /// Public unless a modifier hides it (Kotlin, PHP, Lua).
+    open,
+    /// As `open`, and `static` keeps it in its file (C, C++).
+    linkage,
+};
+
+const VISIBILITY = std.StaticStringMap(Visibility).initComptime(.{
+    .{ "go", .capital_name },
+    .{ "python", .underscore_name },
+    .{ "dart", .underscore_name },
+    .{ "kotlin", .open },
+    .{ "scala", .open },
+    .{ "groovy", .open },
+    .{ "ruby", .open },
+    .{ "php", .open },
+    .{ "odin", .open },
+    .{ "lua", .open },
+    .{ "bash", .open },
+    .{ "c", .linkage },
+    .{ "cpp", .linkage },
+});
+
+/// Whether the definition `name` in the file `path` is public, by the rule of its language.
+/// `text` is its declaration. A row with no name has only the modifiers of its text.
+pub fn is_public(path: []const u8, name: []const u8, text: []const u8) bool {
+    const rule = if (name.len == 0)
+        .modifier
+    else
+        VISIBILITY.get(universal.language_for_path(path).id) orelse .modifier;
+    const last = if (std.mem.findLastAny(u8, name, ".:")) |at| name[at + 1 ..] else name;
+    return switch (rule) {
+        .modifier => is_public_text(text),
+        .capital_name => last.len > 0 and std.ascii.isUpper(last[0]),
+        .underscore_name => !std.mem.startsWith(u8, last, "_") or
+            (last.len > 4 and std.mem.startsWith(u8, last, "__") and
+                std.mem.endsWith(u8, last, "__")),
+        .open => !is_hidden_text(text, false),
+        .linkage => !is_hidden_text(text, true),
+    };
+}
+
+/// Whether a modifier of a declaration text hides it: `private fun`, `@(private) x :: proc`.
+fn is_hidden_text(text: []const u8, static_hides: bool) bool {
+    const Modifier = enum { private, protected, internal, local, static };
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        const attribute = word[0] == '@';
+        const plain = if (attribute) std.mem.trimStart(u8, word, "@(") else word;
+        const end = std.mem.findAny(u8, plain, "({[=:<)") orelse plain.len;
+        if (attribute or end == plain.len) {
+            if (std.meta.stringToEnum(Modifier, plain[0..end])) |modifier| {
+                if (modifier != .static or static_hides) return true;
+            }
+        }
+        if (end < plain.len and !attribute) return false;
+    }
+    return false;
+}
+
+/// Whether a modifier of a declaration text makes it public: `pub(crate) fn`, `static public int`.
+/// The modifiers end at the first word that opens a list, a body or a value.
+fn is_public_text(text: []const u8) bool {
+    const Modifier = enum { @"pub", public, @"export" };
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        const end = std.mem.findAny(u8, word, "({[=:<") orelse word.len;
+        if (std.meta.stringToEnum(Modifier, word[0..end]) != null) return true;
+        if (end < word.len and word[0] != '@') return false;
+    }
+    return false;
+}
+
+fn string_cell(row: Row, key: []const u8) ?[]const u8 {
+    const cell = row.get(key) orelse return null;
+    return if (cell == .string) cell.string else null;
 }
 
 fn row_cell(row: Row, key: []const u8) CellValue {
@@ -8009,21 +8107,10 @@ fn row_cell(row: Row, key: []const u8) CellValue {
         return .{ .string = "" };
     }
     if (std.mem.eql(u8, key, "pub")) {
-        if (row.get("signature")) |sv| if (sv == .string) {
-            const tr = std.mem.trimStart(u8, sv.string, " \t");
-            const is_p = std.mem.startsWith(u8, tr, "pub ") or
-                std.mem.startsWith(u8, tr, "export ") or
-                std.mem.startsWith(u8, tr, "public ");
-            return .{ .boolean = is_p };
-        };
-        if (row.get("text")) |tv| if (tv == .string) {
-            const tr = std.mem.trimStart(u8, tv.string, " \t");
-            const is_p = std.mem.startsWith(u8, tr, "pub ") or
-                std.mem.startsWith(u8, tr, "export ") or
-                std.mem.startsWith(u8, tr, "public ");
-            return .{ .boolean = is_p };
-        };
-        return .{ .boolean = false };
+        const text = string_cell(row, "signature") orelse string_cell(row, "text") orelse
+            return .{ .boolean = false };
+        const path = string_cell(row, "path") orelse "";
+        return .{ .boolean = is_public(path, string_cell(row, "name") orelse "", text) };
     }
     if (std.mem.eql(u8, key, "in_test")) {
         if (row.get("path")) |pv| if (pv == .string) {
@@ -9309,6 +9396,109 @@ pub fn glob_brace_error(pattern: []const u8) ?[]const u8 {
     return null;
 }
 
+/// `pattern` with its `{a,b}` groups written out, for a matcher that has no groups.
+pub fn expand_glob(arena: Allocator, pattern: []const u8) Allocator.Error![]const []const u8 {
+    var expanded: std.ArrayList([]const u8) = .empty;
+    const braces = GlobBraces.parse(pattern) catch return expanded.items;
+    var buffer: [GLOB_PATTERN_BYTES_MAX]u8 = undefined;
+    for (0..braces.pattern_count) |index| {
+        const plain = braces.expand(pattern, @intCast(index), &buffer) orelse continue;
+        try expanded.append(arena, try arena.dupe(u8, plain));
+    }
+    return expanded.items;
+}
+
+/// The patterns of a glob: its parts between commas outside `{...}`, trimmed, none empty.
+pub const GlobPatterns = struct {
+    rest: []const u8,
+
+    pub fn next(patterns: *GlobPatterns) ?[]const u8 {
+        while (patterns.rest.len > 0) {
+            var brace_depth: u32 = 0;
+            const end = for (patterns.rest, 0..) |byte, at| {
+                switch (byte) {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -|= 1,
+                    ',' => if (brace_depth == 0) break at,
+                    else => {},
+                }
+            } else patterns.rest.len;
+            const pattern = std.mem.trim(u8, patterns.rest[0..end], " \t");
+            patterns.rest = patterns.rest[@min(end + 1, patterns.rest.len)..];
+            if (pattern.len > 0) return pattern;
+        }
+        return null;
+    }
+};
+
+/// One pattern (`!` allowed) that holds a `/`, read from `folder`. A pattern that already starts
+/// with `folder` stays as it is, and so does one without `/`: that matches a name at any depth.
+pub fn glob_pattern_in(
+    arena: Allocator,
+    folder: []const u8,
+    pattern: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, pattern, '/') == null) return pattern;
+    if (folder.len == 0 or std.mem.eql(u8, folder, ".")) return pattern;
+    const base = std.mem.trimEnd(u8, folder, "/");
+    const bang: []const u8 = if (pattern[0] == '!') "!" else "";
+    var body = pattern[bang.len..];
+    if (base.len > 0 and std.mem.startsWith(u8, body, base)) {
+        if (body.len > base.len and body[base.len] == '/') return pattern;
+    }
+    while (std.mem.startsWith(u8, body, "./")) body = body[2..];
+    body = std.mem.trimStart(u8, body, "/");
+    return std.fmt.allocPrint(arena, "{s}{s}/{s}", .{ bang, base, body });
+}
+
+/// `glob` with each pattern that holds a `/` read from every folder of `folders`.
+pub fn scope_glob(
+    arena: Allocator,
+    folders: []const []const u8,
+    glob: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, glob, '/') == null) return glob;
+    var scoped: std.ArrayList([]const u8) = .empty;
+    var patterns: GlobPatterns = .{ .rest = glob };
+    while (patterns.next()) |pattern| {
+        if (std.mem.findScalar(u8, pattern, '/') == null) {
+            try scoped.append(arena, pattern);
+        } else for (folders) |folder| {
+            try scoped.append(arena, try glob_pattern_in(arena, folder, pattern));
+        }
+    }
+    return std.mem.join(arena, ",", scoped.items);
+}
+
+/// The `glob` of a request, read from its roots. A root that is a file has nothing below it, so
+/// there the glob is matched with the whole path.
+fn request_glob(
+    scout: *Scout,
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    roots: []const []const u8,
+) Allocator.Error![]const u8 {
+    const glob = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+    if (roots.len == 0 or std.mem.findScalar(u8, glob, '/') == null) return glob;
+    const checkout = scout.access_tree().checkout;
+    var folders: std.ArrayList([]const u8) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
+    for (roots) |root| {
+        const full = if (std.fs.path.isAbsolute(root))
+            root
+        else
+            try std.fs.path.join(arena, &.{ checkout, root });
+        const is_file = if (std.Io.Dir.cwd().statFile(scout.io, full, .{})) |stat|
+            stat.kind == .file
+        else |_|
+            false;
+        const folder = if (is_file) "" else root;
+        if ((try seen.getOrPut(arena, folder)).found_existing) continue;
+        try folders.append(arena, folder);
+    }
+    return scope_glob(arena, folders.items, glob);
+}
+
 /// Glob matcher supporting `*`, `**`, `?`, `{a,b}`, and top-level comma-separated includes /
 /// `!excludes` (outside `{...}`) over slash-separated paths.
 /// A pattern without `/` matches either the full path or the basename (like `*.zig`).
@@ -9317,24 +9507,8 @@ pub fn glob_match(pattern: []const u8, path: []const u8) bool {
     if (pattern.len == 0) return false;
     var has_positive = false;
     var matched_positive = false;
-    var brace_depth: u32 = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i <= pattern.len) : (i += 1) {
-        if (i < pattern.len) {
-            if (pattern[i] == '{') {
-                brace_depth += 1;
-                continue;
-            }
-            if (pattern[i] == '}') {
-                brace_depth -|= 1;
-                continue;
-            }
-            if (pattern[i] != ',' or brace_depth > 0) continue;
-        }
-        const raw = std.mem.trim(u8, pattern[start..i], " \t");
-        start = i + 1;
-        if (raw.len == 0) continue;
+    var patterns: GlobPatterns = .{ .rest = pattern };
+    while (patterns.next()) |raw| {
         if (raw[0] == '!') {
             if (raw.len > 1 and glob_match_single(raw[1..], path)) return false;
         } else {
@@ -10259,4 +10433,31 @@ fn fff_hit_to_row(
         },
     }
     return r;
+}
+
+test "repo query: pub follows the visibility rule of the language" {
+    const Case = struct { []const u8, []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ "a.zig", "run", "pub fn run() void", true },
+        .{ "a.zig", "run", "fn run() void", false },
+        .{ "a.rs", "run", "pub(crate) fn run()", true },
+        .{ "a.go", "Run", "func (s *S) Run()", true },
+        .{ "a.go", "S.run", "func (s *S) run()", false },
+        .{ "a.py", "load", "def load(path):", true },
+        .{ "a.py", "_load", "def _load(path):", false },
+        .{ "a.py", "__init__", "def __init__(self):", true },
+        .{ "a.c", "sum", "int sum(int a)", true },
+        .{ "a.c", "sum", "static int sum(int a)", false },
+        .{ "a.kt", "run", "fun run()", true },
+        .{ "a.kt", "run", "private fun run()", false },
+        .{ "a.php", "run", "static function run()", true },
+        .{ "a.odin", "run", "run :: proc()", true },
+        .{ "a.odin", "run", "@(private=\"file\") run :: proc()", false },
+        .{ "a.lua", "M.run", "function M.run()", true },
+        .{ "a.lua", "run", "local function run()", false },
+        .{ "a.c", "", "int sum(int a)", false },
+    }) |case| {
+        errdefer std.debug.print("case: {s} {s}\n", .{ case[0], case[2] });
+        try std.testing.expectEqual(case[3], is_public(case[0], case[1], case[2]));
+    }
 }

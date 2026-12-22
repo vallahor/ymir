@@ -479,6 +479,8 @@ fn options_problem(
     for (last.keys(), last.values()) |key, v| {
         const literal = literal_type(kinds[v]) orelse continue;
         switch (std.meta.stringToEnum(catalog.ResultOption, key) orelse {
+            if (std.mem.eql(u8, name, "edit"))
+                return try arena.print("edit: " ++ catalog.EDIT_ONE_TABLE, .{key});
             return try arena.print(
                 "{s}; {s} is not a field of {s}{s}",
                 .{ refused, key, call_prefix, name },
@@ -846,9 +848,11 @@ pub const BareGrepField = enum {
     kinds,
     context,
     body,
+    binary,
 };
 const GREP_FIELD_NAMES = [_][]const u8{
     "pattern", "path", "glob", "regex", "icase", "extract", "multiline", "kinds", "context", "body",
+    "binary",
 };
 
 /// Returns the legacy required field satisfied by a bare unified target field, if any.

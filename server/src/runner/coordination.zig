@@ -17815,9 +17815,9 @@ fn evidence_replay(tool: *ReportTool, arena: Allocator, stop: *const std.atomic.
     const output = try evidence_script(tool, arena, stop,
         \\local x = done{status="issues", summary="s", red_green_verify=true,
         \\  red_green={"pk.always", "pk.newapi", "pk.red"}}
-        \\for _, e in ipairs(x.red_green) do
+        \\x.red_green:each(function(e)
         \\  text(e.test .. "|" .. e.verdict .. "|" .. e.how .. "|" .. e.detail)
-        \\end
+        \\end)
         \\text(tostring(x))
     );
     errdefer std.debug.print("Replay: {s}\n", .{output});

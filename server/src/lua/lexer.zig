@@ -292,6 +292,67 @@ pub fn init(lx: *Lexer, src: []const u8, ast: *Ast, arena: Allocator, chunk_id: 
     };
 }
 
+const ParenEnd = enum { suffix, plain, cut };
+
+/// Whether the `)` that closes the `(` at `open` takes `.`, `:` or `(`. It reads ahead of the
+/// token position: a growing source gives its next bytes first.
+pub fn paren_takes_suffix(lx: *Lexer, open: u32) bool {
+    assert(lx.src[open] == '(');
+    // Each turn grows the source: bounded by its length.
+    while (true) {
+        switch (paren_end(lx.src, open)) {
+            .suffix => return true,
+            .plain => return false,
+            .cut => {},
+        }
+        const source = lx.source orelse return false;
+        const src = source.more(source.context, lx.src.len);
+        if (src.len <= lx.src.len) return false;
+        lx.src = src;
+        lx.ast.source = src;
+    }
+}
+
+fn paren_end(s: []const u8, open: usize) ParenEnd {
+    var depth: u32 = 0;
+    var at = open;
+    while (at < s.len) {
+        const c = s[at];
+        if (is_class(c, CC_SPACE)) {
+            at += 1;
+            continue;
+        }
+        if (c == '-' and at + 1 < s.len and s[at + 1] == '-') {
+            at = if (scan_long_open(s, at + 2)) |long|
+                skip_long_close(s, long) orelse return .cut
+            else
+                std.mem.findScalarPos(u8, s, at, '\n') orelse return .cut;
+            continue;
+        }
+        if (depth == 0 and at > open) {
+            if (c == '(') return .suffix;
+            if (c != '.' and c != ':') return .plain;
+            if (at + 1 >= s.len) return .cut;
+            return if (s[at + 1] == c) .plain else .suffix;
+        }
+        switch (c) {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '\'', '"' => {
+                at += 1;
+                while (at < s.len and s[at] != c) at += if (s[at] == '\\') 2 else 1;
+            },
+            '[' => if (scan_long_open(s, at)) |long| {
+                at = skip_long_close(s, long) orelse return .cut;
+                continue;
+            },
+            else => {},
+        }
+        at += 1;
+    }
+    return .cut;
+}
+
 /// The first error ends the parse: records the VM's message and returns ParseFailed.
 pub fn fail(lx: *Lexer, kind: ErrorKind, msg: []const u8, near: []const u8) Fail {
     assert(kind != .none);

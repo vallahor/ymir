@@ -335,6 +335,14 @@ pub fn tool_path(
     return std.fs.path.resolveAlloc(arena, &.{ root, trimmed });
 }
 
+/// Whether `path` has a `..` step. The rules remove such a step by name (`tool_path`), and the
+/// system removes it after it follows a link: the two can name different files.
+pub fn has_parent_step(path: []const u8) bool {
+    var steps = std.mem.tokenizeAny(u8, path, "/\\");
+    while (steps.next()) |step| if (std.mem.eql(u8, step, "..")) return true;
+    return false;
+}
+
 /// The final path of an existing file or folder, links resolved: policy rules and sandbox
 /// profiles match this path (macOS: `/var/folders/...` is `/private/var/folders/...`).
 pub fn real_path(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {

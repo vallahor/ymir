@@ -36,6 +36,19 @@
           (string_content) @name)
       ]))) @item
 
+(enum_case
+  "case" @context
+  name: (_) @name) @item
+
+(const_declaration
+  "const" @context
+  (const_element
+    (name) @name)) @item
+
+(namespace_definition
+  "namespace" @context
+  name: (_) @name) @item
+
 (comment) @annotation
 
 (property_declaration

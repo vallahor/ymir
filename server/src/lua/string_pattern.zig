@@ -418,10 +418,13 @@ fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]
             const item: Value = if (!has_named and caps.len <= 1)
                 (if (caps.len == 1) (if (caps[0].kind == .nil) value.FALSE else caps[0]) else value.FALSE)
             else blk: {
-                const sub = try value.new_table(&ev.o, ev.arena, @intCast(caps.len), .object);
+                // Without names the groups are a list: a group with no match is false, as above.
+                const shape: value.Meta = if (has_named) .object else .array;
+                const sub = try value.new_table(&ev.o, ev.arena, @intCast(caps.len), shape);
                 for (caps, 0..) |cap, idx| {
                     const k_val = value.int_value(@intCast(idx + 1));
-                    try value.raw_set(&ev.o, ev.arena, sub, k_val, cap);
+                    const item = if (!has_named and cap.kind == .nil) value.FALSE else cap;
+                    try value.raw_set(&ev.o, ev.arena, sub, k_val, item);
                     if (has_named and idx + 1 < group_names.len) {
                         if (group_names[idx + 1]) |nm| {
                             try value.raw_set_str(&ev.o, ev.arena, sub, nm, cap);

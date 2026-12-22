@@ -430,6 +430,9 @@ pub const Options = struct {
     /// Capabilities disabled by active access policy / OS sandbox network posture.
     /// Empty (the default) leaves all globals, help topics, and caches unchanged.
     disabled_caps: CapabilitySet = CapabilitySet.empty,
+    /// True: the reader of the result is a model, so a list loop of the script comes back with its
+    /// `:map` form. A program that reads the text gets the text only.
+    loop_notes: bool = false,
 };
 
 pub const McpNamespaceState = mcp_root.NamespaceState;
@@ -907,6 +910,8 @@ const Runner = struct {
     statements: []const failure_module.Stmt = &.{},
     /// The first statement held at a late pre-run refusal, not the line of the error head.
     refused_statement: ?u32 = null,
+    /// The first statement of this run after a resume; the ones before it ran in an earlier run.
+    first_statement: u32 = 0,
     /// The source bytes of each top-level statement, for the executed structure; empty: not
     /// known.
     top_spans: []const ast_module.TopSpan = &.{},
@@ -927,6 +932,8 @@ const Runner = struct {
     /// Soft-concat (`.. nil` outside pcall) footer notes collected during this run.
     soft_concat_notes: std.ArrayList([]const u8) = .empty,
     soft_concat_count: u32 = 0,
+    /// Footer notes: a grep that ignored case, a read whose content is cut.
+    data_notes: std.ArrayList([]const u8) = .empty,
     /// Soft-nil method (`nil:helper()` outside pcall) footer notes collected during this run.
     soft_nil_notes: std.ArrayList(eval.SoftNilNote) = .empty,
     soft_nil_count: u32 = 0,
@@ -936,6 +943,8 @@ const Runner = struct {
     truncated_notes: std.ArrayList([]const u8) = .empty,
     /// Compact complete-scan summaries for pushed-down lazy queries (`:agg`, `:count`, `:anti_join`).
     scan_notes: std.ArrayList([]const u8) = .empty,
+    /// The rewrite of a list loop of this script (`failure.loop_note`); empty: none.
+    loop_note: []const u8 = "",
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
@@ -2113,6 +2122,7 @@ fn run_parsed(
         .trace = trace_of(options),
         .clock = .start(run_opts),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
+        .loop_note = try failure_module.loop_note(arena, &parser.ast),
         .top_spans = parser.ast.top_spans.items,
     };
     defer runner.deinit_local_handles();
@@ -2245,7 +2255,9 @@ fn resume_run(
         .trace = trace_of(options),
         .clock = .start(options),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
+        .loop_note = try failure_module.loop_note(arena, &parser.ast),
         .top_spans = parser.ast.top_spans.items,
+        .first_statement = @intCast(ready.from),
     };
     defer runner.deinit_local_handles();
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
@@ -2786,6 +2798,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     const parsed = try parser.parse(source, .{ .top_empty = true });
     runner.top_spans = parser.ast.top_spans.items;
     // The statements of the last batch served the outcome gate; the report takes the whole parse.
+    runner.loop_note = try failure_module.loop_note(arena, &parser.ast);
     runner.statements = &.{};
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
@@ -3595,6 +3608,7 @@ const OptionalField = enum {
     signature,
     since,
     size,
+    skipped,
     source,
     spill,
     stack,
@@ -3739,12 +3753,14 @@ fn note_truncated_table_use(ev: *Eval, tbl: TableId, method: []const u8) LuaFail
         const msg = switch (entry.unit) {
             .rows => if (entry.total) |tot|
                 try runner.arena.print(
-                    "note: truncated input: {s} returned {d} of {d} rows (more=true); :{s}() ran on partial rows -- narrow scope, use server group=/agg=, or call :all()",
+                    "note: truncated input: {s} returned {d} of {d} rows (more=true); :{s}() " ++
+                        "ran on partial rows -- narrow scope or use server group=/agg=",
                     .{ entry.tool, entry.got, tot, method },
                 )
             else
                 try runner.arena.print(
-                    "note: truncated input: {s} returned {d} rows (more=true); :{s}() ran on partial rows -- narrow scope, use server group=/agg=, or call :all()",
+                    "note: truncated input: {s} returned {d} rows (more=true); :{s}() ran " ++
+                        "on partial rows -- narrow scope or use server group=/agg=",
                     .{ entry.tool, entry.got, method },
                 ),
             .lines => if (entry.total) |tot|
@@ -3845,6 +3861,14 @@ fn format_lazy_scope(ev: *Eval, runner: *Runner, fields: TableId, helper: helper
     return kind_name;
 }
 
+fn add_truncated_note(runner: *Runner, note: []const u8) Allocator.Error!void {
+    for (runner.truncated_notes.items) |existing| {
+        if (std.mem.eql(u8, existing, note)) return;
+    }
+    if (runner.truncated_notes.items.len < TRUNCATED_NOTES_MAX) {
+        try runner.truncated_notes.append(runner.arena, note);
+    }
+}
 fn lazy_note_partial(
     ev: *Eval,
     tbl: TableId,
@@ -3887,6 +3911,22 @@ fn lazy_note_partial(
         }
         return;
     }
+    if (is_partial) {
+        if (try missing_scope_path(ev, runner, fields)) |missing| {
+            const note = try runner.arena.print(
+                "note: path not found: {s} -- this {s}{{}} did not search it, so its rows are " ++
+                    "not an answer; list the folder with files{{}}",
+                .{ missing, @tagName(helper) },
+            );
+            for (runner.scan_notes.items) |existing| {
+                if (std.mem.eql(u8, existing, note)) return;
+            }
+            if (runner.scan_notes.items.len < TRUNCATED_NOTES_MAX) {
+                try runner.scan_notes.append(runner.arena, note);
+            }
+            return;
+        }
+    }
     const msg = if (is_partial) blk: {
         const reason_v = value.raw_get_str(&ev.o, tbl, "partial_reason");
         const reason = if (reason_v.kind == .string) value.as_str(&ev.o, reason_v) else "limit";
@@ -3907,20 +3947,28 @@ fn lazy_note_partial(
         const got: i64 = if (count_v.kind == .int) count_v.u.i else 0;
         if (total_v.kind == .int and total_v.u.i > got) {
             break :blk try runner.arena.print(
-                "note: truncated input: {s} ({s}) returned {d} of {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
+                "note: truncated input: {s} ({s}) returned {d} of {d} rows (more=true) " ++
+                    "before post-processing -- narrow scope or push down :where/:agg",
                 .{ @tagName(helper), scope, got, total_v.u.i },
             );
         }
         break :blk try runner.arena.print(
-            "note: truncated input: {s} ({s}) returned {d} rows (more=true) before post-processing -- narrow scope, push down :where/:agg, or call :all()",
+            "note: truncated input: {s} ({s}) returned {d} rows (more=true) " ++
+                "before post-processing -- narrow scope or push down :where/:agg",
             .{ @tagName(helper), scope, got },
         );
     };
-    for (runner.truncated_notes.items) |existing| {
-        if (std.mem.eql(u8, existing, msg)) return;
-    }
-    if (runner.truncated_notes.items.len < TRUNCATED_NOTES_MAX) {
-        try runner.truncated_notes.append(runner.arena, msg);
+    try add_truncated_note(runner, msg);
+    // A scan that left files out can also cut the rows it did find.
+    if (is_partial and is_more and has_post) {
+        const count_v = value.raw_get_str(&ev.o, tbl, "count");
+        const total_v = value.raw_get_str(&ev.o, tbl, "total");
+        const cut = count_v.kind == .int and total_v.kind == .int and total_v.u.i > count_v.u.i;
+        if (cut) try add_truncated_note(runner, try runner.arena.print(
+            "note: truncated input: {s} ({s}) returned {d} of {d} rows before post-processing " ++
+                "-- narrow scope or push down :where/:agg",
+            .{ @tagName(helper), scope, count_v.u.i, total_v.u.i },
+        ));
     }
 }
 
@@ -4089,13 +4137,10 @@ fn pipe_is_empty_result(ev: *Eval, tbl: TableId) bool {
 
 fn pipe_query_tool_name(from_str: []const u8) []const u8 {
     if (std.mem.eql(u8, from_str, "files")) return "files";
-    if (std.mem.eql(u8, from_str, "defs") or
-        std.mem.eql(u8, from_str, "refs") or
-        std.mem.eql(u8, from_str, "callers") or
-        std.mem.eql(u8, from_str, "imports") or
-        std.mem.eql(u8, from_str, "calls"))
-    {
-        return "symbols";
+    // The repository entity of definitions is `symbols`; `defs` is its name in symbols{kind=}.
+    const entities = [_][]const u8{ "symbols", "defs", "refs", "callers", "imports", "calls" };
+    for (entities) |entity| {
+        if (std.mem.eql(u8, from_str, entity)) return "symbols";
     }
     return "db";
 }
@@ -4174,7 +4219,7 @@ fn pipe_fetch_next(ev: *Eval, tbl: TableId) LuaFailure!Value {
     if (res.failed) return eval.throw(ev, res.text);
     const decoded = if (res.details_json.len > 0) blk: {
         const prev_mib = ev.json_text_max_mib;
-        ev.json_text_max_mib = @max(prev_mib, 8);
+        ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
         defer ev.json_text_max_mib = prev_mib;
         break :blk try json.decode(ev, try value.str_copy(&ev.o, ev.arena, res.details_json));
     } else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
@@ -4426,7 +4471,9 @@ fn lua_pipe_parse_files(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]
                             if (out_n > data_helpers.ITEMS_MAX) break;
                             try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), elem);
                         }
-                    } else if (value.table_next(&ev.o, rv.u.t, NIL) != null) {
+                    } else {
+                        const first = value.table_next(&ev.o, rv.u.t, NIL) orelse continue;
+                        if (first.k.kind == .nil) continue;
                         try attach_file_meta(ev, rv.u.t, path_s, pm.dir, pm.name);
                         out_n += 1;
                         if (out_n <= data_helpers.ITEMS_MAX) {
@@ -5989,6 +6036,15 @@ fn call_fields(
     return .{ .fields = fields, .form = form };
 }
 
+/// Notes on the data of one run at most.
+const DATA_NOTES_MAX: u32 = 4;
+
+/// Adds a footer note on data that is less, or more, than the script asked for; one of each text.
+fn add_data_note(runner: *Runner, note: []const u8) Allocator.Error!void {
+    if (runner.data_notes.items.len == DATA_NOTES_MAX) return;
+    for (runner.data_notes.items) |shown| if (std.mem.eql(u8, shown, note)) return;
+    try runner.data_notes.append(runner.arena, note);
+}
 fn record_soft_concat(ev: *Eval, note: eval.SoftConcatNote) LuaFailure!void {
     const runner = runner_of(ev);
     runner.soft_concat_count = note.num;
@@ -6167,10 +6223,13 @@ fn call_options(
 /// "options must be {structured=boolean}", with the key `field` that is no option.
 fn options_error(ev: *Eval, name: []const u8, field: []const u8) LuaFailure {
     if (field.len == 0) return eval.throw(ev, "options must be {structured=boolean}");
-    const message = ev.arena.print(
-        "options must be {{structured=boolean}}; {s} is not a field of {s}",
-        .{ field, name },
-    ) catch |e| return e;
+    const message = if (std.mem.eql(u8, name, "edit"))
+        ev.arena.print("edit: " ++ catalog_module.EDIT_ONE_TABLE, .{field}) catch |e| return e
+    else
+        ev.arena.print(
+            "options must be {{structured=boolean}}; {s} is not a field of {s}",
+            .{ field, name },
+        ) catch |e| return e;
     return eval.throw(ev, message);
 }
 
@@ -6972,6 +7031,16 @@ fn outcome_ctx(
     arena: Allocator,
     places: []const u8,
 ) Allocator.Error![]const u8 {
+    return outcome_ctx_in(runner, arena, runner.options.root, places);
+}
+
+/// `outcome_ctx` for places that a command names from the folder `root`.
+fn outcome_ctx_in(
+    runner: *const Runner,
+    arena: Allocator,
+    root: []const u8,
+    places: []const u8,
+) Allocator.Error![]const u8 {
     if (!runner.options.outcome.contains(.ctx) or runner.options.root.len == 0) return "";
     const io = runner.options.checks.io orelse return "";
     const Adapter = struct {
@@ -6996,7 +7065,7 @@ fn outcome_ctx(
         .context = @constCast(runner),
         .check = Adapter.check,
     } else null;
-    const block = try checks_context.of_text(arena, io, runner.options.root, gate, places);
+    const block = try checks_context.of_text(arena, io, root, gate, places);
     if (block.len == 0) return "";
     return std.mem.concat(arena, u8, &.{ "\n\n", block });
 }
@@ -7014,7 +7083,16 @@ fn outcome_bash(runner: *const Runner, arena: Allocator, result: *Result) Alloca
         };
         if ((details.exit orelse 0) <= 0) return;
     }
-    const note = try outcome_ctx(runner, arena, result.text);
+    const Folder = struct { cwd: []const u8 = "" };
+    const folder = std.json.parseFromSliceLeaky(Folder, arena, result.details_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Folder{},
+    };
+    // The command names its places from the folder it ran in, which can be another checkout.
+    const root = if (folder.cwd.len > 0) folder.cwd else runner.options.root;
+    const note = try outcome_ctx_in(runner, arena, root, result.text);
     if (note.len == 0) return;
     result.text = try std.mem.concat(arena, u8, &.{ result.text, note });
 }
@@ -7258,7 +7336,10 @@ const Link = struct {
             if (std.mem.find(u8, result.text, "is a binary file") != null) return .{
                 .binary = true,
             };
-            return .{ .err = result.text };
+            return .{
+                .err = result.text,
+                .folder = std.mem.find(u8, result.text, "is a folder, not a file") != null,
+            };
         }
         const Details = struct { content: []const u8 };
         const details = std.json.parseFromSliceLeaky(
@@ -8464,7 +8545,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
     if (result.details_json.len > 0) {
         const prev_mib = ev.json_text_max_mib;
-        ev.json_text_max_mib = @max(prev_mib, 8);
+        ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
         defer ev.json_text_max_mib = prev_mib;
         const details = try json.decode(
             ev,
@@ -11408,6 +11489,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     }
     var not_run: std.ArrayList(failure_module.Stmt) = .empty;
     for (stmts[at + 1 ..], at + 1..) |st, index| {
+        if (index < runner.first_statement) continue;
         if (st.effect == .none) continue;
         if (runner.kept_read_error) |*kept| {
             if (kept.ran.contains(@intCast(index))) continue;
@@ -11446,7 +11528,7 @@ fn stop_position(
     return arena.print(
         "stopped at call {d} ({s}): {d} calls ran, {d} of them {s}; the text above is kept. " ++
             "Continue in a new run with the rest: a loop with one {s} per item did {d} items, " ++
-            "so skip them (for i, x in ipairs(list) do if i > {d} then ... end end)",
+            "so skip them: list:offset({d}):map(function(x) ... end)",
         .{ calls.len + 1, call, calls.len, same, name, name, same, same },
     );
 }
@@ -11460,8 +11542,9 @@ fn trace_not_run(runner: *const Runner) Allocator.Error![]const Trace.NotRun {
         if (index < ran.len) ran[index] = true;
     }
     var rows: std.ArrayList(Trace.NotRun) = .empty;
-    for (statements, ran) |statement, entered| {
+    for (statements, ran, 0..) |statement, entered, index| {
         if (entered or statement.effect != .write) continue;
+        if (index < runner.first_statement) continue;
         try rows.append(runner.arena, .{ .line = statement.line, .code = statement.head });
     }
     return rows.items;
@@ -11680,6 +11763,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     {
         try part(&w, arena, "", runner.last_call_text);
     }
+    if (runner.data_notes.items.len > 0) {
+        try part(&w, arena, "", try std.mem.join(arena, "\n", runner.data_notes.items));
+    }
     if (runner.soft_concat_notes.items.len > 0) {
         var footer: std.ArrayList(u8) = .empty;
         for (runner.soft_concat_notes.items, 0..) |note, i| {
@@ -11706,6 +11792,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
             try footer.print(arena, "\n... and {d} more soft-nil method calls", .{extra});
         }
         try part(&w, arena, "", footer.items);
+    }
+    if (runner.options.loop_notes and runner.loop_note.len > 0) {
+        try part(&w, arena, "", runner.loop_note);
     }
     if (runner.scan_notes.items.len > 0) {
         var footer: std.ArrayList(u8) = .empty;
@@ -12910,6 +12999,28 @@ fn record_shown_from_text(
     try flush_shown_map(runner, scratch, &map, scope);
 }
 
+/// The first `path` of a scan's fields that does not exist, or null.
+fn missing_scope_path(ev: *Eval, runner: *Runner, fields: TableId) Allocator.Error!?[]const u8 {
+    const io = runner.options.io orelse return null;
+    const path_v = value.raw_get_str(&ev.o, fields, "path");
+    const count: i64 = if (path_v.kind == .table) value.raw_len(&ev.o, path_v.u.t) else 1;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const item = if (path_v.kind == .table)
+            value.raw_get(&ev.o, path_v.u.t, value.int_value(i))
+        else
+            path_v;
+        if (item.kind != .string) continue;
+        const text = value.as_str(&ev.o, item);
+        if (text.len == 0 or text[0] == '~') continue;
+        const full = try std.fs.path.resolve(runner.arena, &.{ runner.options.root, text });
+        std.Io.Dir.cwd().access(io, full, .{}) catch |err| switch (err) {
+            error.FileNotFound => return try runner.arena.dupe(u8, text),
+            else => {},
+        };
+    }
+    return null;
+}
 fn record_shown_from_structured_table(
     ev: *Eval,
     runner: *Runner,
@@ -13450,6 +13561,9 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     }
     // Singular-or-list path normalization: read{path={"a","b"}} -> read{paths={"a","b"}}.
     if (fields_val.kind == .table) {
+        // A lazy list, `files{...}:pluck("path")`, has its paths only after it is forced.
+        try eval.force_value_lazy(ev, value.raw_get_str(&ev.o, fields_val.u.t, "path"));
+        try eval.force_value_lazy(ev, value.raw_get_str(&ev.o, fields_val.u.t, "paths"));
         const p_v = value.raw_get_str(&ev.o, fields_val.u.t, "path");
         const ps_v = value.raw_get_str(&ev.o, fields_val.u.t, "paths");
         if (p_v.kind == .table and ps_v.kind == .nil) {
@@ -13868,6 +13982,19 @@ fn execute_unified_read(
                     );
                 },
             };
+        if (try unified_read.cut_note(runner.arena, req, res)) |note|
+            try add_data_note(runner, note);
+        if (res.mode == .batch) {
+            for (res.entries) |*entry| switch (entry.payload) {
+                .text, .lines => try record_unified_read_entries(
+                    runner,
+                    scratch_arena.allocator(),
+                    entry.path,
+                    entry[0..1],
+                ),
+                .json_value, .jsonl_values, .outline => {},
+            };
+        }
         if (req.path) |raw_path| {
             if (res.mode == .whole or
                 (res.mode == .tail and req.match == null) or
@@ -14084,8 +14211,9 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                     try set_val(ev, et, "lines", try recent_text.lines_list(ev, list.table));
                 } else if (res.mode == .slice or res.mode == .tail or res.mode == .match) {
                     // The text numbers each line (N#tag, a tab, the line): the list holds
-                    // the lines.
+                    // the lines, and `content` is their raw text.
                     const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                    var plain_lines: std.ArrayList([]const u8) = .empty;
                     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, s, "\n"), '\n');
                     var li: usize = 0;
                     while (it.next()) |numbered| {
@@ -14094,8 +14222,11 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                         li += 1;
                         const plain = if (tab) |at| numbered[at + 1 ..] else numbered;
                         try set_idx_str(ev, ltbl, li, plain);
+                        try plain_lines.append(ev.arena, plain);
                     }
                     try set_val(ev, et, "lines", try recent_text.lines_list(ev, ltbl));
+                    const joined = try std.mem.join(ev.arena, "\n", plain_lines.items);
+                    try set_str(ev, et, "content", joined);
                 }
                 if (res.mode == .symbol) {
                     // The run names its definitions; a recovered read has only their text.
@@ -14146,8 +14277,8 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                 try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines"));
                 try set_val(ev, out, "content", value.raw_get_str(&ev.o, et, "content"));
             } else switch (entry.payload) {
-                .text => |s| {
-                    try set_str(ev, out, "content", s);
+                .text => {
+                    try set_val(ev, out, "content", value.raw_get_str(&ev.o, et, "content"));
                     const lines = value.raw_get_str(&ev.o, et, "lines");
                     if (lines.kind != .nil) try set_val(ev, out, "lines", lines);
                     const definitions = value.raw_get_str(&ev.o, et, "items");
@@ -15178,6 +15309,19 @@ fn prepare_single_file_edit(
         const has_lines = lua_has_key(ev, it, "lines");
         const has_line = lua_has_key(ev, it, "line");
         const has_last = lua_has_key(ev, it, "last");
+        if (lua_has_key(ev, it, "find")) {
+            return eval.throw_at_caller(
+                ev,
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "edit: an item of edits={{}} is a line edit and has no find=. By line: " ++
+                        "edit{{path=\"{s}\", edits={{{{lines={{\"a#tag\",\"b#tag\"}}, " ++
+                        "replace=...}}}}}}. By text: edit{{path=\"{s}\", " ++
+                        "steps={{{{find=..., with=...}}}}}}",
+                    .{ raw_path, raw_path },
+                ),
+            );
+        }
         if (!has_lines and !has_line and !has_last) {
             return eval.throw_at_caller(
                 ev,
@@ -16864,6 +17008,7 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
         kinds,
         context,
         body,
+        binary,
         expect,
         always,
     };
@@ -16881,7 +17026,8 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
             ));
         }
         return eval.throw_at_caller(ev, try ev.arena.print(
-            "grep{{}}: unknown field '{s}' (valid: pattern, path?, glob?, regex?, extract?, multiline?, kinds?, context?, body?)",
+            "grep{{}}: unknown field '{s}' (valid: pattern, path?, glob?, " ++
+                "regex?, extract?, multiline?, kinds?, context?, body?, binary?)",
             .{ks},
         ));
     }
@@ -16902,7 +17048,12 @@ fn exec_grep_normalized(
     const patterns_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
     const body_v = value.raw_get_str(&ev.o, fields_val.u.t, "body");
     var native_text: ?[]const u8 = null;
-    if (args.len > 1 or has_native_grep_options(ev, fields_val.u.t)) {
+    const is_binary = value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "binary"));
+    if (is_binary and value.truthy(body_v)) return eval.throw_at_caller(
+        ev,
+        "grep: binary=true gives a short excerpt for each match and takes no body. Remove body.",
+    );
+    if (!is_binary and (args.len > 1 or has_native_grep_options(ev, fields_val.u.t))) {
         const grep_fn = if (runner.helper_tools) |ht|
             value.raw_get_str(&ev.o, ht, "grep")
         else
@@ -17089,6 +17240,8 @@ fn execute_unified_grep(
                 },
             };
         try record_native_read_call(runner, ev, gate_tool, err_path, false);
+        if (unified_grep.case_note(req, res)) |note|
+            try add_data_note(runner, note);
         if (req.pattern != null) {
             try explore_first(runner, .{ .builtin = .grep }, encoded);
             const summary = try runner.arena.print(
@@ -17104,7 +17257,8 @@ fn execute_unified_grep(
                 .structured = false,
             });
         }
-        if (res.mode == .content) {
+        // A row of a binary file is an excerpt, not a line that an edit can name.
+        if (res.mode == .content and !req.binary) {
             try record_shown_from_text(
                 runner,
                 scratch_arena.allocator(),
@@ -17154,6 +17308,14 @@ fn grep_result_to_lua(
     try set_val(ev, out, "more", value.bool_value(res.rows_truncated));
     try set_val(ev, out, "total", value.int_value(@intCast(res.total)));
     try set_val(ev, out, "truncated", value.bool_value(res.rows_truncated));
+    if (res.skipped.total() > 0) {
+        const skipped = try value.new_table(&ev.o, ev.arena, 0, .object);
+        inline for (comptime std.enums.values(unified_grep.SkipReason)) |reason| {
+            const name = @tagName(reason);
+            try set_val(ev, skipped, name, value.int_value(@field(res.skipped, name)));
+        }
+        try set_val(ev, out, "skipped", value.table_value(skipped));
+    }
     try set_str(ev, out, "text", res.text);
     const totals_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_val(ev, totals_tbl, "rows", value.int_value(@intCast(res.total)));

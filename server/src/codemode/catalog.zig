@@ -99,6 +99,9 @@ pub const Expect = enum { ok, fail, any };
 pub const ResultOption = enum { structured, expect };
 pub const EXPECT_CONFLICT = "expect=\"{t}\" in the argument table conflicts with " ++
     "expect=\"{t}\" in the result options table";
+/// A second argument that holds the fields of the edit: `edit(path, {line=...})`.
+pub const EDIT_ONE_TABLE = "takes one table; {s}= is in a second argument. Form: " ++
+    "edit{{path=..., line=N or lines={{\"a#tag\",\"b#tag\"}}, replace=...}}";
 
 pub const Tool = struct {
     name: []const u8,

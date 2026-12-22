@@ -28,6 +28,7 @@ const string_pattern = @import("../lua/string_pattern.zig");
 const os_date = @import("../lua/support/os_date.zig");
 const regex = @import("../regex/regex.zig");
 const pipe = @import("data_helpers_pipe.zig");
+const def_kind = @import("../scout/def_kind.zig");
 const Eval = eval.Eval;
 const Value = value.Value;
 const FuncId = value.FuncId;
@@ -907,6 +908,7 @@ pub const FilterOp = enum {
     like,
     not_like,
     match,
+    not_match,
     ne,
     lt,
     le,
@@ -926,6 +928,7 @@ pub const FilterOp = enum {
 const FILTER_OP_LIST =
     "contains, not_contains, icontains, not_icontains, prefix, starts_with, not_prefix, " ++
     "not_starts_with, suffix, ends_with, not_suffix, not_ends_with, like, not_like, match, " ++
+    "not_match, " ++
     "ne, lt, le, lte, gt, ge, gte, between, within, null, in, one_of, any_of, not_in";
 
 /// Parses a relative duration literal like `"30m"`, `"24h"`, `"7d"`, `"2w"`, `"60s"` into seconds.
@@ -1038,6 +1041,7 @@ pub const CompiledOp = union(enum) {
     like: []const Value,
     not_like: []const Value,
     match: MatchOp,
+    not_match: MatchOp,
     ne: Value,
     lt: Value,
     le: Value,
@@ -1050,7 +1054,7 @@ pub const CompiledOp = union(enum) {
 
     fn deinit(self: *CompiledOp) void {
         switch (self.*) {
-            .match => |*m| m.deinit(),
+            .match, .not_match => |*m| m.deinit(),
             else => {},
         }
     }
@@ -1158,6 +1162,7 @@ fn compile_op_table(ev: *Eval, ops_tbl: TableId) Error![]CompiledOp {
             .like => .{ .like = try compile_str_or_list(ev, entry.v, raw_name) },
             .not_like => .{ .not_like = try compile_str_or_list(ev, entry.v, raw_name) },
             .match => .{ .match = .{ .pat = entry.v } },
+            .not_match => .{ .not_match = .{ .pat = entry.v } },
             .ne => .{ .ne = entry.v },
             .lt => .{ .lt = entry.v },
             .le, .lte => .{ .le = entry.v },
@@ -1424,6 +1429,14 @@ fn eval_compiled_ops(ev: *Eval, got: Value, ops: []CompiledOp) Error!bool {
                 if (got.kind != .string) break :blk false;
                 break :blk try eval_compiled_regex(ev, value.as_str(&ev.o, got), m);
             },
+            .not_match => |*m| blk: {
+                if (m.pat.kind != .string) {
+                    const why = "filter: {not_match = ...} expects a string regex";
+                    return eval.throw_at_caller(ev, why);
+                }
+                if (got.kind != .string) break :blk true;
+                break :blk !try eval_compiled_regex(ev, value.as_str(&ev.o, got), m);
+            },
             .ne => |v| !value.raw_equal(&ev.o, got, v),
             .lt => |v| eval_order(ev, .lt, got, v),
             .le => |v| eval_order(ev, .le, got, v),
@@ -1468,6 +1481,7 @@ pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) E
             .like => |vs| any_str_op(ev, line, vs, .like),
             .not_like => |vs| !any_str_op(ev, line, vs, .like),
             .match => |*m| try eval_compiled_regex(ev, line, m),
+            .not_match => |*m| !try eval_compiled_regex(ev, line, m),
             .ne => |v| !(v.kind == .string and std.mem.eql(u8, line, value.as_str(&ev.o, v))),
             .lt => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) == .lt,
             .le => |v| v.kind == .string and std.mem.order(u8, line, value.as_str(&ev.o, v)) != .gt,
@@ -1499,6 +1513,17 @@ pub fn eval_compiled_ops_bytes(ev: *Eval, line: []const u8, ops: []CompiledOp) E
     return true;
 }
 
+/// The text of `got` when `key` is the `kind` column, which also accepts the short kind names.
+fn short_kind(ev: *const Eval, key: ?Key, got: Value) ?[]const u8 {
+    const whole = (key orelse return null).whole;
+    if (whole.kind != .string or got.kind != .string) return null;
+    if (!std.mem.eql(u8, value.as_str(&ev.o, whole), "kind")) return null;
+    return value.as_str(&ev.o, got);
+}
+
+fn is_kind_value(ev: *const Eval, got: []const u8, want: Value) bool {
+    return want.kind == .string and def_kind.is_kind_of(got, value.as_str(&ev.o, want));
+}
 pub fn matches_compiled(
     ev: *Eval,
     predicate: *CompiledPredicate,
@@ -1536,8 +1561,17 @@ pub fn matches_compiled(
                 else
                     try eval.index_value(ev, item, clause.key_val, null);
                 switch (clause.check) {
-                    .ops => |ops| if (!try eval_compiled_ops(ev, got, ops)) return false,
-                    .equal => |want| if (!value.raw_equal(&ev.o, got, want)) return false,
+                    .ops => |ops| if (!try eval_compiled_ops(ev, got, ops)) {
+                        const kind = short_kind(ev, clause.key, got) orelse return false;
+                        if (ops.len != 1 or ops[0] != .in) return false;
+                        for (ops[0].in) |want| {
+                            if (is_kind_value(ev, kind, want)) break;
+                        } else return false;
+                    },
+                    .equal => |want| if (!value.raw_equal(&ev.o, got, want)) {
+                        const kind = short_kind(ev, clause.key, got) orelse return false;
+                        if (!is_kind_value(ev, kind, want)) return false;
+                    },
                     .any_preds, .not_pred => unreachable,
                 }
             }
@@ -1791,6 +1825,10 @@ fn lib_select(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
+/// A copy of a row keeps the derived columns that the metatable of the row computes.
+fn keep_metatable(ev: *Eval, copy: TableId, row: TableId) void {
+    ev.o.tables.items(.mt)[@backingInt(copy)] = ev.o.tables.items(.mt)[@backingInt(row)];
+}
 pub fn lib_rename_pub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return lib_rename(ev, args, f);
 }
@@ -1814,6 +1852,7 @@ fn lib_rename(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             continue;
         }
         const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+        keep_metatable(ev, copy, item.u.t);
         var k = NIL;
         for (0..KEYS_MAX + 1) |_| {
             const e = value.table_next(&ev.o, item.u.t, k) orelse break;
@@ -2195,6 +2234,29 @@ pub fn stringify_group_key(ev: *Eval, key: Value, helper_name: []const u8, i: i6
     };
 }
 
+/// Lets `map[7]` and `map[true]` find the entries of the keys "7" and "true": the keys of a
+/// group or an index are strings, and the script holds the value of the column.
+fn add_key_lookup(ev: *Eval, map: value.TableId) Error!void {
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const index = try lib.builtin(ev, "__index", key_lookup);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
+    ev.o.tables.items(.mt)[@backingInt(map)] = mt;
+}
+
+fn key_lookup(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const map = arg(args, 0);
+    const key = arg(args, 1);
+    const missing = lib.ret1(ev, value.NIL);
+    if (map.kind != .table) return missing;
+    switch (key.kind) {
+        .int, .float, .bool => {
+            const text = (try stringify_group_key(ev, key, "index_by", 1)) orelse return missing;
+            return lib.ret1(ev, value.raw_get(&ev.o, map.u.t, text));
+        },
+        else => return missing,
+    }
+}
+
 pub const Bucket = struct { key: Value, count: i64 };
 
 pub fn bucket_desc(_: void, a: Bucket, b: Bucket) bool {
@@ -2276,6 +2338,7 @@ fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const groups = try value.new_table(&ev.o, ev.arena, 0, .object);
     const l = list orelse return lib.ret1(ev, value.table_value(groups));
     const has_mt = meta.table_mt(ev, l.t) != .none;
+    var other_key = false;
     var i: i64 = 1;
     while (i <= l.n) : (i += 1) {
         try eval.tick(ev, 0);
@@ -2283,6 +2346,7 @@ fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         if (item.kind == .nil) continue;
         const raw = try select(ev, selector, item, i);
         const key = (try stringify_group_key(ev, raw, "group_by", i)) orelse continue;
+        other_key = other_key or raw.kind != .string;
         var group = value.raw_get(&ev.o, groups, key);
         if (group.kind == .nil) {
             group = value.table_value(try value.new_table(&ev.o, ev.arena, 8, .array));
@@ -2290,6 +2354,7 @@ fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         }
         try ev.o.tables.items(.arr)[@backingInt(group.u.t)].append(ev.arena, item);
     }
+    if (other_key) try add_key_lookup(ev, groups);
     return lib.ret1(ev, value.table_value(groups));
 }
 
@@ -2902,6 +2967,7 @@ fn lib_index_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     const l = list orelse return lib.ret1(ev, value.table_value(out));
     const has_mt = meta.table_mt(ev, l.t) != .none;
+    var other_key = false;
     var i: i64 = 1;
     while (i <= l.n) : (i += 1) {
         try eval.tick(ev, 0);
@@ -2909,9 +2975,11 @@ fn lib_index_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         if (item.kind == .nil) continue;
         const raw = try select(ev, selector, item, i);
         const key = (try stringify_group_key(ev, raw, "index_by", i)) orelse continue;
+        other_key = other_key or raw.kind != .string;
         const val = if (const_val) |cv| cv else if (val_selector) |vs| try select(ev, vs, item, i) else item;
         try value.raw_set(&ev.o, ev.arena, out, key, val);
     }
+    if (other_key) try add_key_lookup(ev, out);
     return lib.ret1(ev, value.table_value(out));
 }
 
@@ -3343,7 +3411,12 @@ fn eval_count_if_compiled(ev: *Eval, item: Value, expr: CompiledCountIf) Error!b
         var all_ok = true;
         for (clause.atoms[0..clause.len]) |atom| {
             const v = try field(ev, item, atom.key);
-            if (!eval_count_if_pred(ev, v, atom.pred)) {
+            const hit = if (short_kind(ev, atom.key, v)) |got| switch (atom.pred) {
+                .eq_str => |want| def_kind.is_kind_of(got, want),
+                .ne_str => |want| !def_kind.is_kind_of(got, want),
+                else => eval_count_if_pred(ev, v, atom.pred),
+            } else eval_count_if_pred(ev, v, atom.pred);
+            if (!hit) {
                 all_ok = false;
                 break;
             }
@@ -3921,6 +3994,7 @@ fn lib_where_any(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
 fn extend_one_row(ev: *Eval, item: Value, spec_v: Value, idx: i64) Error!Value {
     const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     if (item.kind == .table) {
+        keep_metatable(ev, copy, item.u.t);
         var k = NIL;
         for (0..KEYS_MAX + 1) |_| {
             const e = value.table_next(&ev.o, item.u.t, k) orelse break;
@@ -4848,6 +4922,7 @@ fn exec_window(
                 continue;
             }
             const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+            keep_metatable(ev, copy, wi.item.u.t);
             var ck = NIL;
             for (0..KEYS_MAX + 1) |_| {
                 const e = value.table_next(&ev.o, wi.item.u.t, ck) orelse break;
@@ -4991,6 +5066,7 @@ fn lib_extract(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             continue;
         }
         const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+        keep_metatable(ev, copy, item.u.t);
         var ck = NIL;
         for (0..KEYS_MAX + 1) |_| {
             const e = value.table_next(&ev.o, item.u.t, ck) orelse break;
@@ -5219,7 +5295,8 @@ test "data helpers: uniq and group_by" {
         \\print(table.concat(map(uniq(rows, function(r) return r.n % 2 end), "n"), ","))
         \\local groups = group_by(rows, "k")
         \\print(table.concat(keys(groups), ","))
-        \\print(table.concat(map(groups.b, "n"), ","), #groups.a, groups["7"][1].n, groups[7])
+        \\print(table.concat(map(groups.b, "n"), ","), #groups.a, groups["7"][1].n,
+        \\  groups[7][1].n, groups[8])
         \\local by_fn = group_by(rows, function(r) return r.n > 2 end)
         \\print(#by_fn["true"], #by_fn["false"], #rows)
         \\print(group_by({{code = 200}, {code = 1.5}, {code = 200}}, "code"))
@@ -5228,7 +5305,7 @@ test "data helpers: uniq and group_by" {
         \\1,2,5
         \\1,2
         \\7,a,b
-        \\1,3 1 5 nil
+        \\1,3 1 5 5 nil
         \\3 2 5
         \\"1.5"[1]{code}:
         \\  1.5
@@ -5921,6 +5998,8 @@ test "data helpers: relational joins, quantifiers, extremes, structural ops, and
         \\print(items:filter({n = {between = {40, 160}}}):count())
         \\print(items:filter({tag = {null = true}}):count())
         \\print(items:filter({p = {not_prefix = {"vendor/", "tmp/"}}}):count())
+        \\print(items:filter({p = {not_match = "^src/"}}):count(),
+        \\  items:filter({tag = {not_match = "ok"}}):count())
     ,
         "beta alpha,gamma alpha:5,gamma:2 alpha:5,beta:0,gamma:2 a,c b,c\n" ++
             "true true true\n" ++
@@ -5928,7 +6007,7 @@ test "data helpers: relational joins, quantifiers, extremes, structural ops, and
             "alpha,gamma\n" ++
             "beta,gamma gamma,beta,alpha\n" ++
             "x,y 2,2,1 a1,b2 30\n" ++
-            "1\n2\n1\n2\n",
+            "1\n2\n1\n2\n1 1\n",
     );
 }
 test "data helpers: agg count_if supports ==, !=, starts_with, ends_with, contains and rejects invalid expr" {

@@ -11,7 +11,29 @@
   name: (identifier) @name) @item
 
 (field_declaration
-  (variable_declaration) @context) @item
+  (variable_declaration
+    type: (_) @context
+    (variable_declarator
+      name: (identifier) @name))) @item
+
+(struct_declaration
+  "struct" @context
+  name: (identifier) @name) @item
+
+(record_declaration
+  "record" @context
+  name: (identifier) @name) @item
+
+(delegate_declaration
+  "delegate" @context
+  name: (identifier) @name) @item
+
+(enum_member_declaration
+  name: (identifier) @name) @item
+
+(file_scoped_namespace_declaration
+  "namespace" @context
+  name: (_) @name) @item
 
 (method_declaration
   name: (identifier) @name
@@ -23,7 +45,7 @@
 
 (namespace_declaration
   "namespace" @context
-  name: (qualified_name) @name) @item
+  name: (_) @name) @item
 
 (interface_declaration
   "interface" @context

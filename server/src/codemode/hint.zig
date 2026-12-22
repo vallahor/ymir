@@ -279,6 +279,11 @@ pub fn hint_for(
         }
         return arena.print(prompts.BUILTIN_FUNC_INDEX_FMT, .{ gname, gname, gname });
     }
+    if (has(msg, "length of a function value (field 'lines')") and
+        std.mem.findScalar(u8, code, '{') != null)
+    {
+        return prompts.READ_RANGES_LINES;
+    }
     // #rows or rows[i] where rows = lines(p): an iterator is a function
     if (has(msg, "attempt to get length of a function value") or has(
         msg,
@@ -1732,8 +1737,8 @@ test "codemode hint: the length of an iterator" {
         "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')",
         &.{},
         "lines, string.lines and gmatch return an iterator (a function), not a table: " ++
-            "collect it first (local t = {}; for l in lines(p) do t[#t + 1] = l end), then #t " ++
-            "and t[i] work.",
+            "use the list read{path=p}.lines or s:split(\"\\n\"), then #t, t[i] and " ++
+            "t:map(fn) work.",
     );
 }
 
@@ -1843,8 +1848,8 @@ test "codemode hint: a for-in loop over a table" {
         "for x in list do end",
         "[string \"codemode\"]:1: attempt to call a table value (for iterator 'for iterator')",
         &.{},
-        "a for-in loop takes an iterator, not a table: for _, v in ipairs(list) do (a list) or " ++
-            "for k, v in pairs(t) do (keys).",
+        "a for-in loop takes an iterator, not a table: write list:map(function(v) ... end), or " ++
+            "t:entries():map(function(e) ... end) with e.key and e.value.",
     );
 }
 
@@ -1886,13 +1891,13 @@ test "codemode hint: an unknown global of other languages" {
         "append(t, 1)",
         global_msg("append"),
         &KNOWN,
-        "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
+        "Lua has no append: build a list with xs:map(fn); one value: table.insert(t, v).",
     );
     try expect_hint(
         "push(t, 1)",
         global_msg("push"),
         &KNOWN,
-        "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
+        "Lua has no append: build a list with xs:map(fn); one value: table.insert(t, v).",
     );
     try expect_hint(
         "len(t)",
@@ -1968,7 +1973,7 @@ test "reference contract: codemode audit hints" {
         "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')",
         &.{},
     );
-    const collect = "for l in lines(p) do t[#t + 1] = l end";
+    const collect = "read{path=p}.lines";
     try testing.expect(std.mem.find(u8, iterator, collect) != null);
 }
 

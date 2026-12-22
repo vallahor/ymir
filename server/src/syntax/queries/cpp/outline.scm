@@ -20,11 +20,13 @@
 
 (struct_specifier
   "struct" @context
-  name: (_) @name) @item
+  name: (_) @name
+  body: (_)) @item
 
 (class_specifier
   "class" @context
-  name: (_) @name) @item
+  name: (_) @name
+  body: (_)) @item
 
 (enum_specifier
   "enum" @context
@@ -32,11 +34,13 @@
     "class"
     "struct"
   ]? @context
-  name: (_) @name) @item
+  name: (_) @name
+  body: (_)) @item
 
 (union_specifier
   "union" @context
-  name: (_) @name) @item
+  name: (_) @name
+  body: (_)) @item
 
 (enumerator
   name: (_) @name) @item
@@ -153,6 +157,8 @@
   type: (_) @context
   declarator: [
     (field_identifier) @name
+    (array_declarator
+      declarator: (field_identifier) @name)
     (pointer_declarator
       "*" @context
       declarator: (field_identifier) @name)

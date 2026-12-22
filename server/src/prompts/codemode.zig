@@ -495,12 +495,13 @@ const READ_SHAPES =
 const GREP_LINE =
     "- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, " ++
     "multiline?, " ++
-    "kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?} -> " ++
+    "kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?, binary?} -> " ++
     "#ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,in_test,<named>?} " ++
     "(+ .paths). " ++
     "(?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); " ++
     "multiline auto on (?s)/\\n; body=true: enclosing defs with N#tag (no " ++
-    "extract/lookaround/named).\n";
+    "extract/lookaround/named); skips binary and >4 MiB files; binary=true searches them " ++
+    "(1 excerpt/match).\n";
 const RUN_LINE =
     "- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
     "{ok,exit,state,text,tail,ms,job?} (NO .stdout--use .text/.tail; ok iff exit==0, no throw; " ++
@@ -611,8 +612,9 @@ pub const DIRECT_INTRO =
 /// Centralized Collection + #ref:where reference.
 const DIRECT_SHAPE =
     "\nCollection (#ref:Collection -- lazy immutable ORM over files/symbols/grep/db/read/lists; " ++
-    "NEVER for/ipairs/pairs/while char/token scanners (acc[#acc+1]=x inside :reduce OK) -- " ++
-    "compose ORM+FP+re):\n" ++
+    "NO for/ipairs/pairs/while char/token scanners or list loops, also for effects and literal " ++
+    "lists: ({3,4}):map(function(n) return f(n) end), nested -> :flat_map, keys -> " ++
+    "t:entries():map(fn(e) e.key,e.value); acc[#acc+1]=x inside :reduce OK):\n" ++
     "  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; " ++
     "lazy chains use .rows[1]/:first(), NEVER xs[1]; ->list results index normally). " ++
     "Bind & branch `local base = files{}|symbols{}|grep{}|db{}`: cached 1x pushdown scan (trust " ++

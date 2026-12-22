@@ -361,6 +361,8 @@ fn fail_start(err_out: *std.Io.Writer, message: []const u8) std.Io.Writer.Error!
 /// `LOG_BYTES_MAX` bytes.
 fn open_log(io: std.Io, socket_path: []const u8) !void {
     const folder = std.fs.path.dirname(socket_path) orelse return error.NoLogFolder;
+    // A new state folder does not have it yet.
+    try std.Io.Dir.cwd().createDirPath(io, folder);
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const separator = std.fs.path.sep;
     const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ folder, separator, LOG_NAME });

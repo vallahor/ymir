@@ -943,6 +943,15 @@ fn suffixed_exp(p: *Parser) Fail!Exp {
     return p.exp_suffix(try p.primary_exp(), line);
 }
 
+/// Whether the `(` of the current token starts a statement of its own. The manual (section 3.3.1)
+/// joins it to the line above; here a `(` that starts its line and whose `)` takes `.`, `:` or
+/// `(` starts a new statement, so `({1, 2}):map(f)` needs no `;` before it.
+fn starts_statement(p: *Parser) bool {
+    const between = p.lx.src[p.last_end..p.t.start];
+    if (std.mem.findScalar(u8, between, '\n') == null) return false;
+    return p.lx.paren_takes_suffix(p.t.start);
+}
+
 fn exp_suffix(p: *Parser, base: Exp, line: i32) Fail!Exp {
     var e = base;
     // Each turn consumes a token: bounded by the source.
@@ -964,6 +973,7 @@ fn exp_suffix(p: *Parser, base: Exp, line: i32) Fail!Exp {
                 e = .{ .node = n, .k = .call };
             },
             ch('('), .string, ch('{') => {
+                if (p.t.kind == ch('(') and p.starts_statement()) return e;
                 const n = try p.new_node(.call, line);
                 p.set(n, .a, e.node);
                 try p.func_args(n, line);

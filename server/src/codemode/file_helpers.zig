@@ -44,8 +44,14 @@ pub const EDIT_USAGE = unified_edit.EDIT_USAGE;
 pub const Kind = enum(u2) { code, comment, string };
 const KIND_NAMES = [_][]const u8{ "code", "comment", "string" };
 
-/// A file read: its exact bytes, or binary (left as it is), or why it cannot be read.
-pub const Read = struct { content: []const u8 = "", binary: bool = false, err: []const u8 = "" };
+/// A file read: its exact bytes, or binary (left as it is), or why it cannot be read (`folder`:
+/// the path names a folder).
+pub const Read = struct {
+    content: []const u8 = "",
+    binary: bool = false,
+    folder: bool = false,
+    err: []const u8 = "",
+};
 /// The files of one glob, or why the find failed.
 pub const Found = struct {
     paths: []const []const u8 = &.{},

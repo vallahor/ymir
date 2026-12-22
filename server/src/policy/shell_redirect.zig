@@ -37,6 +37,7 @@ pub const ShellCommand = enum(u8) {
     egrep,
     fgrep,
     rg,
+    strings,
     find,
     fd,
     ls,
@@ -90,6 +91,7 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
     .{ "egrep", .egrep },
     .{ "fgrep", .fgrep },
     .{ "rg", .rg },
+    .{ "strings", .strings },
     .{ "find", .find },
     .{ "fd", .fd },
     .{ "ls", .ls },
@@ -125,6 +127,8 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
 pub const RedirectTarget = enum(u8) {
     read,
     grep,
+    grep_count,
+    grep_binary,
     files,
     git,
     http,
@@ -142,6 +146,8 @@ pub const RedirectTarget = enum(u8) {
 pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
     .read = "read{}",
     .grep = "grep{}",
+    .grep_count = "grep{pattern=\"re\", path=\"dir\"}:agg(\"path\", {n=\"count\"})",
+    .grep_binary = "grep{pattern=\"re\", path=\"file\", binary=true}",
     .files = "files{}",
     .git = "git{args={...}}",
     .http = "http{}",
@@ -156,6 +162,8 @@ pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
 pub const Redirect = union(RedirectTarget) {
     read: ShellCommand,
     grep: ShellCommand,
+    grep_count: ShellCommand,
+    grep_binary: ShellCommand,
     files: ShellCommand,
     git: ShellCommand,
     http: ShellCommand,
@@ -256,9 +264,13 @@ pub const RedirectHit = struct {
         assert(self.target_len > 0 and self.target_len <= TARGETS_MAX);
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, "Refused pre-run: Use ");
-        for (self.target_slice(), 0..) |target, i| {
-            if (i > 0) try out.append(arena, '/');
+        var shown: u32 = 0;
+        for (self.target_slice()) |target| {
+            // The search of binary files also covers a text search in the same command.
+            if (target == .grep and self.has_target(.grep_binary)) continue;
+            if (shown > 0) try out.append(arena, '/');
             try out.appendSlice(arena, target.helper());
+            shown += 1;
         }
         try out.appendSlice(arena, " instead of run{}.");
         return out.items;
@@ -1240,6 +1252,19 @@ fn heredoc_dir(entries: []const HeredocDir, redirect_start: u32) ?[]const u8 {
     return null;
 }
 
+/// Whether a grep command prints counts, not lines: `-c`, `-rc`, `--count`.
+fn counts_lines(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (is_end_opts(arg)) return false;
+        if (std.mem.eql(u8, arg, "--count")) return true;
+        if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') continue;
+        // The letters after a flag that takes a value are the value (`-tc` is a file type).
+        const end = std.mem.findAny(u8, arg, "efgmtABCT") orelse arg.len;
+        if (std.mem.findScalar(u8, arg[0..end], 'c') != null) return true;
+    }
+    return false;
+}
+
 fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
     if (seg.words.len == 0) return null;
     // #1008 guardrail: file output redirections (`>`, `>>`) write artifacts; never refuse.
@@ -1252,7 +1277,15 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
         .head => .{ .read = .head },
         .tail => if (has_tail_follow(args)) null else .{ .read = .tail },
         .less, .more, .wc => .{ .read = cmd },
-        .grep, .egrep, .fgrep, .rg => .{ .grep = cmd },
+        .grep, .egrep, .fgrep, .rg => switch (binary_search(cmd, args)) {
+            .no => if (counts_lines(args)) .{ .grep_count = cmd } else .{ .grep = cmd },
+            .yes => if (seg.piped_from_prev) null else .{ .grep_binary = cmd },
+            .no_form => null,
+        },
+        .strings => if (seg.piped_from_prev or strings_has_no_form(args))
+            null
+        else
+            .{ .grep_binary = .strings },
         .ls => if (!seg.unwrapped and total_segments == 1 and has_recursive_ls(args))
             null
         else
@@ -1274,6 +1307,85 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
         )) .{ .lua_inline = cmd } else null,
         .echo, .source, .dot, .other => null,
     };
+}
+
+/// What the options of a grep command ask of binary files.
+const BinarySearch = enum {
+    no,
+    /// `-a`, `--text` or `--binary-files=text`: `grep{binary=true}` does it.
+    yes,
+    /// The same with an option that `grep{binary=true}` cannot do: lines of context, byte
+    /// offsets, NUL records or matches over lines.
+    no_form,
+};
+
+fn binary_search(cmd: ShellCommand, args: []const []const u8) BinarySearch {
+    const takes_value: []const u8 = if (cmd == .rg) "efmABCgtTrMjdE" else "efmABCdD";
+    const no_form: []const u8 = if (cmd == .rg) "ABCbU0123456789" else "ABCbz0123456789";
+    var text = false;
+    var other = false;
+    var is_value = false;
+    for (args) |arg| {
+        if (is_value) {
+            is_value = false;
+            continue;
+        }
+        if (is_end_opts(arg)) break;
+        if (std.mem.startsWith(u8, arg, "--")) {
+            const name = arg[0 .. std.mem.findScalar(u8, arg, '=') orelse arg.len];
+            text = text or std.mem.eql(u8, arg, "--text") or
+                std.mem.eql(u8, arg, "--binary-files=text");
+            other = other or BINARY_NO_FORM.has(name);
+            is_value = name.len == arg.len and
+                (std.mem.eql(u8, name, "--regexp") or std.mem.eql(u8, name, "--file"));
+            continue;
+        }
+        if (arg.len < 2 or arg[0] != '-') continue;
+        for (arg[1..], 2..) |flag, next| {
+            if (flag == 'a') text = true;
+            if (std.mem.findScalar(u8, no_form, flag) != null) other = true;
+            if (std.mem.findScalar(u8, takes_value, flag) != null) {
+                is_value = next == arg.len;
+                break;
+            }
+        }
+    }
+    if (!text) return .no;
+    return if (other) .no_form else .yes;
+}
+
+const BINARY_NO_FORM = std.StaticStringMap(void).initComptime(.{
+    .{"--context"},
+    .{"--before-context"},
+    .{"--after-context"},
+    .{"--byte-offset"},
+    .{"--null-data"},
+    .{"--multiline"},
+    .{"--multiline-dotall"},
+});
+
+/// The options of `strings` that `grep{binary=true}` cannot do: file offsets (`-t`, `-o`) and
+/// the wide encodings (`-e`).
+fn strings_has_no_form(args: []const []const u8) bool {
+    var is_value = false;
+    for (args) |arg| {
+        if (is_value) {
+            is_value = false;
+            continue;
+        }
+        if (is_end_opts(arg)) break;
+        if (std.mem.startsWith(u8, arg, "--radix") or
+            std.mem.startsWith(u8, arg, "--encoding")) return true;
+        if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') continue;
+        for (arg[1..], 2..) |flag, next| {
+            if (std.mem.findScalar(u8, "toe", flag) != null) return true;
+            if (flag == 'n') {
+                is_value = next == arg.len;
+                break;
+            }
+        }
+    }
+    return false;
 }
 
 fn has_tail_follow(args: []const []const u8) bool {
@@ -1406,6 +1518,7 @@ fn env_lock_reason_for(cmd: ShellCommand, words: []const []const u8) EnvLockReas
         .egrep,
         .fgrep,
         .rg,
+        .strings,
         .sed,
         .awk,
         .jq,
@@ -1671,6 +1784,47 @@ test "shell_redirect: closed ShellCommand parsing and versioned interpreters" {
     try testing.expectEqual(ShellCommand.other, ShellCommand.parse("./zig-out/bin/ymir-gui"));
 }
 
+test "shell_redirect: a search of a binary file names grep{binary=true}" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const form = "Use grep{pattern=\"re\", path=\"file\", binary=true}";
+    for ([_][]const u8{
+        "grep -a needle app.bin",
+        "/usr/bin/grep -a -o 'needle.*' app.bin | head -5",
+        "grep -aoE 'x+' app.bin",
+        "grep --binary-files=text needle app.bin",
+        "rg --text needle app.bin",
+        "strings app.bin | grep needle",
+    }) |command| {
+        const redirect = (try check_redirect(arena, command)) orelse
+            return error.TestUnexpectedResult;
+        const shown = try redirect.format_refusal(arena);
+        testing.expect(std.mem.find(u8, shown, form) != null) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ command, shown });
+            return err;
+        };
+        try testing.expect(std.mem.find(u8, shown, "/grep{}") == null);
+    }
+    // `a` in the value of another option is not `-a`.
+    const plain = (try check_redirect(arena, "grep -ebar src/foo.zig")).?;
+    const shown = try plain.format_refusal(arena);
+    try testing.expect(std.mem.find(u8, shown, "binary=true") == null);
+    // A build output is not a file search.
+    for ([_][]const u8{
+        "zig build | strings",                 "zig build | grep -a needle",
+        "strings -t x app.bin",                "strings -el app.bin",
+        "grep -a -C2 needle app.bin",          "grep -abo needle app.bin",
+        "rg --text --multiline 'a\\nb' x.bin",
+    }) |cmd| {
+        errdefer std.debug.print("refused: {s}\n", .{cmd});
+        try testing.expect(try check_redirect(arena, cmd) == null);
+    }
+    // `-a` is the pattern here, not an option.
+    try testing.expectEqual(BinarySearch.no, binary_search(.grep, &.{ "-e", "-a", "x.txt" }));
+    try testing.expectEqual(BinarySearch.yes, binary_search(.grep, &.{ "-e", "x", "-a", "f" }));
+}
+
 test "shell_redirect: unwrap nested sh -c, bash -lc, and env wrappers" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1762,6 +1916,13 @@ test "shell_redirect: redirects pure shell-outs and allows legitimate builds/tes
     try testing.expectEqualStrings(
         "Refused pre-run: Use files{} instead of run{}.",
         try ls_hit.format_refusal(arena),
+    );
+
+    const count_hit = (try check_redirect(arena, "grep -rc foo src")).?;
+    try testing.expectEqualStrings(
+        "Refused pre-run: Use grep{pattern=\"re\", path=\"dir\"}:agg(\"path\", {n=\"count\"}) " ++
+            "instead of run{}.",
+        try count_hit.format_refusal(arena),
     );
 
     const git_hit = (try check_redirect(arena, "bash -c 'git status'")).?;
