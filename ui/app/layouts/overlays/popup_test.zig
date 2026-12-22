@@ -3443,10 +3443,10 @@ test "profiler: a profile draws lanes, zooms at the pointer, picks a zone and so
     try screen.t.click_tag(ctx, "profiler_sort_name");
     try screen.settle();
     try testing.expectEqual(.name, view.sorts.get(.tools).?.column);
-    try screen.t.click_tag(ctx, "profiler_tab_runs");
+    try screen.t.click_tag(ctx, "profiler_tab.1");
     try screen.settle();
     try testing.expect(ctx.find_tag("profiler_runs_body") != null);
-    try screen.t.click_tag(ctx, "profiler_tab_audit");
+    try screen.t.click_tag(ctx, "profiler_tab.2");
     try screen.settle();
     try testing.expect(ctx.find_tag("profiler_audit_body") != null);
 

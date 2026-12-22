@@ -25,10 +25,10 @@ wait "line 3 of main"
 key cmd+f
 wait "Find in file"
 type "line 5"
-wait "1/11"
+wait "1 of 11"
 shot build/headless-shots/uxa_work_files_find.png
 key esc
-wait-gone "1/11"
+wait-gone "1 of 11"
 size 800 600
 wait 400
 shot build/headless-shots/uxa_work_files_narrow.png

@@ -474,14 +474,8 @@ pub const State = struct {
 
     /// Draws the bare-jj notice when `.jj` has no colocated `.git` (`jj_no_git.txt`).
     pub fn draw_bare_notice(ctx: *Context) Error!void {
-        const notice = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("jj_bare_notice").w(.grow).p(.md).gap(.sm));
-        defer notice.end(ctx);
-
-        _ = try titan.label(ctx, @src(), Strings.bare_jj_notice, .{
-            .tag = "jj_bare_text",
-            .color = .muted,
-        });
+        _ = try kit.EmptyState.new(Strings.bare_jj_notice).variant(.compact)
+            .tag("jj_bare_notice").icon(.git_branch).show(ctx, @src());
     }
 
     /// Draws the conflict banner when `@` has conflicts (`src/gui/app_commits.odin:249-310`).
@@ -502,12 +496,10 @@ pub const State = struct {
                 .icon = .triangle_alert,
                 .color = .warning,
             });
-            _ = try titan.label(ctx, @src(), Strings.conflict_banner, .{
+            try kit.CutLabel.show(ctx, @src(), Strings.conflict_banner, .{
                 .tag = "jj_conflict_title",
-                .color = .text,
                 .role = .small,
             });
-            try titan.spacer(ctx, @src(), .none);
 
             if (try titan.Button.draw(ctx, @src(), Strings.resolve_with_agent, .{
                 .tag = "jj_resolve_agent",
@@ -561,11 +553,7 @@ pub const State = struct {
                 });
             }
             const summary = if (ch.summary.len > 0) ch.summary else Strings.no_description;
-            _ = try titan.label(ctx, @src(), summary, .{
-                .color = if (ch.summary.len > 0) .muted else .muted,
-                .role = .small,
-            });
-            try titan.spacer(ctx, @src(), .none);
+            try kit.CutLabel.show(ctx, @src(), summary, .{ .color = .muted, .role = .small });
 
             if (!ch.is_immutable()) {
                 if (try titan.Button.draw(ctx, @src(), Strings.edit, .{
@@ -629,11 +617,8 @@ pub const State = struct {
         }
 
         if (self.bookmarks.items.len == 0) {
-            _ = try titan.label(ctx, @src(), Strings.no_bookmarks, .{
-                .tag = "jj_no_bookmarks",
-                .color = .muted,
-                .role = .small,
-            });
+            _ = try kit.EmptyState.new(Strings.no_bookmarks).variant(.compact)
+                .tag("jj_no_bookmarks").icon(.git_branch).show(ctx, @src());
             return;
         }
 
@@ -644,13 +629,13 @@ pub const State = struct {
                 .with_id(entry_id));
             defer entry.end(ctx);
 
-            if (try titan.Button.draw(ctx, @src(), bm.name, .{
-                .key = .{ .number = idx },
+            if (try kit.ListRow.end(ctx, try kit.ListRow.begin(ctx, @src(), .{
                 .tag = "jj_bookmark_row",
-                .variant = .subtle,
+                .lead = .{ .icon = .{ .icon = .git_branch } },
+                .title = bm.name,
+                .selected = is_open,
                 .size = .compact,
-                .on = is_open,
-            })) {
+            }))) {
                 self.toggle_open_bookmark(bm.name);
                 ctx.refresh(@src());
             }
@@ -712,19 +697,12 @@ pub const State = struct {
             ctx.refresh(@src());
         }
 
-        _ = try titan.label(ctx, @src(), Strings.operations, .{
-            .tag = "jj_ops_header",
-            .color = .muted,
-            .role = .small,
-        });
+        try kit.SectionHeader.new(Strings.operations).tag("jj_ops_header").show(ctx, @src());
 
         if (!self.ops_loaded) {
-            _ = try titan.label(ctx, @src(), Strings.loading, .{
+            return kit.LoadingRow.show(ctx, @src(), Strings.loading, .{
                 .tag = "jj_ops_loading",
-                .color = .muted,
-                .role = .small,
             });
-            return;
         }
 
         for (self.ops.items, 0..) |op, idx| {
@@ -736,13 +714,12 @@ pub const State = struct {
 
             var label_buf: [192]u8 = undefined;
             const row_label = std.mem.print(&label_buf, "{s}  {s}", .{ op.short, op.subject }) catch op.short;
-            if (try titan.Button.draw(ctx, @src(), row_label, .{
-                .key = .{ .number = idx },
+            if (try kit.ListRow.end(ctx, try kit.ListRow.begin(ctx, @src(), .{
                 .tag = "jj_op_row",
-                .variant = .subtle,
+                .title = row_label,
+                .selected = is_open,
                 .size = .compact,
-                .on = is_open,
-            })) {
+            }))) {
                 self.toggle_open_op(op.hash);
                 ctx.refresh(@src());
             }

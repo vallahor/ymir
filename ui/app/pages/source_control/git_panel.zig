@@ -928,12 +928,9 @@ pub const Panel = struct {
         }
         if (!panel.has_repo) {
             if (panel.loading) {
-                try draw_loading(
-                    ctx,
-                    "git_loading",
-                    "git_loading_spinner",
-                    "Loading repository…",
-                );
+                try kit.LoadingRow.show(ctx, @src(), "Loading repository…", .{
+                    .tag = "git_loading",
+                });
             } else {
                 try draw_no_repo(ctx);
             }
@@ -972,21 +969,6 @@ pub const Panel = struct {
         if (panel.keyboard_focused) {
             try panel.draw_key_hints(ctx);
         }
-    }
-
-    fn draw_loading(
-        ctx: *Context,
-        tag: []const u8,
-        spinner_tag: []const u8,
-        text: []const u8,
-    ) Error!void {
-        const row = try elements.open(ctx).begin_and_close(
-            ctx,
-            div().at(@src()).tag(tag).w(.grow).p(.sm).gap(.sm).items_center(),
-        );
-        defer row.end(ctx);
-        try kit.Spinner.draw(ctx, @src(), .{ .tag = spinner_tag, .size = .compact });
-        _ = try titan.label(ctx, @src(), text, .{ .color = .muted, .role = .small });
     }
 
     fn draw_no_repo(ctx: *Context) Error!void {
@@ -1078,11 +1060,10 @@ pub const Panel = struct {
         defer op_banner.end(ctx);
 
         _ = try titan.label(ctx, @src(), "", .{ .icon = .triangle_alert, .color = .warning });
-        _ = try titan.label(ctx, @src(), panel.op_state.banner_title(), .{
+        try kit.CutLabel.show(ctx, @src(), panel.op_state.banner_title(), .{
             .tag = "git_op_title",
             .role = .small,
         });
-        try titan.spacer(ctx, @src(), .none);
 
         if (panel.unmerged_count > 0) {
             if (try titan.Button.draw(ctx, @src(), Strings.ag_resolve, .{
@@ -1118,39 +1099,26 @@ pub const Panel = struct {
     }
 
     fn draw_tabs(panel: *Panel, ctx: *Context) Error!void {
-        const tabs = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("git_tabs")
-            .w(.grow).p(.xs).gap(.xs).items_center().border(.hairline)
-            .border_sides(.{ .bottom = true }));
-        defer tabs.end(ctx);
-
-        const all_tabs = [_]Tab{ .status, .files, .branches, .commits, .stash, .worktrees };
-        for (all_tabs, 0..) |t, idx| {
-            const name = t.label(panel.is_jj);
-            const count: usize = switch (t) {
+        const all = std.enums.values(Tab);
+        var names: [all.len][]const u8 = undefined;
+        var content: [all.len]kit.Tabs.Content = undefined;
+        for (all, &names, &content) |tab, *name, *part| {
+            name.* = tab.label(panel.is_jj);
+            const count: usize = switch (tab) {
                 .files => panel.files.items.len,
                 .stash => if (!panel.is_jj) panel.stashes.items.len else 0,
                 .worktrees => panel.worktrees.items.len,
                 else => 0,
             };
-            var lbl_buf: [48]u8 = undefined;
-            const lbl = if (count > 0)
-                std.mem.print(&lbl_buf, "{s} {d}", .{ name, count }) catch name
-            else
-                name;
-            var tag_buf: [24]u8 = undefined;
-            const tag = std.mem.print(&tag_buf, "git_tab_{d}", .{idx}) catch "git_tab";
-            if (try titan.Button.draw(ctx, @src(), lbl, .{
-                .key = .{ .number = idx },
-                .tag = tag,
-                .variant = .subtle,
-                .size = .compact,
-                .on = panel.tab == t,
-            })) {
-                panel.set_tab(t);
-                panel.keyboard_focused = true;
-                ctx.refresh(@src());
-            }
+            part.* = .{ .count = if (count > 0) @intCast(count) else null };
         }
+        var selected: u32 = @backingInt(panel.tab);
+        const result = try kit.Tabs.new(&selected, &names).tag("git_tab")
+            .accessible_label("Repository views").content(&content).show(ctx, @src());
+        if (!result.changed) return;
+        panel.set_tab(all[selected]);
+        panel.keyboard_focused = true;
+        ctx.refresh(@src());
     }
 
     fn draw_confirm_strip(panel: *Panel, ctx: *Context) Error!void {
@@ -1197,8 +1165,8 @@ pub const Panel = struct {
             .discard_file, .discard_all => Strings.discard,
         };
 
+        // The whole warning stays readable: it wraps, it is not cut.
         _ = try titan.label(ctx, @src(), msg, .{ .tag = "git_confirm_msg", .role = .small });
-        try titan.spacer(ctx, @src(), .none);
 
         if (try titan.Button.draw(ctx, @src(), Strings.cancel, .{
             .tag = "git_confirm_no",
@@ -1238,13 +1206,10 @@ pub const Panel = struct {
 
         // Changes header + Stage all / Unstage all
         {
-            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
-            defer row.end(ctx);
-
             var hdr_buf: [48]u8 = undefined;
             const hdr = std.mem.print(&hdr_buf, "{s} ({d})", .{ Strings.changes, panel.files.items.len }) catch Strings.changes;
-            _ = try titan.label(ctx, @src(), hdr, .{ .role = .bold });
-            try titan.spacer(ctx, @src(), .none);
+            const header = kit.SectionHeader.new(hdr);
+            try header.begin(ctx, @src());
 
             if (!panel.is_jj and panel.files.items.len > 0) {
                 const all_staged = panel.staged_count() == panel.files.items.len and panel.working_count() == 0;
@@ -1259,16 +1224,14 @@ pub const Panel = struct {
                     ctx.refresh(@src());
                 }
             }
+            try header.end(ctx);
         }
 
         if (panel.files.items.len == 0) {
             if (panel.loading) {
-                try draw_loading(
-                    ctx,
-                    "git_status_loading",
-                    "git_status_loading_spinner",
-                    "Loading changes…",
-                );
+                try kit.LoadingRow.show(ctx, @src(), "Loading changes…", .{
+                    .tag = "git_status_loading",
+                });
             } else if (try kit.EmptyState.new(Strings.no_changes)
                 .variant(.compact)
                 .tag("git_status_empty")
@@ -1305,12 +1268,12 @@ pub const Panel = struct {
                     }
                 }
 
-                if (try titan.Button.draw(ctx, @src(), f.path, .{
+                if (try kit.ListRow.end(ctx, try kit.ListRow.begin(ctx, @src(), .{
                     .key = .{ .number = idx },
                     .tag = "git_status_file_open",
-                    .variant = .subtle,
+                    .title = f.path,
                     .size = .compact,
-                })) {
+                }))) {
                     panel.set_tab(.files);
                     if (!panel.is_open("p", f.path)) panel.toggle_open("p", f.path);
                     ctx.refresh(@src());
@@ -1319,12 +1282,8 @@ pub const Panel = struct {
         }
 
         // Ask the agent
-        _ = try titan.label(
-            ctx,
-            @src(),
-            Strings.ask_agent,
-            .{ .tag = "git_ask_agent_hdr", .role = .bold },
-        );
+        try kit.SectionHeader.new(Strings.ask_agent).tag("git_ask_agent_hdr")
+            .show(ctx, @src());
         {
             const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
                 .gap(.xs));
@@ -1374,7 +1333,7 @@ pub const Panel = struct {
 
         // Recent History preview
         if (panel.commits.items.len > 0) {
-            _ = try titan.label(ctx, @src(), Strings.history, .{ .role = .bold });
+            try kit.SectionHeader.new(Strings.history).show(ctx, @src());
             const limit = @min(panel.commits.items.len, 5);
             for (panel.commits.items[0..limit], 0..) |c, idx| {
                 const row_id = try ctx.make_id(@src(), .{ .number = idx });
@@ -1382,7 +1341,7 @@ pub const Panel = struct {
                     .with_id(row_id));
                 defer row.end(ctx);
                 _ = try titan.label(ctx, @src(), c.short, .{ .color = .muted, .role = .small });
-                _ = try titan.label(ctx, @src(), c.subject, .{ .role = .small });
+                try kit.CutLabel.show(ctx, @src(), c.subject, .{ .role = .small });
             }
         }
     }
@@ -1398,14 +1357,10 @@ pub const Panel = struct {
         // Staged changes section (Git only)
         if (!panel.is_jj and n_staged > 0) {
             {
-                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
-                    .at(@src()));
-                defer row.end(ctx);
-
                 var hdr_buf: [48]u8 = undefined;
                 const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch "Staged changes";
-                _ = try titan.label(ctx, @src(), hdr, .{ .tag = "git_staged_hdr", .role = .bold });
-                try titan.spacer(ctx, @src(), .none);
+                const header = kit.SectionHeader.new(hdr).tag("git_staged_hdr");
+                try header.begin(ctx, @src());
 
                 if (try titan.Button.draw(ctx, @src(), Strings.unstage_all, .{
                     .tag = "git_unstage_all",
@@ -1416,6 +1371,7 @@ pub const Panel = struct {
                     panel.pending_action = .unstage_all;
                     ctx.refresh(@src());
                 }
+                try header.end(ctx);
             }
 
             for (panel.files.items, 0..) |f, idx| {
@@ -1426,16 +1382,13 @@ pub const Panel = struct {
 
         // Unstaged / Working copy @ section
         {
-            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
-            defer row.end(ctx);
-
             var hdr_buf: [48]u8 = undefined;
             const hdr = if (panel.is_jj)
                 std.mem.print(&hdr_buf, jj_panel.Strings.working_copy_fmt, .{n_working}) catch "Working copy @"
             else
                 std.mem.print(&hdr_buf, "Changes ({d})", .{n_working}) catch "Changes";
-            _ = try titan.label(ctx, @src(), hdr, .{ .tag = "git_changes_hdr", .role = .bold });
-            try titan.spacer(ctx, @src(), .none);
+            const header = kit.SectionHeader.new(hdr).tag("git_changes_hdr");
+            try header.begin(ctx, @src());
 
             if (!panel.is_jj and n_working > 0) {
                 if (try titan.Button.draw(ctx, @src(), Strings.stage_all, .{
@@ -1457,16 +1410,14 @@ pub const Panel = struct {
                     ctx.refresh(@src());
                 }
             }
+            try header.end(ctx);
         }
 
         if (n_working == 0 and (panel.is_jj or n_staged == 0)) {
             if (panel.loading) {
-                try draw_loading(
-                    ctx,
-                    "git_files_loading",
-                    "git_files_loading_spinner",
-                    "Loading changes…",
-                );
+                try kit.LoadingRow.show(ctx, @src(), "Loading changes…", .{
+                    .tag = "git_files_loading",
+                });
             } else if (try kit.EmptyState.new(
                 if (panel.is_jj) jj_panel.Strings.nothing else Strings.no_changes,
             )
@@ -1500,21 +1451,13 @@ pub const Panel = struct {
         defer column.end(ctx);
 
         {
-            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
-            defer row.end(ctx);
-
-            if (try titan.Button.draw(ctx, @src(), f.path, .{
-                .key = .{ .number = key_num },
+            const row = try kit.ListRow.begin(ctx, @src(), .{
                 .tag = if (staged_half) "git_staged_file" else "git_working_file",
-                .icon = titan.components.Chevron.icon_of(opened),
-                .variant = .subtle,
+                .lead = .{ .icon = .{ .icon = kit.Chevron.icon_of(opened) } },
+                .title = f.path,
+                .selected = opened,
                 .size = .compact,
-                .on = opened,
-            })) {
-                panel.toggle_open("p", f.path);
-                ctx.refresh(@src());
-            }
-            try titan.spacer(ctx, @src(), .none);
+            });
 
             if (staged_half) {
                 if (try titan.Button.draw(ctx, @src(), Strings.unstage, .{
@@ -1555,6 +1498,10 @@ pub const Panel = struct {
                     ctx.refresh(@src());
                 }
             }
+            if (try kit.ListRow.end(ctx, row)) {
+                panel.toggle_open("p", f.path);
+                ctx.refresh(@src());
+            }
         }
 
         if (opened) {
@@ -1570,13 +1517,10 @@ pub const Panel = struct {
                         .at(@src()));
                     defer row.end(ctx);
 
-                    _ = try titan.label(
-                        ctx,
-                        @src(),
-                        h.header,
-                        .{ .color = .muted, .role = .small },
-                    );
-                    try titan.spacer(ctx, @src(), .none);
+                    try kit.CutLabel.show(ctx, @src(), h.header, .{
+                        .role = .small,
+                        .color = .muted,
+                    });
 
                     const hunk_label = if (panel.is_jj)
                         jj_panel.Strings.split_hunk
@@ -1745,7 +1689,7 @@ pub const Panel = struct {
         }
 
         // Local branches
-        _ = try titan.label(ctx, @src(), Strings.local, .{ .role = .bold });
+        try kit.SectionHeader.new(Strings.local).show(ctx, @src());
         var local_count: usize = 0;
         for (panel.branches.items, 0..) |b, idx| {
             if (b.remote) continue;
@@ -1754,12 +1698,9 @@ pub const Panel = struct {
         }
         if (local_count == 0) {
             if (panel.loading) {
-                try draw_loading(
-                    ctx,
-                    "git_branches_loading",
-                    "git_branches_loading_spinner",
-                    "Loading branches…",
-                );
+                try kit.LoadingRow.show(ctx, @src(), "Loading branches…", .{
+                    .tag = "git_branches_loading",
+                });
             } else {
                 _ = try kit.EmptyState.new(Strings.no_branches)
                     .variant(.compact)
@@ -1775,7 +1716,7 @@ pub const Panel = struct {
         for (panel.branches.items, 0..) |b, idx| {
             if (!b.remote) continue;
             if (!remote_shown) {
-                _ = try titan.label(ctx, @src(), Strings.remote, .{ .role = .bold });
+                try kit.SectionHeader.new(Strings.remote).show(ctx, @src());
                 remote_shown = true;
             }
             try panel.draw_branch_row(ctx, b, idx);
@@ -1788,10 +1729,8 @@ pub const Panel = struct {
         defer wt_tab.end(ctx);
 
         {
-            const hdr = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
-            defer hdr.end(ctx);
-            _ = try titan.label(ctx, @src(), Strings.worktrees, .{ .role = .bold });
-            try titan.spacer(ctx, @src(), .none);
+            const header = kit.SectionHeader.new(Strings.worktrees);
+            try header.begin(ctx, @src());
             if (try titan.Button.draw(ctx, @src(), Strings.refresh, .{
                 .tag = "git_wt_refresh",
                 .icon = .refresh,
@@ -1802,6 +1741,7 @@ pub const Panel = struct {
                 panel.pending_action = .refresh_worktrees;
                 ctx.refresh(@src());
             }
+            try header.end(ctx);
         }
 
         if (panel.worktrees.items.len == 0) {
@@ -1814,17 +1754,14 @@ pub const Panel = struct {
         }
 
         for (panel.worktrees.items, 0..) |wt, idx| {
-            const card_id = try ctx.make_id(@src(), .{ .number = idx });
             var row_tag_buf: [32]u8 = undefined;
             const row_tag = std.mem.print(
                 &row_tag_buf,
                 "git_wt_row_{d}",
                 .{idx},
             ) catch "git_wt_row";
-            const card = try elements.open(ctx).begin_and_close(ctx, div().with_id(card_id)
-                .tag(row_tag).flex_col().w(.grow).p(.xs).gap(.xs)
-                .border(.hairline).rounded(.card));
-            defer card.end(ctx);
+            _ = try kit.Card.new().key(.{ .number = idx }).tag(row_tag).begin(ctx, @src());
+            defer kit.Card.end(ctx);
 
             // Top row: branch name, main/current/dirty badges, and ahead/behind counts.
             {
@@ -1837,17 +1774,14 @@ pub const Panel = struct {
                     "detached"
                 else
                     std.fs.path.basename(wt.path);
-                _ = try titan.label(ctx, @src(), br_name, .{ .role = .bold });
+                try kit.CutLabel.show(ctx, @src(), br_name, .{ .role = .bold });
                 if (wt.is_main) {
-                    _ = try titan.label(ctx, @src(), "main", .{
-                        .color = .muted,
-                        .role = .small,
-                    });
+                    _ = try kit.Tag.draw(ctx, @src(), "main", .{ .removable = false });
                 }
                 if (wt.is_current) {
-                    _ = try titan.label(ctx, @src(), "current", .{
-                        .color = .accent,
-                        .role = .small,
+                    _ = try kit.Tag.draw(ctx, @src(), "current", .{
+                        .tone = .accent,
+                        .removable = false,
                     });
                 }
                 if (wt.dirty) {
@@ -1857,13 +1791,12 @@ pub const Panel = struct {
                         "git_wt_dirty_{d}",
                         .{idx},
                     ) catch "git_wt_dirty";
-                    _ = try titan.label(ctx, @src(), "dirty", .{
+                    _ = try kit.Tag.draw(ctx, @src(), "dirty", .{
                         .tag = dtag,
-                        .color = .danger,
-                        .role = .small,
+                        .tone = .danger,
+                        .removable = false,
                     });
                 }
-                try titan.spacer(ctx, @src(), .none);
                 if (wt.ahead > 0 or wt.behind > 0) {
                     var ab_buf: [32]u8 = undefined;
                     const ab = std.mem.print(
@@ -1885,7 +1818,7 @@ pub const Panel = struct {
                 }
             }
 
-            _ = try titan.label(ctx, @src(), wt.path, .{ .color = .muted, .role = .small });
+            try kit.CutLabel.show(ctx, @src(), wt.path, .{ .role = .small, .color = .muted });
 
             // Action row: Open/Switch, Merge, Remove (confirmation / force if dirty).
             {
@@ -1958,14 +1891,13 @@ pub const Panel = struct {
             .with_id(column_id));
         defer column.end(ctx);
 
-        if (try titan.Button.draw(ctx, @src(), b.name, .{
-            .key = .{ .number = idx },
+        if (try kit.ListRow.end(ctx, try kit.ListRow.begin(ctx, @src(), .{
             .tag = "git_branch_row",
-            .icon = if (b.current) .check else .git_branch,
-            .variant = .subtle,
+            .lead = .{ .icon = .{ .icon = if (b.current) .check else .git_branch } },
+            .title = b.name,
+            .selected = opened or b.current,
             .size = .compact,
-            .on = opened or b.current,
-        })) {
+        }))) {
             panel.toggle_open("b", b.name);
             ctx.refresh(@src());
         }
@@ -2018,12 +1950,9 @@ pub const Panel = struct {
 
         if (panel.commits.items.len == 0) {
             if (panel.loading) {
-                try draw_loading(
-                    ctx,
-                    "git_commits_loading",
-                    "git_commits_loading_spinner",
-                    "Loading commits…",
-                );
+                try kit.LoadingRow.show(ctx, @src(), "Loading commits…", .{
+                    .tag = "git_commits_loading",
+                });
             } else if (try kit.EmptyState.new(Strings.no_commits)
                 .variant(.compact)
                 .tag("git_commits_empty")
@@ -2053,13 +1982,12 @@ pub const Panel = struct {
             else
                 std.mem.print(&lbl_buf, "{s}  {s}", .{ c.short, c.subject }) catch c.subject;
 
-            if (try titan.Button.draw(ctx, @src(), row_label, .{
-                .key = .{ .number = idx },
+            if (try kit.ListRow.end(ctx, try kit.ListRow.begin(ctx, @src(), .{
                 .tag = "git_commit_row",
-                .variant = .subtle,
+                .title = row_label,
+                .selected = opened,
                 .size = .compact,
-                .on = opened,
-            })) {
+            }))) {
                 panel.toggle_open("c", c.hash);
                 ctx.refresh(@src());
             }
@@ -2226,12 +2154,9 @@ pub const Panel = struct {
 
         if (panel.stashes.items.len == 0) {
             if (panel.loading) {
-                try draw_loading(
-                    ctx,
-                    "git_stash_loading",
-                    "git_stash_loading_spinner",
-                    "Loading stashes…",
-                );
+                try kit.LoadingRow.show(ctx, @src(), "Loading stashes…", .{
+                    .tag = "git_stash_loading",
+                });
             } else {
                 _ = try kit.EmptyState.new(Strings.no_stashes)
                     .variant(.compact)
@@ -2252,13 +2177,12 @@ pub const Panel = struct {
 
             var lbl_buf: [256]u8 = undefined;
             const row_label = std.mem.print(&lbl_buf, "{s}  {s}", .{ st.ref, st.message }) catch st.ref;
-            if (try titan.Button.draw(ctx, @src(), row_label, .{
-                .key = .{ .number = idx },
+            if (try kit.ListRow.end(ctx, try kit.ListRow.begin(ctx, @src(), .{
                 .tag = "git_stash_row",
-                .variant = .subtle,
+                .title = row_label,
+                .selected = opened,
                 .size = .compact,
-                .on = opened,
-            })) {
+            }))) {
                 panel.toggle_open("z", st.ref);
                 ctx.refresh(@src());
             }

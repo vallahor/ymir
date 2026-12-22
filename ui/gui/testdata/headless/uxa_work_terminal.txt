@@ -10,10 +10,10 @@ wait "=200" 10000
 key cmd+f
 wait "Find in terminal"
 type "199"
-wait "1/1"
+wait "1 of 1"
 shot build/headless-shots/uxa_work_terminal_find.png
 key esc
-wait-gone "1/1"
+wait-gone "1 of 1"
 type "exit 3"
 key enter
 wait "=Shell exited (3)" 10000
