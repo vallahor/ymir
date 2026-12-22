@@ -416,7 +416,8 @@ const REPOS = [_]Repo{
                 .id = "chat-ui-unused-exports",
                 .prompt = "Which functions, classes and constants that the files in " ++
                     "src/lib/server export by name does no other file of the repository import? " ++
-                    "Leave out types, interfaces and default exports. An export that only its " ++
+                    "Leave out types, interfaces and default exports, also each name that its " ++
+                    "file exports both by name and as the default. An export that only its " ++
                     "own file uses belongs in the list. Give the number and the names.",
                 .grader = .{ .answer = &.{
                     "11",
@@ -766,7 +767,7 @@ fn grade(
             return null;
         },
         .counts => |counts| {
-            for (counts, 0..) |count, index| if (!try has_count(arena, answer, counts, index))
+            for (counts, 0..) |count, index| if (!has_count(answer, counts, index))
                 return try arena.print("the answer does not give {d} for {s}", .{
                     count.count, count.name,
                 });
@@ -843,25 +844,22 @@ fn has_number_word(text: []const u8, number: []const u8) bool {
     return false;
 }
 
-/// A line of `text` gives the name its number. The number is between the name and the next
-/// name, or between the name and the one before. A line with no digit takes the next one too.
+/// A line of `text` gives the name its number: the nearest one after the name, or else the last
+/// one before it. A number in the same clause as the name comes before one in another clause, so
+/// that "33 for a, 19 for b" gives 33 to a. The next name and the name before are the limits.
+/// A line with no number takes the next one too. Later mentions in the same line do not count.
 /// The number of a list item or of a heading is not a count.
-fn has_count(
-    arena: Allocator,
-    text: []const u8,
-    counts: []const Count,
-    index: usize,
-) error{OutOfMemory}!bool {
+fn has_count(text: []const u8, counts: []const Count, index: usize) bool {
     const name = counts[index].name;
-    const number = try arena.print("{d}", .{counts[index].count});
     var from: usize = 0;
-    while (find_name(text, from, name)) |at| : (from = at + 1) {
+    while (find_name(text, from, name)) |at| {
+        from = at + 1;
         const line = if (std.mem.findScalarLast(u8, text[0..at], '\n')) |feed| feed + 1 else 0;
         const line_end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
         var start = line + marker_len(text[line..at]);
         var end = line_end;
         var next = line_end;
-        if (std.mem.findAny(u8, text[start..end], "0123456789") == null) {
+        if (nearest_number(text[start..end], .after) == null) {
             next = std.mem.findNonePos(u8, text, end, "\r\n ") orelse text.len;
             end = std.mem.findScalarPos(u8, text, next, '\n') orelse text.len;
             next += marker_len(text[next..end]);
@@ -875,15 +873,62 @@ fn has_count(
                 if (other_at > at) break;
             }
         }
-        const sides = [_][]const u8{
-            text[start..at],
-            text[at + name.len .. @min(line_end, end)],
-            text[@min(next, end)..end],
-        };
-        for (sides) |side|
-            if (has_word(side, number) or has_number_word(side, number)) return true;
+        const after = nearest_number(text[at + name.len .. @min(line_end, end)], .after);
+        const before = nearest_number(text[start..at], .before);
+        const below = nearest_number(text[@min(next, end)..end], .after);
+        const number = for ([_]?Number{ after, before }) |side| {
+            if (side) |found| if (found.same_clause) break found;
+        } else after orelse before orelse below orelse continue;
+        if (number.value == counts[index].count) return true;
+        from = line_end;
     }
     return false;
+}
+
+const Number = struct {
+    value: u32,
+    /// No clause ends between the number and the name.
+    same_clause: bool,
+};
+
+/// The number in `text` that is nearest to a name. `side` is the side of the name that has `text`.
+/// The line in a place such as `table.go:33` is not a number.
+fn nearest_number(text: []const u8, side: enum { before, after }) ?Number {
+    var nearest: ?Number = null;
+    var end: usize = 0;
+    while (std.mem.findAnyPos(u8, text, end, std.ascii.letters ++ "0123456789")) |start| {
+        end = start;
+        while (end < text.len and std.ascii.isAlphanumeric(text[end])) end += 1;
+        if (is_place(text[0..start])) continue;
+        const hyphen = start > 0 and text[start - 1] == '-';
+        const value = std.fmt.parseInt(u32, text[start..end], 10) catch
+            for (NUMBER_WORDS, 0..) |word, value| {
+                if (!hyphen and std.ascii.eqlIgnoreCase(word, text[start..end]))
+                    break @as(u32, @intCast(value));
+            } else continue;
+        switch (side) {
+            .after => return .{ .value = value, .same_clause = !has_clause_end(text[0..start]) },
+            .before => nearest = .{ .value = value, .same_clause = !has_clause_end(text[end..]) },
+        }
+    }
+    return nearest;
+}
+
+fn has_clause_end(text: []const u8) bool {
+    for ([_][]const u8{ ",", ";", ". ", " and " }) |mark|
+        if (std.mem.find(u8, text, mark) != null) return true;
+    return false;
+}
+
+/// `text` ends with a file extension and a colon, such as `table.go:`.
+fn is_place(text: []const u8) bool {
+    if (!std.mem.endsWith(u8, text, ":")) return false;
+    const dot = std.mem.findScalarLast(u8, text, '.') orelse return false;
+    const extension = text[dot + 1 .. text.len - 1];
+    if (extension.len == 0 or extension.len > 3) return false;
+    return for (extension) |byte| {
+        if (!std.ascii.isLower(byte)) break false;
+    } else true;
 }
 
 /// The length of the list or heading marker that starts `line`, such as `2. ` or `## **2.** `.
@@ -1450,6 +1495,9 @@ test "oss: a count belongs to its name" {
         "1. tableprinter - **33** calls\n2. client - **19** calls\n3. prompter - **2** calls",
         "internal/tableprinter/src: 33\n`shared/client/`: 19\n./internal/prompter/...: 2",
         "## 1. tableprinter\n33 calls\n## 2. client\n19 calls\n## 3. prompter\n2 calls",
+        "33 calls of tableprinter.New, 19 calls of client.New and 2 calls of prompter.New",
+        "The 3 packages: tableprinter 33 (32 in pkg/cmd), client 19, prompter 2 in 1 file",
+        "tableprinter (table_printer.go:42): 33\nclient, called 19 times\n| 2 | prompter |",
     };
     const wrong = [_][]const u8{
         "",
@@ -1461,6 +1509,10 @@ test "oss: a count belongs to its name" {
         "1. tableprinter - 33 calls\n2. prompter - 3 calls\n3. client - 19 calls",
         "## 1. tableprinter: 33\n## **2.** prompter: 3\n## 3. client: 19",
         "tableprinter: 33\nclient: 19\nprompter\n2. Other packages: 3",
+        "tableprinter: 33, client: 19, prompter: 3 calls in 2 files",
+        "tableprinter.New: 34 calls (33 in pkg/cmd, " ++
+            "1 in internal/tableprinter/table_printer.go)\nclient.New: 19\nprompter.New: 2",
+        "tableprinter.New: 34 calls, 33 of tableprinter.New in pkg/cmd\nclient: 19\nprompter: 2",
     };
     const arena = arena_state.allocator();
     for (right) |answer|
