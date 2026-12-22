@@ -14834,6 +14834,100 @@ test "codemode: grep working set avoids default display truncation, grep:all() d
     try testing.expectEqualStrings("[[\"a\",\"1\"],[\"b\",\"2\"]]", r.result.text);
 }
 
+test "codemode lazy collections: a join, a function and an unused map read complete rows" {
+    const TwoSources = struct {
+        const Query = struct { from: []const u8 };
+        const Request = struct { from: []const u8 = "", queries: []const Query = &.{} };
+        const DEFS = "{\"rows\":[{\"path\":\"a.zig\",\"name\":\"f\",\"line\":1,\"end_line\":5}," ++
+            "{\"path\":\"b.zig\",\"name\":\"g\",\"line\":8,\"end_line\":12}]," ++
+            "\"count\":2,\"total\":2,\"more\":false}";
+        const REFS = "{\"rows\":[{\"path\":\"a.zig\",\"enclosing\":\"f\",\"line\":3}," ++
+            "{\"path\":\"b.zig\",\"enclosing\":\"g\",\"line\":9}," ++
+            "{\"path\":\"b.zig\",\"enclosing\":\"g\",\"line\":10}]," ++
+            "\"count\":3,\"total\":3,\"more\":false}";
+        const CUT_CALLS = "{\"rows\":[{\"path\":\"a.zig\",\"leaf\":\"f\",\"line\":3}]," ++
+            "\"count\":1,\"total\":70000,\"more\":true}";
+
+        fn details(from: []const u8) []const u8 {
+            if (std.mem.eql(u8, from, "refs")) return REFS;
+            return if (std.mem.eql(u8, from, "calls")) CUT_CALLS else DEFS;
+        }
+
+        fn call(
+            _: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const request = std.json.parseFromSliceLeaky(Request, a, args_json, .{
+                .ignore_unknown_fields = true,
+            }) catch return .{ .text = "bad request", .details_json = "", .failed = true };
+            if (request.queries.len == 0) return .{
+                .text = "summary: rows\n",
+                .details_json = try a.dupe(u8, details(request.from)),
+            };
+            var out: std.ArrayList(u8) = .empty;
+            var text: std.ArrayList(u8) = .empty;
+            try out.appendSlice(a, "{\"queries\":[");
+            for (request.queries, 1..) |query, number| {
+                if (number > 1) try out.append(a, ',');
+                try out.appendSlice(a, details(query.from));
+                try text.appendSlice(a, try a.print("=== q{d} ===\nsummary: rows\n", .{number}));
+            }
+            try out.appendSlice(a, "]}");
+            return .{ .text = text.items, .details_json = out.items };
+        }
+    };
+    var unused: u8 = 0;
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var o = r.opts();
+    o.coordination = .{ .context = &unused, .call = TwoSources.call };
+    const sources =
+        \\local defs = symbols{kind="defs", path="."}
+        \\local refs = symbols{kind="refs", path="."}
+        \\
+    ;
+    // The joined collection is read only by the result, with its two sources still not read.
+    const joins = [_][]const u8{
+        \\local list = refs:inner_join(defs, {on={path="path", enclosing="name"}, prefix="def_"})
+        \\  :where(function(r) return r.line >= r.def_line end):agg("path", {places="count"}, "path")
+        \\return {list=list}
+        ,
+        \\local places = refs:where(function(r) return r.line > 0 end):agg("path", {places="count"})
+        \\return {list=defs:left_join(places, {on="path"}):select{"path", "places"}}
+        ,
+        \\local by_path = defs:group_by("path")
+        \\local list = refs:extend{class=function(r) return by_path[r.path][1].name end}
+        \\  :agg({"path", "class"}, {places="count"}, "path")
+        \\return {n=list:count(), list=list:select{"path", "places"}}
+        ,
+    };
+    for (joins) |script| {
+        const code = try testing.allocator.print("{s}{s}", .{ sources, script });
+        defer testing.allocator.free(code);
+        try r.go(code, o);
+        errdefer std.debug.print("{s}\n{s}\n", .{ script, r.result.text });
+        try testing.expect(!r.result.failed);
+        try expect_has(r.result.text, "{path,places}:");
+        try expect_has(r.result.text, "a.zig,1");
+        try expect_has(r.result.text, "b.zig,2");
+    }
+
+    // A map that nothing reads still runs its function.
+    try r.go(sources ++
+        \\local seen = 0
+        \\refs:map(function(r) seen = seen + 1 return r end)
+        \\return "seen " .. seen
+    , o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "seen 3");
+
+}
+
 test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim, effect barrier, and try" {
     const LazyCoord = struct {
         calls: u32 = 0,
