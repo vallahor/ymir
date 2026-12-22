@@ -25,10 +25,10 @@ expect "go test" # Failed execution remains actionable outside routine details.
 key cmd+f
 type "panic"
 # the prompt's hit first (on screen); the tool's is counted, folded away
-expect "1/2"
+expect "1 of 2"
 expect-not "=panic: index out of range [5] with length 3"
 key enter
-expect "2/2"
+expect "2 of 2"
 # "Show Work" opened, then the group, then the row: the hit's line is drawn (the box was stuck at its bottom)
 wait "=panic: index out of range [5] with length 3"
 expect "go test"
@@ -45,14 +45,14 @@ agent {"type":"message_start","message":{"role":"assistant","content":[],"timest
 agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"The panic is in "}}
 key cmd+f
 type "panic"
-expect "/3"
+expect " of 3"
 agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"index.go; a panic again"}}
-expect "/4"
+expect " of 4"
 agent {"type":"tool_execution_start","toolCallId":"t9","toolName":"bash","args":{"command":"go vet"}}
 agent {"type":"tool_execution_update","toolCallId":"t9","toolName":"bash","args":{"command":"go vet"},"partialResult":{"content":[{"type":"text","text":"panic one\n"}]}}
-expect "/5"
+expect " of 5"
 agent {"type":"tool_execution_update","toolCallId":"t9","toolName":"bash","args":{"command":"go vet"},"partialResult":{"content":[{"type":"text","text":"panic one\npanic two\n"}]}}
-expect "/6"
+expect " of 6"
 key escape
 agent {"type":"tool_execution_end","toolCallId":"t9","toolName":"bash","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
 call end_turn

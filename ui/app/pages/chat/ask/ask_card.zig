@@ -1072,11 +1072,15 @@ pub const AskCard = struct {
             };
             var plain_buf: [256]u8 = undefined;
             const summary = ask.plain_slice(ow.buffered(), &plain_buf);
-            if (summary.len > 0) try titan.components.CutLabel.show(ctx, @src(), summary, .{
-                .tag = "ask_collapsed_summary",
-                .role = .small,
-                .color = .muted,
-            });
+            if (summary.len > 0) {
+                var text_buf: [plain_buf.len + " · ".len]u8 = undefined;
+                const text = std.mem.print(&text_buf, " · {s}", .{summary}) catch unreachable;
+                try titan.components.CutLabel.show(ctx, @src(), text, .{
+                    .tag = "ask_collapsed_summary",
+                    .role = .small,
+                    .color = .muted,
+                });
+            }
         }
         if (card.questions.len > 1) {
             var step_bytes: [64]u8 = undefined;
