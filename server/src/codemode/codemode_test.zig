@@ -14192,7 +14192,7 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         std.mem.find(
             u8,
             r.result.text,
-            "bodies: 40 of 45 on page shown (body cap reached; chain :offset(52),",
+            "bodies: 40 of 45 on page shown (body cap reached; pass offset=52,",
         ) != null,
     );
     // Programmatic Lua `row.body` is still populated past the 40-body display `.text` cap.
@@ -14208,7 +14208,7 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         std.mem.find(
             u8,
             r.result.text,
-            "bodies: 40 of 45 on page shown (body cap reached; chain :offset(240),",
+            "bodies: 40 of 45 on page shown (body cap reached; pass offset=240,",
         ) != null,
     );
 
@@ -14219,7 +14219,7 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         std.mem.find(
             u8,
             r.result.text,
-            "bodies: 40 of 45 on page shown (body cap reached; narrow with path=/name=,",
+            "bodies: 40 of 45 on page shown (body cap reached; narrow with path=/names=,",
         ) != null,
     );
 
@@ -14229,7 +14229,8 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
         std.mem.find(
             u8,
             r.result.text,
-            "bodies: 40 of 45 on page shown (body cap reached; narrow with path=/name=,",
+            "bodies: 40 of 45 on page shown (body cap reached; " ++
+                "pass continue=\"s2-nfn\", offset=50,",
         ) != null,
     );
 

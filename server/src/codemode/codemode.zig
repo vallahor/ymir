@@ -8956,6 +8956,8 @@ fn attach_symbol_bodies(
         request_offset;
     const start_file_v = value.raw_get_str(&ev.o, tbl, "start_file");
     const resumed_file_batch = start_file_v.kind == .int and start_file_v.u.i > 0;
+    const next_v = value.raw_get_str(&ev.o, tbl, "next");
+    const has_batch_next = next_v.kind == .int and next_v.u.i > 0;
 
     var full_out: std.Io.Writer.Allocating = .init(scratch);
     const fw = &full_out.writer;
@@ -8968,6 +8970,7 @@ fn attach_symbol_bodies(
         cut_by_budget,
         page_offset + cut_rows_consumed,
         resumed_file_batch,
+        has_batch_next,
         qid_str,
     );
     fw.writeAll(bodies_out.written()) catch return error.OutOfMemory;
@@ -9380,6 +9383,7 @@ fn write_symbol_bodies_header(
     cut_by_budget: bool,
     next_offset: u64,
     resumed_file_batch: bool,
+    has_batch_next: bool,
     qid_str: []const u8,
 ) Allocator.Error!void {
     const body_word: []const u8 = if (shown_bodies == 1) "body" else "bodies";
@@ -9447,14 +9451,21 @@ fn write_symbol_bodies_header(
     if (cut_by_budget) {
         if (!resumed_file_batch) {
             fw.print(
-                "bodies: {d} of {d} on page shown (body cap reached; chain :offset({d}), " ++
-                    "narrow with path=/name=, or use read{{path, lines}})\n",
+                "bodies: {d} of {d} on page shown (body cap reached; pass offset={d}, " ++
+                    "narrow with path=/names=, or use read{{path, lines}})\n",
                 .{ shown_bodies, total_rows, next_offset },
+            ) catch return error.OutOfMemory;
+        } else if (has_batch_next and qid_str.len > 0) {
+            fw.print(
+                "bodies: {d} of {d} on page shown (body cap reached; " ++
+                    "pass continue=\"{s}\", offset={d}, narrow with path=/names=, " ++
+                    "or use read{{path, lines}})\n",
+                .{ shown_bodies, total_rows, qid_str, next_offset },
             ) catch return error.OutOfMemory;
         } else {
             fw.print(
                 "bodies: {d} of {d} on page shown (body cap reached; " ++
-                    "narrow with path=/name=, or use read{{path, lines}})\n",
+                    "narrow with path=/names=, or use read{{path, lines}})\n",
                 .{ shown_bodies, total_rows },
             ) catch return error.OutOfMemory;
         }

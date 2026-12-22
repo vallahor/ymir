@@ -1307,7 +1307,7 @@ test "codemode reference: native tool fields" {
         "\t\tlocal ok_read, refused = pcall(read, args)\n" ++
         "\t\tassert(not ok_read)\n" ++
         "\t\tassert(string.find(tostring(refused), 'read: unknown field bogus; fields: p" ++
-        "ath, lines, paths', 1, true), tostring(refused))\n" ++
+        "ath, lines, paths', 1, true), refused .. '')\n" ++
         "\t\tlocal plain = read{path='a.txt'}\n" ++
         "\t\tassert(not string.find(plain, 'ignored unknown field', 1, true), p" ++
         "lain)\n" ++

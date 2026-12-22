@@ -12904,7 +12904,7 @@ test "runner process: a subagent records a plan decision, reads prior answers an
     const SCRIPT =
         \\-- line 1: the decision before the plan, in the first run
         \\-- line 2: the plan of the parent, in the second run
-        \\local id, saved = decision{what='use sqlite', why='one file', evidence='docs/a.md:3', step=1}
+        \\local id, saved = decision{what='use sqlite', why='one file', evidence='a.md:3', step=1}
         \\local _, kept = decision{id=id, result='kept'}
         \\local _, missing = pcall(decision, {what='x'})
         \\local _, mixed = pcall(decision, {id=1, what='x'})
@@ -12954,7 +12954,7 @@ test "runner process: a subagent records a plan decision, reads prior answers an
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
-    try testing.expectEqualStrings("use sqlite|one file|docs/a.md:3|kept|yw_1", try std.mem.join(
+    try testing.expectEqualStrings("use sqlite|one file|a.md:3|kept|yw_1", try std.mem.join(
         arena,
         "|",
         &.{
