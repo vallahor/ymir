@@ -844,6 +844,13 @@ pub const AskCard = struct {
         );
         close_scroll_clip(ctx, body_clip);
         if (scrolls) {
+            ctx.record_scroll(.{
+                .id = body_clip.clip_id,
+                // `wheel_scroll_box` routes the wheel; this entry only tells what a scroll shows.
+                .wheel_id = .none,
+                .can_up = card.body_scroll > 0,
+                .can_down = card.body_scroll < max_scroll,
+            });
             if (wheel_scroll_box(
                 ctx,
                 @src(),
@@ -1052,12 +1059,10 @@ pub const AskCard = struct {
 
     /// The title (or `title · question` when collapsed), question dots, and fold chevron.
     fn draw_header(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
-        const head_id = try ctx.make_id(@src(), .none);
         const title = if (q.header.len > 0) q.header else TEXT_QUESTION;
-        var head_tree = elements.open(ctx);
-        const head = try head_tree.begin_free(ctx, div().with_id(head_id).tag("ask_head")
-            .w(.grow).gap(.xs).items_center()
-            .child(elements.text(title).text_role(.medium).whitespace_nowrap()));
+        const head = titan.components.SectionHeader.new(title).compact(true).tag("ask_head");
+        try head.begin(ctx, @src());
+        const head_id = ctx.scope.getLast();
         var dot_clicked = false;
         if (card.collapsed) {
             var one_buf: [256]u8 = undefined;
@@ -1067,16 +1072,12 @@ pub const AskCard = struct {
             };
             var plain_buf: [256]u8 = undefined;
             const summary = ask.plain_slice(ow.buffered(), &plain_buf);
-            if (summary.len > 0) {
-                _ = try titan.label(ctx, @src(), " · ", .{ .color = .muted, .wrap = .none });
-                _ = try titan.label(ctx, @src(), summary, .{
-                    .tag = "ask_collapsed_summary",
-                    .color = .muted,
-                    .wrap = .none,
-                });
-            }
+            if (summary.len > 0) try titan.components.CutLabel.show(ctx, @src(), summary, .{
+                .tag = "ask_collapsed_summary",
+                .role = .small,
+                .color = .muted,
+            });
         }
-        try titan.spacer(ctx, @src(), .none);
         if (card.questions.len > 1) {
             var step_bytes: [64]u8 = undefined;
             const step = std.mem.print(&step_bytes, TEXT_OF, .{
@@ -1131,7 +1132,7 @@ pub const AskCard = struct {
                 }
             }
         }
-        head.end(ctx);
+        try head.end(ctx);
     }
 
     /// Filter input for questions with `>= ask.FILTER_AT` options (`app_ask.odin:800`).
@@ -1974,12 +1975,17 @@ fn open_scroll_clip(
     var content_tree = elements.open(ctx);
     const content = try content_tree.begin_free(ctx, div().with_id(content_id).flex_col()
         .w(.{ .fixed = width }).h(.fit));
-    return .{ .outer = outer, .clip = clip, .content = content };
+    return .{ .outer = outer, .clip = clip, .clip_id = clip_id, .content = content };
 }
 
 /// The boxes that `open_scroll_clip` opens: the outer box, the clip box with the scroll
 /// offset and the content column.
-const ScrollClip = struct { outer: elements.Tree, clip: elements.Tree, content: elements.Tree };
+const ScrollClip = struct {
+    outer: elements.Tree,
+    clip: elements.Tree,
+    clip_id: titan.Id,
+    content: elements.Tree,
+};
 
 fn close_scroll_clip(ctx: *Context, scroll_clip: ScrollClip) void {
     scroll_clip.content.end(ctx);
@@ -2313,11 +2319,13 @@ fn chip_width_max(ctx: *const Context, points: f32) f32 {
 
 /// A chip's width for its label: the label, its icon and the chip's insets.
 fn chip_width_of(ctx: *const Context, label: []const u8) f32 {
-    const char_width = ctx.text_size(.small, "x").width;
-    return ctx.text_size(.small, label).width + 5 * char_width;
+    const pad = if (ctx.metrics.unit == .pixel) 2 * ctx.metrics.gap(.md) else 0;
+    return ctx.text_size(.small, label).width + pad + ctx.metrics.gap(.sm) +
+        ctx.metrics.px(titan.Tag.ICON_SIZE.pixels(.image), 1);
 }
 
-/// One chip: icon, label, hover fill, tooltip; click opens file/image or jumps to quote.
+/// One chip in a box that caps its width and takes its click: it opens a file or an image, or
+/// jumps to a quote.
 /// reference: src/gui/app_ask_refs.odin:147 (`ask_chip_draw`), :194 (`ask_ref_go`)
 fn draw_chip(
     ctx: *Context,
@@ -2342,27 +2350,20 @@ fn draw_chip(
         null;
     const id = try ctx.make_id(@src(), .{ .number = key });
     const hot = chip.ok and if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    var chip_tree = elements.open(ctx);
-    const chip_box = try chip_tree.begin_free(ctx, div().with_id(id).tag(tag).max_w(width_max)
-        .px(.sm).py(.xs).gap(.file_icon_gap).items_center()
-        .bg(if (hot) .hover else .raised).rounded(.inner).overflow_x_hidden());
-    _ = try titan.label(ctx, @src(), icon.glyph(), .{
-        .key = .{ .number = key + 10_000 },
-        .role = .small,
-        .color = if (hot) .strong else if (chip.ok) .muted else .faint,
-        .wrap = .none,
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().with_id(id).max_w(width_max).overflow_x_hidden());
+    _ = try titan.Tag.draw(ctx, @src(), chip.label, .{
+        .tag = tag,
+        .tone = if (hot) .accent else .neutral,
+        .disabled = !chip.ok,
+        .removable = false,
         .icon = icon,
-        .icon_size = titan.Tag.ICON_SIZE,
         .file_icon = file_icon,
+        .cut = true,
+        .tooltip_text = chip.tip,
+        .tooltip_options = .{ .side = .above },
     });
-    _ = try titan.label(ctx, @src(), chip.label, .{
-        .key = .{ .number = key },
-        .role = .small,
-        .color = if (hot) .strong else if (chip.ok) .text else .faint_text,
-        .wrap = .none,
-    });
-    chip_box.end(ctx);
-    try titan.Tooltip.new(id).text(chip.tip).side(.above).show(ctx);
+    box.end(ctx);
     if (!chip.ok) return;
     const target = ctx.target_of(id) orelse return;
     if (titan.element.clicked(ctx, @src(), target)) {
