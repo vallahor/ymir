@@ -90,8 +90,9 @@ pub const Options = struct {
     log_match: bool = false,
     /// Supply a clock to time explicit build zones by call site.
     zone_io: ?std.Io = null,
-    /// A build that runs out of elements ends early: `renderer.run_frame` closes the open
-    /// elements, draws what fits, logs the overflow once and returns the frame, not the error.
+    /// A build that runs out of elements or state slots ends early: `renderer.run_frame` closes
+    /// the open elements, draws what fits, logs it once and returns the frame, not the error.
+    /// For the state slots it also draws a notice, because the user can open a smaller view.
     draw_on_overflow: bool = false,
 
     /// The budget of a desktop window: a frame of visible lines only, each line dense. Levi

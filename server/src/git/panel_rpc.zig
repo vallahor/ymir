@@ -14,7 +14,7 @@ const ACTION_TIMEOUT_MS = 120_000;
 const OUTPUT_BYTES_MAX = 4 * 1024 * 1024;
 const ERROR_BYTES_MAX = 64 * 1024;
 const MESSAGE_BYTES_MAX = 400;
-const FILES_MAX = 2000;
+const FILES_MAX = 5000;
 const BRANCHES_MAX = 200;
 const COMMITS_MAX = 100;
 const STASHES_MAX = 100;
@@ -579,6 +579,22 @@ test "git panel: status records give the branch, the staged, changed, renamed an
         .{ .path = "both.txt", .working = true, .conflicted = true },
         .{ .path = "fresh/", .status = .added, .working = true },
     }), files);
+}
+
+test "git panel: a long status keeps the first files and says that there are more" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var text: std.Io.Writer.Allocating = .init(arena);
+    for (0..5000) |index| try text.writer.print("? file_{d}\x00", .{index});
+    var result: protocol.XGitPanelResult = .{ .repo = true };
+    const all = try parse_status(arena, text.written(), &result);
+    try std.testing.expectEqual(5000, all.len);
+    try std.testing.expect(!result.more_files);
+    try text.writer.writeAll("? one_more\x00");
+    const cut = try parse_status(arena, text.written(), &result);
+    try std.testing.expectEqual(5000, cut.len);
+    try std.testing.expect(result.more_files);
 }
 
 test "git panel: an operand cannot be an option or leave the repository" {

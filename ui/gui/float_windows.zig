@@ -174,8 +174,15 @@ pub fn draw(
         renderer.fonts.set_code_size(app.code_font);
         var screen = app.float_screen(@intCast(number));
         const frame = ymui.renderer.run_frame(item.ctx, renderer, &screen) catch |err| {
-            if (err != error.LayoutFailed) return err;
-            const grew = item.ctx.recover_layout_error(renderer.gpa, err_out);
+            const grew = switch (err) {
+                // The window keeps its last frame; the next event draws again.
+                error.ElementsFull, error.CommandsFull, error.StateFull, error.TextFull => full: {
+                    std.log.warn("a floating frame is over its budget: {t}", .{err});
+                    break :full false;
+                },
+                error.LayoutFailed => item.ctx.recover_layout_error(renderer.gpa, err_out),
+                else => |other| return other,
+            };
             renderer.event_list.clear();
             item.schedule = if (grew) .{ .input = true } else .{};
             continue;

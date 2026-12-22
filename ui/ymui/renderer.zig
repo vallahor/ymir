@@ -11,7 +11,9 @@ const std = @import("std");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const command = @import("command.zig");
+const element = @import("element.zig");
 const event = @import("event.zig");
+const layer = @import("layer.zig");
 
 const log = std.log.scoped(.ymui);
 
@@ -140,13 +142,21 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
         const observed = @hasDecl(@TypeOf(renderer.*), "zone_start");
         const start = if (observed) renderer.zone_start() else {};
         build.run(ctx) catch |err| {
-            const overflow = @as(anyerror, err) == error.ElementsFull;
-            if (!(overflow and ctx.options.draw_on_overflow)) {
+            const full = Full.of(err) orelse {
+                context.cancel(ctx);
+                return err;
+            };
+            if (!ctx.options.draw_on_overflow) {
                 context.cancel(ctx);
                 return err;
             }
             context.close_overflowed(ctx);
-            log_overflow(ctx);
+            log_overflow(ctx, full);
+            // Without elements there is no room for a notice; the state slots are not elements.
+            if (full == .state) state_full_notice(ctx) catch |notice_err| {
+                context.close_overflowed(ctx);
+                log.warn("the notice of a full state store failed: {t}", .{notice_err});
+            };
         };
         if (observed) renderer.zone_end(.app, start);
         const frame = try context.end_observed(ctx, if (observed) renderer else {});
@@ -169,9 +179,44 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
     unreachable;
 }
 
-fn log_overflow(ctx: *context.Context) void {
+/// A full store that a frame survives: it draws what fits. The next frame starts with the slots
+/// that this one did not use.
+const Full = enum {
+    elements,
+    state,
+
+    fn of(err: anyerror) ?Full {
+        return switch (err) {
+            error.ElementsFull => .elements,
+            error.StateFull => .state,
+            else => null,
+        };
+    }
+};
+
+pub const STATE_FULL_TAG = "state_full_notice";
+const STATE_FULL_TEXT = "Too many items to draw. Some controls are hidden: open another view.";
+
+/// Tells the user why the frame is cut. It uses no state slot.
+fn state_full_notice(ctx: *context.Context) context.Error!void {
+    _ = try layer.Overlay.new().layer(.toast).placement(.bottom).occlusion(.except_scroll).card(.{
+        .tag = STATE_FULL_TAG,
+        .padding = .md,
+        .fill = .raised,
+        .border = .thin,
+        .radius = .card,
+    }).begin(ctx, @src());
+    defer layer.Overlay.end(ctx);
+    _ = try element.label(ctx, @src(), STATE_FULL_TEXT, .{ .color = .warning });
+}
+
+fn log_overflow(ctx: *context.Context, full: Full) void {
     if (ctx.overflow_logged) return;
     ctx.overflow_logged = true;
+    if (full == .state) {
+        log.warn("the frame is out of state slots; it draws what fits", .{});
+        return;
+    }
     const elements_max = ctx.options.elements_max;
     if (ctx.overflow_source) |src| {
         log.warn("{s}:{d}:{d}: the frame is out of elements ({d}); it draws what fits", .{

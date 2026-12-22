@@ -261,6 +261,48 @@ test "ymui view: a frame out of elements draws what fits and returns the frame" 
     }
 }
 
+/// Takes one state slot per row; `tail` is after the rows.
+const StateRows = struct {
+    rows: u32,
+
+    pub fn run(scene: *StateRows, ctx: *Context) context.Error!void {
+        _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        for (0..scene.rows) |i| {
+            const id = try element.label(ctx, @src(), "row", .{ .key = .{ .number = i } });
+            _ = try ctx.state(u32, id, 0, 0);
+        }
+        _ = try element.label(ctx, @src(), "tail", .{ .tag = "tail" });
+        component.column_end(ctx);
+    }
+};
+
+test "ymui view: a full state store draws a notice and the next small frame is whole" {
+    var p = try Probe.init(.{ .state_slots_max = 16, .draw_on_overflow = true });
+    defer p.deinit();
+    var scene: StateRows = .{ .rows = 17 };
+    for (0..3) |_| {
+        _ = try renderer.run_frame(p.ctx, &p.screen, &scene);
+        const id = p.ctx.find_tag(renderer.STATE_FULL_TAG) orelse return error.NoNotice;
+        const notice = p.ctx.box_of(id) orelse return error.NoNotice;
+        try std.testing.expect(notice.width > 0 and notice.height > 0);
+        try std.testing.expect(p.ctx.find_tag("tail") == null);
+    }
+    scene.rows = 16;
+    _ = try renderer.run_frame(p.ctx, &p.screen, &scene);
+    try std.testing.expect(p.ctx.find_tag("tail") != null);
+    try std.testing.expect(p.ctx.find_tag(renderer.STATE_FULL_TAG) == null);
+}
+
+test "ymui view: a full state store is an error without draw_on_overflow" {
+    var p = try Probe.init(.{ .state_slots_max = 16 });
+    defer p.deinit();
+    var scene: StateRows = .{ .rows = 17 };
+    try std.testing.expectError(
+        error.StateFull,
+        renderer.run_frame(p.ctx, &p.screen, &scene),
+    );
+}
+
 fn expect_budget(options: context.Options, expected: context.Error) !void {
     var p = try Probe.init(options);
     defer p.deinit();
