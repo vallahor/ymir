@@ -496,7 +496,8 @@ const GREP_LINE =
     "- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, " ++
     "multiline?, " ++
     "kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?, binary?} -> " ++
-    "#ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,in_test,<named>?} " ++
+    "#ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,test_block?," ++
+    "<named>?} " ++
     "(+ .paths). " ++
     "(?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); " ++
     "multiline auto on (?s)/\\n; body=true: enclosing defs with N#tag (no " ++
@@ -545,17 +546,18 @@ const LUA_LINE =
 /// The query sources shared by both cores (all return #ref:Collection).
 const CORE_QUERY =
     "- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines," ++
-    "bytes,mtime(epoch),kind,depth,in_test} " ++
-    "(depth= adds dirs; in_test: *_test.*,/testing|testdata|fixtures|bench/).\n" ++
+    "bytes,mtime(epoch),kind,depth} " ++
+    "(depth= adds dirs; test files: glob=\"*_test.go\" only, \"!*_test.go\" without).\n" ++
     "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, " ++
     "match?, body?, context?, lang?} -> " ++
     "#ref:Collection (AST+fallback, skips comments/strings; name=\"fn\"|{\"fn\",\"Type\"}; " ++
     "match=\"a|b\"; " ++
     "body=true adds N#tag .text + raw d.body; context=0..10).\n" ++
-    "  All kinds have {path,dir,line,in_test} plus:\n" ++
+    "  All kinds have {path,dir,line,test_block} plus (test_block: the row is in a Zig test or " ++
+    "a Rust #[test]; in other languages only a glob selects tests):\n" ++
     "  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|" ++
     "constant|variable|module|test|section(Rust mod, impl); kind=\"fn\" = function+method)," ++
-    "enclosing(parent type; top=\"\"),pub(bool)\n" ++
+    "enclosing(parent type; top=\"\")\n" ++
     "  calls: callee(as written),receiver(text before the last . or ::; \"\" for a bare call)," ++
     "leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee),resolved_path," ++
     "is_external(std/builtin/ext),enclosing,text\n" ++
@@ -682,10 +684,10 @@ pub const DIRECT_QUERY =
 const RECIPE_QUERY =
     "- Most used functions of module kit, by files that import it (Zig, Go; for named imports, " ++
     "as in Python, JS or TS, count the import lists as below: an importer can have its own " ++
-    "function of that name): local api = symbols{path=\"src/kit\"}:where{kind=\"fn\", " ++
-    "in_test=false}; local users = symbols{kind=\"imports\", " ++
-    "path=\"src\"}:where{in_test=false, target={contains=\"kit\"}}; return { top = " ++
-    "symbols{kind=\"calls\", path=\"src\"}:where{in_test=false, is_external=false, " ++
+    "function of that name): local api = symbols{path=\"src/kit\", glob=\"!*_test.*\"}" ++
+    ":where{kind=\"fn\"}; local users = symbols{kind=\"imports\", path=\"src\", " ++
+    "glob=\"!*_test.*\"}:where{target={contains=\"kit\"}}; return { top = " ++
+    "symbols{kind=\"calls\", path=\"src\", glob=\"!*_test.*\"}:where{is_external=false, " ++
     "leaf={one_of=api:pluck(\"name\")}, path={one_of=users:pluck(\"path\")}}:agg({\"receiver\"," ++
     "\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):limit(15) }\n" ++
     "- Never used, in the whole repository; a use is a name in an import list, not an equal " ++

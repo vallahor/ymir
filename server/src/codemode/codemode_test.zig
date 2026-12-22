@@ -8251,6 +8251,34 @@ test "codemode: grep rejects removed legacy fields and supports collection-first
     try testing.expect(!r_take.is_error);
     try testing.expectEqualStrings("1", r_take.text);
 }
+test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark.zig",
+        .data = "const mark = 1;\ntest \"t\" {\n    _ = mark;\n}\n",
+    });
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark_test.go",
+        .data = "package m\n\nfunc TestMark(t *testing.T) { mark() }\n",
+    });
+    const both = try tree.run(
+        \\local g = grep{pattern="mark", path="."}
+        \\return g:where{test_block=true}:map(function(r) return r.path .. r.line end):join(",")
+    );
+    errdefer std.debug.print("both: {s}\n", .{both.text});
+    try testing.expect(!both.is_error);
+    try expect_has(both.text, "mark.zig3");
+    try expect_has(both.text, "test_block is false for each Go row");
+    const only_go = try tree.run(
+        \\return grep{pattern="mark", path=".", glob="*.go"}:where{test_block=false}:count()
+    );
+    errdefer std.debug.print("only_go: {s}\n", .{only_go.text});
+    try testing.expect(only_go.is_error);
+    try expect_has(only_go.text, "test_block: Go has no test form inside a source file");
+    try expect_has(only_go.text, "Next step: select by path, glob=\"*_test.go\"");
+}
 test "codemode: a grep that only smart case matched adds a note, an explicit case does not" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -15731,7 +15759,7 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
     coord.calls = 0;
     try r.go(
         \\return symbols{kind="calls", path="."}
-        \\  :where{in_test=false, resolved_callee={contains="titan"}}
+        \\  :where{test_block=false, resolved_callee={contains="titan"}}
         \\  :reject{path={contains="/testing/"}}
         \\  :reject{path={contains="/tests/"}}
         \\  :agg("resolved_callee", {calls="count"}, "-calls")
@@ -15812,7 +15840,7 @@ test "codemode lazy: count_if pushdown, schema_check !method, OptionalField, and
     // 1. count_if(!path:starts_with(...)) passes schema_check and pushes down to server agg.
     try r.go(
         \\local res = symbols{kind="calls", path="ui", glob="*.zig,!*_test.zig"}
-        \\  :where{in_test=false}
+        \\  :where{test_block=false}
         \\  :agg("resolved_callee", {
         \\    calls="count",
         \\    ext_calls="count_if(!path:starts_with('ui/ymui/titan/'))",
@@ -16736,7 +16764,7 @@ test "codemode: LHS semi_join/anti_join pushdown before agg/count and explicit t
     coord.return_more = true;
     try r.go(
         \\return {
-        \\  top = symbols{kind = "calls", path = "src"}:where{in_test = false}
+        \\  top = symbols{kind = "calls", path = "src"}:where{test_block = false}
         \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
         \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
         \\    :take(2)
@@ -16842,12 +16870,13 @@ test "codemode: lazy left_join RHS batches and deduplicates identical queries pl
     // - Both `:left_join` RHS `defs` plans join the shared batch and dedup to 1 unique query alongside the 2 LHS calls -> 1 batch call with 3 unique queries.
     try r.go(
         \\return {
-        \\  a = symbols{kind = "calls", path = "src"}:where{in_test = false}
+        \\  a = symbols{kind = "calls", path = "src"}:where{test_block = false}
         \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
         \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
         \\    :take(5)
         \\    :left_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}:agg("name", {def_path = "first(path)"}), "leaf", "name"),
-        \\  b = symbols{kind = "calls", path = "src"}:where{in_test = false, path = {not_prefix = "src/mod/"}}
+        \\  b = symbols{kind = "calls", path = "src"}
+        \\    :where{test_block = false, path = {not_prefix = "src/mod/"}}
         \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
         \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
         \\    :take(5)
@@ -17061,7 +17090,7 @@ test "codemode ORM: where_any and collect_distinct push down to repo_query" {
         \\  {target = {icontains = "ymui"}},
         \\  {resolved_path = {prefix = "ui/ymui/"}}
         \\}:agg("target", {n = "count", aliases = "collect_distinct(alias)"}, "-n"):take(10)
-        \\local top = symbols{kind = "calls", path = "ui"}:where{in_test = false}
+        \\local top = symbols{kind = "calls", path = "ui"}:where{test_block = false}
         \\  :agg("leaf", {calls = "count", spellings = "collect_distinct(resolved_callee)"}, "-calls"):take(10)
         \\return {
         \\  imp_n = #imp,
@@ -17884,8 +17913,9 @@ test "codemode collections: a callback reads the derived columns; a missing path
     const Coord = struct {
         const ROWS =
             \\{"rows":[{"path":"src/a_test.zig","ext":"zig","kind":"function",
-            \\"signature":"pub fn a() void"},
-            \\{"path":"src/b.zig","ext":"zig","kind":"function","signature":"fn b() void"}],
+            \\"signature":"pub fn a() void","_test_block":true},
+            \\{"path":"src/b.zig","ext":"zig","kind":"function","signature":"fn b() void",
+            \\"_test_block":false}],
             \\"count":2,"total":2,"more":false}
         ;
         fn call(
@@ -17928,9 +17958,9 @@ test "codemode collections: a callback reads the derived columns; a missing path
     o.coordination = .{ .context = &context, .call = Coord.call };
     try r.go(
         \\local xs = symbols{path="src"}
-        \\local pub = function(r) return r.pub end
-        \\local n = xs:where(pub):count()
-        \\local e = xs:extend{x=1}:where(pub):count()
+        \\local inside = function(r) return r.test_block end
+        \\local n = xs:where(inside):count()
+        \\local e = xs:extend{x=1}:where(inside):count()
         \\local d = xs:map(function(r) return r.dir .. "|" .. r.name end):join(",")
         \\local keys = 0
         \\for _ in pairs(xs.rows[1]) do keys = keys + 1 end
@@ -17943,6 +17973,14 @@ test "codemode collections: a callback reads the derived columns; a missing path
     // The derived columns are not keys of the row.
     try expect_has(r.result.text, "1 1 src|a_test.zig,src|b.zig 4 4 2");
     try testing.expect(std.mem.find(u8, r.result.text, "path not found") == null);
+    // A removed column is an error in a callback too: nil would drop every row in silence.
+    try r.go(
+        \\local column = "in" .. "_test"
+        \\return symbols{path="src"}:where(function(r) return r[column] end):count()
+    , o);
+    errdefer std.debug.print("removed: {s}\n", .{r.result.text});
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "in_test is not a column. Test files: glob=");
 
     try r.go(
         \\return files{path="src/nope"}:where(function(r) return r.ext == "c" end):count()

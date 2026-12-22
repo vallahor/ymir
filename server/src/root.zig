@@ -298,6 +298,7 @@ test {
     _ = @import("scout/line_finder.zig");
     _ = @import("syntax/grammars.zig");
     _ = @import("syntax/licences.zig");
+    _ = @import("syntax/test_blocks.zig");
     _ = @import("syntax/tree_finder.zig");
     _ = @import("syntax/installer.zig");
     _ = @import("syntax/census.zig");
@@ -310,6 +311,7 @@ test {
     _ = @import("syntax/lua_display_test.zig");
     _ = @import("syntax/lua_display_wire.zig");
     _ = @import("scout/store.zig");
+    _ = @import("scout/test_scope.zig");
     _ = @import("scout/ModuleRoots.zig");
     _ = @import("store/private.zig");
     _ = @import("store/plan_profile.zig");

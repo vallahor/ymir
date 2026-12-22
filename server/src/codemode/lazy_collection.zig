@@ -28,6 +28,7 @@ const data_helpers = @import("data_helpers.zig");
 const unified_grep = @import("unified_grep.zig");
 const model_text = @import("../harness/model_text.zig");
 const repo_query = @import("../scout/repo_query.zig");
+const TestScope = @import("../scout/test_scope.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -94,6 +95,10 @@ pub const Callbacks = struct {
     exec_grep: ?GrepExecFn = null,
     note_partial: ?NotePartialFn = null,
     on_soft_error: ?SoftErrorFn = null,
+    /// Adds a footer note on what the rows do not say.
+    note: ?*const fn (ev: *Eval, text: []const u8) LuaFailure!void = null,
+    /// The script has the word `test_block`, so a function of it can read the column.
+    names_test_block: bool = false,
 };
 
 pub const PlanState = enum(u8) {
@@ -1044,7 +1049,7 @@ pub const Store = struct {
                 if (self.grep_source_cache.get(target.root_id)) |cached| {
                     if (cached.agg_scan or !target.grep_agg_scan) {
                         const copy = try clone_decoded_result(ev, cached.val);
-                        try self.finish_grep_target(ev, target, copy);
+                        try self.finish_grep_target(ev, cbs, target, copy);
                         return;
                     }
                 }
@@ -1097,7 +1102,7 @@ pub const Store = struct {
                     .agg_scan = target.grep_agg_scan,
                 });
             }
-            try self.finish_grep_target(ev, target, grep_val);
+            try self.finish_grep_target(ev, cbs, target, grep_val);
             return;
         }
         const is_db = target.source.is_sql or target.source.helper == .db;
@@ -1205,16 +1210,68 @@ pub const Store = struct {
         ));
     }
 
+    /// Says what the steps that run in Lua cannot learn from `test_block`: an error when no file
+    /// of the rows can have a test inside it, and a footer note when some cannot.
+    fn check_test_scope(
+        ev: *Eval,
+        cbs: Callbacks,
+        target: *const CompiledTarget,
+        result: TableId,
+    ) LuaFailure!void {
+        if (!cbs.names_test_block) return;
+        var use: TestScope.Use = .none;
+        for (target.post_steps) |step| {
+            const filters = switch (step.method) {
+                .where, .filter, .reject => true,
+                else => false,
+            };
+            use = use.max(args_test_use(ev, step.args, filters));
+        }
+        if (target.sink) |sink| {
+            const filters = switch (sink.method) {
+                .count, .first, .any, .none => true,
+                else => false,
+            };
+            use = use.max(args_test_use(ev, sink.args, filters));
+        }
+        const rows = value.raw_get_str(&ev.o, result, "rows");
+        if (use == .none or rows.kind != .table) return;
+        var scope: TestScope = .{};
+        var not_known: u32 = 0;
+        const count = value.raw_len(&ev.o, rows.u.t);
+        var i: i64 = 1;
+        while (i <= count) : (i += 1) {
+            const row = value.raw_get(&ev.o, rows.u.t, value.int_value(i));
+            if (row.kind != .table) continue;
+            const path = value.raw_get_str(&ev.o, row.u.t, "path");
+            if (path.kind != .string) continue;
+            scope.add(value.as_str(&ev.o, path));
+            if (row_block(ev, row.u.t).kind == .nil) not_known += 1;
+        }
+        if (use == .filters and scope.is_path_only())
+            return eval.throw(ev, try scope.refusal(ev.arena));
+        const note = cbs.note orelse return;
+        if (try scope.note(ev.arena)) |text| try note(ev, text);
+        if (not_known > 0) try note(ev, try ev.arena.print(
+            TestScope.NOT_KNOWN ++ " for {d} rows: no syntax tree describes their files",
+            .{not_known},
+        ));
+    }
+
     fn finish_grep_target(
         self: *Store,
         ev: *Eval,
+        cbs: Callbacks,
         target: *CompiledTarget,
         grep_val: Value,
     ) LuaFailure!void {
         assert(self.is_due(target));
         self.set_state(target, .running);
         errdefer self.set_state(target, .pending);
-        if (grep_val.kind == .table) try refuse_cut_input(ev, target, grep_val.u.t);
+        if (grep_val.kind == .table) {
+            try refuse_cut_input(ev, target, grep_val.u.t);
+            try check_test_scope(ev, cbs, target, grep_val.u.t);
+        }
         var cur: Value = grep_val;
         const orig_totals: Value = if (grep_val.kind == .table)
             value.raw_get_str(&ev.o, grep_val.u.t, "totals")
@@ -1320,6 +1377,7 @@ pub const Store = struct {
                 _ = helpers.text_result(ev, decoded.u.t);
             }
             try refuse_cut_input(ev, target, decoded.u.t);
+            try check_test_scope(ev, cbs, target, decoded.u.t);
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
@@ -1851,6 +1909,41 @@ fn lua_lazy_chain(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     // the script, and it can read one that a later statement changes.
     if (takes_function(ev, rest)) try store.force_table(ev, child_tbl);
     return lib.ret1(ev, value.table_value(child_tbl));
+}
+
+/// The nesting of a filter table that `args_test_use` reads.
+const USE_DEPTH_MAX: u32 = 8;
+
+/// What the arguments of one chain step do with `test_block`. A function counts as a reader.
+fn args_test_use(ev: *const Eval, args: []const Value, filters: bool) TestScope.Use {
+    var use: TestScope.Use = .none;
+    for (args) |arg| use = use.max(value_test_use(ev, arg, filters, 0));
+    return use;
+}
+
+fn value_test_use(ev: *const Eval, arg: Value, filters: bool, depth: u32) TestScope.Use {
+    switch (arg.kind) {
+        .function => return .reads,
+        .string => {
+            const text = value.as_str(&ev.o, arg);
+            return if (std.mem.find(u8, text, TestScope.COLUMN) != null) .reads else .none;
+        },
+        .table => {},
+        else => return .none,
+    }
+    if (depth == USE_DEPTH_MAX) return .none;
+    var use: TestScope.Use = .none;
+    var entries: json.Entries = .{};
+    while (entries.next(&ev.o, arg.u.t)) |entry| {
+        const key = if (entry.k.kind == .string) value.as_str(&ev.o, entry.k) else "";
+        if (std.mem.eql(u8, key, TestScope.COLUMN)) {
+            use = use.max(if (filters) .filters else .reads);
+            continue;
+        }
+        const is_branch = std.mem.eql(u8, key, "any") or std.mem.eql(u8, key, "or");
+        use = use.max(value_test_use(ev, entry.v, filters and !is_branch, depth + 1));
+    }
+    return use;
 }
 
 /// True for a function among the arguments of a chain step, also as a column of a table argument.
@@ -2904,58 +2997,92 @@ fn ensure_tabular_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
 }
 /// Columns that a filter computes and that a default row does not print.
 const DerivedColumn = enum {
-    in_test,
     dir,
     name,
-    @"pub",
     leaf,
     receiver,
     is_external,
     resolved_path,
 };
 
-/// Lets a callback read the derived columns of the rows in `tbl`: `r.pub` has the value that
-/// `:where{pub=...}` compares. The rows print as before, because no key is added to them. The
-/// `resolved_path` of a calls row moves from its hidden key to the metatable: one for each path.
+/// Lets a callback read the derived columns of the rows in `tbl`: `r.leaf` has the value that
+/// `:where{leaf=...}` compares. The rows print as before, because no key is added to them. The
+/// `resolved_path` and `test_block` of a row move from their hidden keys to the metatable: one
+/// for each pair of values.
 pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
     const rows = value.raw_get_str(&ev.o, tbl, "rows");
     if (rows.kind != .table) return;
     const count = value.raw_len(&ev.o, rows.u.t);
     if (count == 0) return;
-    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     const index = try lib.builtin(ev, "__index", derived_index);
-    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
     const hidden_key = repo_query.HIDDEN_PATH_KEY;
-    const by_path = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const block_key = repo_query.HIDDEN_BLOCK_KEY;
+    // One group for each `test_block`: not known, false, true.
+    var bare: [3]TableId = undefined;
+    var by_path: [3]TableId = undefined;
+    for (&bare, &by_path, 0..) |*mt, *group, state| {
+        mt.* = try derived_metatable(ev, index, state);
+        group.* = try value.new_table(&ev.o, ev.arena, 0, .none);
+    }
     var i: i64 = 1;
     while (i <= count) : (i += 1) {
         const row = value.raw_get(&ev.o, rows.u.t, value.int_value(i));
         if (row.kind != .table) continue;
         const import = value.raw_get_str(&ev.o, row.u.t, hidden_key);
         if (import.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, row.u.t, hidden_key, NIL);
+        const block = value.raw_get_str(&ev.o, row.u.t, block_key);
+        if (block.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, row.u.t, block_key, NIL);
         if (value.raw_get_str(&ev.o, row.u.t, "path").kind != .string) continue;
-        var row_mt = mt;
+        const state: usize = if (block.kind != .bool) 0 else if (block.u.b) 2 else 1;
+        var row_mt = bare[state];
         if (import.kind == .string) {
-            const known = value.raw_get(&ev.o, by_path, import);
+            const known = value.raw_get(&ev.o, by_path[state], import);
             if (known.kind == .table) {
                 row_mt = known.u.t;
             } else {
-                row_mt = try value.new_table(&ev.o, ev.arena, 0, .none);
-                try value.raw_set_str(&ev.o, ev.arena, row_mt, "__index", index);
+                row_mt = try derived_metatable(ev, index, state);
                 try value.raw_set_str(&ev.o, ev.arena, row_mt, hidden_key, import);
-                try value.raw_set(&ev.o, ev.arena, by_path, import, value.table_value(row_mt));
+                const entry = value.table_value(row_mt);
+                try value.raw_set(&ev.o, ev.arena, by_path[state], import, entry);
             }
         }
         ev.o.tables.items(.mt)[@backingInt(row.u.t)] = row_mt;
     }
 }
 
+/// `state` is the `test_block` of the rows: 0 not known, 1 false, 2 true.
+fn derived_metatable(ev: *Eval, index: Value, state: usize) LuaFailure!TableId {
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
+    if (state > 0) {
+        const block = value.bool_value(state == 2);
+        try value.raw_set_str(&ev.o, ev.arena, mt, repo_query.HIDDEN_BLOCK_KEY, block);
+    }
+    return mt;
+}
+
+/// The `test_block` of a row; nil when no syntax tree gave the row.
+fn row_block(ev: *Eval, row: TableId) Value {
+    const own = value.raw_get_str(&ev.o, row, TestScope.COLUMN);
+    if (own.kind != .nil) return own;
+    const mt = ev.o.tables.items(.mt)[@backingInt(row)];
+    // A script can call the metamethod on a table of its own.
+    if (mt == .none) return NIL;
+    return value.raw_get_str(&ev.o, mt, repo_query.HIDDEN_BLOCK_KEY);
+}
+
 fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const row = lib.arg(args, 0);
     const key = lib.arg(args, 1);
     if (row.kind != .table or key.kind != .string) return lib.ret1(ev, NIL);
-    const column = std.meta.stringToEnum(DerivedColumn, value.as_str(&ev.o, key)) orelse
-        return lib.ret1(ev, NIL);
+    const name = value.as_str(&ev.o, key);
+    if (std.mem.eql(u8, name, TestScope.COLUMN)) return lib.ret1(ev, row_block(ev, row.u.t));
+    // A nil here would keep or drop every row of a callback.
+    if (TestScope.RemovedColumn.of(name)) |removed| {
+        const has_block = value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil;
+        return eval.throw(ev, removed.next_step(has_block));
+    }
+    const column = std.meta.stringToEnum(DerivedColumn, name) orelse return lib.ret1(ev, NIL);
     // Only a files{} row has `ext`; the name of another row is not the name of its file.
     if (column == .name and value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil)
         return lib.ret1(ev, NIL);
@@ -2969,8 +3096,7 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
         return lib.ret1(ev, value.raw_get_str(&ev.o, mt, repo_query.HIDDEN_PATH_KEY));
     }
     const source = value.raw_get_str(&ev.o, row.u.t, switch (column) {
-        .in_test, .dir, .name => "path",
-        .@"pub" => "signature",
+        .dir, .name => "path",
         .leaf, .receiver => "callee",
         .is_external => "resolved_callee",
         .resolved_path => unreachable,
@@ -2978,12 +3104,6 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     if (source.kind != .string) return lib.ret1(ev, NIL);
     const text = value.as_str(&ev.o, source);
     return lib.ret1(ev, switch (column) {
-        .in_test => value.bool_value(repo_query.is_test_path(text)),
-        .@"pub" => value.bool_value(repo_query.is_public(
-            row_string(ev, row.u.t, "path"),
-            row_string(ev, row.u.t, "name"),
-            text,
-        )),
         .is_external => value.bool_value(repo_query.is_external_callee(text)),
         .resolved_path => unreachable,
         .dir => try value.str_copy(&ev.o, ev.arena, repo_query.file_dir(text)),
@@ -2995,12 +3115,6 @@ fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
             repo_query.split_callee_parts(text).receiver,
         ),
     });
-}
-
-/// The string in the field `key` of a row, or "".
-fn row_string(ev: *Eval, row: TableId, key: []const u8) []const u8 {
-    const cell = value.raw_get_str(&ev.o, row, key);
-    return if (cell.kind == .string) value.as_str(&ev.o, cell) else "";
 }
 
 fn rows_of(ev: *const Eval, decoded: Value) ?TableId {

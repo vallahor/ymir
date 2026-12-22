@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const file_query = @import("file_query.zig");
+const TestScope = @import("test_scope.zig");
 
 /// Nested tables deeper than this render as `{}`; query arguments are at most 4 deep.
 const DEPTH_MAX: u32 = 8;
@@ -695,9 +696,23 @@ pub fn unknown_column_error(
         if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;
         w.writeAll(name) catch return error.OutOfMemory;
     }
-    w.print("\nNext step: {s}", .{try render_call(arena, fixed)}) catch
-        return error.OutOfMemory;
+    // The same query without the condition would return what the condition left out.
+    const removed: ?TestScope.RemovedColumn = if (has_name(valid, "path"))
+        .of(fault.name)
+    else
+        null;
+    const next = if (removed) |column|
+        column.next_step(has_name(valid, TestScope.COLUMN))
+    else
+        try render_call(arena, fixed);
+    w.print("\nNext step: {s}", .{next}) catch return error.OutOfMemory;
     return out.written();
+}
+
+fn has_name(names: []const []const u8, wanted: []const u8) bool {
+    return for (names) |name| {
+        if (std.mem.eql(u8, name, wanted)) break true;
+    } else false;
 }
 
 test "query_next: render_call keeps the model's arguments and order" {

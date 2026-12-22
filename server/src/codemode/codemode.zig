@@ -99,6 +99,7 @@ const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
 const tree_print = @import("../agent/tree_print.zig");
 const Finder = @import("../scout/finder.zig");
+const TestScope = @import("../scout/test_scope.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
 const platform_paths = @import("../platform/paths.zig");
@@ -795,6 +796,8 @@ const Runner = struct {
     /// Tools mounted dynamically when a pending MCP namespace becomes `.ready`.
     dynamic_mcp_tools: std.ArrayList(DynamicMcpTool) = .empty,
     prefetch_source: []const u8 = "",
+    /// The script has the word `test_block`: only then a grep parses the files of its rows.
+    names_test_block: bool = false,
     local_prefetched: []Prefetched = &.{},
     file_lease: file_cache.Lease = .none,
     catalog: Catalog,
@@ -2117,6 +2120,7 @@ fn run_parsed(
         .arena = arena,
         .gpa = gpa,
         .prefetch_source = if (prefetch_allowed) source else "",
+        .names_test_block = std.mem.find(u8, source, TestScope.COLUMN) != null,
         .file_lease = file_lease,
         .catalog = catalog,
         .options = run_opts,
@@ -3416,6 +3420,8 @@ fn setup(ev: *Eval) LuaFailure!void {
         .exec_grep = lazy_exec_grep,
         .note_partial = lazy_note_partial,
         .on_soft_error = lazy_on_soft_error,
+        .note = lazy_note,
+        .names_test_block = runner.names_test_block,
     } };
     ev.lazy_store = lazy_store;
     ev.on_force_lazy = lazy_force_table;
@@ -3876,6 +3882,11 @@ fn add_truncated_note(runner: *Runner, note: []const u8) Allocator.Error!void {
         try runner.truncated_notes.append(runner.arena, note);
     }
 }
+fn lazy_note(ev: *Eval, text: []const u8) LuaFailure!void {
+    const runner = runner_of(ev);
+    try add_data_note(runner, try runner.arena.dupe(u8, text));
+}
+
 fn lazy_note_partial(
     ev: *Eval,
     tbl: TableId,
@@ -3885,6 +3896,8 @@ fn lazy_note_partial(
     is_raw_source: bool,
 ) LuaFailure!void {
     const runner = runner_of(ev);
+    const test_note = value.raw_get_str(&ev.o, tbl, "test_note");
+    if (test_note.kind == .string) try lazy_note(ev, value.as_str(&ev.o, test_note));
     const partial_v = value.raw_get_str(&ev.o, tbl, "partial");
     const is_partial = partial_v.kind == .bool and partial_v.u.b;
     const more_v = value.raw_get_str(&ev.o, tbl, "more");
@@ -17236,7 +17249,7 @@ fn execute_unified_grep(
                 .text = "summary: 0 occurrences in 0 files\nshown: none\n",
             };
             _ = try empty_res.register_handle(store, out_qid, "{}");
-            return lib.ret1(ev, try grep_result_to_lua(ev, empty_res, out_qid));
+            return lib.ret1(ev, try grep_result_to_lua(ev, empty_res, out_qid, null));
         }
         const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
         var k = NIL;
@@ -17344,7 +17357,18 @@ fn execute_unified_grep(
         const store = runner.handle_store();
         const qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});
         _ = try res.register_handle(store, qid, encoded);
-        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid));
+        const blocks: ?unified_grep.BlockMap = if (runner.names_test_block and res.mode == .content)
+            unified_grep.test_blocks_of(scratch, &ctx, res.unique_paths) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try eval.check_stop(ev, 0);
+                return eval.throw_at_caller(
+                    ev,
+                    try unified_grep.format_error_with_context(ev.arena, &ctx, err, err_path),
+                );
+            }
+        else
+            null;
+        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid, blocks));
     }
 
     // Fallback when running over a fake catalog without a real workspace root.
@@ -17373,6 +17397,7 @@ fn grep_result_to_lua(
     ev: *Eval,
     res: unified_grep.GrepResult,
     qid: []const u8,
+    blocks: ?unified_grep.BlockMap,
 ) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "mode", @tagName(res.mode));
@@ -17405,7 +17430,13 @@ fn grep_result_to_lua(
         ev,
         out,
         "rows",
-        value.table_value(try grep_rows_to_lua(ev, res.rows, res.group_names, res.has_named_groups)),
+        value.table_value(try grep_rows_to_lua(
+            ev,
+            res.rows,
+            res.group_names,
+            res.has_named_groups,
+            blocks,
+        )),
     );
     if (res.groups.len > 0) {
         const groups_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
@@ -17422,7 +17453,7 @@ fn grep_result_to_lua(
                 ev,
                 gt,
                 "rows",
-                value.table_value(try grep_rows_to_lua(ev, grp.rows, @splat(null), false)),
+                value.table_value(try grep_rows_to_lua(ev, grp.rows, @splat(null), false, blocks)),
             );
             try set_idx(ev, groups_tbl, gidx + 1, value.table_value(gt));
         }
@@ -17450,6 +17481,7 @@ fn is_reserved_grep_row_key(name: []const u8) bool {
         path,
         line,
         end_line,
+        test_block,
         col,
         text,
         match,
@@ -17470,6 +17502,7 @@ fn grep_rows_to_lua(
     rows: unified_grep.Rows,
     group_names: @TypeOf(@as(unified_grep.GrepResult, undefined).group_names),
     has_named: bool,
+    blocks: ?unified_grep.BlockMap,
 ) LuaFailure!TableId {
     const rows_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     switch (rows) {
@@ -17477,7 +17510,8 @@ fn grep_rows_to_lua(
             const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
             try set_str(ev, rt, "path", row.path);
             try set_str(ev, rt, "dir", @import("../scout/repo_query.zig").file_dir(row.path));
-            try set_val(ev, rt, "in_test", value.bool_value(@import("../scout/repo_query.zig").is_test_path(row.path)));
+            if (blocks) |map| if (map.get(row.path)) |in_file| if (in_file.at(row.line)) |inside|
+                try set_val(ev, rt, TestScope.COLUMN, value.bool_value(inside));
             try set_val(ev, rt, "line", value.int_value(@intCast(row.line)));
             if (row.end_line > 0 and row.end_line != row.line) {
                 try set_val(ev, rt, "end_line", value.int_value(@intCast(row.end_line)));

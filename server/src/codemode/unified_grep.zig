@@ -25,6 +25,9 @@ const read_defs = @import("../harness/read_defs.zig");
 const hit_role = @import("../harness/hit_role.zig");
 const model_text = @import("../harness/model_text.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
+const TestBlocks = @import("../syntax/test_blocks.zig");
+const universal = @import("../syntax/universal.zig");
+const ts = @import("../syntax/ts.zig");
 const context_budget = @import("context_budget.zig");
 const surface = @import("surface.zig");
 const file_helpers = @import("file_helpers.zig");
@@ -3390,6 +3393,117 @@ fn read_text(
     if (std.mem.findScalar(u8, probe, 0) != null) return skip_file(ctx, rel_path, .binary);
     return bytes;
 }
+
+/// The tests inside each file, by its path. A file that no syntax tree describes has no entry.
+pub const BlockMap = std.StringHashMapUnmanaged(TestBlocks);
+
+/// The tests inside the files at `paths`, for the rows of a script that reads `test_block`. Only
+/// a file of a language with a test form inside a source file is parsed.
+pub fn test_blocks_of(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    paths: []const []const u8,
+) GrepError!BlockMap {
+    var map: BlockMap = .empty;
+    try map.ensureTotalCapacity(arena, @intCast(paths.len));
+    var parsed: std.ArrayList([]const u8) = .empty;
+    for (paths) |path| {
+        const builtin = universal.language_for_path(path).builtin;
+        const has_form = if (builtin) |language| TestBlocks.form_of(language) != null else false;
+        if (has_form) {
+            try parsed.append(arena, path);
+        } else {
+            map.putAssumeCapacity(path, .{ .known = true, .ranges = &.{} });
+        }
+    }
+    if (parsed.items.len == 0) return map;
+    var root_dir = Io.Dir.openDirAbsolute(ctx.io, ctx.root_path, .{}) catch return map;
+    defer root_dir.close(ctx.io);
+
+    const results = try arena.alloc(TestBlocks, parsed.items.len);
+    @memset(results, .unknown);
+    const parallel = parsed.items.len >= PARALLEL_WORKERS_MAX;
+    const worker_count: usize = if (parallel) PARALLEL_WORKERS_MAX else 1;
+    var workers: [PARALLEL_WORKERS_MAX]BlockWorker = undefined;
+    var next: std.atomic.Value(usize) = .init(0);
+    for (workers[0..worker_count]) |*worker| worker.* = .{
+        .arena = .init(ctx.scratch_gpa orelse std.heap.smp_allocator),
+        .ctx = ctx,
+        .root_dir = root_dir,
+        .paths = parsed.items,
+        .results = results,
+        .next = &next,
+    };
+    defer for (workers[0..worker_count]) |*worker| worker.arena.deinit();
+    if (parallel) {
+        var group: Io.Group = .init;
+        for (workers[0..worker_count]) |*worker| group.async(ctx.io, BlockWorker.run, .{worker});
+        try group.await(ctx.io);
+    } else {
+        workers[0].run();
+    }
+    for (workers[0..worker_count]) |worker| if (worker.failed) |err| return err;
+    try check_limits(ctx);
+    for (parsed.items, results) |path, blocks| {
+        if (!blocks.known) continue;
+        map.putAssumeCapacity(path, .{
+            .known = true,
+            .ranges = try arena.dupe(TestBlocks.Range, blocks.ranges),
+        });
+    }
+    return map;
+}
+
+const BlockWorker = struct {
+    arena: std.heap.ArenaAllocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    paths: []const []const u8,
+    results: []TestBlocks,
+    next: *std.atomic.Value(usize),
+    failed: ?GrepError = null,
+
+    fn run(worker: *BlockWorker) void {
+        var parser: universal.ReusedParser = .{};
+        defer parser.deinit();
+        const gpa = worker.arena.child_allocator;
+        var source_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer source_arena.deinit();
+        for (0..worker.paths.len) |_| {
+            const index = worker.next.fetchAdd(1, .monotonic);
+            if (index >= worker.paths.len) return;
+            _ = source_arena.reset(.retain_capacity);
+            worker.results[index] = worker.blocks(
+                &parser,
+                source_arena.allocator(),
+                worker.paths[index],
+            ) catch |err| {
+                worker.failed = err;
+                return;
+            };
+        }
+    }
+
+    fn blocks(
+        worker: *BlockWorker,
+        parser: *universal.ReusedParser,
+        scratch: Allocator,
+        path: []const u8,
+    ) GrepError!TestBlocks {
+        try check_limits(worker.ctx);
+        const builtin = universal.language_for_path(path).builtin orelse return .unknown;
+        const text = read_text(scratch, worker.ctx, worker.root_dir, path) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => return .unknown,
+            };
+        const source = text orelse return .unknown;
+        const tree = parser.parse(builtin, source, null) orelse return .unknown;
+        defer ts.ts_tree_delete(tree);
+        return .find(worker.arena.allocator(), builtin, tree, source);
+    }
+};
 
 /// Records that the matches of `path` are not known: a text in it needs too much regex work.
 fn add_over_limit(ctx: *const GrepContext, path: []const u8) Allocator.Error!void {

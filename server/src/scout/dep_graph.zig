@@ -13,6 +13,7 @@ const Stop = @import("../search/stop.zig");
 const file_query = @import("file_query.zig");
 const query_next = @import("query_next.zig");
 const repo_query = @import("repo_query.zig");
+const TestScope = @import("test_scope.zig");
 const grammars = @import("../syntax/grammars.zig");
 const Finder = @import("finder.zig");
 const ModuleRoots = @import("ModuleRoots.zig");
@@ -41,8 +42,14 @@ pub const GraphTable = enum {
 /// The columns of each graph table, for `where`, `select` and `schema=true`.
 pub fn table_columns(table: GraphTable) []const []const u8 {
     return switch (table) {
-        .imports => &.{ "path", "line", "target", "alias", "kind", "resolved_path", "module", "in_test", "dir", "resolved_dir", "is_external" },
-        .callers => &.{ "path", "line", "enclosing", "callee", "in_test", "snippet", "text", "dir" },
+        .imports => &.{
+            "path",   "line",       "target", "alias",        "kind",        "resolved_path",
+            "module", "test_block", "dir",    "resolved_dir", "is_external",
+        },
+        .callers => &.{
+            "path",       "line",    "enclosing", "callee",
+            "test_block", "snippet", "text",      "dir",
+        },
     };
 }
 
@@ -62,6 +69,8 @@ pub const QueryRequest = struct {
     full: bool = false,
     /// Optional callee symbol filter for `callers` (matches exact or `.callee`/`::callee` suffix).
     callee: []const u8 = "",
+    /// What the query does with `test_block`.
+    test_use: TestScope.Use = .none,
     /// Optional multi-callee filter for `callers` (OR across exact or `.callee`/`::callee`).
     callees: []const []const u8 = &.{},
     where: ?JsonValue = null,
@@ -172,6 +181,7 @@ pub fn execute_json(
         .full = full,
         .callee = callee,
         .callees = callees,
+        .test_use = .of_query(obj),
         .where = obj.get("where"),
         .select = select,
         .group = group,
@@ -233,6 +243,18 @@ pub fn execute(
         return file_query.fail_result(discovered.error_text);
     }
     const filtered_files = discovered.files;
+    var test_note: []const u8 = "";
+    if (req.test_use != .none) {
+        var scope: TestScope = .{};
+        for (filtered_files) |file| scope.add(file.path);
+        if (req.test_use == .filters and scope.is_path_only()) {
+            return file_query.fail_result(try arena.print(
+                "Error: {s}",
+                .{try scope.refusal(arena)},
+            ));
+        }
+        test_note = try scope.note(arena) orelse "";
+    }
     var raw_rows: std.ArrayList(Row) = .empty;
     var scan_truncated = discovered.truncated;
     var fallback_files: usize = 0;
@@ -291,7 +313,7 @@ pub fn execute(
                     try row.put(arena, "kind", .{ .string = @tagName(imp.kind) });
                     try row.put(arena, "resolved_path", .{ .string = resolved });
                     try row.put(arena, "module", .{ .string = module_name });
-                    try row.put(arena, "in_test", .{ .boolean = @import("repo_query.zig").is_test_path(file.path) });
+                    try row.put(arena, "test_block", repo_query.block_cell(imp.test_block));
                     try row.put(arena, "dir", .{ .string = @import("repo_query.zig").file_dir(file.path) });
                     try row.put(arena, "resolved_dir", .{ .string = if (resolved.len > 0) @import("repo_query.zig").file_dir(resolved) else "" });
                     try row.put(arena, "is_external", .{ .boolean = resolved.len == 0 });
@@ -323,7 +345,7 @@ pub fn execute(
                 },
                 disc_bounds,
             );
-            return append_fallback_note(arena, result, fallback_files, fallback_kind);
+            return append_notes(arena, result, fallback_files, fallback_kind, test_note);
         },
         .callers => {
             const body_cap = disc_bounds.effective_body_bytes();
@@ -365,7 +387,7 @@ pub fn execute(
                     try row.put(arena, "line", .{ .int = @intCast(call.line) });
                     try row.put(arena, "enclosing", .{ .string = enclosing_copy });
                     try row.put(arena, "callee", .{ .string = callee_copy });
-                    try row.put(arena, "in_test", .{ .boolean = call.in_test or @import("repo_query.zig").is_test_path(file.path) });
+                    try row.put(arena, "test_block", repo_query.block_cell(call.test_block));
                     try row.put(arena, "snippet", .{ .string = snippet_copy });
                     try row.put(arena, "text", .{ .string = snippet_copy });
                     try row.put(arena, "dir", .{ .string = @import("repo_query.zig").file_dir(file.path) });
@@ -408,7 +430,7 @@ pub fn execute(
                 disc_bounds,
             );
             if (result.failed or !grouped_out or req.select.len > 0 or req.group.len > 0) {
-                return append_fallback_note(arena, result, fallback_files, fallback_kind);
+                return append_notes(arena, result, fallback_files, fallback_kind, test_note);
             }
             // Re-render grouped callers with the exact fx2 header:
             // `"path"[n]{line,enclosing,snippet:raw}:` while preserving all 5 columns in `.rows`.
@@ -441,7 +463,7 @@ pub fn execute(
                 result.truncated
             else
                 result.truncated or fx2_res.trimmed;
-            return append_fallback_note(arena, out, fallback_files, fallback_kind);
+            return append_notes(arena, out, fallback_files, fallback_kind, test_note);
         },
     }
 }
@@ -467,18 +489,24 @@ const FallbackKind = enum {
     }
 };
 
-fn append_fallback_note(
+fn append_notes(
     arena: Allocator,
     result: QueryResult,
     fallback_files: usize,
     fallback_kind: FallbackKind,
+    test_note: []const u8,
 ) Allocator.Error!QueryResult {
-    if (result.failed or fallback_files == 0) return result;
+    if (result.failed) return result;
     var out = result;
-    const base = std.mem.trimEnd(u8, result.text, "\n");
-    out.text = try std.fmt.allocPrint(
-        arena,
-        "{s}\nfallback: {d} {s} used line/text fallback ({s})\n",
+    out.test_note = test_note;
+    if (test_note.len > 0) {
+        const base = std.mem.trimEnd(u8, out.text, "\n");
+        out.text = try arena.print("{s}\n{s}\n", .{ base, test_note });
+    }
+    if (fallback_files == 0) return out;
+    const base = std.mem.trimEnd(u8, out.text, "\n");
+    out.text = try arena.print(
+        "{s}\nfallback: {d} {s} used line/text fallback ({s}); " ++ TestScope.NOT_KNOWN ++ "\n",
         .{
             base,
             fallback_files,

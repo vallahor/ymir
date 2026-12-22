@@ -1148,13 +1148,21 @@ test "repo_query bench: 6-query ymui batch profile" {
         \\{"id":"q2","from":"imports","glob":"*.zig,!*_test.zig","where":{"path":{"prefix":"ui/"}},"group":["target"],"agg":{"n":"count"},"order":"-n","limit":20}
     ;
     const q3 =
-        \\{"id":"q3","from":"calls","glob":"*.zig,!*_test.zig","where":{"in_test":false,"resolved_callee":{"prefix":"ymui."}},"group":"resolved_callee","agg":{"calls":"count","files":"count_distinct(path)","ext_calls":"count_if(!path:starts_with('ui/ymui/'))"},"order":"-calls","limit":35}
+        \\{"id":"q3","from":"calls","glob":"*.zig,!*_test.zig","where":{"test_block":false,
+        \\"resolved_callee":{"prefix":"ymui."}},"group":"resolved_callee","agg":{"calls":"count",
+        \\"files":"count_distinct(path)","ext_calls":"count_if(!path:starts_with('ui/ymui/'))"},
+        \\"order":"-calls","limit":35}
     ;
     const q4 =
-        \\{"id":"q4","from":"calls","glob":"*.zig,!*_test.zig","where":{"in_test":false,"resolved_callee":{"contains":"ymui"}},"group":"resolved_callee","agg":{"calls":"count","files":"count_distinct(path)"},"order":"-calls","limit":25}
+        \\{"id":"q4","from":"calls","glob":"*.zig,!*_test.zig","where":{"test_block":false,
+        \\"resolved_callee":{"contains":"ymui"}},"group":"resolved_callee","agg":{"calls":"count",
+        \\"files":"count_distinct(path)"},"order":"-calls","limit":25}
     ;
     const q5 =
-        \\{"id":"q5","from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"resolved_callee":{"not_prefix":"std."}},"group":"resolved_callee","agg":{"calls":"count","files":"count_distinct(path)"},"order":"-calls","limit":35}
+        \\{"id":"q5","from":"calls","path":"ui","glob":"*.zig,!*_test.zig",
+        \\"where":{"test_block":false,"resolved_callee":{"not_prefix":"std."}},
+        \\"group":"resolved_callee","agg":{"calls":"count","files":"count_distinct(path)"},
+        \\"order":"-calls","limit":35}
     ;
     const q6 =
         \\{"id":"q6","from":"files","path":"ui/ymui","glob":"*.zig,!*_test.zig","select":["path","lines"],"order":"-lines","limit":15}

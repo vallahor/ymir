@@ -959,7 +959,7 @@ test "codemode description: error forms, result states and the cuts of their rec
         ":agg(group?=",
         "ok iff exit==0, no throw",
         "jobs: help{load=\"waits\"}",
-        "{path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),kind,depth,in_test}",
+        "{path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),kind,depth}",
         "one_of=defs:pluck(\"name\")",
         "`return {k=v}` (nil omitted",
         "Lua 5.4 over bare Ymir globals",

@@ -671,7 +671,8 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .signature = "where/where_any/having/filter/reject | select/rename/extend/pluck | map/flat_map | sort_by/order_by | take/limit/drop/offset | first/last | min_by/max_by | " ++
             "any/every/none | agg(group?, spec, order?) | top_per/window | extract | top/count_by | join_by/inner_join/left_join/semi_join/intersect/anti_join/except(rhs, {on=,prefix?,select?,drop_rk?}|lk?, rk?) | " ++
             "parse_files/sections | reverse | compact | chunk(n) | zip(rhs) | pipe(fn, ...) | partition | or_else | reduce | each | uniq/distinct | group_by | index_by | sum | stats | union | concat/union_all | keys | values | entries | enumerate | split | join",
-        .example = "return files{path=\"src\"}:where{ext=\"zig\", in_test=false}:agg(\"dir\", {n=\"count\", bytes=\"sum(bytes)\"}, \"-bytes\")",
+        .example = "return files{path=\"src\", glob=\"!*_test.zig\"}" ++
+            ":where{ext=\"zig\"}:agg(\"dir\", {n=\"count\", bytes=\"sum(bytes)\"}, \"-bytes\")",
         .tags = &.{
             "where",  "where_any", "having",     "filter",    "reject",    "rename",    "extend",    "pluck",     "map",     "flat_map", "partition",   "or_else",
             "count",  "count_by",  "uniq",       "distinct",  "group_by",  "sort_by",   "order_by",  "take",      "limit",   "drop",     "offset",      "sum",

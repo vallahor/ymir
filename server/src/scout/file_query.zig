@@ -246,6 +246,8 @@ pub const QueryResult = struct {
     scan_truncated: bool = false,
     failed: bool = false,
     error_text: []const u8 = "",
+    /// What `test_block` does not say about the files in scope; "" when it says all.
+    test_note: []const u8 = "",
     /// A fault that the caller fixes in the model's own query for the Next step.
     fault: ?query_next.Fault = null,
 };
@@ -2393,6 +2395,8 @@ pub const DetailsRows = struct {
     rows: []Row,
     columns: []const []const u8,
     more: bool,
+    /// The `test_block` note of the details; "" when they have none.
+    test_note: []const u8 = "",
 };
 
 /// The rows of a query result's details JSON (`{"rows":[{...}], "more":bool}`).
@@ -2423,6 +2427,10 @@ pub fn rows_from_details(arena: Allocator, details_json: []const u8) Allocator.E
         .rows = rows.items,
         .columns = try row_columns(arena, &.{}, rows.items),
         .more = more,
+        .test_note = if (parsed.object.get("test_note")) |note|
+            (if (note == .string) note.string else "")
+        else
+            "",
     };
 }
 

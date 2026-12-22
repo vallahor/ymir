@@ -292,7 +292,8 @@ const ORM_CASES = [_]OrmCase{
         .script =
         \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
         \\return {
-        \\  top = symbols{kind="calls", path="ui"}:where{in_test=false}:semi_join(defs, "leaf", "name")
+        \\  top = symbols{kind="calls", path="ui"}:where{test_block=false}
+        \\    :semi_join(defs, "leaf", "name")
         \\    :agg("leaf", {calls="count", files="count_distinct(path)", spellings="collect_distinct(resolved_callee)"}, "-calls"):take(15)
         \\    :left_join(defs:agg("name", {def_path="first(path)"}), "leaf", "name"),
         \\  unused = defs:where{enclosing=""}:anti_join(symbols{kind="refs", path="ui"}:where{kind={ne="definition"}}, "name"):count()
@@ -349,7 +350,7 @@ const ORM_CASES = [_]OrmCase{
         .name = "s0426_t1_ymui_full",
         .script =
         \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
-        \\local calls = symbols{kind="calls", glob="!*_test.zig"}:where{in_test=false}
+        \\local calls = symbols{kind="calls", glob="!*_test.zig"}:where{test_block=false}
         \\local imports = symbols{kind="imports", glob="!*_test.zig"}
         \\local def_info = defs:agg("name", {def_count="count", def_paths="collect_distinct(path)", def_enclosing="collect_distinct(enclosing)"})
         \\local top_ymui_resolved = calls:where{resolved_callee={icontains="ymui"}}:agg("resolved_callee", {
@@ -379,7 +380,7 @@ const ORM_CASES = [_]OrmCase{
         .name = "s0426_t1_exact_collect",
         .script =
         \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
-        \\local calls = symbols{kind="calls", glob="!*_test.zig"}:where{in_test=false}
+        \\local calls = symbols{kind="calls", glob="!*_test.zig"}:where{test_block=false}
         \\local imports = symbols{kind="imports", glob="!*_test.zig"}
         \\local def_info = defs:agg("name", {def_count="count", def_paths="collect_distinct(path)", def_enclosing="collect_distinct(enclosing)"})
         \\local top_leaf_all = calls:semi_join(defs, "leaf", "name"):agg("leaf", {
@@ -397,7 +398,7 @@ const ORM_CASES = [_]OrmCase{
         .name = "s089e_t3_match_push",
         .script =
         \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
-        \\local calls = symbols{kind="calls", path=".", glob="!*_test.zig"}:where{in_test=false}
+        \\local calls = symbols{kind="calls", path=".", glob="!*_test.zig"}:where{test_block=false}
         \\local defs_by_name = defs:agg("name", {def_count="count", def_path="first(path)"})
         \\local ns_calls = calls:where{resolved_callee={match=[=r[^(ymui\.|titan\.|levi\.|ui/ymui/)]=r]}}
         \\  :agg({"resolved_callee","leaf"}, {calls="count", files="count_distinct(path)"}, "-calls")
@@ -413,7 +414,7 @@ const ORM_CASES = [_]OrmCase{
         .name = "s089e_t1_exact",
         .script =
         \\local defs = symbols{kind="defs", path="ui/ymui", glob="!*_test.zig"}:where{kind="fn"}
-        \\local calls = symbols{kind="calls", path=".", glob="!*_test.zig"}:where{in_test=false}
+        \\local calls = symbols{kind="calls", path=".", glob="!*_test.zig"}:where{test_block=false}
         \\local imps = symbols{kind="imports", path=".", glob="!*_test.zig"}
         \\local ymui_imps = imps:where_any{
         \\  {resolved_path={prefix="ui/ymui/"}},

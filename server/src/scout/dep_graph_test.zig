@@ -362,6 +362,7 @@ test "dep_graph: callers and imports on grammar-less language report enclosing a
     try testing.expectEqual(@as(usize, 1), callers_res.total);
     try testing.expectEqualStrings("callerFn", callers_res.rows[0].get("enclosing").?.string);
     try testing.expect(std.mem.find(u8, callers_res.text, "fallback: 1 file used") != null);
+    try testing.expect(std.mem.find(u8, callers_res.text, "test_block is not known") != null);
 
     const imp_res = try dep_graph.execute(io, arena, tmp.dir, .{
         .table = .imports,
@@ -638,7 +639,7 @@ test "dep_graph: a module root outside the project does not resolve" {
     }
 }
 
-test "dep_graph: imports emit module + totals, callers emit in_test, calls resolve Lua aliases" {
+test "dep_graph: imports emit module + totals, callers emit test_block, calls resolve Lua aliases" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -711,11 +712,11 @@ test "dep_graph: imports emit module + totals, callers emit in_test, calls resol
     var saw_test = false;
     for (callers_res.rows) |row| {
         if (std.mem.eql(u8, row.get("path").?.string, "src/main.zig")) {
-            try testing.expect(!row.get("in_test").?.boolean);
+            try testing.expect(!row.get("test_block").?.boolean);
             saw_prod = true;
         }
         if (std.mem.eql(u8, row.get("path").?.string, "src/main_test.zig")) {
-            try testing.expect(row.get("in_test").?.boolean);
+            try testing.expect(row.get("test_block").?.boolean);
             saw_test = true;
         }
     }
