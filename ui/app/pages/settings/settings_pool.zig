@@ -9,6 +9,8 @@ const elements = titan.elements;
 const div = elements.div;
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
+const EmptyState = titan.components.EmptyState;
+const LoadingRow = titan.components.LoadingRow;
 const PageColumn = titan.components.PageColumn;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
@@ -29,8 +31,6 @@ pub const HINT_BYTES_MAX: usize = 32;
 pub const ERR_BYTES_MAX: usize = 160;
 pub const MSG_BYTES_MAX: usize = 160;
 pub const PRIO_BYTES_MAX: usize = 16;
-
-const FIELD_WIDTH: f32 = 220;
 
 const FAILOVER_NOTE =
     "Unconfigured escalation is off. Nets pick policies by name only and never store raw keys.";
@@ -410,11 +410,7 @@ pub fn draw(ctx: *titan.Context, pool: *Pool) Error!void {
     }
 
     if (!pool.loaded) {
-        _ = try titan.label(ctx, @src(), "Loading credential pool…", .{
-            .tag = "pool_loading",
-            .color = .muted,
-            .wrap = .none,
-        });
+        try LoadingRow.show(ctx, @src(), "Loading credential pool…", .{ .tag = "pool_loading" });
         return;
     }
 
@@ -486,15 +482,12 @@ pub fn format_slot_description(slot: *const SlotRow, now_ms: i64, buf: []u8) []c
 }
 
 fn draw_slots(ctx: *titan.Context, pool: *Pool) Error!void {
-    _ = try titan.label(ctx, @src(), "Credential slots", .{
-        .role = .small,
-        .color = .accent,
-    });
+    try SectionHeader.new("Credential slots").show(ctx, @src());
     if (pool.slot_count == 0) {
-        try controls.note(ctx, @src(), "No credential slots configured yet.", .{
-            .tag = "pool_slots_empty",
-            .color = .muted,
-        });
+        _ = try EmptyState.new("No credential slots configured yet")
+            .variant(.compact)
+            .tag("pool_slots_empty")
+            .show(ctx, @src());
         return;
     }
     const now_ms: i64 = @intCast(ctx.now_ms);
@@ -533,10 +526,7 @@ fn draw_slots(ctx: *titan.Context, pool: *Pool) Error!void {
 }
 
 fn draw_add_slot_form(ctx: *titan.Context, pool: *Pool) Error!void {
-    _ = try titan.label(ctx, @src(), "Add credential slot", .{
-        .role = .small,
-        .color = .accent,
-    });
+    try SectionHeader.new("Add credential slot").show(ctx, @src());
     _ = try pool_field(
         ctx,
         "Slot ID",
@@ -636,19 +626,16 @@ fn draw_slot_kind_selector(ctx: *titan.Context, pool: *Pool) Error!void {
 }
 
 fn draw_failover_rules(ctx: *titan.Context, pool: *Pool) Error!void {
-    _ = try titan.label(ctx, @src(), "Failover rules", .{
-        .role = .small,
-        .color = .accent,
-    });
+    try SectionHeader.new("Failover rules").show(ctx, @src());
     try controls.note(ctx, @src(), FAILOVER_NOTE, .{
         .tag = "pool_failover_note",
         .color = .muted,
     });
     if (pool.rule_count == 0) {
-        try controls.note(ctx, @src(), "No failover rules configured.", .{
-            .tag = "pool_rules_empty",
-            .color = .muted,
-        });
+        _ = try EmptyState.new("No failover rules configured")
+            .variant(.compact)
+            .tag("pool_rules_empty")
+            .show(ctx, @src());
     } else {
         for (pool.rules[0..pool.rule_count], 0..) |*rule, idx| {
             const rule_idx: u8 = @intCast(idx);
@@ -794,10 +781,7 @@ fn draw_rule_effort_selector(ctx: *titan.Context, pool: *Pool) Error!void {
 }
 
 fn draw_safety_rails(ctx: *titan.Context, pool: *Pool) Error!void {
-    _ = try titan.label(ctx, @src(), "Safety rails (SafetyCap)", .{
-        .role = .small,
-        .color = .accent,
-    });
+    try SectionHeader.new("Safety rails (SafetyCap)").show(ctx, @src());
 
     {
         _ = try SettingsRow.new("Max effort")
@@ -884,7 +868,7 @@ fn pool_field(
         .tag(tag)
         .placeholder(hint)
         .presentation(if (mask) .password else .plain)
-        .width(.{ .fixed = controls.px(ctx, FIELD_WIDTH, 30) })
+        .width(.{ .fixed = ctx.metrics.control_width(.long) })
         .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
         .show(ctx, @src());
     len.* = buffer.len;

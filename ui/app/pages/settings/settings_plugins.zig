@@ -9,6 +9,7 @@ const std = @import("std");
 const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
+const EmptyState = titan.components.EmptyState;
 const SettingsRow = titan.components.SettingsRow;
 
 const wire = ymir_client.wire;
@@ -24,8 +25,6 @@ const ERROR_BYTES_MAX = 240;
 pub const PATH_BYTES_MAX = 1024;
 const MESSAGE_BYTES_MAX = 240;
 const DESCRIPTION_BYTES_MAX = 384;
-/// The install field's width: the Providers key field's.
-const PATH_FIELD_WIDTH = 336;
 
 const NOTE = "Plugins installed with `ymir plugin install`.";
 const NONE = "No plugins installed.";
@@ -212,7 +211,10 @@ pub fn draw(ctx: *titan.Context, plugins: *Plugins) Error!void {
     if (!plugins.loaded and !plugins.asked) plugins.ask(.list);
     _ = try titan.label(ctx, @src(), NOTE, .{ .tag = "plugins_note", .color = .muted });
     if (plugins.loaded and plugins.count == 0) {
-        _ = try titan.label(ctx, @src(), NONE, .{ .tag = "plugins_none", .color = .muted });
+        _ = try EmptyState.new(NONE)
+            .variant(.compact)
+            .tag("plugins_none")
+            .show(ctx, @src());
     }
     try scope_row(ctx, plugins);
     var call: ?Call = null;
@@ -290,7 +292,7 @@ fn install_row(ctx: *titan.Context, plugins: *Plugins) Error!bool {
     const typed = try titan.TextField.new(.none).value(&buffer)
         .tag("plugin_path")
         .placeholder("/path/to/plugin")
-        .width(.{ .fixed = controls.px(ctx, PATH_FIELD_WIDTH, 34) })
+        .width(.{ .fixed = ctx.metrics.control_width(.field) })
         .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
         .disabled(plugins.asked)
         .show(ctx, @src());

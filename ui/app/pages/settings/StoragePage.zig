@@ -5,6 +5,8 @@ const StoragePage = @This();
 const std = @import("std");
 const titan = @import("titan");
 const controls = @import("settings_controls.zig");
+const EmptyState = titan.components.EmptyState;
+const LoadingRow = titan.components.LoadingRow;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 
@@ -269,22 +271,15 @@ fn draw_worktrees(page: *StoragePage, ctx: *titan.Context) titan.context.Error!v
     if (page.worktrees_state == .requested or page.worktrees_state == .idle or
         (page.worktrees_state == .busy and page.worktrees_len == 0))
     {
-        _ = try titan.label(
-            ctx,
-            @src(),
-            "Looking for worktrees…",
-            .{ .role = .small, .color = .muted },
-        );
+        try LoadingRow.show(ctx, @src(), "Looking for worktrees…", .{});
         return;
     }
     const items = page.worktrees();
     if (items.len == 0) {
-        _ = try titan.label(
-            ctx,
-            @src(),
-            "No worktrees besides the projects themselves",
-            .{ .role = .small, .color = .muted },
-        );
+        _ = try EmptyState.new("No worktrees besides the projects themselves")
+            .variant(.compact)
+            .tag("storage_worktrees_empty")
+            .show(ctx, @src());
         return;
     }
     const busy = page.worktrees_state == .busy;

@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const titan = @import("titan");
 const Clipboard = titan.components.Clipboard;
 const Collapsible = titan.components.Collapsible;
+const EmptyState = titan.components.EmptyState;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 const wire = @import("ymir_client").wire;
@@ -235,10 +236,10 @@ pub fn draw_full(
                 count += 1;
             }
             if (count == 0) {
-                _ = try SettingsRow.new("None installed")
-                    .key(.{ .number = @as(u32, @intCast(0x8000 + group_i)) })
-                    .begin(ctx, @src());
-                SettingsRow.end(ctx);
+                _ = try EmptyState.new("None installed")
+                    .key(.{ .number = group_i })
+                    .variant(.compact)
+                    .show(ctx, @src());
             }
         }
     }

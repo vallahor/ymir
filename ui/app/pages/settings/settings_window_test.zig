@@ -2170,6 +2170,8 @@ test "settings subagents: profiles, rename, delete, scopes, route picker, route 
     try s.scroll_to("subagent_profile_rename");
     try s.click("subagent_profile_rename");
     try testing.expect(s.has("subagent_profile_name"));
+    // The field selects the name when it opens; End keeps it and moves the caret behind it.
+    try s.press(.end);
     try s.renderer.write_text(" Custom");
     try s.press(.enter);
     try testing.expect(!s.app.subagent_profiles.renaming);

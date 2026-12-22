@@ -6,6 +6,8 @@ const std = @import("std");
 const titan = @import("titan");
 const wire = @import("ymir_client").wire;
 const controls = @import("settings_controls.zig");
+const Card = titan.components.Card;
+const EmptyState = titan.components.EmptyState;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 const Select = titan.components.Select;
@@ -1382,24 +1384,13 @@ pub fn draw(
         var banner_buf: [256]u8 = undefined;
         const banner_text = format_effective_banner(eff, &banner_buf);
         const active_any = eff.policy_enabled == .on or eff.sandbox == .on;
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(
-            ctx,
-            div()
-                .at(@src())
-                .tag("access_effective_banner")
-                .w(.grow)
-                .px(.md)
-                .py(.sm)
-                .bg(.surface)
-                .border(.thin)
-                .border_color(if (active_any) .accent else .border)
-                .rounded(.round)
-                .child(elements.text(banner_text)
-                .text_role(.small)
-                .text_color(if (active_any) .text else .muted)),
-        );
+        _ = try Card.new().tag("access_effective_banner").variant(.group)
+            .accessible_label("Effective access").begin(ctx, @src());
+        defer Card.end(ctx);
+        _ = try titan.label(ctx, @src(), banner_text, .{
+            .role = .small,
+            .color = if (active_any) .text else .muted,
+        });
     }
 
     // Scope selector: Global / Project / Session
@@ -1596,7 +1587,7 @@ pub fn draw(
         var list_idx: u32 = @backingInt(self.selected_rule_list);
         if ((try Select.new(&list_idx, &list_labels)
             .tag("access_policy_list_kind")
-            .width(controls.capped_px(ctx, 130, 14))
+            .width(controls.control_width(ctx, .short))
             .tab_navigates(true)
             .show(ctx, @src())).changed)
         {
@@ -1729,12 +1720,10 @@ pub fn draw(
             }
         }
         if (!any_policy_grant) {
-            try controls.note(
-                ctx,
-                @src(),
-                "No session or project policy grants.",
-                .{ .tag = "access_policy_grants_empty" },
-            );
+            _ = try EmptyState.new("No session or project policy grants")
+                .variant(.compact)
+                .tag("access_policy_grants_empty")
+                .show(ctx, @src());
         }
     }
 
@@ -1769,19 +1758,16 @@ pub fn draw(
         }
     }
     if (self.policy_log_error_len > 0) {
-        try controls.note(
-            ctx,
-            @src(),
-            self.policy_log_error_buf[0..self.policy_log_error_len],
-            .{ .tag = "access_policy_log_error", .color = .danger },
-        );
+        _ = try EmptyState.failure("Cannot read the policy audit log")
+            .description(self.policy_log_error_buf[0..self.policy_log_error_len])
+            .variant(.compact)
+            .tag("access_policy_log_error")
+            .show(ctx, @src());
     } else if (has_session and self.policy_log_loaded and self.policy_log_len == 0) {
-        try controls.note(
-            ctx,
-            @src(),
-            "No policy audit events recorded for this session.",
-            .{ .tag = "access_policy_log_empty" },
-        );
+        _ = try EmptyState.new("No policy audit events recorded for this session")
+            .variant(.compact)
+            .tag("access_policy_log_empty")
+            .show(ctx, @src());
     } else if (self.policy_log_len > 0) {
         for (self.policy_log_slice(), 0..) |*entry, idx| {
             var title_buf: [POLICY_LOG_TEXT_MAX + 24]u8 = undefined;
@@ -1874,7 +1860,7 @@ pub fn draw(
         var picked = at;
         if ((try Select.new(&picked, &level_labels)
             .tag("access_sandbox_level")
-            .width(controls.capped_px(ctx, 160, 16))
+            .width(controls.control_width(ctx, .medium))
             .tab_navigates(true)
             .show(ctx, @src())).changed and picked != at and edit == null)
         {
@@ -1916,7 +1902,7 @@ pub fn draw(
             (try Select.new(&picked, &opts)
                 .key(.{ .number = 22 })
                 .tag("access_sandbox_net")
-                .width(controls.capped_px(ctx, 160, 16))
+                .width(controls.control_width(ctx, .medium))
                 .tab_navigates(true)
                 .show(ctx, @src())).changed
         else

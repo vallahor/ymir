@@ -4,6 +4,8 @@ const gh = @import("../source_control/github.zig");
 const PullRequests = @import("../source_control/PullRequests.zig");
 const elements = titan.elements;
 const div = elements.div;
+const controls = @import("settings_controls.zig");
+const SettingsRow = titan.components.SettingsRow;
 const Context = titan.Context;
 const Error = titan.context.Error;
 const PLACEHOLDER = "ghp_… or github_pat_…";
@@ -15,16 +17,13 @@ const SCOPES = "A fine-grained token with read access to pull requests, contents
 pub fn draw(state: *PullRequests, ctx: *Context) Error!void {
     state.discover();
     _ = try titan.label(ctx, @src(), NOTE, .{ .color = .muted });
-    _ = try titan.label(ctx, @src(), "Token", .{ .role = .bold });
     const source = state.source orelse .none;
     const status = if (state.source == null) "Loading…" else switch (source) {
         .none => "No token: public repositories only",
         .keychain => "In the Keychain",
         .environment => "From GITHUB_TOKEN / GH_TOKEN",
     };
-    _ = try titan.label(ctx, @src(), status, .{ .color = .muted });
-    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.sm)
-        .items_center());
+    _ = try SettingsRow.new("Token").description(status).begin(ctx, @src());
     const submit = try credential(state, ctx);
     const test_clicked = try titan.Button.draw(ctx, @src(), "Test", .{
         .tag = "github_test",
@@ -34,7 +33,7 @@ pub fn draw(state: *PullRequests, ctx: *Context) Error!void {
         .tag = "github_remove",
         .disabled = state.busy(),
     });
-    row.end(ctx);
+    SettingsRow.end(ctx);
     if (submit or test_clicked or remove) {
         state.test_or_remove(remove);
         ctx.refresh(@src());
@@ -65,8 +64,10 @@ fn credential(state: *PullRequests, ctx: *Context) Error!bool {
     const text = if (count == 0) PLACEHOLDER else mask[0 .. count * "•".len];
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, div().with_id(id).tag("github_token").w(.grow)
-        .h(.{ .fixed = ctx.metrics.line * 1.6 }).items_center().px(.sm).bg(.input).border(.thin)
+    try tree.lower(ctx, div().with_id(id).tag("github_token")
+        .w(.{ .fixed = controls.control_width(ctx, .long) })
+        .h(.{ .fixed = ctx.metrics.control_height(.medium) })
+        .items_center().px(.sm).bg(.input).border(.thin)
         .border_color(if (hit.focused) .border_focus else .border).rounded(.round)
         .overflow_x_hidden().accessible_label("GitHub token")
         .child(elements.text(text).text_color(if (count == 0) .muted else .text)

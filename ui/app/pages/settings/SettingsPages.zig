@@ -6,6 +6,7 @@ const titan = @import("titan");
 const state = @import("../../state/state.zig");
 const controls = @import("settings_controls.zig");
 const PageColumn = titan.components.PageColumn;
+const EmptyState = titan.components.EmptyState;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 const toasts_file = @import("../../layouts/shell/toasts.zig");
@@ -269,7 +270,7 @@ pub fn draw_general(
     var start_idx: u32 = @backingInt(cs.start_at);
     if ((try titan.components.Select.new(&start_idx, &start_labels)
         .tag("set_start_at")
-        .width(controls.px(ctx, 160, 16))
+        .width(ctx.metrics.control_width(.medium))
         .tab_navigates(true)
         .show(ctx, @src())).changed)
     {
@@ -589,7 +590,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
             const res = try titan.components.Select.new(&act_idx, &action_labels)
                 .key(.{ .number = @intCast(i) })
                 .tag(act_tag)
-                .width(controls.capped_px(ctx, 130, 14))
+                .width(controls.control_width(ctx, .short))
                 .tab_navigates(true)
                 .show(ctx, @src());
             if (res.changed and act_idx < action_labels.len) {
@@ -648,8 +649,8 @@ fn trig_field(ctx: *Context, cs: *ClientSettings, i: usize) Error!void {
     const input = try titan.TextField.new(.{ .number = @intCast(i) }).value(&buffer)
         .tag(tag)
         .label("Trigger symbol")
-        .width(.{ .fixed = controls.px(ctx, 56, 4) })
-        .height(.{ .fixed = controls.px(ctx, 28, 1) })
+        .width(.{ .fixed = ctx.metrics.control_width(.number) })
+        .height(.{ .fixed = ctx.metrics.control_height(.medium) })
         .show(ctx, @src());
     cs.trig_field_id[i] = input.id;
     cs.trig_len[i] = buffer.len;
@@ -776,7 +777,10 @@ pub fn draw_projects(
     }
     try SectionHeader.new("Hidden projects").tag("sec_hidden_list").show(ctx, @src());
     if (hidden_projects.items.len == 0) {
-        try controls.note(ctx, @src(), "No hidden projects", .{ .tag = "no_hidden" });
+        _ = try EmptyState.new("No hidden projects")
+            .variant(.compact)
+            .tag("no_hidden")
+            .show(ctx, @src());
         return;
     }
     var unhide: ?usize = null;
@@ -806,12 +810,11 @@ pub fn draw_status_hidden(
 ) Error!void {
     try SectionHeader.new("Hidden status items").tag("sec_hidden_status").show(ctx, @src());
     if (hidden_status.items.len == 0) {
-        try controls.note(
-            ctx,
-            @src(),
-            "None (right-click an item in the status row to hide it)",
-            .{ .tag = "no_hidden_status" },
-        );
+        _ = try EmptyState.new("No hidden status items")
+            .description("Right-click an item in the status row to hide it.")
+            .variant(.compact)
+            .tag("no_hidden_status")
+            .show(ctx, @src());
         return;
     }
     var show: ?usize = null;
@@ -998,7 +1001,10 @@ pub fn draw_auto_skills(
         if (!state.is_pinned(names.items, sk)) names.appendAssumeCapacity(sk);
     }
     if (names.items.len == 0) {
-        try controls.note(ctx, @src(), "No skills here.", .{ .tag = "skills_none_listed" });
+        _ = try EmptyState.new("No skills here")
+            .variant(.compact)
+            .tag("skills_none_listed")
+            .show(ctx, @src());
         return;
     }
     for (names.items, 0..) |name, idx| {

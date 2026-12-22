@@ -18,7 +18,6 @@ const Range = struct {
     interface_font: bool = false,
     description: []const u8 = "",
 };
-const STEPPER_WIDTH = 136;
 
 pub fn draw(
     ctx: *Context,
@@ -103,12 +102,11 @@ fn number_row(
     range: Range,
 ) Error!void {
     const initial = value.*;
-    const scale = ctx.metrics.line / 20;
     const row = try SettingsRow.new(title)
         .key(key)
         .description(range.description)
         .dirty(initial != range.default)
-        .control_width(STEPPER_WIDTH * scale)
+        .control_width(ctx.metrics.control_width(.medium))
         .begin(ctx, source);
     defer SettingsRow.end(ctx);
     if (row.reset) value.* = range.default;
@@ -131,8 +129,9 @@ fn number_row(
     {
         var tree = elements.open(ctx);
         defer tree.close();
-        try tree.lower(ctx, div().at(@src()).w(.{ .fixed = 52 * scale }).justify_center()
-            .items_center().child(elements.text(label).whitespace_nowrap()));
+        try tree.lower(ctx, div().at(@src()).justify_center().items_center()
+            .w(.{ .fixed = ctx.metrics.control_width(.number) })
+            .child(elements.text(label).whitespace_nowrap()));
     }
     const more = if (range.interface_font)
         try titan.IconButton.button(ctx, @src(), .chevron_up, .{

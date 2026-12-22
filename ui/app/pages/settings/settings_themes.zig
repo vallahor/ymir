@@ -223,7 +223,7 @@ fn row(
     var selected: u32 = picked orelse std.math.maxInt(u32);
     const result = try titan.components.Select.new(&selected, labels[0..count])
         .tag(tags[1])
-        .width(controls.px(ctx, 220, 20))
+        .width(ctx.metrics.control_width(.long))
         .placeholder("Theme not available")
         .tab_navigates(true)
         .show(ctx, @src());
