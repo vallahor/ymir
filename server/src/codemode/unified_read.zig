@@ -4677,7 +4677,10 @@ test "unified_read: cut_note names a range that the byte limit cut, not a short 
     defer fx.deinit();
     var content: Io.Writer.Allocating = .init(arena);
     for (1..2001) |i| {
-        try content.writer.print("const line_{d} = \"0123456789abcdefghijklmnopqrstuvwxyz\";\n", .{i});
+        try content.writer.print(
+            "const line_{d} = \"0123456789abcdefghijklmnopqrstuvwxyz\";\n",
+            .{i},
+        );
     }
     try fx.write_ws("big.zig", content.written());
     const c = fx.ctx();
