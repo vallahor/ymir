@@ -225,6 +225,13 @@ pub const Find = struct {
         ctx.refresh(@src());
     }
 
+    /// The lines that the bar takes from the timeline.
+    pub fn bar_rows(ctx: *const Context) u16 {
+        if (ctx.metrics.unit == .cell) return 1;
+        const height = ctx.metrics.control_height(.default) + 2 * ctx.metrics.gap(.sm);
+        return @intFromFloat(@ceil(height / ctx.metrics.line));
+    }
+
     pub fn bar(
         view: *View,
         model: *const timeline.Timeline,
@@ -232,52 +239,48 @@ pub const Find = struct {
         paths: ?*const PathCache,
     ) Error!void {
         const find = &view.find;
-        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .tag("timeline_find").w(.grow).h(.{ .fixed = ctx.metrics.line }).items_center()
-            .gap(.sm).bg(.raised)
-            .child(elements.text("Find").text_color(.muted).whitespace_nowrap()));
-        defer row.end(ctx);
+        const rows: f32 = @floatFromInt(bar_rows(ctx));
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .h(.{ .fixed = rows * ctx.metrics.line }).items_center());
+        defer box.end(ctx);
         var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-        const edited = try titan.TextField.new(.none).value(&buffer)
-            .tag("find_query")
-            .placeholder("Find in conversation")
-            .placeholder_focused(true)
-            .embedded(true)
-            .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
-            .height(.grow)
-            .focus(true)
-            .show(ctx, @src());
-        find.len = buffer.len;
-        if (edited.changed) find.index.revision = null;
-        const changed = find.index.sync(model, buffer.text(), paths);
-        if (edited.changed) find.index.current = first_match(view, model);
-        const empty = find.index.count == 0;
-        if (try titan.Button.wide(ctx, @src(), "↑", .{
-            .tag = "find_previous",
-            .disabled = empty,
-        })) {
-            find.distance -= 1;
-        }
-        if (try titan.Button.wide(ctx, @src(), "↓", .{ .tag = "find_next", .disabled = empty })) {
-            find.distance += 1;
-        }
-        find.go = find.go or edited.changed or changed or find.distance != 0;
+        // Take the keys and the new rows first, so that the count is the one of this frame.
+        const synced = find.index.sync(model, buffer.text(), paths);
+        find.go = find.go or synced or find.distance != 0;
         find.index.step(find.distance);
         find.distance = 0;
-        var bytes: [32]u8 = undefined; // Two u32 counts and their separators.
-        const count = std.mem.print(&bytes, "{d}/{d}{s}", .{
-            @backingInt(find.index.current) + 1,
-            find.index.count,
-            if (find.index.capped) "+" else "",
-        }) catch unreachable;
-        const label = if (find.len == 0) "" else if (empty) "No results" else count;
-        {
-            var tree = elements.open(ctx);
-            defer tree.close();
-            try tree.lower(ctx, elements.text(label).at(@src()).tag("find_count")
-                .whitespace_nowrap());
+        const total = find.index.count;
+        const shown = try titan.components.FindBar.show(ctx, @src(), &buffer, .{
+            .tag = "timeline_find",
+            .input_tag = "find_query",
+            .count_tag = "find_count",
+            .previous_tag = "find_previous",
+            .next_tag = "find_next",
+            .close_tag = "find_close",
+            .label = "Find in conversation",
+            .matches = .{
+                .at = @min(@backingInt(find.index.current) + 1, total),
+                .total = total,
+                .capped = find.index.capped,
+            },
+            .focus = true,
+        });
+        find.len = buffer.len;
+        if (shown.changed) {
+            find.index.revision = null;
+            _ = find.index.sync(model, buffer.text(), paths);
+            find.index.current = first_match(view, model);
         }
-        if (try titan.Button.wide(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
+        switch (shown.action) {
+            .none => {},
+            .previous => find.index.step(-1),
+            .next => find.index.step(1),
+            .close => find.closing = true,
+        }
+        if (shown.changed or shown.action != .none) {
+            find.go = true;
+            ctx.refresh(@src());
+        }
     }
 
     /// A new query starts near the current reading position, not at the start of history.

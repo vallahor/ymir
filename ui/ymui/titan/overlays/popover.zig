@@ -51,7 +51,7 @@ pub const Result = struct {
             ctx.close();
         }
         if (!result.hover) {
-            finalize_focus(ctx, card_id, result.opened, result.stops_start);
+            finalize_focus(ctx, state, card_id, result.stops_start);
         }
         result.tree.end(ctx);
         const cause = detect_dismiss(
@@ -102,6 +102,8 @@ const State = struct {
     scroll_y: f32 = 0,
     scroll_rem: f32 = 0,
     vbar_grab: f32 = 0,
+    /// The Tab stop of the popover that had the focus in the last frame.
+    inner_focus: Id = .none,
 };
 pub fn new() Popover {
     return .{};
@@ -264,7 +266,7 @@ fn lower(
             ctx.close();
         }
         if (!res.hover) {
-            finalize_focus(ctx, card_id, res.opened, res.stops_start);
+            finalize_focus(ctx, state, card_id, res.stops_start);
         }
         res.tree.end(ctx);
         const cause = detect_dismiss(
@@ -557,12 +559,26 @@ fn open_popover_body(
 }
 
 /// Keeps the card stop only when no child stop exists; moves focus to the first child on open.
-fn finalize_focus(ctx: *Context, card_id: Id, opened: bool, stops_start: u32) void {
-    if (ctx.tabs.stops.items.len <= stops_start + 1) return;
-    assert(ctx.tabs.stops.items[stops_start].id == card_id);
-    _ = ctx.tabs.stops.orderedRemove(stops_start);
-    if (opened and ctx.focus == card_id) {
-        ctx.focus = ctx.tabs.stops.items[stops_start].id;
+/// Focus on the card itself moves to its first child stop, also when the children come later.
+/// Focus on a child that is gone (the last item, a Retry button) returns to the card.
+fn finalize_focus(ctx: *Context, state: *State, card_id: Id, stops_start: u32) void {
+    // A press on the card that no element in it took: the focus stays where it is.
+    const before = ctx.focus;
+    if (ctx.target_of(card_id)) |target| {
+        if (ctx.take_focus(target)) ctx.focus = before;
+    }
+    if (ctx.focus != .none and ctx.focus == state.inner_focus and !ctx.ids.contains(ctx.focus)) {
+        ctx.focus = card_id;
+        ctx.refresh(@src());
+    }
+    if (ctx.tabs.stops.items.len > stops_start + 1) {
+        assert(ctx.tabs.stops.items[stops_start].id == card_id);
+        _ = ctx.tabs.stops.orderedRemove(stops_start);
+        if (ctx.focus == card_id) ctx.focus = ctx.tabs.stops.items[stops_start].id;
+    }
+    state.inner_focus = .none;
+    for (ctx.tabs.stops.items[stops_start..]) |stop| {
+        if (stop.id == ctx.focus) state.inner_focus = stop.id;
     }
 }
 

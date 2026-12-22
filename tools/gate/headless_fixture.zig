@@ -97,7 +97,8 @@ const USES = [_]Uses{
         "uxa_shell_menus",          "uxa_shell_palette",       "uxa_shell_end_title",
         "uxa_shell_switcher_focus", "uxa_shell_switcher_jump", "uxa_shell_switcher_columns",
         "uxa_shell_switcher_clip",  "uxa_lint_sidebar",        "uxa_lint_sidebar_menu",
-        "uxa_lint_palette",         "uxa_lint_switcher",
+        "uxa_lint_palette",         "uxa_lint_switcher",       "uxa_goal_find_session",
+        "uxa_goal_rename_escape",
     } },
     .{ .builder = .btw, .scripts = &.{
         "btw", "oracle", "tabs_follow", "queue_images_btw", "queue_images_sessions",
@@ -166,7 +167,7 @@ const USES = [_]Uses{
     .{ .builder = .subagent_plan_suite, .scripts = &.{
         "subagent_plan_task_page", "subagent_own_plan_button", "subagent_detail",
         "subagent_missing_cards",  "uxa_work_plan",            "uxa_work_plan_twice",
-        "uxa_lint_plan",
+        "uxa_lint_plan",           "uxa_goal_plan_end",
     } },
     .{ .builder = .subagent_workflow_activity, .scripts = &.{"subagent_workflow_activity"} },
     .{ .builder = .workflow_opening_block, .scripts = &.{"workflow_opening_block"} },

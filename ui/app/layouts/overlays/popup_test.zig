@@ -511,6 +511,29 @@ test "app slash menu: the word after / filters; Up and Down wrap; a new word put
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
+test "app slash menu: Tab completes with the list open and does not go to the prompt footer" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.composer.image_io = testing.io;
+    try app.palette.fill(gpa, .{ .commands = &.{.{ .name = "review" }} }, .{}, &.{});
+    try screen.t.type_char('/');
+    try screen.t.write_text("rev");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    const before = screen.ctx.focus;
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/review ", app.composer.text());
+    try testing.expect(!app.menu.active);
+    try testing.expectEqual(before, screen.ctx.focus);
+    // With the list closed the next Tab goes to the first control of the footer.
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqual(screen.ctx.find_tag("attach").?, screen.ctx.focus);
+}
+
 test "app slash menu: Tab and Enter complete the command without sending it" {
     var screen: Screen = .{};
     try screen.init(cells);
@@ -1968,15 +1991,15 @@ test "status More: a loaded skill has a Remove button when the server serves ski
     const ctx = screen.ctx;
     const row = ctx.box_of(ctx.find_tag("skill_selected").?).?;
     const button = ctx.box_of(ctx.find_tag("skill_remove").?).?;
-    // A 20 px outlined button, 8 px before the row's right end and centered in it.
-    try testing.expectEqual(20, button.height);
+    // A compact outlined button, 8 px before the row's right end and centered in it.
+    try testing.expectEqual(ctx.metrics.control_height(.compact), button.height);
     try testing.expectEqual(row.x + row.width - 8, button.x + button.width);
-    try testing.expectEqual(row.y + 4, button.y);
+    try testing.expectEqual(row.y + (row.height - button.height) / 2, button.y);
     const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);
     var outlined = false;
     for (frame.commands) |cmd| {
         if (cmd.kind != .border or !std.meta.eql(cmd.box, button)) continue;
-        try testing.expectEqual(ctx.metrics.radius(.inner), cmd.kind.border.radius);
+        try testing.expectEqual(ctx.metrics.radius(.round), cmd.kind.border.radius);
         outlined = true;
     }
     try testing.expect(outlined);
@@ -2100,7 +2123,15 @@ test "status More: bare Tab cycles through panes without stopping on the ellipsi
     try more_screen(&screen, pixels, &MORE_COMMANDS);
     defer screen.deinit();
     try testing.expect(screen.ctx.find_tag("status_more") != null);
-    for ([_]app_file.Pane{ .sidebar, .timeline, .composer }) |pane| {
+    // The controls of the prompt footer come first (CHAT-05).
+    for (0..8) |_| {
+        try screen.t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+        if (screen.app.focus != .composer) break;
+    } else return error.FooterKeepsTab;
+    try testing.expectEqual(app_file.Pane.sidebar, screen.app.focus);
+    for ([_]app_file.Pane{ .timeline, .composer }) |pane| {
         try screen.t.press_key(.tab, .{});
         try screen.settle();
         try testing.expectEqual(pane, screen.app.focus);
@@ -3443,10 +3474,10 @@ test "profiler: a profile draws lanes, zooms at the pointer, picks a zone and so
     try screen.t.click_tag(ctx, "profiler_sort_name");
     try screen.settle();
     try testing.expectEqual(.name, view.sorts.get(.tools).?.column);
-    try screen.t.click_tag(ctx, "profiler_tab_runs");
+    try screen.t.click_tag(ctx, "profiler_tab.1");
     try screen.settle();
     try testing.expect(ctx.find_tag("profiler_runs_body") != null);
-    try screen.t.click_tag(ctx, "profiler_tab_audit");
+    try screen.t.click_tag(ctx, "profiler_tab.2");
     try screen.settle();
     try testing.expect(ctx.find_tag("profiler_audit_body") != null);
 

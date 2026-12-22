@@ -155,7 +155,7 @@ fn in_catalog(self: *const FontSettings, name: []const u8, require_mono: bool) b
 pub fn draw_field(self: *FontSettings, ctx: *Context, which: Family) Error!void {
     const current = self.family(which);
     const dirty = current.len > 0;
-    const width = controls.px(ctx, 200, 20);
+    const width = ctx.metrics.control_width(.long);
     const row = try SettingsRow.new(which.row_title())
         .key(.{ .number = @backingInt(which) })
         .description("Any font installed on this Mac")

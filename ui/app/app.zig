@@ -2653,7 +2653,7 @@ pub const App = struct {
             .border(.thin).overlay_border().rounded(.inner).p(.xs).gap(.sm).items_center());
         defer strip.end(ctx);
         const dot_box = try strip.begin(ctx, div().at(@src()).flex_col().pl(.sm));
-        try frame_layout.dot(ctx, @src(), 7 * ctx.metrics.line / 20, .danger);
+        try kit.StatusDot.show(ctx, @src(), .danger, "Exited", .{});
         dot_box.end(ctx);
         const text_slot = try strip.lower_id(ctx, div().at(@src()).flex_col().w(.grow)
             .overflow_x_hidden()
@@ -7037,11 +7037,12 @@ pub const App = struct {
             app.mention.start
         else
             null;
+        const renaming = app.side.rename.take_drawn();
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
-            .focused = app.focus == .composer and !app.dialog_open() and
+            .focused = app.focus == .composer and !app.dialog_open() and !renaming and
                 !app.view.find.shown and !app.diff.body.comment_open and
                 !app.files.body.comment_open and
                 (popup == .none or (above and popup != .palette) or

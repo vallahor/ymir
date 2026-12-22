@@ -1,0 +1,18 @@
+# Goal: edit a title at the caret, then Escape: the old title stays and the prompt has the focus.
+size 1400 900
+wait "Send a prompt to start"
+rclick "alpha two"
+click "=Rename"
+key home
+type "x"
+settle
+expect "=xalpha two"
+key escape
+settle
+expect "=alpha two"
+expect-not "xalpha two"
+agent-expect-not set_session_name
+type "after"
+settle
+expect "=after"
+quit

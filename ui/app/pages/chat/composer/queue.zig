@@ -1191,7 +1191,7 @@ pub const Queue = struct {
         // reference: a0301b53d:src/gui/app_queue.odin:411-436 (24*S row, 2*S gap, Send now with
         // Arrow_Up, Pencil, X).
         const row = try row_tree.begin_free(ctx, div().with_id(row_id).h(.{ .fixed = 24 * scale })
-            .w(.grow).gap(.xs).items_center().bg(.surface).overflow_x_hidden());
+            .w(.grow).gap(.sm).items_center().bg(.surface).overflow_x_hidden());
         try titan.spacer(ctx, @src(), .none);
         const steer = q.modes[i] == .steer;
         const edited = key != .none and key == editing;

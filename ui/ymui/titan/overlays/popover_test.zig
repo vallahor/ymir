@@ -211,3 +211,47 @@ test "ymui popover: scrollable option draws vbar, scrolls, and chains" {
     _ = try ui.settle(ctx, &screen);
     try equal(@as(u32, 1), screen.outer_wheel_hits);
 }
+
+test "ymui popover: a press on the card padding keeps the focus on the stop that had it" {
+    const Stops = struct {
+        open: bool = true,
+
+        pub fn run(s: *@This(), ctx: *context.Context) context.Error!void {
+            const anchor = try element.box_begin(ctx, @src(), .{
+                .tag = "anchor",
+                .width = .{ .fixed = 60 },
+                .height = .{ .fixed = ctx.metrics.line },
+            });
+            element.box_end(ctx);
+            var result = try popover.Popover.new().tag("card").width(140).height(100)
+                .begin(ctx, @src(), anchor, &s.open);
+            if (result.card == null) return;
+            defer result.end(ctx);
+            for ([_][]const u8{ "first", "second" }, 0..) |tag, index| {
+                const id = try element.box_begin(ctx, @src(), .{
+                    .key = .{ .number = index },
+                    .tag = tag,
+                    .width = .{ .fixed = 20 },
+                    .height = .{ .fixed = 20 },
+                });
+                element.box_end(ctx);
+                _ = try ctx.tab_stop(id, .stop, 0);
+            }
+        }
+    };
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var ui: Testing = .init(gpa, pixels);
+    defer ui.deinit();
+    var screen: Stops = .{};
+    _ = try ui.settle(ctx, &screen);
+    try equal(ctx.find_tag("first").?, ctx.focus);
+    try ui.press_key(.tab, .{});
+    _ = try ui.settle(ctx, &screen);
+    try equal(ctx.find_tag("second").?, ctx.focus);
+    const card = try box(ctx, "card");
+    try ui.click(.{ .x = card.x + card.width - 10, .y = card.y + card.height - 10 });
+    _ = try ui.settle(ctx, &screen);
+    try expect(screen.open);
+    try equal(ctx.find_tag("second").?, ctx.focus);
+}

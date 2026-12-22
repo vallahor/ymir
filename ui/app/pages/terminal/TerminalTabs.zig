@@ -84,29 +84,17 @@ pub const Find = struct {
         ctx.refresh(@src());
     }
 
-    fn keys(find: *Find, ctx: *titan.Context) i2 {
+    /// Up and Down while the field has the focus; the find bar of the kit reads the other keys.
+    fn keys(find: *const Find, ctx: *titan.Context) i2 {
         if (find.field == .none or ctx.focus != find.field) return 0;
         var direction: i2 = 0;
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;
+            if (!key.mods.is_none()) continue;
             switch (key.code) {
-                .escape => if (key.mods.is_none()) {
-                    find.shown = false;
-                } else continue,
-                .enter => if (key.action != .press) {
-                    continue;
-                } else if (key.mods.is_none()) {
-                    direction = 1;
-                } else if (key.mods.eql(.{ .shift = true })) {
-                    direction = -1;
-                } else continue,
-                .down => if (key.mods.is_none()) {
-                    direction = 1;
-                } else continue,
-                .up => if (key.mods.is_none()) {
-                    direction = -1;
-                } else continue,
+                .down => direction = 1,
+                .up => direction = -1,
                 else => continue,
             }
             ctx.handle(event, @src());
@@ -123,78 +111,45 @@ pub const Find = struct {
     ) titan.context.Error!bool {
         if (!find.shown) return false;
         var direction = find.keys(ctx);
-        if (!find.shown) {
-            find.close(ctx, view);
-            return false;
-        }
-        const pixels = ctx.metrics.unit == .pixel;
-        const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .tag("terminal_find")
-            .w(.grow)
-            .items_center()
-            .gap(.xs)
-            .p(if (pixels) .xs else .none)
-            .bg(if (pixels) .surface else .raised)
-            .border(if (pixels) .thin else .none)
-            .border_color(.border_focus)
-            .rounded(.card));
-        defer bar.end(ctx);
-        const icon: titan.command.Icon = .oct_search;
-        _ = try titan.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
-        var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-        const edited = try titan.TextField.new(.none).value(&buffer)
-            .tag("terminal_find_query")
-            .placeholder("Find in terminal")
-            .placeholder_focused(true)
-            .embedded(true)
-            .height(.grow)
-            .focus(if (find.focus) true else null)
-            .show(ctx, @src());
-        find.focus = false;
-        find.field = edited.id;
-        find.len = buffer.len;
-        if (edited.changed) find.current = 0;
         find.sync(text);
-        var bytes: [32]u8 = undefined;
-        const count_text = std.mem.print(&bytes, "{d}/{d}{s}", .{
-            find.current + 1,
-            find.count,
-            if (find.count >= search.HITS_MAX) "+" else "",
-        }) catch unreachable;
-        const label = if (find.len == 0) "" else if (find.count == 0) "No results" else count_text;
-        if (label.len > 0) _ = try titan.label(ctx, @src(), label, .{
-            .tag = "terminal_find_count",
-            .role = .small,
-            .color = if (find.count == 0) .danger else .muted,
-            .wrap = .none,
+        const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("terminal_find").w(.grow));
+        defer bar.end(ctx);
+        var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+        const result = try titan.components.FindBar.show(ctx, @src(), &buffer, .{
+            .input_tag = "terminal_find_query",
+            .count_tag = "terminal_find_count",
+            .previous_tag = "terminal_find_up",
+            .next_tag = "terminal_find_dn",
+            .close_tag = "terminal_find_x",
+            .label = "Find in terminal",
+            .matches = .{
+                .at = if (find.count > 0) find.current + 1 else 0,
+                .total = find.count,
+                .capped = find.count >= search.HITS_MAX,
+            },
+            .focus = if (find.focus) true else null,
         });
-        const Button = struct { icon: titan.command.Icon, tag: []const u8, tip: []const u8 };
-        const buttons = [_]Button{
-            .{ .icon = .chevron_up, .tag = "terminal_find_up", .tip = "Previous match (⇧↩)" },
-            .{ .icon = .chevron_down, .tag = "terminal_find_dn", .tip = "Next match (↩)" },
-            .{ .icon = .close, .tag = "terminal_find_x", .tip = "Close (Esc)" },
-        };
-        var closed = false;
-        for (buttons, 0..) |button, i| {
-            const clicked = try titan.IconButton.button(ctx, @src(), button.icon, .{
-                .key = .{ .number = i },
-                .tag = button.tag,
-                .tooltip_text = button.tip,
-            });
-            if (!clicked) continue;
-            switch (i) {
-                0 => direction = -1,
-                1 => direction = 1,
-                else => closed = true,
-            }
+        find.focus = false;
+        find.field = result.input.id;
+        find.len = buffer.len;
+        if (result.changed) {
+            find.current = 0;
+            find.sync(text);
+            // The count of the new query shows in the next frame.
+            ctx.refresh(@src());
         }
-        if (closed) {
-            find.close(ctx, view);
-            return false;
+        switch (result.action) {
+            .none => {},
+            .previous => direction = -1,
+            .next => direction = 1,
+            .close => {
+                find.close(ctx, view);
+                return false;
+            },
         }
-        if (edited.changed) ctx.refresh(@src());
         if (direction != 0) find.step(ctx, direction);
-        return edited.changed or direction != 0;
+        return result.changed or direction != 0;
     }
 };
 

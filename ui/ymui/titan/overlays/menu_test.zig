@@ -355,7 +355,11 @@ test "kit menu: list inset separates first, last and nested row fills and hit ta
         try equal(gap, (first.fill.x - first.card.x) * density);
         try equal(gap, (first.fill.y - first.card.y) * density);
         try equal(gap, (right(first.card) - right(first.fill)) * density);
-        try probe.click_point(first.fill.center().x, first.fill.y - pixel);
+        // The hit area takes one point of the inset and no more (LINT-01).
+        const first_id = probe.ctx.find_tag("copy") orelse return error.MissingRow;
+        const first_hit = probe.ctx.hit_area_of(first_id) orelse return error.MissingHitBox;
+        try equal(first.fill.y - 1, first_hit.y);
+        try probe.click_point(first.fill.center().x, first_hit.y - pixel);
         try equal(null, probe.screen.picked);
         try probe.click_point(first.fill.center().x, first.fill.y);
         try equal(@as(?u32, 0), probe.screen.picked);
@@ -366,7 +370,10 @@ test "kit menu: list inset separates first, last and nested row fills and hit ta
         try equal(gap, (last.fill.x - last.card.x) * density);
         try equal(gap, (right(last.card) - right(last.fill)) * density);
         try equal(gap, (bottom(last.card) - bottom(last.fill)) * density);
-        try probe.click_point(last.fill.center().x, bottom(last.fill));
+        const last_id = probe.ctx.find_tag("more") orelse return error.MissingRow;
+        const last_hit = probe.ctx.hit_area_of(last_id) orelse return error.MissingHitBox;
+        try equal(bottom(last.fill) + 1, bottom(last_hit));
+        try probe.click_point(last.fill.center().x, bottom(last_hit));
         try equal(null, probe.ctx.find_tag("paste"));
         try probe.click_point(last.fill.center().x, bottom(last.fill) - pixel);
 

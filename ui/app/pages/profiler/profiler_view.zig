@@ -19,8 +19,8 @@ const ColorToken = titan.command.ColorToken;
 const elements = titan.elements;
 const element = titan.element;
 const div = elements.div;
-const DialogHeader = titan.components.DialogHeader;
-const Picker = titan.components.Picker;
+const components = titan.components;
+const DialogHeader = components.DialogHeader;
 const Model = model_file.Model;
 const Pick = model_file.Pick;
 const Scale = model_file.Scale;
@@ -40,35 +40,22 @@ const LIVE_MS = 5_000;
 const REPLY_MS_MAX = 30_000;
 const DEPTH_SHOWN_MAX = 8;
 const DETAIL_BYTES_MAX = 1024;
-/// The bytes of a name that a table cell can show.
-const NAME_BYTES_MAX = 256;
+/// Below these widths the totals take two rows, and the zone details go below the table.
+/// Logical pixels, and cells.
+const TILES_WIDTH = 760;
+const TILES_CELLS = 90;
+const SIDE_WIDTH = 1040;
+const SIDE_CELLS = 110;
+/// The height of the title, the toolbar, the totals, the tabs and the gaps around the parts.
+const FRAME_HEIGHT = 216;
+const FRAME_LINES = 14;
 const FAILED_BYTES_MAX = 160;
 const WHEEL_ZOOM = 1.25;
 const BUTTON_ZOOM = 0.5;
 /// A press that moves less than this is a click.
 const DRAG_MIN = 3;
 
-pub const Tab = enum {
-    tools,
-    runs,
-    audit,
-
-    fn label(tab: Tab) []const u8 {
-        return switch (tab) {
-            .tools => "Tools",
-            .runs => "Runs",
-            .audit => "Audit",
-        };
-    }
-
-    fn tag(tab: Tab) []const u8 {
-        return switch (tab) {
-            .tools => "profiler_tab_tools",
-            .runs => "profiler_tab_runs",
-            .audit => "profiler_tab_audit",
-        };
-    }
-};
+pub const Tab = enum { tools, runs, audit };
 
 const Drag = union(enum) {
     none,
@@ -81,7 +68,6 @@ const Drag = union(enum) {
 /// The sizes of the parts, in layout units.
 const Sizes = struct {
     unit: f32,
-    tile: f32,
     strip: f32,
     ruler: f32,
     names: f32,
@@ -102,7 +88,6 @@ const Sizes = struct {
     fn of(metrics: *const titan.metrics.Metrics) Sizes {
         if (metrics.unit != .pixel) return .{
             .unit = 1,
-            .tile = 2,
             .strip = 3,
             .ruler = 1,
             .names = 28,
@@ -122,7 +107,6 @@ const Sizes = struct {
         const s = metrics.line / 20;
         return .{
             .unit = s,
-            .tile = 46 * s,
             .strip = 54 * s,
             .ruler = 18 * s,
             .names = 210 * s,
@@ -135,7 +119,7 @@ const Sizes = struct {
             .plot = 84 * s,
             .bottom = 230 * s,
             .info = 420 * s,
-            .row = 22 * s,
+            .row = metrics.control_height(.default),
             .narrow = 6 * s,
             .tick = 80 * s,
         };
@@ -482,7 +466,9 @@ pub const ProfilerView = struct {
                 ctx.refresh(@src());
             }
         }
-        const sizes: Sizes = .of(&ctx.metrics);
+        var sizes: Sizes = .of(&ctx.metrics);
+        // The lanes keep most of a narrow window; the names shrink with an ellipsis.
+        sizes.names = @min(sizes.names, @floor(size.width * 0.3));
         const inner: element.Sizing = .{
             .fixed = @max(1, size.width - 2 * ctx.metrics.gap(.compact_height)),
         };
@@ -499,20 +485,38 @@ pub const ProfilerView = struct {
         try view.draw_toolbar(ctx, live);
         if (view.model.empty()) return view.draw_empty(ctx);
 
-        try view.draw_tiles(ctx, sizes);
+        // A window with too little height scrolls the parts; none of them gets lost.
+        const parts = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_parts").w(.grow).h(.grow).min_h(0).gap(.sm).overflow_y_scroll());
+        defer parts.end(ctx);
+        const narrow = size.width < ctx.metrics.px(SIDE_WIDTH, SIDE_CELLS);
+        try view.draw_tiles(ctx, size.width);
         try view.draw_strip(ctx, sizes);
         try view.draw_timeline(ctx, sizes);
         try view.draw_plot(ctx, sizes);
         try view.draw_tabs(ctx);
-        const bottom = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-            .w(.grow).h(.{ .fixed = @min(sizes.bottom, size.height * 0.28) }).gap(.md));
+        // A low window shortens the table first, down to its head and three rows.
+        const above = ctx.metrics.px(FRAME_HEIGHT, FRAME_LINES) + sizes.strip + sizes.ruler +
+            2 * sizes.lane + sizes.plot;
+        const share = @min(sizes.bottom, size.height * 0.28, size.height - above);
+        const high = @max(4 * sizes.row, share);
+        const bottom = try elements.open(ctx).begin_and_close(ctx, if (narrow)
+            div().at(@src()).flex_col().w(.grow).gap(.sm)
+        else
+            div().at(@src()).flex_row().w(.grow).h(.{ .fixed = high }).gap(.md));
         defer bottom.end(ctx);
-        switch (view.tab) {
-            .tools => try view.draw_table(ctx, sizes, .tools),
-            .runs => try view.draw_table(ctx, sizes, .runs),
-            .audit => return view.draw_audit(ctx, sizes),
+        {
+            const table = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+                .w(.grow).h(.{ .fixed = high }).min_w(0));
+            defer table.end(ctx);
+            switch (view.tab) {
+                .tools => try view.draw_table(ctx, sizes, .tools),
+                .runs => try view.draw_table(ctx, sizes, .runs),
+                .audit => try view.draw_audit(ctx, sizes, size.width),
+            }
         }
-        try view.draw_info(ctx, sizes);
+        if (view.tab == .audit) return;
+        try view.draw_info(ctx, if (narrow) .grow else .{ .fixed = sizes.info });
     }
 
     fn draw_toolbar(view: *ProfilerView, ctx: *Context, live: *bool) Error!void {
@@ -524,13 +528,11 @@ pub const ProfilerView = struct {
         view.write_state(&w) catch {
             // A long error text is cut at the buffer.
         };
-        _ = try titan.label(ctx, @src(), w.buffered(), .{
+        try components.CutLabel.show(ctx, @src(), w.buffered(), .{
             .tag = "profiler_state",
             .role = .small,
             .color = if (view.failed_len > 0) .danger_text else .muted,
-            .wrap = .none,
         });
-        try titan.spacer(ctx, @src(), .none);
         if (try titan.Toggle.draw(ctx, @src(), "Live", live, .{ .tag = "profiler_live" })) {
             if (live.*) view.refresh();
             ctx.refresh(@src());
@@ -599,84 +601,65 @@ pub const ProfilerView = struct {
     }
 
     fn draw_empty(view: *ProfilerView, ctx: *Context) Error!void {
-        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_empty").w(.grow).p(.md).gap(.xs).bg(.input).rounded(.card));
-        defer box.end(ctx);
         const read_failed = view.failed_len > 0;
-        const reading = view.loading and !read_failed;
-        _ = try titan.label(
-            ctx,
-            @src(),
-            if (reading)
-                "Reading the session…"
-            else if (read_failed)
-                "The profile is not available"
-            else
-                "No model calls to show",
-            .{ .role = .bold, .color = .strong },
-        );
-        if (!reading) _ = try titan.label(
-            ctx,
-            @src(),
-            if (read_failed)
-                "Press Refresh to read it again."
-            else
-                "Send a prompt, then press Refresh.",
-            .{ .role = .small, .color = .muted },
-        );
+        if (view.loading and !read_failed) {
+            return components.LoadingRow.show(ctx, @src(), "Reading the session…", .{
+                .tag = "profiler_empty",
+            });
+        }
+        const state = if (read_failed)
+            components.EmptyState.failure("The profile is not available")
+                .description("Press Retry to read it again.").action("Retry")
+        else
+            components.EmptyState.new("No model calls to show")
+                .description("Send a prompt, then press Refresh.").action("Refresh");
+        if (try state.tag("profiler_empty").show(ctx, @src())) {
+            view.refresh();
+            ctx.refresh(@src());
+        }
     }
 
-    fn draw_tiles(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
-        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-            .tag("profiler_kpis").w(.grow).gap(.md));
-        defer row.end(ctx);
+    fn draw_tiles(view: *ProfilerView, ctx: *Context, width: f32) Error!void {
+        const all = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("profiler_kpis").w(.grow).gap(.sm));
+        defer all.end(ctx);
+        const names = [_][]const u8{
+            "Cost", "Tokens", "Cache hit", "Max context", "Folds", "Turns",
+        };
+        const narrow = width < ctx.metrics.px(TILES_WIDTH, TILES_CELLS);
+        const in_row: usize = if (narrow) 3 else names.len;
         const t = view.model.total;
         var runs: u32 = 0;
         for (view.model.totals) |lane| {
             if (lane.turns > 0) runs += 1;
         }
-        const names = .{ "Cost", "Tokens", "Cache hit", "Max context", "Folds", "Turns" };
-        inline for (names, 0..) |name, i| {
-            var value_buffer: [32]u8 = undefined;
-            var sub_buffer: [96]u8 = undefined;
-            var value: Writer = .fixed(&value_buffer);
-            var sub: Writer = .fixed(&sub_buffer);
-            var color: ColorToken = .strong;
-            write_tile(&value, &sub, i, t, &view.model, runs) catch {
-                // The buffers hold the longest numbers; a cut text is still true.
-            };
-            if (i == 2) color = if (t.hit()) |hit| hit_color(hit) else .muted;
-            const tile = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(i)
-                .flex_col().w(.grow).h(.{ .fixed = sizes.tile }).px(.md)
-                .bg(.input).border_1().border_color(.border).rounded(.card)
-                .justify_center().overflow_hidden());
-            defer tile.end(ctx);
-            const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-                .w(.grow).items_center());
-            _ = try titan.label(ctx, @src(), name, .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            try titan.spacer(ctx, @src(), .none);
-            _ = try titan.label(ctx, @src(), value.buffered(), .{
-                .role = .bold,
-                .color = color,
-                .wrap = .none,
-            });
-            head.end(ctx);
-            _ = try titan.label(ctx, @src(), sub.buffered(), .{
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
+        var first: usize = 0;
+        while (first < names.len) : (first += in_row) {
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(first)
+                .flex_row().w(.grow).gap(.sm));
+            defer row.end(ctx);
+            for (names[first..][0..in_row], first..) |name, i| {
+                var value_buffer: [32]u8 = undefined;
+                var sub_buffer: [96]u8 = undefined;
+                var value: Writer = .fixed(&value_buffer);
+                var sub: Writer = .fixed(&sub_buffer);
+                write_tile(&value, &sub, i, t, &view.model, runs) catch {
+                    // The buffers hold the longest numbers; a cut text is still true.
+                };
+                const hit = if (i == 2) t.hit() else null;
+                try components.StatTile.show(ctx, @src(), name, value.buffered(), .{
+                    .key = .{ .number = i },
+                    .detail = sub.buffered(),
+                    .tone = if (hit) |share| hit_tone(share) else .neutral,
+                });
+            }
         }
     }
 
     fn write_tile(
         value: *Writer,
         sub: *Writer,
-        comptime index: usize,
+        index: usize,
         t: model_file.Totals,
         model: *const Model,
         runs: u32,
@@ -719,7 +702,7 @@ pub const ProfilerView = struct {
                 try sub.print("{d} runs · ", .{runs});
                 try model_file.write_duration(sub, t.busy_ms);
             },
-            else => comptime unreachable,
+            else => unreachable,
         }
     }
 
@@ -787,7 +770,8 @@ pub const ProfilerView = struct {
             },
             .none, .pan => {},
         }
-        if (view.drag == .none and ctx.pointer_in(area)) {
+        const strip_target = ctx.target_of(canvas.id) orelse return;
+        if (view.drag == .none and ctx.hovered(strip_target)) {
             const at = ctx.pointer_tracked(area);
             const turn = view.turn_at(area, at.x) orelse return;
             try view.draw_tip(ctx, at, .{ .zone = .{
@@ -839,7 +823,8 @@ pub const ProfilerView = struct {
             nav.end(ctx);
             view.nav = nav_id;
             const area = ctx.box_of(nav_id) orelse return;
-            if (view.drag != .none or !ctx.pointer_in(area)) return;
+            const target = ctx.target_of(nav_id) orelse return;
+            if (view.drag != .none or !ctx.hovered(target)) return;
             const at = ctx.pointer_tracked(area);
             try view.draw_tip(ctx, at, view.zone_at(ctx, at));
         }
@@ -1032,10 +1017,13 @@ pub const ProfilerView = struct {
             if (arrow) |on| {
                 const box = try elements.open(ctx).begin_and_close(
                     ctx,
-                    div().with_id(arrow_id).hit(on),
+                    div().with_id(arrow_id).hit(on).semantic(.button)
+                        .accessible_label(if (view.folded[index]) "Show runs" else "Hide runs"),
                 );
                 defer box.end(ctx);
-                _ = try titan.label(ctx, @src(), if (view.folded[index]) "▸" else "▾", .{
+                const icon = components.Chevron.icon_of(!view.folded[index]);
+                _ = try titan.label(ctx, @src(), icon.glyph(), .{
+                    .icon = icon,
                     .role = .small,
                     .color = .muted,
                 });
@@ -1187,19 +1175,12 @@ pub const ProfilerView = struct {
     }
 
     fn draw_tabs(view: *ProfilerView, ctx: *Context) Error!void {
-        const tabs = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-            .tag("profiler_tabs").w(.grow).items_center().gap(.xs));
-        defer tabs.end(ctx);
-        for (std.enums.values(Tab)) |tab| {
-            if (!try titan.Button.wide(ctx, @src(), tab.label(), .{
-                .key = .{ .number = @backingInt(tab) },
-                .tag = tab.tag(),
-                .variant = if (view.tab == tab) .secondary else .subtle,
-                .on = view.tab == tab,
-            })) continue;
-            view.tab = tab;
-            ctx.refresh(@src());
-        }
+        var selected: u32 = @backingInt(view.tab);
+        const result = try components.Tabs.new(&selected, &.{ "Tools", "Runs", "Audit" })
+            .tag("profiler_tab").accessible_label("Profiler tables").show(ctx, @src());
+        if (!result.changed) return;
+        view.tab = std.enums.values(Tab)[selected];
+        ctx.refresh(@src());
     }
 
     // Tables
@@ -1231,36 +1212,26 @@ pub const ProfilerView = struct {
         return .{ .fixed = logical * ctx.metrics.line / 20 };
     }
 
-    /// `row` holds the pointer for the tooltip of a cut text; `.none`: a head cell.
     fn draw_cell(
         ctx: *Context,
-        row: Id,
         key: usize,
         logical: f32,
         bytes: []const u8,
         color: ColorToken,
     ) Error!void {
-        const cell = try elements.open(ctx).begin_and_close(ctx, if (logical == 0)
-            div().at(@src()).key(key).flex_row().w(.grow).min_w(0).overflow_hidden()
-        else
-            div().at(@src()).key(key).flex_row().w(cell_width(ctx, logical)).justify_end());
+        if (logical == 0) return components.CutLabel.show(ctx, @src(), bytes, .{
+            .key = .{ .number = key },
+            .role = .small,
+            .color = color,
+        });
+        const cell = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(key)
+            .flex_row().w(cell_width(ctx, logical)).justify_end());
         defer cell.end(ctx);
-        var buffer: [NAME_BYTES_MAX + Picker.ELLIPSIS.len]u8 = undefined;
-        var shown = bytes;
-        if (logical == 0) {
-            if (ctx.box_of(cell.id)) |cell_box| {
-                const room = cell_box.width;
-                shown = Picker.clip_head_utf8(ctx, .{ .role = .small }, bytes, room, &buffer);
-            } else ctx.refresh(@src());
-        }
-        _ = try titan.label(ctx, @src(), shown, .{
+        _ = try titan.label(ctx, @src(), bytes, .{
             .role = .small,
             .color = color,
             .wrap = .none,
         });
-        if (row != .none and shown.ptr != bytes.ptr) {
-            try titan.Tooltip.new(row).text(bytes).side(.above).show(ctx);
-        }
     }
 
     fn draw_table(view: *ProfilerView, ctx: *Context, sizes: Sizes, table: Table) Error!void {
@@ -1270,7 +1241,8 @@ pub const ProfilerView = struct {
         defer box.end(ctx);
         try view.draw_table_head(ctx, sizes, table);
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
+            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).pt(.xs).gap(.menu_row_gap)
+            .overflow_y_scroll());
         defer body.end(ctx);
         const arena = view.arena.?.child_allocator;
         const rows = try view.model.order(arena, table, view.sorts.get(table));
@@ -1292,6 +1264,10 @@ pub const ProfilerView = struct {
             const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
                 .flex_row().w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm)
                 .rounded(.chip).tag(if (place == 0) "profiler_first_row" else "")
+                .semantic(.list_item).accessible_label(switch (table) {
+                    .tools => view.model.tools[row].name,
+                    .runs => view.model.lane_name(row),
+                })
                 .bg(if (on) .selection else if (hit.hovered) .hover else .none));
             defer line.end(ctx);
             try view.draw_dot(ctx, sizes, table, row);
@@ -1312,7 +1288,6 @@ pub const ProfilerView = struct {
                     view.model.tools[row].errors > 0;
                 try draw_cell(
                     ctx,
-                    id,
                     @backingInt(column),
                     column_width(column),
                     bytes,
@@ -1364,14 +1339,15 @@ pub const ProfilerView = struct {
             }
             const logical = column_width(column);
             const window = elements.open(ctx);
-            const base = div().with_id(id).hit(hit).tag(switch (column) {
-                .name => "profiler_sort_name",
-                .count => "profiler_sort_count",
-                .total => "profiler_sort_total",
-                .mean => "profiler_sort_mean",
-                .tokens => "profiler_sort_tokens",
-                .cost => "profiler_sort_cost",
-            }).flex_row().w(cell_width(ctx, logical));
+            const base = div().with_id(id).hit(hit).semantic(.button)
+                .accessible_label(column_label(table, column)).tag(switch (column) {
+                    .name => "profiler_sort_name",
+                    .count => "profiler_sort_count",
+                    .total => "profiler_sort_total",
+                    .mean => "profiler_sort_mean",
+                    .tokens => "profiler_sort_tokens",
+                    .cost => "profiler_sort_cost",
+                }).flex_row().w(cell_width(ctx, logical));
             const cell = try window.begin_and_close(
                 ctx,
                 if (logical == 0) base else base.justify_end(),
@@ -1399,24 +1375,37 @@ pub const ProfilerView = struct {
         }
     }
 
-    const AUDIT = [_]struct { name: []const u8, width: f32 }{
+    /// `narrow`: the column stays when the table has little width.
+    const AUDIT = [_]struct { name: []const u8, width: f32, narrow: bool = true }{
         .{ .name = "Run", .width = 0 },
         .{ .name = "Turns", .width = 56 },
-        .{ .name = "Calls", .width = 56 },
+        .{ .name = "Calls", .width = 56, .narrow = false },
         .{ .name = "Errors", .width = 56 },
-        .{ .name = "In", .width = 60 },
-        .{ .name = "Out", .width = 60 },
+        .{ .name = "In", .width = 60, .narrow = false },
+        .{ .name = "Out", .width = 60, .narrow = false },
         .{ .name = "Read", .width = 64 },
-        .{ .name = "Written", .width = 64 },
+        .{ .name = "Written", .width = 64, .narrow = false },
         .{ .name = "Hit", .width = 50 },
         .{ .name = "Context", .width = 116 },
-        .{ .name = "Growth", .width = 64 },
+        .{ .name = "Growth", .width = 64, .narrow = false },
         .{ .name = "Breaks", .width = 60 },
     };
 
     /// Per run, all runs first: the tokens, the cache hit, the context from first to last, its
     /// mean growth and the cache breaks. Under the table, each break with its cause.
-    fn draw_audit(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+    /// The width that shows every column of `AUDIT`, with room for the name of a run.
+    fn cells_width(ctx: *const Context) f32 {
+        var width = ctx.metrics.control_width(.medium);
+        for (AUDIT) |column| width += ctx.metrics.px(column.width, column.width / 8);
+        return width;
+    }
+    fn draw_audit(
+        view: *ProfilerView,
+        ctx: *Context,
+        sizes: Sizes,
+        width: f32,
+    ) Error!void {
+        const narrow = width < cells_width(ctx);
         const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("profiler_audit_body").w(.grow).h(.grow).min_w(0));
         defer box.end(ctx);
@@ -1425,11 +1414,13 @@ pub const ProfilerView = struct {
                 .w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm));
             defer head.end(ctx);
             for (AUDIT, 0..) |column, i| {
-                try draw_cell(ctx, .none, i, column.width, column.name, .muted);
+                if (narrow and !column.narrow) continue;
+                try draw_cell(ctx, i, column.width, column.name, .muted);
             }
         }
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
+            .tag("profiler_rows").w(.grow).h(.grow).min_h(0).pt(.xs).gap(.menu_row_gap)
+            .overflow_y_scroll());
         defer body.end(ctx);
         for (0..view.model.totals.len + 1) |i| {
             const t = if (i == 0) view.model.total else view.model.totals[i - 1];
@@ -1438,6 +1429,7 @@ pub const ProfilerView = struct {
                 .bg(if (i == view.focus + 1) .selection else .none).rounded(.chip));
             defer line.end(ctx);
             for (AUDIT, 0..) |column, c| {
+                if (narrow and !column.narrow) continue;
                 var buffer: [48]u8 = undefined;
                 var w: Writer = .fixed(&buffer);
                 if (c > 0) write_audit(&w, c, t) catch unreachable;
@@ -1449,7 +1441,7 @@ pub const ProfilerView = struct {
                 else if (c == 8 and t.hit() != null)
                     hit_color(t.hit().?)
                 else if (c == 3 and t.errors > 0) .danger_text else .text;
-                try draw_cell(ctx, line.id, c, column.width, bytes, color);
+                try draw_cell(ctx, c, column.width, bytes, color);
             }
         }
         var buffer: [256]u8 = undefined;
@@ -1458,22 +1450,20 @@ pub const ProfilerView = struct {
         _ = try titan.label(ctx, @src(), title, .{ .role = .small, .color = .muted });
         for (view.model.breaks, 0..) |it, i| {
             const turn = view.model.lanes[it.lane].turns[it.turn];
-            const id = try ctx.make_id(@src(), .{ .number = i });
-            const hit = try element.interact(ctx, @src(), id, .{});
-            if (hit.clicked or hit.activated) {
-                view.focus = it.lane;
-                view.show_turns(it.turn, it.turn);
-                ctx.refresh(@src());
-            }
             var w: Writer = .fixed(&buffer);
             write_break(&w, view.model.lane_name(it.lane), it, turn) catch {
                 // A long run name is cut at the buffer.
             };
-            const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
-                .flex_row().w(.grow).h(.{ .fixed = sizes.row }).items_center().px(.sm)
-                .overflow_hidden().bg(if (hit.hovered) .hover else .none).rounded(.chip));
-            defer line.end(ctx);
-            _ = try titan.label(ctx, @src(), w.buffered(), .{ .role = .small, .wrap = .none });
+            const line = try components.ListRow.begin(ctx, @src(), .{
+                .key = .{ .number = i },
+                .title = w.buffered(),
+                .size = .compact,
+            });
+            if (try components.ListRow.end(ctx, line)) {
+                view.focus = it.lane;
+                view.show_turns(it.turn, it.turn);
+                ctx.refresh(@src());
+            }
         }
     }
 
@@ -1517,9 +1507,10 @@ pub const ProfilerView = struct {
     }
 
     /// The clicked zone, and what the times are.
-    fn draw_info(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+    fn draw_info(view: *ProfilerView, ctx: *Context, width: element.Sizing) Error!void {
         const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_zone_detail").w(.{ .fixed = sizes.info }).h(.grow).p(.md).gap(.xs)
+            .tag("profiler_zone_detail").w(width)
+            .h(if (width == .grow) .fit else .grow).p(.md).gap(.xs)
             .bg(.input).border_1().border_color(.border).rounded(.card).overflow_y_scroll());
         defer box.end(ctx);
         _ = try titan.label(ctx, @src(), "Zone", .{ .role = .small, .color = .muted });
@@ -1602,6 +1593,10 @@ fn bar_cost(turns: []const model_file.Turn) f64 {
     var sum: f64 = 0;
     for (turns) |turn| sum += model_file.equiv(turn);
     return sum;
+}
+
+fn hit_tone(hit: f64) @FieldType(components.StatTile.Options, "tone") {
+    return if (hit >= 0.8) .success else if (hit >= 0.5) .warning else .danger;
 }
 
 fn hit_color(hit: f64) ColorToken {

@@ -5,7 +5,7 @@ const gh = @import("github.zig");
 const issue_pr_search = @import("issue_pr_search.zig");
 const CACHE_MAX = 32;
 pub const TTL_MS = 3 * 60 * 1000;
-const TABS_MAX = 8;
+pub const TABS_MAX = 8;
 pub const WHO_FILTERS = std.enums.values(gh.Who).len;
 const LIST_WINDOWS = std.enums.values(gh.StateFilter).len * WHO_FILTERS;
 const Cache = struct { request: gh.Request, at: u64, answer: gh.Answer };
@@ -66,13 +66,12 @@ pub fn open(state: *PullRequests, number: ?gh.Number) void {
     }
 }
 
-pub fn close_selected(state: *PullRequests) void {
-    const number = state.selected orelse return;
+pub fn close(state: *PullRequests, number: gh.Number) void {
     const at = std.mem.findScalar(gh.Number, state.tabs[0..state.tabs_len], number) orelse
         unreachable;
     @memmove(state.tabs[at .. state.tabs_len - 1], state.tabs[at + 1 .. state.tabs_len]);
     state.tabs_len -= 1;
-    state.open(null);
+    if (state.selected == number) state.open(null);
 }
 
 pub fn entry_for(state: *const PullRequests, request: gh.Request) ?*const Cache {

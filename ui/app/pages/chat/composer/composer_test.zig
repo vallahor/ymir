@@ -1345,7 +1345,7 @@ test "prompt footer: explain unavailable controls and distinguish queue, stop an
     try expect_tip(&screen, "send", "Send prompt");
     app.timeline.turn_status = .running;
     try screen.settle();
-    try expect_tip(&screen, "send", "Queue prompt for the running turn");
+    try expect_tip(&screen, "send", "Queue prompt for the running turn · Esc stops the turn");
     const hint = "\"Enter queues · ⌘Enter steers\" tag=prompt_hint";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), hint) != null);
     try screen.t.click_tag(screen.ctx, "send");
@@ -2362,6 +2362,49 @@ test "app composer: Tab goes from the sidebar to the timeline, to the composer, 
     try testing.expectEqualStrings("n", app.composer.text());
 }
 
+test "app composer pixels: Tab walks the footer controls and Escape returns to the prompt" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.focus = .composer;
+    app.composer.image_io = testing.io;
+    try screen.settle();
+    try screen.t.type_char('n');
+    try screen.settle();
+    // No model is known here, so its chip is absent.
+    for ([_][]const u8{ "attach", "access" }) |tag| {
+        try screen.t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expectEqual(screen.ctx.find_tag(tag).?, screen.ctx.focus);
+        try testing.expectEqual(app_file.Pane.composer, app.focus);
+    }
+    try screen.t.press_key(.tab, .{ .shift = true });
+    try screen.settle();
+    try testing.expectEqual(screen.ctx.find_tag("attach").?, screen.ctx.focus);
+    // Before the first control is the prompt.
+    try screen.t.press_key(.tab, .{ .shift = true });
+    try screen.settle();
+    try testing.expect(!app.composer.chip_focused(screen.ctx));
+    try testing.expectEqual(app_file.Pane.composer, app.focus);
+    // Enter opens the attach menu, Tab goes on from it, and Escape goes to the prompt.
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(app.composer.attach_open);
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expect(!app.composer.attach_open);
+    try testing.expectEqual(screen.ctx.find_tag("access").?, screen.ctx.focus);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    try screen.t.type_char('m');
+    try screen.settle();
+    try testing.expectEqualStrings("nm", app.composer.text());
+}
+
 /// The box of the first text command that draws exactly `text`.
 fn text_box(ctx: *const Context, text: []const u8) ?titan.metrics.Rect {
     for (ctx.commands.items) |cmd| {
@@ -3211,7 +3254,7 @@ test "file view find: Cmd+F opens Find in file, counts matches, and Esc closes" 
 
     try screen.t.write_text("line 5");
     try screen.settle();
-    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"1/11\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"1 of 11\"") != null);
 
     try screen.t.push(.{ .key = .{ .code = .escape, .action = .press } });
     try screen.settle();
@@ -3471,13 +3514,13 @@ test "composer: Tab and Shift+Tab indent and outdent Markdown lists in one undo 
     try screen.settle();
     try testing.expectEqualStrings("1. first", app.composer.text());
 
-    // Non-list plain text does NOT swallow Tab: Tab switches pane as usual.
+    // Non-list plain text does NOT swallow Tab: Tab goes on to the footer controls.
     app.composer.set_text("plain paragraph");
     try screen.settle();
     try t.press_key(.tab, .{});
     try screen.settle();
     try testing.expectEqualStrings("plain paragraph", app.composer.text());
-    try testing.expect(app.focus != .composer);
+    try testing.expect(app.composer.chip_focused(screen.ctx));
 }
 
 test "dictation shortcut: Cmd+Shift+D tap, hold-to-talk, and Cmd+D isolation" {

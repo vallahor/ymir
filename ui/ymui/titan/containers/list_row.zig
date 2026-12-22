@@ -40,6 +40,7 @@ pub const Lead = union(enum) {
     space,
     icon: struct { icon: command.Icon, color: command.ColorToken = .muted },
     status: struct { tone: badges.Tone, name: []const u8 },
+    file: command.FileIcon,
 };
 
 pub const Options = struct {
@@ -51,15 +52,23 @@ pub const Options = struct {
     detail: []const u8 = "",
     /// The part of the row that the detail column takes, from 0 to 1.
     detail_part: f32 = 0.35,
+    /// A second line of small text below the title; the row grows by that line.
+    note: []const u8 = "",
+    note_color: command.ColorToken = .muted,
     selected: bool = false,
     disabled: bool = false,
     size: metrics.ControlSize = .medium,
     tab_index: u16 = 0,
+    /// False: the list or the popover owns the one Tab stop and the keys, and marks its row with
+    /// `selected`.
+    tab_stop: bool = true,
 };
 
 pub const Row = struct {
     id: Id,
     disabled: bool,
+    /// A press on the row takes the focus.
+    focusable: bool,
     /// Enter or Space on the row.
     activated: bool,
     /// The pointer is over the row, also over a trailing control.
@@ -71,21 +80,28 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, options: Options) Erro
     assert(options.title.len > 0);
     assert(options.detail_part > 0 and options.detail_part < 1);
     const id = try ctx.make_id(src, options.key);
-    // `end` reads the click, after the trailing controls took theirs.
+    // `end` reads the press, after the trailing controls took their click and focus.
     const hit = try element.interact(ctx, src, id, .{
+        .tab = if (options.tab_stop) .stop else null,
         .disabled = options.disabled,
         .tab_index = options.tab_index,
         .click = false,
+        .focus = false,
     });
     const states = hit.states(options.selected, options.disabled);
     const look = try element.resolve_hover(ctx, src, id, .list, states);
+    const note_height = if (options.note.len > 0)
+        ctx.label_size(.{ .role = .small }, "").height
+    else
+        0;
+    const height = ctx.metrics.control_height(options.size) + note_height;
     try element.styled_open(ctx, id, look, .{
         .tag = options.tag,
         .semantic = .list_item,
         .semantic_state = .{ .selected = options.selected, .disabled = options.disabled },
         .accessible_label = options.title,
         .width = .grow,
-        .height = .{ .fixed = ctx.metrics.control_height(options.size) },
+        .height = .{ .fixed = height },
         .align_y = .center,
         .overlay_border = true,
         .padding_x = .md,
@@ -93,10 +109,19 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, options: Options) Erro
     });
     errdefer ctx.close();
     if (options.lead != .none) try draw_lead(ctx, options.lead);
+    const has_note = options.note.len > 0;
+    if (has_note) _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .width = .grow });
     try cut_label.show(ctx, @src(), options.title, .{
         .color = look.text(),
         .mods = look.focus_mark(&ctx.metrics),
     });
+    if (has_note) {
+        try cut_label.show(ctx, @src(), options.note, .{
+            .role = .small,
+            .color = if (options.disabled) .faint else options.note_color,
+        });
+        element.box_end(ctx);
+    }
     if (options.detail.len > 0) {
         try cut_label.show(ctx, @src(), options.detail, .{
             .role = .small,
@@ -109,6 +134,7 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, options: Options) Erro
     return .{
         .id = id,
         .disabled = options.disabled,
+        .focusable = options.tab_stop,
         .activated = hit.activated,
         .hovered = hit.hovered,
     };
@@ -122,6 +148,7 @@ pub fn end(ctx: *Context, row: Row) Error!bool {
     const hit = try element.interact(ctx, @src(), row.id, .{
         .tab = null,
         .disabled = row.disabled,
+        .focus = row.focusable,
     });
     return row.activated or hit.clicked;
 }
@@ -138,6 +165,10 @@ fn draw_lead(ctx: *Context, lead: Lead) Error!void {
         .icon => |face| _ = try element.label(ctx, @src(), face.icon.glyph(), .{
             .icon = face.icon,
             .color = face.color,
+            .wrap = .none,
+        }),
+        .file => |icon| _ = try element.label(ctx, @src(), "", .{
+            .file_icon = icon,
             .wrap = .none,
         }),
         .status => |state| try status_dot.show(ctx, @src(), state.tone, state.name, .{}),

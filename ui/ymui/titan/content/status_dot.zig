@@ -1,5 +1,6 @@
 //! A small dot in the color of a state. Color is never the only carrier of a state (D6), so the
-//! dot takes the name of the state: `StatusDot.show(ctx, @src(), .success, "Running", .{})`.
+//! dot takes the name of the state. It shows as text beside the dot, or in a tooltip:
+//! `StatusDot.show(ctx, @src(), .success, "Running", .{ .text = true })`.
 
 const std = @import("std");
 const command = @import("ymui").command;
@@ -7,6 +8,7 @@ const context = @import("ymui").context;
 const element = @import("ymui").element;
 const id_file = @import("ymui").id;
 const badges = @import("badges.zig");
+const tooltip = @import("../overlays/tooltip.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -19,7 +21,7 @@ const GLYPH = "●";
 pub const Options = struct {
     key: id_file.Key = .none,
     tag: []const u8 = "",
-    /// Draw the name after the dot. False: only assistive technology reads it.
+    /// Draw the name after the dot. False: the name shows in a tooltip.
     text: bool = false,
 };
 
@@ -31,8 +33,8 @@ pub fn show(
     options: Options,
 ) Error!void {
     assert(name.len > 0);
-    _ = try element.box_begin(ctx, src, .{
-        .key = options.key,
+    const id = try ctx.make_id(src, options.key);
+    try element.box_open(ctx, id, .{
         .tag = options.tag,
         .semantic = .status,
         .accessible_label = name,
@@ -59,5 +61,5 @@ pub fn show(
             .color = .muted,
             .wrap = .none,
         });
-    }
+    } else try tooltip.Tooltip.new(id).text(name).show(ctx);
 }

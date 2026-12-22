@@ -315,11 +315,18 @@ test "git_panel: view_keep saves and restores per-session tab and DiffView state
     try testing.expect(pk1.scroll_h >= 2000);
 }
 
+/// The frame draws the loader circle of the kit at one of its quarter turns.
+fn spins(frame: []const u8) bool {
+    for (titan.components.Spinner.GLYPHS) |glyph| {
+        if (std.mem.find(u8, frame, glyph) != null) return true;
+    }
+    return false;
+}
+
 test "git_panel: every tab shows loading spinner or EmptyState, never empty text while loading" {
     const Case = struct {
         tab: git_panel.Tab,
         loading_tag: []const u8,
-        spinner_tag: []const u8,
         empty_tag: []const u8,
         empty_text: []const u8,
         fetch_tag: ?[]const u8,
@@ -328,7 +335,6 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
         .{
             .tab = .status,
             .loading_tag = "git_status_loading",
-            .spinner_tag = "git_status_loading_spinner",
             .empty_tag = "git_status_empty",
             .empty_text = git_panel.Strings.no_changes,
             .fetch_tag = "git_status_empty_fetch",
@@ -336,7 +342,6 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
         .{
             .tab = .files,
             .loading_tag = "git_files_loading",
-            .spinner_tag = "git_files_loading_spinner",
             .empty_tag = "git_files_empty",
             .empty_text = git_panel.Strings.no_changes,
             .fetch_tag = "git_files_empty_fetch",
@@ -344,7 +349,6 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
         .{
             .tab = .branches,
             .loading_tag = "git_branches_loading",
-            .spinner_tag = "git_branches_loading_spinner",
             .empty_tag = "git_branches_empty",
             .empty_text = git_panel.Strings.no_branches,
             .fetch_tag = null,
@@ -352,7 +356,6 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
         .{
             .tab = .commits,
             .loading_tag = "git_commits_loading",
-            .spinner_tag = "git_commits_loading_spinner",
             .empty_tag = "git_commits_empty",
             .empty_text = git_panel.Strings.no_commits,
             .fetch_tag = "git_commits_empty_fetch",
@@ -360,7 +363,6 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
         .{
             .tab = .stash,
             .loading_tag = "git_stash_loading",
-            .spinner_tag = "git_stash_loading_spinner",
             .empty_tag = "git_stash_empty",
             .empty_text = git_panel.Strings.no_stashes,
             .fetch_tag = null,
@@ -389,7 +391,7 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
             h.panel.loading = true;
             try h.draw();
             try testing.expect(h.ctx.find_tag(c.loading_tag) != null);
-            try testing.expect(h.ctx.find_tag(c.spinner_tag) != null);
+            try testing.expect(spins(h.t.recorded()));
             try testing.expect(h.ctx.find_tag(c.empty_tag) == null);
             try testing.expect(!h.shows(c.empty_text));
 
@@ -398,6 +400,7 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
             const empty_box = h.ctx.box_of(h.ctx.find_tag(c.empty_tag).?).?;
             try testing.expect(empty_box.width > 0);
             try testing.expect(h.ctx.find_tag(c.loading_tag) == null);
+            try testing.expect(!spins(h.t.recorded()));
             try testing.expect(h.shows(c.empty_text));
             if (c.fetch_tag) |ftag| {
                 try h.click(ftag);
@@ -442,7 +445,8 @@ test "git_panel: Worktrees tab lists entries, badges, open, merge, and dirty for
     try testing.expect(h.panel.take_worktrees_refresh());
 
     try h.draw();
-    try testing.expect(h.shows("Worktrees 3"));
+    try testing.expect(h.shows("Worktrees"));
+    try testing.expect(h.shows("role=small color=muted \"3\""));
     try testing.expect(h.shows("feat/clean"));
     try testing.expect(h.shows("↑2 ↓1"));
     try testing.expect(h.shows("feat/dirty"));

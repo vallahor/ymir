@@ -1,0 +1,13 @@
+# Goal: a long error in a narrow window: the text wraps or is cut, and Dismiss is in the window.
+size 420 700
+wait "Send a prompt to start"
+type "keep me"
+agent {"type":"response","command":"set_model","success":false,"error":"The provider refused the request because the key has no access to this model and the account has no more credits for this month, so choose another model or add credits, then send the prompt again. The provider refused the request because the key has no access to this model."}
+wait "The provider refused"
+settle
+audit-frame
+expect "<X>"
+click "<X>"
+wait-gone "The provider refused"
+expect "keep me"
+quit

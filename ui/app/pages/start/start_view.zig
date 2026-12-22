@@ -28,17 +28,12 @@ pub const TWO_COL_MIN_WIDTH: f32 = 860;
 /// Recent sessions shown per filtered vs unfiltered list.
 const EMPTY_RECENT = 8;
 const UNFILTERED_RECENT = 5;
-/// Row height for project, session, and worktree items, in logical px.
-const PALETTE_ROW = 30;
 /// Maximum width of the main content column (card, sessions, worktrees), in logical px.
 pub const RECENT_WIDTH_MAX: f32 = 640;
 const PROJECTS_COL_WIDTH: f32 = 240;
 const MAIN_COL_MIN_WIDTH: f32 = 340;
 const MAIN_COL_MAX_WIDTH: f32 = 640;
 const TWO_COL_GUTTER: f32 = 96;
-const ICON_RESERVE_WIDTH: f32 = 22;
-/// The bytes of a title cut to the row, with its "…".
-const TITLE_SHOWN_BYTES_MAX = 512;
 const TAG_BYTES_MAX = 32;
 const AGE_BYTES_MAX = sidebar.TAG_BYTES_MAX;
 const BASE_PICKER_SHOWN_MAX = 8;
@@ -457,19 +452,16 @@ fn draw_projects_column(
     compact: bool,
 ) Error!Action {
     var action: Action = .none;
-    const scale = ctx.metrics.line / 20;
-    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     const active = active_project_index(app);
     const project_count = @max(@as(u8, 1), app.side.project_count);
 
     var tree = elements.open(ctx);
     defer tree.close();
     var col = try tree.begin(ctx, div().at(@src()).tag("home_projects_col").flex_col()
-        .w(.{ .fixed = col_width }).gap(.xs).pt(.sm));
+        .w(.{ .fixed = col_width }).gap(.menu_row_gap).pt(.sm));
     defer col.end(ctx);
 
-    try col.lower(ctx, div().w(.grow).flex_row().items_center().px(.md).pb(.sm)
-        .child(elements.text("Projects").text_role(.small).text_color(.muted)));
+    try kit.SectionHeader.new("Projects").compact(true).show(ctx, @src());
 
     const no_proj = app.start_worktree.no_project;
     var shown_projects: usize = 0;
@@ -489,10 +481,6 @@ fn draw_projects_column(
         const is_active = !no_proj and p_idx == active;
         const sess_count = project_session_count(app, p_idx);
 
-        const id = try ctx.make_id(@src(), .{ .number = p_idx });
-        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
-        if (hit.clicked) action = .{ .focus_project = p_idx };
-
         var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "home_project_{d}", .{p_idx}) catch "home_project";
         var meta_buf: [32]u8 = undefined;
@@ -502,23 +490,19 @@ fn draw_projects_column(
             proj.branch.get()
         else
             "";
-        var name_buf: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
-        const inset = ctx.metrics.gap(.md);
-        var room = col_width - 2 * inset - ICON_RESERVE_WIDTH * scale;
-        if (meta.len > 0) room -= ctx.text_size(.small, meta).width + ctx.metrics.gap(.md);
-        const shown_name = sidebar.fit_text(ctx, .ui, raw_name, @max(0, room), &name_buf);
-
-        try col.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
-            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
-            .bg(if (is_active) .selection else if (hit.hovered) .hover else .none)
-            .rounded(.round).items_center()
-            .child(kit.SideRow.icon(.oct_folder, icon_tile, if (is_active) .accent else .faint))
-            .child(kit.SideRow.label(
-                shown_name,
-                .ui,
-                if (is_active or hit.hovered) .strong else .text,
-            ))
-            .child(if (meta.len > 0) kit.SideRow.meta(meta, .faint) else .none));
+        const row = try kit.ListRow.begin(ctx, @src(), .{
+            .key = .{ .number = p_idx },
+            .tag = tag,
+            .lead = .{ .icon = .{
+                .icon = .oct_folder,
+                .color = if (is_active) .accent else .muted,
+            } },
+            .title = raw_name,
+            .detail = meta,
+            .selected = is_active,
+            .tab_stop = false,
+        });
+        if (try kit.ListRow.end(ctx, row)) action = .{ .focus_project = p_idx };
     }
 
     try col.lower(ctx, div().w(.grow).px(.md).py(.sm)
@@ -527,25 +511,23 @@ fn draw_projects_column(
     // "No project" option: lets the user start a general chat without selecting a repo/folder.
     {
         const loose_count = loose_session_count(app);
-        const np_id = try ctx.make_id(@src(), .none);
-        const np_hit = try titan.element.interact(ctx, @src(), np_id, .{ .tab = null });
-        if (np_hit.clicked) action = .focus_no_project;
         var np_meta_buf: [32]u8 = undefined;
         const np_meta: []const u8 = if (loose_count > 0)
             std.mem.print(&np_meta_buf, "{d}", .{loose_count}) catch ""
         else
             "";
-        try col.lower(ctx, div().with_id(np_id).hit(np_hit).tag("home_no_project")
-            .semantic(.button).w(.grow).h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
-            .bg(if (no_proj) .selection else if (np_hit.hovered) .hover else .none)
-            .rounded(.round).items_center()
-            .child(kit.SideRow.icon(.archive, icon_tile, if (no_proj) .accent else .faint))
-            .child(kit.SideRow.label(
-                "No project",
-                .ui,
-                if (no_proj or np_hit.hovered) .strong else .muted,
-            ))
-            .child(if (np_meta.len > 0) kit.SideRow.meta(np_meta, .faint) else .none));
+        const row = try kit.ListRow.begin(ctx, @src(), .{
+            .tag = "home_no_project",
+            .lead = .{ .icon = .{
+                .icon = .archive,
+                .color = if (no_proj) .accent else .muted,
+            } },
+            .title = "No project",
+            .detail = np_meta,
+            .selected = no_proj,
+            .tab_stop = false,
+        });
+        if (try kit.ListRow.end(ctx, row)) action = .focus_no_project;
     }
 
     var open_wrap = try col.begin(ctx, div().at(@src()).w(.grow).pt(.xs));
@@ -581,7 +563,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
         if (try timeline_layout.draw_first_run(ctx)) action = .setup_provider;
     }
 
-    try draw_location_tray(ctx, app, inner_width);
+    try draw_location_tray(ctx, app);
 
     const prompt = &app.start_worktree;
     if (!prompt.no_project and prompt.list_state == .idle) {
@@ -592,10 +574,9 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     // Unified elevated Start Card: deferred prompt on top, model/access and start actions below.
     // Typing creates no session or runner until Enter or Start (lesson 128).
     {
-        var card = try inner.begin(ctx, div().at(@src()).tag("home_start_card").flex_col()
-            .w(.grow).p(.lg).gap(.md).bg(.raised).rounded(.bubble)
-            .border(.thin).border_color(.border));
-        defer card.end(ctx);
+        _ = try kit.Card.new().tag("home_start_card").accessible_label("New session")
+            .padding(.lg).gap(.md).begin(ctx, @src());
+        defer kit.Card.end(ctx);
 
         var draft_buf: titan.TextField.TextBuffer = .{
             .bytes = &prompt.draft_bytes,
@@ -643,9 +624,9 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             ctx.refresh(@src());
         }
 
-        try card.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).bg(.border_variant));
+        try tree.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).bg(.border_variant));
 
-        var bar = try card.begin(ctx, div().at(@src()).w(.grow).flex_row().items_center().gap(.sm));
+        var bar = try tree.begin(ctx, div().at(@src()).w(.grow).flex_row().items_center().gap(.sm));
         var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
         const level = status.thinking_label(&thinking);
         const name = status.model_chip_name();
@@ -731,8 +712,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
 }
 
 /// Editorial project header: bold project name, subtle branch pill, and muted folder path.
-fn draw_location_tray(ctx: *Context, app: *const App, width: f32) Error!void {
-    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
+fn draw_location_tray(ctx: *Context, app: *const App) Error!void {
     const no_proj = app.start_worktree.no_project;
     const active = active_project_index(app);
     const proj = &app.side.projects[active];
@@ -767,22 +747,20 @@ fn draw_location_tray(ctx: *Context, app: *const App, width: f32) Error!void {
     try top.lower(ctx, elements.text(proj_name).text_role(.h2).text_color(.strong)
         .whitespace_nowrap());
     if (branch_name.len > 0) {
-        try top.lower(ctx, div().tag("home_location_branch").flex_row().items_center().gap(.xs)
-            .px(.md).py(.xs).bg(.raised).rounded(.pill)
-            .border(.thin).border_color(.border_variant)
-            .child(kit.SideRow.icon(.git_branch, icon_tile, .accent))
-            .child(elements.text(branch_name).text_role(.small).text_color(.text)
-            .whitespace_nowrap()));
+        _ = try kit.Tag.draw(ctx, @src(), branch_name, .{
+            .tag = "home_location_branch",
+            .icon = .git_branch,
+            .removable = false,
+            .cut = true,
+        });
     }
     top.end(ctx);
 
-    if (folder.len > 0) {
-        var path_buf: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
-        const room = @max(0, width - 2 * ctx.metrics.gap(.xs));
-        const shown_path = sidebar.fit_text(ctx, .small, folder, room, &path_buf);
-        try tray.lower(ctx, elements.text(shown_path).tag("home_location_path").text_role(.small)
-            .text_color(.muted).whitespace_nowrap());
-    }
+    if (folder.len > 0) try kit.CutLabel.show(ctx, @src(), folder, .{
+        .tag = "home_location_path",
+        .role = .small,
+        .color = .muted,
+    });
 }
 /// Optimistic start-phase feedback banner with Cancel action (`Esc` also rolls back).
 fn draw_start_phase_banner(
@@ -793,11 +771,12 @@ fn draw_start_phase_banner(
     var cancelled = false;
     const scale = ctx.metrics.line / 20;
     const banner_w = @min(width, RECENT_WIDTH_MAX * scale);
+    _ = try kit.Card.new().tag("home_start_phase").accessible_label(prompt.start_phase.label())
+        .width(.{ .fixed = banner_w }).begin(ctx, @src());
+    defer kit.Card.end(ctx);
     var tree = elements.open(ctx);
     defer tree.close();
-    var bar = try tree.begin(ctx, div().at(@src()).tag("home_start_phase").flex_row()
-        .w(.{ .fixed = banner_w }).px(.lg).py(.sm).gap(.sm).items_center().bg(.raised)
-        .rounded(.card).border(.thin).border_color(.accent));
+    var bar = try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).gap(.sm).items_center());
     defer bar.end(ctx);
     try bar.lower(ctx, elements.text(prompt.start_phase.label()).text_role(.small)
         .text_color(.accent).whitespace_nowrap());
@@ -818,9 +797,10 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
     var submitted = false;
     var tree = elements.open(ctx);
     defer tree.close();
-    var form = try tree.begin(ctx, div().at(@src()).tag("worktree_form").flex_col().w(.grow)
-        .p(.lg).gap(.md).bg(.raised).rounded(.card).border(.thin).border_color(.border));
-    defer form.end(ctx);
+    _ = try kit.Card.new().tag("worktree_form").accessible_label("New worktree")
+        .padding(.lg).gap(.md).begin(ctx, @src());
+    defer kit.Card.end(ctx);
+    var form = &tree;
     var row = try form.begin(ctx, div().at(@src()).w(.grow).gap(.md).items_center());
     var buffer: titan.TextField.TextBuffer = .{
         .bytes = &prompt.branch_bytes,
@@ -830,6 +810,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         .tag("worktree_branch")
         .label("Worktree branch name")
         .placeholder("Branch name (e.g. feat/my-change)")
+        .placeholder_focused(true)
         .enter(.submit)
         .height(.{ .fixed = ctx.metrics.control_height(.medium) })
         .disabled(prompt.busy)
@@ -950,19 +931,14 @@ fn draw_worktrees(ctx: *Context, prompt: *const WorktreePrompt, width: f32) Erro
     var opened: ?u32 = null;
     const scale = ctx.metrics.line / 20;
     const list_width = @min(width, RECENT_WIDTH_MAX * scale);
-    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     var tree = elements.open(ctx);
     defer tree.close();
     var list = try tree.begin(ctx, div().at(@src()).tag("start_worktrees").flex_col()
-        .w(.{ .fixed = list_width }).gap(.xs));
+        .w(.{ .fixed = list_width }).gap(.menu_row_gap));
     defer list.end(ctx);
-    try list.lower(ctx, div().w(.grow).px(.md).pb(.xs)
-        .child(elements.text("Worktrees").text_role(.small).text_color(.muted)));
+    try kit.SectionHeader.new("Worktrees").compact(true).show(ctx, @src());
     const shown = @min(prompt.worktree_count, WORKTREES_SHOWN_MAX);
     for (prompt.worktrees[0..shown], 0..) |*wt, idx| {
-        const id = try ctx.make_id(@src(), .{ .number = idx });
-        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
-        if (hit.clicked) opened = @intCast(idx);
         var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const tag = std.mem.print(
             &tag_buf,
@@ -988,15 +964,18 @@ fn draw_worktrees(ctx: *Context, prompt: *const WorktreePrompt, width: f32) Erro
             std.mem.print(&meta_buf, "↑{d} ↓{d}", .{ wt.ahead, wt.behind }) catch ""
         else
             std.fs.path.basename(wt.path());
-        try list.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
-            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
-            .bg(if (hit.hovered) .hover else .none).rounded(.round).items_center()
-            .child(kit.SideRow.icon(.git_branch, icon_tile, if (wt.dirty) .warning else .faint))
-            .child(kit.SideRow.label(label_text, .ui, if (hit.hovered) .strong else .text))
-            .child(if (meta.len > 0)
-            kit.SideRow.meta(meta, if (wt.dirty) .warning else .faint)
-        else
-            .none));
+        const row = try kit.ListRow.begin(ctx, @src(), .{
+            .key = .{ .number = idx },
+            .tag = tag,
+            .lead = .{ .icon = .{
+                .icon = .git_branch,
+                .color = if (wt.dirty) .warning else .muted,
+            } },
+            .title = label_text,
+            .detail = meta,
+            .tab_stop = false,
+        });
+        if (try kit.ListRow.end(ctx, row)) opened = @intCast(idx);
     }
     return opened;
 }
@@ -1069,39 +1048,30 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
     }
 
     const scale = ctx.metrics.line / 20;
-    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
     const list_width = @min(width, RECENT_WIDTH_MAX * scale);
-    const inset = ctx.metrics.gap(.md);
     var tree = elements.open(ctx);
     defer tree.close();
     var list = try tree.begin(ctx, div().at(@src()).tag("start_recent").flex_col()
-        .w(.{ .fixed = list_width }).gap(.sm));
+        .w(.{ .fixed = list_width }).gap(.menu_row_gap));
     defer list.end(ctx);
 
-    // Search + Continue last toolbar row: generous 32 px height so field never overlaps headers.
+    // Search and "Continue last" share one row.
     {
         var toolbar = try list.begin(ctx, div().at(@src()).w(.grow).flex_row()
             .items_center().gap(.md));
         defer toolbar.end(ctx);
 
-        var search_box = try toolbar.begin(ctx, div().at(@src()).flex_1().flex_row()
-            .items_center().h(.{ .fixed = ctx.metrics.control_height(.large) })
-            .px(.md).gap(.sm).bg(.raised).rounded(.round)
-            .border(.thin).border_color(.border_variant));
-        try search_box.lower(ctx, kit.SideRow.icon(.oct_search, icon_tile, .faint));
         var search_buf: titan.TextField.TextBuffer = .{
             .bytes = &app.start_worktree.search_bytes,
             .len = app.start_worktree.search_len,
         };
-        _ = try titan.TextField.new(.none).value(&search_buf)
-            .tag("home_session_search")
-            .label("Filter recent sessions")
-            .placeholder("Filter recent sessions…")
-            .embedded(true)
-            .fill(.none)
+        _ = try kit.InputGroup.new(.none).value(&search_buf).search()
+            .input(titan.TextField.new(.none)
+                .tag("home_session_search")
+                .label("Filter recent sessions")
+                .placeholder("Filter recent sessions…"))
             .show(ctx, @src());
         app.start_worktree.search_len = search_buf.len;
-        search_box.end(ctx);
 
         if (last) |last_idx| {
             if (try titan.Button.draw(ctx, @src(), "Continue last", .{
@@ -1146,18 +1116,14 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
         matched_len += 1;
     }
     if (matched_len == 0) {
-        try list.lower(ctx, div().w(.grow).px(.md).pt(.sm)
-            .child(elements.text("No matching sessions").text_role(.small).text_color(.faint)));
+        _ = try kit.EmptyState.new("No matching sessions").variant(.compact).show(ctx, @src());
         return opened;
     }
 
     if (!has_clock) {
-        try list.lower(ctx, div().w(.grow).px(.md).pt(.sm)
-            .child(elements.text("Recent sessions").text_role(.small).text_color(.muted)));
+        try kit.SectionHeader.new("Recent sessions").compact(true).show(ctx, @src());
         for (matched_indices[0..matched_len]) |index| {
-            if (try draw_session_row(ctx, &list, app, index, list_width, inset, scale)) {
-                opened = index;
-            }
+            if (try draw_session_row(ctx, app, index)) opened = index;
         }
         return opened;
     }
@@ -1171,30 +1137,17 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
             }
         }
         if (!any_in_group) continue;
-        try list.lower(ctx, div().w(.grow).px(.md).pt(.sm).tag(group.tag())
-            .child(elements.text(group.heading()).text_role(.small).text_color(.muted)));
+        try kit.SectionHeader.new(group.heading()).tag(group.tag()).compact(true)
+            .key(.{ .number = @backingInt(group) }).show(ctx, @src());
         for (matched_indices[0..matched_len], matched_groups[0..matched_len]) |index, g| {
             if (g != group) continue;
-            if (try draw_session_row(ctx, &list, app, index, list_width, inset, scale)) {
-                opened = index;
-            }
+            if (try draw_session_row(ctx, app, index)) opened = index;
         }
     }
     return opened;
 }
 
-fn draw_session_row(
-    ctx: *Context,
-    list: *elements.Tree,
-    app: *const App,
-    index: u32,
-    list_width: f32,
-    inset: f32,
-    scale: f32,
-) Error!bool {
-    const icon_tile = titan.command.Icon.oct_folder.side(&ctx.metrics);
-    const id = try ctx.make_id(@src(), .{ .number = index });
-    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
+fn draw_session_row(ctx: *Context, app: *const App, index: u32) Error!bool {
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "start_session_{d}", .{index}) catch unreachable;
     const active_s = app.sessions.items[index].active_s;
@@ -1203,17 +1156,14 @@ fn draw_session_row(
         sidebar.age_short(app.side.now_s - active_s, &age_buffer)
     else
         "";
-    var room = list_width - 2 * inset - ICON_RESERVE_WIDTH * scale;
-    if (age.len > 0) room -= ctx.text_size(.small, age).width + ctx.metrics.gap(.md);
     const title = app.session_title(index);
-    var title_buffer: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
-    const named = if (title.len > 0) title else "New session";
-    const shown = sidebar.fit_text(ctx, .ui, named, @max(0, room), &title_buffer);
-    try list.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
-        .h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
-        .bg(if (hit.hovered) .hover else .none).rounded(.round).items_center()
-        .child(kit.SideRow.icon(.message_square, icon_tile, .faint))
-        .child(kit.SideRow.label(shown, .ui, if (hit.hovered) .strong else .text))
-        .child(if (age.len > 0) kit.SideRow.meta(age, .faint) else .none));
-    return hit.clicked;
+    const row = try kit.ListRow.begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .tag = tag,
+        .lead = .{ .icon = .{ .icon = .message_square } },
+        .title = if (title.len > 0) title else "New session",
+        .detail = age,
+        .tab_stop = false,
+    });
+    return kit.ListRow.end(ctx, row);
 }

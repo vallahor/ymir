@@ -539,17 +539,18 @@ pub const ImageChipAction = struct {
 
 /// Draws right-aligned numbered image attachment chips ("image", "image 2", ...), stopping when
 /// remaining width runs out. Returns the right-clicked chip so the caller can open its menu.
-/// reference: src/gui/app_layout.odin:1138-1152 (`image_chips`: height small line + 8, width
-/// 8 + height + label + 10, 6 apart, bubble fill, 8 radius, border_focus while hovered, the
-/// image icon at 6 then the label in dim)
 pub fn draw_image_chips(
     ctx: *Context,
     srcs: []const []const u8,
     max_width: f32,
 ) Error!?ImageChipAction {
     if (srcs.len == 0) return null;
-    const scale = ctx.metrics.line / 20;
     const height = image_chip_height(ctx);
+    const gap = ctx.metrics.gap(.toolbar_pad);
+    // The insets, the icon and the gap of a `Tag` around its label.
+    const icon_width = ctx.metrics.px(kit.Tag.ICON_SIZE.pixels(.image), 1);
+    const frame = 2 * ctx.metrics.gap(.md) + icon_width +
+        ctx.metrics.gap(.sm);
     var remaining = max_width;
     var shown: usize = 0;
     // Right to left: the last image ends at the edge; the first ones drop when the room ends.
@@ -557,33 +558,29 @@ pub fn draw_image_chips(
     while (k > 0) : (k -= 1) {
         var lbuf: [32]u8 = undefined;
         const label = image_chip_label(srcs.len, k, &lbuf);
-        const chip_w = 8 * scale + height + ctx.text_size(.small, label).width + 10 * scale;
+        const chip_w = frame + ctx.text_size(.small, label).width;
         if (chip_w > remaining) break;
-        remaining -= chip_w + 6 * scale;
+        remaining -= chip_w + gap;
         shown += 1;
     }
     // The row keeps its height with no chip, as the band of the bubble counts it.
     var tree = elements.open(ctx);
     defer tree.close();
     var row = try tree.begin(ctx, div().at(@src()).tag("image_chips").w(.grow)
-        .h(.{ .fixed = height }).child(div().size_full()));
+        .gap(.toolbar_pad)
+        .items_center().h(.{ .fixed = height }).child(div().size_full()));
     defer row.end(ctx);
 
     var action: ?ImageChipAction = null;
     for (srcs.len - shown..srcs.len) |i| {
         var lbuf: [32]u8 = undefined;
         const label = image_chip_label(srcs.len, i + 1, &lbuf);
-        if (i > srcs.len - shown) try row.lower(ctx, kit.Gap.w(6 * scale).key(i));
-        const id = try ctx.make_id(@src(), .{ .number = i });
-        const hovered = if (ctx.box_of(id)) |box| ctx.hovered(.{ .id = id, .box = box }) else false;
-        // The label's room ends 10 after the label, and it starts 6 after the icon's 6.
-        try row.lower(ctx, div().with_id(id).tag("image_chip").h(.{ .fixed = height })
-            .items_center().bg(.bubble).border(.thin)
-            .border_color(if (hovered) .border_focus else .border).rounded(.card)
-            .child(kit.Gap.w(6 * scale))
-            .child(kit.IconTile.new(.image, height).text_color(.muted).icon_size(.normal))
-            .child(kit.Label.small(label).text_color(.muted).whitespace_nowrap())
-            .child(kit.Gap.w(12 * scale)));
+        const id = (try kit.Tag.draw(ctx, @src(), label, .{
+            .key = .{ .number = i },
+            .tag = "image_chip",
+            .icon = .image,
+            .removable = false,
+        })).id;
         if (ctx.box_of(id)) |box| {
             const target: titan.context.Target = .{ .id = id, .box = box };
             for (ctx.frame_events()) |*ev| {
@@ -605,9 +602,9 @@ pub fn draw_image_chips(
     return action;
 }
 
-/// The height of an image chip: a small line and 8 (reference: src/gui/app_layout.odin:584).
+/// The height of an image chip, a `Tag`: a compact control, or one line in cells.
 pub fn image_chip_height(ctx: *const Context) f32 {
-    return ctx.text_size(.small, "Ag").height + 8 * (ctx.metrics.line / 20);
+    return ctx.metrics.control_height(.compact);
 }
 
 /// Filters user message attachments to only the ones currently expanded inline below the bubble.

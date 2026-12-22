@@ -11,22 +11,10 @@ const Key = titan.id.Key;
 const Source = std.lang.SourceLocation;
 
 pub const PAGE_WIDTH_MAX = titan.components.SettingsRow.PAGE_WIDTH_MAX;
-/// The width of a value field (fonts, voice model, subagent profiles, skills).
-pub const VALUE_FIELD_WIDTH: f32 = 240;
 /// Minimum width of a value field on a narrow page.
 pub const VALUE_FIELD_WIDTH_MIN: f32 = 80;
-/// The width of a select field.
-pub const SELECT_WIDTH: f32 = 150;
 /// Duration a jumped-to settings row stays highlighted after search navigation.
 pub const FLASH_MS: u64 = 1600;
-
-/// Fit a value field to the available page width (reference: src/gui/app_settings.odin:36).
-pub fn field_width(ctx: *const Context, page_width: f32) f32 {
-    const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
-    const min_w = if (ctx.metrics.unit == .pixel) VALUE_FIELD_WIDTH_MIN * scale else 12;
-    const target_w = if (ctx.metrics.unit == .pixel) VALUE_FIELD_WIDTH * scale else 24;
-    return @max(@min(target_w, page_width), min_w);
-}
 
 /// A length in logical pixels in the frame's unit; `cells`: the length in a cell frame.
 pub fn px(ctx: *const Context, pixels: f32, cells: f32) f32 {
@@ -47,11 +35,13 @@ pub fn column_width(ctx: *const Context) f32 {
     }
     return viewport_cap;
 }
-pub fn capped_px(ctx: *const Context, pixels: f32, cells: f32) f32 {
-    const wanted = ctx.metrics.px(pixels, cells);
+/// The width of a control in a settings row, less when the page is narrower than the control.
+pub fn control_width(ctx: *const Context, width: titan.metrics.ControlWidth) f32 {
+    const wanted = ctx.metrics.control_width(width);
     if (ctx.metrics.unit != .pixel) return wanted;
     return @min(wanted, column_width(ctx));
 }
+
 pub const NoteOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -79,7 +69,7 @@ pub fn note(ctx: *Context, src: Source, text: []const u8, options: NoteOptions) 
 }
 
 // reference: src/gui/app_settings.odin:36, :108 (set_field_w, set_word_cut)
-test "settings controls: word_cut preserves path ends and field_width clamps to page width" {
+test "settings controls: word_cut keeps path ends and a control fits a narrow page" {
     const word_cut = titan.components.SettingsRow.word_cut;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -91,9 +81,10 @@ test "settings controls: word_cut preserves path ends and field_width clamps to 
     const Probe = struct {
         checked: bool = false,
         pub fn run(p: *@This(), c: *Context) Error!void {
-            std.debug.assert(field_width(c, 400) == VALUE_FIELD_WIDTH);
-            std.debug.assert(field_width(c, 160) == 160);
-            std.debug.assert(field_width(c, 40) == VALUE_FIELD_WIDTH_MIN);
+            std.debug.assert(control_width(c, .long) == c.metrics.control_width(.long));
+            c.metrics.size.width = 40;
+            std.debug.assert(control_width(c, .long) == VALUE_FIELD_WIDTH_MIN);
+            c.metrics.size.width = 800;
 
             var buf: [64]u8 = undefined;
             const spaced = word_cut(c, .ui, "two words here", 20, &buf);

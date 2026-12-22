@@ -475,6 +475,45 @@ pub const Semantic = enum(u8) {
     tree_item,
     progress,
     status,
+
+    /// A role that a person acts on with the pointer.
+    pub fn is_control(role: Semantic) bool {
+        return switch (role) {
+            .button,
+            .toggle,
+            .list_item,
+            .segmented,
+            .text_field,
+            .link,
+            .choice,
+            .checkbox,
+            .radio,
+            .slider,
+            .tab,
+            .menu_item,
+            .tree_item,
+            => true,
+            .none,
+            .group,
+            .text,
+            .menu,
+            .dialog,
+            .heading,
+            .image,
+            .table,
+            .row,
+            .cell,
+            .progress,
+            .status,
+            => false,
+        };
+    }
+
+    /// Whether the hit area of the role grows (`hit_area`). A link stands in a line of text,
+    /// and the lines around it are text to select.
+    pub fn grows(role: Semantic) bool {
+        return role != .link and role.is_control();
+    }
 };
 
 /// Stored semantic accessibility state flags for an element in one frame.

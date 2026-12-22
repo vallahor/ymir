@@ -400,7 +400,7 @@ fn draw_pane(
             try files.draw_preview(gpa.?, ctx, width, options);
         },
         .tree => switch (files.result) {
-            .loading => try draw_loading(ctx, "files_loading", "files_loading_spinner"),
+            .loading => try draw_loading(ctx, "files_loading"),
             .failed => |reason| {
                 const message = switch (reason) {
                     .refused => "File search refused",
@@ -437,14 +437,8 @@ fn draw_pane(
     }
 }
 
-fn draw_loading(ctx: *titan.Context, tag: []const u8, spinner_tag: []const u8) Error!void {
-    const row = try elements.open(ctx).begin_and_close(
-        ctx,
-        div().at(@src()).tag(tag).w(.grow).p(.md).gap(.sm).items_center(),
-    );
-    defer row.end(ctx);
-    try kit.Spinner.draw(ctx, @src(), .{ .tag = spinner_tag, .size = .compact });
-    _ = try titan.label(ctx, @src(), "Loading paths…", .{ .color = .muted });
+fn draw_loading(ctx: *titan.Context, tag: []const u8) Error!void {
+    try kit.LoadingRow.show(ctx, @src(), "Loading paths…", .{ .tag = tag });
 }
 
 fn draw_empty_project(files: *Files, ctx: *titan.Context) Error!void {
@@ -659,7 +653,7 @@ fn draw_matches(
     options: Options,
 ) Error!void {
     if (files.result == .loading) {
-        return draw_loading(ctx, "files_finder_loading", "files_finder_loading_spinner");
+        return draw_loading(ctx, "files_finder_loading");
     }
     if (files.result != .ready) return;
     var buffer: [PATHS_MAX]Match = undefined;
@@ -1726,7 +1720,9 @@ test "files view: empty and loading states show action or spinner, never both" {
         // Loading state: shows spinner and loading text, never the empty state text.
         _ = try t.settle(ctx, &screen);
         try testing.expect(ctx.find_tag("files_loading") != null);
-        try testing.expect(ctx.find_tag("files_loading_spinner") != null);
+        for (kit.Spinner.GLYPHS) |glyph| {
+            if (std.mem.find(u8, t.recorded(), glyph) != null) break;
+        } else return error.NoSpinner;
         try testing.expect(ctx.find_tag("files_empty") == null);
         try testing.expect(std.mem.find(u8, t.recorded(), "Loading paths…") != null);
         try testing.expect(std.mem.find(u8, t.recorded(), "No project files found") == null);

@@ -20,6 +20,8 @@ pub const Look = struct {
     width: element.Sizing = .grow,
     title_tag: []const u8 = "",
     close_tag: []const u8 = "",
+    /// The accessible name of the close button of `show`; it names the dialog.
+    close_label: []const u8 = CLOSE_LABEL,
 };
 
 const CLOSE_TOOLTIP = "Close (Esc)";
@@ -52,6 +54,6 @@ pub fn show(ctx: *Context, comptime src: SourceLocation, title: []const u8, look
     return IconButton.button(ctx, @src(), .close, .{
         .tag = look.close_tag,
         .tooltip_text = CLOSE_TOOLTIP,
-        .accessible_label = CLOSE_LABEL,
+        .accessible_label = look.close_label,
     });
 }
