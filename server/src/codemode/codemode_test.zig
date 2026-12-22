@@ -9459,6 +9459,78 @@ test "codemode edit: unified edit separates string expect from count and takes a
     try expect_has(fail_res.text, "fail-ok");
 }
 
+test "codemode edit: a folder selects the files that grep searches" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const dir = tree.tmp.dir;
+    // The fixture is its own repository, so no ignore file above it applies.
+    try dir.createDirPath(io, ".git");
+    for ([_][]const u8{ "src/deep", "src/build", "src/.hidden" }) |folder| {
+        try dir.createDirPath(io, folder);
+    }
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/deep/.gitignore", .data = "generated.zig\n" });
+    const kept = [_][]const u8{ "src/keep.zig", "src/deep/keep.zig" };
+    const left_out = [_][]const u8{
+        "src/deep/generated.zig",
+        "src/build/out.zig",
+        "src/.hidden/state.zig",
+    };
+    const before = "const old_name = 1;\n";
+    for (kept ++ left_out) |path| try dir.writeFile(io, .{ .sub_path = path, .data = before });
+
+    const scopes = try tree.run(
+        \\local want = table.concat(grep{pattern="old_name", path="src"}.paths, " ")
+        \\local function got(target)
+        \\  target.find = "old_name"
+        \\  target.with = "new_name"
+        \\  target.dry = true
+        \\  local paths = edit(target).changed_paths
+        \\  table.sort(paths)
+        \\  return table.concat(paths, " ")
+        \\end
+        \\return table.concat({
+        \\  want,
+        \\  got{path="src"},
+        \\  got{path="./src/"},
+        \\  got{path="."},
+        \\  got{paths={"src", "./src/keep.zig"}},
+        \\}, "\n")
+    );
+    errdefer std.debug.print("{s}\n", .{scopes.text});
+    try testing.expect(!scopes.is_error);
+    const row = "src/deep/keep.zig src/keep.zig";
+    const listed = "./src/keep.zig src/deep/keep.zig";
+    try expect_has(
+        scopes.text,
+        row ++ "\n" ++ row ++ "\n" ++ row ++ "\n" ++ row ++ "\n" ++ listed,
+    );
+
+    const edited = try tree.run("edit{path='src', find='old_name', with='new_name'}");
+    try testing.expect(!edited.is_error);
+    var buffer: [64]u8 = undefined;
+    for (kept) |path| {
+        const after = try dir.readFile(io, path, &buffer);
+        try testing.expectEqualStrings("const new_name = 1;\n", after);
+    }
+    for (left_out) |path| {
+        errdefer std.debug.print("written: {s}\n", .{path});
+        try testing.expectEqualStrings(before, try dir.readFile(io, path, &buffer));
+    }
+
+    // A path that names an ignored file still edits that file.
+    const named = try tree.run(
+        "edit{path='src/build/out.zig', find='old_name', with='new_name'}",
+    );
+    try testing.expect(!named.is_error);
+    try testing.expectEqualStrings(
+        "const new_name = 1;\n",
+        try dir.readFile(io, "src/build/out.zig", &buffer),
+    );
+}
+
 test "codemode expect: http and namespaces honor expect/always and check keys" {
     var tree: GrepTree = undefined;
     try tree.init();

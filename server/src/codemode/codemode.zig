@@ -7285,6 +7285,7 @@ const Link = struct {
     const UNIFIED_VTABLE: file_helpers.Files.VTable = .{
         .read = read,
         .find = find,
+        .list_folder = list_folder,
         .write = write,
         .claim = claim,
         .auto_claim = claim,
@@ -7515,6 +7516,46 @@ const Link = struct {
                 else => return .{ .err = "find gave no file list" },
             };
         return .{ .paths = details.paths, .truncated = details.truncated };
+    }
+
+    /// The scan of grep{path=folder}: the same walk, ignore rules and read gate. A find pattern
+    /// is an override of the ignore rules, so it cannot stand for a folder.
+    fn list_folder(
+        context: *anyopaque,
+        arena: Allocator,
+        folder: []const u8,
+        limit: u32,
+    ) LuaFailure!file_helpers.Found {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const runner = link.runner;
+        const io = runner.options.io orelse return .{ .err = "no workspace to list" };
+        if (runner.options.root.len == 0) return .{ .err = "no workspace to list" };
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = folder }, .{});
+        if (try gate_check(link.ev, "find", args)) |why| return .{ .err = why };
+        var read_filter: capability.ReadFilter = undefined;
+        const ctx: unified_grep.GrepContext = .{
+            .io = io,
+            .root_path = runner.options.root,
+            .finder = if (runner.options.explore) |explore| explore.finder else null,
+            .stop = runner.options.stop,
+            .deadline_ms = scan_deadline_ms(runner),
+            .scratch_gpa = runner.gpa,
+            .allows_read = try grep_read_gate(runner, arena, &read_filter),
+        };
+        const found = unified_grep.execute(arena, &ctx, .{
+            .path = folder,
+            .scan_max = limit,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |rest| {
+                // The script's deadline passed in the scan: the run stops as at any point.
+                if (rest == error.Timeout) try eval.check_stop(link.ev, 0);
+                return .{
+                    .err = try unified_grep.format_error_with_context(arena, &ctx, rest, folder),
+                };
+            },
+        };
+        return .{ .paths = found.unique_paths, .truncated = found.rows_truncated };
     }
 
     fn write(

@@ -77,6 +77,13 @@ pub const Files = struct {
             pattern: []const u8,
             limit: u32,
         ) Failure!Found,
+        /// The files under `folder` that grep{path=folder} searches.
+        list_folder: ?*const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            folder: []const u8,
+            limit: u32,
+        ) Failure!Found = null,
         /// Claim the batch before the first write; "": granted.
         claim: ?*const fn (
             context: *anyopaque,
@@ -110,6 +117,16 @@ pub const Files = struct {
     }
     pub fn find(files: Files, arena: Allocator, pattern: []const u8, limit: u32) Failure!Found {
         return files.vtable.find(files.context, arena, pattern, limit);
+    }
+    pub fn list_folder(
+        files: Files,
+        arena: Allocator,
+        folder: []const u8,
+        limit: u32,
+    ) Failure!Found {
+        const list = files.vtable.list_folder orelse
+            return .{ .err = "is a folder, not a file" };
+        return list(files.context, arena, folder, limit);
     }
     pub fn write(
         files: Files,
