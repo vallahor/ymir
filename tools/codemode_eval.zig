@@ -800,10 +800,14 @@ fn run_edit_task(
     Io.Dir.cwd().deleteTree(io, dir) catch |err| return err;
     try Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(arena, "{s}/src", .{dir}));
     for (EDIT_FILES) |name| {
-        const shown = try std.process.run(arena, io, .{ .argv = &.{
-            "git",                                                                                "show",
-            try std.fmt.allocPrint(arena, "{s}:server/src/platform/{s}", .{ EDIT_COMMIT, name }),
-        }, .stdout_limit = .limited(1 << 20) });
+        const spec = try std.fmt.allocPrint(arena, "{s}:server/src/platform/{s}", .{
+            EDIT_COMMIT, name,
+        });
+        const argv: []const []const u8 = &.{ "git", "show", spec };
+        const shown = try std.process.run(arena, io, .{
+            .argv = argv,
+            .stdout_limit = .limited(1 << 20),
+        });
         if (!exited_zero(shown.term)) return error.FixtureMissing;
         const path = try std.fmt.allocPrint(arena, "{s}/src/{s}", .{ dir, name });
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = shown.stdout });
@@ -823,7 +827,9 @@ fn run_edit_task(
         .stderr_limit = .limited(512 << 10),
     });
     const wall_ms = t0.untilNow(io, .awake).toMilliseconds();
-    const log_path = try std.fmt.allocPrint(arena, "{s}/{s}-r{d}.jsonl", .{ out_dir, task.id, rep });
+    const log_path = try std.fmt.allocPrint(arena, "{s}/{s}-r{d}.jsonl", .{
+        out_dir, task.id, rep,
+    });
     try Io.Dir.cwd().writeFile(io, .{
         .sub_path = log_path,
         .data = if (res.stdout.len > 0) res.stdout else res.stderr,

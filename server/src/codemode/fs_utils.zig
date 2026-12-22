@@ -782,7 +782,7 @@ fn push_str(ev: *Eval, arr: TableId, idx_1based: usize, val: []const u8) Allocat
 fn format_human_bytes(arena: Allocator, bytes: u64) Allocator.Error![]const u8 {
     if (bytes < 1024) return arena.print("{d} B", .{bytes});
     const units = [_][]const u8{ "KiB", "MiB", "GiB", "TiB" };
-    var val: f64 = @floatFromInt(bytes);
+    var val: f64 = @as(f64, @floatFromInt(bytes)) / 1024.0;
     var unit_idx: usize = 0;
     while (val >= 1024.0 and unit_idx + 1 < units.len) {
         val /= 1024.0;
@@ -3619,6 +3619,20 @@ fn exec_unzip(
 
 const testing = std.testing;
 
+test "fs_utils: a size in bytes has the unit of its power of 1024" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { bytes: u64, want: []const u8 }{
+        .{ .bytes = 1023, .want = "1023 B" },
+        .{ .bytes = 3000, .want = "2.9 KiB" },
+        .{ .bytes = 1024 * 1024, .want = "1.0 MiB" },
+        .{ .bytes = 5 << 40, .want = "5.0 TiB" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.want, try format_human_bytes(arena, case.bytes));
+    }
+}
 test "fs_utils: sanitize_archive_rel_path blocks zip-slip and strips components" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
