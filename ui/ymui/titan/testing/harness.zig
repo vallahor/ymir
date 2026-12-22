@@ -10,6 +10,7 @@ const clock = @import("clock.zig");
 const query = @import("query.zig");
 const diagnostics = @import("diagnostics.zig");
 const animation = @import("animation.zig");
+const lint = @import("lint.zig");
 
 const Allocator = std.mem.Allocator;
 const sim = ymui.sim;
@@ -102,7 +103,8 @@ pub fn TestHarness(comptime App: type) type {
             @as(*App, undefined),
         ))).error_union.error_set;
         pub const Error = FrameError || sim.Error || clock.Error || query.CaptureError ||
-            query.FindError || error{ DidNotSettle, FiredFull };
+            query.FindError ||
+            error{ DidNotSettle, FiredFull, FocusWalkFull };
 
         gpa: Allocator,
         ctx: *Context,
@@ -370,6 +372,102 @@ pub fn TestHarness(comptime App: type) type {
             if (occluded) return 0;
             if (!h.needs_frame()) return 0;
             return h.settle(app);
+        }
+
+        /// Draws one frame and checks its layout. The report lives in `arena`.
+        pub fn lint_frame(
+            h: *Harness,
+            app: *App,
+            arena: Allocator,
+            allow: []const lint.Allow,
+        ) Error!lint.Report {
+            const f = try h.frame(app);
+            return lint.check(arena, &f, h.ctx, .{ .allow = allow, .measure = .of(&h.sim) });
+        }
+
+        /// The same scene at each size of `lint.SWEEP_SIZES`, with the lint on each; the size
+        /// from before the sweep is set again.
+        pub fn lint_sizes(
+            h: *Harness,
+            app: *App,
+            arena: Allocator,
+            allow: []const lint.Allow,
+        ) Error![lint.SWEEP_SIZES.len]lint.Report {
+            const before = h.sim.testing.frame_metrics.size;
+            var reports: [lint.SWEEP_SIZES.len]lint.Report = undefined;
+            for (&reports, lint.SWEEP_SIZES) |*report, size| {
+                _ = try h.resize(app, size.width, size.height);
+                report.* = try h.lint_frame(app, arena, allow);
+            }
+            _ = try h.resize(app, before.width, before.height);
+            return reports;
+        }
+
+        /// Presses Tab (or Shift+Tab) until a stop comes again; `out` gets the stops in the
+        /// order of the walk. A field that keeps Tab for itself ends the walk.
+        pub fn focus_walk(
+            h: *Harness,
+            app: *App,
+            direction: enum { forward, backward },
+            out: []ymui.Id,
+        ) Error![]const ymui.Id {
+            var len: u32 = 0;
+            while (true) {
+                _ = try h.key(app, .tab, .{ .shift = direction == .backward });
+                const at = h.ctx.focus;
+                if (at == .none) return out[0..len];
+                if (std.mem.findScalar(ymui.Id, out[0..len], at) != null) return out[0..len];
+                if (len >= out.len) return error.FocusWalkFull;
+                out[len] = at;
+                len += 1;
+            }
+        }
+
+        /// Enter on the focused `opener` opens its layer (elements appear); Escape closes
+        /// it and gives the focus back to `opener`.
+        pub fn expect_escape_returns(
+            h: *Harness,
+            app: *App,
+            opener: query.Query,
+            diag: *Diagnostics,
+        ) (Error || query.ExpectError)!void {
+            try h.expect(opener, .{ .focused = true }, diag);
+            const closed: i64 = @intCast(h.snapshot.nodes.len);
+            _ = try h.key(app, .enter, .none);
+            const opened: i64 = @intCast(h.snapshot.nodes.len);
+            if (opened <= closed) {
+                diag.mismatch("open layer", .tab_stops, .none, .{ .integer = opened });
+                return error.ExpectationFailed;
+            }
+            _ = try h.key(app, .escape, .none);
+            const after: i64 = @intCast(h.snapshot.nodes.len);
+            if (after != closed) {
+                diag.mismatch(
+                    "closed layer",
+                    .tab_stops,
+                    .{ .integer = closed },
+                    .{ .integer = after },
+                );
+                return error.ExpectationFailed;
+            }
+            return h.expect(opener, .{ .focused = true }, diag);
+        }
+
+        /// Types `text` and expects it in the value of `field`, not in another element.
+        pub fn expect_typed(
+            h: *Harness,
+            app: *App,
+            field: query.Query,
+            text: []const u8,
+            diag: *Diagnostics,
+        ) (Error || query.ExpectError)!void {
+            const before = (try h.find(field, diag)).value.len;
+            _ = try h.type_text(app, text);
+            const after = try h.find(field, diag);
+            if (after.value.len == before + text.len and
+                std.mem.find(u8, after.value, text) != null) return;
+            diag.mismatch(after.id_path, .value, .{ .text = text }, .{ .text = after.value });
+            return error.ExpectationFailed;
         }
 
         fn needs_frame(h: *const Harness) bool {
