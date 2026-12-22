@@ -3607,7 +3607,7 @@ fn expect_toast_record(
                     try testing.expectEqual(close.center(), item.box.center());
                     try testing.expectEqual(16, item.box.width);
                     try testing.expectEqual(16, item.box.height);
-                    try testing.expectEqual(theme.colors.get(.faint), label.color);
+                    try testing.expectEqual(theme.colors.get(.faint_text), label.color);
                     found_icon = true;
                 }
             },
