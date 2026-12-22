@@ -1043,9 +1043,14 @@ pub const Panel = struct {
         {
             switch (panel.tab) {
                 .status => panel.open_in_files(panel.cursor),
-                .files => switch (panel.line_at(.files, panel.line_of_cursor(.files, panel.cursor))) {
-                    .staged_file, .working_file => |idx| panel.toggle_open("p", panel.files.items[idx].path),
-                    else => unreachable,
+                .files => {
+                    const line = panel.line_of_cursor(.files, panel.cursor);
+                    switch (panel.line_at(.files, line)) {
+                        .staged_file, .working_file => |idx| {
+                            panel.toggle_open("p", panel.files.items[idx].path);
+                        },
+                        else => unreachable,
+                    }
                 },
                 .branches, .commits, .stash, .worktrees => return false,
             }
@@ -1756,7 +1761,8 @@ pub const Panel = struct {
     fn draw_staged_header(panel: *Panel, ctx: *Context) Error!void {
         const n_staged = panel.staged_count();
         var hdr_buf: [48]u8 = undefined;
-        const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch "Staged changes";
+        const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch
+            "Staged changes";
         const header = kit.SectionHeader.new(hdr).tag("git_staged_hdr");
         try header.begin(ctx, @src());
 
