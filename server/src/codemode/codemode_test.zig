@@ -8263,9 +8263,9 @@ const GLOB_TREE = [_][]const u8{
 };
 
 /// The files of GLOB_TREE that a walk from the root gives with no glob.
-const GLOB_ALL = ".shown/s.ts lib/x.ts src/a/one.ts src/a/tests/t.ts src/build/b.ts src/main.zig " ++
-    "src/main_test.zig src/tests/deep.zig src/two.ts target/t.zig tests/root.zig top.zig " ++
-    "top_test.zig zig-out/z.zig";
+const GLOB_ALL = ".shown/s.ts lib/x.ts src/a/one.ts src/a/tests/t.ts src/build/b.ts " ++
+    "src/main.zig src/main_test.zig src/tests/deep.zig src/two.ts target/t.zig " ++
+    "tests/root.zig top.zig top_test.zig zig-out/z.zig";
 
 /// `path` (as Lua), `glob`, and the files that each tool must give.
 const GLOB_CASES = [_]struct { []const u8, []const u8, []const u8 }{
@@ -8323,7 +8323,11 @@ const GLOB_CASES = [_]struct { []const u8, []const u8, []const u8 }{
     .{ "\"src/\"", "a/**", "src/a/one.ts src/a/tests/t.ts" },
     .{ "\"./src\"", "a/*.ts", "src/a/one.ts" },
     .{ "\"src/a\"", "skip.ts", "" },
-    .{ "{\"src\",\"lib\"}", "*.ts,!**/tests/**", "lib/x.ts src/a/one.ts src/build/b.ts src/two.ts" },
+    .{
+        "{\"src\",\"lib\"}",
+        "*.ts,!**/tests/**",
+        "lib/x.ts src/a/one.ts src/build/b.ts src/two.ts",
+    },
 };
 
 /// A session with the file tools and the repository queries on one folder.
