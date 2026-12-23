@@ -8514,6 +8514,23 @@ test "codemode files: a filter by kind is the same as a table, as a callback and
     try expect_has(depth.text, "this row has no `depth`");
 }
 
+test "codemode read: a long line is whole in content and lines at the first and the second read" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const long: [3000]u8 = @splat('a');
+    const data = "[\"" ++ long ++ "\"]\nend\n";
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "long.json", .data = data });
+    const got = try tree.run(
+        \\local a = read{path="long.json"}
+        \\local b = read{path="long.json"}
+        \\return "first " .. #a.content .. " " .. #a.lines[1] .. " " .. #json.decode(a.lines[1])[1]
+        \\  .. " second " .. #b.content .. " " .. #b.lines[1]
+    );
+    errdefer std.debug.print("long line: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "first 3008 3004 3000 second 3008 3004");
+}
 test "codemode symbols: a large key list, `not` in count_if and a definition kind reach the scan" {
     var tree: GlobTree = undefined;
     try tree.init();
