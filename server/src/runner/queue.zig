@@ -82,6 +82,12 @@ pub fn full(queue: *const Queue) bool {
     return queue.entries.items.len >= QUEUE_MAX;
 }
 
+/// More than QUEUE_MAX prompts: an open found the row of a started prompt too. No other prompt gets
+/// a row until one leaves.
+pub fn over_full(queue: *const Queue) bool {
+    return queue.entries.items.len > QUEUE_MAX;
+}
+
 /// Adds an entry at the end; the strings are copied. The caller checks `full` first.
 pub fn push(
     queue: *Queue,
@@ -160,6 +166,10 @@ pub fn view(
 // restored prompt gets the same user item as the original turn/start reply.
 const SavedAuthor = session.QueueAuthor;
 const saved_item = "json_extract(queue.author, '$.item')";
+/// The user items that the agent of the session `?` has in its history; null for the other rows.
+const history_items = "(SELECT CASE WHEN instr(data, '\"ymirUserItem\":') > 0 AND " ++
+    "json_valid(data) AND json_extract(data, '$.ymirUserItem.session') = ? " ++
+    "THEN json_extract(data, '$.ymirUserItem.id') END FROM agent_message)";
 pub const SaveError = sqlite.Error || codec.EncodeError;
 pub const LoadError = sqlite.Error || codec.DecodeError || std.mem.Allocator.Error ||
     error{ InvalidQueue, QueueTooLarge };
@@ -196,6 +206,18 @@ pub fn discard(db: session.Db, id: []const u8) sqlite.Error!void {
     _ = try statement.step();
 }
 
+/// Deletes the row of a prompt that the agent did not accept. A prompt that is already in its
+/// history keeps the row: the next open shows it and does not send it again.
+pub fn discard_unread(db: session.Db, session_id: []const u8, id: []const u8) sqlite.Error!void {
+    if (!try MessageLog.has_table(db)) return discard(db, id);
+    var statement = try db.prepare("DELETE FROM queue WHERE " ++ saved_item ++ " = ? AND " ++
+        "coalesce(" ++ saved_item ++ " IN " ++ history_items ++ ", 0) = 0");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_text(2, session_id);
+    _ = try statement.step();
+}
+
 /// True when the user item `id` is in the transcript.
 pub fn delivered(db: session.Db, id: []const u8) sqlite.Error!bool {
     var statement = try db.prepare("SELECT 1 FROM item WHERE id = ? AND kind = 'user_message'");
@@ -214,10 +236,7 @@ pub fn read_by_agent(
 ) (sqlite.Error || std.mem.Allocator.Error)![]const []const u8 {
     if (!try MessageLog.has_table(db)) return &.{};
     var statement = try db.prepare("SELECT " ++ saved_item ++ " FROM queue WHERE " ++ saved_item ++
-        " IN (SELECT CASE WHEN instr(data, '\"ymirUserItem\":') > 0 AND json_valid(data) AND " ++
-        "json_extract(data, '$.ymirUserItem.session') = ? " ++
-        "THEN json_extract(data, '$.ymirUserItem.id') END FROM agent_message) " ++
-        "ORDER BY pos, id LIMIT ?");
+        " IN " ++ history_items ++ " ORDER BY pos, id LIMIT ?");
     defer statement.finalize();
     try statement.bind_text(1, session_id);
     try statement.bind_int(2, ROWS_MAX);

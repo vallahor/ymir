@@ -59,6 +59,7 @@ const fold_outline = @import("fold_outline.zig");
 const fold_regions = @import("fold_regions.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const PolicyGate = @import("../policy/gate.zig");
+const audit = @import("../policy/audit.zig");
 const PluginHost = @import("../plugin/host.zig");
 const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
@@ -1035,11 +1036,12 @@ fn start_prompt(
     var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
     defer mention_arena.deinit();
     const arena = mention_arena.allocator();
-    var model_input = try native.expand_mentions(arena, input);
+    const item = if (user) |value| value.id else null;
+    var model_input = try native.expand_mentions(arena, input, item);
     if (model_prefix.len > 0) {
         model_input.text = try std.mem.concat(arena, u8, &.{ model_prefix, model_input.text });
     }
-    native.append_prompt(model_input, if (user) |item| item.id else null) catch |err| switch (err) {
+    native.append_prompt(model_input, item) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HistoryFull => {
             try native.push_prompt_item(user, input);
@@ -2187,23 +2189,33 @@ fn read_steer(native: *Native, steer: Steer) TurnError!?OwnedInput {
     var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
     defer mention_arena.deinit();
     const arena = mention_arena.allocator();
-    var model_input = try native.expand_mentions(arena, input);
+    const item = if (steer.user) |user| user.a else null;
+    var model_input = try native.expand_mentions(arena, input, item);
     model_input.text = try std.mem.concat(arena, u8, &.{ steer.model_prefix, model_input.text });
     var read: ?OwnedInput = if (steer.user == null) null else try .init(native.gpa, input);
     errdefer if (read) |*value| value.deinit(native.gpa);
     // Each steer starts a user step, including a steer with no images.
-    try native.append_prompt(model_input, if (steer.user) |item| item.a else null);
+    try native.append_prompt(model_input, item);
     return read;
 }
 
 /// The input for the model: `input` with the source that its mentions name, when the result is a
-/// valid envelope.
+/// valid envelope. The policy log gets each read with the user item `id`: a fork before that item
+/// leaves the read out.
 fn expand_mentions(
     native: *Native,
     arena: Allocator,
     input: protocol.Input,
+    id: ?[]const u8,
 ) Allocator.Error!protocol.Input {
-    const reader: mention.Reader = .{ .context = native, .read_fn = mention_read };
+    var reads: MentionReads = .{
+        .native = native,
+        .call_id = if (id) |item|
+            try arena.print("{s}{s}", .{ audit.ITEM_MENTION_PREFIX, item })
+        else
+            MENTION_CALL_ID,
+    };
+    const reader: mention.Reader = .{ .context = &reads, .read_fn = mention_read };
     const text = (try mention.expand(arena, input.text, reader)) orelse return input;
     const boundary: i64 = @intCast(input.text.len);
     _ = mention.mention_envelope(arena, text, boundary) catch |err| switch (err) {
@@ -2222,6 +2234,11 @@ fn expand_mentions(
 
 const MENTION_CALL_ID = "mention";
 const MENTION_ASK = "the read needs approval: an eager mention does not ask; source not supplied";
+/// The reads of one input, for one `mention.expand` call.
+const MentionReads = struct {
+    native: *Native,
+    call_id: []const u8,
+};
 
 /// A mention's read: the gate first, as for the model's calls, then the read tool.
 fn mention_read(
@@ -2230,10 +2247,11 @@ fn mention_read(
     args_json: []const u8,
     source_left: *u32,
 ) Allocator.Error!mention.Read {
-    const native = from(context);
+    const reads: *const MentionReads = @ptrCast(@alignCast(context));
+    const native = reads.native;
     if (native.stopped()) return .{ .text = "stopped before mention read", .failed = true };
     switch (native.gate.check(.{
-        .id = MENTION_CALL_ID,
+        .id = reads.call_id,
         .name = "read",
         .args = args_json,
         .stop = &native.stop,

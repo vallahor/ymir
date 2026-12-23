@@ -1646,7 +1646,7 @@ fn oracle_seed_file(
 /// An idle oracle takes the calls that wait for main (only calls, only while it is their
 /// handler) and answers them in one turn.
 fn oracle_answer(runner: *Runner) !void {
-    if (runner.busy()) return;
+    if (runner.busy() or runner.queue.over_full()) return;
     if (!valid_session_id(runner.oracle_source)) return;
     var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
     const recipient = recipient_of(&recipient_buffer, runner.oracle_source);
@@ -2927,14 +2927,21 @@ fn begin_prompt(
     };
     // The agent saves the input before the runner can save its user item. With this row the next
     // runner knows a prompt that is only in the history, and gives a lost one to the agent.
-    if (source == .user) try Queue.save(
-        user,
-        arena,
-        runner.writer.db,
-        runner.writer.last_seq + 1,
-        runner.clock.wall_ms(),
-    );
-    if (try runner.agent.submit(user, .prompt, model_prefix)) |accepted| {
+    if (source == .user) {
+        assert(!runner.queue.over_full());
+        const db = runner.writer.db;
+        const position = runner.writer.last_seq + 1;
+        try Queue.save(user, arena, db, position, runner.clock.wall_ms());
+    }
+    const submitted = runner.agent.submit(user, .prompt, model_prefix) catch |err| {
+        // The sender gets this error: the prompt must not start again at the next open.
+        if (source == .user) {
+            Queue.discard_unread(runner.writer.db, runner.session_id, user.id) catch |failure|
+                std.log.warn("runner: the row of a failed prompt was not deleted: {t}", .{failure});
+        }
+        return err;
+    };
+    if (submitted) |accepted| {
         assert(accepted);
         // Shown now: a stop drops the outputs that the runner did not take yet.
         const output = runner.agent.next() orelse unreachable;
@@ -6123,11 +6130,7 @@ fn turn_start(
     }
     // A prompt waits for a user's shell line as for a turn.
     const was_busy = runner.busy() or runner.user_command != null or runner.queue.len() > 0;
-    if (was_busy and runner.queue.full()) {
-        var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
-        rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
-        return runner.reply_error(message.id, rpc_error);
-    }
+    if (was_busy and runner.queue.full()) return runner.refuse_full_queue(message.id);
     // The user acts: held mail goes with this message.
     runner.mail_release();
     const said_id = try runner.capture_user_said(arena, input.text, caller.author);
@@ -6168,6 +6171,12 @@ fn turn_start(
         .queued = was_busy,
         .seq = runner.writer.last_seq,
     });
+}
+
+fn refuse_full_queue(runner: *Runner, id: codec.Raw) !void {
+    var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
+    rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
+    return runner.reply_error(id, rpc_error);
 }
 
 /// The same user control is available to a client without a slash-command parser.
@@ -8530,6 +8539,8 @@ fn turn_interrupt(
             );
         }
     }
+    // The row of `then` comes on top of the queue, and an open reads one row over QUEUE_MAX.
+    if (has_then and runner.queue.over_full()) return runner.refuse_full_queue(message.id);
     // The agent's stop flag is set also when no turn runs: the next prompt clears it.
     const aborted = runner.agent.abort();
     runner.mail_wait_cancelled = true;

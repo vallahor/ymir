@@ -1014,6 +1014,17 @@ test "runner: a queue/clear that fails keeps each prompt in the queue and in its
     try testing.expectEqual(2, runner.queue.len());
     try testing.expectEqual(2, try queue_rows(db));
     try db.exec("DROP TRIGGER refused");
+    // Each statement runs, then the COMMIT itself fails.
+    try db.exec("PRAGMA foreign_keys = ON; CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY); " ++
+        "CREATE TEMP TABLE child (id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED); " ++
+        "CREATE TEMP TRIGGER no_commit AFTER DELETE ON main.queue " ++
+        "BEGIN INSERT INTO child VALUES (1); END");
+    const seq = runner.writer.last_seq;
+    if (runner.handle_line(clear)) |_| return error.Cleared else |_| {}
+    try testing.expectEqual(2, runner.queue.len());
+    try testing.expectEqual(2, try queue_rows(db));
+    try testing.expectEqual(seq, runner.writer.last_seq);
+    try db.exec("DROP TRIGGER no_commit");
     for (0..FAILURES_MAX) |fail_index| {
         var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
         runner.gpa = failing.allocator();
@@ -1024,6 +1035,39 @@ test "runner: a queue/clear that fails keeps each prompt in the queue and in its
     } else return error.NeverCleared;
     try testing.expectEqual(0, runner.queue.len());
     try testing.expectEqual(0, try queue_rows(db));
+}
+
+test "runner: no prompt gets a row while an open has one row over QUEUE_MAX" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const interrupt = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\",\"then\":{\"text\":\"now\"}}}";
+    {
+        var runner = try fixture.open();
+        defer runner.close();
+        // The state of a kill in the save of a direct prompt with a full queue.
+        try runner.writer.db.exec("WITH RECURSIVE n(i) AS " ++
+            "(SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 65) " ++
+            "INSERT INTO queue (pos, mode, author, text, images, at) SELECT i, 'queue', " ++
+            "'{\"item\":\"q_' || i || '\",\"author\":" ++
+            "{\"id\":\"u\",\"name\":\"\",\"via\":\"local\"}}', 'p' || i, '[]', 1 FROM n");
+    }
+    var runner = try fixture.open();
+    defer runner.close();
+    try testing.expectEqual(Runner.QUEUE_MAX + 1, runner.queue.len());
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(interrupt);
+    try testing.expectEqual(1, count(fixture.out.written(), "overloaded"));
+    try testing.expectEqual(Runner.QUEUE_MAX + 1, try queue_rows(runner.writer.db));
+    try testing.expect(!runner.busy());
+    // The first prompt starts and leaves the queue: there is a row for `then` again.
+    try runner.step();
+    try testing.expectEqual(Runner.QUEUE_MAX, runner.queue.len());
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(interrupt);
+    try testing.expectEqual(0, count(fixture.out.written(), "overloaded"));
+    try testing.expect(runner.busy());
+    try testing.expectEqual(Runner.QUEUE_MAX, try queue_rows(runner.writer.db));
 }
 
 fn queue_rows(db: session.Db) !i64 {

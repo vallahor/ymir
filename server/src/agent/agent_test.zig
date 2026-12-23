@@ -10384,11 +10384,35 @@ test "queued prompt: a kill between the history save and the user item sends it 
     try expect_sent_once(&rig, copy, "later text");
 }
 
-test "direct prompt: a kill between the history save and the user item sends it once" {
+test "direct prompt: a kill between the history save and the end of its row sends it once" {
+    // The runner dies at the write of the user item, then at the delete of the row.
+    for ([_][:0]const u8{
+        "CREATE TEMP TRIGGER killed BEFORE INSERT ON main.item " ++
+            "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'killed'); END",
+        "CREATE TEMP TRIGGER killed BEFORE DELETE ON main.queue " ++
+            "BEGIN SELECT RAISE(ABORT, 'killed'); END",
+    }) |killed| {
+        var rig: SteerRig = undefined;
+        try rig.open(&.{.{ .script = .{ .text = "done" } }}, null);
+        defer rig.close();
+        const db = rig.runner.writer.db;
+        try db.exec(killed);
+        if (rig.runner.handle_line(SteerRig.START ++ "\"idle text\"}}}")) |_|
+            return error.ItemWritten
+        else |_| {}
+        try rig.wait_read("idle text");
+        const copy = try rig.killed_copy();
+        defer testing.allocator.free(copy);
+        try db.exec("DROP TRIGGER killed");
+        try expect_sent_once(&rig, copy, "idle text");
+    }
+}
+
+test "direct prompt: a kill before the history save starts it one time at the next open" {
+    const store = @import("../store/store.zig");
     var rig: SteerRig = undefined;
     try rig.open(&.{.{ .script = .{ .text = "done" } }}, null);
     defer rig.close();
-    // The runner dies at the write of the user item.
     const db = rig.runner.writer.db;
     try db.exec("CREATE TEMP TRIGGER killed BEFORE INSERT ON main.item " ++
         "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'killed'); END");
@@ -10399,7 +10423,93 @@ test "direct prompt: a kill between the history save and the user item sends it 
     const copy = try rig.killed_copy();
     defer testing.allocator.free(copy);
     try db.exec("DROP TRIGGER killed");
-    try expect_sent_once(&rig, copy, "idle text");
+    {
+        var refusal: store.Refusal = .{};
+        var saved = try store.open(.session, copy, .read_write, &refusal);
+        defer saved.close();
+        try saved.exec("DELETE FROM agent_message");
+    }
+    var reopened: SteerRig = undefined;
+    try reopened.open(&.{.{ .script = .{ .text = "received" } }}, copy);
+    defer reopened.close();
+    reopened.runner.id_epoch += 1;
+    try reopened.settle();
+    try reopened.h.finish();
+    try testing.expectEqual(1, try reopened.shown("idle text"));
+    try testing.expectEqual(0, try reopened.saved_queue("idle text"));
+    try testing.expectEqual(1, reopened.requests("idle text"));
+}
+
+test "direct prompt: a kill before its row or after its item starts nothing at the next open" {
+    for ([_]bool{ false, true }) |has_item| {
+        var rig: SteerRig = undefined;
+        try rig.open(&.{
+            .{ .script = .{ .tool = "ls" } },
+            .{ .script = .{ .text = "done" } },
+        }, null);
+        defer rig.close();
+        const db = rig.runner.writer.db;
+        if (has_item) {
+            try rig.start_held();
+        } else {
+            try db.exec("CREATE TEMP TRIGGER killed BEFORE INSERT ON main.queue " ++
+                "BEGIN SELECT RAISE(ABORT, 'killed'); END");
+            if (rig.runner.handle_line(SteerRig.START ++ "\"first\"}}}")) |_|
+                return error.RowWritten
+            else |_| {}
+        }
+        const copy = try rig.killed_copy();
+        defer testing.allocator.free(copy);
+        rig.release.set(testing.io);
+        var reopened: SteerRig = undefined;
+        try reopened.open(&.{}, copy);
+        defer reopened.close();
+        try reopened.settle();
+        try testing.expect(!reopened.runner.wants_step());
+        try testing.expectEqual(@intFromBool(has_item), try reopened.shown("first"));
+        try testing.expectEqual(0, try reopened.saved_queue("first"));
+        try testing.expectEqual(rig.runner.turns, reopened.runner.turns);
+    }
+}
+
+test "direct prompt: a failed submit deletes its row; a row that the agent read stays" {
+    const Refuse = struct {
+        fn submit(
+            _: *anyopaque,
+            _: seam.UserItem,
+            _: seam.Delivery,
+            _: []const u8,
+        ) error{OutOfMemory}!?bool {
+            return error.OutOfMemory;
+        }
+    };
+    const Queue = @import("../runner/queue.zig");
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    const agent = rig.runner.agent;
+    var vtable = agent.vtable.*;
+    vtable.submit = Refuse.submit;
+    rig.runner.agent.vtable = &vtable;
+    try testing.expectError(
+        error.OutOfMemory,
+        rig.runner.handle_line(SteerRig.START ++ "\"refused\"}}}"),
+    );
+    try testing.expectEqual(0, try rig.saved_queue("refused"));
+    rig.runner.agent = agent;
+
+    try rig.start_held();
+    try rig.queue("steer", "steer text");
+    try rig.queue("queue", "later text");
+    rig.release.set(testing.io);
+    try rig.wait_read("steer text");
+    const db = rig.runner.writer.db;
+    for (rig.runner.queue.entries.items) |entry| try Queue.discard_unread(db, "s_test", entry.id);
+    try testing.expectEqual(1, try rig.saved_queue("steer text"));
+    try testing.expectEqual(0, try rig.saved_queue("later text"));
 }
 
 // A fork has the history rows of its parent, and an old session has rows with no user item.

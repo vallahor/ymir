@@ -24,6 +24,7 @@ const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const oracle_seed = @import("../runner/oracle_seed.zig");
 const MessageLog = @import("../runner/message_log.zig");
+const audit = @import("../policy/audit.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const paths = host.paths;
@@ -1258,20 +1259,20 @@ fn fork_write_before_item(job: *ForkJob, interrupt: *const sqlite.Interrupt) For
             insert.reset();
         }
     }
-    // Copy policy_event rows before cutoff_at (or all when cutoff_at == 0).
+    // Copy policy_event rows before cutoff_at (or all when cutoff_at == 0). The mention reads of an
+    // input come before its item: they stay out while the fork does not have that item.
     {
-        var select = if (cutoff_at > 0)
-            try source.prepare(
-                "SELECT id, at, run, call_id, tool, action, decision, rule, layer, answer, " ++
-                    "answered_by, answered_at, note FROM policy_event WHERE at < ? ORDER BY id",
-            )
-        else
-            try source.prepare(
-                "SELECT id, at, run, call_id, tool, action, decision, rule, layer, answer, " ++
-                    "answered_by, answered_at, note FROM policy_event ORDER BY id",
-            );
+        var select = try source.prepare(
+            "SELECT id, at, run, call_id, tool, action, decision, rule, layer, answer, " ++
+                "answered_by, answered_at, note FROM policy_event WHERE at < ?1 AND NOT " ++
+                "(substr(call_id, 1, length(?2)) = ?2 AND NOT EXISTS (SELECT 1 FROM item " ++
+                "WHERE item.id = substr(policy_event.call_id, length(?2) + 1) " ++
+                "AND item.seq < ?3)) ORDER BY id",
+        );
         defer select.finalize();
-        if (cutoff_at > 0) try select.bind_int(1, cutoff_at);
+        try select.bind_int(1, if (cutoff_at > 0) cutoff_at else std.math.maxInt(i64));
+        try select.bind_text(2, audit.ITEM_MENTION_PREFIX);
+        try select.bind_int(3, seq);
         var insert = try db.prepare(
             "INSERT INTO policy_event (id, at, run, call_id, tool, action, decision, rule, " ++
                 "layer, answer, answered_by, answered_at, note) " ++
@@ -1996,9 +1997,12 @@ test "fork: a fork of a running parent has no queue row and no input that the tr
                 "(1, 'turn.started', '', 10, '{\"data\":{\"id\":\"t_1\"}}'), " ++
                 "(2, 'item.completed', 'i1', 10, '{}'), " ++
                 "(3, 'queue.updated', '', 20, '{\"data\":[{\"id\":\"q_1\"}]}'), " ++
-                "(4, 'item.completed', 'i2', 30, '{}');" ++
+                "(4, 'item.completed', 'i2', 30, '{}'), " ++
+                // The runner published this steer after the agent's next answer.
+                "(5, 'item.completed', 'i3', 45, '{}');" ++
                 "INSERT INTO item (id, seq, kind, data) VALUES " ++
-                "('i1', 2, 'user_message', '{}'), ('i2', 4, 'user_message', '{}');" ++
+                "('i1', 2, 'user_message', '{}'), ('i2', 4, 'user_message', '{}'), " ++
+                "('i3', 5, 'user_message', '{}');" ++
                 "INSERT INTO queue (pos, author, text, at) VALUES (1, " ++
                 "'{\"item\":\"q_1\",\"author\":" ++
                 "{\"id\":\"u\",\"name\":\"\",\"via\":\"local\"}}', " ++
@@ -2007,12 +2011,15 @@ test "fork: a fork of a running parent has no queue row and no input that the tr
                 "(9, '{\"ymirUserItem\":{\"session\":\"s_old\",\"id\":\"i1\"}}'), (29, '{}'), " ++
                 "(29, '{\"ymirUserItem\":{\"session\":\"s_parent\",\"id\":\"i2\"}}'), " ++
                 "(40, '{}'), " ++
+                "(40, '{\"ymirUserItem\":{\"session\":\"s_parent\",\"id\":\"i3\"}}'), " ++
+                "(41, '{}'), " ++
                 "(41, '{\"ymirUserItem\":{\"session\":\"s_parent\",\"id\":\"q_1\"}}'), " ++
                 "(42, '{}');",
         );
     }
     const forks = [_]struct { id: []const u8, before_item: []const u8, last_row: i64 }{
-        .{ .id = "s_full", .before_item = "", .last_row = 4 },
+        .{ .id = "s_full", .before_item = "", .last_row = 6 },
+        .{ .id = "s_late", .before_item = "i3", .last_row = 4 },
         .{ .id = "s_cut", .before_item = "i2", .last_row = 2 },
     };
     for (forks) |fork_case| {
@@ -2086,7 +2093,10 @@ test "fork before_item: selective copy truncates history and recomputes usage" {
                 "(25, '{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":50," ++
                 "\"output\":9,\"cost\":{\"total\":0.5}}}', 100);" ++
                 "INSERT INTO policy_event (at, call_id, tool, action, decision) VALUES " ++
-                "(10, 'c1', 'read', 'read', 'deny'), (25, 'c2', 'edit', 'write', 'deny');" ++
+                "(10, 'c1', 'read', 'read', 'deny'), (25, 'c2', 'edit', 'write', 'deny'), " ++
+                // The agent reads the mentions of an input before the item of that input.
+                "(9, 'mention:i1', 'read', 'read', 'deny'), " ++
+                "(15, 'mention:i2', 'read', 'read', 'deny');" ++
                 "INSERT INTO setting (key, value, at) VALUES " ++
                 "('backend', '\"ymir\"', 1), " ++
                 "('x-ymir/usage_totals', '{\"last_n\":2,\"input\":62,\"output\":12," ++
@@ -2118,10 +2128,11 @@ test "fork before_item: selective copy truncates history and recomputes usage" {
         @as(i64, 1),
         try test_count(db, "SELECT count(*) FROM agent_message"),
     );
-    try testing.expectEqual(
-        @as(i64, 1),
-        try test_count(db, "SELECT count(*) FROM policy_event"),
-    );
+    try testing.expectEqual(2, try test_count(db, "SELECT count(*) FROM policy_event"));
+    try testing.expectEqual(2, try test_count(
+        db,
+        "SELECT count(*) FROM policy_event WHERE call_id IN ('c1', 'mention:i1')",
+    ));
     try testing.expectEqual(
         @as(i64, 1),
         try test_count(db, "SELECT count(*) FROM setting WHERE key = 'backend'"),
