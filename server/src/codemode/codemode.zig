@@ -2895,7 +2895,8 @@ fn refusal(
     code_bytes: usize,
 ) Allocator.Error!Result {
     const text = if (head.len > 0) try arena.print("[{s}]\n{s}", .{ head, body }) else body;
-    const details = try run_details(arena, null, "", code_bytes, text.len, error_line(body), 0);
+    const line = error_line(body);
+    const details = try run_details(arena, null, "", code_bytes, text.len, line, 0, false);
     return .{ .text = text, .details_json = details, .failed = true };
 }
 
@@ -2919,7 +2920,16 @@ fn syntax_refusal(
         line,
         catalog,
     );
-    const details = try run_details(arena, runner, "", source.len, text.len, line, open);
+    const details = try run_details(
+        arena,
+        runner,
+        "",
+        source.len,
+        text.len,
+        line,
+        open,
+        false,
+    );
     return .{ .text = text, .details_json = details, .failed = true };
 }
 
@@ -11830,6 +11840,7 @@ fn run_details(
     output_bytes: usize,
     line: u32,
     open: u32,
+    stopped: bool,
 ) Allocator.Error![]const u8 {
     // The codec keeps a growable byte buffer, not a fixed scratch arena. It does not track
     // scratch use separately. The job API does not expose a scheduler queue count.
@@ -11838,7 +11849,8 @@ fn run_details(
             "\"lua_peak_bytes\":{d},\"native_scratch_capacity\":{d}," ++
             "\"native_scratch_peak_used\":0," ++
             "\"job_arg_retained_peak\":{d},\"job_result_retained_peak\":{d},\"queued\":0," ++
-            "\"near_limits\":[{s}],\"error_line\":{d},\"open_line\":{d}}}",
+            "\"near_limits\":[{s}],\"error_line\":{d},\"open_line\":{d}," ++
+            "\"stopped\":{}}}",
         .{
             executed_field,
             if (runner) |r| r.calls.items.len else 0,
@@ -11851,6 +11863,7 @@ fn run_details(
             if (runner) |r| try near_limits(arena, r) else "",
             line,
             open,
+            stopped,
         },
     );
 }
@@ -12108,6 +12121,8 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
                 try w.appendSlice(arena, try hint_module.error_excerpt(arena, code, open, line));
             }
             if (try failure_of(runner, tool_failed)) |f| {
+                // A tool's error names no line: the details name the statement of its call.
+                if (tool_failed) line = f.stopped;
                 var out: std.Io.Writer.Allocating = .init(arena);
                 failure_module.render(&out.writer, f) catch return error.OutOfMemory;
                 try w.print(arena, "\n{s}", .{out.written()});
@@ -12225,7 +12240,16 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
             .{try std.json.Stringify.valueAlloc(arena, executed_text, .{})},
         );
     }
-    const details = try run_details(arena, runner, executed_field, code_bytes, text.len, line, open);
+    const details = try run_details(
+        arena,
+        runner,
+        executed_field,
+        code_bytes,
+        text.len,
+        line,
+        open,
+        end == .stopped,
+    );
     // A read missed and the script printed: the output is valid and the error is a part
     // of the text. The result is an error only when it has nothing else.
     const unflagged: catalog_module.Unflagged =

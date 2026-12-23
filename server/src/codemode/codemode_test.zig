@@ -1649,8 +1649,10 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try r.go("while true do end", .{ .stop = &r.stop });
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
+    try expect_has(r.result.details_json, "\"stopped\":true");
     r.stop.store(false, .release);
     try r.go("read{'a'}", r.opts());
+    try expect_has(r.result.details_json, "\"stopped\":false");
     try testing.expectEqualStrings(
         "[script error]\nread: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
             "a value without name= was given",
@@ -8027,6 +8029,14 @@ test "codemode: expect any gives one result shape: ok on a pass, a failure table
         "false\n0\nstring string\nfalse\n0\ntrue\ntrue",
         result.text,
     );
+}
+
+test "codemode: a failed tool call names its statement's line in the details" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("local a = 1\n\nwrite{path='y', fail=true}\ntext(a)", r.opts());
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.details_json, "\"error_line\":3,");
 }
 
 test "codemode try: a failed call gives the failure table and the script goes on" {
