@@ -1900,6 +1900,12 @@ test "codemode static check: row-polymorphic schema checker catches bad cols, op
         "return grep{pattern='(?<sym>\\\\w+)', path='src'}:filter({sym='foo'})",
         "local f = files{path='.'}; f = {}; return f:filter({anything=1})",
         "return try(files{path='.'}:filter({nonexistent=1}))",
+        // A column that the script defines is not the removed one, also in a callback.
+        "return symbols{path='src'}" ++
+            ":extend{in_test=function(r) return r.path:contains('_test.') end}" ++
+            ":where(function(r) return not r.in_test end)",
+        "return symbols{path='src'}:select{'path', pub=function(r) return r.line > 1 end}" ++
+            ":where(function(r) return r.pub end)",
     };
     for (valid) |src| {
         try testing.expectEqual(@as(?[]const u8, null), try check_bare_source(arena, &parser, src));
@@ -1914,6 +1920,7 @@ test "codemode static check: row-polymorphic schema checker catches bad cols, op
         "return symbols{path='src'}:where{in_test=false}",
         "return symbols{path='src'}:where(function(r) return not r.in_test end)",
         "return symbols{path='src'}:select{'path', t=function(r) return r.in_test end}",
+        "return symbols{path='src'}:extend{x=1}:where(function(r) return not r.in_test end)",
     }) |src| {
         const removed = (try check_bare_source(arena, &parser, src)) orelse
             return error.TestUnexpectedResult;

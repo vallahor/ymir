@@ -1074,9 +1074,11 @@ const Checker = struct {
     }
 };
 
-/// The form that replaces `col`, a column that the rows of files, code and text had before.
+/// The form that replaces `col`, a column that the rows of files, code and text had before; null
+/// when the rows have a column of that name, because the script defined it.
 fn removed_column(schema: RowSchema, col: []const u8) ?[]const u8 {
     if (schema.closed_cols() == null or schema.find_col("path") == null) return null;
+    if (schema.find_col(col) != null) return null;
     const removed = TestScope.RemovedColumn.of(col) orelse return null;
     return removed.next_step(schema.find_col(TestScope.COLUMN) != null);
 }
