@@ -111,13 +111,15 @@ fn input_baseline(y: f32, height: f32, density: f32, sized: font.Sized) i32 {
     return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
 }
 
-/// The nearest device row that puts the middle of the capitals on the middle of the drawn box.
+/// The device row that puts the capitals in the middle of the drawn box. An odd row of space goes
+/// above them: a round top draws a pale row there.
 fn middle_baseline(slot: Rect, density: f32, sized: font.Sized) i32 {
     if (sized.cap <= 0) return label_baseline(slot, density, sized);
     const box = pixel_rect(slot, density);
-    const top: f32 = @floatFromInt(box.y);
-    const height: f32 = @floatFromInt(box.height);
-    return @intFromFloat(@round(top + (height + sized.cap) / 2));
+    // The rows that the ink touches: a part of a row at the top draws a row.
+    const cap: i32 = @intFromFloat(@ceil(sized.cap));
+    const above = @divFloor(box.height - cap + 1, 2);
+    return box.y + above + cap;
 }
 
 /// Text uses its capital band, not the full line height or atlas padding. Return offsets
