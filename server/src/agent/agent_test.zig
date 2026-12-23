@@ -10469,6 +10469,10 @@ test "pending steer: a cancel finds each queue row that the snapshot of a killed
     var reopened: SteerRig = undefined;
     try reopened.open(&.{}, copy);
     defer reopened.close();
+    // The open ends the `ls` call of the killed host; the check is of the replies to the cancels.
+    const ended = "\"stop_reason\":\"host_ended\"";
+    try testing.expect(std.mem.find(u8, reopened.out.written(), ended) != null);
+    reopened.out.clearRetainingCapacity();
     for (view.queue) |entry| try reopened.cancel(entry.id);
     try testing.expect(std.mem.find(u8, reopened.out.written(), "\"error\"") == null);
     try testing.expectEqual(0, reopened.runner.queue.len());
