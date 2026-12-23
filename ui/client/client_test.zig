@@ -541,6 +541,21 @@ test "client: multiplexed async requests handle out-of-order replies, events, ca
     try testing.expectEqual(wire.EventType.@"turn.started", msg.event.type);
     try testing.expectEqual(@as(?i64, 1), msg.event.seq);
     try testing.expectEqual(@as(?u32, null), client.async_wait_ms());
+
+    // 4. The deadline of a synchronous part (the open of a session) is not the deadline of a
+    // background request that starts in it.
+    client.deadline = .{ .duration = .{ .raw = .fromMilliseconds(1000), .clock = .awake } };
+    client.deadline = client.deadline.?.toDeadline(io);
+    defer client.deadline = null;
+    _ = try client.begin_async(
+        .session_stats,
+        .@"session/stats",
+        .{ .session = "s_1" },
+        .{ .tag = "s_1" },
+    );
+    try testing.expect((client.async_wait_ms() orelse 0) > 1000);
+    _ = try client.begin_diff(.{ .session = "s_1" });
+    try testing.expect((client.diff_wait_ms() orelse 0) > 1000);
 }
 
 test "client: spawned ymir-server --host with harness refuses real user state" {

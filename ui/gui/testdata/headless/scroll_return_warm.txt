@@ -1,0 +1,19 @@
+# The place in a chat after a visit to another session, on a real host: the session comes back
+# from the warm pool with the same row at the same height, in each frame.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+wheel "ONE699" 60
+wait 300
+shot build/headless-shots/scroll_return_warm-s1_before.png
+place-watch "ONE"
+click "Return two"
+wait-session sr_two 10000
+wait "TWO" 10000
+wait 500
+shot build/headless-shots/scroll_return_warm-s2.png
+click "Return one"
+wait-session sr_one 10000
+wait 1500
+shot build/headless-shots/scroll_return_warm-s1_after.png
+place-end "ONE"

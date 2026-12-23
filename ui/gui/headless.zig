@@ -426,12 +426,15 @@ pub const CommandKind = enum(u8) {
     @"agent-bg",
     @"agent-file",
     @"agent-fail",
+    @"diff-fail",
     @"agent-exit",
     @"agent-start",
     @"agent-expect",
     @"agent-expect-not",
     idle,
     @"client-state",
+    @"place-watch",
+    @"place-end",
     @"agent-sent",
     clip,
     include,
@@ -487,6 +490,9 @@ pub const Pair = struct {
     limit: f32,
 };
 
+/// The rounding of a text's height between two frames, in points (`place-watch`).
+const PLACE_TOLERANCE: f32 = 0.75;
+
 /// How a sent line holds the wanted text: as a part, or as the whole line (`"=text"`).
 pub const TextMatch = enum(u8) { contains, equal };
 
@@ -539,6 +545,8 @@ pub const Command = union(enum) {
     /// The agent lines of a file, one event each: a range of `events`.
     agent_file: Range,
     agent_fail: struct { command: agent.CommandType, message: Span },
+    /// `diff-fail "message"`: the next read of the Git diff fails with the message.
+    diff_fail: Span,
     agent_exit: struct { session: Span, code: i32, stderr: Span },
     agent_start,
     /// `agent-oracle [SESSION [TITLE [DESCRIPTION]]]`: attach a scripted Oracle to a session.
@@ -555,6 +563,11 @@ pub const Command = union(enum) {
     agent_expect_not: agent.CommandType,
     idle: u32,
     client_state,
+    /// `place-watch "text" [Y]`: from now on, each frame that draws "text" must draw the same
+    /// topmost text with it, at most Y points from where this frame draws it.
+    place_watch: struct { needle: Span, tolerance: f32 },
+    /// `place-end "text"`: frames drew the watched place again, and none drew another one.
+    place_end: Span,
     agent_sent,
     clip,
     /// `advance MS`: the app's clock jumps MS ahead.
@@ -1325,6 +1338,7 @@ fn decode(
             .command = try agent.command_type_of(argument(args, 0)),
             .message = try script.add_text(gpa, argument(args, 1)),
         } },
+        .@"diff-fail" => .{ .diff_fail = try script.add_text(gpa, argument(args, 0)) },
         .@"agent-exit" => .{ .agent_exit = .{
             .session = try script.add_text(gpa, session_word),
             .code = try number_or(i32, args, 0, 0),
@@ -1349,6 +1363,11 @@ fn decode(
         },
         .idle => .{ .idle = try number_or(u32, args, 0, IDLE_MS) },
         .@"client-state" => .client_state,
+        .@"place-watch" => .{ .place_watch = .{
+            .needle = try script.add_text(gpa, argument(args, 0)),
+            .tolerance = try number_or(f32, args, 1, PLACE_TOLERANCE),
+        } },
+        .@"place-end" => .{ .place_end = try script.add_text(gpa, argument(args, 0)) },
         .@"agent-sent" => .agent_sent,
         .clip => .clip,
         .advance => .{ .advance = try number_of(u32, argument(args, 0)) },
