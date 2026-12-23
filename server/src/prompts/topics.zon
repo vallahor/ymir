@@ -274,8 +274,10 @@
     \\  Root: name?, description?, when? (routing hint), tags?:string[], inputs?:{name,description?,required?,default?}[], callbacks?:"<file>.lua" (relative to .ymir/workflows/), target?:"local"|"<host>", inline?:bool, max_revisions?:u32, entry?:string, stages:StageSpec[].
     \\  StageKind:
     \\    .agent    -- role (.code|.fix|.review|.investigate|.design|.docs|.eval), task, of?, model?, effort?, worktree?, target?
+    \\                 a stage that runs again (.code|.fix|.design|.docs) resumes its run with {feedback}; if it cannot, a new run starts from its branch
     \\    .workflow -- nested workflow: workflow="<name>", args="Lua table expr", target? (depth cap 8)
-    \\    .check    -- deterministic host check{run=...}, of?
+    \\    .check    -- deterministic host check{run=...} -> {ok, status="passed"|"failed"|"skipped", summary, exit?}, of?
+    \\                 skipped (no check command): ok=false, takes on_ok; workflow.status and the end mail show why
     \\    .gate     -- human decide{question, options?, approve?}
     \\    .parallel -- fan-out branches (agent or nested workflow), policy=.all_ok|.any_ok
     \\    .script   -- pure deterministic Lua (zero LLM; ctx, args, cb, data helpers)

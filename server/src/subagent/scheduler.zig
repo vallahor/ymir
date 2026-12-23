@@ -3681,6 +3681,19 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 }
                 return .{ .ok = try arena.dupe(u8, spec.id) };
             }
+            const rework_id = std.mem.trim(u8, spec.rework, " \t\r\n");
+            if (rework_id.len > 0) {
+                const resumed = self.scheduler.resume_for_rework(
+                    self.owner,
+                    rework_id,
+                    spec.task,
+                ) catch |e| return map_err(e);
+                if (resumed) {
+                    branch_ledger.clear_verdict(self.scheduler.db, rework_id) catch |e|
+                        return map_err(e);
+                    return .{ .ok = try arena.dupe(u8, rework_id) };
+                }
+            }
             // The request and plan rows live in planner.db, which the scheduler opens on demand.
             var ledger: ?commitments.Ledger = null;
             defer if (ledger) |*open| open.close();
@@ -3732,6 +3745,11 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                         effective_spec.base_branch = prior_branch;
                     }
                 }
+            }
+            if (rework_id.len > 0 and effective_spec.worktree and
+                effective_spec.base_branch.len == 0)
+            {
+                effective_spec.base_branch = try self.prior_run_branch(arena, rework_id);
             }
             {
                 const io = self.scheduler.options.io orelse
@@ -3924,6 +3942,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             _ = obj.swapRemove("handoff");
             _ = obj.swapRemove("base_branch");
             _ = obj.swapRemove("from");
+            _ = obj.swapRemove("rework");
             _ = obj.swapRemove("target");
             _ = obj.swapRemove("specialization");
             _ = obj.swapRemove("instructions");
@@ -4571,6 +4590,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     const verb_check = struct {
         const CheckJson = struct {
             ok: bool,
+            status: workflow_journal.CheckStatus,
             summary: []const u8,
             exit: ?i32 = null,
         };
@@ -4584,14 +4604,21 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             const target = try parse_check_target(arena, input_json);
             const res = try Ctx.run_check(self, arena, target);
             const payload: CheckJson = switch (res) {
-                .passed => .{ .ok = true, .summary = "checks passed", .exit = 0 },
+                .passed => .{
+                    .ok = true,
+                    .status = .passed,
+                    .summary = "checks passed",
+                    .exit = 0,
+                },
                 .failed => |f| .{
                     .ok = false,
+                    .status = .failed,
                     .summary = if (f.output.len > 0) f.output else "checks failed",
                     .exit = f.exit_code,
                 },
                 .missing_config => .{
                     .ok = false,
+                    .status = .skipped,
                     .summary = "no project check command configured",
                 },
             };
@@ -5416,9 +5443,31 @@ pub fn dry_run_workflow(
     };
 }
 
-/// Resumes one child run on behalf of a native workflow rework step.
-/// Refuses empty messages, deleted runs, cleanup-reserved/held runs, and any resume that
-/// leaves the child non-live so rework cannot read stale terminal status from the prior turn.
+/// Resumes the child run `id` of `owner` with `text` for a workflow stage that runs again.
+/// False when the run cannot continue now (deleted, held by a cleanup check, or not live after
+/// the resume): the caller starts a new run. A run that is already live took the text before.
+fn resume_for_rework(
+    scheduler: *Scheduler,
+    owner: []const u8,
+    id: []const u8,
+    text: []const u8,
+) Error!bool {
+    if (text.len == 0) return false;
+    const found = scheduler.find_for_resume(id) catch |err| switch (err) {
+        error.RunsFull => return false,
+        else => |rest| return rest,
+    };
+    const index = found orelse return false;
+    const run = scheduler.actor.get(index);
+    if (!std.mem.eql(u8, run.parent, owner)) return false;
+    if (run.state.live()) return true;
+    if (run.cleanup == .deleted or scheduler.resume_waits(index)) return false;
+    // A held resume leaves the old end in place, and the workflow would read it as the new one.
+    if (scheduler.options.cleaner) |cleaner| if (cleaner.reserves(index)) return false;
+    try scheduler.send(.{ .@"resume" = .{ .run = index, .text = text } });
+    return scheduler.actor.get(index).state.live();
+}
+
 /// What a patch of a workflow's code did.
 pub const Patch = union(enum) {
     /// The new code is saved and the run resumed.
