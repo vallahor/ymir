@@ -34,13 +34,13 @@ fn expect_summary(
     var timeline: timeline_file.Timeline = .init(testing.allocator);
     defer timeline.deinit();
     try apply(&timeline, arena, try arena.print(
-        "{{\"id\":\"s\",\"kind\":\"tool_call\",\"status\":\"{s}\",\"data\":{{\"tool\":\"codemode\"," ++
-            "\"args\":{{\"code\":\"\\n  local a = 1\\nb()\"}}{s}}}}}",
+        "{{\"id\":\"s\",\"kind\":\"tool_call\",\"status\":\"{s}\"," ++
+            "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"\\n  local a = 1\\nb()\"}}{s}}}}}",
         .{ status, fields },
     ));
     for (calls, 0..) |call, index| try apply(&timeline, arena, try arena.print(
-        "{{\"id\":\"c{d}\",\"kind\":\"tool_call\",\"status\":\"{s}\",\"data\":{{\"tool\":\"{s}\"," ++
-            "\"parent\":\"s\",\"args\":{s}}}}}",
+        "{{\"id\":\"c{d}\",\"kind\":\"tool_call\",\"status\":\"{s}\"," ++
+            "\"data\":{{\"tool\":\"{s}\",\"parent\":\"s\",\"args\":{s}}}}}",
         .{ index, call.status, call.tool, call.args },
     ));
     var counted: Calls = .{};
@@ -78,8 +78,9 @@ test "script card: the line of an ended script names what it did, changes first"
     try expect_summary(text, "completed", "", &mixed);
     try expect_summary("1 failed call · 2 reads", "failed", "", &.{ READ, READ, GIT_FAILED });
     // The result counts calls that have no row.
-    try expect_summary("1 read · 3 more calls", "completed", ",\"result\":{\"calls\":4}", &.{READ});
-    try expect_summary("4 calls · local a = 1", "completed", ",\"result\":{\"calls\":4}", &.{});
+    const four_calls = ",\"result\":{\"calls\":4}";
+    try expect_summary("1 read · 3 more calls", "completed", four_calls, &.{READ});
+    try expect_summary("4 calls · local a = 1", "completed", four_calls, &.{});
     try expect_summary("local a = 1", "completed", "", &.{});
     // A call that did not end is not counted as done.
     var stopped = BASH;
@@ -112,11 +113,17 @@ test "script card: the reason follows the last failure head, never the script's 
         .{ .text = "my output\n\n[script error]\nline 2: no x", .reason = "line 2: no x" },
         .{ .text = "[tool error: git]\nbad path\nhint: y", .reason = "git: bad path" },
         .{ .text = "[tool error: git]\n\ngit: bad", .reason = "git: bad", .alone = true },
-        .{ .text = "[stopped]\r\ntimed out after 30 s\r\nran: 2", .reason = "timed out after 30 s" },
+        .{
+            .text = "[stopped]\r\ntimed out after 30 s\r\nran: 2",
+            .reason = "timed out after 30 s",
+        },
         .{ .text = "[syntax error: no code ran]\nx", .reason = "x", .alone = true },
         // The output of the script can have a line that looks like a head.
         .{ .text = "[script error]\nold\n\n[tool error: run]\nnew", .reason = "run: new" },
-        .{ .text = "[INFO]\ncodemode: line 1: a\ncodemode: line 2: b\nx", .reason = "codemode: line 2: b" },
+        .{
+            .text = "[INFO]\ncodemode: line 1: a\ncodemode: line 2: b\nx",
+            .reason = "codemode: line 2: b",
+        },
         .{ .text = "no such tool", .reason = "no such tool", .alone = true },
         .{ .text = "one\ntwo", .reason = "" },
         .{ .text = "[script error]", .reason = "", .alone = true },

@@ -7907,7 +7907,10 @@ const ScriptScene = struct {
 
     fn init(arena: Allocator) ScriptScene {
         const folders: wire.SessionCreateParams = .{ .root = "/proj", .cwd = "/proj" };
-        return .{ .arena = arena, .app = .init(std.testing.allocator, folders, "/proj", "/home/u") };
+        return .{
+            .arena = arena,
+            .app = .init(std.testing.allocator, folders, "/proj", "/home/u"),
+        };
     }
 
     fn deinit(scene: *ScriptScene) void {
@@ -8027,7 +8030,8 @@ test "tui script card: a closed card keeps its state, its sign and its chevron a
         var scene: ScriptScene = .init(arena_state.allocator());
         defer scene.deinit();
         try scene.add_script("s1", case.status, 1, case.fields);
-        const subject = "漢字の長い名前/漢字の長い名前/漢字の長い名前/漢字の長い名前.zig";
+        const subject = "漢字の長い名前/漢字の長い名前/" ++
+            "漢字の長い名前/漢字の長い名前.zig";
         try scene.add("c1", .completed, "{\"tool\":\"read\",\"parent\":\"s1\"," ++
             "\"args\":{\"path\":\"" ++ subject ++ "\"}}");
         try scene.load();
