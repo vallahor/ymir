@@ -278,6 +278,7 @@
     \\    .workflow -- nested workflow: workflow="<name>", args="Lua table expr", target? (depth cap 8)
     \\    .check    -- deterministic host check{run=...} -> {ok, status="passed"|"failed"|"skipped", summary, exit?}, of?
     \\                 skipped (no check command): ok=false, takes on_ok; workflow.status and the end mail show why
+    \\                 validate="result.ok" fails a skipped check; use "result.ok or result.status == 'skipped'"
     \\    .gate     -- human decide{question, options?, approve?}
     \\    .parallel -- fan-out branches (agent or nested workflow), policy=.all_ok|.any_ok
     \\    .script   -- pure deterministic Lua (zero LLM; ctx, args, cb, data helpers)

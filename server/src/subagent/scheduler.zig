@@ -3749,7 +3749,19 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (rework_id.len > 0 and effective_spec.worktree and
                 effective_spec.base_branch.len == 0)
             {
-                effective_spec.base_branch = try self.prior_run_branch(arena, rework_id);
+                const prior_branch = try self.prior_run_branch(arena, rework_id);
+                if (prior_branch.len > 0) {
+                    effective_spec.base_branch = prior_branch;
+                    effective_spec.task = try arena.print(
+                        REWORK_ON_BRANCH,
+                        .{ prior_branch, rework_id, effective_spec.task },
+                    );
+                }
+            } else if (rework_id.len > 0 and !effective_spec.worktree) {
+                effective_spec.task = try arena.print(
+                    REWORK_IN_FOLDER,
+                    .{ rework_id, effective_spec.task },
+                );
             }
             {
                 const io = self.scheduler.options.io orelse
@@ -5443,9 +5455,23 @@ pub fn dry_run_workflow(
     };
 }
 
+/// The task of a new run that continues the branch of a run that cannot resume.
+const REWORK_ON_BRANCH =
+    "The branch `{s}` already holds the work of this task, from run {s}, which cannot continue. " ++
+    "Your worktree starts from that branch. Do not do the task again: read the commits of the " ++
+    "branch, then correct only what the feedback asks for.\n\n" ++
+    "The task of that run, with the feedback:\n\n{s}";
+
+/// The same for a run without a worktree.
+const REWORK_IN_FOLDER =
+    "The project folder already holds the work of this task, from run {s}, which cannot " ++
+    "continue. Do not do the task again: read the changes in the folder, then correct only what " ++
+    "the feedback asks for.\n\nThe task of that run, with the feedback:\n\n{s}";
+
 /// Resumes the child run `id` of `owner` with `text` for a workflow stage that runs again.
 /// False when the run cannot continue now (deleted, held by a cleanup check, or not live after
-/// the resume): the caller starts a new run. A run that is already live took the text before.
+/// the resume): the caller starts a new run. A run that is already live took the text before:
+/// a stage goes on only after its run ended, so this is the replay of a start that was cut.
 fn resume_for_rework(
     scheduler: *Scheduler,
     owner: []const u8,
@@ -5460,12 +5486,17 @@ fn resume_for_rework(
     const index = found orelse return false;
     const run = scheduler.actor.get(index);
     if (!std.mem.eql(u8, run.parent, owner)) return false;
-    if (run.state.live()) return true;
-    if (run.cleanup == .deleted or scheduler.resume_waits(index)) return false;
-    // A held resume leaves the old end in place, and the workflow would read it as the new one.
-    if (scheduler.options.cleaner) |cleaner| if (cleaner.reserves(index)) return false;
-    try scheduler.send(.{ .@"resume" = .{ .run = index, .text = text } });
-    return scheduler.actor.get(index).state.live();
+    if (!run.state.live()) {
+        if (run.cleanup == .deleted or scheduler.resume_waits(index)) return false;
+        // A held resume leaves the old end in place, and the workflow would read it as the new
+        // one.
+        if (scheduler.options.cleaner) |cleaner| if (cleaner.reserves(index)) return false;
+        try scheduler.send(.{ .@"resume" = .{ .run = index, .text = text } });
+        if (!scheduler.actor.get(index).state.live()) return false;
+    }
+    // The report of the last turn is not about the rework: the run must report again.
+    try scheduler.send(.{ .report = .{ .run = index, .status = .none } });
+    return true;
 }
 
 /// What a patch of a workflow's code did.

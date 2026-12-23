@@ -5677,6 +5677,12 @@ fn end_child(s: *Scheduler, index: u32, text: []const u8) !void {
     try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = text } } });
 }
 
+/// Ends the turn of a child in plain text, with no `done{}`.
+fn end_child_unreported(s: *Scheduler, index: u32, text: []const u8) !void {
+    try testing.expectEqual(run_module.State.running, s.actor.get(index).state);
+    try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = text } } });
+}
+
 /// The newest child of the lane, which must have `kind`.
 fn last_child(s: *Scheduler, kind: @FieldType(Run, "kind")) !u32 {
     var found: ?u32 = null;
@@ -5808,6 +5814,77 @@ test "workflow rework: a failed check and a review resume the same agent on its 
     try expect_end_mail_has(rig.t.db, note);
 }
 
+test "workflow rework: a resumed agent that does not report again does not pass" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    var checks: ScriptedCheck = .{ .results = &.{
+        .{ .failed = .{ .exit_code = 1, .output = REWORK_FEEDBACK } },
+        .passed,
+    } };
+    s.options.workflow_hooks = checks.hooks();
+
+    const wf_idx = try start_lane(&s);
+    const code_idx = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE);
+    try end_child(&s, code_idx, "parser added");
+
+    // The first plain end gives the request for done{}, the second one fails the run.
+    try end_child_unreported(&s, code_idx, "corrected");
+    try end_child_unreported(&s, code_idx, "corrected");
+    try testing.expectEqual(run_module.State.failed, s.actor.get(code_idx).state);
+    try testing.expectEqual(1, checks.next);
+    try testing.expectEqual(1, count_children(&s));
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    const persisted = (try subagents_db.result_get(rig.t.db, gpa, wf)) orelse
+        return error.TestUnexpectedResult;
+    defer gpa.free(persisted);
+    try testing.expect(std.mem.find(u8, persisted, "\"ok\":false") != null);
+}
+
+test "workflow rework: a stage that timed out resumes with the reason" {
+    const gpa = testing.allocator;
+    const source =
+        \\.{
+        \\  .name = "slow",
+        \\  .description = "A stage that goes back to itself",
+        \\  .when = "test",
+        \\  .stages = .{
+        \\    .{
+        \\      .id = "implement",
+        \\      .kind = .agent,
+        \\      .role = .code,
+        \\      .worktree = false,
+        \\      .task = "{task}",
+        \\      .timeout_ms = 500,
+        \\      .on_fail = "implement",
+        \\    },
+        \\  },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, source, "slow");
+    defer compiled.deinit(gpa);
+    if (compiled != .ok) return error.TestUnexpectedResult;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    var wf = try make_workflow(REWORK_OWNER, "sup:s1", "slow", compiled.ok);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"add the parser\"}");
+    const wf_idx = try s.start(wf);
+    const code_idx = try last_child(&s, .code);
+
+    rig.fake_clock.wall += 600;
+    try s.send(.tick);
+    try testing.expectEqual(1, count_children(&s));
+    try testing.expect(s.actor.get(code_idx).state.live());
+    const resumed_with = s.actor.get(code_idx).resume_text;
+    try testing.expect(std.mem.find(u8, resumed_with, "stage timed out") != null);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+}
+
 test "workflow rework: an agent that cannot resume gives its branch to a new one" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -5828,6 +5905,9 @@ test "workflow rework: an agent that cannot resume gives its branch to a new one
     const next = s.actor.get(try last_child(&s, .code));
     try testing.expectEqualStrings("feat/example", next.worktree_base);
     try testing.expect(std.mem.find(u8, next.task, REWORK_FEEDBACK) != null);
+    const told = "The branch `feat/example` already holds the work of this task";
+    try testing.expect(std.mem.find(u8, next.task, told) != null);
+    try testing.expect(std.mem.find(u8, next.task, "Do not do the task again") != null);
 }
 
 test "workflow rework: a journal of an older server replays by its recorded check result" {

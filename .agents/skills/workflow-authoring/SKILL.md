@@ -56,12 +56,14 @@ Unknown fields are rejected at load time.
 1. **`.agent`** — spawn an isolated agent (agent ends with `done{}`):
    - Required: `id`, `kind = .agent`, `role` (`.code`|`.fix`|`.review`|`.investigate`|`.design`|`.docs`|`.eval`|`.summarize`), `task`
    - Optional: `of` (stage id to review/continue), `model`, `effort` (`.low`|`.medium`|`.high`|`.xhigh`), `worktree`, `target`, `before`, `validate`, `next`, `on_ok` (`"done"`), `on_fail` (`"block"`)
-   - Rework: when an edge goes back to a `.code`, `.fix`, `.design` or `.docs` stage, the stage resumes its earlier run on the same branch with `{feedback}`. If that run cannot resume, a new run starts from its branch. A `.review` or `.eval` stage always starts a new run.
+   - Rework: when an edge goes back to a `.code`, `.fix`, `.design` or `.docs` stage, the stage resumes its earlier run on the same branch with `{feedback}`. If that run cannot resume, a new run starts from its branch; its task names the branch and asks for the feedback only. The stage must end with `done{}` again: the report of the last turn does not count. A `.review` or `.eval` stage always starts a new run.
 2. **`.workflow`** — invoke a **nested workflow** (depth cap 8):
    - Required: `id`, `kind = .workflow`, `workflow = "<name>"`
    - Optional: `args` (Lua expression returning args table, e.g. `"{ task = ctx.item }"`), `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
 3. **`.check`** — deterministic host `check{}` -> `{ok, status, summary, exit?}`:
-   - `status` is `"passed"` (`on_ok`), `"failed"` (`on_fail`) or `"skipped"` (no check command: `ok` is false, the stage takes `on_ok`). `workflow.status` and the end mail show the reason of a failed or skipped check. In a `.script`, test `status`, not only `ok`.
+   - `status` is `"passed"` (`on_ok`), `"failed"` (`on_fail`) or `"skipped"` (no check command: `ok` is false, the stage takes `on_ok`). `workflow.status` and the end mail show the reason of a failed or skipped check.   - A callback gets this result, and a skipped check has `ok=false` and `status="skipped"`. Thus `.validate = "result.ok"` makes a skipped check a failure. Omit `.validate` to keep the default, or test `status`:
+     - go on when the check passed or was skipped: `.validate = "result.ok or result.status == 'skipped'"`
+     - go on only when a check ran and passed: `.validate = "result.status == 'passed'"`
    - Optional: `of` (stage id), `before`, `validate`, `next`, `on_ok`, `on_fail`
 4. **`.gate`** — human decision via `decide{}`:
    - Required: `question`
