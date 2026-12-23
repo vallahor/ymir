@@ -3959,6 +3959,16 @@ fn lazy_note_partial(
         const reason_v = value.raw_get_str(&ev.o, tbl, "partial_reason");
         const reason = if (reason_v.kind == .string) value.as_str(&ev.o, reason_v) else "limit";
         const scanned_v = value.raw_get_str(&ev.o, tbl, "files_scanned");
+        const unread_v = value.raw_get_str(&ev.o, tbl, "files_unread");
+        if (scanned_v.kind == .int and scanned_v.u.i > 0 and
+            unread_v.kind == .int and unread_v.u.i > 0)
+        {
+            break :blk try runner.arena.print(
+                "note: partial scan: {s} stopped early ({s}; {d} files scanned, " ++
+                    "{d} not read, more=true; {s}) -- narrow path/glob or refine filters",
+                .{ @tagName(helper), reason, scanned_v.u.i, unread_v.u.i, scope },
+            );
+        }
         if (scanned_v.kind == .int and scanned_v.u.i > 0) {
             break :blk try runner.arena.print(
                 "note: partial scan: {s} stopped early ({s}; {d} files scanned, more=true; {s}) -- narrow path/glob or refine filters",
@@ -4107,7 +4117,9 @@ fn pipe_empty_edit(ev: *Eval, src: ?TableId, op_name: []const u8) LuaFailure!Val
     var is_partial = false;
     if (src) |t| {
         const uv = value.raw_get_str(&ev.o, t, "files_unread");
-        if (uv.kind == .int and uv.u.i > 0) unread = uv.u.i;
+        // With `next_file` the scan stopped early: no byte limit skipped those files.
+        const stopped = value.raw_get_str(&ev.o, t, "next_file").kind == .int;
+        if (uv.kind == .int and uv.u.i > 0 and !stopped) unread = uv.u.i;
         const pv = value.raw_get_str(&ev.o, t, "partial");
         if (pv.kind == .bool and pv.u.b) is_partial = true;
     }
