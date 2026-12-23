@@ -668,13 +668,16 @@ fn app_loop(
                     return .quit;
                 },
                 .edit_externally => try edit_externally(renderer, app, client.io, arena, external),
-                .copy_reply => if (app.last_reply()) |reply| {
-                    renderer.clipboard_set(reply);
+                .copy_reply, .copy_script => if (switch (outcome) {
+                    .copy_script => app.last_script(),
+                    else => app.last_reply(),
+                }) |text| {
+                    renderer.clipboard_set(text);
                     tui.renderer.clipboard_copy_wayland(
                         client.io,
                         arena,
                         external.environ_map,
-                        reply,
+                        text,
                     );
                 },
             }

@@ -2249,15 +2249,17 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     try wait_for_text_event(&screen, &stream, &pty, &tui, "err8");
     try vt_expect_no_inverse(&screen.terminal, 34);
 
-    // 1. Codemode card: 3 calls + 142ms, 4-line collapsed Lua, nested tree children.
-    try testing.expect(vt_find_ascii(&screen.terminal, "codemode") != null);
+    // 1. Script card: 3 calls + 142ms, 4 lines of the formatted Lua, nested tree children.
+    try testing.expect(vt_find_ascii(&screen.terminal, "Script") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "3 calls") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "142ms") != null);
-    const lua_kw = vt_find_ascii(&screen.terminal, "local") orelse return error.MissingLuaKw;
-    try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x19, 0x13, 0x19);
+    // The header has the first line as it ran; the box has a space before the brace.
+    const lua_kw = vt_find_ascii(&screen.terminal, "local b") orelse return error.MissingLuaKw;
+    const lua_path = vt_find_ascii(&screen.terminal, "path = ") orelse return error.MissingLua;
+    try testing.expectEqual(lua_path.y + 2, lua_kw.y);
+    try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x12, 0x11, 0x12);
     try vt_expect_fg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0xa1, 0x49, 0x5c);
-    try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") != null);
-    try testing.expect(vt_find_ascii(&screen.terminal, "\"line5\"") == null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") == null);
     try testing.expect(vt_find_ascii(&screen.terminal, "Ctrl+O to expand") != null);
     // Nested children use tree connectors (├─ U+251C, └─ U+2514), not flat col-0 peers.
     try testing.expect(vt_find_codepoint(&screen.terminal, 0x251C) != null);
@@ -2378,8 +2380,9 @@ test "tui u2 tools: 80x24 single-child codemode dedup and failed codemode error"
     try wait_for_text_event(&screen, &stream, &pty, &tui, "attempt to call nil");
     try vt_expect_no_inverse(&screen.terminal, 18);
 
-    // Single-child codemode groups child under the card without repeating the command text.
-    try testing.expectEqual(@as(usize, 1), vt_count_ascii(&screen.terminal, "asdf current"));
+    // Single-child codemode groups child under the card: the command text is in the header and in
+    // the row of the call, and no code box repeats it.
+    try testing.expectEqual(@as(usize, 2), vt_count_ascii(&screen.terminal, "asdf current"));
     try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null); // └─
 
     // Failed codemode displays the first line of the error in danger_text (#ab8386).
@@ -3477,6 +3480,125 @@ test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T 
     try rig.quit();
 }
 
+const SCRIPT_CODE = "local a = 1\\ntext(git{x=1,\\n\\ty=2})\\nb()";
+
+/// Sends a script item with `fields` after its code, and one call that it made.
+fn send_script(
+    rig: *RequestRig,
+    id: []const u8,
+    status: enum { completed, failed, running },
+    fields: []const u8,
+) !void {
+    const arena = rig.arena_state.allocator();
+    const kind = if (status == .running) "item.started" else "item.completed";
+    try rig.event(kind, try arena.print(
+        "{{\"id\":\"{s}\",\"kind\":\"tool_call\",\"status\":\"{t}\",\"data\":{{" ++
+            "\"tool\":\"codemode\",\"args\":{{\"code\":\"{s}\"}}{s}}}}}",
+        .{ id, status, SCRIPT_CODE, fields },
+    ));
+    try rig.event("item.completed", try arena.print(
+        "{{\"id\":\"{s}_call\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{{" ++
+            "\"tool\":\"read\",\"parent\":\"{s}\",\"args\":{{\"path\":\"a.zig\"}}}}}}",
+        .{ id, id },
+    ));
+}
+
+/// Every cell of `row` in the box has the tint of a removed line; the last column of the screen
+/// is not part of the chat.
+fn expect_tinted_row(rig: *RequestRig, row: u16, tinted: bool) !void {
+    for (2..rig.screen.terminal.cols - 1) |column| {
+        const x: u16 = @intCast(column);
+        if (tinted) {
+            try vt_expect_bg_rgb(&rig.screen.terminal, x, row, 0x2e, 0x15, 0x1b);
+        } else try vt_expect_bg_rgb(&rig.screen.terminal, x, row, 0x12, 0x11, 0x12);
+    }
+}
+
+test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const long = "boom " ++ "one two three four five six seven " ++
+        "one two three four five six seven END";
+    try send_script(&rig, "s1", .failed, ",\"duration_ms\":9," ++
+        "\"result\":{\"error_line\":2,\"stopped\":false},\"error\":\"" ++ long ++ "\"");
+    try rig.wait_for("boom");
+    const terminal = &rig.screen.terminal;
+    try write_all(rig.pty.master, "\x0f");
+    // The footer is the card's last row: the frame is complete when it shows.
+    try rig.wait_for("show less · Alt+C copy last script");
+    const head = vt_find_ascii(terminal, "Script") orelse return error.MissingCard;
+    try testing.expectEqualStrings(
+        "≡ Script  local a = 1                                         1 call · 9ms ✗ ▾\n" ++
+            "  └─ • read a.zig\n" ++
+            "  Show as executed  Alt+E\n" ++
+            "    lua\n" ++
+            "    local a = 1\n" ++
+            "  ▌ text(git{\n" ++
+            "  ▌   x = 1,\n" ++
+            "  ▌   y = 2\n" ++
+            "  ▌ })\n" ++
+            "    b()\n" ++
+            "\n" ++
+            "    output\n" ++
+            "    boom one two three four five six seven one two three four five six seven E…\n" ++
+            "                        Alt+W wrap · Ctrl+O show less · Alt+C copy last script\n",
+        try rig.card_rows(head.y, head.y + 13),
+    );
+    for (4..10) |row| {
+        try expect_tinted_row(&rig, head.y + @as(u16, @intCast(row)), row >= 5 and row <= 8);
+    }
+    try vt_expect_fg_rgb(terminal, 4, head.y + 12, 171, 131, 134);
+
+    // The source as it ran, with the same statement marked, and a long line on two rows.
+    try write_all(rig.pty.master, "\x1be\x1bw");
+    try rig.wait_for("no wrap · Ctrl+O show less · Alt+C copy last script");
+    try testing.expectEqualStrings(
+        "  Show formatted  Alt+E\n" ++
+            "    lua\n" ++
+            "    local a = 1\n" ++
+            "  ▌ text(git{x=1,\n" ++
+            "  ▌     y=2})\n" ++
+            "    b()\n" ++
+            "\n" ++
+            "    output\n" ++
+            "    boom one two three four five six seven one two three four five six seven EN\n" ++
+            "    D\n" ++
+            "                     Alt+W no wrap · Ctrl+O show less · Alt+C copy last script\n",
+        try rig.card_rows(head.y + 2, head.y + 12),
+    );
+
+    // Copy gives the bytes that ran, in either view.
+    const source = "local a = 1\ntext(git{x=1,\n\ty=2})\nb()";
+    var buffer: [128]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&buffer, source);
+    try write_all(rig.pty.master, "\x1be\x1bc");
+    try rig.wait_for("Copied the last script");
+    try testing.expect(std.mem.find(u8, rig.screen.clipboard(), encoded) != null);
+    try rig.wait_for("Show as executed");
+    try rig.quit();
+}
+
+test "tui script card: a call that passes, runs or was stopped has no failure mark" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try send_script(&rig, "s1", .completed, ",\"output\":\"done\"");
+    try rig.wait_for("✓ ▸");
+    try send_script(&rig, "s2", .failed, ",\"error\":\"interrupted\"");
+    try rig.wait_for("stopped ■ ▸");
+    try send_script(&rig, "s3", .running, "");
+    try rig.wait_for("… ▸");
+    const shown = try rig.card_rows(0, REQUEST_ROWS);
+    try testing.expect(std.mem.find(u8, shown, "✗") == null);
+    try testing.expect(std.mem.find(u8, shown, "▌ text(") == null);
+    try rig.quit();
+}
+
 test "tui reasoning: 80x24 live thinking, redacted thinking, and codemode turn with duration" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3527,7 +3649,7 @@ test "tui reasoning: 80x24 live thinking, redacted thinking, and codemode turn w
             "\"args\":{\"code\":\"read{path='ui/tui/screen.zig'}\"},\"output\":\"ok\"}}}}\n",
     );
     try rig.wait_for("▸ Thinking (5s) · Checking build graph");
-    try rig.wait_for("codemode");
+    try rig.wait_for("Script");
 
     // 4. Redacted/empty completed reasoning followed by an assistant answer renders duration.
     try send(

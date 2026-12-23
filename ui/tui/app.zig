@@ -326,6 +326,10 @@ page_rows: u32 = 1,
 session_serial: u32 = 0,
 theme_preset: theme.Preset = .targino,
 tools_expanded: bool = false,
+/// Alt+E: the script cards show the source that ran, not its layout.
+script_executed: bool = false,
+/// Alt+W: a long line of a script card goes on in the next row.
+script_wrap: bool = false,
 /// Ctrl+T: the thinking rows show their whole text, not one line.
 thinking_shown: bool = false,
 /// The load of the session that the launch opened.
@@ -845,6 +849,8 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.subagents.reset();
         app.command_popup.set_served(client.served);
         app.tools_expanded = false;
+        app.script_executed = false;
+        app.script_wrap = false;
         app.thinking_shown = false;
         app.branch_len = 0;
         app.cost_unknown = false;
@@ -2235,6 +2241,32 @@ pub fn last_reply(app: *const App) ?[]const u8 {
     return null;
 }
 
+/// The source of the newest script in the chat, as it ran; null when there is none.
+pub fn last_script(app: *const App) ?[]const u8 {
+    const source = app.chat_timeline();
+    var index = source.row_count();
+    while (index > 0) {
+        index -= 1;
+        const row = source.row(index);
+        if (row.detail != .tool or row.detail.tool.verb != .codemode) continue;
+        if (row.subject.len > 0) return row.subject;
+    }
+    return null;
+}
+
+fn copy_script(app: *App) InputOutcome {
+    const script = app.last_script() orelse {
+        app.set_notice("No script to copy");
+        return .stay;
+    };
+    if (script.len > renderer.CLIPBOARD_BYTES_MAX) {
+        app.set_notice("The last script is too long to copy");
+        return .stay;
+    }
+    app.set_notice("Copied the last script");
+    return .copy_script;
+}
+
 /// `/copy`: the loop puts `last_reply` on the clipboard.
 fn copy_reply(app: *App) InputOutcome {
     const reply = app.last_reply() orelse {
@@ -2569,6 +2601,8 @@ pub const InputOutcome = enum {
     edit_externally,
     /// `/copy`: the loop puts `App.last_reply` on the clipboard.
     copy_reply,
+    /// Alt+C: the loop puts `App.last_script` on the clipboard.
+    copy_script,
 
     fn of_quit(quit: bool) InputOutcome {
         return if (quit) .quit else .stay;
@@ -2789,6 +2823,21 @@ pub fn input(
     {
         if (key.action == .press) app.tools_expanded = !app.tools_expanded;
         return .stay;
+    }
+    if (key.code == .codepoint and key.mods.alt and !key.mods.ctrl and !key.mods.super) {
+        const pressed = key.action == .press;
+        switch (key.codepoint) {
+            'e' => {
+                if (pressed) app.script_executed = !app.script_executed;
+                return .stay;
+            },
+            'w' => {
+                if (pressed) app.script_wrap = !app.script_wrap;
+                return .stay;
+            },
+            'c' => return if (pressed) app.copy_script() else .stay,
+            else => {},
+        }
     }
     if (key.code == .codepoint and (key.codepoint == 't' or key.codepoint == 'T') and
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
