@@ -11,7 +11,9 @@
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const image_shrink = @import("image_shrink");
+const Attachments = @import("attachments.zig");
 const cli = @import("cli.zig");
+const graphics = @import("graphics.zig");
 const model_match = @import("model_match.zig");
 const renderer = @import("renderer.zig");
 
@@ -265,10 +267,11 @@ pub fn main_run_print(init: std.process.Init, parsed: cli.PrintOptions) MainErro
                 const encoder = std.base64.standard.Encoder;
                 const encoded = try arena.alloc(u8, encoder.calcSize(fitted.bytes.len));
                 _ = encoder.encode(encoded, fitted.bytes);
+                const name = try arena.alloc(u8, Attachments.NAME_BYTES_MAX);
                 try images.append(arena, .{
                     .mime_type = fitted.mime.name(),
                     .base64 = encoded,
-                    .name = std.fs.path.basename(att_path),
+                    .name = graphics.safe_name(name, std.fs.path.basename(att_path)),
                 });
             } else {
                 const txt_lim: std.Io.Limit = .limited(PROMPT_BYTES_MAX);

@@ -533,3 +533,113 @@ test "tui images: the result of a read draws the file" {
         \\
     , try commands(arena, first));
 }
+
+test "tui images: a broken UTF-8 name is clean on the screen and in the prompt" {
+    var buffer: [16]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "a\xffb", "a_b" },
+        .{ "a\xa0b", "a_b" },
+        .{ "\x9b31m", "_31m" },
+        .{ "a\xc3", "a_" },
+        .{ "a\xe2\x82", "a__" },
+        .{ "a\xf0\x9f\x98", "a___" },
+        .{ "\xc2\x9bé€😀", "_é€😀" },
+    };
+    for (cases) |case| {
+        try testing.expectEqualStrings(case[1], graphics.safe_name(&buffer, case[0]));
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var attachments: @import("attachments.zig") = .{};
+    defer attachments.clear(testing.allocator);
+    try attachments.add(testing.allocator, "a\xff\xe2.png", try png(arena, 16, 16, 0x10));
+    const images = try attachments.wire_images(arena);
+    try testing.expectEqualStrings("a__.png", images[0].name);
+}
+
+/// The start of a WebP image of 320 by 160 pixels, then zeros up to `bytes`.
+fn webp(arena: Allocator, bytes: usize) Allocator.Error![]const u8 {
+    const START = "RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x3f\x01\x00\x9f\x00\x00";
+    const data = try arena.alloc(u8, bytes);
+    @memset(data, 0);
+    @memcpy(data[0..START.len], START);
+    return data;
+}
+
+test "tui images: an image that no copy can be made of goes out whole only when it is small" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const LIMIT = graphics.ORIGINAL_BYTES_MAX;
+    var huge_pixels: [2]u32 = .{ 10_000, 10_000 };
+    for (&huge_pixels) |*side| side.* = std.mem.nativeToBig(u32, side.*);
+    const Case = struct { bytes: usize, webp: bool, drawn: bool };
+    for ([_]Case{
+        .{ .bytes = LIMIT, .webp = true, .drawn = true },
+        .{ .bytes = LIMIT + 3, .webp = true, .drawn = false },
+        .{ .bytes = 0, .webp = false, .drawn = false },
+    }) |case| {
+        var rig: Rig = undefined;
+        try rig.init(80, 24, .iterm2);
+        defer rig.deinit();
+        const arena = rig.arena_state.allocator();
+        const data = if (case.webp) try webp(arena, case.bytes) else data: {
+            // The header gives more pixels than a decoder may take.
+            const small = try arena.dupe(u8, try png(arena, 16, 16, 0x10));
+            @memcpy(small[16..24], std.mem.asBytes(&huge_pixels));
+            break :data small;
+        };
+        try rig.load_prompt("big", data);
+        const sent = try commands(arena, try rig.frame());
+        try testing.expectEqual(case.drawn, sent.len > 0);
+        const text = try rig.grid(0, 23);
+        try testing.expect(std.mem.find(u8, text, "[Image #1] big") != null);
+        const failure = std.mem.find(u8, text, "(the image cannot be drawn)");
+        try testing.expectEqual(!case.drawn, failure != null);
+    }
+}
+
+test "tui images: a drawn row reads a file again only when the file changed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.init(80, 24, .none);
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const path = try rig.write_file("shot.png", try png(arena, 320, 128, 0x80));
+    try rig.load("[{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":" ++
+        "{\"tool\":\"read\",\"args\":{\"path\":\"shot.png\"},\"output\":\"ok\"}}]");
+    _ = try rig.frame();
+    try testing.expect(std.mem.find(u8, try rig.grid(0, 23), "320×128") != null);
+    // The file cannot be opened any more, and the row drawn again still has its size.
+    const cwd = std.Io.Dir.cwd();
+    try cwd.setFilePermissions(testing.io, path, .fromMode(0), .{});
+    try rig.resize(70, 24);
+    _ = try rig.frame();
+    try testing.expect(std.mem.find(u8, try rig.grid(0, 23), "320×128") != null);
+    // Another image at the same path gives its own size.
+    try cwd.setFilePermissions(testing.io, path, .fromMode(0o600), .{});
+    _ = try rig.write_file("shot.png", try png(arena, 160, 64, 0x80));
+    try rig.resize(80, 24);
+    _ = try rig.frame();
+    const text = try rig.grid(0, 23);
+    try testing.expect(std.mem.find(u8, text, "160×64") != null);
+    try testing.expectEqual(null, std.mem.find(u8, text, "320×128"));
+}
+
+test "tui images: two runs in one window use other ids" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const bases = [2]u32{ graphics.run_id_base(0x0123_4567), graphics.run_id_base(0xffff_ffff) };
+    try testing.expectEqual([2]u32{ 0x4123_4500, 0x7fff_ff00 }, bases);
+    for (bases, [2]u32{ bases[1], bases[0] }) |base, other| {
+        var rig: Rig = undefined;
+        try rig.init(80, 24, .kitty);
+        defer rig.deinit();
+        rig.screen.images.id_base = base;
+        const arena = rig.arena_state.allocator();
+        try rig.load_prompt("shot.png", try png(arena, 320, 128, 0x80));
+        const sent = try commands(arena, try rig.frame());
+        const own = try arena.print("_Ga=t,f=100,t=d,i={d},", .{base});
+        try testing.expect(std.mem.find(u8, sent, own) != null);
+        try testing.expectEqual(null, std.mem.find(u8, sent, try arena.print("i={d}", .{other})));
+    }
+}

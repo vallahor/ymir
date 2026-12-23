@@ -626,6 +626,7 @@ fn app_loop(
 ) !LoopEnd {
     var screen: tui.Screen = .{};
     defer screen.deinit(app.gpa);
+    screen.images.start_run(renderer.io);
     const terminal = &renderer.terminal.?;
     var link: Link = .up;
     // The activity frame drawn last: a new tick of the running turn draws again.

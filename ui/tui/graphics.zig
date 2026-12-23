@@ -3,6 +3,9 @@
 //! `present` takes the marks out of the grid and compares the images that they place with those
 //! on the screen: only a change writes bytes, and the pixels go to the terminal once (kitty) or
 //! once per position (iTerm2, which has no stored images).
+//!
+//! The images on the screen at exit stay in the terminal with the transcript. Each run draws its
+//! ids from `run_id_base`, so that a later run in the same window does not replace them.
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const image_shrink = @import("image_shrink");
@@ -29,13 +32,48 @@ pub const ROWS_MAX = 12;
 pub const THUMB_SIDE_MAX = 800;
 /// The copies kept for iTerm2, which needs the bytes again when an image moves.
 pub const THUMBS_BYTES_MAX: usize = 16 << 20;
+/// An image that no decoder here reads (WebP) goes to iTerm2 as it is, up to this size.
+pub const ORIGINAL_BYTES_MAX: usize = 1 << 20;
+/// The image files whose header is known; a later one takes the place of the oldest.
+const FILES_MAX = 256;
 /// The part of a file or of an attachment that is read to find its pixel size.
 const HEADER_BYTES_MAX = 256 << 10;
 /// The base64 bytes of one kitty graphics command.
 const KITTY_CHUNK_BYTES = 4096;
-/// The image ids of ymir, so that they do not meet those of another program.
-const KITTY_ID_BASE: u32 = 0x594d_0000;
 const NAME_BYTES_MAX = 128;
+
+comptime {
+    // An id is the base plus a slot: the slots of two bases never meet.
+    assert(ENTRIES_MAX == 256);
+    assert(ORIGINAL_BYTES_MAX <= THUMBS_BYTES_MAX);
+}
+
+/// The kitty image ids of one run: 22 random bits above the 8 bits of the slot. The fixed high
+/// bit keeps them away from the small ids that other programs count up from 1.
+pub fn run_id_base(random: u32) u32 {
+    return 0x4000_0000 | (random & 0x3fff_ff00);
+}
+
+/// What the first bytes of an image say.
+const Header = struct {
+    mime: ?prompt_image.Mime,
+    size: ?prompt_image.Size,
+
+    fn of(data: []const u8) Header {
+        return .{ .mime = .sniff(data), .size = prompt_image.pixel_size(data) };
+    }
+};
+
+/// The header of a file as it was at the last read; another stat makes a new read.
+const KnownFile = struct {
+    path_hash: u64,
+    inode: std.Io.File.INode,
+    bytes: u64,
+    modified: std.Io.Timestamp,
+    header: Header,
+    /// The key of its entry: the hash of the path and of the header bytes.
+    key: u64,
+};
 
 /// How the terminal draws an image. `none`: the text line stands for it.
 pub const Protocol = enum { none, kitty, iterm2 };
@@ -111,7 +149,11 @@ cell: CellPixels = .{},
 /// Reads the image files; null: no file is read and a file shows its text line only.
 io: ?std.Io = null,
 session_serial: u64 = 0,
+/// The kitty id of slot 0; `start_run` gives each run its own.
+id_base: u32 = 0x594d_0000,
 entries: std.ArrayList(Entry) = .empty,
+files: std.ArrayList(KnownFile) = .empty,
+files_oldest: u32 = 0,
 thumbs_bytes: usize = 0,
 placed: [PLACED_MAX]Placement = undefined,
 placed_len: u32 = 0,
@@ -120,7 +162,16 @@ next_id: u32 = 1,
 pub fn deinit(images: *Images, gpa: Allocator) void {
     images.free_entries(gpa);
     images.entries.deinit(gpa);
+    images.files.deinit(gpa);
     images.* = undefined;
+}
+
+/// Call it before the first frame: the ids of this run do not meet those of another one.
+pub fn start_run(images: *Images, io: std.Io) void {
+    assert(images.entries.items.len == 0);
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    images.id_base = run_id_base(@bitCast(random));
 }
 
 pub fn look(images: *const Images) Look {
@@ -209,13 +260,13 @@ pub fn draw_prompt_images(
     var ordinal: u32 = 0;
     while (list.next()) |base64| {
         ordinal += 1;
-        const data = try decode_header(arena, base64) orelse "";
+        const header: Header = .of(try decode_header(arena, base64) orelse "");
         var label_buffer: [32]u8 = undefined;
         const label = std.mem.print(&label_buffer, "[Image #{d}]", .{ordinal}) catch unreachable;
-        try draw_text_line(lines, label, names.next() orelse "", data);
+        try draw_text_line(lines, label, names.next() orelse "", header);
         const images = lines.images orelse continue;
-        const mime = prompt_image.Mime.sniff(data) orelse continue;
-        const size = prompt_image.pixel_size(data) orelse continue;
+        const mime = header.mime orelse continue;
+        const size = header.size orelse continue;
         if (!images.drawable(mime)) continue;
         const source: Source = .{ .prompt = .{ .row = row.index, .ordinal = ordinal } };
         const key = std.hash.Wyhash.hash(0, base64);
@@ -245,25 +296,63 @@ pub fn draw_read_image(
     const arena = lines.output.allocator;
     const path = try std.fs.path.resolve(arena, &.{ cwd, row.subject });
     if (!std.fs.path.isAbsolute(path)) return;
-    const data = try read_header(arena, io, path) orelse return;
-    const size = prompt_image.pixel_size(data) orelse return;
-    try draw_text_line(lines, std.fs.path.basename(path), "", data);
-    const mime = prompt_image.Mime.sniff(data) orelse return;
+    const file = try images.known_file(gpa, arena, io, path) orelse return;
+    const size = file.header.size orelse return;
+    try draw_text_line(lines, std.fs.path.basename(path), "", file.header);
+    const mime = file.header.mime orelse return;
     if (!images.drawable(mime)) return;
-    // The header is in the key: a file written again is another image.
-    const key = std.hash.Wyhash.hash(std.hash.Wyhash.hash(1, path), data);
-    const slot = images.find(key) orelse slot: {
+    const slot = images.find(file.key) orelse slot: {
         if (images.entries.items.len >= ENTRIES_MAX) return;
         const owned = try gpa.dupe(u8, path);
         errdefer gpa.free(owned);
         try images.entries.append(gpa, .{
-            .key = key,
+            .key = file.key,
             .source = .{ .file = owned },
             .size = size,
         });
         break :slot @as(u16, @intCast(images.entries.items.len - 1));
     };
     try draw_rows(lines, images.box(slot, lines.width -| 4));
+}
+
+/// The header of the file at `path`. A row that runs draws at each frame: only a file that is new
+/// or changed is opened. Null: the file cannot be read.
+fn known_file(
+    images: *Images,
+    gpa: Allocator,
+    arena: Allocator,
+    io: std.Io,
+    path: []const u8,
+) Allocator.Error!?KnownFile {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    const path_hash = std.hash.Wyhash.hash(1, path);
+    const at: ?usize = for (images.files.items, 0..) |file, index| {
+        if (file.path_hash == path_hash) break index;
+    } else null;
+    if (at) |index| {
+        const file = images.files.items[index];
+        if (file.inode == stat.inode and file.bytes == stat.size and
+            file.modified.nanoseconds == stat.mtime.nanoseconds) return file;
+    }
+    const data = try read_header(arena, io, path) orelse return null;
+    const file: KnownFile = .{
+        .path_hash = path_hash,
+        .inode = stat.inode,
+        .bytes = stat.size,
+        .modified = stat.mtime,
+        .header = .of(data),
+        // The header is in the key: a file written again is another image.
+        .key = std.hash.Wyhash.hash(path_hash, data),
+    };
+    if (at) |index| {
+        images.files.items[index] = file;
+    } else if (images.files.items.len < FILES_MAX) {
+        try images.files.append(gpa, file);
+    } else {
+        images.files.items[images.files_oldest] = file;
+        images.files_oldest = (images.files_oldest + 1) % FILES_MAX;
+    }
+    return file;
 }
 
 fn read_header(arena: Allocator, io: std.Io, path: []const u8) Allocator.Error!?[]u8 {
@@ -279,11 +368,11 @@ fn draw_text_line(
     lines: *screen.Lines,
     label: []const u8,
     name: []const u8,
-    data: []const u8,
+    header: Header,
 ) !void {
     var buffer: [NAME_BYTES_MAX * 2 + 96]u8 = undefined;
     var out: Writer = .fixed(&buffer);
-    write_text_line(&out, label, name, data) catch |err| switch (err) {
+    write_text_line(&out, label, name, header) catch |err| switch (err) {
         // The buffer holds the longest line.
         error.WriteFailed => unreachable,
     };
@@ -296,14 +385,14 @@ fn write_text_line(
     out: *Writer,
     label: []const u8,
     name: []const u8,
-    data: []const u8,
+    header: Header,
 ) Writer.Error!void {
     var label_buffer: [NAME_BYTES_MAX]u8 = undefined;
     var name_buffer: [NAME_BYTES_MAX]u8 = undefined;
     try out.writeAll(safe_name(&label_buffer, label));
     if (name.len > 0) try out.print(" {s}", .{safe_name(&name_buffer, name)});
-    if (prompt_image.Mime.sniff(data)) |mime| try out.print(" · {s}", .{type_name(mime)});
-    if (prompt_image.pixel_size(data)) |size| try out.print(" · {d}×{d}", .{ size.w, size.h });
+    if (header.mime) |mime| try out.print(" · {s}", .{type_name(mime)});
+    if (header.size) |size| try out.print(" · {d}×{d}", .{ size.w, size.h });
 }
 
 pub fn type_name(mime: prompt_image.Mime) []const u8 {
@@ -323,7 +412,11 @@ pub fn safe_name(buffer: []u8, name: []const u8) []const u8 {
     while (at < name.len) {
         const size = std.unicode.utf8ByteSequenceLength(name[at]) catch 1;
         const end = @min(name.len, at + size);
-        const point: ?u21 = std.unicode.utf8Decode(name[at..end]) catch null;
+        // `utf8Decode` takes a lone byte as it is and asserts a whole sequence.
+        const point: ?u21 = if (std.unicode.utf8ValidateSlice(name[at..end]))
+            std.unicode.utf8Decode(name[at..end]) catch null
+        else
+            null;
         const safe = if (point) |p| switch (p) {
             0...0x1f, 0x7f...0x9f => false,
             0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => false,
@@ -475,7 +568,7 @@ pub fn sync_session(
 fn free_pixels(images: *Images, out: *Writer) Writer.Error!void {
     for (images.entries.items, 0..) |*entry, slot| {
         if (!entry.sent) continue;
-        try out.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{KITTY_ID_BASE + slot});
+        try out.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{images.id_base + slot});
         entry.sent = false;
     }
 }
@@ -529,7 +622,7 @@ fn remove(
     switch (images.protocol) {
         .none => {},
         .kitty => try out.print("\x1b_Ga=d,d=i,i={d},p={d},q=2\x1b\\", .{
-            KITTY_ID_BASE + old.slot, old.id,
+            images.id_base + old.slot, old.id,
         }),
         // The image is in the cells: erase them.
         .iterm2 => for (old.first..old.end) |index| {
@@ -571,7 +664,7 @@ fn place(
     switch (images.protocol) {
         .none => unreachable,
         .kitty => {
-            const id = KITTY_ID_BASE + placement.slot;
+            const id = images.id_base + placement.slot;
             if (!entry.sent) {
                 try write_kitty_pixels(out, id, entry.thumb);
                 entry.sent = true;
@@ -617,7 +710,8 @@ fn write_kitty_pixels(out: *Writer, id: u32, png: []const u8) Writer.Error!void 
     }
 }
 
-/// Makes the copy that the terminal gets; false: the source is gone or no decoder reads it.
+/// Makes the copy that the terminal gets; false: the source is gone, no decoder reads it or it
+/// is too large.
 fn make_thumb(
     images: *Images,
     gpa: Allocator,
@@ -627,10 +721,16 @@ fn make_thumb(
 ) Allocator.Error!bool {
     const data = try images.load(arena, source, entry.*) orelse return false;
     const small = try image_shrink.thumbnail(gpa, data, THUMB_SIDE_MAX);
-    const bytes = small orelse if (images.protocol == .iterm2)
-        try gpa.dupe(u8, data)
-    else
+    const bytes = small orelse original: {
+        if (images.protocol != .iterm2 or data.len > ORIGINAL_BYTES_MAX) return false;
+        const size = prompt_image.pixel_size(data) orelse return false;
+        if (@as(u64, size.w) * size.h > image_shrink.DECODE_PIXELS_MAX) return false;
+        break :original try gpa.dupe(u8, data);
+    };
+    if (bytes.len > THUMBS_BYTES_MAX) {
+        gpa.free(bytes);
         return false;
+    }
     if (images.thumbs_bytes + bytes.len > THUMBS_BYTES_MAX) {
         for (images.entries.items) |*other| images.drop_thumb(gpa, other);
     }
