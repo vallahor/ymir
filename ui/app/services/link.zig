@@ -6769,6 +6769,9 @@ fn drain_subagent_diffs(app: *App, client: *Client, arena: Allocator) Error!bool
     return changed;
 }
 pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
+    // The reply under decode keeps its slot, and the other replies wait with it: only
+    // `finish_snapshot` ends that wait.
+    if (app.snapshot_job != null) return false;
     try client.poll_async_ready();
     // A lost link drops the subscribe of a sidebar open; the next attach restores the session.
     if (app.opening) |*opening| {
