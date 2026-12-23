@@ -6328,6 +6328,34 @@ test "link: a dropped link names the session of a prompt that is not on the scre
     try testing.expectEqualStrings("one", slot.queue.hold.bytes.items);
 }
 
+test "link: Send now of one row does not release the others before the failed prompt" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    try queue_link.enqueue_text(&s.app, "s_a", "two", .queue);
+    try queue_link.enqueue_text(&s.app, "s_a", "three", .queue);
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    // The text of the failed prompt is in the draft.
+    q.pause(.draft);
+    const first = s.client.next_id;
+    try queue_link.act(&s.app, &s.client, arena, .{
+        .source = .local,
+        .key = q.keys[0],
+        .kind = .send,
+    });
+    try testing.expectEqual(first + 1, s.client.next_id);
+    try testing.expectEqual(.draft, q.paused);
+    q.remove(0, .local);
+    try testing.expectEqualStrings("three", q.text(0));
+    try testing.expectEqual(null, q.next_send(false));
+}
+
 test "link: a saved steer keeps its mode, and a button prompt does not release the rows" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

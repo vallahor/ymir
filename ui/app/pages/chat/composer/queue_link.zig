@@ -244,9 +244,9 @@ fn begin_turn_start(
     };
     pts.request_id = req_id;
     slot.turn_start = pts;
-    // A send from the draft or of a row answers the pause; a button prompt does not. The rows
-    // wait for the turn that it starts.
-    if (from_composer or local_key != .none) q.paused = .none;
+    // A send from the draft answers the pause, and a row does when the failed prompt is still a
+    // row. While its text is in the draft, Send now sends one row and the others wait.
+    if (from_composer or (local_key != .none and q.paused == .row)) q.paused = .none;
     q.due = false;
     if (app.current()) |cur| {
         if (std.mem.eql(u8, cur, session)) {
