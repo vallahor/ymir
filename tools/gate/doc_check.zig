@@ -235,6 +235,10 @@ pub const DOCS = [_]Doc{
         .headings = &.{ "Catalog", "Use a control", "Add a control" },
     },
     .{
+        .path = "docs/titan/routes.md",
+        .headings = &.{ "The four nodes", "Identity", "Life of a page", "Data", "Tests" },
+    },
+    .{
         .path = "docs/titan/testing.md",
         .headings = &.{ "Levels", "Windowless harness", "Time", "Oracles" },
     },
