@@ -347,6 +347,15 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
             return store.find(id, key) != null or store.place(id) != null;
         }
 
+        /// True when a slot that is not on screen in this frame can go out in the next one.
+        pub fn has_place_next(store: *Self, comptime id: NodeId) bool {
+            for (&store.pool(id).slots) |*slot| {
+                if (!slot.used) return true;
+                if (slot.wanted != store.frame and !is_pinned(id, slot)) return true;
+            }
+            return false;
+        }
+
         /// The instance of `key`: the live one, or a new one from its saved value.
         pub fn ensure(
             store: *Self,
@@ -412,7 +421,10 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
         /// A slot that was on screen in this frame or the last one stays, and a pinned one also.
         fn stays(store: *Self, comptime id: NodeId, at: u16) bool {
             const slot = &store.pool(id).slots[at];
-            if (slot.wanted + 1 >= store.frame) return true;
+            return slot.wanted + 1 >= store.frame or is_pinned(id, slot);
+        }
+
+        fn is_pinned(comptime id: NodeId, slot: *const Slot(id)) bool {
             return @hasDecl(file(id), "pinned") and slot.page.pinned();
         }
 
@@ -440,14 +452,19 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
             if (comptime !keeps_saved(file(id))) return;
             const slot = &store.pool(id).slots[at];
             const rows = &store.pool(id).saved;
-            var oldest: ?usize = null;
-            const target = for (rows, 0..) |*row, i| {
-                if (row.used != 0) {
-                    if (std.meta.eql(row.key, slot.key)) break i;
-                    if (store.find(id, row.key) != null) continue;
+            const own = for (rows, 0..) |*row, i| {
+                if (row.used != 0 and std.meta.eql(row.key, slot.key)) break i;
+            } else null;
+            const target = own orelse target: {
+                // `find` reads each slot, so ask it only for a row that is older.
+                var oldest: ?usize = null;
+                for (rows, 0..) |*row, i| {
+                    if (oldest != null and row.used >= rows[oldest.?].used) continue;
+                    if (row.used != 0 and store.find(id, row.key) != null) continue;
+                    oldest = i;
                 }
-                if (oldest == null or row.used < rows[oldest.?].used) oldest = i;
-            } else oldest.?;
+                break :target oldest.?;
+            };
             rows[target] = .{
                 .used = slot.last(),
                 .key = slot.key,
@@ -571,6 +588,7 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
                 slot.again = true;
             };
         }
+
         /// Gives a node and all nodes below it a new identity. The state and the old data stay,
         /// and each load runs again with the new key. A page of the new key that was never on
         /// screen (a hover prepared it) gives way.

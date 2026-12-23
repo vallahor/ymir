@@ -15,6 +15,8 @@ const Services = struct {
     /// The window asks for its panel two times.
     twice: bool = false,
     loads: u32 = 0,
+    /// The user sets this filter in the next draw of a note.
+    filter: u32 = 0,
     /// The window draws these. `refused` is the one that had no place.
     terminals: []const u32 = &.{},
     refused: ?u32 = null,
@@ -41,6 +43,7 @@ const app = route.App(Services, Ui, .layout(.window, Window, .{ .contexts = 1 },
     .page(.home, Home, .{ .contexts = 1 }),
     .page(.note, Note, .{ .contexts = 2, .saved = 2 }),
     .page(.big, Big, .{ .contexts = 2 }),
+    .page(.list, List, .{ .contexts = 1 }),
     .page(.mixed, Mixed, .{ .contexts = 4 }),
     .panel(.side, Side, .{ .contexts = 1 }),
     .panel(.terminal, Terminal, .{ .contexts = 2 }),
@@ -71,6 +74,17 @@ const Window = struct {
 const Home = struct {
     const Cx = app.Cx(@This());
     pub fn draw(_: *Home, _: *Cx) Cx.Error!void {}
+};
+
+/// A page with a load that waits for the data of its layout.
+const List = struct {
+    const Cx = app.Cx(@This());
+    pub const Data = struct { n: u32 };
+    pub const needs = .{Window};
+    pub fn load(_: Cx.Load) route.LoadError!?Data {
+        return .{ .n = 1 };
+    }
+    pub fn draw(_: *List, _: *Cx) Cx.Error!void {}
 };
 
 /// A panel that always loads.
@@ -107,16 +121,17 @@ const Note = struct {
     const Cx = app.Cx(@This());
     pub const Params = struct { id: u32 };
     pub const Data = struct { text: []const u8, n: u32 };
-    pub const Depends = struct { revision: u32 };
+    pub const Depends = struct { revision: u32, filter: u32 };
     pub const Event = union(enum) { add: u32 };
     pub const saved = .{.scroll};
     scroll: f32 = 0,
     busy: bool = false,
+    filter: u32 = 0,
     pub fn pinned(note: *const Note) bool {
         return note.busy;
     }
-    pub fn depends(_: *const Note, in: Cx.Inputs) Depends {
-        return .{ .revision = in.services.revision };
+    pub fn depends(note: *const Note, in: Cx.Inputs) Depends {
+        return .{ .revision = in.services.revision, .filter = note.filter };
     }
     pub fn load(l: Cx.Load) route.LoadError!?Data {
         l.services.loads += @intFromBool(l.begin);
@@ -129,7 +144,8 @@ const Note = struct {
         r.data.n += r.event.add;
         r.data.text = try r.arena.print("{d}", .{r.data.n});
     }
-    pub fn draw(_: *Note, cx: *Cx) Cx.Error!void {
+    pub fn draw(note: *Note, cx: *Cx) Cx.Error!void {
+        note.filter = cx.services.filter;
         cx.services.note_data = cx.data.n;
         cx.services.note_stale = cx.stale != null;
     }
@@ -167,6 +183,15 @@ fn frame(router: *app.Router) !void {
     var ui: Ui = .{};
     router.step();
     try router.draw(&ui);
+}
+
+/// Draws as an app does: only while `pending` asks for a frame. It returns the count.
+fn settle(router: *app.Router) !u32 {
+    for (0..8) |count| {
+        if (!router.pending()) return @intCast(count);
+        try frame(router);
+    }
+    return error.NeverSleeps;
 }
 
 fn note_at(id: u32) app.Route {
@@ -332,6 +357,99 @@ test "router: an event that the page cannot take starts the load again" {
         try testing.expectEqual(2, services.loads);
         try testing.expect(!services.note_stale);
     }
+}
+
+test "router: an event over the limit asks for the frame that loads again" {
+    var services: Services = .{};
+    var router: app.Router = try .init(testing.allocator, &services, note_at(1));
+    defer router.deinit();
+    try frame(&router);
+    services.answers = false;
+    services.revision = 1;
+    try frame(&router);
+    for (0..route.EVENTS_KEPT_MAX + 1) |_|
+        try testing.expect(router.deliver(.note, .{ .id = 1 }, .{ .add = 1 }));
+    // The service wakes the app for its answer only when it has one.
+    try testing.expect(!router.pending());
+    services.answers = true;
+    services.loads = 0;
+    try frame(&router);
+    try testing.expectEqual(1, try settle(&router));
+    try testing.expectEqual(1, services.loads);
+    try testing.expectEqual(10, services.note_data);
+}
+
+test "router: a page off screen that must load again lets the window sleep" {
+    var services: Services = .{};
+    var router: app.Router = try .init(testing.allocator, &services, note_at(1));
+    defer router.deinit();
+    try frame(&router);
+    router.nav().go(.home);
+    try testing.expectEqual(1, try settle(&router));
+    services.loads = 0;
+    try testing.expect(router.deliver(.note, .{ .id = 1 }, .{ .add = 0 }));
+    try testing.expectEqual(0, try settle(&router));
+    router.nav().go(note_at(1));
+    try testing.expectEqual(1, try settle(&router));
+    try testing.expectEqual(1, services.loads);
+}
+
+test "router: a page that waits for its layout lets the window sleep" {
+    var services: Services = .{ .answers = false };
+    var router: app.Router = try .init(testing.allocator, &services, .list);
+    defer router.deinit();
+    try frame(&router);
+    try testing.expectEqual(0, try settle(&router));
+}
+
+test "router: a page that changes the input of its load asks for a frame" {
+    var services: Services = .{};
+    var router: app.Router = try .init(testing.allocator, &services, note_at(1));
+    defer router.deinit();
+    try frame(&router);
+    services.filter = 1;
+    services.loads = 0;
+    try frame(&router);
+    try testing.expectEqual(1, try settle(&router));
+    try testing.expectEqual(1, services.loads);
+}
+
+test "router: an event for a page on screen asks for one frame" {
+    var services: Services = .{};
+    var router: app.Router = try .init(testing.allocator, &services, note_at(1));
+    defer router.deinit();
+    try frame(&router);
+    try testing.expect(router.deliver(.note, .{ .id = 1 }, .{ .add = 1 }));
+    try testing.expectEqual(1, try settle(&router));
+    try testing.expectEqual(11, services.note_data);
+}
+
+test "router: a rekey asks for one frame, also with no load" {
+    var services: Services = .{};
+    var router: app.Router = try .init(testing.allocator, &services, .{ .big = .{ .id = 1 } });
+    defer router.deinit();
+    try frame(&router);
+    try router.rekey(.big, .{ .id = 1 }, .{ .id = 2 });
+    try testing.expectEqual(1, try settle(&router));
+}
+
+test "router: a panel that gets its place in the next frame asks for that frame" {
+    var services: Services = .{ .terminals = &.{ 1, 2 } };
+    var router: app.Router = try .init(testing.allocator, &services, .home);
+    defer router.deinit();
+    try frame(&router);
+    // The two places are of the last frame, so the first draw refuses.
+    services.terminals = &.{ 3, 4 };
+    try frame(&router);
+    try testing.expectEqual(4, services.refused);
+    services.refused = null;
+    try testing.expectEqual(1, try settle(&router));
+    try testing.expectEqual(null, services.refused);
+    // One too many is a refusal that no frame changes.
+    services.terminals = &.{ 3, 4, 5 };
+    try frame(&router);
+    try testing.expectEqual(5, services.refused);
+    try testing.expectEqual(0, try settle(&router));
 }
 
 test "router: a panel with no place and a full drawing context have different errors" {

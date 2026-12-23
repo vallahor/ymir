@@ -340,6 +340,12 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
             refused: bool,
             /// The user asked for a retry in this frame; a panel reads it when it is drawn.
             retrying: bool,
+            /// An event or a new key came for the screen after the last draw.
+            changed: bool,
+            /// The panels that had no place in this frame.
+            no_place: [NODES]bool,
+
+            const NODES = @typeInfo(NodeId).@"enum".field_names.len;
 
             pub fn init(gpa: Allocator, services: *Services, first: Route) Allocator.Error!Router {
                 comptime check.app(App_);
@@ -357,6 +363,8 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                     .draws = 0,
                     .refused = false,
                     .retrying = false,
+                    .changed = false,
+                    .no_place = @splat(false),
                 };
                 router.history[0] = first;
                 return router;
@@ -371,13 +379,27 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 return .{ .requests = &router.requests };
             }
 
-            /// True when a request waits for `step`: the app must draw one more frame.
-            pub fn pending(router: *const Router) bool {
+            /// True when the app must draw one more frame: a request waits for `step`, the screen
+            /// is older than its data, or an instance on screen must load again. An instance off
+            /// screen does not count: it loads when it returns. A load that runs does not count:
+            /// the service wakes the app for the answer.
+            pub fn pending(router: *Router) bool {
                 const asked = &router.requests;
                 if (asked.route != .none or asked.overlay != .none or asked.retry) return true;
+                if (router.changed) return true;
                 // A hover asks in each frame. Only a new wish needs a frame, or it never sleeps.
-                const next = asked.prepare orelse return false;
-                return !std.meta.eql(router.prepared, @as(?Route, next));
+                if (asked.prepare) |next| {
+                    if (!std.meta.eql(router.prepared, @as(?Route, next))) return true;
+                }
+                inline for (0..NODES) |i| {
+                    const id: NodeId = comptime @fromBackingInt(i);
+                    if (router.no_place[i] and router.store.has_place_next(id)) return true;
+                    for (&router.store.pool(id).slots) |*slot| {
+                        if (!slot.used or slot.wanted != router.store.frame) continue;
+                        if (router.must_load(id, slot)) return true;
+                    }
+                }
+                return false;
             }
 
             pub fn find(router: *Router, comptime id: NodeId, key: Key(id)) ?u16 {
@@ -546,6 +568,38 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 }
             }
 
+            /// True when each layout that the instance needs has data.
+            fn has_needs(router: *Router, comptime id: NodeId, slot: *Store.Slot(id)) bool {
+                if (@hasDecl(file(id), "needs")) inline for (file(id).needs) |Above| {
+                    const up = comptime id_of(Above);
+                    const above = router.store.find(up, part_key(up, id, slot.key)) orelse
+                        return false;
+                    if (!router.store.pool(up).slots[above].has_data()) return false;
+                };
+                return true;
+            }
+
+            fn depends_now(
+                router: *Router,
+                comptime id: NodeId,
+                slot: *Store.Slot(id),
+            ) Store.DependsOf(file(id)) {
+                if (!@hasDecl(file(id), "depends")) return {};
+                return slot.page.depends(.{
+                    .services = router.store.services,
+                    .params = slot.key,
+                    .handle = @ptrCast(router),
+                });
+            }
+
+            /// True when the next step on screen starts the load of the instance: the first one,
+            /// or one more because the inputs changed or an event was missed.
+            fn must_load(router: *Router, comptime id: NodeId, slot: *Store.Slot(id)) bool {
+                if (!@hasDecl(file(id), "load") or !router.has_needs(id, slot)) return false;
+                return slot.status == .idle or slot.again or
+                    !std.meta.eql(router.depends_now(id, slot), slot.depends);
+            }
+
             /// Starts, restarts or polls the load of one instance. Nodes that do not need each
             /// other start in the same step.
             fn advance(router: *Router, comptime id: NodeId, at: u16, retry: bool) void {
@@ -553,24 +607,12 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 const store = &router.store;
                 const slot = &store.pool(id).slots[at];
                 // A page without a load waits also: its `draw` can read the data of the layout.
-                if (@hasDecl(File, "needs")) inline for (File.needs) |Above| {
-                    const up = comptime id_of(Above);
-                    const above = store.find(up, part_key(up, id, slot.key)) orelse return;
-                    if (!store.pool(up).slots[above].has_data()) return;
-                };
+                if (!router.has_needs(id, slot)) return;
                 if (!@hasDecl(File, "load")) {
                     slot.status = .ready;
                     return;
                 }
-                const now: Store.DependsOf(File) = if (@hasDecl(File, "depends"))
-                    slot.page.depends(.{
-                        .services = store.services,
-                        .params = slot.key,
-                        .handle = @ptrCast(router),
-                    })
-                else {};
-                const begin = slot.status == .idle or slot.again or
-                    !std.meta.eql(now, slot.depends) or
+                const begin = router.must_load(id, slot) or
                     (retry and slot.err != null and !slot.in_flight());
                 if (!begin and !slot.in_flight()) return;
                 const back = slot.front +% 1;
@@ -582,7 +624,7 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                     slot.status = if (slot.has_data()) .refreshing else .loading;
                     slot.again = false;
                     slot.missed = false;
-                    slot.depends = now;
+                    slot.depends = router.depends_now(id, slot);
                     slot.err = null;
                     slot.detail = .{};
                     // False only says that the arena kept no memory for the next load.
@@ -619,7 +661,11 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 key: Key(id),
                 event: file(id).Event,
             ) bool {
-                return router.store.deliver(id, key, event);
+                if (!router.store.deliver(id, key, event)) return false;
+                const slot = &router.store.pool(id).slots[router.store.find(id, key).?];
+                // During a load the event waits, and the screen is not older than the data.
+                if (slot.wanted == router.store.frame and !slot.in_flight()) router.changed = true;
+                return true;
             }
 
             /// Gives a node and all nodes below it a new identity. The state stays in place, and
@@ -631,6 +677,7 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 new: Key(id),
             ) RekeyError!void {
                 try router.store.rekey(id, old, new);
+                router.changed = true;
                 Store.rekey_choice(id, Route, &router.route, old, new);
                 for (router.history[0..router.history_len]) |*entry|
                     Store.rekey_choice(id, Route, entry, old, new);
@@ -655,6 +702,8 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
             pub fn draw(router: *Router, ui: *Ui) App_.Error!void {
                 assert(router.store.frame > store_file.FRAME_FIRST);
                 router.draws += 1;
+                router.changed = false;
+                router.no_place = @splat(false);
                 const window: NodeId = comptime @fromBackingInt(0);
                 try router.draw_node(ui, window, router.store.find(window, {}).?);
                 if (Overlay == Empty) return;
@@ -809,7 +858,10 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                             const shown = @unionInit(Route, @tagName(tag), key);
                             if (std.meta.eql(router.route, shown)) return;
                         }
-                        const at = try router.store.ensure(id, key);
+                        const at = router.store.ensure(id, key) catch |err| {
+                            router.no_place[@backingInt(id)] = true;
+                            return err;
+                        };
                         router.advance(id, at, router.retrying);
                         return router.draw_alone(ui, id, at);
                     },
