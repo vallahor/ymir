@@ -2127,6 +2127,9 @@ test "session return: at the page limit the oldest loaded row shows, not the end
     _ = try f.t.settle(f.ctx, &f.app);
     try T.expectEqual(0, f.app.view.last_first);
     try T.expect(f.app.view.away);
+    // The notice came: a new snapshot hides no row while the pages load again.
+    try f.resync(1000, 60);
+    try f.expect_first_row();
 }
 
 test "session return: a kept row that is gone gives the next row in time" {
@@ -2540,7 +2543,7 @@ test "session return: a press on the notice does not cancel the return" {
 }
 
 test "session return: a press, a key or a jump of the user ends the return" {
-    for (std.enums.values(enum { press, key, jump })) |gesture| {
+    for (std.enums.values(enum { press, key, jump, jump_to_match })) |gesture| {
         var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
         defer f.deinit();
         _ = try show_without_place(&f);
@@ -2551,6 +2554,7 @@ test "session return: a press, a key or a jump of the user ends the return" {
                 try f.t.press_key(.up, .{});
             },
             .jump => f.app.view.goto_row(20),
+            .jump_to_match => f.app.view.goto(f.ctx, &f.app.timeline, 20, 0, 4, false),
         }
         _ = try f.t.settle(f.ctx, &f.app);
         try T.expect(f.app.view.seek == null);
@@ -2596,7 +2600,7 @@ test "own send: only the send of the user moves a scrolled chat to the end" {
     try f.prompt_comes(91);
     try f.expect_kept(kept, anchor);
     // The send of the user goes to the end, and the view follows the next prompt there.
-    try queue_link.enqueue_text(&f.app, "one", "own prompt");
+    try queue_link.enqueue_text(&f.app, "one", "own prompt", .queue);
     _ = try f.t.settle(f.ctx, &f.app);
     try T.expect(!f.app.view.away);
     try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") != null);
@@ -2626,7 +2630,7 @@ test "own send: a chat that the keys scrolled stays for the prompt of another cl
         try T.expectEqualStrings(kept, try f.top());
     }
     try T.expectEqual(cursor, f.app.view.cursor);
-    try queue_link.enqueue_text(&f.app, "one", "own prompt");
+    try queue_link.enqueue_text(&f.app, "one", "own prompt", .queue);
     _ = try f.t.settle(f.ctx, &f.app);
     try T.expectEqual(null, f.app.view.cursor);
     try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") != null);
@@ -2665,6 +2669,36 @@ test "own send: a keyboard cursor does not stop the follow of a view at the end"
         try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") != null);
         try T.expectEqual(null, f.app.view.cursor);
         try T.expect(!f.app.view.away);
+    }
+}
+
+test "own send: a jump and a small move up keep the place beside a keyboard cursor" {
+    for (std.enums.values(enum { jump, small_wheel })) |way| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        try f.show_main("one", 0, 90);
+        _ = try f.t.settle(f.ctx, &f.app);
+        f.app.focus = .timeline;
+        try f.t.press_key(.up, .{});
+        _ = try f.t.settle(f.ctx, &f.app);
+        if (way == .small_wheel) {
+            try f.t.push(.{ .wheel = .{
+                .position = .{ .x = 600, .y = 200 },
+                .delta = .{ .x = 0, .y = -1 },
+            } });
+            _ = try f.t.settle(f.ctx, &f.app);
+        }
+        const kept = try f.top();
+        try T.expectEqual(89, f.app.view.cursor);
+        try f.prompt_comes(91);
+        // The jump comes in the frame that shows the new prompt.
+        if (way == .jump) f.app.view.goto_row(20);
+        _ = try f.t.settle(f.ctx, &f.app);
+        switch (way) {
+            .jump => try T.expectEqual(20, f.app.view.cursor),
+            .small_wheel => try T.expectEqualStrings(kept, try f.top()),
+        }
+        try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") == null);
     }
 }
 

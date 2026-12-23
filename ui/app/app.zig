@@ -709,7 +709,6 @@ pub const App = struct {
     /// True while waiting for a prompt/steer or queue-clear reply on the current session.
     prompt_wait: bool = false,
     clear_wait: bool = false,
-    pending_turn_start: ?PendingTurnStart = null,
     /// True when the active session's runner exited without a running turn.
     agent_exited: bool = false,
     /// Monotonic view clock (ms) for strict MRU timestamps in `views`.
@@ -952,8 +951,6 @@ pub const App = struct {
         app.ui_state.deinit(app.gpa);
         app.card.deinit();
         app.view.deinit(app.gpa);
-        if (app.pending_turn_start) |*pts| pts.deinit(app.gpa);
-        app.pending_turn_start = null;
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.direct_prompt.deinit(app.gpa);
@@ -2401,7 +2398,7 @@ pub const App = struct {
         if (app.current()) |cur| if (std.mem.eql(u8, cur, id)) return app.replaceable();
         if (app.queues.slot_for_const(id)) |slot| {
             if (slot.queue.count > 0 or slot.pending.count > 0 or slot.watching or
-                slot.shell_len > 0 or slot.queue.awaiting_steer)
+                slot.shell_len > 0 or slot.queue.awaiting_steer or slot.turn_start != null)
             {
                 return false;
             }
@@ -2419,8 +2416,15 @@ pub const App = struct {
 
     /// True when an async `turn/start` is currently in flight for `session`.
     pub fn has_pending_turn_start(app: *const App, session: []const u8) bool {
-        const pts = &(app.pending_turn_start orelse return false);
-        return std.mem.eql(u8, pts.session.text(), session);
+        const slot = app.queues.slot_for_const(session) orelse return false;
+        return slot.turn_start != null;
+    }
+
+    /// True when no new `turn/start` of `session` can leave now: its own waits for a reply, or
+    /// `TURN_STARTS_MAX` sessions wait.
+    pub fn turn_start_blocked(app: *const App, session: []const u8) bool {
+        return app.has_pending_turn_start(session) or
+            app.queues.turn_starts() >= queue_file.Sessions.TURN_STARTS_MAX;
     }
 
     /// True when a reply belonging to the on-screen composer/queue is in flight.
@@ -2473,7 +2477,7 @@ pub const App = struct {
         if (app.current()) |cur| if (std.mem.eql(u8, cur, id)) return false;
         if (app.queues.slot_for_const(id)) |slot| {
             if (slot.watching or slot.queue.count > 0 or slot.pending.count > 0 or
-                slot.shell_len > 0 or slot.queue.awaiting_steer)
+                slot.shell_len > 0 or slot.queue.awaiting_steer or slot.turn_start != null)
             {
                 return false;
             }
@@ -2745,9 +2749,9 @@ pub const App = struct {
 
     /// The late prompt that the open session's center offers to leave.
     fn late_prompt(app: *const App) ?*const PendingTurnStart {
-        const pts = if (app.pending_turn_start) |*pts| pts else return null;
-        if (!pts.late or app.current() == null or app.active_subagent_tab() != null) return null;
-        return pts;
+        if (app.current() == null or app.active_subagent_tab() != null) return null;
+        const slot = app.queues.late_slot(app.current()) orelse return null;
+        return &slot.turn_start.?;
     }
 
     /// The row that leaves a late prompt has its own height: a small window keeps it.
@@ -7173,14 +7177,15 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
             }
-            if (q.due and !q.needs_snapshot and q.hold.kind == .none and !app.turn_running() and
-                q.count != 0 and popup == .none and app.composer.editing == .none and
-                !app.command_running())
-                app.ask(.{ .queue_action = .{
-                    .source = .local,
-                    .key = q.keys[0],
-                    .kind = .start,
-                } });
+            if (q.next_send(app.turn_running())) |row| {
+                if (popup == .none and app.composer.editing == .none and
+                    !app.command_running() and !app.turn_start_blocked(session))
+                    app.ask(.{ .queue_action = .{
+                        .source = .local,
+                        .key = q.keys[row],
+                        .kind = .start,
+                    } });
+            }
         }
         if (late) |pts| {
             const hint = if (std.mem.eql(u8, pts.session.text(), session))

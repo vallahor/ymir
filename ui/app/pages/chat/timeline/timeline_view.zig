@@ -2082,8 +2082,8 @@ pub const View = struct {
     /// True when the user chose another place while the nearest loaded row shows: a wheel or a
     /// press on the list (also one that moves nothing), a jump, or the keyboard cursor.
     fn place_taken(view: *const View, ctx: *Context) bool {
-        if (view.follow_requested or view.goto_pending != null or view.goto_target != null or
-            view.rail_go != null or view.find.go or view.key_cursor()) return true;
+        if (view.follow_requested or view.goto_pending != null or view.rail_go != null or
+            view.find.go or view.key_cursor()) return true;
         const box = ctx.box_of(view.last_outer) orelse return false;
         const list: titan.context.Target = .{
             .id = view.last_outer,

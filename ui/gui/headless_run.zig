@@ -2988,7 +2988,7 @@ const Runner = struct {
                     std.mem.trim(u8, app.composer.text(), " \t\r\n").len != 0)
                 {
                     const session = app.current() orelse return;
-                    return ymir_app.queue_link.enqueue(app, session);
+                    return ymir_app.queue_link.enqueue(app, session, .queue);
                 }
                 const typed_raw = app.composer.text();
                 switch (ymir_app.SandboxView.parse_command(typed_raw)) {
@@ -3059,7 +3059,7 @@ const Runner = struct {
                     std.mem.trim(u8, body, " \t\r\n").len != 0)
                 {
                     const session = app.current() orelse return;
-                    return ymir_app.queue_link.enqueue_text(app, session, body);
+                    return ymir_app.queue_link.enqueue_text(app, session, body, .queue);
                 }
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
@@ -5277,7 +5277,7 @@ test "headless run: btw forks side session, keeps mode, isolates queue" {
     const main_idx = try runner.scripted_add("main", true);
     try runner.open_session(main_idx, .existing);
     try runner.setting_update(main_idx, .session, "mode", "full");
-    try ymir_app.queue_link.enqueue_text(&app, "main", "main row");
+    try ymir_app.queue_link.enqueue_text(&app, "main", "main row", .queue);
     try std.testing.expectEqual(1, app.local_queue().?.count);
     try std.testing.expectEqualStrings(
         "full",
