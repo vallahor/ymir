@@ -76,15 +76,23 @@ pub fn keep_text(app: *App, body: []const u8) void {
     app.composer.restore(app.gpa, &app.direct_prompt, &more);
 }
 
-pub fn enqueue(app: *App, session: []const u8) Error!void {
-    try enqueue_text(app, session, app.composer.text());
+pub fn enqueue(app: *App, session: []const u8, mode: wire.TurnMode) Error!void {
+    try enqueue_text(app, session, app.composer.text(), mode);
     app.composer.sent();
 }
 
-pub fn enqueue_text(app: *App, session: []const u8, body: []const u8) Error!void {
+/// A steer keeps its mode in the row: it waits there for the prompt in flight.
+pub fn enqueue_text(
+    app: *App,
+    session: []const u8,
+    body: []const u8,
+    mode: wire.TurnMode,
+) Error!void {
     const q = try app.queues.get(app.gpa, session);
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
+    q.modes[q.count - 1] = mode;
+    q.paused = false;
     follow_sent(app, session);
 }
 
@@ -205,11 +213,15 @@ fn begin_turn_start(
             if (local_key != .none) {
                 if (q.find(local_key)) |idx| q.remove(idx, .local);
             }
+            q.pause();
         }
         return err;
     };
     pts.request_id = req_id;
     slot.turn_start = pts;
+    // This send answers the pause, and the rows wait for the turn that it starts.
+    q.paused = false;
+    q.due = false;
     if (app.current()) |cur| {
         if (std.mem.eql(u8, cur, session)) {
             app.prompt_wait = true;
@@ -251,7 +263,7 @@ pub fn finish_turn_start(
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
         if (refused(client, err)) {
             // The rows behind this prompt wait for the user: they must not go before it.
-            q.due = false;
+            q.pause();
             // The text of a queued row is still in its row.
             if (pts.local_key == .none or q.find(pts.local_key) == null) {
                 give_back(app, q, session, pts.raw_text.items) catch |oom| switch (oom) {
@@ -264,13 +276,13 @@ pub fn finish_turn_start(
                     "The server refused the prompt. Your text is kept. Reason: {s}",
                     .{client.last_error.message()},
                 );
-            } else tell_left(app, session);
+            } else tell_left(app, session, .refused);
             return true;
         }
         hold_prompt(app, q, &pts);
         if (is_current or err == error.Closed or err == error.NotConnected) return err;
         std.log.warn("link: turn/start is not confirmed ({s}): {t}", .{ session, err });
-        tell_left(app, session);
+        tell_left(app, session, .unconfirmed);
         return true;
     };
 
@@ -323,17 +335,29 @@ fn hold_prompt(app: *App, q: *queue.Queue, pts: *app_file.PendingTurnStart) void
     if (pts.local_key != .none) {
         if (q.find(pts.local_key)) |idx| q.remove(idx, .local);
     }
+    q.pause();
 }
 
+const Left = enum { refused, unconfirmed };
+
 /// Tells the user about a prompt of a session that is not open. Its text is in that session.
-fn tell_left(app: *App, session: []const u8) void {
+fn tell_left(app: *App, session: []const u8, left: Left) void {
     const title = if (app.find_session(session)) |index| app.session_title(index) else "";
     var buf: [NOTICE_BYTES_MAX]u8 = undefined;
-    const text = std.mem.print(
-        &buf,
-        "The server did not take a prompt in \"{s}\". Open that session: its text is there.",
-        .{title},
-    ) catch "The server did not take a prompt in another session. Its text is in that session.";
+    const text = switch (left) {
+        .refused => std.mem.print(
+            &buf,
+            "The server did not take a prompt in \"{s}\". Open that session: its text is there.",
+            .{title},
+        ) catch "The server did not take a prompt in another session. Its text is in that session.",
+        .unconfirmed => std.mem.print(
+            &buf,
+            "The server did not confirm a prompt in \"{s}\". " ++
+                "Open that session and check before you send it again.",
+            .{title},
+        ) catch ("The server did not confirm a prompt in another session. " ++
+            "Open that session and check before you send it again."),
+    };
     app.toasts.push_error(text, app.toasts.live_ms orelse 0);
 }
 
@@ -423,6 +447,9 @@ fn send(
     // A refusal must not start an automatic retry loop.
     q.due = false;
     if (q.needs_snapshot) return error.CheckDelivery;
+    // A steer row goes with no order of the user while the turn runs: only the pause stops it.
+    const steer = q.modes[i] == .steer;
+    errdefer if (steer) q.pause();
     const body = q.text(i);
     const key = q.keys[i];
     const input = try app.composer.input_for(arena, body);
@@ -524,7 +551,8 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                     try send(app, client, arena, session, &app.pending, q, i, mode);
                 },
                 .edit => try edit_local(app, q, i),
-                .back, .cancel_edit => return,
+                .back => q.modes[i] = .queue,
+                .cancel_edit => return,
             }
         },
         .remote => {
@@ -584,11 +612,14 @@ pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
     for (app.queues.slots.items) |*slot| {
         if (!slot.watching or slot.queue.needs_snapshot) continue;
         const q = &slot.queue;
-        if (q.count > 0 and q.due and q.hold.kind == .none and
-            !app.turn_start_blocked(slot.session()))
-        {
-            try send(app, client, arena, slot.session(), &slot.pending, q, 0, .queue);
-        }
+        const running = if (app.find_session(slot.session())) |index|
+            app.session_status(index) == .running
+        else
+            false;
+        if (q.next_send(running)) |i| if (!app.turn_start_blocked(slot.session())) {
+            const mode: wire.TurnMode = if (running) .steer else .queue;
+            try send(app, client, arena, slot.session(), &slot.pending, q, i, mode);
+        };
         if (q.count == 0 and !q.awaiting_steer and slot.pending.count == 0 and
             slot.turn_start == null)
         {

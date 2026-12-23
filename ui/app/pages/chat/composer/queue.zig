@@ -108,6 +108,9 @@ pub const Queue = struct {
     needs_snapshot: bool = false,
     next: u32 = 1,
     due: bool = false,
+    /// The rows wait for the user, because the host refused or did not confirm the prompt before
+    /// them. Only the next send of the user ends it; an open of the session does not.
+    paused: bool = false,
     floor_seq: i64 = 0,
     all: bool = false,
     width: f32 = -1,
@@ -271,6 +274,7 @@ pub const Queue = struct {
         q.width = -1;
         q.floor_seq = 0;
         q.due = false;
+        q.paused = false;
         q.awaiting_steer = false;
         q.box_scroll = 0;
         q.box_scroll_rem = 0;
@@ -440,6 +444,23 @@ pub const Queue = struct {
         try q.bytes.ensureUnusedCapacity(gpa, body.len);
     }
 
+    /// The row that goes now without an order of the user, null when none can. `running`: a turn
+    /// of the session runs. A steer goes before the other rows: into that turn, or as the next
+    /// prompt.
+    pub fn next_send(q: *const Queue, running: bool) ?u32 {
+        if (q.paused or q.needs_snapshot or q.hold.kind != .none or q.count == 0) return null;
+        if (!running and !q.due) return null;
+        if (std.mem.findScalar(wire.TurnMode, q.modes[0..q.count], .steer)) |row|
+            return @intCast(row);
+        return if (running) null else 0;
+    }
+
+    /// Holds the rows behind a prompt that failed. With no rows there is nothing to hold.
+    pub fn pause(q: *Queue) void {
+        q.due = false;
+        q.paused = q.count > 0;
+    }
+
     pub fn push(q: *Queue, body: []const u8) Key {
         const i = q.count;
         const key: Key = @fromBackingInt(q.next);
@@ -519,6 +540,7 @@ pub const Queue = struct {
             @memmove(items[i .. q.count - 1], items[i + 1 ..]);
         }
         q.count -= 1;
+        if (q.count == 0) q.paused = false;
         q.width = -1;
     }
 

@@ -910,6 +910,34 @@ test "queue controls: Command Shift Enter steers the first item only with an emp
     try s.requests(&.{&.{ "turn/start", "first", "\"mode\":\"steer\"" }});
 }
 
+test "queue controls: paused rows wait for Send now, and a waiting steer can go back" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("first");
+    try s.enqueue("second");
+    const q = s.app.local_queue().?;
+    q.pause();
+    _ = try s.event(END);
+    try s.dispatch();
+    try t.expect(q.due);
+    try t.expectEqual(1, s.client.next_id);
+
+    // The row of a waiting steer has the look and the way back of a pending steer.
+    q.modes[1] = .steer;
+    try s.frame();
+    try s.click("steer_back");
+    try t.expectEqual(.queue, q.modes[1]);
+    try t.expectEqualStrings("second", q.text(1));
+    try t.expectEqual(1, s.client.next_id);
+
+    try s.reply(0, "\"result\":{\"item\":\"u_7\",\"queued\":false,\"seq\":7}");
+    try s.click("queue_send");
+    try t.expect(!q.paused);
+    try t.expectEqual(1, q.count);
+    try s.requests(&.{&.{ "turn/start", "first" }});
+}
+
 test "queue controls: pull a pending steer and retain its edited text on a failed reissue" {
     const prev_log = quiet_warnings();
     defer t.log_level = prev_log;

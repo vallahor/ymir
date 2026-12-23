@@ -7177,14 +7177,15 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
             }
-            if (q.due and !q.needs_snapshot and q.hold.kind == .none and !app.turn_running() and
-                q.count != 0 and popup == .none and app.composer.editing == .none and
-                !app.command_running() and !app.turn_start_blocked(session))
-                app.ask(.{ .queue_action = .{
-                    .source = .local,
-                    .key = q.keys[0],
-                    .kind = .send,
-                } });
+            if (q.next_send(app.turn_running())) |row| {
+                if (popup == .none and app.composer.editing == .none and
+                    !app.command_running() and !app.turn_start_blocked(session))
+                    app.ask(.{ .queue_action = .{
+                        .source = .local,
+                        .key = q.keys[row],
+                        .kind = .send,
+                    } });
+            }
         }
         if (late) |pts| {
             const hint = if (std.mem.eql(u8, pts.session.text(), session))

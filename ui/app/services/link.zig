@@ -3632,7 +3632,7 @@ fn submit(
     if (app.has_pending_turn_start(session) or
         (mode == .queue and (app.turn_running() or app.command_running())))
     {
-        return queue_link.enqueue(app, session);
+        return queue_link.enqueue(app, session, mode);
     }
     try queue_link.submit(app, client, arena, mode);
 }
@@ -3664,7 +3664,7 @@ fn send_prompt(
     if (app.pin_draft_settings) try pin_draft_settings(app, client, arena, draft);
     const session = try arena.dupe(u8, app.current().?);
     if (app.turn_running() or app.command_running() or app.has_pending_turn_start(session)) {
-        return queue_link.enqueue_text(app, session, body);
+        return queue_link.enqueue_text(app, session, body, .queue);
     }
     try queue_link.submit_direct(app, client, arena, body, .queue);
     app.btw.mark_asked(session, body);
