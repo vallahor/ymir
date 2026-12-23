@@ -8,6 +8,7 @@ const App = @import("../../app.zig").App;
 const Client = @import("ymir_client").Client;
 const FakeHost = @import("../../services/link_test.zig").FakeHost;
 const read_ready = @import("../../services/link_test.zig").read_ready;
+const take_request = @import("../../services/link_test.zig").take_request;
 const link = @import("../../services/link.zig");
 const project: link.Project = .{ .id = "project" };
 const reply = "{\"id\":1,\"result\":{\"diff\":\"\",\"files\":[" ++
@@ -240,7 +241,7 @@ test "diff pending: a failed refresh keeps the last diff, and Retry in the page 
     var buffer: [4096]u8 = undefined;
     var reader = peer.reader(io, &buffer);
     for (1..FAILED_READS_MAX + 1) |id| {
-        const line = try reader.interface.takeDelimiterInclusive('\n');
+        const line = try take_request(&reader);
         const request = try std.json.parseFromSliceLeaky(
             struct { id: usize, method: []const u8 },
             arena.allocator(),
@@ -255,7 +256,7 @@ test "diff pending: a failed refresh keeps the last diff, and Retry in the page 
     try frames.click_tag(ctx, "diff_retry");
     _ = try titan.renderer.run_frame(ctx, &frames, &app);
     try link.perform(&app, &client, arena.allocator(), project);
-    const line = try reader.interface.takeDelimiterInclusive('\n');
+    const line = try take_request(&reader);
     try testing.expect(std.mem.find(u8, line, "\"id\":4,") != null);
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll("{\"id\":4" ++ reply["{\"id\":1".len..]);
