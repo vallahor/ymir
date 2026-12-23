@@ -655,8 +655,6 @@ pub const App = struct {
     /// The open session's timeline.
     timeline: Timeline,
     view: timeline_view.View = .{},
-    /// The queued and steering prompts of the last frame: a new one follows the timeline's end.
-    queue_seen: u32 = 0,
     /// When Stop sent the abort; null: none. "Stopping…" shows until the run ends or
     /// `STOP_WAIT_MS` pass.
     stopping_ms: ?u64 = null,
@@ -3310,6 +3308,9 @@ pub const App = struct {
         app.clear_wait = false;
         app.auto_skills_checked = false;
         app.auto_skills_guard = 0;
+        // The end of a run is an alert only when this session was seen to run.
+        app.notify_watch = .{};
+        app.notify_was_busy = false;
     }
 
     /// Empties the timeline and frees its buffers past what a switch keeps.
@@ -4098,6 +4099,19 @@ pub const App = struct {
             return true;
         }
         return false;
+    }
+
+    /// Says why a return to a session could not show the row that the user left.
+    fn report_lost_place(app: *App, view: *timeline_view.View, now_ms: u64) void {
+        const reason = view.lost_place orelse return;
+        view.lost_place = null;
+        app.toasts.push(switch (reason) {
+            .read_failed => .failure,
+            .too_far => .info,
+        }, switch (reason) {
+            .read_failed => "Older messages did not load. The view cannot go back to your place.",
+            .too_far => "Your place is too far back to load. The oldest loaded messages show.",
+        }, now_ms +| toasts_file.ERROR_MS);
     }
 
     /// Evaluates session attention transitions for the open session and schedules wake timers
@@ -5313,6 +5327,7 @@ pub const App = struct {
                     app.intent = .{ .older_items = .subagent };
                 } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
+            app.report_lost_place(&app.subagent_view, ctx.now_ms);
         }
         if (pixels or app.subagent_bar_bottom) {
             var tree = elements.open(ctx);
@@ -6866,11 +6881,6 @@ pub const App = struct {
         };
         const stopping = app.stop_pending(ctx);
         const queued = (if (local) |q| q.count else 0) + app.pending.count;
-        if (queued > app.queue_seen) {
-            app.view.cursor = null;
-            app.view.follow_requested = true;
-        }
-        app.queue_seen = queued;
         const restore = if (local) |q|
             q.recovered.items.len != 0 or q.hold.kind != .none
         else
@@ -7010,6 +7020,7 @@ pub const App = struct {
                     app.intent = .{ .older_items = .session };
                 } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
+            app.report_lost_place(&app.view, ctx.now_ms);
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
             if (app.view.take_open_diff()) |request| {

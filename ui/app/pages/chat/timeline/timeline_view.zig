@@ -559,6 +559,13 @@ pub const ScrollAnchor = struct {
 pub const AnchorSeek = struct {
     since_ms: u64,
     pages: u32 = 0,
+    /// When a frame can ask for a page again: the reply sets it to 0.
+    ask_at_ms: u64 = 0,
+    /// The last automatic retry failed.
+    failed: bool = false,
+
+    /// Why the kept row cannot show although the session can still have it.
+    pub const LostPlace = enum { read_failed, too_far };
 
     /// The most pages that one return reads.
     pub const PAGES_MAX: u32 = 64;
@@ -566,6 +573,8 @@ pub const AnchorSeek = struct {
     const BYTES_MAX: usize = 32 << 20;
     /// A shorter read shows no hint: it would only flash.
     const HINT_MS: u64 = 150;
+    /// A page in flight is asked for again after this time: a request can be lost.
+    const ASK_MS: u64 = 250;
 };
 
 /// Per-row expanded/fold/script-show flags keyed by stable item id (`row_open_key`).
@@ -919,6 +928,8 @@ pub const View = struct {
     caught_up_seq: i64 = 0,
     /// Not null: the row of `scroll_anchor` is not loaded yet, and the frame shows no row.
     seek: ?AnchorSeek = null,
+    /// Set when `seek` ended without the kept row; the app shows it and clears it.
+    lost_place: ?AnchorSeek.LostPlace = null,
     /// Next frame ignores stale wheel state left in the shared list scroll slot by another tab.
     scroll_reset: bool = false,
     /// Rows `prepend_rows` put before the first row since the last frame: the next frame
@@ -1628,6 +1639,7 @@ pub const View = struct {
         view.restore_anchor = false;
         view.caught_up_seq = 0;
         view.seek = null;
+        view.lost_place = null;
         view.fence_wrap.clearRetainingCapacity();
         view.mermaid_source.clearRetainingCapacity();
         view.mermaid_heights.clearRetainingCapacity();
@@ -1704,7 +1716,10 @@ pub const View = struct {
     /// of the view on its row. The turn folds the user opened close: they are keyed by a
     /// turn's place, which the new rows change.
     pub fn prepend_rows(view: *View, gpa: Allocator, added: u32) Allocator.Error!void {
-        if (view.seek) |*seek| seek.pages += 1;
+        if (view.seek) |*seek| {
+            seek.pages += 1;
+            seek.ask_at_ms = 0;
+        }
         if (added == 0) return;
         assert(added <= timeline_file.ROWS_MAX);
         try shift_map(u32, u32, gpa, &view.notice_open, added);
@@ -1762,9 +1777,11 @@ pub const View = struct {
     pub const OLDER_RETRY_LIMIT: u8 = 5;
 
     /// Records a failed `session/items` call and schedules a bounded exponential retry
-    /// up to `OLDER_RETRY_LIMIT` while the list stays at its first line.
+    /// up to `OLDER_RETRY_LIMIT` while the list stays at its first line or seeks its kept row.
     pub fn note_older_failed(view: *View) void {
+        if (view.seek) |*seek| seek.ask_at_ms = 0;
         if (view.older_retries >= OLDER_RETRY_LIMIT) {
+            if (view.seek) |*seek| seek.failed = true;
             view.older_retry_delay_ms = 0;
             view.older_retry_at_ms = null;
             return;
@@ -1773,6 +1790,21 @@ pub const View = struct {
         view.older_retry_delay_ms = @min(OLDER_RETRY_MAX_MS, OLDER_RETRY_BASE_MS << shift);
         view.older_retry_at_ms = null;
         view.older_retries += 1;
+    }
+
+    /// True when no `session/items` retry waits, or when its time came: the wait ends then.
+    fn older_retry_ready(view: *View, ctx: *Context) bool {
+        if (view.older_retry_delay_ms == 0) return true;
+        const target_ms = view.older_retry_at_ms orelse
+            (ctx.now_ms +| view.older_retry_delay_ms);
+        view.older_retry_at_ms = target_ms;
+        if (ctx.now_ms < target_ms) {
+            ctx.wake_at(target_ms, @src());
+            return false;
+        }
+        view.older_retry_delay_ms = 0;
+        view.older_retry_at_ms = null;
+        return true;
     }
 
     /// Cancels any pending `session/items` retry and resets its backoff counter.
@@ -1936,16 +1968,23 @@ pub const View = struct {
             return false;
         }
         if (view.seek == null) view.seek = .{ .since_ms = ctx.now_ms };
-        const seek = view.seek.?;
+        const seek = &view.seek.?;
         const older = timeline.history_cursor() != null;
-        if (older and seek.pages < AnchorSeek.PAGES_MAX and view.older_retries == 0 and
-            timeline.store.items.len < AnchorSeek.BYTES_MAX)
-        {
-            view.older_wanted = true;
+        const too_far = seek.pages >= AnchorSeek.PAGES_MAX or
+            timeline.store.items.len >= AnchorSeek.BYTES_MAX;
+        if (older and !too_far and !seek.failed) {
+            if (view.older_retry_ready(ctx)) {
+                if (ctx.now_ms >= seek.ask_at_ms) {
+                    view.older_wanted = true;
+                    seek.ask_at_ms = ctx.now_ms +| AnchorSeek.ASK_MS;
+                }
+                ctx.wake_at(seek.ask_at_ms, @src());
+            }
             const hint_ms = seek.since_ms +| AnchorSeek.HINT_MS;
             if (ctx.now_ms < hint_ms) ctx.wake_at(hint_ms, @src());
             return true;
         }
+        if (older) view.lost_place = if (seek.failed) .read_failed else .too_far;
         const nearest = if (older) 0 else nearest: {
             const gone_at = view.scroll_anchor.at_s orelse break :nearest 0;
             for (0..count) |index| {
@@ -7590,18 +7629,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             view.clear_older_retry();
             view.older_wanted = true;
         } else if (view.older_retry_delay_ms > 0) {
-            const target_ms = view.older_retry_at_ms orelse blk: {
-                const due = ctx.now_ms +| view.older_retry_delay_ms;
-                view.older_retry_at_ms = due;
-                break :blk due;
-            };
-            if (ctx.now_ms >= target_ms) {
-                view.older_retry_delay_ms = 0;
-                view.older_retry_at_ms = null;
-                view.older_wanted = true;
-            } else {
-                ctx.wake_at(target_ms, @src());
-            }
+            if (view.older_retry_ready(ctx)) view.older_wanted = true;
         }
     } else {
         view.clear_older_retry();

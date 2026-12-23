@@ -784,7 +784,7 @@ pub const Client = struct {
     pub fn begin_catalog_params(client: *Client, params: wire.ModelListParams) Error!void {
         client.cancel_catalog();
         client.catalog_id = try client.start_request(.@"model/list", params);
-        client.catalog_deadline = client.catalog_deadline_from_now();
+        client.catalog_deadline = client.async_deadline_from_now();
     }
 
     pub fn cancel_catalog(client: *Client) void {
@@ -848,7 +848,7 @@ pub const Client = struct {
         client.cancel_diff();
         const id = try client.start_request(.@"vcs/diff", params);
         client.diff_id = id;
-        client.diff_deadline = client.deadline_from_now();
+        client.diff_deadline = client.async_deadline_from_now();
         return id;
     }
 
@@ -925,7 +925,7 @@ pub const Client = struct {
         slot.kind = kind;
         slot.method = method;
         slot.id = id;
-        slot.deadline = client.deadline_from_now();
+        slot.deadline = client.async_deadline_from_now();
         const tag_len = @min(meta.tag.len, slot.tag_buf.len);
         @memcpy(slot.tag_buf[0..tag_len], meta.tag[0..tag_len]);
         slot.tag_len = @intCast(tag_len);
@@ -1179,8 +1179,8 @@ pub const Client = struct {
         return timeout.toDeadline(client.io);
     }
 
-    /// Async catalog reads outlive the short attach deadline and use `config.timeout_ms`.
-    fn catalog_deadline_from_now(client: *const Client) Io.Timeout {
+    /// A background request outlives the short attach deadline and uses `config.timeout_ms`.
+    fn async_deadline_from_now(client: *const Client) Io.Timeout {
         if (client.config.timeout_ms == 0) return client.deadline_from_now();
         const timeout: Io.Timeout = .{ .duration = .{
             .raw = .fromMilliseconds(client.config.timeout_ms),

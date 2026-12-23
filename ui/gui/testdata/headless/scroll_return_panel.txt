@@ -1,0 +1,20 @@
+# Each session keeps its side panel: a visit to a session with the other panel state, and so
+# another chat width, gives the chat its place and its width back.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+wheel "ONE699" 60
+wait 300
+shot build/headless-shots/scroll_return_panel-s1_before.png
+place-watch "ONE"
+click "Return two"
+wait-session sr_two 10000
+wait "TWO089" 10000
+click "<Panel_Right>"
+wait 1000
+shot build/headless-shots/scroll_return_panel-s2_changed.png
+click "Return one"
+wait-session sr_one 10000
+wait 1500
+shot build/headless-shots/scroll_return_panel-s1_after.png
+place-end "ONE"

@@ -6015,6 +6015,9 @@ test "link: a late prompt past a fixed deadline does not hold the other replies"
         .session = "s_1",
         .input = .{ .text = "hello" },
     }, .{ .tag = "s_1" });
+    for (&s.client.async_slots) |*slot| {
+        if (slot.active and slot.kind == .turn_start) slot.deadline = s.client.deadline.?;
+    }
     const settings = try s.client.begin_async(.settings_read, .@"settings/read", .{
         .session = "s_1",
     }, .{ .tag = "s_1" });

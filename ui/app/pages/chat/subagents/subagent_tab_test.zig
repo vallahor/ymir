@@ -2000,6 +2000,16 @@ const ReturnFrame = struct {
         try T.expect(f.app.view.away);
     }
 
+    /// A frame with no place yet asks for the next older page.
+    fn expect_older_asked(f: *ReturnFrame) !void {
+        f.app.intent = .none;
+        try f.frame();
+        if (f.app.intent != .older_items) try f.frame();
+        try T.expectEqualStrings("", try f.top());
+        try T.expectEqual(.older_items, std.meta.activeTag(f.app.intent));
+        f.app.intent = .none;
+    }
+
     /// The page of `count` items before item `from`, as the reply of `session/items` puts it.
     fn older_page(f: *ReturnFrame, from: u32, count: u32) !void {
         const items = try make_chat_items(f.arena.allocator(), from, count);
@@ -2271,5 +2281,100 @@ test "session panel keep: a reload without the kept rows shows the nearest row, 
             .items = try make_chat_items(alloc, 900, 1),
         });
         _ = try t.settle(ctx, &app);
+    }
+}
+
+test "session return: a queued prompt of the kept session does not move the view" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 90);
+    try f.app.pending.reserve_prompt(gpa, "queued work");
+    _ = f.app.pending.push("queued work");
+    try f.wheel(21.3);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    // The queue of the host can come with the rows, or some frames after them.
+    for ([_]u32{ 0, 3 }) |frames_before_queue| {
+        try f.show_main("two", 200, 90);
+        while (f.app.pending.count > 0) f.app.pending.remove(0, .remote);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.show_main("one", 0, 90);
+        while (f.app.pending.count > 0) f.app.pending.remove(0, .remote);
+        for (0..frames_before_queue) |_| try f.frame();
+        try f.app.pending.reserve_prompt(gpa, "queued work");
+        _ = f.app.pending.push("queued work");
+        try f.expect_kept(kept, anchor);
+    }
+}
+
+test "session return: a failed read of older pages waits and reads again" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 200);
+    try f.wheel(260);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    for ([_]u32{ 1, timeline_view.View.OLDER_RETRY_LIMIT }) |failures| {
+        try f.show_main("two", 500, 20);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.show_main("one", 150, 50);
+        for (0..failures) |_| {
+            try f.expect_older_asked();
+            f.app.view.note_older_failed();
+            // No read before the wait ends, and no other place.
+            try f.frame();
+            try T.expectEqualStrings("", try f.top());
+            try T.expect(f.app.intent != .older_items);
+            f.t.clock_ms += 60_000;
+        }
+        try f.expect_older_asked();
+        try f.older_page(0, 150);
+        try f.expect_kept(kept, anchor);
+    }
+}
+
+test "session return: after the last failed read the nearest row shows, with the reason" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 200);
+    try f.wheel(260);
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.show_main("one", 150, 50);
+    for (0..timeline_view.View.OLDER_RETRY_LIMIT + 1) |_| {
+        f.t.clock_ms += 60_000;
+        try f.expect_older_asked();
+        f.app.view.note_older_failed();
+        try f.frame();
+    }
+    try f.frame();
+    try T.expect(f.app.view.seek == null);
+    try T.expect(std.mem.find(u8, try f.top(), "Main message 150") != null);
+    try T.expect(f.app.view.away);
+    try T.expectEqual(1, f.app.toasts.count);
+    const toast = f.app.toasts.items()[0].text();
+    try T.expect(std.mem.find(u8, toast, "Older messages did not load") != null);
+}
+
+test "session return: a switch from a running session to an idle one is not a finished run" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.app.switch_session("one", .existing);
+    try f.app.timeline.load(f.arena.allocator(), .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "one", .status = .running, .last_seq = 1 },
+        .items = try make_chat_items(f.arena.allocator(), 0, 20),
+    });
+    f.app.timeline.turn_status = .running;
+    f.seq = 1;
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(f.app.turn_running());
+    try f.show_main("two", 200, 20);
+    for (0..4) |_| {
+        try f.frame();
+        try T.expect(!f.app.turn_running());
+        try T.expectEqual(0, f.app.notify_watch.done_at);
+        try T.expect(f.app.pending_alert == null);
+        f.t.clock_ms += 10_000;
     }
 }

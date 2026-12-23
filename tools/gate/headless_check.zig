@@ -1943,6 +1943,11 @@ const HistoryScript = enum {
     scroll_return_five,
     scroll_return_width,
     scroll_return_new,
+    scroll_return_running,
+    scroll_return_queued,
+    scroll_return_subagent,
+    scroll_return_btw,
+    scroll_return_panel,
 };
 
 /// One stored session of a `HistoryScript`. An item text is `prefix`, its number, and the body.
@@ -1952,6 +1957,8 @@ const StoredSession = struct {
     prefix: []const u8,
     items: u32,
     body: enum { short, long } = .short,
+    /// The session whose paused subagent this is.
+    parent: ?[]const u8 = null,
 };
 
 /// Longer than the 200-item `auto` tail: the GUI fetches the older items on scroll to top.
@@ -1977,6 +1984,15 @@ const SCROLL_RETURN = [_]StoredSession{
     break :fillers out;
 };
 
+const SCROLL_RETURN_SUBAGENT = SCROLL_RETURN[0..2].* ++ [_]StoredSession{.{
+    .id = "yw_reader",
+    .title = "Reader agent",
+    .prefix = "SUB",
+    .items = 120,
+    .body = .long,
+    .parent = "sr_one",
+}};
+
 const LONG_BODY = " The reader keeps the place in this answer while other sessions open, load " ++
     "and close. This text wraps to a number of lines that changes with the width of the " ++
     "window, so " ++
@@ -1992,7 +2008,12 @@ fn history_setup(ctx: *Ctx, job: *Job, index: usize, script: HistoryScript) Fata
         .scroll_return_five,
         .scroll_return_width,
         .scroll_return_new,
+        .scroll_return_running,
+        .scroll_return_queued,
+        .scroll_return_btw,
+        .scroll_return_panel,
         => &SCROLL_RETURN,
+        .scroll_return_subagent => &SCROLL_RETURN_SUBAGENT,
     };
     var vars, const work = try vars_of(ctx, index);
     const base = common.dir_name(work);
@@ -2007,9 +2028,15 @@ fn history_setup(ctx: *Ctx, job: *Job, index: usize, script: HistoryScript) Fata
         try store_session(ctx, project, local_dir, session, @intCast(order));
     }
 
-    // A turn of about two seconds: its answer comes while another session is open.
+    // A turn of about two seconds: its answer comes while another session is open. An agent
+    // that still runs at the return writes its answer for about a minute.
+    const deltas, const delay = switch (script) {
+        .scroll_return_running, .scroll_return_queued => .{ "240", "250" },
+        else => .{ "1", "700" },
+    };
     const fake_argv = &.{
-        ctx.server, "fake-provider", "--text", "NEWREPLY has come.", "--delay", "700",
+        ctx.server, "fake-provider", "--text",  "NEWREPLY has come. ",
+        "--deltas", deltas,          "--delay", delay,
     };
     const fake, const url = try spawn_ready(
         ctx,
@@ -2129,18 +2156,45 @@ fn store_session(
     {
         var ps = pdb.prepare(
             "INSERT INTO session(id, kind, title, created, last_seq, last_active) " ++
-                "VALUES (?, 'user', ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?)",
         ) catch |err| return ctx.die("history_window ps: {t}", .{err});
         defer ps.finalize();
         ps.bind_text(1, sid) catch |err| return ctx.die("history_window ps: {t}", .{err});
-        ps.bind_text(2, session.title) catch |err|
+        ps.bind_text(2, if (session.parent == null) "user" else "run") catch |err|
             return ctx.die("history_window ps: {t}", .{err});
-        ps.bind_int(3, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
-        ps.bind_int(4, total_items) catch |err|
+        ps.bind_text(3, session.title) catch |err|
             return ctx.die("history_window ps: {t}", .{err});
-        ps.bind_int(5, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(4, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(5, total_items) catch |err|
+            return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(6, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
         _ = ps.step() catch |err| return ctx.die("history_window ps: {t}", .{err});
     }
+    if (session.parent) |parent| try store_run(ctx, &pdb, session, parent, created_ms);
+}
+
+/// Writes the run of the subagent `session`: a person paused it, so the list of `parent` shows
+/// it and the host starts no process for it.
+fn store_run(
+    ctx: *Ctx,
+    project: *state_db.Db,
+    session: StoredSession,
+    parent: []const u8,
+    created_ms: i64,
+) Fatal!void {
+    var row = project.prepare(
+        "INSERT INTO run(id, parent, name, state, created, session, data) " ++
+            "VALUES (?1, 'sup:' || ?2, ?3, 'sleeping', ?4, ?2, json_object('id', ?1, " ++
+            "'parent', 'sup:' || ?2, 'name', ?3, 'state', 'sleeping', " ++
+            "'phase', 'idle', 'wait_kind', 'paused', 'pause_cause', 'manual'))",
+    ) catch |err| return ctx.die("history_window run: {t}", .{err});
+    defer row.finalize();
+    row.bind_text(1, session.id) catch |err| return ctx.die("history_window run: {t}", .{err});
+    row.bind_text(2, parent) catch |err| return ctx.die("history_window run: {t}", .{err});
+    row.bind_text(3, session.title) catch |err|
+        return ctx.die("history_window run: {t}", .{err});
+    row.bind_int(4, created_ms) catch |err| return ctx.die("history_window run: {t}", .{err});
+    _ = row.step() catch |err| return ctx.die("history_window run: {t}", .{err});
 }
 
 fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {

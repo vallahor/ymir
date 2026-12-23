@@ -46,7 +46,8 @@ pub const Class = enum {
     /// A client waits for the reply.
     request,
     /// A Git read with a time limit of some seconds, whose reply a client waits for. At most half
-    /// of the threads. It does not wait for a background job, and one thread stays for requests.
+    /// of the threads. It does not wait for a background job. With 3 threads or more, one thread
+    /// stays for requests; with 2, a read and a background job can take both.
     git_read,
     /// Git, a copy or the delete of a tree: can take minutes. At most half of the threads.
     background,

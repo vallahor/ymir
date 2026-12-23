@@ -990,8 +990,7 @@ fn report_from(
 
     const policy = app.composer.notice_policy;
     if (class == .background and policy == .release) return;
-    // The user did not ask for this read, and the next one can get its answer.
-    if (class == .background and err == error.Timeout) return;
+    if (class == .background and err == error.Timeout and host_silent_shown(app)) return;
 
     const subagent_prefix: []const u8 = if (origin == .subagent) "Subagent: " else "";
     switch (policy) {
