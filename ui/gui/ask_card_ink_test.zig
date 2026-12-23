@@ -159,8 +159,9 @@ test "ask card: the ink of each option digit is in the middle of its box at each
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const event = try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), CARD, options);
-        _ = try app.timeline.apply(arena.allocator(), event);
+        const scratch = arena.allocator();
+        const event = try std.json.parseFromSliceLeaky(wire.Event, scratch, CARD, options);
+        _ = try app.timeline.apply(scratch, event);
         _ = try driver.settle(ctx, &app);
         for ([_]bool{ false, true }) |picked| {
             if (picked) {

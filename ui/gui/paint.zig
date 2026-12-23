@@ -116,8 +116,9 @@ fn input_baseline(y: f32, height: f32, density: f32, sized: font.Sized) i32 {
 fn middle_baseline(slot: Rect, density: f32, sized: font.Sized) i32 {
     if (sized.cap <= 0) return label_baseline(slot, density, sized);
     const box = pixel_rect(slot, density);
-    // The rows that the ink touches: a part of a row at the top draws a row.
-    const cap: i32 = @intFromFloat(@ceil(sized.cap));
+    // The font smoothing of a native face fills a part of a row; a bundled face leaves it pale.
+    const native = sized.slot != 0;
+    const cap: i32 = @intFromFloat(if (native) @ceil(sized.cap) else @floor(sized.cap));
     const above = @divFloor(box.height - cap + 1, 2);
     return box.y + above + cap;
 }
