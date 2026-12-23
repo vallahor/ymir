@@ -1,0 +1,25 @@
+# A subagent tab and the main chat of one session, both scrolled up: each keeps its place over a
+# visit to another session. The session comes back with its main chat on screen.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+wheel "ONE699" 60
+wait 300
+place-watch "ONE"
+click "Reader agent"
+wait "SUB119" 10000
+wheel "SUB119" 10
+wait 300
+place-watch "SUB"
+click "Return two"
+wait-session sr_two 10000
+wait "TWO089" 10000
+click "Return one"
+wait-session sr_one 10000
+wait 1500
+place-end "ONE"
+click "Reader agent"
+wait 1500
+shot build/headless-shots/scroll_return_subagent-s1_after.png
+dump "SUB"
+place-end "SUB"
