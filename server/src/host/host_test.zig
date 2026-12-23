@@ -8374,7 +8374,7 @@ test "host held mail: after a restart the list and inbox/list give each owner it
     try testing.expectEqual(2, try db_module.mail_unread(db, "sup:s_2"));
 }
 
-test "host held mail: a client that listed the project hears of mail in a session that is not open" {
+test "host held mail: a client that listed the project hears of mail in a session not open" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -8443,7 +8443,8 @@ test "host held mail: a client that listed the project hears of mail in a sessio
     defer host.fd_module.close(other.fd);
     var line: [512]u8 = undefined;
     for ([_]*LineIn{ &app, &other }) |client| {
-        _ = try result_of(try send_request(client, &line, 1, "initialize", "{\"protocol_version\":1}"));
+        const hello = "{\"protocol_version\":1}";
+        _ = try result_of(try send_request(client, &line, 1, "initialize", hello));
         try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     }
     const list_params = try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id});
@@ -8477,8 +8478,9 @@ test "host held mail: a client that listed the project hears of mail in a sessio
 
     // The runner's own count reaches a client that has only the list, with no seq.
     var runner: LineIn = .{ .fd = runner_fd };
-    try runner.send(host.EVENT_PREFIX ++ "{\"session\":\"s_1\",\"seq\":1,\"type\":\"inbox.updated\"," ++
-        "\"at\":\"2026-01-02T03:04:05.000Z\",\"data\":{\"count\":2,\"items\":[]}}}\n");
+    try runner.send(host.EVENT_PREFIX ++ "{\"session\":\"s_1\",\"seq\":1," ++
+        "\"type\":\"inbox.updated\",\"at\":\"2026-01-02T03:04:05.000Z\"," ++
+        "\"data\":{\"count\":2,\"items\":[]}}}\n");
     try expect_held(&app, "s_1", 2);
 
     // `other` has no list and no subscription: it heard nothing.
