@@ -6863,6 +6863,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                     changed = true;
                     continue;
                 };
+                app.view.caught_up_seq = subscribed.last_seq;
                 if (subscribed.snapshot) |snapshot| {
                     if (std.mem.eql(u8, snapshot.session.id, tag)) {
                         app.set_status(tag, snapshot.session.status);
@@ -6875,6 +6876,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                             defer rebuilt.deinit();
                             try rebuilt.load(arena, snapshot);
                             std.mem.swap(Timeline, &app.timeline, &rebuilt);
+                            app.view.restore_scroll_anchor();
                         } else if (snapshot.snapshot_seq > app.timeline.last_seq) {
                             app.timeline.last_seq = snapshot.snapshot_seq;
                         }

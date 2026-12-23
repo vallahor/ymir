@@ -540,10 +540,32 @@ fn shift_blocks(
 pub const ScrollAnchor = struct {
     /// Stable `row_open_key` of the top visible row; 0 when unanchored.
     item_id: u64 = 0,
-    /// Line offset within the anchored row (from `line_starts[row]`).
+    /// Rows from the row of `item_id` to the top visible row, which can have no id of its own.
+    row_delta: i32 = 0,
+    /// Line offset within the top visible row (from `line_starts[row]`).
     line_offset: u32 = 0,
+    /// The lines of that row at `wrap_width`: another width keeps the place in its text.
+    row_lines: u32 = 0,
+    wrap_width: f32 = 0,
+    /// The pixels of the top line above the view.
+    top_px: f32 = 0,
+    /// When the item of the row came: it finds the nearest row after the item is gone.
+    at_s: ?i64 = null,
     /// True when the viewport is following the tail of the timeline.
     follow_tail: bool = true,
+};
+
+/// The read of older pages until the row of `scroll_anchor` is there.
+pub const AnchorSeek = struct {
+    since_ms: u64,
+    pages: u32 = 0,
+
+    /// The most pages that one return reads.
+    pub const PAGES_MAX: u32 = 64;
+    /// No more pages when the timeline holds this much text.
+    const BYTES_MAX: usize = 32 << 20;
+    /// A shorter read shows no hint: it would only flash.
+    const HINT_MS: u64 = 150;
 };
 
 /// Per-row expanded/fold/script-show flags keyed by stable item id (`row_open_key`).
@@ -892,6 +914,11 @@ pub const View = struct {
     restore_top: bool = false,
     /// When `restore_top` is set by `restore_scroll_anchor`, resolve `scroll_anchor` by item id.
     restore_anchor: bool = false,
+    /// The events up to this seq came while another session was open: their prompts do not
+    /// move the view to the end.
+    caught_up_seq: i64 = 0,
+    /// Not null: the row of `scroll_anchor` is not loaded yet, and the frame shows no row.
+    seek: ?AnchorSeek = null,
     /// Next frame ignores stale wheel state left in the shared list scroll slot by another tab.
     scroll_reset: bool = false,
     /// Rows `prepend_rows` put before the first row since the last frame: the next frame
@@ -1519,7 +1546,7 @@ pub const View = struct {
             if (rows_now == 0) return;
             view.loaded_seen_checked = true;
             if (view.find_session_seen(sid)) |prev| {
-                if (view.first_row_after(timeline, prev.last_row)) |row| {
+                if (first_row_after(timeline, prev.last_row)) |row| {
                     view.unseen_at = @as(usize, row) + 1;
                     view.unseen_since_s = prev.at_s;
                     view.unseen_reached = false;
@@ -1578,6 +1605,7 @@ pub const View = struct {
         const keep_pos = view.away or view.find.shown or !view.scroll_anchor.follow_tail;
         view.restore_top = keep_pos;
         view.restore_anchor = keep_pos and view.scroll_anchor.item_id != 0;
+        view.seek = null;
         view.scroll_reset = true;
         if (!keep_pos and (view.cursor == null or view.cursor_pointed)) {
             view.follow_requested = true;
@@ -1598,6 +1626,8 @@ pub const View = struct {
         view.scroll_anchor = .{};
         view.restore_top = false;
         view.restore_anchor = false;
+        view.caught_up_seq = 0;
+        view.seek = null;
         view.fence_wrap.clearRetainingCapacity();
         view.mermaid_source.clearRetainingCapacity();
         view.mermaid_heights.clearRetainingCapacity();
@@ -1674,6 +1704,7 @@ pub const View = struct {
     /// of the view on its row. The turn folds the user opened close: they are keyed by a
     /// turn's place, which the new rows change.
     pub fn prepend_rows(view: *View, gpa: Allocator, added: u32) Allocator.Error!void {
+        if (view.seek) |*seek| seek.pages += 1;
         if (added == 0) return;
         assert(added <= timeline_file.ROWS_MAX);
         try shift_map(u32, u32, gpa, &view.notice_open, added);
@@ -1802,16 +1833,10 @@ pub const View = struct {
         return if (h == 0) 1 else h;
     }
 
-    fn find_row_by_id(view: *const View, timeline: *const Timeline, item_id: u64) ?u32 {
+    /// Reads the rows, not `last_row_ids`: a new tail with as many rows leaves those stale.
+    fn find_row_by_id(timeline: *const Timeline, item_id: u64) ?u32 {
         if (item_id == 0) return null;
-        const count = timeline.row_count();
-        if (view.last_row_ids.items.len == count) {
-            for (view.last_row_ids.items, 0..) |id, i| {
-                if (id == item_id) return @intCast(i);
-            }
-            return null;
-        }
-        for (0..count) |i| {
+        for (0..timeline.row_count()) |i| {
             const row: u32 = @intCast(i);
             if (row_open_key(timeline.row(row)) == item_id) return row;
         }
@@ -1838,8 +1863,8 @@ pub const View = struct {
     }
 
     /// The first row with an id after the row `item_id`; null when that row is not loaded.
-    fn first_row_after(view: *const View, timeline: *const Timeline, item_id: u64) ?u32 {
-        const seen = view.find_row_by_id(timeline, item_id) orelse return null;
+    fn first_row_after(timeline: *const Timeline, item_id: u64) ?u32 {
+        const seen = find_row_by_id(timeline, item_id) orelse return null;
         for (seen + 1..timeline.row_count()) |row| {
             if (row_open_key(timeline.row(@intCast(row))) != 0) return @intCast(row);
         }
@@ -1847,24 +1872,94 @@ pub const View = struct {
     }
 
     fn resolve_restore_top(view: *const View, timeline: *const Timeline, count: u32) u32 {
-        if (view.restore_anchor and view.scroll_anchor.item_id != 0) {
-            if (view.find_row_by_id(timeline, view.scroll_anchor.item_id)) |row| {
-                if (row + 1 < view.line_starts.items.len) {
-                    const row_start = view.line_starts.items[row];
-                    const row_end = view.line_starts.items[row + 1];
-                    const line_span = row_end -| row_start;
-                    const off = if (line_span > 0)
-                        @min(view.scroll_anchor.line_offset, line_span - 1)
-                    else
-                        0;
-                    return @min(row_start +| off, count - 1);
-                }
+        const line = if (view.restore_anchor) view.anchored_line(timeline) else null;
+        return @min(line orelse view.last_first, count - 1);
+    }
+
+    /// The key that names `row` in an anchor; 0 for a prompt whose id changes at its reply.
+    fn anchor_key(row: RowView) u64 {
+        return if (std.mem.eql(u8, row.id, Timeline.PENDING_USER_ID)) 0 else row_open_key(row);
+    }
+
+    /// The anchor of `row` at the top of the view: the nearest row with an id names its place.
+    fn anchor_at(timeline: *const Timeline, row: u32) ScrollAnchor {
+        const count = timeline.row_count();
+        assert(row < count);
+        const keyed = above: {
+            var above = row + 1;
+            while (above > 0) {
+                above -= 1;
+                if (anchor_key(timeline.row(above)) != 0) break :above above;
             }
-            if (view.scroll_anchor.follow_tail) return count - 1;
-            // Anchored row fell out of the loaded window (e.g. trimmed above `.auto` tail).
-            return 0;
+            for (row + 1..count) |below| {
+                if (anchor_key(timeline.row(@intCast(below))) != 0) break :above below;
+            }
+            return .{};
+        };
+        return .{
+            .item_id = row_open_key(timeline.row(@intCast(keyed))),
+            .row_delta = @intCast(@as(i64, row) - @as(i64, @intCast(keyed))),
+            .at_s = timeline.row(@intCast(keyed)).at_s,
+        };
+    }
+
+    /// The top row that `scroll_anchor` keeps; null when its item has no row.
+    fn anchored_row(view: *const View, timeline: *const Timeline) ?u32 {
+        const anchor = &view.scroll_anchor;
+        const keyed = find_row_by_id(timeline, anchor.item_id) orelse return null;
+        const row = @as(i64, keyed) + anchor.row_delta;
+        return @intCast(std.math.clamp(row, 0, timeline.row_count() - 1));
+    }
+
+    /// The line that `scroll_anchor` keeps at the top; null when its row has no layout.
+    fn anchored_line(view: *const View, timeline: *const Timeline) ?u32 {
+        const row = view.anchored_row(timeline) orelse return null;
+        if (row + 1 >= view.line_starts.items.len) return null;
+        const start = view.line_starts.items[row];
+        const lines = view.line_starts.items[row + 1] -| start;
+        if (lines == 0) return start;
+        const anchor = &view.scroll_anchor;
+        const offset = if (anchor.wrap_width == view.wrap_width or anchor.row_lines == 0)
+            anchor.line_offset
+        else
+            @as(u64, anchor.line_offset) * lines / anchor.row_lines;
+        return start + @as(u32, @intCast(@min(offset, lines - 1)));
+    }
+
+    /// Asks for older pages until the kept row is loaded; true: this frame has no place to show.
+    /// When no page can bring the row, the anchor moves to the nearest loaded row.
+    fn seek_anchor(view: *View, ctx: *Context, timeline: *const Timeline) bool {
+        const count = timeline.row_count();
+        if (view.follow_requested) view.restore_anchor = false;
+        if (!view.restore_anchor or count == 0 or view.anchored_row(timeline) != null) {
+            view.seek = null;
+            return false;
         }
-        return @min(view.last_first, count - 1);
+        if (view.seek == null) view.seek = .{ .since_ms = ctx.now_ms };
+        const seek = view.seek.?;
+        const older = timeline.history_cursor() != null;
+        if (older and seek.pages < AnchorSeek.PAGES_MAX and view.older_retries == 0 and
+            timeline.store.items.len < AnchorSeek.BYTES_MAX)
+        {
+            view.older_wanted = true;
+            const hint_ms = seek.since_ms +| AnchorSeek.HINT_MS;
+            if (ctx.now_ms < hint_ms) ctx.wake_at(hint_ms, @src());
+            return true;
+        }
+        const nearest = if (older) 0 else nearest: {
+            const gone_at = view.scroll_anchor.at_s orelse break :nearest 0;
+            for (0..count) |index| {
+                const row: u32 = @intCast(index);
+                const at_s = timeline.row(row).at_s orelse continue;
+                if (at_s >= gone_at) break :nearest row;
+            }
+            break :nearest count - 1;
+        };
+        view.scroll_anchor = anchor_at(timeline, nearest);
+        view.scroll_anchor.follow_tail = false;
+        view.restore_anchor = view.scroll_anchor.item_id != 0;
+        view.seek = null;
+        return false;
     }
 
     fn read_row_flags(view: *const View, row: u32) RowFlags {
@@ -5804,7 +5899,9 @@ fn draw_empty(
         .w(.grow).h(.{ .fixed = height }).flex_col().overflow_hidden());
     // A session whose rows draw no line (an open request: its card shows it) has started.
     const pixels = ctx.metrics.unit == .pixel;
-    const hint = if (timeline.row_count() > 0)
+    const hint = if (view.seek) |seek|
+        (if (ctx.now_ms -| seek.since_ms < AnchorSeek.HINT_MS) "" else "Loading older messages…")
+    else if (timeline.row_count() > 0)
         ""
     else
         options.empty orelse if (!pixels and !options.open)
@@ -5942,6 +6039,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
         }
     }
+    if (view.seek_anchor(ctx, timeline)) return draw_empty(view, ctx, timeline, options, height);
     // Anchor the row at the top of the viewport across width changes when scrolled away.
     // reference: src/gui/app_live_resize.odin (proportional top-row anchor across width resize)
     const ResizeAnchor = struct { row: u32, rel: u32, total: u32 };
@@ -6035,7 +6133,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (options.session) |sid| {
         if (sid.len > 0) try view.track_session_unseen(gpa, timeline, sid, rows_now);
     }
-    if (!view.restore_top and rows_now > view.rows_seen) {
+    const caught_up = view.caught_up_seq > 0 and timeline.prompt_seq <= view.caught_up_seq;
+    if (!view.restore_top and !caught_up and rows_now > view.rows_seen) {
         // A sent prompt shows: the view goes to the end and follows it again.
         for (view.rows_seen..rows_now) |index| {
             const r = timeline.row(@intCast(index));
@@ -6050,16 +6149,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     if (!view.restore_top or rows_now != 0) view.rows_seen = rows_now;
-    if (view.restore_top and view.restore_anchor and rows_now != 0 and
-        view.scroll_anchor.item_id != 0 and
-        view.find_row_by_id(timeline, view.scroll_anchor.item_id) == null)
-    {
-        // The reload left the kept row out: show the end, not the top of the loaded window.
-        view.cursor = null;
-        view.restore_top = false;
-        view.restore_anchor = false;
-        view.follow_requested = true;
-    }
     if (view.follow_requested) view.away = false;
     if (view.pulse) |p| {
         if (ctx.now_ms -| p.started_ms >= View.PULSE_MS) view.pulse = null;
@@ -6113,7 +6202,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         } else if (view.goto_pending) |g| {
             target_row = @min(g.row, rows_now - 1);
         } else if (view.restore_anchor and view.scroll_anchor.item_id != 0) {
-            target_row = view.find_row_by_id(timeline, view.scroll_anchor.item_id) orelse 0;
+            target_row = view.anchored_row(timeline) orelse 0;
         } else if (view.cursor != null and !view.cursor_pointed) {
             target_row = @min(view.cursor.?, rows_now - 1);
         } else if (view.away and !view.follow_requested and view.last_first < message_count) {
@@ -6370,18 +6459,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if ((view.away or finding or (view.cursor != null and view.cursor_pointed)) and
             view.scroll_anchor.item_id != 0)
         {
-            if (view.find_row_by_id(timeline, view.scroll_anchor.item_id)) |row| {
-                if (row + 1 < view.line_starts.items.len) {
-                    const row_start = view.line_starts.items[row];
-                    const row_end = view.line_starts.items[row + 1];
-                    const line_span = row_end -| row_start;
-                    const off = if (line_span > 0)
-                        @min(view.scroll_anchor.line_offset, line_span - 1)
-                    else
-                        0;
-                    break :blk @min(row_start +| off, last_first);
-                }
-            }
+            if (view.anchored_line(timeline)) |line| break :blk @min(line, last_first);
         }
         if (view.last_list != .none) break :blk @min(view.last_first, last_first);
         if (!view.away and !finding and (view.cursor == null or view.cursor_pointed)) {
@@ -6423,6 +6501,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     first_ending_at(view, ctx, r, height)
                 else
                     0,
+                .reveal_px = if (kept_top != null) view.scroll_anchor.top_px else 0,
             },
         });
     };
@@ -7496,11 +7575,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const top_line = @min(window.first, message_count - 1);
             const top_row = view.row_of_line(top_line);
             const row_start = view.line_starts.items[top_row];
-            view.scroll_anchor = .{
-                .item_id = View.row_open_key(timeline.row(top_row)),
-                .line_offset = top_line -| row_start,
-                .follow_tail = at_tail and !view.away,
-            };
+            view.scroll_anchor = View.anchor_at(timeline, top_row);
+            view.scroll_anchor.line_offset = top_line -| row_start;
+            view.scroll_anchor.row_lines = view.line_starts.items[top_row + 1] -| row_start;
+            view.scroll_anchor.wrap_width = view.wrap_width;
+            view.scroll_anchor.top_px = top_px;
+            view.scroll_anchor.follow_tail = at_tail and !view.away;
         }
     }
     // The first line came into view: the page before the first row comes in a later frame.

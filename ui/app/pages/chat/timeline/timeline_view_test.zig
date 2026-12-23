@@ -7716,7 +7716,7 @@ test "timeline scroll: mid-history anchor survives tail shift and evicts cleanly
     try testing.expectEqual(anchor_id, f.view.scroll_anchor.item_id);
     try testing.expectEqual(anchor_offset, f.view.scroll_anchor.line_offset);
 
-    // The anchored item fell off the top of the `.auto` tail: show the end and follow it.
+    // The anchored item is gone and no older page is left: show the oldest row, not the end.
     saved.exchange(&f.view);
     f.view.reset();
     saved.exchange(&f.view);
@@ -7725,9 +7725,9 @@ test "timeline scroll: mid-history anchor survives tail shift and evicts cleanly
     try f.load(try make_msgs(arena, old_top_row + 5, 60));
     _ = try f.frame();
     _ = try f.frame();
-    try testing.expect(!f.view.away);
-    try testing.expect(f.view.scroll_anchor.follow_tail);
-    try testing.expect(f.view.last_first > 0);
+    try testing.expect(f.view.away);
+    try testing.expect(!f.view.scroll_anchor.follow_tail);
+    try testing.expectEqual(0, f.view.last_first);
 }
 
 test "timeline vbar: scrollbar clears messages, code blocks, and output across column widths" {

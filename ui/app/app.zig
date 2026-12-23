@@ -3366,11 +3366,14 @@ pub const App = struct {
     ) (queue_file.Error || error{ SessionIdTooLong, WrongSession })!void {
         if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
         // An edited queue row is kept for the old session before the new timeline shows.
+        const again = if (app.current()) |shown| std.mem.eql(u8, shown, id) else false;
         try app.switch_session(id, session_kind);
         app.btw.set_unread(id, false);
         app.agent_exited = false;
         app.session_up = true;
         std.mem.swap(Timeline, &app.timeline, built);
+        // A resync replaces the rows under the view: it finds its place again by item.
+        if (again) app.view.restore_scroll_anchor();
         app.crumb_title_len = 0;
         app.keep_crumb_title(snapshot.session.title);
         for (app.timeline.rows.items(.kind), 0..) |kind, index| {
