@@ -332,7 +332,8 @@ test "prompt image: a drop names each path with its quotes and escapes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text = "/a/my\\ shot\\(1\\).png '/b/it'\\''s here.JPG' \"/c/d e.gif\" file:///f/g%20h.webp ~/i.png\n";
+    const text = "/a/my\\ shot\\(1\\).png '/b/it'\\''s here.JPG' \"/c/d e.gif\" " ++
+        "file:///f/g%20h.webp ~/i.png\n";
     const paths = (try pasted_paths(arena, text, "/home/u")) orelse return error.NoPaths;
     const expected = [_][]const u8{
         "/a/my shot(1).png", "/b/it's here.JPG", "/c/d e.gif", "/f/g h.webp", "/home/u/i.png",

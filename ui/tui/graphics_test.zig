@@ -19,8 +19,10 @@ const Allocator = std.mem.Allocator;
 const Client = ymir_client.client.Client;
 const prompt_image = ymir_client.prompt_image;
 
+pub const PngError = Allocator.Error || std.Io.Writer.Error;
+
 /// A gray PNG of `w` by `h` pixels, not compressed. `shade` makes one image differ from another.
-pub fn png(arena: Allocator, w: u32, h: u32, shade: u8) ![]const u8 {
+pub fn png(arena: Allocator, w: u32, h: u32, shade: u8) PngError![]const u8 {
     const raw = try arena.alloc(u8, (w + 1) * h);
     @memset(raw, shade);
     for (0..h) |row| raw[row * (w + 1)] = 0;
@@ -59,7 +61,7 @@ fn write_chunk(out: *std.Io.Writer, kind: *const [4]u8, data: []const u8) !void 
     try out.writeInt(u32, crc.final(), .big);
 }
 
-pub fn base64_of(arena: Allocator, data: []const u8) ![]const u8 {
+pub fn base64_of(arena: Allocator, data: []const u8) Allocator.Error![]const u8 {
     const encoder = std.base64.standard.Encoder;
     return encoder.encode(try arena.alloc(u8, encoder.calcSize(data.len)), data);
 }
