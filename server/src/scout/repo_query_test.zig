@@ -3856,7 +3856,7 @@ test "repo_query: a batch reads files up to the limit of the scoped budget" {
     }
 }
 
-test "repo_query: a warm batch reads files without rows only up to the byte bound of the scan" {
+test "repo_query: a warm batch reads files without rows in batches up to its total bound" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3873,9 +3873,26 @@ test "repo_query: a warm batch reads files without rows only up to the byte boun
     try std.testing.expect(!warm.failed);
     try std.testing.expect(std.mem.find(u8, warm.details_json, "\"files_unread\"") == null);
 
-    // The stamps of the first batch let the next one start with no file read. The bound has room
-    // for one of the two files that the pre-scan has no rows of; the result names the other one.
+    // The stamps of the first batch let the next one start with no file read. A bound with room
+    // for one of the two files that the pre-scan has no rows of gives two batches of one file.
     fx.scout.bounds.source_bytes_max = module.len + module.len / 2;
+    const batched = try run_repo_query(&fx.scout, arena, batch, true);
+    try std.testing.expect(!batched.failed);
+    const one_pass = try std.json.parseFromSliceLeaky(JsonValue, arena, warm.details_json, .{});
+    const in_batches =
+        try std.json.parseFromSliceLeaky(JsonValue, arena, batched.details_json, .{});
+    for (
+        one_pass.object.get("queries").?.array.items,
+        in_batches.object.get("queries").?.array.items,
+    ) |expected, actual| {
+        try std.testing.expectEqualStrings(
+            try result_facts(arena, try arena.print("{f}", .{std.json.fmt(expected, .{})})),
+            try result_facts(arena, try arena.print("{f}", .{std.json.fmt(actual, .{})})),
+        );
+    }
+
+    // No batch has room for one of these two files: the result names both.
+    fx.scout.bounds.source_bytes_max = module.len - 1;
     const bounded = try run_repo_query(&fx.scout, arena, batch, true);
     errdefer std.debug.print("{s}\n", .{bounded.details_json});
     try std.testing.expect(!bounded.failed);
@@ -3883,10 +3900,149 @@ test "repo_query: a warm batch reads files without rows only up to the byte boun
     const results = parsed.object.get("queries").?.array.items;
     try std.testing.expectEqual(3, results.len);
     for (results) |result| {
-        try std.testing.expectEqual(3, result.object.get("rows").?.array.items.len);
+        try std.testing.expectEqual(1, result.object.get("rows").?.array.items.len);
         const unread = result.object.get("files_unread") orelse return error.UnreadNotReported;
-        try std.testing.expectEqual(1, unread.integer);
+        try std.testing.expectEqual(2, unread.integer);
     }
+}
+
+/// The rows, totals and partial state of one query, as JSON.
+fn result_facts(arena: Allocator, details_json: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, details_json, .{});
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for ([_][]const u8{ "rows", "total", "totals", "partial", "files_unread" }) |key| {
+        const cell = parsed.object.get(key) orelse continue;
+        try out.writer.print("{s}={f}\n", .{ key, std.json.fmt(cell, .{}) });
+    }
+    return out.written();
+}
+
+test "repo_query: a scan in small batches gives the rows of one pass" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const MODULES = 24;
+    var bytes: u32 = 0;
+    var largest: u32 = 0;
+    for (0..MODULES) |index| {
+        const forms = [_]struct { ext: []const u8, text: []const u8 }{
+            .{ .ext = "zig", .text = "const other = @import(\"m{d}.zig\");\n" ++
+                "/// Doc.\npub fn run() void {{\n    other.draw(\"text\"); // note\n}}\n" },
+            .{ .ext = "ex", .text = "defmodule M{d} do\n  def run do\n    go()\n  end\nend\n" },
+            .{ .ext = "md", .text = "# Part {d}\n\nSee [a](b.md).\n\n```zig\nrun();\n```\n" },
+            .{ .ext = "json", .text = "{{\"key{d}\": {{\"port\": 80}}}}\n" },
+        };
+        switch (index % forms.len) {
+            inline 0...forms.len - 1 => |kind| {
+                const text = try arena.print(forms[kind].text, .{index});
+                const path = try arena.print("lib/m{d}.{s}", .{ index, forms[kind].ext });
+                try TestFixture.write_file(fx.tmp.dir, path, text);
+                bytes += @intCast(text.len);
+                largest = @max(largest, @as(u32, @intCast(text.len)));
+            },
+            else => unreachable,
+        }
+    }
+    try std.testing.expect(bytes > 4 * largest);
+    const queries = [_][]const u8{
+        \\{"from":"symbols","path":"lib","limit":100}
+        ,
+        \\{"from":"symbols","path":"lib","where":{"name":"run"},"limit":100}
+        ,
+        \\{"from":"symbols","path":"lib","contains":"other","limit":100}
+        ,
+        \\{"from":"calls","path":"lib","limit":100}
+        ,
+        \\{"from":"calls","path":"lib","where":{"leaf":"draw"},"group":"leaf","agg":{"n":"count"}}
+        ,
+        \\{"from":"calls","path":"lib","where":{"test_block":false},"group":["path","leaf"],
+        \\"agg":{"n":"count"},"order":"-n","limit":100}
+        ,
+        \\{"from":"refs","path":"lib","where":{"name":"other"},"limit":100}
+        ,
+        \\{"from":"imports","path":"lib","limit":100}
+        ,
+        \\{"from":"strings","path":"lib","limit":100}
+        ,
+        \\{"from":"comments","path":"lib","limit":100}
+        ,
+        \\{"from":"headings","path":"lib","limit":100}
+        ,
+        \\{"from":"code_blocks","path":"lib","limit":100}
+        ,
+        \\{"from":"links","path":"lib","limit":100}
+        ,
+        \\{"from":"pairs","path":"lib","limit":100}
+        ,
+        \\{"from":"ast","path":"lib","match":"(function_declaration) @fn","limit":100}
+        ,
+        \\{"from":"files","path":"lib","contains":"run","limit":100}
+        ,
+    };
+    const default: u32 = fx.scout.bounds.source_bytes_max;
+    for (queries) |query| {
+        errdefer std.debug.print("query: {s}\n", .{query});
+        // Without a store no scan finds the rows of an earlier one.
+        fx.scout.store = null;
+        fx.scout.bounds.source_bytes_max = default;
+        const whole = try run_repo_query(&fx.scout, arena, query, true);
+        try std.testing.expect(!whole.failed);
+        const expected = try result_facts(arena, whole.details_json);
+        try std.testing.expect(std.mem.find(u8, expected, "\"path\"") != null or
+            std.mem.find(u8, expected, "\"n\"") != null);
+        try std.testing.expect(std.mem.find(u8, expected, "files_unread") == null);
+
+        fx.scout.bounds.source_bytes_max = largest + 1;
+        for ([_]?u32{ null, 1 }) |workers| {
+            const batched = try run_repo_query_with_options(&fx.scout, arena, query, true, .{
+                .scan_workers = workers,
+            });
+            try std.testing.expect(!batched.failed);
+            const actual = try result_facts(arena, batched.details_json);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }
+}
+
+test "repo_query: a second scan reads no file again, and the total bound names the rest" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const query =
+        \\{"from":"calls","path":"src","group":"leaf","agg":{"n":"count"},"order":"leaf"}
+    ;
+    const first = try run_repo_query(&fx.scout, arena, query, true);
+    try std.testing.expect(!first.failed);
+    const expected = try result_facts(arena, first.details_json);
+    try std.testing.expect(std.mem.find(u8, expected, "listen") != null);
+
+    // With this bound a scan can read no file: the rows come from the first one.
+    fx.scout.bounds.source_bytes_max = 1;
+    const again = try run_repo_query(&fx.scout, arena, query, true);
+    try std.testing.expectEqualStrings(expected, try result_facts(arena, again.details_json));
+
+    fx.scout.store = null;
+    const cut = try run_repo_query(&fx.scout, arena, query, true);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, cut.details_json, .{});
+    try std.testing.expect(parsed.object.get("partial").?.bool);
+    const unread = parsed.object.get("files_unread") orelse return error.UnreadNotReported;
+    try std.testing.expectEqual(2, unread.integer);
+
+    // A scan that stops at its parse bound counts the files of its scope that are left.
+    fx.scout.bounds.source_bytes_max = 1 << 20;
+    const narrow =
+        \\{"from":"calls","path":".","glob":"src/*.zig"}
+    ;
+    fx.scout.bounds.parses_max = 1;
+    const stopped = try run_repo_query(&fx.scout, arena, narrow, true);
+    const facts = try std.json.parseFromSliceLeaky(JsonValue, arena, stopped.details_json, .{});
+    try std.testing.expectEqualStrings("parses_max", facts.object.get("partial_reason").?.string);
+    const left = facts.object.get("files_unread") orelse return error.UnreadNotReported;
+    try std.testing.expectEqual(1, left.integer);
 }
 
 test "repo_query: the text of a def selects an exported TypeScript constant" {

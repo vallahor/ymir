@@ -2245,8 +2245,13 @@ fn execute_single(
             // Native walk fallback: avoid reading file content eagerly for `from="files"`
             // unless content literals (`contains`/`literal`) are present, or when Phase 2 already
             // populated `cache.batch_scans` via zero-read warm stamps.
+            // A query alone reads no content in the walk: its scan finds the stored rows by the
+            // stamps, and reads the other files in batches that do not stay in `arena`.
+            if (!cache.in_batch and scout.access_tree().disk_copy() != null) {
+                cache.zero_read_warm = true;
+            }
             const need_content = (entity != .files or literal_prefilter.active()) and
-                !(cache.frozen and cache.zero_read_warm and prescan_mask_of(entity) != 0);
+                !(cache.zero_read_warm and prescan_mask_of(entity) != 0);
             const max_depth: ?u32 = if (entity == .files)
                 if (obj.get("where")) |wv| extract_where_max_depth(wv) else null
             else
@@ -2299,8 +2304,6 @@ fn execute_single(
             // fault leaves its rows incomplete.
             if (collected.non_source_partial) {
                 partial = .walk;
-            } else if (collected.partial and entity != .files) {
-                partial = .file_bytes_max;
             }
             break :blk try scan_entity(
                 scout,
@@ -4243,17 +4246,176 @@ const ScanPlanFilter = struct {
     prefilter: LiteralPrefilter,
     compiled_ast: *const std.hash_map.Auto(grammars.Builtin, ast_query.CompiledQuery),
     compile_failed: *const std.hash_map.Auto(grammars.Builtin, void),
+
+    /// The scope of the query has the file `path`.
+    fn has_path(filter: ScanPlanFilter, path: []const u8) bool {
+        if (filter.glob_pat.len > 0 and !glob_match(filter.glob_pat, path)) return false;
+        if (!path_passes_where(filter.where_path, path)) return false;
+        return filter.lang_filter.len == 0 or
+            lang_matches(universal.language_for_path(path), filter.lang_filter);
+    }
+
+    fn count_files(filter: ScanPlanFilter, sources: []const scout_query.Source) usize {
+        var count: usize = 0;
+        for (sources) |source| {
+            if (source.kind == .file and filter.has_path(source.path)) count += 1;
+        }
+        return count;
+    }
+};
+
+/// The files that the walk did not read: its byte bound was full, or it read no content. A scan
+/// reads them in batches of `source_bytes_max` bytes, and only one batch is in memory.
+const LateFiles = struct {
+    arena: std.heap.ArenaAllocator,
+    /// The sources with the content of the batch; empty before the first batch.
+    sources: []scout_query.Source = &.{},
+    first: usize = 0,
+    end: usize = 0,
+    /// The bytes that the next batches can read in total.
+    bytes_left: u64,
+
+    /// All batches of one scan read at most this many times `source_bytes_max`.
+    const BATCHES_MAX: u64 = 16;
+
+    fn init(bounds: scout_query.Bounds) LateFiles {
+        return .{
+            .arena = .init(std.heap.smp_allocator),
+            .bytes_left = BATCHES_MAX * bounds.source_bytes_max,
+        };
+    }
+
+    fn deinit(late: *LateFiles) void {
+        late.arena.deinit();
+        late.* = undefined;
+    }
+
+    /// `no_content`: the walk read no content at all.
+    fn is_late(source: scout_query.Source, no_content: bool) bool {
+        return source.kind == .file and source.data.len == 0 and
+            (source.source_limit or no_content);
+    }
+
+    fn view(late: *const LateFiles, listed: []const scout_query.Source) []const scout_query.Source {
+        return if (late.sources.len > 0) late.sources else listed;
+    }
+
+    fn stamp_key(
+        scout: *Scout,
+        entity: RepoEntity,
+        source: scout_query.Source,
+    ) ?Store.AstCache.StampKey {
+        if (prescan_mask_of(entity) == 0) return null;
+        const disk = scout.access_tree().disk_copy() orelse return null;
+        const stamp = disk.stat_stamp(source.path) orelse return null;
+        if (stamp.size > scout.effective_bounds().file_limit(source.alone)) return null;
+        return Store.AstCache.make_stamp_key(
+            entity,
+            Store.AstCache.make_path_hash(source.path),
+            stamp,
+        );
+    }
+
+    /// The rows of an earlier scan of the same file, found with no read of the file.
+    fn stored(
+        scout: *Scout,
+        arena: Allocator,
+        entity: RepoEntity,
+        source: scout_query.Source,
+        name_filter: universal.NameFilter,
+    ) Allocator.Error!?FileScan {
+        if (scout.store == null) return null;
+        const key = stamp_key(scout, entity, source) orelse return null;
+        const hit = try ast_cache_lookup_by_stamp(scout, arena, entity, key, name_filter);
+        return if (hit) |held| try filter_cached_scan(arena, held.scan, name_filter) else null;
+    }
+
+    /// The source at `index` with its content. `source_limit` stays set on a file over a bound.
+    fn open(
+        late: *LateFiles,
+        scout: *Scout,
+        arena: Allocator,
+        listed: []const scout_query.Source,
+        index: usize,
+        filter: ScanPlanFilter,
+        no_content: bool,
+    ) Allocator.Error!scout_query.Source {
+        if (index >= late.end) try late.load(scout, arena, listed, index, filter, no_content);
+        assert(index >= late.first and index < late.end);
+        const source = &late.sources[index];
+        // The batch left out a file with stored rows, and those rows were not usable.
+        if (source.data.len == 0 and !source.source_limit) {
+            late.bytes_left -|= try late.read(scout, source, late.bytes_left);
+        }
+        return source.*;
+    }
+
+    fn load(
+        late: *LateFiles,
+        scout: *Scout,
+        arena: Allocator,
+        listed: []const scout_query.Source,
+        index: usize,
+        filter: ScanPlanFilter,
+        no_content: bool,
+    ) Allocator.Error!void {
+        if (late.sources.len == 0) late.sources = try arena.dupe(scout_query.Source, listed);
+        @memcpy(late.sources[late.first..late.end], listed[late.first..late.end]);
+        _ = late.arena.reset(.retain_capacity);
+        const bounds = scout.effective_bounds();
+        const batch_max: u64 = @min(bounds.source_bytes_max, late.bytes_left);
+        var room = batch_max;
+        late.first = index;
+        late.end = index;
+        while (late.end < listed.len) : (late.end += 1) {
+            const source = &late.sources[late.end];
+            if (!is_late(source.*, no_content) or !filter.has_path(source.path)) continue;
+            if (late.end > index and !filter.prefilter.active()) {
+                if (scout.store) |store| if (stamp_key(scout, filter.entity, source.*)) |key| {
+                    if (store.ast_cache.contains_stamp(scout.io, key)) {
+                        source.source_limit = false;
+                        continue;
+                    }
+                };
+            }
+            const used = try late.read(scout, source, room);
+            // The next batch starts at the first file that this one has no room for.
+            if (source.source_limit and room < batch_max and
+                room < bounds.file_limit(source.alone)) break;
+            room -|= used;
+        }
+        late.bytes_left -= batch_max - room;
+    }
+
+    /// Reads `source` when it has at most `room` bytes, and returns the bytes that it used.
+    fn read(
+        late: *LateFiles,
+        scout: *Scout,
+        source: *scout_query.Source,
+        room: u64,
+    ) Allocator.Error!u64 {
+        const file_max = scout.effective_bounds().file_limit(source.alone);
+        const found = try scout.access_tree().read_text(
+            late.arena.allocator(),
+            source.path,
+            @intCast(@min(file_max, room)),
+        );
+        source.source_limit = found.too_big;
+        if (found.data.len > 0) {
+            source.data = found.data;
+            source.stamp = found.stamp;
+            source.measured = true;
+        }
+        return if (found.binary) tree_module.BINARY_PROBE_BYTES else found.data.len;
+    }
 };
 
 /// The task of `src` when the scan loop would parse it; null: a skip, or an `ast` grammar
 /// with no compiled query yet (the loop compiles and parses it itself).
 fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?ScanTask {
     if (src.kind != .file) return null;
-    if (filter.glob_pat.len > 0 and !glob_match(filter.glob_pat, src.path)) return null;
-    if (!path_passes_where(filter.where_path, src.path)) return null;
+    if (src.data.len == 0 or !filter.has_path(src.path)) return null;
     const lang_info = universal.language_for_path(src.path);
-    if (filter.lang_filter.len > 0 and !lang_matches(lang_info, filter.lang_filter)) return null;
-    if (src.data.len == 0) return null;
     if (filter.prefilter.active() and !filter.prefilter.matches(src.data)) {
         return null;
     }
@@ -4590,8 +4752,21 @@ fn scan_entity(
     };
     var scratch_row: Row = .empty;
     var modules: LazyModules = .{ .tree = scout.access_tree() };
-    // The file bytes that this scan reads itself, bounded as the walk that reads the files is.
-    var read_left: u32 = scout.effective_bounds().source_bytes_max;
+    const plan_filter: ScanPlanFilter = .{
+        .entity = entity,
+        .glob_pat = glob_pat,
+        .lang_filter = lang_filter,
+        .where_path = if (entity == .files) null else where_prefilter,
+        .prefilter = scan_prefilter,
+        .compiled_ast = &compiled_ast,
+        .compile_failed = &compile_failed_langs,
+    };
+    const no_content = cache.zero_read_warm and prescan_mask_of(entity) != 0;
+    var late: LateFiles = .init(scout.effective_bounds());
+    defer late.deinit();
+    // The rows of one file, before the filters: only the rows that pass are copied out.
+    var file_arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer file_arena.deinit();
 
     for (sources, 0..) |listed, idx| {
         if (idx < start_file_index) continue;
@@ -4615,6 +4790,7 @@ fn scan_entity(
                     .rows = rows.items,
                     .partial = .deadline,
                     .next_file_index = idx,
+                    .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
                     .files_scanned = files_scanned,
                     .files_parsed = files_parsed,
                     .files_skipped_prefilter = files_skipped_prefilter,
@@ -4635,6 +4811,7 @@ fn scan_entity(
                 .rows = rows.items,
                 .partial = .deadline,
                 .next_file_index = idx,
+                .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
                 .files_scanned = files_scanned,
                 .files_parsed = files_parsed,
                 .files_skipped_prefilter = files_skipped_prefilter,
@@ -4660,6 +4837,7 @@ fn scan_entity(
                 .rows = rows.items,
                 .partial = .scan_rows_max,
                 .next_file_index = idx,
+                .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
                 .files_scanned = files_scanned,
                 .files_parsed = files_parsed,
                 .files_skipped_prefilter = files_skipped_prefilter,
@@ -4727,6 +4905,9 @@ fn scan_entity(
                 }
             }
 
+            if (scan_prefilter.active() and LateFiles.is_late(src, false)) {
+                src = try late.open(scout, arena, sources, idx, plan_filter, false);
+            }
             if (scan_prefilter.active() and src.source_limit) {
                 files_scanned += 1;
                 try unread.append(arena, src.path);
@@ -4777,65 +4958,43 @@ fn scan_entity(
             continue;
         }
 
-        if (src.data.len == 0) {
-            if (cache.frozen and cache.zero_read_warm and prescan_mask_of(entity) != 0) {
-                const bkey = ScanCache.BatchKey.make(entity, src.path);
-                if (cache.batch_scans.get(bkey)) |hit| {
+        const is_late = LateFiles.is_late(src, no_content);
+        if (is_late) {
+            _ = file_arena.reset(.retain_capacity);
+            const stored: ?FileScan = stored: {
+                if (scan_prefilter.active() and !no_content) break :stored null;
+                if (cache.batch_scans.get(ScanCache.BatchKey.make(entity, src.path))) |hit| {
                     if (!scan_name_filter.active() or
                         (entity != .calls and entity != .refs) or
                         hit.complete)
                     {
-                        if (files_parsed >= parses_max) {
-                            return .{
-                                .rows = rows.items,
-                                .partial = .parses_max,
-                                .next_file_index = idx,
-                                .files_scanned = files_scanned,
-                                .files_parsed = files_parsed,
-                                .files_skipped_prefilter = files_skipped_prefilter,
-                                .fallback_files = fallback_files,
-                                .coverage = compute_coverage(syntax_files, fallback_files),
-                                .fallback_notes = fallback_notes.items,
-                            };
-                        }
-                        files_scanned += 1;
-                        files_parsed += 1;
-                        syntax_files += 1;
-                        const filtered = try filter_cached_scan(arena, hit.scan, scan_name_filter);
-                        try append_scan_rows(
-                            arena,
-                            &rows,
-                            &scratch_row,
-                            &gate,
-                            filtered,
-                            &modules,
-                            false,
+                        break :stored try filter_cached_scan(
+                            file_arena.allocator(),
+                            hit.scan,
+                            scan_name_filter,
                         );
-                        continue;
                     }
                 }
-                // The pre-scan has no rows of this file (no grammar, its parse bound, a stop),
-                // and the walk did not read it: read it here, or its rows are lost. A file with no
-                // room left in the bound is unread, and the result says so.
-                const file_limit = scout.effective_bounds().file_limit(src.alone);
-                const read = try scout.access_tree().read_text(
-                    arena,
-                    src.path,
-                    @min(file_limit, read_left),
+                if (scan_prefilter.active()) break :stored null;
+                break :stored try LateFiles.stored(
+                    scout,
+                    file_arena.allocator(),
+                    entity,
+                    src,
+                    scan_name_filter,
                 );
-                const read_len: u32 = if (read.binary)
-                    tree_module.BINARY_PROBE_BYTES
-                else
-                    @intCast(read.data.len);
-                read_left -|= read_len;
-                src.source_limit = read.too_big;
-                if (read.data.len > 0) {
-                    src.data = read.data;
-                    src.stamp = read.stamp;
-                    src.measured = true;
-                }
-            }
+            };
+            if (stored) |scan| if (files_parsed < parses_max) {
+                files_scanned += 1;
+                files_parsed += 1;
+                syntax_files += 1;
+                try append_scan_rows(arena, &rows, &scratch_row, &gate, scan, &modules, true);
+                continue;
+            };
+            src = try late.open(scout, arena, sources, idx, plan_filter, no_content);
         }
+        // The content of a late file and its rows end with its batch: the kept rows are copies.
+        const work = if (is_late) file_arena.allocator() else arena;
         if (src.data.len == 0) {
             if (src.source_limit and entity != .files) {
                 try unread.append(arena, src.path);
@@ -4856,6 +5015,7 @@ fn scan_entity(
                 .rows = rows.items,
                 .partial = .parses_max,
                 .next_file_index = idx,
+                .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
                 .files_scanned = files_scanned,
                 .files_parsed = files_parsed,
                 .files_skipped_prefilter = files_skipped_prefilter,
@@ -4872,7 +5032,8 @@ fn scan_entity(
             if (lang_info.builtin != .markdown) continue;
             files_parsed += 1;
             syntax_files += 1;
-            const md = try universal.extract_markdown(arena, src.path, src.data);
+            const text = if (is_late) try arena.dupe(u8, src.data) else src.data;
+            const md = try universal.extract_markdown(arena, src.path, text);
             switch (entity) {
                 .headings => for (md.headings) |h| {
                     var r: Row = .empty;
@@ -4918,7 +5079,7 @@ fn scan_entity(
             files_parsed += 1;
             var used_syntax = false;
             var finder_defs: []const Finder.Def = &.{};
-            if (try scout.finder.defs_with_metadata(arena, src.path, src.data)) |defs| {
+            if (try scout.finder.defs_with_metadata(work, src.path, src.data)) |defs| {
                 if (scout.finder.parses(src.path, src.data)) {
                     used_syntax = true;
                     syntax_files += 1;
@@ -4931,16 +5092,16 @@ fn scan_entity(
             else
                 .unknown;
             const syms: []const universal.SymbolRow = if (used_syntax)
-                try universal.extract_symbols(arena, src.path, src.data, finder_defs, blocks)
+                try universal.extract_symbols(work, src.path, src.data, finder_defs, blocks)
             else blk: {
                 fallback_files += 1;
-                const fb_syms = try universal.fallback_extract_symbols(arena, src.path, src.data);
+                const fb_syms = try universal.fallback_extract_symbols(work, src.path, src.data);
                 const merged = if (finder_defs.len > 0)
                     try universal.merge_symbol_rows_by_line(
-                        arena,
+                        work,
                         fb_syms,
                         try universal.extract_symbols(
-                            arena,
+                            work,
                             src.path,
                             src.data,
                             finder_defs,
@@ -4954,7 +5115,8 @@ fn scan_entity(
                     grep_candidates.items.len < FALLBACK_GREP_CANDIDATES_MAX and
                     !symbol_rows_match_filter(merged, scan_name_filter))
                 {
-                    try grep_candidates.append(arena, .{ .path = src.path, .data = src.data });
+                    const text = if (is_late) try arena.dupe(u8, src.data) else src.data;
+                    try grep_candidates.append(arena, .{ .path = src.path, .data = text });
                 }
                 try record_fallback_note(
                     arena,
@@ -4966,8 +5128,8 @@ fn scan_entity(
                 break :blk merged;
             };
             var symbol_rows: std.ArrayList(Row) = .empty;
-            try append_symbol_rows(arena, &symbol_rows, syms);
-            for (symbol_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
+            try append_symbol_rows(work, &symbol_rows, syms);
+            for (symbol_rows.items) |*r| try keep_row(arena, &rows, r, &gate, is_late);
             continue;
         }
 
@@ -4992,7 +5154,7 @@ fn scan_entity(
                 );
                 var fb_rows: std.ArrayList(Row) = .empty;
                 try append_fallback_rows(
-                    arena,
+                    work,
                     entity,
                     src.path,
                     src.data,
@@ -5000,7 +5162,7 @@ fn scan_entity(
                     &modules,
                     &fb_rows,
                 );
-                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
+                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, is_late);
             } else if (entity == .ast or entity == .pairs) {
                 fallback_files += 1;
                 try record_fallback_note(
@@ -5085,32 +5247,34 @@ fn scan_entity(
                     }
                 }
             }
-            if (try ast_cache_lookup(scout, arena, entity, src, scan_name_filter)) |cached| {
-                if (batch_cacheable and !cache.frozen) {
+            const shares = batch_cacheable and !cache.frozen;
+            const cache_arena = if (shares) arena else work;
+            if (try ast_cache_lookup(
+                scout,
+                cache_arena,
+                entity,
+                src,
+                scan_name_filter,
+            )) |cached| {
+                if (shares) {
                     try cache.batch_scans.put(arena, bkey, cached);
                 }
                 break :scanned .{
-                    try filter_cached_scan(arena, cached.scan, scan_name_filter),
-                    false,
+                    try filter_cached_scan(work, cached.scan, scan_name_filter),
+                    is_late and !shares,
                 };
             }
             var found = prefetch.take(idx);
             if (found == null and prefetch.drained()) {
                 const parses_left: usize = parses_max - (files_parsed - 1);
-                prefetch.plan(sources, .{
-                    .entity = entity,
-                    .glob_pat = glob_pat,
-                    .lang_filter = lang_filter,
-                    .where_path = where_prefilter,
-                    .prefilter = scan_prefilter,
-                    .compiled_ast = &compiled_ast,
-                    .compile_failed = &compile_failed_langs,
-                }, task, parses_left);
-                prefetch.run(scout.io, &file_context, sources) catch |err| switch (err) {
+                const loaded = late.view(sources);
+                prefetch.plan(loaded, plan_filter, task, parses_left);
+                prefetch.run(scout.io, &file_context, loaded) catch |err| switch (err) {
                     error.Canceled => return .{
                         .rows = rows.items,
                         .partial = .deadline,
                         .next_file_index = idx,
+                        .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
                         .files_scanned = files_scanned,
                         .files_parsed = files_parsed - 1,
                         .files_skipped_prefilter = files_skipped_prefilter,
@@ -5126,19 +5290,20 @@ fn scan_entity(
             }
             // Not in the window, or no worker reached it before a stop: parse it here.
             break :scanned .{
-                try scan_file(&file_context, arena, prefetch.inline_parser(), src, task),
-                false,
+                try scan_file(&file_context, work, prefetch.inline_parser(), src, task),
+                is_late,
             };
         };
         if (scanned == .failed) {
             if (entity == .symbols) {
                 fallback_files += 1;
-                const fb_syms = try universal.fallback_extract_symbols(arena, src.path, src.data);
+                const fb_syms = try universal.fallback_extract_symbols(work, src.path, src.data);
                 if (scan_name_filter.active() and
                     lang_info.id.len > 0 and
                     grep_candidates.items.len < FALLBACK_GREP_CANDIDATES_MAX)
                 {
-                    try grep_candidates.append(arena, .{ .path = src.path, .data = src.data });
+                    const text = if (is_late) try arena.dupe(u8, src.data) else src.data;
+                    try grep_candidates.append(arena, .{ .path = src.path, .data = text });
                 }
                 try record_fallback_note(
                     arena,
@@ -5148,8 +5313,8 @@ fn scan_entity(
                     "line/text fallback (tree-sitter parse failed)",
                 );
                 var fb_rows: std.ArrayList(Row) = .empty;
-                try append_symbol_rows(arena, &fb_rows, fb_syms);
-                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
+                try append_symbol_rows(work, &fb_rows, fb_syms);
+                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, is_late);
             } else if (entity == .calls or entity == .strings or entity == .comments or
                 entity == .imports or entity == .refs)
             {
@@ -5163,7 +5328,7 @@ fn scan_entity(
                 );
                 var fb_rows: std.ArrayList(Row) = .empty;
                 try append_fallback_rows(
-                    arena,
+                    work,
                     entity,
                     src.path,
                     src.data,
@@ -5171,7 +5336,7 @@ fn scan_entity(
                     &modules,
                     &fb_rows,
                 );
-                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, false);
+                for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, is_late);
             } else if (entity == .ast or entity == .pairs) {
                 fallback_files += 1;
                 try record_fallback_note(

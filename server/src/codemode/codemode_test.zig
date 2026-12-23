@@ -16043,7 +16043,11 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
                     .text = "summary: calls (1 row)\n",
                     .details_json = try a.dupe(
                         u8,
-                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"build.addArg\",\"calls\":4}],\"count\":1,\"total\":1,\"more\":true,\"partial\":true,\"partial_reason\":\"scan_rows_max\",\"files_scanned\":12}",
+                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"build.addArg\"," ++
+                            "\"calls\":4}],\"count\":1,\"total\":1," ++
+                            "\"more\":true,\"partial\":true," ++
+                            "\"partial_reason\":\"scan_rows_max\",\"files_unread\":30," ++
+                            "\"files_scanned\":12}",
                     ),
                 },
                 .next_file_all => if (std.mem.find(u8, args_json, "\"_start_file\":283") != null) .{
@@ -16103,7 +16107,11 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
     , o);
     errdefer std.debug.print("partial_agg res: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
-    try expect_has(r.result.text, "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, more=true; calls)");
+    try expect_has(
+        r.result.text,
+        "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, " ++
+            "30 not read, more=true; calls)",
+    );
 
     // 3. :all() advances via _start_file when page 1 has next_file (no offset duplication).
     coord.mode = .next_file_all;

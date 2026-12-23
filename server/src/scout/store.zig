@@ -256,6 +256,13 @@ pub const AstCache = struct {
         return self.gens[0].stamp_map.count() > 0 or self.gens[1].stamp_map.count() > 0;
     }
 
+    pub fn contains_stamp(self: *AstCache, io: std.Io, stamp_key: StampKey) bool {
+        self.rwlock.lockShared(io) catch return false;
+        defer self.rwlock.unlockShared(io);
+        return self.gens[0].stamp_map.contains(stamp_key) or
+            self.gens[1].stamp_map.contains(stamp_key);
+    }
+
     pub fn get_copy(
         self: *AstCache,
         io: std.Io,
