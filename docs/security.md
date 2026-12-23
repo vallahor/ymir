@@ -196,7 +196,8 @@ refs or stash. Each snapshot is a ref `refs/ymir/<session>/<time ns>/<kind>`: a 
 
 A `rewind` with `files: true` puts back each path that differs from the checkpoint's state to ymir's last known
 state (after its last writing batch, checkpoint or rewind), and removes the files made since. Ignored files and
-files left out by size are in no snapshot, so they stay. When one of these paths changed outside ymir since its last
+files left out by size (text over 2 MiB, binary over 256 KiB) are in no snapshot, so they stay, also when a later edit
+makes one small enough; the note names those that changed. When one of these paths changed outside ymir since its last
 known state, nothing is restored and the note names the paths; `force: true` restores them anyway. The model can set
 `force`: the policy classes `checkpoint` and `rewind` as free, so it asks no one. The files that a rewind can write
 are only files of the work tree, and only back to a state ymir saved. The note of the rewind lists what it restored

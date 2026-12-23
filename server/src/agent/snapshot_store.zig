@@ -148,6 +148,20 @@ pub const Back = struct {
     status: Change.Status,
 };
 
+/// What tells a changed file from the same one without its content.
+pub const Stamp = struct {
+    size: u64,
+    mtime_ns: i96,
+    inode: Io.File.INode,
+
+    pub fn of(stat: Io.File.Stat) Stamp {
+        return .{ .size = stat.size, .mtime_ns = stat.mtime.nanoseconds, .inode = stat.inode };
+    }
+};
+
+/// The files that a take left out by size, keyed by path.
+pub const LeftOut = std.hash_map.String(Stamp);
+
 /// What a restore of single paths did, and the work tree's state before it.
 pub const RestoredEach = struct {
     restored: []const []const u8,
@@ -243,6 +257,13 @@ pub fn why(store: *const Store) []const u8 {
 /// The work tree's state now: the tree id. Only what changed since this key's last take
 /// is read again.
 pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
+    var left: LeftOut = .empty;
+    return store.take_noting(scratch, &left);
+}
+
+/// `take`, and each file it leaves out by size goes in `left` (keys and table in `scratch`): the
+/// tree does not tell such a file from one that is not there.
+pub fn take_noting(store: *Store, scratch: Allocator, left: *LeftOut) Error!TreeId {
     try store.ensure(scratch);
     const listed = try store.run_ok(
         scratch,
@@ -270,6 +291,7 @@ pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
         if (stat) |s| {
             if (s.kind == .directory) continue;
             if (s.kind == .file and store.left_out(full, s.size)) {
+                try left.put(scratch, path, .of(s));
                 // In the index from an older take: out of it.
                 if (tag != '?') try append_path(scratch, &drops, path);
                 continue;
@@ -291,7 +313,8 @@ pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
         const spec = try scratch.print("--pathspec-from-file={s}", .{store.input});
         _ = try store.run_ok(
             scratch,
-            &.{ "rm", "--cached", "-q", "--ignore-unmatch", spec, "--pathspec-file-nul" },
+            // -f: the index holds the content before the file grew. The file itself stays.
+            &.{ "rm", "--cached", "-f", "-q", "--ignore-unmatch", spec, "--pathspec-file-nul" },
             null,
         );
     }

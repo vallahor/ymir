@@ -28,6 +28,9 @@ mutex: std.Io.Mutex = .init,
 last_group_ns: u64 = 0,
 /// The state of the last checkpoint: a rewind with files goes back to it.
 checkpoint_tree: ?TreeId = null,
+/// The files that the last checkpoint left out by size (paths owned by `gpa`): their content then
+/// is in no snapshot, so a rewind leaves them as they are.
+checkpoint_left: Store.LeftOut = .empty,
 /// Content hashes of files ymir itself wrote since the last checkpoint, keyed by store-root-
 /// relative path (`/` separators, owned by `gpa`). Cleared on each checkpoint; restored paths
 /// leave on rewind. Empty when no checkpoint is active.
@@ -108,6 +111,8 @@ pub fn init(
 pub fn deinit(undo: *Undo) void {
     undo.clear_written();
     undo.written.deinit(undo.gpa);
+    undo.clear_left();
+    undo.checkpoint_left.deinit(undo.gpa);
     if (undo.store) |*store| store.deinit();
     undo.* = undefined;
 }
@@ -191,6 +196,22 @@ fn clear_written(undo: *Undo) void {
     undo.written.clearRetainingCapacity();
 }
 
+fn clear_left(undo: *Undo) void {
+    var keys = undo.checkpoint_left.keyIterator();
+    while (keys.next()) |key| undo.gpa.free(key.*);
+    undo.checkpoint_left.clearRetainingCapacity();
+}
+
+fn keep_left(undo: *Undo, left: *const Store.LeftOut) error{OutOfMemory}!void {
+    assert(undo.checkpoint_left.count() == 0);
+    try undo.checkpoint_left.ensureTotalCapacity(undo.gpa, left.count());
+    var entries = left.iterator();
+    while (entries.next()) |entry| undo.checkpoint_left.putAssumeCapacity(
+        try undo.gpa.dupe(u8, entry.key_ptr.*),
+        entry.value_ptr.*,
+    );
+}
+
 fn remove_written(undo: *Undo, rel_path: []const u8) void {
     if (undo.written.fetchRemove(rel_path)) |entry| undo.gpa.free(entry.key);
 }
@@ -204,10 +225,13 @@ fn checkpoint(context: *anyopaque) void {
     defer undo.mutex.unlock(undo.io);
     undo.checkpoint_tree = null;
     undo.clear_written();
+    undo.clear_left();
     var scratch: std.heap.ArenaAllocator = .init(undo.gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const tree = undo.take(arena) orelse return;
+    var left: Store.LeftOut = .empty;
+    const tree = undo.take(arena, &left) orelse return;
+    undo.keep_left(&left) catch |err| return undo.note_failure(err);
     const group = undo.next_group_ns(0);
     undo.store.?.pin(arena, group, .cp, tree) catch |err| return undo.note_failure(err);
     undo.last_group_ns = group;
@@ -217,6 +241,7 @@ fn checkpoint(context: *anyopaque) void {
 /// A rewind with files: each path that changed since the checkpoint goes back to its
 /// state then. Unless `force`, a changed path whose current hash differs from the last hash
 /// ymir recorded (or that ymir never wrote since the checkpoint) is refused and left intact.
+/// A file that the checkpoint left out by size is never removed or written, also with `force`.
 /// Returns the line for the rewind's note, in `arena`.
 fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []const u8 {
     const undo = from(context);
@@ -225,18 +250,8 @@ fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []co
     defer undo.mutex.unlock(undo.io);
     const base = undo.checkpoint_tree orelse return CHECKPOINT_NONE;
     const store = &undo.store.?;
-    if (force) {
-        const result = store.restore(arena, base, null, true) catch |err| switch (err) {
-            error.OutOfMemory => return "Files not restored: out of memory",
-            else => return arena.print(
-                "Files not restored: {s}",
-                .{store.why()},
-            ) catch "Files not restored",
-        };
-        undo.clear_written();
-        return report(arena, result.restored, &.{}) catch "Files restored.";
-    }
-    const now = store.take(arena) catch |err| switch (err) {
+    var left: Store.LeftOut = .empty;
+    const now = store.take_noting(arena, &left) catch |err| switch (err) {
         error.OutOfMemory => return "Files not restored: out of memory",
         else => return arena.print(
             "Files not restored: {s}",
@@ -250,22 +265,22 @@ fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []co
             .{store.why()},
         ) catch "Files not restored",
     };
-    if (changes.len == 0) return "Files: nothing to restore.";
+    const unsaved = undo.unsaved_of(arena, changes, &left) catch
+        return "Files not restored: out of memory";
     var safe_backs: std.ArrayList(Store.Back) = .empty;
     var refused: std.ArrayList([]const u8) = .empty;
     for (changes) |change| {
-        const safe = switch (change.status) {
-            .deleted => false,
-            .added, .modified => blk: {
-                const expected = undo.written.get(change.path) orelse break :blk false;
-                const current = (hash_disk_file(
-                    undo.io,
-                    arena,
-                    store.root,
-                    change.path,
-                ) catch return "Files not restored: out of memory") orelse break :blk false;
-                break :blk std.mem.eql(u8, &expected, &current);
-            },
+        // The checkpoint's tree does not have it, but it was there: not a file made since.
+        if (undo.checkpoint_left.contains(change.path)) continue;
+        const safe = force or blk: {
+            const expected = undo.written.get(change.path) orelse break :blk false;
+            const current = (hash_disk_file(
+                undo.io,
+                arena,
+                store.root,
+                change.path,
+            ) catch return "Files not restored: out of memory") orelse break :blk false;
+            break :blk std.mem.eql(u8, &expected, &current);
         };
         if (safe) {
             safe_backs.append(arena, .{
@@ -290,10 +305,40 @@ fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []co
         restored = result.restored;
         for (restored) |path| undo.remove_written(path);
     }
-    return report(arena, restored, refused.items) catch if (refused.items.len > 0)
+    if (force) undo.clear_written();
+    return report(arena, restored, refused.items, unsaved) catch if (refused.items.len > 0)
         "Files not restored (changed outside ymir); rewind with force=true overrides."
     else
         "Files restored.";
+}
+
+/// The paths that a rewind cannot put back, sorted: a file that the checkpoint or the take now
+/// left out by size, and that is not the same file as at the checkpoint. A path of `changes` that
+/// the checkpoint's tree has is not one of them.
+fn unsaved_of(
+    undo: *const Undo,
+    arena: std.mem.Allocator,
+    changes: []const Store.Change,
+    left: *const Store.LeftOut,
+) error{OutOfMemory}![]const []const u8 {
+    var unsaved: std.ArrayList([]const u8) = .empty;
+    var before = undo.checkpoint_left.iterator();
+    while (before.next()) |entry| {
+        const full = try std.fs.path.join(arena, &.{ undo.store.?.root, entry.key_ptr.* });
+        const stat = std.Io.Dir.cwd().statFile(undo.io, full, .{ .follow_symlinks = false }) catch
+            null;
+        const same = if (stat) |s| std.meta.eql(entry.value_ptr.*, Store.Stamp.of(s)) else false;
+        if (!same) try unsaved.append(arena, try arena.dupe(u8, entry.key_ptr.*));
+    }
+    var saved: std.hash_map.String(void) = .empty;
+    for (changes) |change| try saved.put(arena, change.path, {});
+    var after = left.keyIterator();
+    while (after.next()) |path| {
+        if (undo.checkpoint_left.contains(path.*) or saved.contains(path.*)) continue;
+        try unsaved.append(arena, path.*);
+    }
+    std.mem.sort([]const u8, unsaved.items, {}, path_less);
+    return unsaved.items;
 }
 
 /// After the turn's end went out: the store's prune, once per agent, when due. A stop (the
@@ -314,12 +359,13 @@ fn idle(context: *anyopaque, stop: *const std.atomic.Value(bool)) void {
     );
 }
 
-/// The work tree's state now; null: the snapshot failed (noted).
-fn take(undo: *Undo, scratch: std.mem.Allocator) ?TreeId {
+/// The work tree's state now, and the files it leaves out by size in `left`; null: the snapshot
+/// failed (noted).
+fn take(undo: *Undo, scratch: std.mem.Allocator, left: *Store.LeftOut) ?TreeId {
     const store = &undo.store.?;
     // The prune is decided at the agent's first snapshot, before it makes the store.
     const absent = undo.taken == 0 and store.presence(scratch) == .absent;
-    const tree = store.take(scratch) catch |err| {
+    const tree = store.take_noting(scratch, left) catch |err| {
         undo.note_failure(err);
         return null;
     };
@@ -415,8 +461,28 @@ fn path_less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// The report of a restore.
+/// The report of a restore. `unsaved`: the files whose state at the checkpoint is in no snapshot.
 fn report(
+    arena: std.mem.Allocator,
+    restored: []const []const u8,
+    refused: []const []const u8,
+    unsaved: []const []const u8,
+) error{OutOfMemory}![]const u8 {
+    const done = try report_restored(arena, restored, refused);
+    if (unsaved.len == 0) return done;
+    return arena.print(
+        "{s}{s} Not in the snapshot (text over {d} MiB or binary over {d} KiB), left as is: {s}.",
+        .{
+            done,
+            if (std.mem.endsWith(u8, done, ".")) "" else ".",
+            Store.TEXT_BYTES_MAX >> 20,
+            Store.BINARY_BYTES_MAX >> 10,
+            try std.mem.join(arena, ", ", unsaved),
+        },
+    );
+}
+
+fn report_restored(
     arena: std.mem.Allocator,
     restored: []const []const u8,
     refused: []const []const u8,
@@ -722,7 +788,8 @@ test "file undo: a failed first probe leaves maintenance due" {
     defer undo.deinit();
     var empty: std.heap.FixedBufferAllocator = .init(&.{});
     try testing.expectEqual(.unknown, undo.store.?.presence(empty.allocator()));
-    try testing.expectEqual(null, undo.take(empty.allocator()));
+    var left: Store.LeftOut = .empty;
+    try testing.expectEqual(null, undo.take(empty.allocator(), &left));
     try testing.expect(!undo.pruned);
     try testing.expectEqual(@as(u32, 0), undo.taken);
 }
@@ -891,6 +958,60 @@ test "file undo: a rewrite of a huge file goes back at a rewind" {
         rewind_now(&undo, f.arena(), false),
     );
     try testing.expectEqualStrings("one\ntwo\n", try f.get("big.log"));
+}
+
+test "file undo: a rewind never removes a file that the checkpoint left out by size" {
+    const text = try testing.allocator.alloc(u8, Store.TEXT_BYTES_MAX + 64);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    const unsaved = " Not in the snapshot (text over 2 MiB or binary over 256 KiB), left as is: ";
+    for ([_]bool{ false, true }) |force| {
+        var f: UndoFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.put("a.txt", "1\n");
+        try f.put("same.log", text);
+        try f.put("shrunk.log", text);
+        try f.put("still.log", text);
+        try f.put("gone.log", text);
+        try f.put("grown.log", "small\n");
+        var undo = try f.undo(f.agent());
+        defer undo.deinit();
+        checkpoint_now(&undo);
+        try testing.expectEqualStrings(
+            "Files: nothing to restore.",
+            rewind_now(&undo, f.arena(), force),
+        );
+        const observer = undo.write_observer();
+        const writes = [_]struct { path: []const u8, data: []const u8 }{
+            .{ .path = "a.txt", .data = "2\n" },
+            .{ .path = "shrunk.log", .data = "short\n" },
+            .{ .path = "still.log", .data = text[1..] },
+            .{ .path = "grown.log", .data = text },
+            .{ .path = "made.log", .data = text },
+        };
+        for (writes) |write| {
+            try f.put(write.path, write.data);
+            const full = try std.fs.path.join(f.arena(), &.{ f.root, write.path });
+            observer.record_file_fn.?(observer.context, full);
+        }
+        try f.tmp.dir.deleteFile(testing.io, "gone.log");
+        try testing.expectEqualStrings(
+            try f.arena().print(
+                "Files restored (2): a.txt, grown.log.{s}" ++
+                    "gone.log, made.log, shrunk.log, still.log.",
+                .{unsaved},
+            ),
+            rewind_now(&undo, f.arena(), force),
+        );
+        try testing.expectEqualStrings("1\n", try f.get("a.txt"));
+        try testing.expectEqualStrings("small\n", try f.get("grown.log"));
+        try testing.expectEqualStrings("short\n", try f.get("shrunk.log"));
+        for ([_][]const u8{ "same.log", "still.log", "made.log" }) |path| {
+            try testing.expect(f.exists(path));
+        }
+        try testing.expect(!f.exists("gone.log"));
+    }
 }
 
 test "file undo: force=false restores ymir edits while refusing outside edits and post-ymir edits" {
