@@ -1812,6 +1812,11 @@ fn shell_command(prompt: []const u8) ?ShellCommand {
     return .{ .command = command, .exclude = exclude };
 }
 
+/// The mode of a prompt that Enter sends: it starts a turn, or waits for the end of the
+/// running one.
+fn enter_mode(app: *const App) wire.TurnMode {
+    return if (app.busy) .queue else .steer;
+}
 /// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
 fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!InputOutcome {
     var prompt = try app.pastes.expand(arena, app.editor.text());
@@ -2960,7 +2965,7 @@ pub fn input(
                     if (key.mods.alt) {
                         if (app.busy) {
                             if (argument == .required) return .stay;
-                            return app.submit(client, arena, .queue);
+                            return app.submit(client, arena, .steer);
                         }
                         app.insert("\n", .typed);
                         try app.command_popup.sync_editor(app.editor.text());
@@ -2970,7 +2975,7 @@ pub fn input(
                     // for it in the editor.
                     if (source == .file or source == .symbol or source == .workflow) return .stay;
                     if (argument == .required) return .stay;
-                    return app.submit(client, arena, .steer);
+                    return app.submit(client, arena, app.enter_mode());
                 }
             },
             else => {},
@@ -3059,13 +3064,13 @@ pub fn input(
             app.attachments.remove_last(app.gpa);
         } else app.edit_prompt(action);
     } else switch (key.code) {
-        // Enter steers the running turn; Alt+Enter queues a follow-up for after it.
+        // Alt+Enter steers the running turn; with no turn it makes a new line.
         // Keys that follow in the same read are a paste: its line breaks do not send.
         .enter => if (key.mods.alt and app.busy) {
-            return app.submit(client, arena, .queue);
+            return app.submit(client, arena, .steer);
         } else if (key.mods.shift or key.mods.alt or batch == .more_keys) {
             app.insert("\n", .typed);
-        } else return app.submit(client, arena, .steer),
+        } else return app.submit(client, arena, app.enter_mode()),
         .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),
         .up => if (key.mods.alt) {
             try app.dequeue(client, arena);
@@ -3866,7 +3871,7 @@ fn handle_mouse(
                     if (source == .file or source == .symbol or argument == .required) {
                         return .stay;
                     }
-                    return app.submit(client, arena, .steer);
+                    return app.submit(client, arena, app.enter_mode());
                 }
             }
         },

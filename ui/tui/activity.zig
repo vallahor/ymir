@@ -20,7 +20,7 @@ pub const FRAMES = [_][]const u8{
     "⠇",
     "⠏",
 };
-/// The longest label: the frame, a retry with its two numbers, the time and the key.
+/// The longest label: the frame, a retry with its two numbers and the time.
 pub const LABEL_BYTES_MAX = 112;
 
 /// The ticks since the turn started: the loop draws again when this changes.
@@ -36,7 +36,7 @@ pub fn wait_ms(started_ms: i64, now_ms: i64) u32 {
     return wait;
 }
 
-/// The label of the busy rule: `⠋ Working 12s · Esc to interrupt`, with
+/// The label of the busy rule: `⠋ Working 12s`, with
 /// `Retrying (attempt 2 of 10)` in place of `Working` during a provider retry.
 pub fn label(
     buffer: *[LABEL_BYTES_MAX]u8,
@@ -57,7 +57,6 @@ pub fn label(
     } else {
         writer.print("{d}m {d}s", .{ @divFloor(seconds, 60), seconds % 60 }) catch unreachable;
     }
-    writer.writeAll(" · Esc to interrupt") catch unreachable;
     return writer.buffered();
 }
 
@@ -66,16 +65,16 @@ const testing = std.testing;
 test "tui spinner: frames, elapsed time, and the next tick from an injected clock" {
     var buffer: [LABEL_BYTES_MAX]u8 = undefined;
     const start: i64 = 5_000;
-    const first = "⠋ Working 0s · Esc to interrupt";
+    const first = "⠋ Working 0s";
     try testing.expectEqualStrings(first, label(&buffer, start, start, null));
-    const second = "⠙ Working 0s · Esc to interrupt";
+    const second = "⠙ Working 0s";
     try testing.expectEqualStrings(second, label(&buffer, start, start + 150, null));
     try testing.expectEqualStrings(
-        "⠋ Retrying (attempt 2 of 10) 1s · Esc to interrupt",
+        "⠋ Retrying (attempt 2 of 10) 1s",
         label(&buffer, start, start + 1_000, .{ .attempt = 2, .max = 10, .delay_ms = 500 }),
     );
     try testing.expectEqualStrings(
-        "⠏ Working 2m 5s · Esc to interrupt",
+        "⠏ Working 2m 5s",
         label(&buffer, start, start + 125_900, null),
     );
     // A clock that went back shows the first frame.
