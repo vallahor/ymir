@@ -1230,32 +1230,20 @@ pub const Store = struct {
         ));
     }
 
-    /// Says what the steps that run in Lua cannot learn from `test_block`: an error when no file
-    /// of the rows can have a test inside it, and a footer note when some cannot.
+    /// Says in a footer note what the steps that run in Lua cannot learn from `test_block`:
+    /// it is false in each row of a file with no test form, and nil where no tree gave the row.
     fn check_test_scope(
         ev: *Eval,
         cbs: Callbacks,
         target: *const CompiledTarget,
         result: TableId,
     ) LuaFailure!void {
-        if (!cbs.names_test_block) return;
-        var use: TestScope.Use = .none;
-        for (target.post_steps) |step| {
-            const filters = switch (step.method) {
-                .where, .filter, .reject => true,
-                else => false,
-            };
-            use = use.max(args_test_use(ev, step.args, filters));
-        }
-        if (target.sink) |sink| {
-            const filters = switch (sink.method) {
-                .count, .first, .any, .none => true,
-                else => false,
-            };
-            use = use.max(args_test_use(ev, sink.args, filters));
-        }
+        const names = cbs.names_test_block;
+        var reads = false;
+        for (target.post_steps) |step| reads = reads or args_read_test(ev, step.args, names);
+        if (target.sink) |sink| reads = reads or args_read_test(ev, sink.args, names);
         const rows = value.raw_get_str(&ev.o, result, "rows");
-        if (use == .none or rows.kind != .table) return;
+        if (!reads or rows.kind != .table) return;
         var scope: TestScope = .{};
         var not_known: u32 = 0;
         const count = value.raw_len(&ev.o, rows.u.t);
@@ -1268,8 +1256,6 @@ pub const Store = struct {
             scope.add(value.as_str(&ev.o, path));
             if (row_block(ev, row.u.t).kind == .nil) not_known += 1;
         }
-        if (use == .filters and scope.is_path_only())
-            return eval.throw(ev, try scope.refusal(ev.arena));
         const note = cbs.note orelse return;
         if (try scope.note(ev.arena)) |text| try note(ev, text);
         if (not_known > 0) try note(ev, try ev.arena.print(
@@ -1931,39 +1917,31 @@ fn lua_lazy_chain(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     return lib.ret1(ev, value.table_value(child_tbl));
 }
 
-/// The nesting of a filter table that `args_test_use` reads.
+/// The nesting of a filter table that `args_read_test` reads.
 const USE_DEPTH_MAX: u32 = 8;
 
-/// What the arguments of one chain step do with `test_block`. A function counts as a reader.
-fn args_test_use(ev: *const Eval, args: []const Value, filters: bool) TestScope.Use {
-    var use: TestScope.Use = .none;
-    for (args) |arg| use = use.max(value_test_use(ev, arg, filters, 0));
-    return use;
+/// Whether the arguments of one chain step read `test_block`. `names`: the script has the word, so
+/// a function counts as a reader.
+fn args_read_test(ev: *const Eval, args: []const Value, names: bool) bool {
+    for (args) |arg| if (value_reads_test(ev, arg, names, 0)) return true;
+    return false;
 }
 
-fn value_test_use(ev: *const Eval, arg: Value, filters: bool, depth: u32) TestScope.Use {
+fn value_reads_test(ev: *const Eval, arg: Value, names: bool, depth: u32) bool {
     switch (arg.kind) {
-        .function => return .reads,
-        .string => {
-            const text = value.as_str(&ev.o, arg);
-            return if (std.mem.find(u8, text, TestScope.COLUMN) != null) .reads else .none;
-        },
+        .function => return names,
+        .string => return std.mem.find(u8, value.as_str(&ev.o, arg), TestScope.COLUMN) != null,
         .table => {},
-        else => return .none,
+        else => return false,
     }
-    if (depth == USE_DEPTH_MAX) return .none;
-    var use: TestScope.Use = .none;
+    if (depth == USE_DEPTH_MAX) return false;
     var entries: json.Entries = .{};
     while (entries.next(&ev.o, arg.u.t)) |entry| {
         const key = if (entry.k.kind == .string) value.as_str(&ev.o, entry.k) else "";
-        if (std.mem.eql(u8, key, TestScope.COLUMN)) {
-            use = use.max(if (filters) .filters else .reads);
-            continue;
-        }
-        const is_branch = std.mem.eql(u8, key, "any") or std.mem.eql(u8, key, "or");
-        use = use.max(value_test_use(ev, entry.v, filters and !is_branch, depth + 1));
+        if (std.mem.eql(u8, key, TestScope.COLUMN)) return true;
+        if (value_reads_test(ev, entry.v, names, depth + 1)) return true;
     }
-    return use;
+    return false;
 }
 
 /// True for a function among the arguments of a chain step, also as a column of a table argument.

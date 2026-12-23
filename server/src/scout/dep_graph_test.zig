@@ -318,6 +318,35 @@ test "dep_graph: a path list reads each root once and nothing else" {
     }
 }
 
+test "dep_graph: a test_block filter on files with no test form drops no row and gives no error" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "m.go", "package m\n\nfunc TestMark() {\n\tmark()\n}\n");
+    try write_file(io, tmp.dir, "m.kt", "fun run() {\n    mark()\n}\n");
+    const Case = struct { []const u8, []const u8, usize };
+    for ([_]Case{
+        .{ "*.go", "false", 1 },
+        .{ "*.go", "true", 0 },
+        .{ "*.kt", "false", 1 },
+        .{ "*.kt", "true", 0 },
+    }) |case| {
+        const text = try arena.print(
+            \\{{"from":"callers","callee":"mark","glob":"{s}","where":{{"test_block":{s}}}}}
+        , .{ case[0], case[1] });
+        errdefer std.debug.print("request: {s}\n", .{text});
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+        const res = try dep_graph.execute_json(io, arena, tmp.dir, null, request, .{});
+        errdefer std.debug.print("{s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(case[2], res.total);
+        try testing.expect(std.mem.find(u8, res.text, "test_block is false for") != null);
+    }
+}
+
 test "dep_graph: callers and imports on grammar-less language report enclosing and fallback" {
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -362,7 +391,9 @@ test "dep_graph: callers and imports on grammar-less language report enclosing a
     try testing.expectEqual(@as(usize, 1), callers_res.total);
     try testing.expectEqualStrings("callerFn", callers_res.rows[0].get("enclosing").?.string);
     try testing.expect(std.mem.find(u8, callers_res.text, "fallback: 1 file used") != null);
-    try testing.expect(std.mem.find(u8, callers_res.text, "test_block is not known") != null);
+    const block_note = "test_block is false for their rows";
+    try testing.expect(std.mem.find(u8, callers_res.text, block_note) != null);
+    try testing.expectEqual(false, callers_res.rows[0].get("test_block").?.boolean);
 
     const imp_res = try dep_graph.execute(io, arena, tmp.dir, .{
         .table = .imports,
