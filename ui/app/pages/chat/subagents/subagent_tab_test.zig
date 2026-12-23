@@ -2748,6 +2748,70 @@ test "own send: a jump wins over a new prompt that makes the scroll bar appear" 
     try T.expectEqualStrings(first, try f.top());
 }
 
+/// Session "one" with a failed script call as item 88 of `count`.
+fn show_script_chat(f: *ReturnFrame, count: u32) !void {
+    const arena = f.arena.allocator();
+    const items = try make_chat_items(arena, 0, count);
+    items[88].kind = .tool_call;
+    items[88].status = .failed;
+    items[88].data = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"tool\":\"codemode\",\"args\":{\"code\":\"local a = 1\"},\"error\":\"one\"}",
+        .{},
+    );
+    return f.show("one", items, null);
+}
+
+fn script_title(f: *ReturnFrame) !titan.event.Point {
+    const drawn = try titan.renderer.run_frame(f.ctx, &f.t, &f.app);
+    for (drawn.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), "Script")) return cmd.box.center();
+    }
+    return error.ScriptNotShown;
+}
+
+test "own send: a click on a script card and its Copy keep who holds the view" {
+    for (std.enums.values(enum { no_cursor, pointed, keyed })) |start| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        try show_script_chat(&f, 90);
+        _ = try f.t.settle(f.ctx, &f.app);
+        switch (start) {
+            .no_cursor => {},
+            .pointed => try f.t.click(.{ .x = 600, .y = 200 }),
+            .keyed => {
+                f.app.focus = .timeline;
+                try f.t.press_key(.up, .{});
+            },
+        }
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click(try script_title(&f));
+        _ = try f.t.settle(f.ctx, &f.app);
+        const view = &f.app.view;
+        try T.expect(view.open.isSet(88));
+        const cursor: ?u32 = if (start == .no_cursor) null else 88;
+        try T.expectEqual(cursor, view.cursor);
+        try T.expectEqual(start == .pointed, view.cursor_pointed);
+        try f.t.move_to(f.ctx, "script_section");
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click(try Testing.center_of(f.ctx, "code_copy"));
+        _ = try f.t.settle(f.ctx, &f.app);
+        try T.expectEqualStrings("local a = 1", f.t.clipboard_text());
+        try T.expectEqual(cursor, view.cursor);
+        try T.expectEqual(start == .pointed, view.cursor_pointed);
+        // The open card is taller: a key cursor keeps the row, and the end leaves the view.
+        try T.expectEqual(start != .keyed, view.at_tail);
+        const kept = try f.top();
+        try show_script_chat(&f, 91);
+        _ = try f.t.settle(f.ctx, &f.app);
+        const newest = std.mem.find(u8, f.t.recorded(), "Main message 90") != null;
+        try T.expectEqual(start != .keyed, newest);
+        if (start == .keyed) try T.expectEqualStrings(kept, try f.top());
+    }
+}
+
 test "session return: a switch from a running session to an idle one is not a finished run" {
     var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
     defer f.deinit();
