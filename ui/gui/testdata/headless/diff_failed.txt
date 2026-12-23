@@ -7,10 +7,10 @@ diff-fail "request timed out"
 click "@button:Refresh diff"
 wait "Refresh failed: request timed out" 5000
 expect "new comment remains readable"
-shot build/headless-shots/diff_failed-s1.png
-density 2
 shot build/headless-shots/diff_failed-s2.png
 density 1
+shot build/headless-shots/diff_failed-s1.png
+density 2
 click "=Retry"
 wait-gone "Refresh failed"
 expect "new comment remains readable"

@@ -2099,7 +2099,8 @@ test "session return: a kept row that is gone gives the next row in time" {
     try T.expect(row > 5 and row < 50);
     try f.show_main("two", 500, 20);
     _ = try f.t.settle(f.ctx, &f.app);
-    const left = try std.mem.concat(alloc, client.wire.Item, &.{ items[0..row], items[row + 1 ..] });
+    const parts = [_][]const client.wire.Item{ items[0..row], items[row + 1 ..] };
+    const left = try std.mem.concat(alloc, client.wire.Item, &parts);
     try f.show("one", left, null);
     _ = try f.t.settle(f.ctx, &f.app);
     const shown = f.app.view.line_at(f.app.view.last_first).row;
