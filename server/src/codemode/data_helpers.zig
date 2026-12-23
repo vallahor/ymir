@@ -30,6 +30,8 @@ const os_date = @import("../lua/support/os_date.zig");
 const regex = @import("../regex/regex.zig");
 const pipe = @import("data_helpers_pipe.zig");
 const def_kind = @import("../scout/def_kind.zig");
+const TestScope = @import("../scout/test_scope.zig");
+const lazy_collection = @import("lazy_collection.zig");
 const Eval = eval.Eval;
 const Value = value.Value;
 const FuncId = value.FuncId;
@@ -4046,6 +4048,11 @@ fn extend_one_row(ev: *Eval, item: Value, spec_v: Value, idx: i64) Error!Value {
             else
                 se.v;
             try value.raw_set(&ev.o, ev.arena, copy, se.k, val);
+            if (val.kind == .nil and se.k.kind == .string and
+                TestScope.RemovedColumn.of(value.as_str(&ev.o, se.k)) != null)
+            {
+                try lazy_collection.accept_defined_column(ev, copy);
+            }
         }
     }
     return value.table_value(copy);

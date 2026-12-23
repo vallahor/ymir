@@ -8251,6 +8251,263 @@ test "codemode: grep rejects removed legacy fields and supports collection-first
     try testing.expect(!r_take.is_error);
     try testing.expectEqualStrings("1", r_take.text);
 }
+
+/// One small tree for the glob contract. Each source file defines, calls and imports `mark`.
+const GLOB_TREE = [_][]const u8{
+    "top.zig",            "top_test.zig",     "tests/root.zig", "src/main.zig",
+    "src/main_test.zig",  "src/two.ts",       "src/a/one.ts",   "src/a/tests/t.ts",
+    "src/tests/deep.zig", "lib/x.ts",         "target/t.zig",   "src/build/b.ts",
+    "node_modules/n.ts",  ".hidden/h.zig",    "src/.dot/d.ts",  "src/.d.ts",
+    "ignored/i.zig",      "src/ignored/i.ts", "lib/ignored.ts", "src/a/skip.ts",
+    ".shown/s.ts",        "zig-out/z.zig",    "vendor/v.zig",
+};
+
+/// The files of GLOB_TREE that a walk from the root gives with no glob.
+const GLOB_ALL = ".shown/s.ts lib/x.ts src/a/one.ts src/a/tests/t.ts src/build/b.ts " ++
+    "src/main.zig src/main_test.zig src/tests/deep.zig src/two.ts target/t.zig " ++
+    "tests/root.zig top.zig top_test.zig zig-out/z.zig";
+
+/// `path` (as Lua), `glob`, and the files that each tool must give.
+const GLOB_CASES = [_]struct { []const u8, []const u8, []const u8 }{
+    .{
+        "\".\"", "*.zig",
+        "src/main.zig src/main_test.zig src/tests/deep.zig target/t.zig tests/root.zig " ++
+            "top.zig top_test.zig zig-out/z.zig",
+    },
+    .{
+        "\".\"", "!*_test.zig",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/a/tests/t.ts src/build/b.ts src/main.zig " ++
+            "src/tests/deep.zig src/two.ts target/t.zig tests/root.zig top.zig zig-out/z.zig",
+    },
+    .{
+        "\".\"", "!**/tests/**",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/build/b.ts src/main.zig src/main_test.zig " ++
+            "src/two.ts target/t.zig top.zig top_test.zig zig-out/z.zig",
+    },
+    .{ "\".\"", "tests/**", "tests/root.zig" },
+    .{ "\".\"", "tests/", "tests/root.zig" },
+    .{
+        "\".\"",                                                   "src/**/*.ts",
+        "src/a/one.ts src/a/tests/t.ts src/build/b.ts src/two.ts",
+    },
+    .{ "\".\"", "src/*.ts", "src/two.ts" },
+    .{ "\".\"", "./src/*.ts", "src/two.ts" },
+    .{ "\".\"", "/src/*.ts", "src/two.ts" },
+    .{ "\".\"", "/top.zig", "top.zig" },
+    .{
+        "\".\"", "*.zig,*.ts,!*_test.zig,!**/tests/**",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/build/b.ts src/main.zig src/two.ts " ++
+            "target/t.zig top.zig zig-out/z.zig",
+    },
+    .{
+        "\".\"",                                                       "!*.zig,!**/tests/**",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/build/b.ts src/two.ts",
+    },
+    .{ "\".\"", "*.{zig,ts}", GLOB_ALL },
+    .{ "\".\"", "{src,lib}/*.ts", "lib/x.ts src/two.ts" },
+    .{ "\".\"", "**/target/**", "target/t.zig" },
+    // Hidden, ignored and dependency folders: a glob does not open them, `path` does.
+    .{ "\".\"", ".hidden/*", "" },
+    .{ "\".\"", ".shown/**", ".shown/s.ts" },
+    .{ "\".\"", "ignored/**", "" },
+    .{ "\".\"", "lib/*", "lib/x.ts" },
+    .{ "\".\"", "src/a/*", "src/a/one.ts" },
+    .{ "\".\"", "node_modules/**", "" },
+    .{ "\"vendor\"", "*.zig", "vendor/v.zig" },
+    .{ "\"src\"", "*.zig", "src/main.zig src/main_test.zig src/tests/deep.zig" },
+    .{
+        "\"src\"",                                                               "!**/tests/**",
+        "src/a/one.ts src/build/b.ts src/main.zig src/main_test.zig src/two.ts",
+    },
+    .{ "\"src\"", "tests/**", "src/tests/deep.zig" },
+    .{ "\"src/\"", "a/**", "src/a/one.ts src/a/tests/t.ts" },
+    .{ "\"./src\"", "a/*.ts", "src/a/one.ts" },
+    .{ "\"src/a\"", "skip.ts", "" },
+    .{
+        "{\"src\",\"lib\"}",
+        "*.ts,!**/tests/**",
+        "lib/x.ts src/a/one.ts src/build/b.ts src/two.ts",
+    },
+};
+
+/// A session with the file tools and the repository queries on one folder.
+const GlobTree = struct {
+    tmp: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: SystemClock,
+    harness: FileHarness,
+    mcp_set: McpSet,
+    session: SessionCatalog,
+    coordination: Coordination,
+    disk: tree_module.DiskTree,
+    trees: TreeFinder,
+    store: ScoutStore,
+    scout: Scout,
+    stop: std.atomic.Value(bool),
+
+    const Coordination = @import("../runner/coordination.zig");
+    const tree_module = @import("../scout/tree.zig");
+    const TreeFinder = @import("../syntax/tree_finder.zig");
+    const ScoutStore = @import("../scout/store.zig");
+    const Scout = @import("../scout/tool.zig").Scout;
+
+    fn init(tree: *GlobTree) !void {
+        const io = testing.io;
+        tree.tmp = testing.tmpDir(.{});
+        errdefer tree.tmp.cleanup();
+        tree.memory = .init(testing.allocator);
+        errdefer tree.memory.deinit();
+        const arena = tree.memory.allocator();
+        const root = try tree.tmp.dir.realPathFileAlloc(io, ".", arena);
+        tree.clock = .init(io);
+        tree.stop = .init(false);
+        const session_folder = ".ymir/local/sessions/s_glob";
+        try tree.tmp.dir.createDirPath(io, session_folder);
+        try tree.coordination.open(testing.allocator, io, tree.clock.clock(), .{
+            .project_db = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0),
+            .planner_db = try arena.printSentinel("{s}/.ymir/local/planner.db", .{root}, 0),
+            .caller = .{ .id = "sup:s_glob", .session = "s_glob", .cwd = root, .role = .main },
+            .root = root,
+            .session_db = try arena.print("{s}/{s}/session.db", .{ root, session_folder }),
+        });
+        errdefer tree.coordination.deinit();
+        tree.disk = .{ .io = io, .root = tree.tmp.dir };
+        tree.trees = .{ .io = io };
+        errdefer tree.trees.deinit();
+        tree.store = .init(testing.allocator, "gl".*);
+        tree.store.root = root;
+        errdefer tree.store.deinit();
+        var scout_tree = tree.disk.tree();
+        scout_tree.checkout = root;
+        tree.scout = .{
+            .io = io,
+            .tree = scout_tree,
+            .finder = tree.trees.finder(),
+            .store = &tree.store,
+            .session = "s_glob",
+        };
+        tree.coordination.scout = &tree.scout;
+        try file_catalog(
+            &tree.harness,
+            &tree.session,
+            &tree.mcp_set,
+            arena,
+            root,
+            &tree.clock,
+            null,
+        );
+        const queries = &tree.coordination.query_state;
+        tree.session.codemode.coordination = tree.coordination.helpers();
+        tree.session.codemode.virtual_handles = &queries.virtual_handles;
+    }
+
+    fn deinit(tree: *GlobTree) void {
+        tree.session.deinit();
+        tree.harness.deinit();
+        tree.coordination.deinit();
+        tree.store.deinit();
+        tree.trees.deinit();
+        tree.memory.deinit();
+        tree.tmp.cleanup();
+    }
+
+    fn run(tree: *GlobTree, code: []const u8) !agent_tools.Result {
+        return run_session_cm(
+            tree.memory.allocator(),
+            tree.session.tools(),
+            &tree.stop,
+            code,
+        );
+    }
+};
+
+test "codemode glob: files, grep, symbols, edit and read select the same files" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const dir = tree.tmp.dir;
+    try dir.createDirPath(io, ".git");
+    try dir.writeFile(io, .{
+        .sub_path = ".gitignore",
+        .data = "ignored/\nlib/ignored.ts\n!.shown/\n",
+    });
+    try dir.createDirPath(io, "src");
+    try dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "/a/skip.ts\n" });
+    for (GLOB_TREE) |path| {
+        if (std.fs.path.dirname(path)) |folder| try dir.createDirPath(io, folder);
+        const is_zig = std.mem.endsWith(u8, path, ".zig");
+        try dir.writeFile(io, .{ .sub_path = path, .data = if (is_zig)
+            "const m = @import(\"m.zig\");\nfn mark() void {\n    mark();\n}\n"
+        else
+            "import { m } from \"./m\";\nfunction mark() {\n  mark();\n}\n" });
+    }
+    var failed: u32 = 0;
+    for (GLOB_CASES) |case| {
+        const path, const glob, const want = case;
+        const code = try tree.memory.allocator().print(
+            \\local p, g, want = {s}, "{s}", "{s}"
+            \\local sets = {{
+            \\  files = files{{path=p, glob=g}}:where{{kind="file"}}:all().rows,
+            \\  read = files{{path=p, glob=g}}:where{{kind="file"}}:read().items,
+            \\  grep = grep{{pattern="mark", path=p, glob=g}}:all().rows,
+            \\  edit = edit{{path=p, glob=g, find="mark", with="mork", dry=true}}.changed_paths,
+            \\  defs = symbols{{path=p, glob=g, name="mark"}}:all().rows,
+            \\  refs = symbols{{kind="refs", path=p, glob=g, name="mark"}}:all().rows,
+            \\  calls = symbols{{kind="calls", path=p, glob=g}}:all().rows,
+            \\  callers = symbols{{kind="callers", name="mark", path=p, glob=g}}:all().rows,
+            \\  imports = symbols{{kind="imports", path=p, glob=g}}:all().rows,
+            \\}}
+            \\local out = {{}}
+            \\for tool, rows in pairs(sets) do
+            \\  local seen, list = {{}}, {{}}
+            \\  for _, r in ipairs(rows) do
+            \\    local x = type(r) == "string" and r or r.path
+            \\    if not seen[x] then seen[x] = true; list[#list + 1] = x end
+            \\  end
+            \\  table.sort(list)
+            \\  local got = table.concat(list, " ")
+            \\  if got ~= want then out[#out + 1] = tool .. ": " .. got end
+            \\end
+            \\table.sort(out)
+            \\return #out == 0 and "same" or table.concat(out, "\n")
+        , .{ path, glob, want });
+        const got = try tree.run(code);
+        if (std.mem.startsWith(u8, got.text, "same")) continue;
+        std.debug.print("path={s} glob={s}\nwant: {s}\n{s}\n", .{ path, glob, want, got.text });
+        failed += 1;
+    }
+    try testing.expectEqual(0, failed);
+}
+
+test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark.zig",
+        .data = "const mark = 1;\ntest \"t\" {\n    _ = mark;\n}\n",
+    });
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark_test.go",
+        .data = "package m\n\nfunc TestMark(t *testing.T) { mark() }\n",
+    });
+    const both = try tree.run(
+        \\local g = grep{pattern="mark", path="."}
+        \\return g:where{test_block=true}:map(function(r) return r.path .. r.line end):join(",")
+    );
+    errdefer std.debug.print("both: {s}\n", .{both.text});
+    try testing.expect(!both.is_error);
+    try expect_has(both.text, "mark.zig3");
+    try expect_has(both.text, "test_block is false for each Go row");
+    const only_go = try tree.run(
+        \\return grep{pattern="mark", path=".", glob="*.go"}:where{test_block=false}:count()
+    );
+    errdefer std.debug.print("only_go: {s}\n", .{only_go.text});
+    try testing.expect(only_go.is_error);
+    try expect_has(only_go.text, "test_block: Go has no test form inside a source file");
+    try expect_has(only_go.text, "Next step: select by path, glob=\"*_test.go\"");
+}
 test "codemode: a grep that only smart case matched adds a note, an explicit case does not" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -15731,7 +15988,7 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
     coord.calls = 0;
     try r.go(
         \\return symbols{kind="calls", path="."}
-        \\  :where{in_test=false, resolved_callee={contains="titan"}}
+        \\  :where{test_block=false, resolved_callee={contains="titan"}}
         \\  :reject{path={contains="/testing/"}}
         \\  :reject{path={contains="/tests/"}}
         \\  :agg("resolved_callee", {calls="count"}, "-calls")
@@ -15812,7 +16069,7 @@ test "codemode lazy: count_if pushdown, schema_check !method, OptionalField, and
     // 1. count_if(!path:starts_with(...)) passes schema_check and pushes down to server agg.
     try r.go(
         \\local res = symbols{kind="calls", path="ui", glob="*.zig,!*_test.zig"}
-        \\  :where{in_test=false}
+        \\  :where{test_block=false}
         \\  :agg("resolved_callee", {
         \\    calls="count",
         \\    ext_calls="count_if(!path:starts_with('ui/ymui/titan/'))",
@@ -16736,7 +16993,7 @@ test "codemode: LHS semi_join/anti_join pushdown before agg/count and explicit t
     coord.return_more = true;
     try r.go(
         \\return {
-        \\  top = symbols{kind = "calls", path = "src"}:where{in_test = false}
+        \\  top = symbols{kind = "calls", path = "src"}:where{test_block = false}
         \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
         \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
         \\    :take(2)
@@ -16842,12 +17099,13 @@ test "codemode: lazy left_join RHS batches and deduplicates identical queries pl
     // - Both `:left_join` RHS `defs` plans join the shared batch and dedup to 1 unique query alongside the 2 LHS calls -> 1 batch call with 3 unique queries.
     try r.go(
         \\return {
-        \\  a = symbols{kind = "calls", path = "src"}:where{in_test = false}
+        \\  a = symbols{kind = "calls", path = "src"}:where{test_block = false}
         \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
         \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
         \\    :take(5)
         \\    :left_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}:agg("name", {def_path = "first(path)"}), "leaf", "name"),
-        \\  b = symbols{kind = "calls", path = "src"}:where{in_test = false, path = {not_prefix = "src/mod/"}}
+        \\  b = symbols{kind = "calls", path = "src"}
+        \\    :where{test_block = false, path = {not_prefix = "src/mod/"}}
         \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
         \\    :agg({"resolved_callee", "leaf"}, {calls = "count"}, "-calls")
         \\    :take(5)
@@ -17061,7 +17319,7 @@ test "codemode ORM: where_any and collect_distinct push down to repo_query" {
         \\  {target = {icontains = "ymui"}},
         \\  {resolved_path = {prefix = "ui/ymui/"}}
         \\}:agg("target", {n = "count", aliases = "collect_distinct(alias)"}, "-n"):take(10)
-        \\local top = symbols{kind = "calls", path = "ui"}:where{in_test = false}
+        \\local top = symbols{kind = "calls", path = "ui"}:where{test_block = false}
         \\  :agg("leaf", {calls = "count", spellings = "collect_distinct(resolved_callee)"}, "-calls"):take(10)
         \\return {
         \\  imp_n = #imp,
@@ -17897,8 +18155,9 @@ test "codemode collections: a callback reads the derived columns; a missing path
     const Coord = struct {
         const ROWS =
             \\{"rows":[{"path":"src/a_test.zig","ext":"zig","kind":"function",
-            \\"signature":"pub fn a() void"},
-            \\{"path":"src/b.zig","ext":"zig","kind":"function","signature":"fn b() void"}],
+            \\"signature":"pub fn a() void","_test_block":true},
+            \\{"path":"src/b.zig","ext":"zig","kind":"function","signature":"fn b() void",
+            \\"_test_block":false}],
             \\"count":2,"total":2,"more":false}
         ;
         fn call(
@@ -17941,9 +18200,9 @@ test "codemode collections: a callback reads the derived columns; a missing path
     o.coordination = .{ .context = &context, .call = Coord.call };
     try r.go(
         \\local xs = symbols{path="src"}
-        \\local pub = function(r) return r.pub end
-        \\local n = xs:where(pub):count()
-        \\local e = xs:extend{x=1}:where(pub):count()
+        \\local inside = function(r) return r.test_block end
+        \\local n = xs:where(inside):count()
+        \\local e = xs:extend{x=1}:where(inside):count()
         \\local d = xs:map(function(r) return r.dir .. "|" .. r.name end):join(",")
         \\local keys = 0
         \\for _ in pairs(xs.rows[1]) do keys = keys + 1 end
@@ -17956,6 +18215,22 @@ test "codemode collections: a callback reads the derived columns; a missing path
     // The derived columns are not keys of the row.
     try expect_has(r.result.text, "1 1 src|a_test.zig,src|b.zig 4 4 2");
     try testing.expect(std.mem.find(u8, r.result.text, "path not found") == null);
+    // A removed column is an error in a callback too: nil would drop every row in silence.
+    try r.go(
+        \\local column = "in" .. "_test"
+        \\return symbols{path="src"}:where(function(r) return r[column] end):count()
+    , o);
+    errdefer std.debug.print("removed: {s}\n", .{r.result.text});
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "in_test is not a column. Test files: glob=");
+    // A column that the script defines under a removed name can be nil on some rows.
+    try r.go(
+        \\local xs = symbols{path="src"}:extend{pub=function(r) return r.name:re_match("^b") end}
+        \\return xs:where(function(r) return r.pub end):count() .. "/" .. xs:count()
+    , o);
+    errdefer std.debug.print("defined: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "1/2");
 
     try r.go(
         \\return files{path="src/nope"}:where(function(r) return r.ext == "c" end):count()

@@ -2834,6 +2834,21 @@ test "repo_query: parallel scan output equals the serial scan for each parsed en
         std.mem.count(u8, some.details_json, "helper_"),
     );
 }
+test "repo_query: a scan that the parse time cuts says so with a test_block filter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    const cut = try run_repo_query_with_options(&fx.scout, arena,
+        \\{"from":"calls","path":"src","where":{"test_block":false},"group":"path"}
+    , true, .{ .parse_ms_max = 0 });
+    try std.testing.expect(!cut.failed);
+    const said = "partial=true, partial_reason=deadline";
+    try std.testing.expect(std.mem.find(u8, cut.text, said) != null);
+}
+
 test "repo_query: where one_of prefilters files so multi-name symbols/refs scan past parses_max" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3651,9 +3666,15 @@ test "repo_query: batch ScanCache reuses globbed/broader walks and AstCache serv
     // 1. Batched calls over overlapping roots (`ui/ymui` listed before `ui`) with glob + different where.path.
     const batch_req =
         \\{"queries":[
-        \\  {"id":"ymui","from":"calls","path":"ui/ymui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_contains":"/testing/"}},"group":"callee","agg":{"calls":"count"}},
-        \\  {"id":"all","from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_contains":"/testing/"}},"group":"callee","agg":{"calls":"count"},"order":"-calls"},
-        \\  {"id":"ext","from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_prefix":"ui/ymui/","not_contains":"/testing/"}},"group":"callee","agg":{"calls":"count"}}
+        \\  {"id":"ymui","from":"calls","path":"ui/ymui","glob":"*.zig,!*_test.zig",
+        \\"where":{"test_block":false,"path":{"not_contains":"/testing/"}},"group":"callee",
+        \\"agg":{"calls":"count"}},
+        \\  {"id":"all","from":"calls","path":"ui","glob":"*.zig,!*_test.zig",
+        \\"where":{"test_block":false,"path":{"not_contains":"/testing/"}},"group":"callee",
+        \\"agg":{"calls":"count"},"order":"-calls"},
+        \\  {"id":"ext","from":"calls","path":"ui","glob":"*.zig,!*_test.zig",
+        \\"where":{"test_block":false,"path":{"not_prefix":"ui/ymui/","not_contains":"/testing/"}},
+        \\"group":"callee","agg":{"calls":"count"}}
         \\]}
     ;
     const rb = try run_repo_query(&fx.scout, arena, batch_req, true);
@@ -3670,7 +3691,9 @@ test "repo_query: batch ScanCache reuses globbed/broader walks and AstCache serv
     const store = fx.scout.store.?;
     try std.testing.expect(store.ast_cache.count() >= 2);
     const filtered_req =
-        \\{"from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"in_test":false,"path":{"not_contains":"/testing/"},"leaf":{"one_of":["div","label"]}},"group":"leaf","agg":{"calls":"count"},"order":"-calls"}
+        \\{"from":"calls","path":"ui","glob":"*.zig,!*_test.zig","where":{"test_block":false,
+        \\"path":{"not_contains":"/testing/"},"leaf":{"one_of":["div","label"]}},"group":"leaf",
+        \\"agg":{"calls":"count"},"order":"-calls"}
     ;
     const rf = try run_repo_query(&fx.scout, arena, filtered_req, true);
     try std.testing.expect(!rf.failed);
@@ -3821,7 +3844,7 @@ test "repo_query: a warm batch reads files without rows only up to the byte boun
     }
 }
 
-test "repo_query: an exported TypeScript constant is pub" {
+test "repo_query: the text of a def selects an exported TypeScript constant" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3835,21 +3858,17 @@ test "repo_query: an exported TypeScript constant is pub" {
     const found = try run_repo_query(
         &fx.scout,
         arena,
-        "{\"from\":\"symbols\",\"path\":\"web\",\"select\":[\"name\",\"pub\"],\"order\":\"name\"}",
+        \\{"from":"symbols","path":"web","select":["name"],
+        \\"where":{"text":{"match":"^\\s*(pub|export)\\b"}}}
+    ,
         true,
     );
     errdefer std.debug.print("{s}\n", .{found.details_json});
     try std.testing.expect(!found.failed);
     const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, found.details_json, .{});
     const rows = parsed.object.get("rows").?.array.items;
-    try std.testing.expectEqual(2, rows.len);
-    for (rows, [_]struct { []const u8, bool }{
-        .{ "own", false },
-        .{ "run", true },
-    }) |row, expected| {
-        try std.testing.expectEqualStrings(expected[0], row.object.get("name").?.string);
-        try std.testing.expectEqual(expected[1], row.object.get("pub").?.bool);
-    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("run", rows[0].object.get("name").?.string);
 }
 
 test "repo_query: agg supports count_if (including negated methods and unquoted enum) and first" {
@@ -3865,7 +3884,10 @@ test "repo_query: agg supports count_if (including negated methods and unquoted 
     try TestFixture.write_file(fx.tmp.dir, "ui/gui/main.zig", "pub fn main() void { div(); }\n");
 
     const req =
-        \\{"from":"calls","path":"ui","glob":"*.zig","where":{"in_test":false},"group":"leaf","agg":{"calls":"count","ext":"count_if(!path:starts_with('ui/ymui/titan/'))","intl":"count_if(path:starts_with('ui/ymui/titan/'))","is_div":"count_if(leaf==div)","sample_path":"first(path)"},"order":"-calls"}
+        \\{"from":"calls","path":"ui","glob":"*.zig","where":{"test_block":false},"group":"leaf",
+        \\"agg":{"calls":"count","ext":"count_if(!path:starts_with('ui/ymui/titan/'))",
+        \\"intl":"count_if(path:starts_with('ui/ymui/titan/'))","is_div":"count_if(leaf==div)",
+        \\"sample_path":"first(path)"},"order":"-calls"}
     ;
     const r = try run_repo_query(&fx.scout, arena, req, true);
     try std.testing.expect(!r.failed);
@@ -3878,6 +3900,57 @@ test "repo_query: agg supports count_if (including negated methods and unquoted 
     try std.testing.expectEqual(@as(i64, 1), rows[0].object.get("intl").?.integer);
     try std.testing.expectEqual(@as(i64, 3), rows[0].object.get("is_div").?.integer);
     try std.testing.expect(rows[0].object.get("sample_path").?.string.len > 0);
+}
+test "repo_query: test_block selects by the syntax tree and refuses where it cannot answer" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const zig_source = "pub fn run() void {}\ntest \"run\" {\n    run();\n}\n" ++
+        "fn a() void {\n    run();\n}\n";
+    try TestFixture.write_file(fx.tmp.dir, "mix/tests/run.zig", zig_source);
+    try TestFixture.write_file(fx.tmp.dir, "mix/run_test.go", "package m\n\nfunc A() { run() }\n");
+
+    const inside = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"calls","path":"mix","where":{"test_block":true},"select":["path","line"]}
+    ,
+        true,
+    );
+    errdefer std.debug.print("inside: {s}\n", .{inside.text});
+    try std.testing.expect(!inside.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, inside.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqual(3, rows[0].object.get("line").?.integer);
+    const note = "test_block is false for each Go row, also in a test file";
+    try std.testing.expect(std.mem.find(u8, inside.text, note) != null);
+
+    const refused = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"calls","path":"mix","glob":"*.go","where":{"test_block":false}}
+    ,
+        true,
+    );
+    errdefer std.debug.print("refused: {s}\n", .{refused.text});
+    try std.testing.expect(refused.failed);
+    const refusal = "test_block: Go has no test form inside a source file";
+    try std.testing.expect(std.mem.find(u8, refused.text, refusal) != null);
+
+    const removed = try run_repo_query(
+        &fx.scout,
+        arena,
+        \\{"from":"calls","path":"mix","where":{"in_test":false}}
+    ,
+        true,
+    );
+    errdefer std.debug.print("removed: {s}\n", .{removed.text});
+    try std.testing.expect(removed.failed);
+    const next = "in_test is not a column. Test files: glob=";
+    try std.testing.expect(std.mem.find(u8, removed.text, next) != null);
 }
 test "repo_query: streaming distinct count on refs where kind!=definition matches totals" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -4075,7 +4148,9 @@ test "repo_query match and not_match regex operators in where" {
     const r = try run_repo_query(
         &fx.scout,
         a,
-        \\{"from":"calls","path":"ui","where":{"in_test":false,"resolved_callee":{"match":"^(titan|ymui)\\."}},"group":"resolved_callee","agg":{"n":"count"}}
+        \\{"from":"calls","path":"ui","where":{"test_block":false,
+        \\"resolved_callee":{"match":"^(titan|ymui)\\."}},"group":"resolved_callee",
+        \\"agg":{"n":"count"}}
     ,
         true,
     );

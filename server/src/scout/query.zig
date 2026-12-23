@@ -748,19 +748,6 @@ fn entry_less(_: void, a: tree_module.Entry, b: tree_module.Entry) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
 
-/// Folders a scan never enters or lists: dependencies and generated files.
-const UNENTERED_FOLDERS = [_][]const u8{
-    "vendor", "vendored", "node_modules", "third_party", "third-party", "external",
-    "dist",   "build",    "target",       "__pycache__", "coverage",    "generated",
-};
-
-fn unentered(name: []const u8) bool {
-    for (UNENTERED_FOLDERS) |folder| {
-        if (std.mem.eql(u8, name, folder)) return true;
-    }
-    return false;
-}
-
 /// The ignore rules of a scan: the `.rgignore`, `.ignore` and `.gitignore` of each folder from
 /// the project root down, and the `.git/info/exclude` of the project root. The files are read
 /// through the tree, after the read scope admits them, and draw on the source bound; a file
@@ -803,6 +790,12 @@ const Rules = struct {
     /// The levels of `root` (a folder) before its own files.
     fn above(rules: *Rules, scan: *Scan, root: []const u8) Allocator.Error!Scope {
         var levels: Scope = .{};
+        // A checkout below the folder of its repository is inside that repository too.
+        if (scan.tree.disk_copy()) |disk| {
+            if (std.fs.path.dirname(scan.tree.checkout)) |parent| {
+                levels.git = try Ignore.in_repository(scan.arena, disk.io, parent);
+            }
+        }
         if (std.mem.eql(u8, root, ".")) return levels;
         levels = try rules.enter(scan, ".", levels);
         var from: usize = 0;
@@ -902,12 +895,6 @@ const Rules = struct {
         scan.mark_partial();
         return parent;
     }
-
-    fn ignored(rules: *const Rules, levels: Ignore.Levels, path: []const u8, folder: bool) bool {
-        const name = base_name(path);
-        if (std.mem.eql(u8, name, ".git")) return true;
-        return rules.ignore.decision(levels, path, folder) orelse std.mem.startsWith(u8, name, ".");
-    }
 };
 
 const Pending = struct { path: []const u8, kind: tree_module.Kind, levels: Rules.Scope };
@@ -925,8 +912,7 @@ pub fn path_can_match_prefix(path: []const u8, folder: bool, prefix: []const u8)
 }
 
 /// `root` and the files and folders under it, depth first with names sorted in each folder,
-/// as the reference scan orders them. Hidden names (a leading `.`), ignored paths and the
-/// UNENTERED_FOLDERS are left out.
+/// as the reference scan orders them. `Ignore.leaves_out` decides what is left out.
 fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
     var rules: Rules = .{};
     var nodes: std.ArrayList(Node) = .empty;
@@ -944,6 +930,9 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
         }
         try nodes.append(scan.arena, .{ .path = pending.path, .kind = pending.kind });
         if (pending.kind != .directory) continue;
+        if (scan.path_filter) |pf| {
+            if (!pf.enter_dir(pf.ctx, pending.path)) continue;
+        }
         const listing = try scan.tree.list(scan.arena, pending.path, scan.entries_left);
         assert(listing.examined <= scan.entries_left);
         scan.entries_left -= listing.examined;
@@ -957,7 +946,6 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
         const start = stack.items.len;
         for (sorted) |entry| {
             const folder = entry.kind == .directory;
-            if (folder and unentered(entry.name)) continue;
             const path = try join(scan.arena, pending.path, entry.name);
             if (!path_can_match_prefix(path, folder, scan.path_prefix)) continue;
             if (scan.path_filter) |pf| {
@@ -968,7 +956,7 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
                 }
             }
             if (!try scan.admit(path)) continue;
-            if (rules.ignored(here.levels, path, folder)) continue;
+            if (rules.ignore.leaves_out(here.levels, path, folder) != null) continue;
             try stack.append(scan.arena, .{ .path = path, .kind = entry.kind, .levels = here });
         }
         std.mem.reverse(Pending, stack.items[start..]);
@@ -1261,8 +1249,14 @@ pub const Collected = struct {
 /// for repository queries (`repo_query.zig`) without duplicating discovery logic.
 pub const PathFilter = struct {
     ctx: *const anyopaque,
+    /// False: the folder is a row, and the walk does not list it.
+    enter_dir: *const fn (*const anyopaque, []const u8) bool = enter_all,
     allow_dir: *const fn (*const anyopaque, []const u8) bool,
     allow_file: *const fn (*const anyopaque, []const u8) bool,
+
+    pub fn enter_all(_: *const anyopaque, _: []const u8) bool {
+        return true;
+    }
 };
 
 pub fn collect_sources(
@@ -1350,7 +1344,7 @@ fn collect(
             if (seen.contains(root)) continue;
             var rules: Rules = .{};
             const scope = try rules.above(scan, root);
-            if (rules.ignored(scope.levels, root, false)) continue;
+            if (rules.ignore.leaves_out(scope.levels, root, false) != null) continue;
             try seen.put(scan.arena, root, {});
             var source: Source = .{
                 .path = root,

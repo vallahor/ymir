@@ -12,6 +12,7 @@ test {
     _ = @import("syntax/lua_display_test.zig");
     _ = @import("syntax/lua_display_wire.zig");
     _ = @import("syntax/lua_prepare.zig");
+    _ = @import("syntax/test_blocks.zig");
     _ = @import("syntax/tree_finder.zig");
     _ = @import("syntax/universal.zig");
     _ = @import("syntax/universal_test.zig");

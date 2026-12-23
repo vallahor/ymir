@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
+const TestBlocks = @import("test_blocks.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const Stop = @import("../search/stop.zig");
@@ -64,6 +65,7 @@ pub const SymbolRow = struct {
     enclosing: []const u8,
     signature: []const u8,
     text: []const u8,
+    test_block: ?bool = null,
 };
 
 pub const CallRow = struct {
@@ -76,7 +78,8 @@ pub const CallRow = struct {
     /// The import that the callee comes from: the path of its file, or the bare name of a
     /// module (`ymui`), whose root file `build.zig` gives. "" for any other callee.
     resolved_path: []const u8 = "",
-    in_test: bool = false,
+    /// In a test inside the file (`TestBlocks`); null: no syntax tree gave the row.
+    test_block: ?bool = null,
 };
 
 pub const StringRow = struct {
@@ -102,6 +105,7 @@ pub const ImportRow = struct {
     alias: []const u8,
     text: []const u8,
     kind: ImportKind = .import,
+    test_block: ?bool = null,
 };
 
 pub const RefRow = struct {
@@ -111,6 +115,7 @@ pub const RefRow = struct {
     enclosing: []const u8,
     kind: RefKind,
     text: []const u8,
+    test_block: ?bool = null,
 };
 
 pub const HeadingRow = struct {
@@ -207,36 +212,6 @@ pub fn split_callee_parts(callee: []const u8) CalleeParts {
         return .{ .receiver = callee[0..pos], .leaf = callee[pos + sep_len ..] };
     }
     return .{ .receiver = "", .leaf = callee };
-}
-
-pub fn is_test_path(path: []const u8) bool {
-    if (std.mem.find(u8, path, "_test.") != null) return true;
-    if (std.mem.find(u8, path, "_tests.") != null) return true;
-    if (std.mem.find(u8, path, ".test.") != null) return true;
-    if (std.mem.find(u8, path, ".spec.") != null) return true;
-    if (std.mem.find(u8, path, "_spec.") != null) return true;
-    if (std.mem.find(u8, path, "_fixture.") != null) return true;
-    if (std.mem.find(u8, path, "_fixtures.") != null) return true;
-    if (std.mem.find(u8, path, "_bench.") != null) return true;
-    if (std.mem.find(u8, path, "/tests/") != null) return true;
-    if (std.mem.find(u8, path, "/test/") != null) return true;
-    if (std.mem.find(u8, path, "/testing/") != null) return true;
-    if (std.mem.find(u8, path, "/__tests__/") != null) return true;
-    if (std.mem.find(u8, path, "/testdata/") != null) return true;
-    if (std.mem.find(u8, path, "/fixtures/") != null) return true;
-    if (std.mem.startsWith(u8, path, "tests/") or
-        std.mem.startsWith(u8, path, "test/") or
-        std.mem.startsWith(u8, path, "testing/") or
-        std.mem.startsWith(u8, path, "__tests__/") or
-        std.mem.startsWith(u8, path, "testdata/") or
-        std.mem.startsWith(u8, path, "fixtures/"))
-    {
-        return true;
-    }
-    const base = std.fs.path.basename(path);
-    return std.mem.startsWith(u8, base, "test_") or
-        std.mem.startsWith(u8, base, "tests_") or
-        std.mem.startsWith(u8, base, "testing.");
 }
 
 const FILE_ALIASES_MAX: usize = 256;
@@ -795,12 +770,24 @@ pub const ReusedParser = struct {
     }
 };
 
+/// The tests inside the file `path`, by the grammar of its name.
+pub fn test_blocks_of(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+) Allocator.Error!TestBlocks {
+    const builtin = language_for_path(path).builtin orelse return .unknown;
+    return .find(arena, builtin, tree, source);
+}
+
 /// Converts `Finder.Def` list into normalized `SymbolRow` slices.
 pub fn extract_symbols(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
     defs: []const Finder.Def,
+    blocks: TestBlocks,
 ) Allocator.Error![]const SymbolRow {
     if (defs.len == 0) return &.{};
     const line_index = try LineIndex.build(arena, source);
@@ -817,6 +804,7 @@ pub fn extract_symbols(
             .enclosing = def.parent,
             .signature = sig,
             .text = sig,
+            .test_block = blocks.at(decl_line_indexed(&line_index, def)),
         });
     }
     return rows.items;
@@ -863,7 +851,7 @@ pub fn extract_calls_filtered_status(
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
-    const path_in_test = is_test_path(path);
+    const blocks = try test_blocks_of(arena, path, source, tree);
     const aliases = try extract_file_aliases(arena, path, source);
     const file_mod = try file_module_name(arena, path);
     var local_top_fns: std.hash_map.String(void) = .empty;
@@ -884,7 +872,6 @@ pub fn extract_calls_filtered_status(
             if (callee_of(node, k, source)) |callee| {
                 if (filter.matches(callee)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
-                    const enc_info = enc.lookup_info(start_line);
                     const target = try aliases.resolve(arena, callee);
                     var resolved = target.name;
                     if (local_top_fns.count() > 0 and
@@ -899,11 +886,11 @@ pub fn extract_calls_filtered_status(
                         .path = path,
                         .line = start_line,
                         .callee = callee,
-                        .enclosing = enc_info.name,
+                        .enclosing = enc.lookup(start_line),
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                         .resolved_callee = resolved,
                         .resolved_path = target.path,
-                        .in_test = path_in_test or enc_info.in_test,
+                        .test_block = blocks.at(start_line),
                     });
                 }
             }
@@ -1008,12 +995,15 @@ pub fn extract_imports(
     var rows: std.ArrayList(ImportRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
+    const blocks: TestBlocks = try .find(arena, builtin, tree, source);
 
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
-        if (try extract_import_node(arena, path, source, node, k, builtin)) |row| {
+        if (try extract_import_node(arena, path, source, node, k, builtin)) |found| {
+            var row = found;
+            row.test_block = blocks.at(row.line);
             try rows.append(arena, row);
         }
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
@@ -1124,6 +1114,7 @@ pub fn extract_refs_filtered_status(
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
+    const blocks = try test_blocks_of(arena, path, source, tree);
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
@@ -1149,6 +1140,7 @@ pub fn extract_refs_filtered_status(
                         .enclosing = enc.lookup(start_line),
                         .kind = kind,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
+                        .test_block = blocks.at(start_line),
                     });
                 }
             }
@@ -2616,19 +2608,10 @@ const EnclosingCursor = struct {
         return .{ .defs = defs, .sorted = sorted };
     }
 
-    const EnclosingInfo = struct {
-        name: []const u8,
-        in_test: bool,
-    };
-
     fn lookup(self: *EnclosingCursor, line: u32) []const u8 {
-        return self.lookup_info(line).name;
-    }
-
-    fn lookup_info(self: *EnclosingCursor, line: u32) EnclosingInfo {
-        if (self.defs.len == 0) return .{ .name = "", .in_test = false };
+        if (self.defs.len == 0) return "";
         if (!self.sorted or self.overflowed or line < self.last_line) {
-            return enclosing_info(self.defs, line);
+            return enclosing_name(self.defs, line);
         }
         self.last_line = line;
         while (self.next_idx < self.defs.len and self.defs[self.next_idx].first <= line) {
@@ -2637,7 +2620,7 @@ const EnclosingCursor = struct {
             if (self.defs[idx].last >= line) {
                 if (self.active_len >= ACTIVE_MAX) {
                     self.overflowed = true;
-                    return enclosing_info(self.defs, line);
+                    return enclosing_name(self.defs, line);
                 }
                 self.active[self.active_len] = idx;
                 self.active_len += 1;
@@ -2653,7 +2636,7 @@ const EnclosingCursor = struct {
             nearest.add(def);
         }
         self.active_len = write;
-        return nearest.info();
+        return nearest.name();
     }
 };
 
@@ -2663,7 +2646,6 @@ const Nearest = struct {
     scope: Pick = .{},
     any: Pick = .{},
     in_function: bool = false,
-    in_test: bool = false,
 
     const Pick = struct {
         name: []const u8 = "",
@@ -2684,23 +2666,21 @@ const Nearest = struct {
             else => false,
         };
         nearest.in_function = nearest.in_function or function;
-        nearest.in_test = nearest.in_test or def.kind == .@"test";
         nearest.any.offer(def, function);
         if (def.kind != .variable and def.kind != .constant) nearest.scope.offer(def, function);
     }
 
-    fn info(nearest: *const Nearest) EnclosingCursor.EnclosingInfo {
-        const pick = if (nearest.in_function) nearest.scope else nearest.any;
-        return .{ .name = pick.name, .in_test = nearest.in_test };
+    fn name(nearest: *const Nearest) []const u8 {
+        return if (nearest.in_function) nearest.scope.name else nearest.any.name;
     }
 };
 
-fn enclosing_info(defs: []const Finder.Def, line: u32) EnclosingCursor.EnclosingInfo {
+fn enclosing_name(defs: []const Finder.Def, line: u32) []const u8 {
     var nearest: Nearest = .{};
     for (defs) |def| {
         if (def.first <= line and line <= def.last) nearest.add(def);
     }
-    return nearest.info();
+    return nearest.name();
 }
 
 /// One-pass newline offset index for O(1) `line_text(line_1based)` lookups.
@@ -2983,7 +2963,7 @@ pub fn fallback_extract_symbols(
 ) Allocator.Error![]const SymbolRow {
     if (line_finder.syntax_of(path)) |syn| {
         const defs = try line_finder.defs(arena, syn, source);
-        if (defs.len > 0) return extract_symbols(arena, path, source, defs);
+        if (defs.len > 0) return extract_symbols(arena, path, source, defs, .unknown);
     }
     // Merge generic keyword heuristic with line_finder.guess_defs by line so languages with
     // mixed forms (e.g. Elixir `def` + `defp` + `defmodule`, Kotlin `class` + `fun`) keep all
@@ -3011,7 +2991,7 @@ pub fn fallback_extract_symbols(
     }
     const guessed = try line_finder.guess_defs(arena, source);
     if (guessed.len == 0) return generic_rows.items;
-    const guessed_rows = try extract_symbols(arena, path, source, guessed);
+    const guessed_rows = try extract_symbols(arena, path, source, guessed, .unknown);
     return merge_symbol_rows_by_line(arena, generic_rows.items, guessed_rows);
 }
 
@@ -3288,7 +3268,6 @@ pub fn fallback_extract_calls_filtered(
 ) Allocator.Error![]const CallRow {
     const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
     const allow_bq = style.allows_bang_question();
-    const path_in_test = is_test_path(path);
     const aliases = try extract_file_aliases(arena, path, source);
     var rows: std.ArrayList(CallRow) = .empty;
     var line_num: u32 = 0;
@@ -3331,7 +3310,6 @@ pub fn fallback_extract_calls_filtered(
                         .text = line,
                         .resolved_callee = target.name,
                         .resolved_path = target.path,
-                        .in_test = path_in_test,
                     });
                 }
             }
@@ -3378,7 +3356,6 @@ pub fn fallback_extract_calls_filtered(
                             .text = line,
                             .resolved_callee = target.name,
                             .resolved_path = target.path,
-                            .in_test = path_in_test,
                         });
                         break;
                     }

@@ -1892,13 +1892,20 @@ test "codemode static check: row-polymorphic schema checker catches bad cols, op
     // Valid pipelines pass cleanly (including local propagation, pick, agg, joins, named grep captures).
     const valid = [_][]const u8{
         "local f = files{path='.'}; return f:filter({ext='zig', lines={between={10, 500}}}):agg('ext', {n='count', b='sum(bytes)'}, '-b')",
-        "local c = symbols{path='src', kind='calls'}; return c:filter({in_test=false}):top('callee', 15)",
+        "local c = symbols{path='src', kind='calls'}; " ++
+            "return c:filter({test_block=false}):top('callee', 15)",
         "local d = symbols{path='src'}; local c = symbols{path='src', kind='calls'}; return d:anti_join(c, 'name', 'leaf')",
         "return files{path='.'}:pick({'path','bytes'}):sort_by('-bytes')",
         "return files{path='.'}:map('path'):filter({contains='.zig'})",
         "return grep{pattern='(?<sym>\\\\w+)', path='src'}:filter({sym='foo'})",
         "local f = files{path='.'}; f = {}; return f:filter({anything=1})",
         "return try(files{path='.'}:filter({nonexistent=1}))",
+        // A column that the script defines is not the removed one, also in a callback.
+        "return symbols{path='src'}" ++
+            ":extend{in_test=function(r) return r.path:contains('_test.') end}" ++
+            ":where(function(r) return not r.in_test end)",
+        "return symbols{path='src'}:select{'path', pub=function(r) return r.line > 1 end}" ++
+            ":where(function(r) return r.pub end)",
     };
     for (valid) |src| {
         try testing.expectEqual(@as(?[]const u8, null), try check_bare_source(arena, &parser, src));
@@ -1908,6 +1915,18 @@ test "codemode static check: row-polymorphic schema checker catches bad cols, op
     const bad_col = (try check_bare_source(arena, &parser, "return symbols{path='src', kind='calls'}:filter({caller='foo'})")) orelse
         return error.TestUnexpectedResult;
     try testing.expect(std.mem.find(u8, bad_col, "did you mean \"enclosing\"") != null);
+
+    for ([_][]const u8{
+        "return symbols{path='src'}:where{in_test=false}",
+        "return symbols{path='src'}:where(function(r) return not r.in_test end)",
+        "return symbols{path='src'}:select{'path', t=function(r) return r.in_test end}",
+        "return symbols{path='src'}:extend{x=1}:where(function(r) return not r.in_test end)",
+    }) |src| {
+        const removed = (try check_bare_source(arena, &parser, src)) orelse
+            return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, removed, "in_test is not a column.") != null);
+        try testing.expect(std.mem.find(u8, removed, "where{test_block=false}") != null);
+    }
 
     const bad_agg_col = (try check_bare_source(arena, &parser, "return files{path='.'}:agg({n='count', x='sum(loc)'})")) orelse
         return error.TestUnexpectedResult;

@@ -1230,7 +1230,7 @@ test "AstCache: two-generation rotation keeps previous generation warm" {
         .text = "foo()",
         .resolved_callee = "b.foo",
         .resolved_path = "b.zig",
-        .in_test = false,
+        .test_block = false,
     }};
     try cache.put(std.testing.io, k1, .{ .calls = &row }, true);
     // Simulate generation overflow in gen 0 so next put rotates to gen 1 without dropping gen 0.

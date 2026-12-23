@@ -772,7 +772,7 @@ pub fn card(topic: Topic) Card {
             \\  local out = rows:where{ok = true}:pipe(normalize):pipe(summarize, 5)
             \\
             \\  -- Filter by target defs (captures re-exports/methods/builders), agg, & enrich in 1 call
-            \\  return { top = symbols{kind = "calls", path = "src"}:where{in_test = false}
+            \\  return { top = symbols{kind = "calls", path = "src"}:where{test_block = false}
             \\    :semi_join(symbols{kind = "defs", path = "src/mod"}:where{kind = "fn"}, "leaf", "name")
             \\    :agg({"resolved_callee", "leaf"}, {calls = "count", files = "count_distinct(path)"}, "-calls")
             \\    :take(20)
