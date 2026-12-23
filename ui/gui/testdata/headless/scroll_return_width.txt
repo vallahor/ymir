@@ -1,0 +1,16 @@
+# The window is narrower at the return: the text wraps again, and the kept row stays on top.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+wheel "ONE699" 60
+wait 300
+place-watch "ONE" 130
+click "Return two"
+wait-session sr_two 10000
+wait "TWO" 10000
+size 1080 900
+wait 500
+click "Return one"
+wait-session sr_one 10000
+wait 1500
+place-end "ONE"

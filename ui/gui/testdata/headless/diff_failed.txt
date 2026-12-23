@@ -1,0 +1,18 @@
+# A refresh of the diff that fails: the files of the last good read stay in the page, with the
+# reason and a Retry. The composer shows no message, and a good read removes the row.
+size 1400 900
+wait "Send a prompt to start"
+wait "new comment remains readable" 5000
+diff-fail "request timed out"
+click "@button:Refresh diff"
+wait "Refresh failed: request timed out" 5000
+expect "new comment remains readable"
+shot build/headless-shots/diff_failed-s2.png
+density 1
+shot build/headless-shots/diff_failed-s1.png
+density 2
+click "=Retry"
+wait-gone "Refresh failed"
+expect "new comment remains readable"
+expect-not "request timed out"
+quit

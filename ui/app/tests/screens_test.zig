@@ -4238,7 +4238,7 @@ test "app timeline: live queued count propagates to scroll-to-end pill and toolt
     for (0..5) |_| try t.press_key(.up, .{});
     _ = try t.settle(ctx, &app);
 
-    try testing.expectEqual(@as(u32, 2), app.queue_seen);
+    try testing.expectEqual(@as(u32, 2), app.pending.count);
     try testing.expect(ctx.find_tag("scroll_to_end") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Scroll to end · 2 queued") != null);
     try testing.expectEqualStrings(
