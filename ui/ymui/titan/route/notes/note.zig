@@ -21,8 +21,8 @@ pub fn load(l: Cx.Load) route.LoadError!?Data {
     return .{ .text = try l.services.take_note(l.ticket, l.arena) orelse return null };
 }
 
-pub fn receive(note: *Note, _: *Data, event: Event) void {
-    switch (event) {
+pub fn receive(note: *Note, r: Cx.Receive) route.LoadError!void {
+    switch (r.event) {
         .renamed => note.renames += 1,
     }
 }

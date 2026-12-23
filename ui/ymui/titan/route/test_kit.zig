@@ -5,7 +5,7 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 
 pub const CheckError = Allocator.Error || std.Io.Writer.Error ||
-    error{ BadState, CapacityExceeded, TestExpectedEqual, TestUnexpectedResult };
+    error{ BadState, StateTooLarge, NoPlace, TestExpectedEqual, TestUnexpectedResult };
 
 /// Changes a value to a different value of its type.
 pub fn change(comptime T: type, value: *T) void {

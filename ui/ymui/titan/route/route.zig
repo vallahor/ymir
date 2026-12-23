@@ -20,9 +20,12 @@ pub const OVERLAYS_MAX = 4;
 pub const DETAIL_BYTES_MAX = 120;
 pub const STATE_VERSION = state_file.STATE_VERSION;
 pub const STATE_BYTES_MAX = state_file.STATE_BYTES_MAX;
+pub const EVENTS_KEPT_MAX = store_file.EVENTS_KEPT_MAX;
 
 pub const LoadError = error{ NotFound, Offline, Denied, Failed, OutOfMemory };
-pub const DrawError = error{ CapacityExceeded, OutOfMemory };
+/// `NoPlace`: each place of the panel holds one that must stay. A full drawing context has other
+/// names, from the context itself, so a layout can refuse one more panel and say why.
+pub const DrawError = error{ NoPlace, OutOfMemory };
 pub const RekeyError = error{ KeyInUse, UnknownKey };
 
 pub const Kind = enum { layout, page, panel, overlay };
@@ -105,9 +108,20 @@ pub fn Text(comptime BYTES_MAX: u32) type {
             source: std.json.Value,
             _: std.json.ParseOptions,
         ) std.json.ParseFromValueError!Self {
-            if (source != .string) return error.UnexpectedToken;
             var text: Self = .{};
-            text.set(source.string) catch return error.LengthMismatch;
+            switch (source) {
+                .string => |value| text.set(value) catch return error.LengthMismatch,
+                // The JSON writer gives text that is not UTF-8 as a list of bytes.
+                .array => |list| {
+                    if (list.items.len > BYTES_MAX) return error.LengthMismatch;
+                    for (list.items, text.bytes[0..list.items.len]) |item, *byte| {
+                        if (item != .integer) return error.UnexpectedToken;
+                        byte.* = std.math.cast(u8, item.integer) orelse return error.Overflow;
+                    }
+                    text.len = @intCast(list.items.len);
+                },
+                else => return error.UnexpectedToken,
+            }
             return text;
         }
 
@@ -209,6 +223,10 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                     begin: bool,
                     detail: *Detail,
                 };
+                /// `receive` gets this.
+                pub const Receive = Store.Receive(File);
+                /// `deinit` gets this.
+                pub const Deinit = Store.Deinit(File);
 
                 pub fn layout(cx: *const Self, comptime Above: type) *const Store.DataOf(Above) {
                     return above_data(File, Above, cx.handle, cx.params);
@@ -223,7 +241,7 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 }
 
                 /// Draws one panel of this node. Drawing it keeps it alive; no other list exists.
-                /// With no free place it gives `error.CapacityExceeded` before it draws anything.
+                /// With no free place it gives `error.NoPlace` before it draws anything.
                 pub fn panel(cx: *Self, which: Panel(id_of(File))) App_.Error!void {
                     return router_of(cx.handle).draw_panel(cx.ui, id_of(File), cx.params, which);
                 }
@@ -534,15 +552,16 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 const File = file(id);
                 const store = &router.store;
                 const slot = &store.pool(id).slots[at];
-                if (!@hasDecl(File, "load")) {
-                    slot.status = .ready;
-                    return;
-                }
+                // A page without a load waits also: its `draw` can read the data of the layout.
                 if (@hasDecl(File, "needs")) inline for (File.needs) |Above| {
                     const up = comptime id_of(Above);
                     const above = store.find(up, part_key(up, id, slot.key)) orelse return;
                     if (!store.pool(up).slots[above].has_data()) return;
                 };
+                if (!@hasDecl(File, "load")) {
+                    slot.status = .ready;
+                    return;
+                }
                 const now: Store.DependsOf(File) = if (@hasDecl(File, "depends"))
                     slot.page.depends(.{
                         .services = store.services,
@@ -557,10 +576,12 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 const back = slot.front +% 1;
                 if (begin) {
                     if (slot.in_flight()) store.services.cancel(slot.ticket);
+                    store.give_kept(id, slot);
                     router.serial += 1;
                     slot.ticket = @fromBackingInt(router.serial);
                     slot.status = if (slot.has_data()) .refreshing else .loading;
                     slot.again = false;
+                    slot.missed = false;
                     slot.depends = now;
                     slot.err = null;
                     slot.detail = .{};
@@ -578,28 +599,27 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
                 }) catch |err| {
                     slot.status = if (slot.status == .refreshing) .ready else .failed;
                     slot.err = err;
-                    return;
+                    return store.give_kept(id, slot);
                 };
                 if (result) |data| {
                     slot.data = data;
                     slot.front = back;
                     slot.status = .ready;
+                    store.give_kept(id, slot);
                 }
             }
 
-            /// Gives an event to the instance of `key`, on screen or not. False: no such
-            /// instance, or it has no data yet; its next load reads the present state.
+            /// Gives an event to the instance of `key`, on screen or not. While a load runs, the
+            /// event waits for the end of it: each event goes to `receive` one time, in order.
+            /// False: no such instance, or it has no data and no load runs. Its next load reads
+            /// the present state.
             pub fn deliver(
                 router: *Router,
                 comptime id: NodeId,
                 key: Key(id),
                 event: file(id).Event,
             ) bool {
-                const at = router.store.find(id, key) orelse return false;
-                const slot = &router.store.pool(id).slots[at];
-                if (!slot.has_data()) return false;
-                file(id).receive(&slot.page, &slot.data, event);
-                return true;
+                return router.store.deliver(id, key, event);
             }
 
             /// Gives a node and all nodes below it a new identity. The state stays in place, and
@@ -695,6 +715,8 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
             ) App_.Error!void {
                 const slot = &router.store.pool(above).slots[above_at];
                 const source = &router.store.pool(from).slots[from_at];
+                if (source.drawn == router.draws) return; // As in `draw_node`.
+                source.drawn = router.draws;
                 const mark = try ui.open_scope(@backingInt(from), from_at, source.generation);
                 defer ui.close_scope(mark);
                 var cx: Cx(file(above)).Early = .{
@@ -835,8 +857,10 @@ pub fn App(comptime ServicesType: type, comptime UiType: type, comptime root: No
 
             // ---- Disk ----
 
-            /// One record for each instance or saved value; each has its own version.
-            pub fn write_state(router: *Router, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            /// One record for each instance or saved value; each has its own version. A value that
+            /// JSON cannot hold (a float that is not finite) loses its own record only. Over
+            /// `STATE_BYTES_MAX` it writes nothing and gives `error.StateTooLarge`.
+            pub fn write_state(router: *Router, w: *std.Io.Writer) state_file.WriteError!void {
                 return State.write(&router.store, router.route, w);
             }
 

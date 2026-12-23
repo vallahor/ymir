@@ -16,6 +16,9 @@ pub const Empty = union(enum) { none };
 
 pub const Status = enum { idle, loading, ready, refreshing, failed };
 
+/// The events that one instance keeps while its load runs. With one more, the load runs again.
+pub const EVENTS_KEPT_MAX = 32;
+
 pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
     return struct {
         gpa: Allocator,
@@ -175,6 +178,31 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
             return if (@hasDecl(File, "Depends")) File.Depends else void;
         }
 
+        pub fn EventOf(comptime File: type) type {
+            return if (@hasDecl(File, "Event")) File.Event else void;
+        }
+
+        /// What `receive` gets: one event, and the data that it can change.
+        pub fn Receive(comptime File: type) type {
+            return struct {
+                services: *Services,
+                params: Key(id_of(File)),
+                data: *DataOf(File),
+                /// Memory for `data`. The next load that answers frees it.
+                arena: Allocator,
+                event: EventOf(File),
+            };
+        }
+
+        /// What `deinit` gets. The services are alive until the router is gone.
+        pub fn Deinit(comptime File: type) type {
+            return struct {
+                gpa: Allocator,
+                services: *Services,
+                params: Key(id_of(File)),
+            };
+        }
+
         // ---- What returns after an eviction or a restart ----
 
         pub fn SavedOf(comptime File: type) type {
@@ -240,6 +268,11 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
                 /// One arena holds `data`, the other one the load in flight.
                 arenas: [2]std.heap.ArenaAllocator,
                 front: u1,
+                /// The events that came while a load ran. They go to the data of its answer.
+                kept: [if (@hasDecl(file(id), "Event")) EVENTS_KEPT_MAX else 0]EventOf(file(id)),
+                kept_count: u32,
+                /// An event came when `kept` was full.
+                missed: bool,
 
                 pub fn has_data(slot: *const @This()) bool {
                     return slot.status == .ready or slot.status == .refreshing;
@@ -318,14 +351,17 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
             store: *Self,
             comptime id: NodeId,
             key: Key(id),
-        ) error{CapacityExceeded}!u16 {
+        ) error{NoPlace}!u16 {
             const at = store.find(id, key) orelse at: {
-                const free = store.place(id) orelse return error.CapacityExceeded;
+                const free = store.place(id) orelse return error.NoPlace;
                 store.evict(id, free);
                 store.make(id, free, key);
                 break :at free;
             };
-            store.pool(id).slots[at].wanted = store.frame;
+            const slot = &store.pool(id).slots[at];
+            // A page that failed loads again when it returns to the screen.
+            if (slot.err != null and slot.wanted + 1 < store.frame) slot.again = true;
+            slot.wanted = store.frame;
             return at;
         }
 
@@ -362,6 +398,9 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
                 .data = undefined,
                 .arenas = .{ .init(store.gpa), .init(store.gpa) },
                 .front = 0,
+                .kept = undefined,
+                .kept_count = 0,
+                .missed = false,
             };
             for (&store.pool(id).saved) |*row| {
                 if (row.used == 0 or !std.meta.eql(row.key, key)) continue;
@@ -394,19 +433,20 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
             store.release(id, at);
         }
 
-        /// Writes the saved value of a live instance to its row, or over the oldest row.
+        /// Writes the saved value of a live instance to its row, or over the oldest row. The row
+        /// of another live instance is never taken: `check` gives one row for each slot or more.
         fn keep_saved(store: *Self, comptime id: NodeId, at: u16) void {
             if (comptime !keeps_saved(file(id))) return;
             const slot = &store.pool(id).slots[at];
             const rows = &store.pool(id).saved;
-            var target: usize = 0;
-            for (rows, 0..) |*row, i| {
-                if (row.used != 0 and std.meta.eql(row.key, slot.key)) {
-                    target = i;
-                    break;
+            var oldest: ?usize = null;
+            const target = for (rows, 0..) |*row, i| {
+                if (row.used != 0) {
+                    if (std.meta.eql(row.key, slot.key)) break i;
+                    if (store.find(id, row.key) != null) continue;
                 }
-                if (row.used < rows[target].used) target = i;
-            }
+                if (oldest == null or row.used < rows[oldest.?].used) oldest = i;
+            } else oldest.?;
             rows[target] = .{
                 .used = slot.last(),
                 .key = slot.key,
@@ -428,7 +468,11 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
             const slot = &store.pool(id).slots[at];
             if (!slot.used) return;
             if (slot.in_flight()) store.services.cancel(slot.ticket);
-            if (@hasDecl(file(id), "deinit")) slot.page.deinit(store.gpa);
+            if (@hasDecl(file(id), "deinit")) slot.page.deinit(.{
+                .gpa = store.gpa,
+                .services = store.services,
+                .params = slot.key,
+            });
             for (&slot.arenas) |*arena| arena.deinit();
             slot.used = false;
         }
@@ -452,6 +496,7 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
                 // The data before a refresh stays, but it never matched the present inputs.
                 slot.again = slot.status == .refreshing;
                 slot.status = if (slot.status == .refreshing) .ready else .idle;
+                store.give_kept(id, slot);
             }
         }
 
@@ -474,9 +519,60 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
                 for (&slot.arenas) |*arena| _ = arena.reset(.free_all);
             }
         }
+        /// True when the instance has the event, or gets it with the data that is on its way.
+        pub fn deliver(
+            store: *Self,
+            comptime id: NodeId,
+            key: Key(id),
+            event: file(id).Event,
+        ) bool {
+            const slot = &store.pool(id).slots[store.find(id, key) orelse return false];
+            if (slot.in_flight()) {
+                if (slot.kept_count < slot.kept.len) {
+                    slot.kept[slot.kept_count] = event;
+                    slot.kept_count += 1;
+                } else slot.missed = true;
+                return true;
+            }
+            if (!slot.has_data()) return false;
+            store.receive(id, slot, event);
+            return true;
+        }
 
+        /// Gives the events of the time of a load to the data that is there, in their order. It
+        /// runs when the load ends, and before another one starts: that one reads the state with
+        /// these events in it. With no data they go out, for the same reason.
+        pub fn give_kept(store: *Self, comptime id: NodeId, slot: *Slot(id)) void {
+            if (!@hasDecl(file(id), "Event")) return;
+            const count = slot.kept_count;
+            slot.kept_count = 0;
+            if (!slot.has_data()) return;
+            for (slot.kept[0..count]) |event| store.receive(id, slot, event);
+            // There was no place for one more: a load that starts now has it in its answer.
+            if (slot.missed) slot.again = true;
+        }
+
+        /// An event that the page cannot take starts the load again, for the same reason.
+        fn receive(
+            store: *Self,
+            comptime id: NodeId,
+            slot: *Slot(id),
+            event: file(id).Event,
+        ) void {
+            slot.page.receive(.{
+                .services = store.services,
+                .params = slot.key,
+                .data = &slot.data,
+                .arena = slot.arenas[slot.front].allocator(),
+                .event = event,
+            }) catch |err| {
+                slot.err = err;
+                slot.again = true;
+            };
+        }
         /// Gives a node and all nodes below it a new identity. The state and the old data stay,
-        /// and each load runs again with the new key.
+        /// and each load runs again with the new key. A page of the new key that was never on
+        /// screen (a hover prepared it) gives way.
         pub fn rekey(
             store: *Self,
             comptime id: NodeId,
@@ -484,20 +580,24 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
             new: Key(id),
         ) route.RekeyError!void {
             if (store.find(id, old) == null) return error.UnknownKey;
-            if (store.find(id, new) != null) return error.KeyInUse;
+            if (std.meta.eql(old, new)) return error.KeyInUse;
             inline for (0..flat.len) |i| {
                 const below: NodeId = comptime @fromBackingInt(i);
                 if (comptime in_chain(below, id)) for (&store.pools[i].slots) |*slot| {
-                    if (slot.used and std.meta.eql(part_key(id, below, slot.key), new))
-                        return error.KeyInUse;
+                    if (slot.used and slot.wanted != 0 and
+                        std.meta.eql(part_key(id, below, slot.key), new)) return error.KeyInUse;
                 };
             }
             inline for (0..flat.len) |i| {
                 const below: NodeId = comptime @fromBackingInt(i);
                 if (comptime in_chain(below, id)) {
-                    for (&store.pools[i].slots) |*slot| {
-                        if (!slot.used or !change_key(id, below, &slot.key, old, new)) continue;
-                        slot.again = slot.status != .idle;
+                    for (&store.pools[i].slots, 0..) |*slot, at| {
+                        if (!slot.used) continue;
+                        if (std.meta.eql(part_key(id, below, slot.key), new)) {
+                            store.release(below, @intCast(at));
+                        } else if (change_key(id, below, &slot.key, old, new)) {
+                            slot.again = slot.status != .idle;
+                        }
                     }
                     for (&store.pools[i].saved) |*row| {
                         if (row.used == 0) continue;

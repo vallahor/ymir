@@ -55,8 +55,8 @@ const Start = struct {
         /// `check_pages` has no allocator to give: the list stays empty in it.
         pub fn change_for_test(_: *Owned) void {}
     };
-    pub fn deinit(start: *Start, gpa: Allocator) void {
-        start.owned.deinit(gpa);
+    pub fn deinit(start: *Start, d: Cx.Deinit) void {
+        start.owned.deinit(d.gpa);
     }
     pub fn draw(_: *Start, cx: *Cx) Cx.Error!void {
         _ = try titan.label(cx.ui, @src(), "start", .{});
@@ -139,7 +139,7 @@ const Diff = struct {
     const Cx = app.Cx(@This());
     pub fn draw(_: *Diff, cx: *Cx) Cx.Error!void {
         _ = try titan.box_begin(cx.ui, @src(), .{});
-        if (cx.services.broken) return error.CapacityExceeded;
+        if (cx.services.broken) return error.TooDeep;
         defer titan.box_end(cx.ui);
         _ = try titan.label(cx.ui, @src(), "diff", .{});
     }
@@ -356,7 +356,7 @@ test "route: a page that fails to draw leaves no open box or id scope" {
     const router = &world.router;
     router.* = try .init(testing.allocator, &world.services, .{ .chat = .{ .session = sid(1) } });
     defer router.deinit();
-    try testing.expectError(error.CapacityExceeded, h.frame(&world));
+    try testing.expectError(error.TooDeep, h.frame(&world));
     world.services.broken = false;
     try frame(&h, &world, "chat\ndiff\n");
 }
@@ -451,7 +451,6 @@ fn no_setup(_: *Services) void {}
 test "route: each node of the session tree keeps its state" {
     try testing.expectEqual(10, try route.test_kit.check_pages(app, testing.allocator, no_setup));
 }
-
 /// Two instances of one page. Each keeps a value at the top of its `draw`, in no control.
 const TwoInstances = struct {
     runtime: *titan.Runtime,

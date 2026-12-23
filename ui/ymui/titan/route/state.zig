@@ -4,9 +4,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const STATE_VERSION = 1;
-/// `read` refuses a larger file before it parses a byte of it.
+/// `write` refuses to make a larger file, and `read` refuses it before it parses a byte of it.
 pub const STATE_BYTES_MAX = 8 * 1024 * 1024;
-
+pub const WriteError = std.Io.Writer.Error || error{StateTooLarge};
 /// `Store` is the store type of the app.
 pub fn State(comptime Store: type) type {
     return struct {
@@ -19,12 +19,21 @@ pub fn State(comptime Store: type) type {
             skipped: u32,
         };
 
-        pub fn write(
+        pub fn write(store: *Store, route: Store.Route, w: *std.Io.Writer) WriteError!void {
+            store.keep_all();
+            // Count first: at the limit the caller gets an error and no part of a file.
+            var buffer: [256]u8 = undefined;
+            var counter: std.Io.Writer.Discarding = .init(&buffer);
+            try write_records(store, route, &counter.writer);
+            if (counter.fullCount() > STATE_BYTES_MAX) return error.StateTooLarge;
+            try write_records(store, route, w);
+        }
+
+        fn write_records(
             store: *Store,
             route: Store.Route,
             w: *std.Io.Writer,
         ) std.Io.Writer.Error!void {
-            store.keep_all();
             var json: std.json.Stringify = .{ .writer = w };
             try json.beginObject();
             try json.objectField("version");
@@ -36,7 +45,8 @@ pub fn State(comptime Store: type) type {
             inline for (0..Store.flat.len) |i| {
                 const id: NodeId = comptime @fromBackingInt(i);
                 for (&store.pool(id).saved) |*row| {
-                    if (row.used != 0) try write_record(id, row, &json);
+                    if (row.used == 0 or !is_finite(@TypeOf(row.value), &row.value)) continue;
+                    try write_record(id, row, &json);
                 }
             }
             try json.endArray();
@@ -121,4 +131,28 @@ pub fn State(comptime Store: type) type {
             }
         }
     };
+}
+
+/// JSON has no text for a float that is not finite. `check.plain` gives the other kinds.
+fn is_finite(comptime T: type, value: *const T) bool {
+    switch (@typeInfo(T)) {
+        .float => return std.math.isFinite(value.*),
+        .optional => |info| return if (value.*) |*child| is_finite(info.child, child) else true,
+        .array => |info| {
+            if (info.child != u8) for (value) |*item| {
+                if (!is_finite(info.child, item)) return false;
+            };
+            return true;
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names, info.field_types) |name, Field| {
+                if (!is_finite(Field, &@field(value, name))) return false;
+            }
+            return true;
+        },
+        .@"union" => switch (value.*) {
+            inline else => |*payload| return is_finite(@TypeOf(payload.*), payload),
+        },
+        else => return true,
+    }
 }

@@ -278,6 +278,7 @@ test {
     _ = @import("containers/root.zig");
     _ = @import("shell/root.zig");
     _ = @import("route/route_test.zig");
+    _ = @import("route/router_test.zig");
     _ = @import("route/notes_test.zig");
     _ = @import("content/root.zig");
     _ = @import("layout/root.zig");
