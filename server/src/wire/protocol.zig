@@ -220,6 +220,10 @@ pub const INPUT_IMAGE_BYTES_MAX = 2 * 1024 * 1024;
 pub const Image = struct {
     mime_type: []const u8,
     base64: []const u8,
+    /// The file name for a person; empty: the client gave none.
+    name: []const u8 = "",
+
+    pub const omit_empty = .{"name"};
 };
 
 pub const Input = struct {
@@ -1864,6 +1868,14 @@ pub const QueueCancelParams = struct {
     client_request_id: ?[]const u8 = null,
 };
 
+/// `images` are those of the cancelled prompt, so that a client can edit the prompt again.
+pub const QueueCancelResult = struct {
+    seq: i64,
+    images: []const Image = &.{},
+
+    pub const omit_empty = .{"images"};
+};
+
 /// The params of a mutating method that needs only the session.
 pub const MutateParams = struct {
     session: []const u8,
@@ -2889,7 +2901,7 @@ pub const method_types = [_]MethodTypes{
     types("turn/start", TurnStartParams, TurnStartResult),
     types("turn/interrupt", TurnInterruptParams, SeqResult),
     types("queue/list", SessionParams, QueueResult),
-    types("queue/cancel", QueueCancelParams, SeqResult),
+    types("queue/cancel", QueueCancelParams, QueueCancelResult),
     types("queue/clear", MutateParams, QueueClearResult),
     types("command/exec", CommandExecParams, ItemResult),
     types("command/interrupt", CommandInterruptParams, SeqResult),

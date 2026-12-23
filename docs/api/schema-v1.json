@@ -857,6 +857,9 @@
         },
         "mime_type": {
           "type": "string"
+        },
+        "name": {
+          "type": "string"
         }
       },
       "required": ["mime_type", "base64"],
@@ -1801,6 +1804,21 @@
         }
       },
       "required": ["session", "id"],
+      "type": "object"
+    },
+    "Queue_Cancel_Result": {
+      "properties": {
+        "images": {
+          "items": {
+            "$ref": "#/$defs/Image"
+          },
+          "type": "array"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": ["seq"],
       "type": "object"
     },
     "Queue_Clear_Result": {
@@ -4081,7 +4099,7 @@
         "$ref": "#/$defs/Queue_Cancel_Params"
       },
       "result": {
-        "$ref": "#/$defs/Seq_Result"
+        "$ref": "#/$defs/Queue_Cancel_Result"
       }
     },
     "queue/clear": {

@@ -8691,11 +8691,18 @@ fn queue_cancel(
         const view = try cancel_view(arena, entries, index, back);
         _ = try runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, view, null);
     }
+    // The entry frees its input: the answer needs a copy.
+    const images = try arena.alloc(protocol.Image, entry.prompt.input.images.len);
+    for (images, entry.prompt.input.images) |*out, image| out.* = .{
+        .mime_type = try arena.dupe(u8, image.mime_type),
+        .base64 = try arena.dupe(u8, image.base64),
+        .name = try arena.dupe(u8, image.name),
+    };
     try Queue.discard(runner.writer.db, entry.id);
     runner.queue.remove(runner.gpa, index);
     runner.continuation.invalidate(.Queue_Edit);
     const seq = try runner.publish_queue(arena);
-    try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+    try runner.reply(message.id, protocol.QueueCancelResult{ .seq = seq, .images = images });
 }
 
 /// The queue while a cancel puts the other entries back: the first `back` entries other than

@@ -121,7 +121,7 @@ later `initialize` replies.
 | `turn/start` | drive | runner | `session`, `input`, `mode` | `{item, queued, seq}` |
 | `turn/interrupt` | drive | runner | `session`, `then` | `{seq}` |
 | `queue/list` | view | runner | `session` | `{queue}` |
-| `queue/cancel` | drive | runner | `session`, `id` | `{seq}` |
+| `queue/cancel` | drive | runner | `session`, `id` | `{seq}`, `images` of the cancelled prompt |
 | `queue/clear` | drive | runner | `session` | `{withdrawn, seq}` |
 | `request/respond` | drive | runner | `session`, `request`, `decision` | `{seq}` |
 | `settings/read` | view | runner | `session`, `scope`, `keys` | `{settings}` |
