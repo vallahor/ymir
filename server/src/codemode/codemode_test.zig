@@ -18528,7 +18528,8 @@ test "codemode edit: a target key with a nil value is refused, no key covers the
     }
     // The item form becomes steps in a new table; the check still finds the nil key.
     try (HugeCase{
-        .code = "local q\nreturn edit{qid=q, glob=\"*.txt\", edits={{find=\"alpha\", with=\"beta\"}}}",
+        .code = "local q\nreturn edit{qid=q, glob=\"*.txt\", " ++
+            "edits={{find=\"alpha\", with=\"beta\"}}}",
         .is_error = true,
         .has = &.{ "qid= is nil", "No file was written" },
     }).check(&tree);
