@@ -53,25 +53,28 @@ text 1,10 4x1 role=mono color=text "text" code=function
 text 5,10 1x1 role=mono color=text "("
 text 6,10 6x1 role=mono color=text "\"done\"" code=string
 text 12,10 1x1 role=mono color=text ")"
-text 4,11 1x1 role=ui color=muted "▾"
+text 4,11 1x1 role=ui color=muted "▸"
+scissor_start 6,11 73x1
 text 6,11 18x1 role=ui color=muted "Executed calls (1)"
+scissor_end 0,0 0x0
 text 4,12 1x1 role=ui color=faint "●" icon=dot
 text 6,12 6x1 role=small color=muted "Edited"
 text 13,12 5x1 role=small color=faint_text "a.zig"
-rectangle 1,13 78x1 color=diff_remove radius=none
-text 4,13 1x1 role=mono color=danger "-"
-text 5,13 1x1 role=mono color=text "x"
-rectangle 1,14 78x1 color=diff_add radius=none
-text 4,14 1x1 role=mono color=success "+"
-text 5,14 1x1 role=mono color=text "y"
+text 4,13 15x1 role=mono color=faint "@@ -1,1 +1,2 @@"
+rectangle 1,14 78x1 color=diff_remove radius=none
+text 4,14 1x1 role=mono color=danger "-"
+text 5,14 1x1 role=mono color=text "x"
 rectangle 1,15 78x1 color=diff_add radius=none
 text 4,15 1x1 role=mono color=success "+"
-text 5,15 1x1 role=mono color=text "z"
-text 4,16 1x1 role=ui color=muted "▾"
-text 6,16 6x1 role=ui color=muted "Output"
-text 4,17 4x1 role=mono color=muted "done"
-text 70,18 4x1 role=small color=faint_text "Wrap"
-text 75,18 4x1 role=small color=faint_text "Copy"
+text 5,15 1x1 role=mono color=text "y"
+rectangle 1,16 78x1 color=diff_add radius=none
+text 4,16 1x1 role=mono color=success "+"
+text 5,16 1x1 role=mono color=text "z"
+text 4,17 1x1 role=ui color=muted "▾"
+scissor_start 6,17 50x1
+text 6,17 6x1 role=ui color=muted "Output"
+scissor_end 0,0 0x0
+text 4,18 4x1 role=mono color=muted "done"
 scissor_end 0,0 0x0
 scissor_start 1,19 78x4
 rectangle 1,19 78x4 color=background radius=pill tag=prompt_card

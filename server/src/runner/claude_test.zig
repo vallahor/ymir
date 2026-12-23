@@ -305,6 +305,25 @@ test "runner claude: crash steer: Claude's end interrupts the turn and a new Cla
     ) >= 1 and count(lines, "\"data\":{\"text\":\"fake claude: quick again\"}") == 1);
 }
 
+test "runner claude: crash tool: a call open at Claude's end names the dead backend, not a stop" {
+    // skip: requires POSIX (not supported on Windows).
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"TOOL work\"}}}");
+    try run_until(&runner, &fixture, "\"kind\":\"tool_call\"");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"DIE steer\"},\"mode\":\"steer\"}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    errdefer std.debug.print("{s}\n", .{lines});
+    try testing.expectEqual(1, count(lines, "\"stop_reason\":\"backend_ended\""));
+    try testing.expectEqual(1, count(lines, "\"error\":\"interrupted\""));
+}
 /// The policy check of the lever tests: `rm ` is denied, `push` asks, the rest is allowed.
 const TestGate = struct {
     fn check(_: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {

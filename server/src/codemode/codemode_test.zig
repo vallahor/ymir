@@ -1649,8 +1649,10 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try r.go("while true do end", .{ .stop = &r.stop });
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
+    try expect_has(r.result.details_json, "\"stop_reason\":\"cancelled\"");
     r.stop.store(false, .release);
     try r.go("read{'a'}", r.opts());
+    try expect_has(r.result.details_json, "\"stop_reason\":null");
     try testing.expectEqualStrings(
         "[script error]\nread: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
             "a value without name= was given",
@@ -1692,6 +1694,9 @@ test "codemode: the call limit lists the calls that ran, counted per tool past i
             "\nstopped at call 12 (read g): 11 calls ran, 10 of them read; the text above is kept.",
         ) != null,
     );
+    // The count that a client shows is the calls that ran, not the one that was refused.
+    try testing.expectEqual(11, r.fake.calls.items.len);
+    try expect_has(r.result.details_json, "\"calls\":11,");
 }
 
 test "codemode: a steer stops the run at its next call with the output so far" {
@@ -1706,6 +1711,7 @@ test "codemode: a steer stops the run at its next call with the output so far" {
         "x\n\n[stopped]\nsteered: a message came for you; it joins your conversation now",
         r.result.text,
     );
+    try expect_has(r.result.details_json, "\"stop_reason\":\"steered\"");
     try testing.expectEqual(0, r.fake.calls.items.len);
     // No steer: the calls run.
     steered.store(false, .release);
@@ -1858,6 +1864,7 @@ test "codemode: the script's time limit stops the run and names the calls that r
             "seconds=N extends it, up to 1 h)\nalready ran: read a ok",
         r.result.text,
     );
+    try expect_has(r.result.details_json, "\"stop_reason\":\"timed_out\"");
     // A call that is no bash does not move the deadline with its own time.
     try r.go("read{path='a', timeout=120}\nwhile true do end", o);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntimed out after 1 s "));
@@ -1899,6 +1906,7 @@ test "codemode: the call limit stops the run, names it, where it stopped and the
                 "read{path='d'}",
         ),
     );
+    try expect_has(r.result.details_json, "\"stop_reason\":\"run_limit\"");
     // pcall does not catch the stop.
     try r.go("pcall(function() for i = 1, 3 do read{path='x'} end end)\nreturn 'after'", o);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntool call limit (2) "));
@@ -3495,6 +3503,10 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "a\nb\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "[string \"codemode\"]:4: x") != null);
+    try expect_has(r.result.details_json, "\"error_line\":4,");
+    try r.go("local s=[=[a\nb=]\nprint(s)\nerror('x')", r.opts());
+    try expect_has(r.result.text, "(repaired the long string closers: line 2");
+    try expect_has(r.result.details_json, "\"error_line\":4,");
     // A long string closed with a slip runs as meant; a note names the repair.
     try r.go("local s=[=[#!/bin/sh\nexit \"$fail\"=]\nreturn s", r.opts());
     try testing.expectEqualStrings(
@@ -3544,6 +3556,36 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
             "local s=[=[x]==]\nreturn s\n",
         ),
     );
+}
+
+test "codemode: the details hold the whole source of a repaired script, for the failed line" {
+    const cases = [_]struct { code: []const u8, line: []const u8 = "error('x')" }{
+        .{ .code = "-- note\nlocal s = \"a\nb\"\nprint(s)\nerror('x')" },
+        .{ .code = "-- note\nlocal s=[=[a\nb=]\nprint(s)\nerror('x')" },
+        // The escape is repaired, and the script still does not parse.
+        .{ .code = "local s = 'a\\('\nreturn s(", .line = "return s(" },
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ case.code, r.result.details_json });
+        try r.go(case.code, r.opts());
+        try testing.expect(r.result.failed);
+        const Details = struct { error_line: u32, source: []const u8 };
+        const details = try std.json.parseFromSliceLeaky(
+            Details,
+            r.arena.allocator(),
+            r.result.details_json,
+            .{ .ignore_unknown_fields = true },
+        );
+        try testing.expect(!std.mem.eql(u8, case.code, details.source));
+        var lines = std.mem.splitScalar(u8, details.source, '\n');
+        for (1..details.error_line) |_| _ = lines.next();
+        try testing.expectEqualStrings(case.line, lines.next().?);
+    }
+    // With no repair the arguments hold the source.
+    try r.go("error('x')", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.details_json, "\"source\"") == null);
 }
 
 test "codemode: early-closed long strings auto-repair cleanly on whole and streamed runs" {
@@ -4662,6 +4704,8 @@ test "codemode resume: a resumed run that fails again is kept under a new id" {
     try go_kept(&r, &slot, KEPT_SCRIPT);
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[error(\"again\")]]}");
     try expect_has(r.result.text, "\nresume: run r2 kept.");
+    // The failed line is a line of the kept script, not of the call that a client shows.
+    try expect_has(r.result.details_json, "\"resumed\":true");
     try testing.expectEqual(@as(u32, 2), slot.kept.?.id);
 }
 
@@ -8027,6 +8071,14 @@ test "codemode: expect any gives one result shape: ok on a pass, a failure table
         "false\n0\nstring string\nfalse\n0\ntrue\ntrue",
         result.text,
     );
+}
+
+test "codemode: a failed tool call names its statement's line in the details" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("local a = 1\n\nwrite{path='y', fail=true}\ntext(a)", r.opts());
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.details_json, "\"error_line\":3,");
 }
 
 test "codemode try: a failed call gives the failure table and the script goes on" {

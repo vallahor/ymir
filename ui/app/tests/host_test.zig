@@ -1057,7 +1057,7 @@ test "subagent diff: real host: sidebar count of a vcs/diff read equals Diff vie
     try testing.expectEqual(totals.del, @as(u64, @intCast(counts.deleted)));
 }
 
-test "app: a real host: running codemode carries lua_display before item.completed" {
+test "app: a real host: running codemode shows its layout before item.completed" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1106,15 +1106,14 @@ test "app: a real host: running codemode carries lua_display before item.complet
                         const r = app.timeline.row(idx);
                         if (r.kind == .tool_call) {
                             try testing.expectEqual(.running, r.state);
-                            try testing.expect(r.lua_display.len > 0);
                             app.view.set_open(idx, true);
                             app.view.groups_open.set(idx);
                             _ = try t.settle(ctx, &app);
                             const shown = app.view.lua_displays.get(idx) orelse
                                 return error.TestExpectedLuaDisplay;
                             try testing.expectEqualStrings(
-                                "local a = 1\nlocal b = 2\ntext(a + b)",
-                                shown.text,
+                                "local a = 1;\nlocal b = 2;\ntext(a + b)",
+                                shown.script.text,
                             );
                             var display_lines: u32 = 0;
                             for (app.view.row_lines(idx)) |line| {

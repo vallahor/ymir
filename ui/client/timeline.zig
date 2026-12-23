@@ -86,7 +86,14 @@ pub const CodeTarget = enum(u8) { body, block, patch };
 pub const Code = std.EnumArray(CodeTarget, Span);
 
 /// The fields of `x-ymir/highlight`, by their names on the wire.
-const HighlightField = enum { text, output, @"args.code", @"result.patch", @"x-ymir/nested" };
+const HighlightField = enum {
+    text,
+    output,
+    @"args.code",
+    @"result.source",
+    @"result.patch",
+    @"x-ymir/nested",
+};
 
 /// The start of each record of a script's patch in the row's patch; NOT_SHOWN: the patch does
 /// not show the record.
@@ -110,6 +117,32 @@ pub const Answer = union(enum) {
     /// A dialog's value: `RequestRow.answer_text` holds it as JSON.
     value,
     cancelled,
+};
+
+/// Why a call stopped before its end: the `stop_reason` of its details (`Stop` in the server's
+/// codemode.zig, `ToolStop` in its runner.zig). The other causes are plain failures.
+pub const StopReason = enum {
+    cancelled,
+    steered,
+    timed_out,
+    run_limit,
+
+    /// A limit ended the script, so the call failed. The user or a message ended the others.
+    pub fn is_failure(reason: StopReason) bool {
+        return switch (reason) {
+            .cancelled, .steered => false,
+            .timed_out, .run_limit => true,
+        };
+    }
+
+    /// The words of the reason in the header of the script's card.
+    pub fn label(reason: StopReason) []const u8 {
+        return switch (reason) {
+            .cancelled, .steered => "stopped",
+            .timed_out => "timed out",
+            .run_limit => "limit reached",
+        };
+    }
 };
 
 /// What a tool row shows under its line, from the call's arguments.
@@ -136,7 +169,12 @@ pub const Tool = struct {
     presentation: ?Presentation = null,
     verb: ToolVerb = .other,
     retained: u32 = 0,
+    /// The calls that a script made, from its result; 0: not known.
+    calls: u32 = 0,
     subject: Span = .{},
+    /// The whole code of a script that the server repaired before the run; empty: the code of
+    /// the arguments ran.
+    source: Span = .{},
     /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
     call_id: Span = .{},
     block: Span = .{},
@@ -162,14 +200,20 @@ pub const Tool = struct {
     verb_text: Span = .{},
     /// Subagent run id referenced by this tool call (e.g. `msg`, `subagent`, `wait`).
     run: Span = .{},
-    /// Executed Lua form of a native codemode call; empty when absent.
-    executed: Span = .{},
-    /// Live Lua display JSON from `item.updated` (`x-ymir/lua_display`); empty when absent.
-    lua_display: Span = .{},
     /// Live transient tool progress line from `item.updated` (`status_text`); empty when absent.
     status_text: Span = .{},
     /// Whether this tool call carries a message row (`x-ymir/message`).
     is_message: bool = false,
+    /// The line (from 1) of a script's source that its error names; 0: none is known.
+    error_line: u32 = 0,
+    /// Why the failed call stopped; null: it failed on its own, or the reason is not known.
+    stop_reason: ?StopReason = null,
+
+    /// Whether the user or a message stopped the call: it did not fail.
+    pub fn is_quiet_stop(tool: Tool) bool {
+        const reason = tool.stop_reason orelse return false;
+        return !reason.is_failure();
+    }
 };
 
 pub const Compaction = struct {
@@ -296,16 +340,14 @@ pub const RowView = struct {
     /// A tool row's block (`Tool.block`); empty for other rows.
     block: []const u8,
     subject: []const u8 = "",
+    /// The code that ran when it is not `subject` (`Tool.source`); empty for other rows.
+    source: []const u8 = "",
     /// A tool row's patch (`Tool.patch`); empty for other rows.
     patch: []const u8,
     /// Server-supplied tool verb (`Tool.verb_text`); empty for other rows.
     tool_verb: []const u8 = "",
     /// Subagent run id referenced by a tool row (`Tool.run`); empty for other rows.
     tool_run: []const u8 = "",
-    /// Executed Lua form of a native codemode call (`Tool.executed`); empty for other rows.
-    executed: []const u8 = "",
-    /// Live Lua display JSON (`Tool.lua_display`); empty for other rows.
-    lua_display: []const u8 = "",
     /// Live transient tool progress line (`Tool.status_text`); empty for other rows.
     status_text: []const u8 = "",
     detail: Detail,
@@ -560,6 +602,7 @@ pub const Timeline = struct {
             .body = timeline.text(data.body),
             .extra = timeline.text(data.extra),
             .subject = if (data.detail == .tool) timeline.text(data.detail.tool.subject) else "",
+            .source = if (data.detail == .tool) timeline.text(data.detail.tool.source) else "",
             .default_text = if (data.detail == .request)
                 timeline.text(data.detail.request.default_text)
             else
@@ -571,11 +614,6 @@ pub const Timeline = struct {
             else
                 "",
             .tool_run = if (data.detail == .tool) timeline.text(data.detail.tool.run) else "",
-            .executed = if (data.detail == .tool) timeline.text(data.detail.tool.executed) else "",
-            .lua_display = if (data.detail == .tool)
-                timeline.text(data.detail.tool.lua_display)
-            else
-                "",
             .status_text = if (data.detail == .tool)
                 timeline.text(data.detail.tool.status_text)
             else
@@ -889,6 +927,7 @@ pub const Timeline = struct {
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
                 tool.verb = std.meta.stringToEnum(ToolVerb, fields.tool) orelse .other;
                 tool.presentation = fields.@"x-ymir/presentation";
+                tool.calls = count_of(fields.result, "calls");
                 tool.retained = 0;
                 if (retained_envelope(fields.result)) |nested| {
                     if (nested.get("calls")) |calls| {
@@ -915,19 +954,18 @@ pub const Timeline = struct {
                     }
                 }
                 try timeline.set(&tool.subject, subject);
+                const source = if (tool.verb == .codemode and fields.result == .object)
+                    string_field(fields.result.object, "source") orelse ""
+                else
+                    "";
+                try timeline.set(&tool.source, source);
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
                 try timeline.set(&tool.verb_text, fields.tool_verb);
-                try timeline.set(&tool.executed, fields.executed orelse "");
-                // Started and completed items carry the display; an item without one keeps any
-                // update's.
-                if (fields.@"x-ymir/lua_display") |display| {
-                    if (display != .null) {
-                        const json = try std.json.Stringify.valueAlloc(scratch, display, .{});
-                        try timeline.set(&tool.lua_display, json);
-                    }
-                }
                 if (data.state != .running) try timeline.set(&tool.status_text, "");
                 tool.is_message = fields.@"x-ymir/message";
+                const failed = data.state == .failed;
+                tool.error_line = if (failed) error_line_of(fields.result) else 0;
+                tool.stop_reason = if (failed) stop_reason_of(fields) else null;
                 const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
                         string_field(fields.args.object, "to") orelse
@@ -949,6 +987,7 @@ pub const Timeline = struct {
                 // The real patch shows instead of the changes the arguments name.
                 var block = try tool_block(scratch, fields.tool, fields.args);
                 if (patch.len > 0 and block.kind == .diff) block = .{};
+                if (source.len > 0) block.text = whole_lines_prefix(source, BLOCK_BYTES_MAX);
                 try timeline.set(&tool.block, block.text);
                 tool.block_kind = block.kind;
                 try timeline.set(&tool.patch, patch);
@@ -1039,13 +1078,12 @@ pub const Timeline = struct {
         }
         if (detail_old == .tool and data.detail != .tool) {
             timeline.drop(detail_old.tool.subject);
+            timeline.drop(detail_old.tool.source);
             timeline.drop(detail_old.tool.call_id);
             timeline.drop(detail_old.tool.block);
             timeline.drop(detail_old.tool.patch);
             timeline.drop(detail_old.tool.verb_text);
             timeline.drop(detail_old.tool.run);
-            timeline.drop(detail_old.tool.executed);
-            timeline.drop(detail_old.tool.lua_display);
             timeline.drop(detail_old.tool.status_text);
         }
         const is_compacting = data.kind == .compaction and data.state == .running;
@@ -1142,34 +1180,16 @@ pub const Timeline = struct {
         return .applied;
     }
 
-    /// `item.updated`: updates live `x-ymir/lua_display` and `status_text` on tool rows and
-    /// replaces code spans for the fields named in `x-ymir/highlight`.
+    /// `item.updated`: updates the live `status_text` of tool rows and replaces code spans for the
+    /// fields named in `x-ymir/highlight`.
     fn update_item(
         timeline: *Timeline,
         scratch: Allocator,
         update: wire.ItemUpdatedData,
     ) Error!Change {
-        const has_lua_display = if (update.@"x-ymir/lua_display") |v| v != .null else false;
-        const has_status_text = update.status_text != null;
-        if (update.@"x-ymir/highlight" == .null and !has_lua_display and !has_status_text) {
-            return .ignored;
-        }
+        if (update.@"x-ymir/highlight" == .null and update.status_text == null) return .ignored;
         const index = timeline.find(update.item) orelse return .ignored;
         var changed = false;
-        if (has_lua_display) {
-            const detail = &timeline.rows.items(.detail)[index];
-            if (detail.* == .tool) {
-                const json = try std.json.Stringify.valueAlloc(
-                    scratch,
-                    update.@"x-ymir/lua_display".?,
-                    .{},
-                );
-                if (!std.mem.eql(u8, timeline.text(detail.tool.lua_display), json)) {
-                    try timeline.set(&detail.tool.lua_display, json);
-                    changed = true;
-                }
-            }
-        }
         if (update.status_text) |status| {
             const detail = &timeline.rows.items(.detail)[index];
             if (detail.* == .tool) {
@@ -1313,13 +1333,12 @@ pub const Timeline = struct {
         for (timeline.rows.items(.detail)) |*detail| switch (detail.*) {
             .tool => |*tool| {
                 move(old, &fresh, &tool.subject);
+                move(old, &fresh, &tool.source);
                 move(old, &fresh, &tool.call_id);
                 move(old, &fresh, &tool.block);
                 move(old, &fresh, &tool.patch);
                 move(old, &fresh, &tool.verb_text);
                 move(old, &fresh, &tool.run);
-                move(old, &fresh, &tool.executed);
-                move(old, &fresh, &tool.lua_display);
                 move(old, &fresh, &tool.status_text);
             },
             .request => |*request_row| {
@@ -1349,7 +1368,7 @@ fn shift_row(row: *Row, bytes: u32, spans: u32, rows: u32) void {
         .tool => |*tool| {
             const texts = [_]*Span{
                 &tool.subject,     &tool.call_id, &tool.block, &tool.patch,
-                &tool.status_text,
+                &tool.status_text, &tool.source,
             };
             for (texts) |span| span.start += bytes;
             if (tool.parent.get()) |parent| tool.parent = .of(parent + rows);
@@ -1379,6 +1398,31 @@ fn move(old: []const u8, fresh: *std.ArrayList(u8), span: *Span) void {
     const start: u32 = @intCast(fresh.items.len);
     fresh.appendSliceAssumeCapacity(old[span.start..][0..span.len]);
     span.start = start;
+}
+
+/// The count or the line that a script's details name `key`; 0: none.
+fn count_of(result: wire.Value, key: []const u8) u32 {
+    if (result != .object) return 0;
+    const value = result.object.get(key) orelse return 0;
+    return if (value == .integer) std.math.cast(u32, value.integer) orelse 0 else 0;
+}
+
+/// The line of the shown code that the error of a script names; 0: none. A resumed run names a
+/// line of the script that it resumed, and the card shows the `resume{}` call.
+fn error_line_of(result: wire.Value) u32 {
+    if (result != .object) return 0;
+    const resumed = result.object.get("resumed") orelse wire.Value.null;
+    if (resumed == .bool and resumed.bool) return 0;
+    return count_of(result, "error_line");
+}
+
+/// Why a failed call stopped, when its details name a reason that this client knows. With no
+/// reason the call shows as a failure, also when its text is "interrupted": an older server gave
+/// that text for each end of a turn, and the status of the turn does not say who ended it.
+fn stop_reason_of(fields: wire.ToolCallData) ?StopReason {
+    if (fields.result != .object) return null;
+    const reason = fields.result.object.get("stop_reason") orelse return null;
+    return if (reason == .string) std.meta.stringToEnum(StopReason, reason.string) else null;
 }
 
 fn state_of(status: wire.ItemStatus) State {
@@ -1543,7 +1587,7 @@ fn code_of_highlights(
         const field = std.meta.stringToEnum(HighlightField, field_name) orelse continue;
         const target: CodeTarget = switch (field) {
             .text, .output => .body,
-            .@"args.code" => .block,
+            .@"args.code", .@"result.source" => .block,
             .@"result.patch", .@"x-ymir/nested" => .patch,
         };
         var base: u32 = 0;
@@ -2265,10 +2309,25 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     );
     try testing.expectEqual(0, script.body_code.len);
     try testing.expectEqual(0, script.patch_code.len);
+    // After a repair the block is the code that ran, and the spans are offsets in it.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\ "args":{"code":"local\nx = 1"},"result":{"source":"--\nlocal x = 1"},"x-ymir/highlight":[
+        \\  {"field":"result.source","spans":[[3,5,1]]}]}}}
+    );
+    const repaired = timeline.row(0);
+    try testing.expectEqualStrings("local\nx = 1", repaired.subject);
+    try testing.expectEqualStrings("--\nlocal x = 1", repaired.source);
+    try testing.expectEqualStrings(
+        "keyword local\n",
+        try spans_text(arena, repaired.block, repaired.block_code),
+    );
 
     // An edit's patch: its spans are offsets in the patch.
     _ = try apply_text(&timeline, arena,
-        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\{"seq":3,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
         \\ "args":{"path":"a.zig","old":"a","new":"b"},
         \\ "result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-const a\n+var b\n"},
         \\ "x-ymir/highlight":[{"field":"result.patch","spans":[[13,5,1],[22,3,1]]}]}}}
@@ -2281,14 +2340,16 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     // A tool's output spans count only when the output shows; a block that is not a script
     // takes none.
     _ = try apply_text(&timeline, arena,
-        \\{"seq":3,"session":"s","type":"item.completed","data":{"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\{"seq":4,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
         \\ "args":{"path":"a.zig","old":"a","new":"b"},"output":"",
         \\ "x-ymir/highlight":[{"field":"output","spans":[[0,1,1]]},{"field":"args.code","spans":[[0,1,1]]}]}}}
     );
     try testing.expectEqual(0, timeline.row(2).body_code.len);
     try testing.expectEqual(0, timeline.row(2).block_code.len);
     _ = try apply_text(&timeline, arena,
-        \\{"seq":4,"session":"s","type":"item.completed","data":{"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"read",
+        \\{"seq":5,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"read",
         \\ "args":{"path":"a.lua"},"output":"return nil",
         \\ "x-ymir/highlight":[{"field":"output","spans":[[0,6,2],[7,3,7]]}]}}}
     );
@@ -2389,8 +2450,8 @@ test "timeline: item.updated replaces the spans of the texts it names; a delta d
     try testing.expectEqual(2, timeline.dead_spans);
 }
 
-// no reference test: Zig timeline storage of request timeout, mention bytes and lua_display
-test "timeline: stores request timeout, user mention bytes, image count and lua_display cleanly" {
+// no reference test: Zig timeline storage of request timeout and mention bytes
+test "timeline: stores request timeout, user mention bytes and image count cleanly" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2419,22 +2480,60 @@ test "timeline: stores request timeout, user mention bytes, image count and lua_
         \\"x-ymir/message":true}}}
     );
     try testing.expect(timeline.row(2).detail.tool.is_message);
-    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"session":"s","type":"item.updated","data":{"item":"t_1",
-        \\"x-ymir/lua_display":{"lines":["step 1"]}}}
-    ));
-    try testing.expectEqualStrings("{\"lines\":[\"step 1\"]}", timeline.row(2).lua_display);
+    // The client makes the layout of a script itself: the server's display changes no row.
     try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
         \\{"session":"s","type":"item.updated","data":{"item":"t_1",
         \\"x-ymir/lua_display":{"lines":["step 1"]}}}
     ));
-    // The completed item's display replaces the update's.
-    _ = try apply_text(&timeline, arena,
-        \\{"session":"s","seq":4,"type":"item.completed","data":{"id":"t_1",
-        \\"kind":"tool_call","status":"completed","data":{"tool":"codemode",
-        \\"x-ymir/lua_display":{"lines":["done"]}}}}
-    );
-    try testing.expectEqualStrings("{\"lines\":[\"done\"]}", timeline.row(2).lua_display);
+}
+
+test "timeline: a failed script keeps the line of its error and why it stopped" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct {
+        status: []const u8 = "failed",
+        fields: []const u8,
+        line: u32 = 0,
+        reason: ?StopReason = null,
+    };
+    const cases = [_]Case{
+        .{ .fields = "\"result\":{\"error_line\":7,\"stop_reason\":null}", .line = 7 },
+        .{ .fields = "\"result\":{\"stop_reason\":\"cancelled\"}", .reason = .cancelled },
+        .{ .fields = "\"result\":{\"stop_reason\":\"steered\"}", .reason = .steered },
+        .{ .fields = "\"result\":{\"stop_reason\":\"timed_out\"}", .reason = .timed_out },
+        .{ .fields = "\"result\":{\"stop_reason\":\"run_limit\"}", .reason = .run_limit },
+        // An older server: each end of a turn gave this text, so no person is named.
+        .{ .fields = "\"error\":\"interrupted\"" },
+        .{ .fields = "\"result\":{\"stop_reason\":\"turn_failed\"},\"error\":\"interrupted\"" },
+        // The line of a resumed run is a line of the script that it resumed.
+        .{ .fields = "\"result\":{\"error_line\":7,\"resumed\":true}" },
+        // Another server: a reason that is not known, one of another type, and none.
+        .{ .fields = "\"result\":{\"stop_reason\":\"new_reason\"}" },
+        .{ .fields = "\"result\":{\"error_line\":-1,\"stop_reason\":1}" },
+        .{ .fields = "\"result\":{\"ms\":1}" },
+        .{
+            .status = "completed",
+            .fields = "\"result\":{\"error_line\":7,\"stop_reason\":\"timed_out\"}",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.fields});
+        var timeline: Timeline = .init(testing.allocator);
+        defer timeline.deinit();
+        const event = try std.mem.concat(arena, u8, &.{
+            "{\"session\":\"s\",\"seq\":1,\"type\":\"item.completed\",\"data\":{\"id\":\"t_1\",",
+            "\"kind\":\"tool_call\",\"status\":\"",
+            case.status,
+            "\",\"data\":{\"tool\":\"codemode\",",
+            case.fields,
+            "}}}",
+        });
+        _ = try apply_text(&timeline, arena, event);
+        const tool = timeline.row(0).detail.tool;
+        try testing.expectEqual(case.line, tool.error_line);
+        try testing.expectEqual(case.reason, tool.stop_reason);
+    }
 }
 
 // no reference test: git grep -n 'session_status' a0301b53d -- 'src/*_test.odin' finds none.

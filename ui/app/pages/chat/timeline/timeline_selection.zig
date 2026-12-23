@@ -45,7 +45,7 @@ pub fn row_visible_in_span(sources: Sources, row_i: u32) bool {
     };
 }
 
-pub const Source = enum { body, input, display, executed, output };
+pub const Source = enum { body, input, display, output };
 
 /// Borrowed for one call: positions keep offsets, never slices into the display caches.
 pub const Sources = struct {
@@ -67,7 +67,7 @@ pub const Position = struct {
         const row = sources.timeline.row(i);
         if (!selectable_kind(row.kind)) return null;
         switch (p.source) {
-            .input, .executed, .display => if (p.source != sources.view.input_source(row)) {
+            .input, .display => if (p.source != sources.view.input_source(row)) {
                 return null;
             },
             .body, .output => {},
