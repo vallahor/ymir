@@ -288,7 +288,9 @@ fn c7(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
         if (covered) wide = "";
     }
     if (wide.len > 0) wide = try arena.print("\nif r.ok then text({s}) end", .{wide});
-    return arena.print("{s}\nlocal r = {s}\ntext(r){s}", .{ prompts.composite_text(.c7), tests, wide });
+    return arena.print("{s}\nlocal r = {s}\ntext(r){s}", .{
+        prompts.composite_text(.c7), tests, wide,
+    });
 }
 
 /// No edit is pending when the check passed: the done check passed, the batch only verified
@@ -318,7 +320,9 @@ fn c9(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
     const key = try std.mem.join(arena, " ", state.changed.items);
     if (!try once(state, try arena.print("C9 {s}", .{key}))) return "";
     return arena.print("{s}\n{s}\nedit{{path=\"<the file with the bug>\", lines={{<first>, " ++
-        "<last>}}, replace=[=[<the fix>]=]}}\ntext({s})", .{ prompts.composite_text(.c9), red, green });
+        "<last>}}, replace=[=[<the fix>]=]}}\ntext({s})", .{
+        prompts.composite_text(.c9), red, green,
+    });
 }
 
 /// tests{packages={<the changed files' folders>}<rest>}.
