@@ -515,7 +515,7 @@ pub fn DsContext(comptime Spec: type) type {
         }
 
         pub fn use_keyed_state(cx: *Cx, comptime T: type, tag: u32, initial: T) Error!*T {
-            return cx.core.state_at(T, cx.core.current_element(), tag, initial);
+            return cx.core.state_at(T, cx.core.state_owner(), tag, initial);
         }
 
         pub const OverrideGuard = struct {

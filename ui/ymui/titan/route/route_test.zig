@@ -451,3 +451,34 @@ fn no_setup(_: *Services) void {}
 test "route: each node of the session tree keeps its state" {
     try testing.expectEqual(10, try route.test_kit.check_pages(app, testing.allocator, no_setup));
 }
+
+/// Two instances of one page. Each keeps a value at the top of its `draw`, in no control.
+const TwoInstances = struct {
+    runtime: *titan.Runtime,
+    seen: [2]u32 = @splat(0),
+    first: bool = true,
+    pub fn run(two: *TwoInstances, ctx: *titan.Context) !void {
+        var core = two.runtime.begin_frame(ctx, null);
+        defer _ = two.runtime.end_frame();
+        for (&two.seen, 0..) |*seen, slot| {
+            const mark = try ctx.open_scope(1, @intCast(slot), 0);
+            defer ctx.close_scope(mark);
+            const value = try core.use_state(u32, 0);
+            if (two.first and slot == 0) value.* = 7;
+            seen.* = value.*;
+        }
+        two.first = false;
+    }
+};
+
+test "route: a value of use_state at the top of draw belongs to one instance" {
+    var h: titan.testing.TestHarness(TwoInstances) = try .init(testing.allocator, .{});
+    defer h.deinit();
+    var runtime: titan.Runtime = try .init(testing.allocator, .{});
+    defer runtime.deinit(testing.allocator);
+    var two: TwoInstances = .{ .runtime = &runtime };
+    for (0..2) |_| {
+        _ = try h.frame(&two);
+        try testing.expectEqual([2]u32{ 7, 0 }, two.seen);
+    }
+}
