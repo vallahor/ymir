@@ -650,7 +650,8 @@ pub const CallBudgetGuard = struct {
 /// A call that ended, for the failure summary or the "already ran" list.
 const Call = failure_module.Call;
 
-/// Why a run stopped before its end.
+/// Why a run stopped before its end. The details of the call send the tag as `stop_reason`; the
+/// clients read it as `StopReason` in ui/client/timeline.zig.
 const Stop = enum { cancelled, timed_out, steered, run_limit };
 
 /// The run's time limit, in milliseconds of the awake clock.
@@ -2896,7 +2897,7 @@ fn refusal(
 ) Allocator.Error!Result {
     const text = if (head.len > 0) try arena.print("[{s}]\n{s}", .{ head, body }) else body;
     const line = error_line(body);
-    const details = try run_details(arena, null, "", code_bytes, text.len, line, 0, false);
+    const details = try run_details(arena, null, "", code_bytes, text.len, line, 0, null);
     return .{ .text = text, .details_json = details, .failed = true };
 }
 
@@ -2928,7 +2929,7 @@ fn syntax_refusal(
         text.len,
         line,
         open,
-        false,
+        null,
     );
     return .{ .text = text, .details_json = details, .failed = true };
 }
@@ -11840,7 +11841,7 @@ fn run_details(
     output_bytes: usize,
     line: u32,
     open: u32,
-    stopped: bool,
+    stop: ?Stop,
 ) Allocator.Error![]const u8 {
     // The codec keeps a growable byte buffer, not a fixed scratch arena. It does not track
     // scratch use separately. The job API does not expose a scheduler queue count.
@@ -11850,7 +11851,7 @@ fn run_details(
             "\"native_scratch_peak_used\":0," ++
             "\"job_arg_retained_peak\":{d},\"job_result_retained_peak\":{d},\"queued\":0," ++
             "\"near_limits\":[{s}],\"error_line\":{d},\"open_line\":{d}," ++
-            "\"stopped\":{}}}",
+            "\"stop_reason\":{s}{s}{s}}}",
         .{
             executed_field,
             if (runner) |r| r.calls.items.len else 0,
@@ -11863,7 +11864,9 @@ fn run_details(
             if (runner) |r| try near_limits(arena, r) else "",
             line,
             open,
-            stopped,
+            if (stop != null) "\"" else "",
+            if (stop) |reason| @tagName(reason) else "null",
+            if (stop != null) "\"" else "",
         },
     );
 }
@@ -12248,7 +12251,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         text.len,
         line,
         open,
-        end == .stopped,
+        if (end == .stopped) runner.stop orelse .cancelled else null,
     );
     // A read missed and the script printed: the output is valid and the error is a part
     // of the text. The result is an error only when it has nothing else.

@@ -3581,6 +3581,41 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
     try rig.quit();
 }
 
+test "tui script card: a stop is quiet, a time limit or a run limit is a failure" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const Case = struct { reason: []const u8, header: []const u8, failure: bool };
+    const cases = [_]Case{
+        .{ .reason = "\"cancelled\"", .header = "1 call · stopped ■ ▸", .failure = false },
+        .{ .reason = "\"steered\"", .header = "1 call · stopped ■ ▸", .failure = false },
+        .{ .reason = "\"timed_out\"", .header = "1 call · timed out ✗ ▸", .failure = true },
+        .{ .reason = "\"run_limit\"", .header = "1 call · limit reached ✗ ▸", .failure = true },
+        // A reason of a newer server, and none: a plain failure.
+        .{ .reason = "\"new_reason\"", .header = "1 call ✗ ▸", .failure = true },
+        .{ .reason = "null", .header = "1 call ✗ ▸", .failure = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.reason});
+        var rig: RequestRig = undefined;
+        try rig.start();
+        defer rig.deinit();
+        const fields = try rig.arena_state.allocator().print(
+            ",\"result\":{{\"stop_reason\":{s}}},\"error\":\"why\"",
+            .{case.reason},
+        );
+        try send_script(&rig, "s1", .failed, fields);
+        try rig.wait_for(case.header);
+        try rig.wait_for("why");
+        const terminal = &rig.screen.terminal;
+        const at = vt_find_ascii(terminal, "why") orelse return error.MissingOutput;
+        const color = vt_cell_style(terminal, at.x, at.y).fg_color.value();
+        const danger = color == .rgb and
+            color.rgb.r == 171 and color.rgb.g == 131 and color.rgb.b == 134;
+        try testing.expectEqual(case.failure, danger);
+        try rig.quit();
+    }
+}
+
 test "tui script card: a call that passes, runs or was stopped has no failure mark" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;

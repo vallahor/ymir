@@ -112,6 +112,32 @@ pub const Answer = union(enum) {
     cancelled,
 };
 
+/// Why a script stopped before its end: the `stop_reason` of its details (`Stop` in the server's
+/// codemode.zig).
+pub const StopReason = enum {
+    cancelled,
+    steered,
+    timed_out,
+    run_limit,
+
+    /// A limit ended the script, so the call failed. The user or a message ended the others.
+    pub fn is_failure(reason: StopReason) bool {
+        return switch (reason) {
+            .cancelled, .steered => false,
+            .timed_out, .run_limit => true,
+        };
+    }
+
+    /// The words of the reason in the header of the script's card.
+    pub fn label(reason: StopReason) []const u8 {
+        return switch (reason) {
+            .cancelled, .steered => "stopped",
+            .timed_out => "timed out",
+            .run_limit => "limit reached",
+        };
+    }
+};
+
 /// What a tool row shows under its line, from the call's arguments.
 pub const BlockKind = enum(u8) {
     none,
@@ -168,8 +194,14 @@ pub const Tool = struct {
     is_message: bool = false,
     /// The line (from 1) of a script's source that its error names; 0: none is known.
     error_line: u32 = 0,
-    /// The call failed because it was stopped, not from an error of its own.
-    stopped: bool = false,
+    /// Why the failed call stopped; null: it failed on its own, or the reason is not known.
+    stop_reason: ?StopReason = null,
+
+    /// Whether the user or a message stopped the call: it did not fail.
+    pub fn is_quiet_stop(tool: Tool) bool {
+        const reason = tool.stop_reason orelse return false;
+        return !reason.is_failure();
+    }
 };
 
 pub const Compaction = struct {
@@ -890,7 +922,7 @@ pub const Timeline = struct {
                 tool.is_message = fields.@"x-ymir/message";
                 const failed = data.state == .failed;
                 tool.error_line = if (failed) error_line_of(fields.result) else 0;
-                tool.stopped = failed and stopped_of(fields);
+                tool.stop_reason = if (failed) stop_reason_of(fields) else null;
                 const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
                         string_field(fields.args.object, "to") orelse
@@ -1324,14 +1356,16 @@ fn error_line_of(result: wire.Value) u32 {
     return if (line == .integer) std.math.cast(u32, line.integer) orelse 0 else 0;
 }
 
-/// Whether a failed call was stopped: its details say so, or the server closed it with no result
-/// of its own (`TOOL_INTERRUPTED` of the server's runner).
-fn stopped_of(fields: wire.ToolCallData) bool {
+/// Why a failed call stopped: its details name the reason, or its turn ended before it did
+/// (`TOOL_INTERRUPTED` of the server's runner). A reason that this client does not know is null,
+/// so the call shows as a failure.
+fn stop_reason_of(fields: wire.ToolCallData) ?StopReason {
     if (fields.result == .object) {
-        const stopped = fields.result.object.get("stopped") orelse wire.Value.null;
-        if (stopped == .bool and stopped.bool) return true;
+        const reason = fields.result.object.get("stop_reason") orelse wire.Value.null;
+        if (reason == .string) return std.meta.stringToEnum(StopReason, reason.string);
     }
-    return std.mem.eql(u8, fields.@"error" orelse "", "interrupted");
+    const interrupted = std.mem.eql(u8, fields.@"error" orelse "", "interrupted");
+    return if (interrupted) .cancelled else null;
 }
 
 fn state_of(status: wire.ItemStatus) State {
@@ -2379,39 +2413,35 @@ test "timeline: stores request timeout, user mention bytes and image count clean
     ));
 }
 
-test "timeline: a failed script keeps the line of its error and whether it was stopped" {
+test "timeline: a failed script keeps the line of its error and why it stopped" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const Case = struct { status: []const u8, fields: []const u8, line: u32, stopped: bool };
+    const Case = struct {
+        status: []const u8 = "failed",
+        fields: []const u8,
+        line: u32 = 0,
+        reason: ?StopReason = null,
+    };
     const cases = [_]Case{
-        .{
-            .status = "failed",
-            .fields = "\"result\":{\"error_line\":7,\"stopped\":false},\"error\":\"boom\"",
-            .line = 7,
-            .stopped = false,
-        },
-        .{
-            .status = "failed",
-            .fields = "\"result\":{\"error_line\":0,\"stopped\":true},\"error\":\"[stopped]\"",
-            .line = 0,
-            .stopped = true,
-        },
-        .{ .status = "failed", .fields = "\"error\":\"interrupted\"", .line = 0, .stopped = true },
-        .{
-            .status = "failed",
-            .fields = "\"result\":{\"error_line\":-1,\"stopped\":1},\"error\":\"boom\"",
-            .line = 0,
-            .stopped = false,
-        },
+        .{ .fields = "\"result\":{\"error_line\":7,\"stop_reason\":null}", .line = 7 },
+        .{ .fields = "\"result\":{\"stop_reason\":\"cancelled\"}", .reason = .cancelled },
+        .{ .fields = "\"result\":{\"stop_reason\":\"steered\"}", .reason = .steered },
+        .{ .fields = "\"result\":{\"stop_reason\":\"timed_out\"}", .reason = .timed_out },
+        .{ .fields = "\"result\":{\"stop_reason\":\"run_limit\"}", .reason = .run_limit },
+        // The turn ended before the call did: there is no result.
+        .{ .fields = "\"error\":\"interrupted\"", .reason = .cancelled },
+        // Another server: a reason that is not known, one of another type, and none.
+        .{ .fields = "\"result\":{\"stop_reason\":\"new_reason\"}" },
+        .{ .fields = "\"result\":{\"error_line\":-1,\"stop_reason\":1}" },
+        .{ .fields = "\"result\":{\"ms\":1}" },
         .{
             .status = "completed",
-            .fields = "\"result\":{\"error_line\":7,\"stopped\":true}",
-            .line = 0,
-            .stopped = false,
+            .fields = "\"result\":{\"error_line\":7,\"stop_reason\":\"timed_out\"}",
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.fields});
         var timeline: Timeline = .init(testing.allocator);
         defer timeline.deinit();
         const event = try std.mem.concat(arena, u8, &.{
@@ -2425,7 +2455,7 @@ test "timeline: a failed script keeps the line of its error and whether it was s
         _ = try apply_text(&timeline, arena, event);
         const tool = timeline.row(0).detail.tool;
         try testing.expectEqual(case.line, tool.error_line);
-        try testing.expectEqual(case.stopped, tool.stopped);
+        try testing.expectEqual(case.reason, tool.stop_reason);
     }
 }
 

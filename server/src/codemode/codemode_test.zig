@@ -1649,10 +1649,10 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try r.go("while true do end", .{ .stop = &r.stop });
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
-    try expect_has(r.result.details_json, "\"stopped\":true");
+    try expect_has(r.result.details_json, "\"stop_reason\":\"cancelled\"");
     r.stop.store(false, .release);
     try r.go("read{'a'}", r.opts());
-    try expect_has(r.result.details_json, "\"stopped\":false");
+    try expect_has(r.result.details_json, "\"stop_reason\":null");
     try testing.expectEqualStrings(
         "[script error]\nread: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
             "a value without name= was given",
@@ -1708,6 +1708,7 @@ test "codemode: a steer stops the run at its next call with the output so far" {
         "x\n\n[stopped]\nsteered: a message came for you; it joins your conversation now",
         r.result.text,
     );
+    try expect_has(r.result.details_json, "\"stop_reason\":\"steered\"");
     try testing.expectEqual(0, r.fake.calls.items.len);
     // No steer: the calls run.
     steered.store(false, .release);
@@ -1860,6 +1861,7 @@ test "codemode: the script's time limit stops the run and names the calls that r
             "seconds=N extends it, up to 1 h)\nalready ran: read a ok",
         r.result.text,
     );
+    try expect_has(r.result.details_json, "\"stop_reason\":\"timed_out\"");
     // A call that is no bash does not move the deadline with its own time.
     try r.go("read{path='a', timeout=120}\nwhile true do end", o);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntimed out after 1 s "));
@@ -1901,6 +1903,7 @@ test "codemode: the call limit stops the run, names it, where it stopped and the
                 "read{path='d'}",
         ),
     );
+    try expect_has(r.result.details_json, "\"stop_reason\":\"run_limit\"");
     // pcall does not catch the stop.
     try r.go("pcall(function() for i = 1, 3 do read{path='x'} end end)\nreturn 'after'", o);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntool call limit (2) "));

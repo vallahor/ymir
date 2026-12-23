@@ -4970,14 +4970,9 @@ fn is_live(row: RowView) bool {
     return row.state == .pending or row.state == .running;
 }
 
-/// Whether `row` failed on its own: a stopped script did not.
+/// Whether `row` failed: a script that the user or a message stopped did not.
 fn is_failed(row: RowView) bool {
-    return row.state == .failed and !is_stopped(row);
-}
-
-/// Whether `row` is a script that was stopped, not one that failed on its own.
-fn is_stopped(row: RowView) bool {
-    return is_script(row) and row.detail.tool.stopped;
+    return row.state == .failed and !(is_script(row) and row.detail.tool.is_quiet_stop());
 }
 
 fn is_script(row: RowView) bool {
@@ -6766,12 +6761,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     const end = @min(window.end, message_count);
-    try view.keep_lua_displays(gpa, timeline, window.first, end);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
     var reply: ?titan.Id = null;
     var reply_body: ?kit.Markdown.Scope = null;
     var sideways = window.sideways;
+    try view.keep_lua_displays(gpa, timeline, window.first, end);
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width: f32 = switch (ctx.metrics.unit) {
         .cell => @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width,
@@ -10802,10 +10797,9 @@ fn draw_line(
                 .file_change => .file_diff,
                 else => unreachable,
             };
-            const stopped = is_stopped(row);
             const icon_color: ColorToken = switch (row.state) {
                 .running => .accent,
-                .failed => if (stopped) .muted else .danger,
+                .failed => if (is_failed(row)) .danger else .muted,
                 .pending, .completed => .muted,
             };
             const is_plan = row.detail == .tool and plan_view.is_plan_tool(row.title);
@@ -11048,9 +11042,12 @@ fn draw_line(
                     const code = elements.fmt_text("exit {d}", .{exit.?});
                     try tree.lower(ctx, small_text(code, .danger));
                 }
-                if (stopped) {
-                    try tree.lower(ctx, small_text(elements.text("stopped"), .muted));
-                } else if (failed) {
+                const stop = if (is_script(row)) row.detail.tool.stop_reason else null;
+                if (stop) |reason| {
+                    const color: ColorToken = if (reason.is_failure()) .danger else .muted;
+                    try tree.lower(ctx, small_text(elements.text(reason.label()), color));
+                }
+                if (is_failed(row)) {
                     const x: titan.command.Icon = .close;
                     const mark = elements.text(x.glyph()).icon(x).text_color(.danger);
                     try tree.lower(ctx, mark.whitespace_nowrap());

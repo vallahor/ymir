@@ -2675,29 +2675,102 @@ test "script card: the failed statement has its mark in both views, on all of it
     try testing.expectEqual(0, try failed_lines(&g));
 }
 
-test "script card: a stopped call says so and has no failure mark" {
-    const Case = struct { fields: []const u8, stopped: bool };
+test "script card: a stop is quiet, a time limit or a run limit is a failure with its reason" {
+    const Case = struct { result: []const u8, word: ?[]const u8, failure: bool };
     const cases = [_]Case{
-        .{ .fields = "\"error\":\"interrupted\"", .stopped = true },
-        .{ .fields = "\"result\":{\"stopped\":true},\"error\":\"[stopped]\"", .stopped = true },
-        .{ .fields = "\"result\":{\"stopped\":false},\"error\":\"boom\"", .stopped = false },
+        .{
+            .result = "\"stop_reason\":\"cancelled\"",
+            .word = "color=muted \"stopped\"",
+            .failure = false,
+        },
+        .{
+            .result = "\"stop_reason\":\"steered\"",
+            .word = "color=muted \"stopped\"",
+            .failure = false,
+        },
+        .{
+            .result = "\"stop_reason\":\"timed_out\"",
+            .word = "color=danger \"timed out\"",
+            .failure = true,
+        },
+        .{
+            .result = "\"stop_reason\":\"run_limit\"",
+            .word = "color=danger \"limit reached\"",
+            .failure = true,
+        },
+        // No reason, a reason of a newer server and a value of another type: a plain failure.
+        .{ .result = "\"stop_reason\":null", .word = null, .failure = true },
+        .{ .result = "\"ms\":1", .word = null, .failure = true },
+        .{ .result = "\"stop_reason\":\"new_reason\"", .word = null, .failure = true },
+        .{ .result = "\"stop_reason\":true", .word = null, .failure = true },
     };
     for (cases) |case| {
-        const fields = try std.mem.concat(
-            gpa,
-            u8,
-            &.{ "\"args\":{\"code\":\"text(1)\"},", case.fields },
+        errdefer std.debug.print("{s}\n", .{case.result});
+        const fields = try gpa.print(
+            "\"args\":{{\"code\":\"text(1)\"}},\"result\":{{{s}}},\"error\":\"why\"",
+            .{case.result},
         );
         defer gpa.free(fields);
         var f = try MarkdownFrame.init_tool("codemode", fields, "failed");
         defer f.deinit();
-        try open_group(&f);
+        _ = try f.record();
+        f.view.set_open(0, true);
         const drawn = try f.record();
-        try testing.expectEqual(case.stopped, std.mem.find(u8, drawn, "\"stopped\"") != null);
-        try testing.expectEqual(!case.stopped, std.mem.find(u8, drawn, "icon=close") != null);
-        // The header has its chevron with no pointer on the row.
-        try testing.expect(std.mem.find(u8, drawn, "icon=chevron_right") != null);
+        errdefer std.debug.print("{s}\n", .{drawn});
+        try testing.expectEqual(case.failure, std.mem.find(u8, drawn, "icon=close") != null);
+        const output = if (case.failure) "color=danger_text \"why\"" else "color=muted \"why\"";
+        try testing.expect(std.mem.find(u8, drawn, output) != null);
+        if (case.word) |word| {
+            try testing.expect(std.mem.find(u8, drawn, word) != null);
+        } else for ([_][]const u8{ "stopped", "timed out", "limit reached" }) |word| {
+            try testing.expect(std.mem.find(u8, drawn, word) == null);
+        }
     }
+}
+
+test "script card: a call that the end of its turn closed is quiet, with a chevron at rest" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"text(1)\"},\"error\":\"interrupted\"",
+        "failed",
+    );
+    defer f.deinit();
+    const drawn = try f.record();
+    try testing.expect(std.mem.find(u8, drawn, "color=muted \"stopped\"") != null);
+    try testing.expect(std.mem.find(u8, drawn, "icon=close") == null);
+    // The header has its chevron with no pointer on the row.
+    try testing.expect(std.mem.find(u8, drawn, "icon=chevron_right") != null);
+}
+
+test "script card: an open script whose layout was dropped has its code when it comes back" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const count: u32 = timeline_view.LUA_DISPLAYS_MAX + 12;
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try json.writer.writeAll("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1},\"items\":[");
+    // A failed call is not folded into a group.
+    for (0..count) |index| try json.writer.print(
+        "{s}{{\"id\":\"t{d}\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{{" ++
+            "\"tool\":\"codemode\",\"args\":{{\"code\":\"local code_{d}={{1}}\"}}," ++
+            "\"error\":\"why\"}}}}",
+        .{ if (index == 0) "" else ",", index, index },
+    );
+    try json.writer.writeAll("]}");
+    try f.load(json.written());
+    _ = try f.record();
+    for (0..count) |index| f.view.set_open(@intCast(index), true);
+    _ = try f.record();
+    try testing.expect(!f.view.lua_displays.contains(0));
+
+    f.view.goto_row(0);
+    _ = try f.record();
+    const drawn = try f.record();
+    errdefer std.debug.print("{s}\n", .{drawn});
+    // The space is of the layout: the source has none.
+    try testing.expect(std.mem.find(u8, drawn, "\"code_0 \"") != null);
+    try testing.expect(f.view.lua_displays.count() <= timeline_view.LUA_DISPLAYS_MAX);
 }
 
 test "script card: a script is laid out once for each source, not for each frame" {

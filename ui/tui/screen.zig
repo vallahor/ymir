@@ -2434,8 +2434,9 @@ fn draw_codemode_card(
 
     // Header: script icon + Script + first line; at the right calls, time, state and chevron.
     const muted: Style = .{ .fg = lines.palette.muted, .bg = bg };
+    const quiet_stop = tool.is_quiet_stop();
     const icon_style: Style = .{
-        .fg = if (tool.stopped) lines.palette.muted else state_color(lines.palette, row.state),
+        .fg = if (quiet_stop) lines.palette.muted else state_color(lines.palette, row.state),
         .bg = bg,
         .mods = .{ .bold = true },
     };
@@ -2453,7 +2454,8 @@ fn draw_codemode_card(
         const noun: []const u8 = if (total_calls == 1) "call" else "calls";
         buf_print(&meta_writer, "{d} {s}", .{ total_calls, noun });
     }
-    for ([_][]const u8{ if (tool.stopped) "stopped" else "", dur }) |part| {
+    const stop: []const u8 = if (tool.stop_reason) |reason| reason.label() else "";
+    for ([_][]const u8{ stop, dur }) |part| {
         if (part.len == 0) continue;
         if (meta_writer.end > 0) buf_write(&meta_writer, " · ");
         buf_write(&meta_writer, part);
@@ -2484,12 +2486,12 @@ fn draw_codemode_card(
         try lines.put(meta, dur_style, false);
         try lines.put_spaces(1, .{ .bg = bg });
     }
-    try lines.put(if (tool.stopped) "■" else state_icon(row.state), icon_style, false);
+    try lines.put(if (quiet_stop) "■" else state_icon(row.state), icon_style, false);
     try lines.put(if (app.tools_expanded) " ▾" else " ▸", muted, false);
     try lines.fill_row(bg);
 
     const indent: u16 = if (lines.width > 6) 2 else 0;
-    const is_failed = row.state == .failed and !tool.stopped;
+    const is_failed = row.state == .failed and !quiet_stop;
     // Do not repeat a single child's command text when collapsed; Ctrl+O reveals the Lua wrapper.
     const skip_dup_script = blk: {
         if (app.tools_expanded or is_failed or child_count != 1) break :blk false;
