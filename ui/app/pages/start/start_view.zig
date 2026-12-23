@@ -11,6 +11,8 @@ const palette_file = @import("../../layouts/overlays/palette.zig");
 const App = @import("../../app.zig").App;
 const sidebar = @import("../../layouts/sidebar/sidebar.zig");
 const timeline_layout = @import("../chat/timeline/timeline_layout.zig");
+const composer_file = @import("../chat/composer/composer.zig");
+const toasts_file = @import("../../layouts/shell/toasts.zig");
 
 const wire = ymir_client.wire;
 const elements = titan.elements;
@@ -44,7 +46,8 @@ pub const BRANCH_BYTES_MAX = 128;
 pub const BASE_REF_BYTES_MAX = 128;
 pub const PATH_BYTES_MAX = 512;
 pub const ERROR_BYTES_MAX = 256;
-pub const DRAFT_BYTES_MAX = 4096;
+/// The prompt becomes the first message of a chat, so it has the limit of the chat box.
+pub const DRAFT_BYTES_MAX = composer_file.TEXT_BYTES_MAX;
 pub const BRANCHES_MAX = 64;
 pub const WORKTREES_MAX = 32;
 pub const StartPhase = enum(u8) {
@@ -610,6 +613,9 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
         if (draft_focused and !prompt.draft_focused) app.focus = .composer;
         prompt.draft_focused = draft_focused;
         prompt.draft_len = draft_buf.len;
+        if (draft_buf.cut) {
+            app.toasts.push(.info, composer_file.TEXT_CUT, ctx.now_ms +| toasts_file.ERROR_MS);
+        }
         if (draft_input.submitted and prompt.draft().len > 0 and !start_busy) {
             if (!prompt.no_project and prompt.open and prompt.branch().len > 0) {
                 prompt.busy = true;

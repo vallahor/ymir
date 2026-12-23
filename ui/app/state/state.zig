@@ -828,7 +828,7 @@ pub fn parse(gpa: Allocator, data: []const u8, env: Env) ParseError!State {
         const text = string_of(entry.object.get("text")) orelse continue;
         const caret = whole(entry.object.get("caret") orelse continue) orelse continue;
         const at = whole(entry.object.get("at") orelse continue) orelse continue;
-        _ = try drafts.put(gpa, &state, key, text, caret, at);
+        _ = try drafts.load(gpa, &state, key, text, caret, at);
     }
     inline for (.{
         .{ "status_formats_project", &state.status_formats_project, true },

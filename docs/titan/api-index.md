@@ -2001,36 +2001,36 @@ titan.controls.text_field.paste_hook | fn | ui/ymui/titan/controls/text_field.zi
 titan.controls.text_field.drop_hook | fn | ui/ymui/titan/controls/text_field.zig:217 | fn drop_hook(field: TextField, hook: ?DropHook) TextField
 titan.controls.text_field.show | fn | ui/ymui/titan/controls/text_field.zig:224 | fn show(field: TextField, ctx: *Context, src: SourceLocation) Error!Result | Draw the one-line field in this frame. Tab reaches it and shows the focus ring.
 titan.controls.text_field.element | fn | ui/ymui/titan/controls/text_field.zig:243 | fn element(field: TextField) elements.Element | The field as an element of a tree. The element's tag, label, role, type style, size,
-titan.controls.text_field.TextBuffer | struct | ui/ymui/titan/controls/text_field.zig:292 | const TextBuffer = struct { bytes, len, typed_prefix, caret_to, anchor_to, undo_kept, version } | The text of an input: the caller's bytes, a fixed capacity.
-titan.controls.text_field.TextBuffer.init | fn | ui/ymui/titan/controls/text_field.zig:308 | fn init(bytes: []u8) TextBuffer
-titan.controls.text_field.TextBuffer.text | fn | ui/ymui/titan/controls/text_field.zig:313 | fn text(buffer: *const TextBuffer) []const u8
-titan.controls.text_field.TextBuffer.set | fn | ui/ymui/titan/controls/text_field.zig:317 | fn set(buffer: *TextBuffer, src_bytes: []const u8) error{NoSpaceLeft}!void
-titan.controls.text_field.TextBuffer.replace | fn | ui/ymui/titan/controls/text_field.zig:328 | fn replace(buffer: *TextBuffer, start: u32, end: u32, src_bytes: []const u8) u32 | Replaces the bytes from `start` to `end` with `value`, cut at a codepoint boundary to
-titan.controls.text_field.desired_line_count | fn | ui/ymui/titan/controls/text_field.zig:616 | fn desired_line_count(ctx: *const Context, text: []const u8, text_role: metrics.TextRole, wrap_w: f32, lines_max: u16) u16 | Counts at most `lines_max` visual rows without allocating or changing the input state.
-titan.controls.text_field.desired_line_count_with_chips | fn | ui/ymui/titan/controls/text_field.zig:627 | fn desired_line_count_with_chips(ctx: *const Context, text: []const u8, text_role: metrics.TextRole, wrap_w: f32, lines_max: u16, chips: ?text_edit.Chips, ch... | Counts at most `lines_max` visual rows using atomic and visual chip widths.
-titan.controls.text_field.EnterKey | enum | ui/ymui/titan/controls/text_field.zig:736 | const EnterKey = enum(u8) { new_line, submit } | What Enter does in an input of many lines.
-titan.controls.text_field.Presentation | enum | ui/ymui/titan/controls/text_field.zig:744 | const Presentation = enum(u8) { plain, password, password_with_reveal }
-titan.controls.text_field.EscapeKey | enum | ui/ymui/titan/controls/text_field.zig:751 | const EscapeKey = enum(u8) { deselect, clear }
-titan.controls.text_field.resolved_accessible_name | fn | ui/ymui/titan/controls/text_field.zig:754 | fn resolved_accessible_name(ctx: *const Context, options: FieldOptions, masked: bool) []const u8 | Resolves the accessible name for a text field, falling back cleanly when no placeholder exists.
-titan.controls.text_field.FieldOptions | struct | ui/ymui/titan/controls/text_field.zig:770 | const FieldOptions = struct { accessible_label, key, tag, role, type_style, multiline, wrap_width, enter, escape, history_keys, focus, lines, min_line_height...
-titan.controls.text_field.CodeLook | struct | ui/ymui/titan/controls/text_field.zig:830 | const CodeLook = struct { line_numbers, current_line, spans, match, folds, decorations }
-titan.controls.text_field.CodeLook.Span | struct | ui/ymui/titan/controls/text_field.zig:831 | const Span = struct { start, end, role }
-titan.controls.text_field.CodeLook.Range | struct | ui/ymui/titan/controls/text_field.zig:832 | const Range = struct { start, end }
-titan.controls.text_field.CodeLook.Decoration | struct | ui/ymui/titan/controls/text_field.zig:833 | const Decoration = struct { range, color }
-titan.controls.text_field.CodeLook.SPANS_MAX | const | ui/ymui/titan/controls/text_field.zig:834 | const SPANS_MAX = 512
-titan.controls.text_field.CodeLook.FOLDS_MAX | const | ui/ymui/titan/controls/text_field.zig:835 | const FOLDS_MAX = 128
-titan.controls.text_field.CodeLook.DECORATIONS_MAX | const | ui/ymui/titan/controls/text_field.zig:836 | const DECORATIONS_MAX = 128
-titan.controls.text_field.PasteHook | struct | ui/ymui/titan/controls/text_field.zig:861 | const PasteHook = struct { context, function } | The caller's look at a paste before it goes in: the text that goes in its place (a chip), or
-titan.controls.text_field.ChipHook | struct | ui/ymui/titan/controls/text_field.zig:869 | const ChipHook = struct { context, draw, find, width, sync } | Draws a complete token in place of the default chip when it returns true.
-titan.controls.text_field.DropHook | struct | ui/ymui/titan/controls/text_field.zig:892 | const DropHook = struct { target_id, context, format } | During this call the owner formats a matched path for insertion at the current caret.
-titan.controls.text_field.Result | struct | ui/ymui/titan/controls/text_field.zig:898 | const Result = struct { prefix_since, id, anchor, changed, submitted, focused, caret }
-titan.controls.text_field.Result.Change | union | ui/ymui/titan/controls/text_field.zig:913 | const Change = union(enum) { select_all, replace_selection, clear }
-titan.controls.text_field.Result.apply | fn | ui/ymui/titan/controls/text_field.zig:917 | fn apply(result: *Result, ctx: *Context, buffer: *TextBuffer, options: FieldOptions, change: Change) Error!void | Apply a field command before leaving the frame that drew this field. Do not keep a
-titan.controls.text_field.AutoGrow | struct | ui/ymui/titan/controls/text_field.zig:962 | const AutoGrow = struct { min_lines, max_lines }
-titan.controls.text_field.CharacterCount | union | ui/ymui/titan/controls/text_field.zig:967 | const CharacterCount = union(enum) { total, limit }
-titan.controls.text_field.FieldFrame | struct | ui/ymui/titan/controls/text_field.zig:975 | const FieldFrame = struct { grow, hit, revealed, clear }
-titan.controls.text_field.draw_textarea | fn | ui/ymui/titan/controls/text_field.zig:1062 | fn draw_textarea(ctx: *Context, src: SourceLocation, buffer: *TextBuffer, options: FieldOptions, grow: ?AutoGrow, count: ?CharacterCount) Error!Result | Shared multiline text-area entry used by `Editor` when `auto_grow` or `counter` is set.
-titan.controls.text_field.draw_field | fn | ui/ymui/titan/controls/text_field.zig:1156 | fn draw_field(ctx: *Context, src: SourceLocation, buffer: *TextBuffer, options: FieldOptions, frame: FieldFrame) Error!Result | Core chained-element field drawing and editing shared by `TextField` and `Editor`.
+titan.controls.text_field.TextBuffer | struct | ui/ymui/titan/controls/text_field.zig:292 | const TextBuffer = struct { bytes, len, typed_prefix, caret_to, anchor_to, undo_kept, version, cut } | The text of an input: the caller's bytes, a fixed capacity.
+titan.controls.text_field.TextBuffer.init | fn | ui/ymui/titan/controls/text_field.zig:310 | fn init(bytes: []u8) TextBuffer
+titan.controls.text_field.TextBuffer.text | fn | ui/ymui/titan/controls/text_field.zig:315 | fn text(buffer: *const TextBuffer) []const u8
+titan.controls.text_field.TextBuffer.set | fn | ui/ymui/titan/controls/text_field.zig:319 | fn set(buffer: *TextBuffer, src_bytes: []const u8) error{NoSpaceLeft}!void
+titan.controls.text_field.TextBuffer.replace | fn | ui/ymui/titan/controls/text_field.zig:330 | fn replace(buffer: *TextBuffer, start: u32, end: u32, src_bytes: []const u8) u32 | Replaces the bytes from `start` to `end` with `value`, cut at a codepoint boundary to
+titan.controls.text_field.desired_line_count | fn | ui/ymui/titan/controls/text_field.zig:619 | fn desired_line_count(ctx: *const Context, text: []const u8, text_role: metrics.TextRole, wrap_w: f32, lines_max: u16) u16 | Counts at most `lines_max` visual rows without allocating or changing the input state.
+titan.controls.text_field.desired_line_count_with_chips | fn | ui/ymui/titan/controls/text_field.zig:630 | fn desired_line_count_with_chips(ctx: *const Context, text: []const u8, text_role: metrics.TextRole, wrap_w: f32, lines_max: u16, chips: ?text_edit.Chips, ch... | Counts at most `lines_max` visual rows using atomic and visual chip widths.
+titan.controls.text_field.EnterKey | enum | ui/ymui/titan/controls/text_field.zig:739 | const EnterKey = enum(u8) { new_line, submit } | What Enter does in an input of many lines.
+titan.controls.text_field.Presentation | enum | ui/ymui/titan/controls/text_field.zig:747 | const Presentation = enum(u8) { plain, password, password_with_reveal }
+titan.controls.text_field.EscapeKey | enum | ui/ymui/titan/controls/text_field.zig:754 | const EscapeKey = enum(u8) { deselect, clear }
+titan.controls.text_field.resolved_accessible_name | fn | ui/ymui/titan/controls/text_field.zig:757 | fn resolved_accessible_name(ctx: *const Context, options: FieldOptions, masked: bool) []const u8 | Resolves the accessible name for a text field, falling back cleanly when no placeholder exists.
+titan.controls.text_field.FieldOptions | struct | ui/ymui/titan/controls/text_field.zig:773 | const FieldOptions = struct { accessible_label, key, tag, role, type_style, multiline, wrap_width, enter, escape, history_keys, focus, lines, min_line_height...
+titan.controls.text_field.CodeLook | struct | ui/ymui/titan/controls/text_field.zig:833 | const CodeLook = struct { line_numbers, current_line, spans, match, folds, decorations }
+titan.controls.text_field.CodeLook.Span | struct | ui/ymui/titan/controls/text_field.zig:834 | const Span = struct { start, end, role }
+titan.controls.text_field.CodeLook.Range | struct | ui/ymui/titan/controls/text_field.zig:835 | const Range = struct { start, end }
+titan.controls.text_field.CodeLook.Decoration | struct | ui/ymui/titan/controls/text_field.zig:836 | const Decoration = struct { range, color }
+titan.controls.text_field.CodeLook.SPANS_MAX | const | ui/ymui/titan/controls/text_field.zig:837 | const SPANS_MAX = 512
+titan.controls.text_field.CodeLook.FOLDS_MAX | const | ui/ymui/titan/controls/text_field.zig:838 | const FOLDS_MAX = 128
+titan.controls.text_field.CodeLook.DECORATIONS_MAX | const | ui/ymui/titan/controls/text_field.zig:839 | const DECORATIONS_MAX = 128
+titan.controls.text_field.PasteHook | struct | ui/ymui/titan/controls/text_field.zig:864 | const PasteHook = struct { context, function } | The caller's look at a paste before it goes in: the text that goes in its place (a chip), or
+titan.controls.text_field.ChipHook | struct | ui/ymui/titan/controls/text_field.zig:872 | const ChipHook = struct { context, draw, find, width, sync } | Draws a complete token in place of the default chip when it returns true.
+titan.controls.text_field.DropHook | struct | ui/ymui/titan/controls/text_field.zig:895 | const DropHook = struct { target_id, context, format } | During this call the owner formats a matched path for insertion at the current caret.
+titan.controls.text_field.Result | struct | ui/ymui/titan/controls/text_field.zig:901 | const Result = struct { prefix_since, id, anchor, changed, submitted, focused, caret }
+titan.controls.text_field.Result.Change | union | ui/ymui/titan/controls/text_field.zig:916 | const Change = union(enum) { select_all, replace_selection, clear }
+titan.controls.text_field.Result.apply | fn | ui/ymui/titan/controls/text_field.zig:920 | fn apply(result: *Result, ctx: *Context, buffer: *TextBuffer, options: FieldOptions, change: Change) Error!void | Apply a field command before leaving the frame that drew this field. Do not keep a
+titan.controls.text_field.AutoGrow | struct | ui/ymui/titan/controls/text_field.zig:965 | const AutoGrow = struct { min_lines, max_lines }
+titan.controls.text_field.CharacterCount | union | ui/ymui/titan/controls/text_field.zig:970 | const CharacterCount = union(enum) { total, limit }
+titan.controls.text_field.FieldFrame | struct | ui/ymui/titan/controls/text_field.zig:978 | const FieldFrame = struct { grow, hit, revealed, clear }
+titan.controls.text_field.draw_textarea | fn | ui/ymui/titan/controls/text_field.zig:1065 | fn draw_textarea(ctx: *Context, src: SourceLocation, buffer: *TextBuffer, options: FieldOptions, grow: ?AutoGrow, count: ?CharacterCount) Error!Result | Shared multiline text-area entry used by `Editor` when `auto_grow` or `counter` is set.
+titan.controls.text_field.draw_field | fn | ui/ymui/titan/controls/text_field.zig:1159 | fn draw_field(ctx: *Context, src: SourceLocation, buffer: *TextBuffer, options: FieldOptions, frame: FieldFrame) Error!Result | Core chained-element field drawing and editing shared by `TextField` and `Editor`.
 titan.controls.text_line.new | fn | ui/ymui/titan/controls/text_line.zig:9 | fn new(text: Element, height: f32) Element | `text` in a line `height` high that fills the width of its parent.
 titan.controls.text_link.new | fn | ui/ymui/titan/controls/text_link.zig:10 | fn new(label: Element) Element | A link around the text element `label`; the caller adds `tag` and `on_click`.
 titan.controls.time_field.Time | struct | ui/ymui/titan/controls/time_field.zig:13 | const Time = struct { hour, minute, second }

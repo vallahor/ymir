@@ -892,6 +892,7 @@ pub fn current_project(app: *const App) u8 {
 }
 /// becomes the app's folder, so the session starts there (src/gui/app_ctxmenu.odin:278).
 pub fn new_session_in(app: *App, group: u8) std.mem.Allocator.Error!void {
+    if (app.current() == null and group != current_project(app) and !app.may_leave(null)) return;
     try use_project_folder(app, group);
     app.intent = .create;
     app.focus = .composer;
@@ -904,6 +905,12 @@ pub fn use_project_folder(app: *App, group: u8) std.mem.Allocator.Error!void {
     const root = app.side.projects[group].cwd.get();
     if (root.len == 0) return;
     const draft_key = try app.gpa.print("new:{s}", .{root});
+    errdefer app.gpa.free(draft_key);
+    // The text in the box is the draft of the folder that the box leaves.
+    if (app.current() == null) {
+        if (app.new_draft_key.len != 0) try app.composer.leave(app.gpa, app.new_draft_key);
+        app.composer.arrive(app.gpa, draft_key);
+    }
     app.gpa.free(app.new_draft_key);
     app.new_draft_key = draft_key;
     app.set_project_root(root);
@@ -2647,7 +2654,8 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     try draw_target_menu(app, ctx);
     try draw_ctx_menu(app, ctx);
     if (app.side.ctx_menu.open or app.cleanup.open or app.quit_dialog.open or
-        app.end_session.open or app.layout_dialog.open or app.side.drag.dragging)
+        app.end_session.open or app.held_mail.open or app.drafts_dialog.open or
+        app.layout_dialog.open or app.side.drag.dragging)
     {
         app.side.assoc_popover.close();
         return;

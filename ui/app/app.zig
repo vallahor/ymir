@@ -50,6 +50,8 @@ const toasts_file = @import("layouts/shell/toasts.zig");
 const dialogs_file = @import("layouts/overlays/dialogs.zig");
 const EndSession = @import("layouts/overlays/EndSession.zig");
 const HeldMail = @import("layouts/overlays/HeldMail.zig");
+const DraftsDialog = @import("layouts/overlays/DraftsDialog.zig");
+const drafts_file = @import("state/drafts.zig");
 const QuitDialog = @import("layouts/overlays/QuitDialog.zig");
 const LayoutDialog = @import("layouts/shell/LayoutDialog.zig");
 const ProviderUsage = @import("ymir_client").ProviderUsage;
@@ -807,6 +809,7 @@ pub const App = struct {
     cache_watch: toasts_file.CacheWatch = .{},
     spend: spend_watch.SpendWatch = .{},
     end_session: EndSession = .{},
+    drafts_dialog: DraftsDialog = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
     held_mail: HeldMail = .{},
@@ -2541,6 +2544,8 @@ pub const App = struct {
                 @memcpy(next_id_buf[0..next_id_len], view.session.text());
             }
         }
+        // The draft of a new session comes back in the box, and leaves it again for the next one.
+        if (!app.may_leave(if (next_id_len > 0) null else app.new_draft_key)) return .blocked;
         if (next_id_len > 0) {
             const next_id = next_id_buf[0..next_id_len];
             if (app.find_session(next_id)) |next_idx| {
@@ -3246,6 +3251,7 @@ pub const App = struct {
         app.shell_item_len = 0;
         app.current_len = 0;
         app.composer.clear_failure_notice();
+        if (app.new_draft_key.len != 0) app.composer.arrive(app.gpa, app.new_draft_key);
         app.release_timeline();
         app.clear_session_view(false);
         app.diff.surface = .diff;
@@ -3590,7 +3596,82 @@ pub const App = struct {
             .older_items => |target| if (target != .subagent) return .none,
             else => return .none,
         };
+        if (app.draft_stays(intent)) {
+            app.side.pending = null;
+            app.fork_before_item_len = 0;
+            return .none;
+        }
         return intent;
+    }
+
+    /// The user goes on to another session, and a draft limit refuses the text in the box: the
+    /// box keeps the session and the text, and the notice says why.
+    fn draft_stays(app: *App, intent: Intent) bool {
+        return switch (intent) {
+            .open => |index| index < app.sessions.items.len and
+                !app.may_leave(app.session_id(index)),
+            .create => app.current() != null and !app.may_leave(null),
+            .open_hub => app.current() != null and !app.may_leave(app.new_draft_key),
+            .btw, .fork_session => !app.may_leave(null),
+            .btw_leave, .btw_close => if (app.current()) |id|
+                !app.may_leave(app.btw.parent_of(id))
+            else
+                false,
+            else => false,
+        };
+    }
+
+    /// Whether the text in the box can become a saved draft, so that the box goes on to the
+    /// draft of `to` (null: not known). False: the notice says which limit refuses it.
+    pub fn may_leave(app: *App, to: ?[]const u8) bool {
+        const key = app.current() orelse app.new_draft_key;
+        if (key.len == 0) return true;
+        if (to) |next| if (std.mem.eql(u8, key, next)) return true;
+        const limit = app.composer.draft_full(key, to) orelse return true;
+        app.composer.refuse_draft(limit);
+        return false;
+    }
+
+    /// The list of the drafts. When the text in the box has room again, the notice and the list go.
+    fn draw_drafts_dialog(app: *App, ctx: *Context) titan.context.Error!void {
+        if (app.composer.review_drafts) {
+            app.composer.review_drafts = false;
+            app.drafts_dialog.show();
+            ctx.refresh(@src());
+        }
+        var names_buffer: [DraftsDialog.ROWS_MAX]DraftsDialog.Name = undefined;
+        const drafts = app.composer.drafts.items;
+        const names = names_buffer[0..if (app.drafts_dialog.open)
+            @min(drafts.len, names_buffer.len)
+        else
+            0];
+        for (names, drafts[0..names.len]) |*name, draft| {
+            name.* = app.draft_name(app.composer.draft_key(draft));
+        }
+        if (!try app.drafts_dialog.draw(ctx, app.gpa, &app.composer, names)) return;
+        const key = app.current() orelse app.new_draft_key;
+        if (app.composer.draft_full(key, null)) |limit| {
+            app.composer.refuse_draft(limit);
+        } else if (app.composer.notice_action == .review_drafts) {
+            app.composer.clear_notice();
+            app.drafts_dialog.open = false;
+        }
+    }
+
+    fn draft_name(app: *const App, key: []const u8) DraftsDialog.Name {
+        if (drafts_file.is_new_key(key)) return .{
+            .title = "New session",
+            .detail = std.fs.path.basename(key[drafts_file.NEW_PREFIX.len..]),
+        };
+        const index = app.find_session(key) orelse return .{ .title = key };
+        const title = app.session_title(index);
+        return .{ .title = if (title.len > 0) title else key };
+    }
+
+    fn hub_refused(app: *App, ctx: *Context) bool {
+        if (app.current() == null or app.may_leave(app.new_draft_key)) return false;
+        ctx.refresh(@src());
+        return true;
     }
 
     pub fn direct_prompt_text(app: *const App) []const u8 {
@@ -4501,7 +4582,7 @@ pub const App = struct {
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.held_mail.open or app.layout_dialog.open or
-            app.profiler.open;
+            app.profiler.open or app.drafts_dialog.open;
         var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]titan.metrics.Rect = undefined;
         const splitter_skips = if (!app.panel_maxed)
             frame_layout.splitter_rects(
@@ -4840,6 +4921,7 @@ pub const App = struct {
             app.ask(.end_session);
         }
         try app.draw_held_mail(ctx);
+        try app.draw_drafts_dialog(ctx);
         try app.layout_dialog.draw(ctx, &app.ui_state.docks);
         if (app.layout_dialog.take_saved()) |name| {
             app.dock_save_named(name);
@@ -7159,6 +7241,7 @@ pub const App = struct {
         else
             null;
         const renaming = app.side.rename.take_drawn();
+        app.composer.wall_ms = app.wall_ms;
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
@@ -7420,8 +7503,9 @@ pub const App = struct {
     fn dialog_open(app: *const App) bool {
         return app.settings_window.shown or app.usage_page.shown or app.profiler.open or
             app.layout_dialog.open or app.quit_dialog.open or app.cleanup.open or
-            app.end_session.open or app.held_mail.open or app.quick_switcher.shown or
-            app.files.finder_shown or app.status.more.card != .none;
+            app.end_session.open or app.held_mail.open or app.drafts_dialog.open or
+            app.quick_switcher.shown or app.files.finder_shown or
+            app.status.more.card != .none;
     }
 
     /// Whether the open session draws its timeline where the user can read it.
@@ -8103,6 +8187,7 @@ pub const App = struct {
     /// Leaves the open session (if any) and opens the Home Hub creation view with the draft
     /// composer focused. Creates no session and spawns no runner (lessons 128, 134).
     pub fn open_home_hub(app: *App, ctx: *Context) void {
+        if (app.hub_refused(ctx)) return;
         if (app.current()) |cur| {
             const len = @min(cur.len, app.hub_left_session_bytes.len);
             @memcpy(app.hub_left_session_bytes[0..len], cur[0..len]);
@@ -8126,12 +8211,14 @@ pub const App = struct {
 
     /// Opens the Home Hub focused on `index` (a sidebar project group) without spawning a runner.
     pub fn open_home_hub_for_project(app: *App, ctx: *Context, index: u8) void {
+        if (app.hub_refused(ctx)) return;
         app.focus_home_project(ctx, index);
         app.open_home_hub(ctx);
     }
 
     /// Opens the Home Hub in "No project" mode without spawning a runner.
     pub fn open_home_hub_no_project(app: *App, ctx: *Context) void {
+        if (app.hub_refused(ctx)) return;
         app.focus_home_no_project(ctx);
         app.open_home_hub(ctx);
     }

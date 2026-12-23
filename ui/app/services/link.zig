@@ -427,11 +427,9 @@ fn list_folder_root(
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
     defer if (!adopted) app.gpa.free(draft_key);
-    if (app.current() != null) {
-        try app.leave_session();
-    } else if (app.new_draft_key.len != 0) {
-        try app.composer.leave(app.gpa, app.new_draft_key);
-    }
+    if (!app.may_leave(draft_key)) return;
+    try app.leave_session();
+    if (app.new_draft_key.len != 0) try app.composer.leave(app.gpa, app.new_draft_key);
     enter_folder(app, root, draft_key);
     adopted = true;
 }
@@ -449,13 +447,13 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
     defer if (!adopted) app.gpa.free(draft_key);
+    if (!app.may_leave(draft_key)) return;
     if (left) |before| {
         // The left session goes on at the host; a watched queue keeps its subscription.
         try app.leave_session();
         try keep_left(app, client, before);
-    } else if (app.new_draft_key.len != 0) {
-        try app.composer.leave(app.gpa, app.new_draft_key);
     }
+    if (app.new_draft_key.len != 0) try app.composer.leave(app.gpa, app.new_draft_key);
     // The saved order lists the first folder, then the opened one on top
     // (src/state/state.odin:940-954, seed_projects and add_project).
     try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
@@ -475,6 +473,7 @@ fn enter_folder(app: *App, root: []const u8, draft_key: []u8) void {
     app.set_project(std.fs.path.basename(root));
     app.gpa.free(app.new_draft_key);
     app.new_draft_key = draft_key;
+    app.composer.arrive(app.gpa, draft_key);
     app.side.first = 0;
     app.side.first_px = 0;
     app.side.wheeled = false;

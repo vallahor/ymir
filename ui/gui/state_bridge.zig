@@ -287,12 +287,12 @@ pub fn restore_with_images(
     app.new_draft_key = try app.gpa.print("new:{s}", .{project_root});
     var scratch: std.heap.ArenaAllocator = .init(app.gpa);
     defer scratch.deinit();
-    const first = state.drafts.len -| screens.composer.DRAFTS_MAX;
-    for (state.drafts[first..]) |draft| {
+    // Every draft of the file comes back, also over a limit: only the user discards one.
+    var cut = false;
+    for (state.drafts) |draft| {
         _ = scratch.reset(.retain_capacity);
         const key = draft.key.bytes;
-        const room = screens.composer.DRAFTS_BYTES_MAX - screens.composer.TEXT_BYTES_MAX;
-        if (key.len == 0 or key.len > room) continue;
+        if (key.len == 0) continue;
         const restored = if (db) |database|
             draft_images.load(database, scratch.allocator(), app, key) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -306,8 +306,12 @@ pub fn restore_with_images(
         const value = restored orelse
             screens.markdown.clip_utf8(draft.text, screens.composer.TEXT_BYTES_MAX);
         const caret: u32 = if (restored != null) @intCast(value.len) else @intCast(@max(0, draft.caret));
+        cut = cut or (restored == null and value.len < draft.text.len);
+        app.composer.wall_ms = draft.at;
         try app.composer.put_draft(app.gpa, draft.key.bytes, value, caret);
     }
+    if (cut) app.composer.set_notice(.failure, "A saved draft was longer than {d} KiB: its end " ++
+        "was cut.", .{screens.composer.TEXT_BYTES_MAX / 1024});
     app.composer.arrive(app.gpa, app.new_draft_key);
     if (state.dock) |d| app.ui_state.docks = d.docks;
 }
@@ -539,7 +543,8 @@ pub fn capture(
         const key = composer.draft_bytes.items[draft.key.start..][0..draft.key.len];
         const value = composer.draft_bytes.items[draft.text.start..][0..draft.text.len];
         const stored = try composer.images.draft_text(arena, .{ .text = value, .caret = draft.caret });
-        try capture_draft(arena, &drafts, state, key, stored, value.len, now_ms);
+        const left_ms = if (draft.at_ms > 0) draft.at_ms else now_ms;
+        try capture_draft(arena, &drafts, state, key, stored, value.len, left_ms);
     }
     const browsing = composer.history_cursor != null;
     const value = if (browsing) composer.draft.items else composer.text();
@@ -548,7 +553,6 @@ pub fn capture(
     const stored = try composer.images.draft_text(arena, .{ .text = value, .caret = caret });
     try capture_draft(arena, &drafts, state, key, stored, value.len, now_ms);
     next.drafts = drafts.items;
-    if (next.drafts.len > screens.composer.DRAFTS_MAX) next.drafts = next.drafts[1..];
     next.dock = if (screens.state.docks_kept(&app.ui_state.docks))
         .{ .docks = app.ui_state.docks }
     else
@@ -1200,4 +1204,79 @@ test "GUI state: dock tree, floating windows and saved layouts survive capture a
     try std.testing.expect(got.contains(.files));
     try std.testing.expect(got.float_of(got.find(.chat).leaf) != null);
     try std.testing.expect(restored.ui_state.docks.saved[0] != null);
+}
+
+test "GUI state: 200 drafts and the text in the box come back after a restart" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const usual: [2500]u8 = @splat('x');
+    var state: State = .{};
+    var buffer: [32]u8 = undefined;
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_current("s_live");
+        for (0..200) |index| {
+            const key = try std.mem.print(&buffer, "s_{d}", .{index});
+            app.composer.wall_ms = @intCast(1000 + index);
+            try app.composer.put_draft(gpa, key, &usual, 7);
+        }
+        app.composer.set_text("live");
+        try capture(arena, &state, &app, "/project", 9000);
+    }
+    const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try restore(&app, &reopened, "/project");
+    try std.testing.expectEqual(201, app.composer.draft_count());
+    try std.testing.expectEqualStrings("", app.composer.notice());
+    // The age is the time when the box left the draft, not the time of the save.
+    try std.testing.expectEqual(1000, app.composer.drafts.items[0].at_ms);
+    for (0..200) |index| {
+        app.composer.set_text("");
+        app.composer.arrive(gpa, try std.mem.print(&buffer, "s_{d}", .{index}));
+        try std.testing.expectEqualStrings(&usual, app.composer.text());
+    }
+    app.composer.set_text("");
+    app.composer.arrive(gpa, "s_live");
+    try std.testing.expectEqualStrings("live", app.composer.text());
+}
+
+test "GUI state: a file with 50 drafts loads unchanged; a cut of a long one is told" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var drafts: [50]saved.Draft = undefined;
+    for (&drafts, 0..) |*draft, index| draft.* = .{
+        .key = .{ .bytes = try arena.print("s_{d}", .{index}) },
+        .text = try arena.print("draft {d}", .{index}),
+        .caret = 3,
+        .at = @intCast(index + 1),
+    };
+    const state: State = .{ .drafts = &drafts };
+    const file = try saved.encode(arena, &state);
+    const reopened = try saved.decode(arena, file);
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try restore(&app, &reopened, "/project");
+        try std.testing.expectEqual(50, app.composer.draft_count());
+        for (app.composer.drafts.items, drafts) |draft, before| {
+            try std.testing.expectEqualStrings(before.key.bytes, app.composer.draft_key(draft));
+            try std.testing.expectEqualStrings(before.text, app.composer.draft_text(draft));
+            try std.testing.expectEqual(3, draft.caret);
+            try std.testing.expectEqual(before.at, draft.at_ms);
+        }
+        try std.testing.expectEqualStrings("", app.composer.notice());
+    }
+    const long: [screens.composer.TEXT_BYTES_MAX + 1]u8 = @splat('x');
+    drafts[0].text = &long;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const longer = try saved.decode(arena, try saved.encode(arena, &state));
+    try restore(&app, &longer, "/project");
+    try std.testing.expect(std.mem.find(u8, app.composer.notice(), "64 KiB") != null);
 }
