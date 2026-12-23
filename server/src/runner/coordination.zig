@@ -13759,6 +13759,8 @@ const PathRefusal = union(enum) {
 
 const WorkflowFile = union(enum) {
     ok: []const u8,
+    /// A `.zon` file after the loader compiled it.
+    zon: project_workflows.LoadResult,
     err: PathRefusal,
 };
 
@@ -13891,6 +13893,15 @@ fn read_workflow_file(
             .ask => return .{ .err = .policy_ask },
         }
     }
+    if (std.mem.endsWith(u8, real_target, ".zon")) {
+        return .{ .zon = try project_workflows.read_and_validate_workflow(
+            arena,
+            coordination.io,
+            read_path,
+            std.fs.path.stem(path_str),
+            real_target,
+        ) };
+    }
     const bytes = std.Io.Dir.cwd().readFileAlloc(
         coordination.io,
         read_path,
@@ -13908,14 +13919,37 @@ fn read_workflow_file(
 /// The receipt of a resume or a patch whose resume waits for the cleanup check of the run.
 const HELD_RECEIPT = "{s} {s}; the run waits for its cleanup check and goes on when it ends.";
 
-/// The args of a workflow call after the checks of its contract; `.null` when it has none.
-fn workflow_args(
+/// The models for a workflow call: only a call that selects a model, or a source that can start
+/// another workflow, needs the list.
+fn workflow_models(
     coordination: *Coordination,
     arena: Allocator,
     call: std.json.ObjectMap,
+    starts_nested: bool,
+) Allocator.Error!workflow_contract.Available {
+    const agent = coordination.agent orelse return .{};
+    const choice: workflow_contract.Choice = .from(call);
+    const keys: std.json.ObjectMap = if (call.get("args")) |args| switch (args) {
+        .object => |object| object,
+        else => .empty,
+    } else .empty;
+    if (!starts_nested and choice.model == null and choice.models == null and
+        !keys.contains("model") and !keys.contains("models")) return .{};
+    return .{
+        .models = try agent.models(arena),
+        .current = try start_model(coordination, arena),
+    };
+}
+
+/// The args of a workflow call after the checks of its contract; `.null` when it has none.
+fn workflow_args(
+    arena: Allocator,
+    call: std.json.ObjectMap,
     name: []const u8,
+    path: []const u8,
     zon_source: ?[]const u8,
     origin: workflow_contract.Origin,
+    available: workflow_contract.Available,
 ) Allocator.Error!workflow_contract.Admission {
     const choice: workflow_contract.Choice = .from(call);
     const args = call.get("args");
@@ -13923,20 +13957,12 @@ fn workflow_args(
         try workflow_contract.Contract.parse(arena, name, source)
     else
         null;
-    if (contract) |known| {
-        // Only a call that selects a model needs the list.
-        const keys: ?std.json.ObjectMap =
-            if (args != null and args.? == .object) args.?.object else null;
-        const selects = !choice.is_empty() or
-            (keys != null and (keys.?.contains("model") or keys.?.contains("models")));
-        const agent = if (selects) coordination.agent else null;
-        const available = if (agent) |source| try source.models(arena) else &.{};
+    if (contract) |parsed| {
+        var known = parsed;
+        known.path = path;
         return known.admit(arena, origin, args, choice, available);
     }
-    if (!choice.is_empty()) return .{
-        .refused = "model, effort and models are for .zon workflows; a Lua workflow gets " ++
-            "them in args when it reads them",
-    };
+    if (!choice.is_empty()) return .{ .refused = workflow_contract.LUA_CHOICE_REFUSAL };
     return .{ .ok = args orelse .null };
 }
 
@@ -14211,6 +14237,24 @@ fn workflow_call_inner(
                         wf_code = bytes;
                         wf_path = path_val.string;
                     },
+                    .zon => |result| switch (result) {
+                        .ok => |loaded| {
+                            wf_code = loaded.code;
+                            wf_path = path_val.string;
+                            zon_source = loaded.zon_source;
+                        },
+                        .refused => |ref| return .{
+                            .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
+                            .failed = true,
+                        },
+                        .not_found => return .{
+                            .text = try arena.print(
+                                "{s}: path \"{s}\" not found",
+                                .{ fn_name, path_val.string },
+                            ),
+                            .failed = true,
+                        },
+                    },
                     .err => |refusal| return .{ .text = try refusal.format(arena), .failed = true },
                 }
             } else if (name_opt) |name_val| {
@@ -14396,12 +14440,18 @@ fn workflow_call_inner(
                 .string => |text| text,
                 else => "",
             } else "";
-            const wf_args = switch (try coordination.workflow_args(
+            const starts_nested =
+                std.mem.find(u8, zon_source orelse wf_code, "workflow") != null;
+            const available = try coordination.workflow_models(arena, obj, starts_nested);
+            const from_path = path_opt != null;
+            const wf_args = switch (try workflow_args(
                 arena,
                 obj,
-                wf_name,
+                if (from_path) std.fs.path.stem(wf_path) else wf_name,
+                if (from_path) wf_path else "",
                 zon_source,
                 origin,
+                available,
             )) {
                 .ok => |args| args,
                 .refused => |why| return .{
@@ -14551,6 +14601,14 @@ fn workflow_call_inner(
                 }
             else
                 "";
+            // The host resolves the short model names of nested starts from this list.
+            if (starts_nested and available.models.len > 0) {
+                const stored = try workflow_contract.models_json(arena, available.models);
+                db_module.workflow_models_put(coordination.db, stored) catch |err| return .{
+                    .text = try arena.print("{s} failed: {t}", .{ fn_name, err }),
+                    .failed = true,
+                };
+            }
             const reply = request(
                 coordination,
                 arena,
@@ -14578,21 +14636,22 @@ fn workflow_call_inner(
             }
             const run_id = if (reply.id.len > 0) reply.id else id;
             if (reply.inline_state) |state| return workflow_inline_result(arena, run_id, state);
+            const selected = try workflow_contract.selected_text(arena, wf_args);
             const receipt = if (name.len > 0)
                 try arena.print(
-                    "Started {s} (workflow {s}); its end comes as mail. " ++
+                    "Started {s} (workflow {s}{s}); its end comes as mail. " ++
                         "workflow.wait{{ids={{\"{s}\"}}}}: wait; " ++
                         "workflow.status{{id=\"{s}\"}}: status; " ++
                         "workflow.cancel{{id=\"{s}\"}}: stop.",
-                    .{ run_id, name, run_id, run_id, run_id },
+                    .{ run_id, name, selected, run_id, run_id, run_id },
                 )
             else
                 try arena.print(
-                    "Started {s} (workflow); its end comes as mail. " ++
+                    "Started {s} (workflow{s}); its end comes as mail. " ++
                         "workflow.wait{{ids={{\"{s}\"}}}}: wait; " ++
                         "workflow.status{{id=\"{s}\"}}: status; " ++
                         "workflow.cancel{{id=\"{s}\"}}: stop.",
-                    .{ run_id, run_id, run_id, run_id },
+                    .{ run_id, selected, run_id, run_id, run_id },
                 );
             const details = try std.json.Stringify.valueAlloc(
                 arena,

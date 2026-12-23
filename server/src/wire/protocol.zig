@@ -2482,6 +2482,19 @@ pub const VcsDiffResult = struct {
     pub const omit_empty = .{ "files", "omitted", "truncated", "shared", "removed" };
 };
 
+/// `ids` gives those sessions, `query` the sessions whose title or id has the text. A session
+/// with no files on disk is not in the reply.
+pub const XSessionsFindParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+    /// At most 200; not together with `query`.
+    ids: []const []const u8 = &.{},
+    limit: ?i64 = null,
+    before: ?[]const u8 = null,
+    pub const omit_empty = .{"ids"};
+};
+
 pub const XSessionTrashParams = struct {
     session: []const u8,
     project: ?[]const u8 = null,
@@ -2952,6 +2965,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/session/untrash", XSessionUntrashParams, XSessionUntrashResult),
     types("x-ymir/session/reload", XSessionReloadParams, XSessionReloadResult),
     types("x-ymir/session/profile", XSessionProfileParams, XSessionProfileResult),
+    types("x-ymir/sessions/find", XSessionsFindParams, ProjectSessionsResult),
     types("x-ymir/sessions/open", XOpenSessionsParams, XOpenSessionsResult),
     types("x-ymir/host/summary", XHostSummaryParams, XHostSummaryResult),
     types("x-ymir/host/shutdown", XHostShutdownParams, XHostShutdownResult),

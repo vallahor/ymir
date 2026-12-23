@@ -9,7 +9,6 @@ const Allocator = std.mem.Allocator;
 
 /// Interactive picker for `/resume` and `-r` / `--resume`.
 pub const ResumePicker = struct {
-    pub const ENTRIES_MAX: u32 = 2048;
     pub const FILTER_BYTES_MAX: u32 = 128;
     pub const RENAME_BYTES_MAX: u32 = 256;
     pub const FETCH_MARGIN: u32 = 5;
@@ -112,7 +111,6 @@ pub const ResumePicker = struct {
         const gpa = picker.arena.child_allocator;
         var added: u32 = 0;
         for (page.sessions) |summary| {
-            if (picker.entries.items.len >= ENTRIES_MAX) break;
             if (!is_resumable(summary)) continue;
             if (picker.contains_id(summary.id)) continue;
             try picker.entries.append(gpa, .{
@@ -126,12 +124,7 @@ pub const ResumePicker = struct {
             });
             added += 1;
         }
-        picker.next_cursor = if (picker.entries.items.len >= ENTRIES_MAX)
-            null
-        else if (page.next) |cursor|
-            try a.dupe(u8, cursor)
-        else
-            null;
+        picker.next_cursor = if (page.next) |cursor| try a.dupe(u8, cursor) else null;
         picker.clamp_selection();
         return added;
     }
@@ -682,6 +675,24 @@ test "tui session: format_size formats bytes, KB, MB, GB, and event fallback" {
     try testing.expectEqualStrings("-", format_size(null, null, &buf));
 }
 
+test "tui session: the resume picker pages past 2048 sessions" {
+    var picker: ResumePicker = .init(std.testing.allocator);
+    defer picker.deinit();
+    var ids: [200][8]u8 = undefined;
+    var page: [200]wire.SessionSummary = undefined;
+    for (0..12) |number| {
+        for (&page, &ids, 0..) |*row, *id, index| {
+            const text = try std.mem.print(id, "s_{d}", .{number * page.len + index});
+            row.* = .{ .id = text, .status = .idle };
+        }
+        try std.testing.expectEqual(200, try picker.append_page(.{
+            .sessions = &page,
+            .next = "older",
+        }));
+        try std.testing.expect(picker.next_cursor != null);
+    }
+    try std.testing.expectEqual(2400, picker.visible_count());
+}
 test "tui session: resume picker hides 0-turn and child sessions, filters, renames, and trashes" {
     var picker = ResumePicker.init(testing.allocator);
     defer picker.deinit();

@@ -18,7 +18,7 @@ const Harness = struct {
     fn init(h: *Harness) !void {
         h.panel = git_panel.Panel.init(gpa);
         errdefer h.panel.deinit();
-        h.ctx = try Context.create(gpa, .{});
+        h.ctx = try Context.create(gpa, .window);
         errdefer h.ctx.destroy(gpa);
         h.t = Testing.init(gpa, .pixels(.{ .width = 640, .height = 800 }, 1));
     }
@@ -43,6 +43,57 @@ const Harness = struct {
     fn click(h: *Harness, tag: []const u8) !void {
         try h.t.click_tag(h.ctx, tag);
         try h.draw();
+    }
+
+    /// Turns the wheel over the tab body; one event moves the list by at most 1024 lines.
+    fn wheel(h: *Harness, lines: f32) !void {
+        const body = try h.box("git_panel_body");
+        var rest = lines;
+        while (rest != 0) {
+            const delta = std.math.clamp(rest, -1000, 1000);
+            rest -= delta;
+            try h.t.push(.{ .wheel = .{
+                .position = body.center(),
+                .delta = .{ .x = 0, .y = delta },
+            } });
+        }
+        try h.draw();
+    }
+
+    fn box(h: *const Harness, tag: []const u8) !titan.metrics.Rect {
+        const id = h.ctx.find_tag(tag) orelse return error.TagNotFound;
+        return h.ctx.box_of(id) orelse error.TagNotFound;
+    }
+
+    /// The last element with `tag` that has its center in the list.
+    fn last_box(h: *const Harness, tag: []const u8) ?titan.metrics.Rect {
+        const list = h.box("git_lines") catch return null;
+        var found: ?titan.metrics.Rect = null;
+        for (h.ctx.tags.items) |item| {
+            const item_tag = h.ctx.tag_of(item.id) orelse continue;
+            if (!std.mem.eql(u8, item_tag, tag)) continue;
+            const item_box = h.ctx.box_of(item.id) orelse continue;
+            if (list.contains(item_box.center())) found = item_box;
+        }
+        return found;
+    }
+
+    fn click_last(h: *Harness, tag: []const u8) !void {
+        const found = h.last_box(tag) orelse return error.TagNotFound;
+        try h.t.click(found.center());
+        try h.draw();
+    }
+
+    fn rows_drawn(h: *const Harness) u32 {
+        var count: u32 = 0;
+        for (h.ctx.tags.items) |item| {
+            const tag = h.ctx.tag_of(item.id) orelse continue;
+            const row = std.mem.eql(u8, tag, "git_status_file") or
+                std.mem.eql(u8, tag, "git_working_file") or
+                std.mem.eql(u8, tag, "git_staged_file");
+            if (row) count += 1;
+        }
+        return count;
     }
 
     fn shows(h: *Harness, needle: []const u8) bool {
@@ -520,4 +571,203 @@ test "git_panel: the branch chip opens Branches, and a cut commit list says so i
 
     try h.click("git_branch_chip");
     try testing.expectEqual(.branches, h.panel.tab);
+}
+
+test "git_panel: long lists S2 draw only the files in view and reach the last one" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const files = try many_files(1100);
+    defer free_files(files);
+    try h.panel.set_files(files);
+    h.panel.set_branch("feat", false, 0, 0, true);
+    h.panel.set_tab(.files);
+    try h.draw();
+    try testing.expect(h.shows("Changes (1100)"));
+    try testing.expect(h.shows("file_0000.txt"));
+    try testing.expect(h.rows_drawn() < 40);
+    // A row keeps its height; the list does not squeeze it.
+    const row = try h.box("git_working_file");
+    try testing.expectEqual(h.ctx.metrics.control_height(.compact), row.height);
+
+    // The wheel moves the list by pixels, not by whole rows.
+    try h.wheel(1.5);
+    const moved = try h.box("git_working_file");
+    try testing.expectApproxEqAbs(row.y - 1.5 * h.ctx.metrics.line, moved.y, 0.01);
+    try h.wheel(2000);
+    try testing.expect(h.shows("file_1099.txt"));
+    try testing.expect(h.rows_drawn() < 40);
+    try h.click_last("git_stage_btn");
+    const stage = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("file_1099.txt", stage.stage_file);
+    // The last row ends in the view.
+    const list = try h.box("git_lines");
+    const last = h.last_box("git_working_file") orelse return error.TagNotFound;
+    try testing.expectApproxEqAbs(list.y + list.height, last.y + last.height, 1);
+
+    // A shorter list keeps a row in view.
+    try h.panel.set_files(files[0..60]);
+    try h.draw();
+    try testing.expect(h.shows("file_0059.txt"));
+    try h.panel.set_files(files[0..2]);
+    try h.draw();
+    try testing.expect(h.shows("file_0000.txt"));
+    try testing.expect(h.shows("file_0001.txt"));
+}
+
+test "git_panel: long lists S2 keep the staged files, an open file and the cursor in reach" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const files = try many_files(1100);
+    defer free_files(files);
+    for (files[0..500]) |*file| file.staged = true;
+    for (files[0..400]) |*file| file.working = false;
+    const hunks = [_]git_panel.Hunk{
+        .{ .header = "@@ -1 +1 @@", .preview = "+one\n+two\n+three" },
+        .{ .header = "@@ -9 +9 @@", .preview = "+last" },
+    };
+    files[1099].hunks = &hunks;
+    try h.panel.set_files(files);
+    h.panel.set_branch("feat", false, 0, 0, true);
+    try h.draw();
+    try testing.expect(h.rows_drawn() < 40);
+    // The parts under the files stay in reach.
+    try h.wheel(2000);
+    try testing.expect(h.shows(git_panel.Strings.ask_agent));
+    try h.wheel(-8);
+    try h.click_last("git_status_file_open");
+    try testing.expectEqual(.files, h.panel.tab);
+    const opened = h.panel.cursor;
+    try testing.expect(opened > 1100);
+    try testing.expect(h.rows_drawn() < 40);
+
+    // The cursor stops at the last row: 500 staged and 700 working files.
+    for (0..100) |_| try testing.expect(h.panel.handle_key(.{
+        .code = .down,
+        .action = .press,
+    }));
+    try testing.expectEqual(1199, h.panel.cursor);
+    try h.draw();
+    try testing.expect(h.shows("file_1099.txt"));
+    try testing.expect(h.panel.handle_key(.{ .code = .codepoint, .codepoint = ' ' }));
+    const stage = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("file_1099.txt", stage.stage_file);
+
+    // Enter closes and opens the file at the cursor.
+    try testing.expect(h.panel.handle_key(.{ .code = .enter }));
+    try testing.expect(h.panel.is_open("p", "file_1099.txt"));
+    try testing.expect(h.panel.handle_key(.{ .code = .enter }));
+    try testing.expect(!h.panel.is_open("p", "file_1099.txt"));
+
+    // A click moves the cursor and leaves the arrow keys to the list.
+    h.panel.cursor = 0;
+    h.panel.cursor_active = false;
+    try h.draw();
+    // The hunks of an open last file are in reach.
+    try h.click_last("git_working_file");
+    try testing.expectEqual(1199, h.panel.cursor);
+    try testing.expectEqual(titan.Id.none, h.ctx.focus);
+    try h.wheel(2000);
+    try h.click_last("git_stage_hunk");
+    const hunk = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("file_1099.txt", hunk.stage_hunk.path);
+    try testing.expectEqual(1, hunk.stage_hunk.hunk);
+
+    // Tab walks out of the view, and the list follows the focus.
+    try h.wheel(-2000);
+    try testing.expect(h.shows("Staged changes (500)"));
+    for (0..120) |_| {
+        try h.t.press_key(.tab, .{});
+        try h.draw();
+    }
+    const down = h.panel.scroll[1];
+    try testing.expect(down > 10);
+    for (0..90) |_| {
+        try h.t.press_key(.tab, .{ .shift = true });
+        try h.draw();
+    }
+    try testing.expect(h.panel.scroll[1] < down - 10);
+    const focused = h.ctx.box_of(h.ctx.focus) orelse return error.TagNotFound;
+    const list = try h.box("git_lines");
+    try testing.expect(focused.y >= list.y - 1);
+    try testing.expect(focused.y + focused.height <= list.y + list.height + 1);
+}
+
+test "git_panel: long lists S4 the scrollbar moves the list, and a cut list says so" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const files = try many_files(1100);
+    defer free_files(files);
+    try h.panel.set_files(files);
+    h.panel.has_more_files = true;
+    h.panel.set_branch("feat", false, 0, 0, true);
+    h.panel.set_tab(.files);
+    try h.draw();
+    try testing.expect(h.shows("Changes (1100+)"));
+    const thumb = try h.box("git_lines_bar");
+    const list = try h.box("git_lines");
+    try h.t.push(.{ .mouse = .{
+        .position = thumb.center(),
+        .button = .left,
+        .action = .press,
+    } });
+    try h.draw();
+    const bottom: titan.metrics.Point = .{
+        .x = thumb.center().x,
+        .y = list.y + list.height + 50,
+    };
+    try h.t.push(.{ .motion = .{ .position = bottom } });
+    try h.draw();
+    try h.t.push(.{ .mouse = .{ .position = bottom, .button = .left, .action = .release } });
+    try h.draw();
+    try testing.expect(h.shows("file_1099.txt"));
+}
+
+test "git_panel: long lists S2 scroll by whole cells in a terminal" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    h.t.deinit();
+    h.t = Testing.init(gpa, .cells(640, 30));
+    const files = try many_files(1100);
+    defer free_files(files);
+    try h.panel.set_files(files);
+    h.panel.set_branch("feat", false, 0, 0, true);
+    h.panel.set_tab(.files);
+    try h.draw();
+    try testing.expect(h.rows_drawn() < 40);
+    const row = try h.box("git_working_file");
+    try h.wheel(2);
+    const moved = try h.box("git_working_file");
+    try testing.expectEqual(row.y - 2, moved.y);
+    try h.wheel(3000);
+    try testing.expect(h.shows("file_1099.txt"));
+    const list = try h.box("git_lines");
+    const last = h.last_box("git_working_file") orelse return error.TagNotFound;
+    try testing.expectEqual(list.y + list.height, last.y + last.height);
+
+    h.panel.set_tab(.status);
+    try h.wheel(3000);
+    try testing.expect(h.shows(git_panel.Strings.ask_agent));
+}
+
+fn many_files(count: u32) ![]git_panel.FileEntry {
+    const files = try gpa.alloc(git_panel.FileEntry, count);
+    var made: u32 = 0;
+    errdefer {
+        for (files[0..made]) |file| gpa.free(file.path);
+        gpa.free(files);
+    }
+    for (files, 0..) |*file, i| {
+        file.* = .{ .path = try gpa.print("file_{d:0>4}.txt", .{i}), .working = true };
+        made += 1;
+    }
+    return files;
+}
+
+fn free_files(files: []git_panel.FileEntry) void {
+    for (files) |file| gpa.free(file.path);
+    gpa.free(files);
 }

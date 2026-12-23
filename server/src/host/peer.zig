@@ -16,6 +16,7 @@ const session_module = @import("../session/session.zig");
 const sqlite = @import("../store/sqlite.zig");
 const db_module = @import("../subagent/db.zig");
 const requests = @import("../subagent/requests.zig");
+const protocol = @import("../wire/protocol.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 const Query = @import("../subagent/query.zig");
 
@@ -25,61 +26,85 @@ const ProjectLookup = union(enum) {
     state_root,
 };
 
-fn global_settings(h: *const Host) ?[]const u8 {
-    return if (h.config.settings_file.len > 0) h.config.settings_file else null;
-}
+/// What a lookup needs from the host: a copy, so that the lookup can run on a pool thread. The
+/// host loop only makes the copy and writes the reply.
+const View = struct {
+    io: std.Io,
+    home: []const u8,
+    state_root: []const u8,
+    /// The settings file of the user; null: the default one.
+    global: ?[]const u8,
+    projects: []const Entry,
+    /// The sessions with a running turn.
+    running: []const []const u8,
+
+    const Entry = struct { id: []const u8, root: []const u8 };
+
+    fn of(h: *const Host, arena: Allocator) Allocator.Error!View {
+        const projects = try arena.alloc(Entry, h.projects.items.len);
+        for (projects, h.projects.items) |*copy, entry| copy.* = .{
+            .id = try arena.dupe(u8, entry.id),
+            .root = try arena.dupe(u8, entry.root),
+        };
+        var running: std.ArrayList([]const u8) = .empty;
+        for (h.runners) |*entry| {
+            if (entry.state != .live or !entry.turn_open) continue;
+            try running.append(arena, try arena.dupe(u8, entry.session));
+        }
+        return .{
+            .io = h.io,
+            .home = h.config.home,
+            .state_root = h.config.state_root,
+            .global = if (h.config.settings_file.len > 0) h.config.settings_file else null,
+            .projects = projects,
+            .running = running.items,
+        };
+    }
+
+    fn status_of(view: *const View, session: []const u8) protocol.SessionStatus {
+        for (view.running) |id| if (std.mem.eql(u8, id, session)) return .running;
+        return .idle;
+    }
+};
 
 fn discover_project_sessions(
-    h: *Host,
+    view: *const View,
     arena: Allocator,
-    index: u32,
     root: []const u8,
 ) session_index.Page {
-    if (session_index.project_db(h, index)) |live_db| {
-        return session_index.discover(
-            h,
-            arena,
-            root,
-            live_db,
-            null,
-            session_index.LIMIT_MAX,
-        ) catch .{ .rows = &.{}, .more = false };
-    }
-    const db_path = std.fs.path.join(arena, &.{ root, ".ymir", "local", "project.db" }) catch
-        return .{ .rows = &.{}, .more = false };
-    const path_z = arena.dupeSentinel(u8, db_path, 0) catch
-        return .{ .rows = &.{}, .more = false };
-    var opened = sqlite.Db.open(path_z, .read_only) catch null;
-    defer if (opened) |*d| d.close();
-    if (opened) |d| d.busy_timeout(500) catch {
-        return .{ .rows = &.{}, .more = false };
-    };
+    const none: session_index.Page = .{ .rows = &.{}, .more = false };
+    var index = session_index.open_index(arena, view.io, root) catch return none;
+    defer if (index) |*db| db.close();
     return session_index.discover(
-        h,
+        view.io,
         arena,
         root,
-        opened,
+        index,
+        "",
         null,
         session_index.LIMIT_MAX,
-    ) catch .{ .rows = &.{}, .more = false };
+        null,
+    ) catch none;
 }
 
-/// Checks if `hint` names a registered project on `h`. Never registers a new root.
+/// Checks if `hint` names a registered project of `view`. Never registers a new root.
 /// Refuses the state root (and paths inside it) with `.state_root`.
 fn lookup_project(
-    h: *const Host,
+    view: *const View,
     arena: Allocator,
     hint: []const u8,
 ) Allocator.Error!ProjectLookup {
     if (hint.len == 0) return .unregistered;
-    if (host.project_of_id(h, hint)) |idx| return .{ .found = idx };
+    for (view.projects, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.id, hint)) return .{ .found = @intCast(index) };
+    }
 
     if (std.mem.eql(u8, hint, "~") or std.mem.startsWith(u8, hint, "~/")) {
         return .unregistered;
     }
 
     const candidate = if (paths.is_absolute(.native, hint))
-        paths.real_path(arena, h.io, hint) catch
+        paths.real_path(arena, view.io, hint) catch
             (std.fs.path.resolveAlloc(arena, &.{hint}) catch hint)
     else
         hint;
@@ -87,27 +112,27 @@ fn lookup_project(
     if (paths.is_absolute(.native, candidate)) {
         project_module.check_root(
             candidate,
-            h.config.home,
-            h.config.state_root,
+            view.home,
+            view.state_root,
         ) catch |err| switch (err) {
             error.StateFolder => return .state_root,
             error.HomeFolder => return .unregistered,
         };
-        if (h.config.state_root.len > 0) {
+        if (view.state_root.len > 0) {
             const state_real = paths.real_path(
                 arena,
-                h.io,
-                h.config.state_root,
-            ) catch h.config.state_root;
+                view.io,
+                view.state_root,
+            ) catch view.state_root;
             if (peer.roots_equal(candidate, state_real) or
                 is_subpath(state_real, candidate))
             {
                 return .state_root;
             }
         }
-        for (h.projects.items, 0..) |entry, index| {
+        for (view.projects, 0..) |entry, index| {
             if (peer.roots_equal(entry.root, candidate)) return .{ .found = @intCast(index) };
-            const entry_real = paths.real_path(arena, h.io, entry.root) catch continue;
+            const entry_real = paths.real_path(arena, view.io, entry.root) catch continue;
             if (peer.roots_equal(entry_real, candidate)) return .{ .found = @intCast(index) };
         }
     }
@@ -138,7 +163,7 @@ const ProjectHit = union(enum) {
 /// session id when found, `.owner_unknown` when a run exists without a resolvable owner
 /// (so callers fail closed as locked), or null if absent.
 fn find_in_project(
-    h: *const Host,
+    view: *const View,
     arena: Allocator,
     root: []const u8,
     id: []const u8,
@@ -148,13 +173,14 @@ fn find_in_project(
 
     // 1. Direct session folder: `<root>/.ymir/local/sessions/<id>/session.db`
     const sess_path = try std.fs.path.join(arena, &.{ local, "sessions", id, "session.db" });
-    if (std.Io.Dir.cwd().access(h.io, sess_path, .{})) |_| {
+    if (std.Io.Dir.cwd().access(view.io, sess_path, .{})) |_| {
         return .{ .session = id };
     } else |_| {}
 
     // 2. Run folder or run row in project.db: never treat a run id as its own session.
     const run_path = try std.fs.path.join(arena, &.{ local, "runs", id, "session.db" });
-    const has_run_file = if (std.Io.Dir.cwd().access(h.io, run_path, .{})) |_| true else |_| false;
+    const run_file = std.Io.Dir.cwd().access(view.io, run_path, .{});
+    const has_run_file = if (run_file) |_| true else |_| false;
     if (run_owner_session(arena, local, id)) |owner| {
         return .{ .session = owner };
     } else |err| switch (err) {
@@ -208,19 +234,19 @@ fn session_in_index(
 }
 
 /// Resolves `{id?, project?}` against the host's registered projects.
-pub fn resolve(
-    h: *Host,
+fn resolve(
+    view: *const View,
     arena: Allocator,
     id: []const u8,
     project_hint: []const u8,
 ) Allocator.Error!peer.ResolveResult {
     if (project_hint.len > 0) {
-        const index = switch (try lookup_project(h, arena, project_hint)) {
+        const index = switch (try lookup_project(view, arena, project_hint)) {
             .found => |idx| idx,
             .unregistered => return .{ .status = .unregistered_project },
             .state_root => return .{ .status = .state_root },
         };
-        const entry = h.projects.items[index];
+        const entry = view.projects[index];
         if (id.len == 0) {
             return .{
                 .status = .ok,
@@ -229,7 +255,7 @@ pub fn resolve(
                 .session = "",
             };
         }
-        const hit = (try find_in_project(h, arena, entry.root, id)) orelse {
+        const hit = (try find_in_project(view, arena, entry.root, id)) orelse {
             return .{ .status = .not_found };
         };
         return .{
@@ -246,8 +272,8 @@ pub fn resolve(
     if (id.len == 0) return .{ .status = .not_found };
 
     var matches: std.ArrayList(peer.Match) = .empty;
-    for (h.projects.items) |entry| {
-        if (try find_in_project(h, arena, entry.root, id)) |hit| {
+    for (view.projects) |entry| {
+        if (try find_in_project(view, arena, entry.root, id)) |hit| {
             try matches.append(arena, .{
                 .project = entry.id,
                 .root = entry.root,
@@ -274,22 +300,21 @@ pub fn resolve(
     };
 }
 
-/// Lists all registered projects on `h` with session counts and lock status for `caller`.
-pub fn list_projects(
-    h: *Host,
+/// Lists all registered projects with session counts and lock status for `caller`.
+fn list_projects(
+    view: *const View,
     arena: Allocator,
     caller: peer.Caller,
 ) Allocator.Error![]const peer.ProjectRow {
-    var rows: std.ArrayList(peer.ProjectRow) = try .initCapacity(arena, h.projects.items.len);
-    const global = global_settings(h);
-    for (h.projects.items, 0..) |entry, index| {
-        const idx: u32 = @intCast(index);
-        const page = discover_project_sessions(h, arena, idx, entry.root);
+    var rows: std.ArrayList(peer.ProjectRow) = try .initCapacity(arena, view.projects.len);
+    const global = view.global;
+    for (view.projects) |entry| {
+        const page = discover_project_sessions(view, arena, entry.root);
 
         const same_project = peer.roots_equal(caller.root, entry.root);
         const locked = if (same_project) false else blk: {
             const decision = peer.peer_access(
-                h.io,
+                view.io,
                 arena,
                 caller,
                 .{ .root = entry.root, .session = "", .global = global },
@@ -298,7 +323,7 @@ pub fn list_projects(
             break :blk decision == .locked;
         };
 
-        var known = peer.load_target_secrets(h.io, arena, .{
+        var known = peer.load_target_secrets(view.io, arena, .{
             .root = entry.root,
             .global = global,
         }) catch |err| switch (err) {
@@ -318,15 +343,15 @@ pub fn list_projects(
 
 /// Lists sessions across all registered projects (or one project when `project_hint` is non-empty).
 /// Locked sessions show `id` and `locked=true` only: title, status and updated are null (R9).
-pub fn list_sessions(
-    h: *Host,
+fn list_sessions(
+    view: *const View,
     arena: Allocator,
     caller: peer.Caller,
     project_hint: []const u8,
 ) Allocator.Error!peer.SessionsResult {
     var filter_index: ?u32 = null;
     if (project_hint.len > 0) {
-        filter_index = switch (try lookup_project(h, arena, project_hint)) {
+        filter_index = switch (try lookup_project(view, arena, project_hint)) {
             .found => |idx| idx,
             .unregistered => return .{ .status = .unregistered_project },
             .state_root => return .{ .status = .state_root },
@@ -334,14 +359,14 @@ pub fn list_sessions(
     }
 
     var rows: std.ArrayList(peer.SessionRow) = .empty;
-    const global = global_settings(h);
-    for (h.projects.items, 0..) |entry, index| {
+    const global = view.global;
+    for (view.projects, 0..) |entry, index| {
         const idx: u32 = @intCast(index);
         if (filter_index) |want| {
             if (want != idx) continue;
         }
-        const page = discover_project_sessions(h, arena, idx, entry.root);
-        var known = peer.load_target_secrets(h.io, arena, .{
+        const page = discover_project_sessions(view, arena, entry.root);
+        var known = peer.load_target_secrets(view.io, arena, .{
             .root = entry.root,
             .global = global,
         }) catch |err| switch (err) {
@@ -352,7 +377,7 @@ pub fn list_sessions(
 
         for (page.rows) |row| {
             const decision = peer.peer_access(
-                h.io,
+                view.io,
                 arena,
                 caller,
                 .{ .root = entry.root, .session = row.id, .global = global },
@@ -376,7 +401,7 @@ pub fn list_sessions(
                     .id = masked_id,
                     .title = try peer.mask_text(arena, row.title, &known),
                     .project = masked_project,
-                    .status = session_index.status_of(h, row.id),
+                    .status = view.status_of(row.id),
                     .created = row.created,
                     .updated = row.last_active,
                     .locked = false,
@@ -387,8 +412,7 @@ pub fn list_sessions(
     return .{ .status = .ok, .rows = rows.items };
 }
 
-fn caller_of_mail(project: *subagents.Project, sender: []const u8) peer.Caller {
-    const root = project.h.projects.items[project.index].root;
+fn caller_of_mail(root: []const u8, sender: []const u8) peer.Caller {
     const session = if (std.mem.startsWith(u8, sender, "sup:"))
         sender["sup:".len..]
     else
@@ -401,31 +425,133 @@ fn caller_of_mail(project: *subagents.Project, sender: []const u8) peer.Caller {
     };
 }
 
-/// Scheduler callback wired into `requests.Housekeeper.peer`.
+/// Peer lookups at a time; each one is a call that a running agent waits for.
+pub const JOBS: u32 = 32;
+const BUSY = "this host runs too many project lookups at once; call again";
+
+/// One lookup on a pool thread: it reads the folders and the databases of every project.
+pub const Job = struct {
+    in_use: bool = false,
+    gen: u32 = 0,
+    /// Holds the view, the request and the reply.
+    memory: std.heap.ArenaAllocator = undefined,
+    view: View = undefined,
+    /// The project whose scheduler took the request.
+    project: u32 = 0,
+    caller: peer.Caller = undefined,
+    call: i64 = 0,
+    kind: requests.Kind = .peer_resolve,
+    id: []const u8 = "",
+    hint: []const u8 = "",
+    /// Null: the lookup had no memory.
+    reply: ?requests.Reply = null,
+
+    fn run(context: *anyopaque) void {
+        const job: *Job = @ptrCast(@alignCast(context));
+        job.reply = job.look_up(job.memory.allocator()) catch |err| switch (err) {
+            error.OutOfMemory => null,
+        };
+    }
+
+    fn look_up(job: *const Job, arena: Allocator) Allocator.Error!requests.Reply {
+        const view = &job.view;
+        return switch (job.kind) {
+            .peer_resolve => .{
+                .ok = true,
+                .peer_resolve = try resolve(view, arena, job.id, job.hint),
+            },
+            .peer_projects => .{
+                .ok = true,
+                .peer_projects = try list_projects(view, arena, job.caller),
+            },
+            .peer_sessions => .{
+                .ok = true,
+                .peer_sessions = try list_sessions(view, arena, job.caller, job.hint),
+            },
+            else => .{ .ok = false, .@"error" = "bad peer request" },
+        };
+    }
+
+    fn release(job: *Job) void {
+        job.memory.deinit();
+        job.* = .{ .gen = job.gen };
+    }
+};
+
+/// The pool ran lookup `slot`: its reply goes to the project that asked.
+pub fn complete(h: *Host, slot: u32, gen: u32) void {
+    if (slot >= JOBS) return;
+    const job = &h.peer_jobs[slot];
+    if (!job.in_use or job.gen != gen) return;
+    defer job.release();
+    if (job.project >= h.subagents.len) return;
+    const project = &h.subagents[job.project];
+    if (!project.open) return;
+    const reply: requests.Reply = job.reply orelse .{ .ok = false, .@"error" = "out of memory" };
+    requests.answer(
+        &project.scheduler,
+        job.memory.allocator(),
+        job.caller.id,
+        job.call,
+        reply,
+    ) catch |err| std.log.warn("host: the peer reply was not written: {t}", .{err});
+}
+
+/// The pool stopped: frees every job.
+pub fn release_all(h: *Host) void {
+    for (&h.peer_jobs) |*job| if (job.in_use) job.release();
+}
+
+/// Scheduler callback wired into `requests.Housekeeper.peer`. Null: a job holds the call.
 pub fn handle_request(
     context: *anyopaque,
-    arena: Allocator,
+    _: Allocator,
     mail: db_module.Mail,
     req: requests.Request,
-) Scheduler.Error!requests.Reply {
+) Scheduler.Error!?requests.Reply {
     const project: *subagents.Project = @ptrCast(@alignCast(context));
     const h = project.h;
-    const caller = caller_of_mail(project, mail.sender);
-    return switch (req.kind) {
-        .peer_resolve => .{
-            .ok = true,
-            .peer_resolve = try resolve(h, arena, req.id, req.project),
-        },
-        .peer_projects => .{
-            .ok = true,
-            .peer_projects = try list_projects(h, arena, caller),
-        },
-        .peer_sessions => .{
-            .ok = true,
-            .peer_sessions = try list_sessions(h, arena, caller, req.project),
-        },
-        else => .{ .ok = false, .@"error" = "bad peer request" },
+    const busy: requests.Reply = .{ .ok = false, .@"error" = BUSY };
+    if (h.stopping) return busy;
+    const slot: u32 = for (&h.peer_jobs, 0..) |*job, index| {
+        if (!job.in_use) break @intCast(index);
+    } else return busy;
+    const job = &h.peer_jobs[slot];
+    var memory: std.heap.ArenaAllocator = .init(h.gpa);
+    errdefer memory.deinit();
+    const arena = memory.allocator();
+    const view: View = try .of(h, arena);
+    const caller = caller_of_mail(
+        view.projects[project.index].root,
+        try arena.dupe(u8, mail.sender),
+    );
+    const id = try arena.dupe(u8, req.id);
+    const hint = try arena.dupe(u8, req.project);
+    errdefer comptime unreachable;
+    job.* = .{
+        .in_use = true,
+        .gen = host.next_gen(job.gen),
+        .memory = memory,
+        .view = view,
+        .project = project.index,
+        .caller = caller,
+        .call = mail.id,
+        .kind = req.kind,
+        .id = id,
+        .hint = hint,
     };
+    h.pool.submit(.{
+        .run = Job.run,
+        .context = job,
+        .token = host.token(.peer_lookup, slot, job.gen, 0),
+        .class = .background,
+    }) catch |err| switch (err) {
+        error.QueueFull, error.Stopping => {
+            job.release();
+            return busy;
+        },
+    };
+    return null;
 }
 
 /// Direct in-process resolver for host tests without spawning a child runner process.
@@ -449,7 +575,8 @@ pub const DirectResolver = struct {
         project: []const u8,
     ) Allocator.Error!peer.ResolveResult {
         const self: *DirectResolver = @ptrCast(@alignCast(context));
-        return resolve(self.h, arena, id, project);
+        const view: View = try .of(self.h, arena);
+        return resolve(&view, arena, id, project);
     }
 
     fn projects_cb(
@@ -457,7 +584,8 @@ pub const DirectResolver = struct {
         arena: Allocator,
     ) Allocator.Error![]const peer.ProjectRow {
         const self: *DirectResolver = @ptrCast(@alignCast(context));
-        return list_projects(self.h, arena, self.caller);
+        const view: View = try .of(self.h, arena);
+        return list_projects(&view, arena, self.caller);
     }
 
     fn sessions_cb(
@@ -466,7 +594,8 @@ pub const DirectResolver = struct {
         project: []const u8,
     ) Allocator.Error!peer.SessionsResult {
         const self: *DirectResolver = @ptrCast(@alignCast(context));
-        return list_sessions(self.h, arena, self.caller, project);
+        const view: View = try .of(self.h, arena);
+        return list_sessions(&view, arena, self.caller, project);
     }
 };
 

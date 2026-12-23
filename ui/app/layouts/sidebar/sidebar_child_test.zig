@@ -3357,3 +3357,118 @@ test "sidebar: small wheel steps move the rows by pixels, to an end flush with t
     try T.expectEqual(end_row, s.app.side.first);
     try T.expectApproxEqAbs(end_px, s.app.side.first_px, 0.01);
 }
+test "sidebar: a live update above or below the view leaves the rows in view where they are" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var s = try Screen.init();
+    defer s.deinit();
+    s.t.deinit();
+    s.t = .init(gpa, .pixels(.{ .width = 1400, .height = 420 }, 1));
+    const rows = try arena.alloc(client.wire.SessionSummary, 200);
+    for (rows, 0..) |*row, i| row.* = .{
+        .id = try arena.print("s_{d}", .{i}),
+        .title = "Row",
+        .status = .idle,
+        .last_active = try arena.print("2026-11-20T{d:0>2}:{d:0>2}:00.000Z", .{
+            (1000 - i) / 60, (1000 - i) % 60,
+        }),
+    };
+    try s.app.refresh_sessions(rows, 0, null);
+    s.app.side.projects[0].shown = @intCast(rows.len);
+    try s.frame();
+    const list = s.ctx.box_of(s.ctx.find_tag("sessions") orelse return error.NoList).?;
+    try s.t.push(.{ .wheel = .{ .position = list.center(), .delta = .{ .x = 0, .y = 60.4 } } });
+    try s.frame();
+    const View = struct {
+        id: []const u8,
+        px: f32,
+
+        /// The first session in view, and its pixels above the list.
+        fn of(screen: *const Screen, memory: std.mem.Allocator) !@This() {
+            const side = &screen.app.side;
+            const line = side.lines()[side.first].line;
+            if (line != .session) return error.NoSession;
+            const id = screen.app.session_id(line.session.index);
+            return .{ .id = try memory.dupe(u8, id), .px = side.first_px };
+        }
+    };
+    var view: View = try .of(&s, arena);
+    try T.expect(s.app.side.first > 20 and view.px > 0);
+
+    const Change = enum { below_to_top, above_to_top, new, removed, selected_to_top };
+    for (std.enums.values(Change)) |change| {
+        var next: std.ArrayList(client.wire.SessionSummary) = .empty;
+        const moved: ?[]const u8 = switch (change) {
+            .below_to_top => "s_150",
+            .above_to_top => "s_5",
+            .selected_to_top => "s_120",
+            .new, .removed => null,
+        };
+        if (change == .selected_to_top) {
+            s.app.selected = s.app.find_session("s_120").?;
+            try s.frame();
+            try s.t.push(.{ .wheel = .{
+                .position = list.center(),
+                .delta = .{ .x = 0, .y = -40 },
+            } });
+            try s.frame();
+            view = try .of(&s, arena);
+        }
+        if (change == .new) try next.append(arena, .{
+            .id = "s_new",
+            .status = .running,
+            .last_active = "2026-11-21T00:00:00.000Z",
+        });
+        for (rows) |row| {
+            if (moved) |id| if (std.mem.eql(u8, row.id, id)) {
+                var newest = row;
+                newest.last_active = "2026-11-22T00:00:00.000Z";
+                try next.insert(arena, 0, newest);
+                continue;
+            };
+            if (change == .removed and std.mem.eql(u8, row.id, "s_3")) continue;
+            try next.append(arena, row);
+        }
+        try s.app.refresh_sessions(next.items, 0, null);
+        try s.frame();
+        const after: View = try .of(&s, arena);
+        try T.expectEqualStrings(view.id, after.id);
+        try T.expectApproxEqAbs(view.px, after.px, 1);
+    }
+    // The first row in view becomes the newest session: the next row keeps its place.
+    const first = s.app.side.first;
+    const second = s.app.session_id(s.app.side.lines()[first + 1].line.session.index);
+    const second_id = try arena.dupe(u8, second);
+    const first_px = s.app.side.first_px;
+    var next: std.ArrayList(client.wire.SessionSummary) = .empty;
+    for (rows) |row| {
+        if (std.mem.eql(u8, row.id, view.id)) {
+            var newest = row;
+            newest.last_active = "2026-11-23T00:00:00.000Z";
+            try next.insert(arena, 0, newest);
+        } else try next.append(arena, row);
+    }
+    try s.app.refresh_sessions(next.items, 0, null);
+    try s.frame();
+    const at = s.app.side.first;
+    try T.expectEqualStrings(
+        second_id,
+        s.app.session_id(s.app.side.lines()[at + 1].line.session.index),
+    );
+    try T.expectApproxEqAbs(first_px, s.app.side.first_px, 1);
+}
+test "sidebar: pins that did not load have a line that asks for them again" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.refresh_sessions(&.{.{ .id = "s_1", .title = "Row", .status = .idle }}, 0, null);
+    try s.frame();
+    try T.expect(s.ctx.find_tag("retry_pins") == null);
+    s.app.side.projects[0].paging.pins = .{ .state = .failed };
+    try s.frame();
+    try s.t.click_tag(s.ctx, "retry_pins");
+    try s.frame();
+    try T.expectEqual(.ready, s.app.side.projects[0].paging.pins.state);
+    try s.frame();
+    try T.expect(s.ctx.find_tag("retry_pins") == null);
+}

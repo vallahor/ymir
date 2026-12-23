@@ -2823,7 +2823,7 @@ fn begin_prompt(
     // The model sees the restart ledger, shell lines, and workflow chip directives first;
     // the user item keeps clean user text.
     defer runner.command_context.clearRetainingCapacity();
-    const wf_directive = try runner.workflow_directive(arena, input.text);
+    const wf_directive = try runner.workflow_directive(arena, input.text, author);
     var prefix_parts: std.ArrayList([]const u8) = .empty;
     if (restart_ledger.len > 0) try prefix_parts.append(arena, restart_ledger);
     if (runner.command_context.items.len > 0) {
@@ -2853,12 +2853,15 @@ fn begin_prompt(
     try runner.agent.prompt(.{ .text = text, .images = input.images });
 }
 
-/// The directive for the `/workflow:<name>` chips of a user message; "" when it has none.
+/// The directive for the `/workflow:<name>` chips of a user message; "" when it has none. Only the
+/// user selects with a chip: in the text of an agent (a subagent's brief) it is a quote.
 fn workflow_directive(
     runner: *Runner,
     arena: std.mem.Allocator,
     text: []const u8,
+    author: protocol.Author,
 ) error{OutOfMemory}![]const u8 {
+    if (author.is_agent()) return "";
     const chips = @import("../workflow/prompt_chips.zig");
     return chips.build_directive(arena, runner.io, runner.work, runner.home, text);
 }
@@ -2948,7 +2951,8 @@ pub fn step(runner: *Runner) !void {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const prefix = entry.steer_prefix orelse made: {
-            const directive = try runner.workflow_directive(arena, user.input.text);
+            const directive =
+                try runner.workflow_directive(arena, user.input.text, entry.author);
             const gap = if (directive.len == 0) "" else "\n\n";
             const text = try std.mem.concat(runner.gpa, u8, &.{ directive, gap });
             entry.steer_prefix = text;

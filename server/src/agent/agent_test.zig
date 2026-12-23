@@ -9703,11 +9703,13 @@ test "image input: the runner sends prompt, steer and queue images and stores th
     try testing.expectEqual(3, std.mem.count(u8, reopened, url));
 }
 
-test "workflow chip: prompt, steer and queued prompt give the model the directive, not the user" {
+test "workflow chip: a user's prompt, steer or queued prompt gives the directive, an agent's not" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "one", .deltas = 8 } },
         .{ .script = .{ .text = "two" } },
         .{ .script = .{ .text = "three" } },
+        .{ .script = .{ .text = "four" } },
+        .{ .script = .{ .text = "five" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
@@ -9739,6 +9741,13 @@ test "workflow chip: prompt, steer and queued prompt give the model the directiv
             "\"mode\":\"queue\",\"input\":{\"text\":\"later /workflow:lane\"}}}");
         try runner.handle_line(request ++ "3" ++ params ++
             "\"mode\":\"steer\",\"input\":{\"text\":\"now /workflow:adversarial\"}}}");
+        // A subagent's brief, and the text of another session, that quote a chip.
+        try runner.handle_line(request ++ "4" ++ params ++
+            "\"mode\":\"steer\",\"input\":{\"text\":\"say \\\"x /workflow:debate now\\\"\"}," ++
+            "\"author\":{\"id\":\"s_b\",\"name\":\"\",\"via\":\"session:s_b\"}}}");
+        try runner.handle_line(request ++ "5" ++ params ++
+            "\"mode\":\"queue\",\"input\":{\"text\":\"brief \\\"y /workflow:pipeline now\\\"\"}," ++
+            "\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
         var steps: u32 = 0;
         while (runner.busy() and steps < 10_000) : (steps += 1) {
             if (!try step_runner(&runner, &h.wake)) break;
@@ -9757,6 +9766,14 @@ test "workflow chip: prompt, steer and queued prompt give the model the directiv
         const call = try gpa.print("call: workflow.start{{name=\\\"{s}\\\"", .{name});
         defer gpa.free(call);
         try testing.expectEqual(1, std.mem.count(u8, last, call));
+    }
+    for ([_][]const u8{ "debate", "pipeline" }) |name| {
+        const chip = try gpa.print("/workflow:{s}", .{name});
+        defer gpa.free(chip);
+        try testing.expectEqual(1, std.mem.count(u8, last, chip));
+        const call = try gpa.print("call: workflow.start{{name=\\\"{s}\\\"", .{name});
+        defer gpa.free(call);
+        try testing.expectEqual(0, std.mem.count(u8, last, call));
     }
     try testing.expect(std.mem.find(u8, out.written(), "now /workflow:adversarial") != null);
     try testing.expect(std.mem.find(u8, out.written(), "workflow_directive") == null);

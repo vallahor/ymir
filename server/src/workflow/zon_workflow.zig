@@ -40,6 +40,8 @@ const ACCEPT_LUA =
     \\end
     \\
 ;
+/// The args that hold the caller's choice of the agents; a workflow cannot declare them.
+pub const ChoiceKey = enum { model, effort, models };
 /// The caller's `model`, `effort` and `models` (by stage id) win over the values of a stage; a
 /// nested workflow gets them in its args (`contract.zig` checks and resolves them).
 const CALLER_CHOICE_LUA =
@@ -496,6 +498,14 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
                 gpa,
                 "input #{d}: invalid identifier \"{s}\"",
                 .{ ii + 1, inp.name },
+            );
+        }
+        if (std.meta.stringToEnum(ChoiceKey, inp.name) != null) {
+            return try std.fmt.allocPrint(
+                gpa,
+                "input \"{s}\": each workflow accepts model, effort and models; give the input " ++
+                    "another name",
+                .{inp.name},
             );
         }
         if (inp.example) |example| {

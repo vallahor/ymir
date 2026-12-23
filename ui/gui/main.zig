@@ -1102,7 +1102,7 @@ fn app_loop(
             const frame = renderer.draw(ctx, app, loop.report, reason) catch |err| switch (err) {
                 // A full budget after the build (the commands, a canvas) must not end the
                 // program. The window keeps its last frame; the next event draws again.
-                error.ElementsFull, error.CommandsFull, error.TextFull => {
+                error.ElementsFull, error.CommandsFull, error.StateFull, error.TextFull => {
                     if (!budget_logged) std.log.warn("the frame is over its budget: {t}", .{err});
                     budget_logged = true;
                     renderer.event_list.clear();
