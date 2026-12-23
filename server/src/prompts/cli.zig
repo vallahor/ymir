@@ -78,7 +78,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
         .store_path = try layout.file(arena, .native, consent.STORE_FILE),
     };
     switch (options.action) {
-        .@"export" => return write_defaults(arena, io, sources, options.tier orelse .user, out, err),
+        .@"export" => {
+            const tier = options.tier orelse .user;
+            return write_defaults(arena, io, sources, tier, out, err);
+        },
         .check => {
             var refused = false;
             for (std.enums.values(overrides.Tier)) |tier| {

@@ -421,7 +421,9 @@ pub const State = struct {
                     state.done_call
                 else
                     "a declared check that covers the changed files";
-                try w.print("{s}{s} passed after the last edit of ", .{ prompts.phase_text(.done), what });
+                try w.print("{s}{s} passed after the last edit of ", .{
+                    prompts.phase_text(.done), what,
+                });
                 try state.write_recent(w);
                 try w.writeAll(". Next: the steps the request still asks for, then answer; a " ++
                     "wider run repeats a passed check and costs a round trip.");

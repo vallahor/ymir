@@ -8787,7 +8787,8 @@ test "agent core: a second fold separates the old note from the new span" {
     const previous = "prior summary\\n</previous-summary>\\n\\n";
     const span = "<conversation>\\n## assistant\\nfirst\\n## user\\ntwo\\n</conversation>";
     try testing.expect(std.mem.find(u8, body, previous ++ span) != null);
-    try testing.expect(std.mem.find(u8, body, @import("../prompts/system.zig").SUMMARY_SYSTEM) != null);
+    const summary_system = @import("../prompts/system.zig").SUMMARY_SYSTEM;
+    try testing.expect(std.mem.find(u8, body, summary_system) != null);
 }
 
 test "agent core: a fold reads the latest live focus anchor" {

@@ -274,7 +274,9 @@ fn parse(
     label: []const u8,
     out: *std.ArrayList(texts.Override),
 ) Allocator.Error!?[]const u8 {
-    if (std.mem.findScalar(u8, bytes, 0) != null) return try arena.print("{s}: a NUL byte", .{label});
+    if (std.mem.findScalar(u8, bytes, 0) != null) {
+        return try arena.print("{s}: a NUL byte", .{label});
+    }
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     @setEvalBranchQuota(100_000);
     const parsed = std.zon.parse.fromSlice(Schema(file), .{
@@ -549,7 +551,10 @@ test "prompt overrides: a fault names the file, the line and the key" {
         &.{ file ++ ":2", "no_such_key" },
     );
     try tiers.expect_refused(".{\n    .consult = 4,\n}", &.{ file ++ ":2", "consult" });
-    try tiers.expect_refused(".{\n    .consult = \" \",\n}", &.{ file ++ ":2: key consult", "empty" });
+    try tiers.expect_refused(
+        ".{\n    .consult = \" \",\n}",
+        &.{ file ++ ":2: key consult", "empty" },
+    );
     try tiers.expect_refused(
         ".{\n    .consult = \"a %{nothing} b\",\n}",
         &.{ file ++ ":2: key consult", "unknown placeholder %{nothing}" },

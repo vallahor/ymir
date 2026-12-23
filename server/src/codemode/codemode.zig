@@ -2020,7 +2020,9 @@ fn run_tools(
             if (harness_catalog.kind_of(tool.name) == .bash) {
                 const base = prompt_texts.get(.tools, .bash);
                 tool.description = if (preferred)
-                    try arena.print("{s} {s}", .{ base, prompt_texts.get(.tools, .bash_preference) })
+                    try arena.print("{s} {s}", .{
+                        base, prompt_texts.get(.tools, .bash_preference),
+                    })
                 else
                     base;
                 break;
