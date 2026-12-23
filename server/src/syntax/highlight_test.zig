@@ -502,13 +502,33 @@ fn wire_role_at(
     source: []const u8,
     needle: []const u8,
 ) Role {
-    const at = std.mem.find(u8, source, needle) orelse unreachable;
+    return wire_role_of(found, std.mem.find(u8, source, needle) orelse unreachable);
+}
+
+/// The role of the byte at `at` (plain: no span).
+fn wire_role_of(
+    found: []const @import("../wire/protocol.zig").HighlightSpan,
+    at: usize,
+) Role {
     for (found) |span| {
         if (span[0] <= at and at < span[0] + span[1]) {
             return @fromBackingInt(@as(u8, @intCast(span[2])));
         }
     }
     return .plain;
+}
+
+/// The spans are sorted, do not overlap and stay in a text of `length` bytes.
+fn expect_wire_sorted(
+    found: []const @import("../wire/protocol.zig").HighlightSpan,
+    length: usize,
+) !void {
+    var end: u64 = 0;
+    for (found) |span| {
+        try testing.expect(span[0] >= end);
+        end = @as(u64, span[0]) + span[1];
+    }
+    try testing.expect(end <= length);
 }
 
 fn expect_presentation(
@@ -747,6 +767,51 @@ test "highlight items: a script's code, a read's rows, an edit's patch and a scr
     try testing.expectEqual(.text, message[0].field);
     const no_code = try highlight.message_highlights(&highlighter, arena, "no code here");
     try testing.expectEqual(0, no_code.len);
+}
+
+test "highlight patches: each side of an edit is read apart, for the edit and in a script" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    // Both sides together are two declarations in sequence, and the first has no end.
+    const patch = "@@ -1,2 +1,2 @@\n" ++
+        "-const TEXT_CUT = std.fmt.comptimePrint(\"...\" ++\n" ++
+        "+pub const TEXT_CUT = std.fmt.comptimePrint(\"...\" ++\n" ++
+        "     \"{d} bytes\", .{1});\n";
+    const calls = [_]struct {
+        status: []const u8 = "ok",
+        arguments: struct { path: []const u8 = "a.zig" } = .{},
+        details: struct { patch: []const u8 } = .{ .patch = patch },
+    }{.{}};
+    const items = [_]highlight.ToolItem{
+        .{
+            .tool = "edit",
+            .args = "{\"path\":\"a.zig\"}",
+            .details = try std.json.Stringify.valueAlloc(arena, .{ .patch = patch }, .{}),
+        },
+        .{
+            .tool = "codemode",
+            .args = "{\"code\":\"\"}",
+            .details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .nestedCalls = .{ .calls = calls } },
+                .{},
+            ),
+        },
+    };
+    for (items) |item| {
+        const found = try highlight.tool_highlights(&highlighter, arena, item);
+        try testing.expectEqual(1, found.len);
+        const spans = found[0].spans;
+        try expect_wire_sorted(spans, patch.len);
+        try testing.expectEqual(Role.keyword, wire_role_at(spans, patch, "const TEXT_CUT"));
+        const added = std.mem.find(u8, patch, "+pub const") orelse return error.NoAddedLine;
+        try testing.expectEqual(Role.keyword, wire_role_of(spans, added + "+".len));
+        try testing.expectEqual(Role.keyword, wire_role_of(spans, added + "+pub ".len));
+        try testing.expectEqual(Role.constant, wire_role_of(spans, added + "+pub const ".len));
+    }
 }
 
 test "highlight throttle: a streaming script is highlighted at most every 100 ms" {

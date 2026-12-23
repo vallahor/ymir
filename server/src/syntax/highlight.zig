@@ -1119,8 +1119,7 @@ fn output_kind(
         const path = string_of(args, "path") orelse return .patch;
         const h = highlighter orelse return .patch;
         const grammar = h.grammar_of_path(path) orelse return .patch;
-        const pieces = try patch_pieces(arena, patch);
-        const found = try h.piece_spans(arena, grammar, patch, pieces, budget);
+        const found = try edit_patch_spans(h, arena, grammar, patch, budget);
         try add_highlight(arena, out, .@"result.patch", 0, found);
         return if (budget.cut) .patch_cut else .patch;
     }
@@ -1174,8 +1173,7 @@ fn nested_highlights(
         const patch = string_of(inner_object(call.object, "details"), "patch") orelse continue;
         const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
         const grammar = highlighter.grammar_of_path(path) orelse continue;
-        const pieces = try patch_pieces(arena, patch);
-        const found = try highlighter.piece_spans(arena, grammar, patch, pieces, budget);
+        const found = try edit_patch_spans(highlighter, arena, grammar, patch, budget);
         try add_highlight(arena, out, .@"x-ymir/nested", @intCast(index), found);
     }
     return;
@@ -1255,31 +1253,13 @@ fn read_pieces(arena: Allocator, output: []const u8) Allocator.Error![]const Pie
     return out.items;
 }
 
-/// The source of each line of a unified patch: the bytes after the mark of each context,
-/// removed or added line.
-fn patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Piece {
-    var out: std.ArrayList(Piece) = .empty;
-    var position: usize = 0;
-    while (position < patch.len) {
-        const end = std.mem.findScalarPos(u8, patch, position, '\n') orelse patch.len;
-        defer position = end + 1;
-        if (end == position) continue;
-        switch (patch[position]) {
-            ' ', '-', '+' => try out.append(arena, .{
-                .start = @intCast(position + 1),
-                .len = @intCast(end - position - 1),
-            }),
-            else => {},
-        }
-    }
-    return out.items;
-}
-
 /// The source lines of one side of one hunk: context and removed lines are the old file,
 /// context and added lines the new file.
 const HunkSides = struct {
     old: std.ArrayList(Piece) = .empty,
     new: std.ArrayList(Piece) = .empty,
+    /// The old side has a line of its own: without one the new side has all the lines.
+    removes: bool = false,
 };
 
 /// The spans of one hunk of `patch`, appended to `out` in byte order. Each side is read
@@ -1296,7 +1276,10 @@ fn hunk_spans(
 ) Allocator.Error!void {
     if (sides.new.items.len == 0 and sides.old.items.len == 0) return;
     const new = try highlighter.piece_spans(arena, grammar, patch, sides.new.items, budget);
-    const old = try highlighter.piece_spans(arena, grammar, patch, sides.old.items, budget);
+    const old: []const Span = if (sides.removes)
+        try highlighter.piece_spans(arena, grammar, patch, sides.old.items, budget)
+    else
+        &.{};
     var new_at: usize = 0;
     var piece_at: usize = 0;
     for (old) |span| {
@@ -1364,10 +1347,39 @@ fn diff_file_spans(
 ) Allocator.Error![]const protocol.HighlightSpan {
     const grammar = highlighter.grammar_of_path(path) orelse return &.{};
     var budget: Budget = .{};
+    // The lines before the first hunk are the headers of git.
+    const found = try patch_spans(highlighter, arena, grammar, file_patch, false, &budget);
+    return wire_spans(arena, found);
+}
+
+/// The spans of the patch of an edit or a write: it has no file header, and a patch with no
+/// hunk line is one hunk.
+fn edit_patch_spans(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    grammar: Grammar,
+    patch: []const u8,
+    budget: *Budget,
+) Allocator.Error![]const Span {
+    const has_hunks = std.mem.startsWith(u8, patch, "@@ ") or
+        std.mem.find(u8, patch, "\n@@ ") != null;
+    return patch_spans(highlighter, arena, grammar, patch, !has_hunks, budget);
+}
+
+/// The spans of a patch of one file, each hunk and each side of it read apart, all within
+/// `budget`. `starts_in_hunk`: the lines before the first hunk line are code too.
+fn patch_spans(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    grammar: Grammar,
+    file_patch: []const u8,
+    starts_in_hunk: bool,
+    budget: *Budget,
+) Allocator.Error![]const Span {
     var found: std.ArrayList(Span) = .empty;
     var sides: HunkSides = .{};
     var position: usize = 0;
-    var in_hunk = false;
+    var in_hunk = starts_in_hunk;
     while (position < file_patch.len) {
         const end = std.mem.findScalarPos(u8, file_patch, position, '\n') orelse file_patch.len;
         defer position = end + 1;
@@ -1375,9 +1387,10 @@ fn diff_file_spans(
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "@@ ")) {
             // A new hunk follows a gap of unknown lines: both sides start again.
-            try hunk_spans(highlighter, arena, grammar, file_patch, &sides, &budget, &found);
+            try hunk_spans(highlighter, arena, grammar, file_patch, &sides, budget, &found);
             sides.old.clearRetainingCapacity();
             sides.new.clearRetainingCapacity();
+            sides.removes = false;
             in_hunk = true;
             continue;
         }
@@ -1388,13 +1401,16 @@ fn diff_file_spans(
                 try sides.old.append(arena, piece);
                 try sides.new.append(arena, piece);
             },
-            '-' => try sides.old.append(arena, piece),
+            '-' => {
+                try sides.old.append(arena, piece);
+                sides.removes = true;
+            },
             '+' => try sides.new.append(arena, piece),
             else => {},
         }
     }
-    try hunk_spans(highlighter, arena, grammar, file_patch, &sides, &budget, &found);
-    return wire_spans(arena, found.items);
+    try hunk_spans(highlighter, arena, grammar, file_patch, &sides, budget, &found);
+    return found.items;
 }
 
 /// Fills missing display metadata on historical items without replacing stored spans.
