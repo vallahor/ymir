@@ -205,7 +205,8 @@ test "workflow context: an agent gets the rows of the caller, and a later stage 
     var agent: Checkout = undefined;
     try agent.init(null);
     defer agent.deinit();
-    const chain = "symbols{kind=\"calls\", path=\"src\"}:where{leaf=\"wake\", path={ne=\"src/a.zig\"}}" ++
+    const chain = "symbols{kind=\"calls\", path=\"src\"}" ++
+        ":where{leaf=\"wake\", path={ne=\"src/a.zig\"}}" ++
         ":order_by(\"-path\"):limit(1):select{\"path\", \"line\", \"leaf\"}";
     const receipt = try caller.run("local calls = " ++ chain ++ "\n" ++
         \\return workflow.start{name="solo", context={

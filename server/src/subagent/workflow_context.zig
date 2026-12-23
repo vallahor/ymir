@@ -72,7 +72,8 @@ pub fn packet(
     if (data.len == 0) return "";
     const items = decode(arena, data) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidContext => return HEAD ++ "failed: the stored context is not readable\n" ++ TAIL,
+        error.InvalidContext => return HEAD ++
+            "failed: the stored context is not readable\n" ++ TAIL,
     };
     if (items.len == 0) return "";
     var texts: [ITEMS_MAX][]const u8 = undefined;
