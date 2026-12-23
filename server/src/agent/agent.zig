@@ -889,6 +889,7 @@ const vtable: seam.Agent.VTable = .{
     .steer = vt_steer,
     .steer_pending = vt_steer_pending,
     .submit = vt_submit,
+    .withdraw = vt_withdraw,
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
@@ -1076,9 +1077,13 @@ fn push_prompt_item(
         return err;
     };
     item.mention_original_bytes = original_bytes;
-    native.push(item) catch |err| switch (err) {
+    native.lock();
+    defer native.unlock();
+    native.enqueue_locked(item) catch |err| switch (err) {
         error.QueueFull, error.OutOfMemory => return error.OutOfMemory,
     };
+    // The prompt is the turn's first output, also before a notice of the idle time.
+    std.mem.rotate(Item, native.queue.items, native.queue.items.len - 1);
     native.wake.call();
 }
 
@@ -1119,13 +1124,29 @@ fn vt_steer_pending(context: *anyopaque) bool {
     return from(context).steered.load(.acquire);
 }
 
+/// Removes the unread steer `id`. The runner owns the message; this was only the agent's copy.
+fn vt_withdraw(context: *anyopaque, id: []const u8) seam.Withdrawal {
+    const native = from(context);
+    native.lock();
+    defer native.unlock();
+    assert(native.steers.items.len <= STEERS_MAX);
+    for (native.steers.items, 0..) |*steer, index| {
+        if (steer.taken) continue;
+        const user = steer.user orelse continue;
+        if (!std.mem.eql(u8, user.a, id)) continue;
+        native.remove_steer(index);
+        return .withdrawn;
+    }
+    return .taken;
+}
+
 fn vt_abort(context: *anyopaque) bool {
     const native = from(context);
     native.abort.store(true, .release);
     if (!native.running) return false;
     _ = native.end_task();
     native.clear_queue();
-    native.clear_steers();
+    native.end_steers();
     // The runner already holds no output of this turn.
     native.running = false;
     return true;
@@ -1150,16 +1171,7 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     // does not wait for it.
     if (kind == .done or kind == .failure) {
         native.running = false;
-        native.lock();
-        defer native.unlock();
-        // A user item not taken into history belongs to this turn, not the next.
-        var index = native.steers.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (native.steers.items[index].user == null) continue;
-            var steer = native.steers.orderedRemove(index);
-            steer.deinit(native.gpa);
-        }
+        native.end_steers();
     }
     return native.current.?.output();
 }
@@ -1716,6 +1728,8 @@ const Steer = struct {
     literal: bool,
     /// Text that only the model sees, before the user's text.
     model_prefix: []const u8 = "",
+    /// The agent's thread reads it now or has read it: `withdraw` answers `taken`.
+    taken: bool = false,
 
     fn deinit(steer: *Steer, gpa: Allocator) void {
         gpa.free(steer.model_prefix);
@@ -1754,6 +1768,39 @@ fn clear_steers(native: *Native) void {
     for (native.steers.items) |*steer| steer.deinit(native.gpa);
     native.steers.clearRetainingCapacity();
     native.steered.store(false, .release);
+}
+
+/// The turn's thread takes no more steers. The runner withdraws each user steer that is left; a
+/// notice stays for the next turn, or goes when the turn was stopped.
+fn end_steers(native: *Native) void {
+    native.lock();
+    defer native.unlock();
+    const interrupted = native.abort.load(.acquire);
+    var index = native.steers.items.len;
+    while (index > 0) {
+        index -= 1;
+        const steer = &native.steers.items[index];
+        steer.taken = false;
+        if (interrupted and steer.user == null) native.remove_steer(index);
+    }
+}
+
+/// The caller holds the lock.
+fn remove_steer(native: *Native, index: usize) void {
+    var steer = native.steers.orderedRemove(index);
+    steer.deinit(native.gpa);
+    const waits = for (native.steers.items) |*left| {
+        if (left.skill == null and !left.literal) break true;
+    } else false;
+    native.steered.store(waits, .release);
+}
+
+/// Marks the first steer taken, so that a withdrawal cannot leave the next request without it.
+/// The caller holds the lock. False: no steer waits.
+fn claim_steer(native: *Native) bool {
+    if (native.steers.items.len == 0) return false;
+    native.steers.items[0].taken = true;
+    return true;
 }
 
 fn clear_queue(native: *Native) void {
@@ -1960,8 +2007,8 @@ fn turn(native: *Native) TurnError!TurnResult {
                         skills.pending()
                     else
                         false;
-                    const more = orchestrator_steered or
-                        native.steers.items.len > 0 or skills_pending;
+                    const steered = native.claim_steer();
+                    const more = orchestrator_steered or steered or skills_pending;
                     if (!more) native.accepting_steers = false;
                     native.unlock();
                     if (more) continue;
@@ -2057,7 +2104,8 @@ fn wait_ends(native: *Native, report_candidate: bool) TurnError!bool {
     };
     native.lock();
     const skills_pending = if (native.config.skills) |skills| skills.pending() else false;
-    const sleeps = !more and native.steers.items.len == 0 and !(end == .report and skills_pending);
+    const steered = native.claim_steer();
+    const sleeps = !more and !steered and !(end == .report and skills_pending);
     if (sleeps) native.accepting_steers = false;
     native.unlock();
     hook.settle_fn(hook.context, sleeps);
@@ -2086,42 +2134,76 @@ fn take_mail(native: *Native) TurnError!bool {
 
 /// Put each queued user steer in its own step before selecting a fold boundary.
 fn take_steers(native: *Native) TurnError!void {
+    for (0..STEERS_MAX) |_| {
+        if (!try native.take_steer()) return;
+    }
+}
+
+/// Puts the first steer in the history. The lock is free while its mentioned files are read:
+/// the claim keeps the steer in place. An error before the history has it gives it back.
+fn take_steer(native: *Native) TurnError!bool {
+    const steer = claimed: {
+        native.lock();
+        defer native.unlock();
+        if (!native.claim_steer()) return false;
+        break :claimed native.steers.items[0];
+    };
+    const user = native.read_steer(steer) catch |err| {
+        native.lock();
+        defer native.unlock();
+        native.steers.items[0].taken = false;
+        return err;
+    };
     native.lock();
     defer native.unlock();
-    for (native.steers.items) |*steer| {
-        const input = steer.owned.input;
-        if (steer.skill) |origin| {
-            try native.append_user_block(.{ .skill_text = .{
-                .text = input.text,
-                .provenance = origin,
-            } });
-        } else if (steer.literal) {
-            try native.save(false);
-            try native.append_user_input(input);
-            try native.save(true);
-        } else {
-            var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
-            defer mention_arena.deinit();
-            const expanded = try native.expand_mentions(mention_arena.allocator(), input);
-            var model_input = expanded.input;
-            model_input.text = try std.mem.concat(
-                mention_arena.allocator(),
-                u8,
-                &.{ steer.model_prefix, model_input.text },
-            );
-            // Each steer starts a user step, including a steer with no images.
-            try native.append_user_input(model_input);
-            if (steer.user) |*item| {
-                item.user_input = try .init(native.gpa, expanded.input);
-                item.mention_original_bytes = expanded.original_bytes;
-                const owned = item.*;
-                steer.user = null;
-                try native.enqueue_locked(owned);
-                native.wake.call();
-            }
-        }
+    assert(native.steers.items[0].taken);
+    if (user) |read| {
+        var item = native.steers.items[0].user.?;
+        native.steers.items[0].user = null;
+        item.user_input = read.input;
+        item.mention_original_bytes = read.original_bytes;
+        native.remove_steer(0);
+        try native.enqueue_locked(item);
+        native.wake.call();
+    } else {
+        native.remove_steer(0);
     }
-    native.clear_steers();
+    return true;
+}
+
+const ReadSteer = struct { input: OwnedInput, original_bytes: i64 };
+
+/// Appends a claimed steer to the history. The result is the input of its user item.
+fn read_steer(native: *Native, steer: Steer) TurnError!?ReadSteer {
+    assert(steer.taken);
+    const input = steer.owned.input;
+    if (steer.skill) |origin| {
+        try native.append_user_block(.{ .skill_text = .{
+            .text = input.text,
+            .provenance = origin,
+        } });
+        return null;
+    }
+    if (steer.literal) {
+        try native.save(false);
+        try native.append_user_input(input);
+        try native.save(true);
+        return null;
+    }
+    var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
+    defer mention_arena.deinit();
+    const arena = mention_arena.allocator();
+    const expanded = try native.expand_mentions(arena, input);
+    var model_input = expanded.input;
+    model_input.text = try std.mem.concat(arena, u8, &.{ steer.model_prefix, model_input.text });
+    var read: ?ReadSteer = if (steer.user == null) null else .{
+        .input = try .init(native.gpa, expanded.input),
+        .original_bytes = expanded.original_bytes,
+    };
+    errdefer if (read) |*value| value.input.deinit(native.gpa);
+    // Each steer starts a user step, including a steer with no images.
+    try native.append_user_input(model_input);
+    return read;
 }
 
 const ExpandedInput = struct {

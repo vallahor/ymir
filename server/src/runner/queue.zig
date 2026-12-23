@@ -1,12 +1,14 @@
 //! The prompts queued while a turn runs. Each entry keeps the id of its user item (the id that
 //! `turn/start` answered), its author, its input, its mode and its time. A `steer` entry goes into
 //! the running turn at the agent's next message boundary; a `queue` entry starts the next turn.
+//! An entry stays here until the agent read it: the agent gets a copy only.
 
 const Queue = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("../wire/protocol.zig");
+const agent_module = @import("agent.zig");
 const OwnedInput = @import("OwnedInput.zig");
 const session = @import("../session/session.zig");
 const sqlite = @import("../store/sqlite.zig");
@@ -16,6 +18,10 @@ entries: std.ArrayList(Entry) = .empty,
 
 /// The most queued prompts of one session; over it `turn/start` answers `overloaded`.
 pub const QUEUE_MAX: u32 = protocol.QUEUE_MAX;
+
+/// Who holds the text of an entry. `waiting`: only this queue. `offered`: the agent holds an
+/// unread copy, which `Agent.withdraw` takes back. Not saved: after a restart each entry waits.
+pub const Handoff = enum { waiting, offered };
 
 pub const Entry = struct {
     /// One allocation for the id, time and author strings.
@@ -29,12 +35,22 @@ pub const Entry = struct {
     said_id: ?i64 = null,
     /// Text for the model before a steer; made on the first try and kept while the entry waits.
     steer_prefix: ?[]u8 = null,
+    handoff: Handoff = .waiting,
 
     pub fn deinit(entry: *Entry, gpa: std.mem.Allocator) void {
         if (entry.steer_prefix) |prefix| gpa.free(prefix);
         entry.prompt.deinit(gpa);
         gpa.free(entry.bytes);
         entry.* = undefined;
+    }
+
+    pub fn user_item(entry: *const Entry) agent_module.UserItem {
+        return .{
+            .id = entry.id,
+            .author = entry.author,
+            .mode = entry.mode,
+            .input = entry.prompt.input,
+        };
     }
 
     pub fn view(entry: *const Entry) protocol.QueueEntry {
@@ -111,10 +127,10 @@ pub fn remove(queue: *Queue, gpa: std.mem.Allocator, index: usize) void {
     entry.deinit(gpa);
 }
 
-/// The index of the first entry of `mode`, without removing it.
-pub fn first(queue: *const Queue, mode: protocol.TurnMode) ?usize {
+/// The index of the first steer that the agent has no copy of.
+pub fn first_waiting_steer(queue: *const Queue) ?usize {
     for (queue.entries.items, 0..) |entry, index| {
-        if (entry.mode == mode) return index;
+        if (entry.mode == .steer and entry.handoff == .waiting) return index;
     }
     return null;
 }
@@ -174,6 +190,14 @@ pub fn discard(db: session.Db, id: []const u8) sqlite.Error!void {
     defer statement.finalize();
     try statement.bind_text(1, id);
     _ = try statement.step();
+}
+
+/// True when the user item `id` is in the transcript.
+pub fn delivered(db: session.Db, id: []const u8) sqlite.Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM item WHERE id = ? AND kind = 'user_message'");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    return statement.step();
 }
 
 pub fn restore(queue: *Queue, gpa: std.mem.Allocator, db: session.Db) LoadError!void {

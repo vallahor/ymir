@@ -9975,6 +9975,335 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
     try testing.expectEqual(2, reopened.turns);
 }
 
+/// A runner over the switching wrapper of `runner/claude.zig` and the own backend, as the runner
+/// process builds it. The fake provider's first answer calls `bash`, which runs until `release`
+/// or the stop flag.
+const SteerRig = struct {
+    tmp: testing.TmpDir,
+    root: [:0]u8,
+    out: std.Io.Writer.Allocating,
+    h: Harness,
+    claude: claude_module.ClaudeAgent,
+    backend_agent: claude_module.BackendAgent,
+    message_log: @import("../runner/message_log.zig"),
+    runner: Runner,
+    started: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    const claude_module = @import("../runner/claude.zig");
+    const START = "{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1," ++
+        "\"params\":{\"session\":\"s_test\",\"input\":{\"text\":";
+    const STEPS_MAX = 10_000;
+    const HELD: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+    const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8A" ++
+        "AwMCAO+j4V0AAAAASUVORK5CYII=";
+    const IMAGE = "{\"mime_type\":\"image/png\",\"base64\":\"" ++ PNG ++ "\"}";
+
+    /// `db_path`: a saved session.db that the runner opens, or null for a new one.
+    fn open(rig: *SteerRig, replies: []const fake.Reply, db_path: ?[]const u8) !void {
+        const gpa = testing.allocator;
+        rig.started = .unset;
+        rig.release = .unset;
+        rig.tmp = testing.tmpDir(.{});
+        errdefer rig.tmp.cleanup();
+        rig.root = try rig.tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+        errdefer gpa.free(rig.root);
+        rig.out = .init(gpa);
+        errdefer rig.out.deinit();
+        try rig.h.start(replies, false);
+        errdefer rig.h.close();
+        rig.h.native.tools = .{ .context = rig, .vtable = &.{
+            .schemas = SteerTool.schemas,
+            .lane = TestTools.lane,
+            .run = run_held,
+        } };
+        const clock = rig.h.clock.clock();
+        rig.claude = .init(gpa, testing.io, clock, .{
+            .cwd = rig.root,
+            .env = &.{},
+            .path_env = "",
+        });
+        errdefer rig.claude.deinit();
+        rig.backend_agent = .{ .native = rig.h.native.agent(), .claude = &rig.claude };
+        rig.runner = try Runner.open(gpa, testing.io, &rig.out.writer, .{
+            .root = rig.root,
+            .session = "s_test",
+            .launch_folder = rig.root,
+            .settings_files = .{},
+            .agent = rig.backend_agent.agent(),
+            .clock = clock,
+            .lock_wait_ms = 0,
+            .db_path = db_path,
+            .backend_sink = rig.backend_agent.backend_sink(),
+        });
+        rig.backend_agent.backend = rig.runner.backend;
+        rig.message_log = .{ .db = rig.runner.writer.db };
+        rig.h.native.log = rig.message_log.log();
+    }
+
+    fn close(rig: *SteerRig) void {
+        rig.runner.close();
+        rig.claude.deinit();
+        rig.h.close();
+        rig.out.deinit();
+        testing.allocator.free(rig.root);
+        rig.tmp.cleanup();
+    }
+
+    fn run_held(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        _: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const rig: *SteerRig = @ptrCast(@alignCast(context));
+        rig.started.set(testing.io);
+        for (0..STEPS_MAX) |_| {
+            if (stop.load(.acquire)) return .{
+                .text = tools_module.INTERRUPTED,
+                .is_error = true,
+            };
+            if (rig.release.isSet()) break;
+            testing.io.sleep(.fromMilliseconds(1), .awake) catch break;
+        }
+        return .{ .text = "ran" };
+    }
+
+    /// Starts the first turn and pulls its output until the call shows and runs.
+    fn start_held(rig: *SteerRig) !void {
+        try rig.runner.handle_line(START ++ "\"first\"}}}");
+        for (0..STEPS_MAX) |_| {
+            if (std.mem.find(u8, rig.out.written(), "\"kind\":\"tool_call\"") != null) break;
+            _ = try step_runner(&rig.runner, &rig.h.wake);
+        }
+        try rig.started.waitTimeout(testing.io, HELD);
+    }
+
+    /// Queues a prompt with an image in the running turn, then gives the agent the steers.
+    fn queue(rig: *SteerRig, comptime mode: []const u8, comptime text: []const u8) !void {
+        try rig.runner.handle_line(START ++ "\"" ++ text ++ "\",\"images\":[" ++ IMAGE ++
+            "]},\"mode\":\"" ++ mode ++ "\"}}");
+        rig.runner.agent_woke();
+        try rig.runner.step();
+    }
+
+    fn cancel(rig: *SteerRig, id: []const u8) !void {
+        var buffer: [256]u8 = undefined;
+        try rig.runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\"," ++
+            "\"method\":\"queue/cancel\",\"id\":3," ++
+            "\"params\":{{\"session\":\"s_test\",\"id\":\"{s}\"}}}}", .{id}));
+    }
+
+    /// Waits, with no runner step, until the agent's thread saved a history row with `text`.
+    fn wait_read(rig: *SteerRig, text: []const u8) !void {
+        for (0..STEPS_MAX) |_| {
+            if (try rig.rows("SELECT count(*) FROM agent_message WHERE instr(data, ?) > 0", text) >
+                0) return;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.SteerNotRead;
+    }
+
+    fn rows(rig: *SteerRig, sql: [:0]const u8, text: []const u8) !i64 {
+        var statement = try rig.runner.writer.db.prepare(sql);
+        defer statement.finalize();
+        try statement.bind_text(1, text);
+        if (!try statement.step()) return error.NoCount;
+        return statement.column_int(0);
+    }
+
+    fn saved_queue(rig: *SteerRig, text: []const u8) !i64 {
+        return rig.rows("SELECT count(*) FROM queue WHERE text = ?", text);
+    }
+
+    /// The user items in the transcript whose text is `text`.
+    fn shown(rig: *SteerRig, text: []const u8) !i64 {
+        return rig.rows("SELECT count(*) FROM item WHERE kind = 'user_message' AND " ++
+            "instr(data, ?) > 0", text);
+    }
+
+    fn interrupt(rig: *SteerRig) !void {
+        try rig.runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/interrupt\"," ++
+            "\"id\":2,\"params\":{\"session\":\"s_test\"}}");
+    }
+
+    fn settle(rig: *SteerRig) !void {
+        for (0..STEPS_MAX) |_| {
+            if (!try step_runner(&rig.runner, &rig.h.wake)) return;
+        }
+        return error.TurnStillRuns;
+    }
+
+    fn requests(rig: *SteerRig, text: []const u8) usize {
+        var total: usize = 0;
+        for (rig.h.server.bodies.items) |body| total += std.mem.count(u8, body, text);
+        return total;
+    }
+};
+
+test "pending steer: a stop before the agent reads it starts the next turn with it" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("queue", "later text");
+    try rig.queue("steer", "steer text");
+    try rig.interrupt();
+    // The steer goes before the older prompt for a later turn, with its image.
+    try testing.expectEqual(2, rig.runner.turns);
+    try testing.expectEqual(1, try rig.saved_queue("later text"));
+    try rig.settle();
+    try rig.h.finish();
+    const bodies = rig.h.server.bodies.items;
+    try testing.expectEqual(3, bodies.len);
+    try testing.expectEqual(1, std.mem.count(u8, bodies[1], "steer text"));
+    try testing.expectEqual(1, std.mem.count(u8, bodies[1], SteerRig.PNG));
+    try testing.expectEqual(0, std.mem.count(u8, bodies[1], "later text"));
+    try testing.expectEqual(1, std.mem.count(u8, bodies[2], "later text"));
+    try testing.expectEqual(1, try rig.shown("steer text"));
+    try testing.expectEqual(0, try rig.saved_queue("steer text"));
+}
+
+test "pending steer: the queue has it until the agent reads it, then the transcript" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("steer", "steer text");
+    try testing.expectEqual(1, rig.runner.queue.len());
+    try testing.expectEqual(1, try rig.saved_queue("steer text"));
+    try testing.expectEqual(0, try rig.shown("steer text"));
+    const before = rig.out.written().len;
+    rig.release.set(testing.io);
+    try rig.settle();
+    try testing.expectEqual(1, rig.runner.turns);
+    try testing.expectEqual(0, rig.runner.queue.len());
+    try testing.expectEqual(0, try rig.saved_queue("steer text"));
+    try testing.expectEqual(1, try rig.shown("steer text"));
+    // The next queue after the read is empty: no client sees the message in both places.
+    const events = rig.out.written()[before..];
+    const item = std.mem.find(u8, events, "steer text") orelse return error.NoUserItem;
+    const update = std.mem.findPos(u8, events, item, "\"queue.updated\"") orelse
+        return error.NoQueueUpdate;
+    const line_end = std.mem.findScalarPos(u8, events, update, '\n') orelse events.len;
+    try testing.expectEqual(0, std.mem.count(u8, events[update..line_end], "steer text"));
+    try testing.expect(std.mem.find(u8, events[0..item], "\"queue.updated\"") == null);
+    try rig.h.finish();
+    const bodies = rig.h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expectEqual(1, std.mem.count(u8, bodies[1], "steer text"));
+}
+
+test "pending steer: a cancel takes it back until the agent reads it" {
+    const Point = enum { unread, claimed, read };
+    for (std.enums.values(Point)) |point| {
+        var rig: SteerRig = undefined;
+        try rig.open(&.{
+            .{ .script = .{ .tool = "ls" } },
+            .{ .script = .{ .text = "done" } },
+        }, null);
+        defer rig.close();
+        try rig.start_held();
+        try rig.queue("steer", "steer text");
+        const native = &rig.h.native;
+        const id = try testing.allocator.dupe(u8, rig.runner.queue.entries.items[0].id);
+        defer testing.allocator.free(id);
+        switch (point) {
+            .unread => {},
+            .claimed => native.steers.items[0].taken = true,
+            .read => {
+                rig.release.set(testing.io);
+                try rig.wait_read("steer text");
+            },
+        }
+        const before = rig.out.written().len;
+        try rig.cancel(id);
+        const refused = std.mem.find(u8, rig.out.written()[before..], "already read") != null;
+        try testing.expectEqual(point != .unread, refused);
+        try testing.expectEqual(@intFromBool(refused), rig.runner.queue.len());
+        // A stop before the history has a claimed steer gives it back.
+        if (point == .claimed) try rig.interrupt() else rig.release.set(testing.io);
+        try rig.settle();
+        try testing.expectEqual(@as(u32, if (point == .claimed) 2 else 1), rig.runner.turns);
+        try testing.expectEqual(@intFromBool(refused), try rig.shown("steer text"));
+        try testing.expectEqual(0, try rig.saved_queue("steer text"));
+        // The item is in the transcript: a later cancel gets the same answer.
+        if (refused) {
+            const late = rig.out.written().len;
+            try rig.cancel(id);
+            try testing.expect(std.mem.find(u8, rig.out.written()[late..], "already read") != null);
+        }
+        try rig.h.finish();
+        const bodies = rig.h.server.bodies.items;
+        try testing.expectEqual(2, bodies.len);
+        try testing.expectEqual(
+            @intFromBool(refused),
+            std.mem.count(u8, bodies[1], "steer text"),
+        );
+    }
+}
+
+test "pending steer: a stop after the agent read it shows it and does not send it again" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("steer", "steer text");
+    rig.release.set(testing.io);
+    try rig.wait_read("steer text");
+    try rig.interrupt();
+    try testing.expect(!rig.runner.busy());
+    try testing.expectEqual(1, try rig.shown("steer text"));
+    try testing.expectEqual(0, rig.runner.queue.len());
+    try testing.expectEqual(0, try rig.saved_queue("steer text"));
+}
+
+// The state of a kill between the save of the read steer in the history and its user item. The
+// saved step has no item id, so the new runner cannot know that the history has the message.
+test "pending steer: a kill between the history save and the user item sends it twice" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("steer", "steer text");
+    rig.release.set(testing.io);
+    try rig.wait_read("steer text");
+    const gpa = testing.allocator;
+    const copy = try std.fs.path.joinZ(gpa, &.{ rig.root, "copy.db" });
+    defer gpa.free(copy);
+    {
+        var statement = try rig.runner.writer.db.prepare("VACUUM INTO ?");
+        defer statement.finalize();
+        try statement.bind_text(1, copy);
+        _ = try statement.step();
+    }
+    var reopened: SteerRig = undefined;
+    try reopened.open(&.{.{ .script = .{ .text = "received" } }}, copy);
+    defer reopened.close();
+    try testing.expectEqual(1, try reopened.saved_queue("steer text"));
+    try testing.expectEqual(0, try reopened.shown("steer text"));
+    try reopened.settle();
+    try testing.expectEqual(1, try reopened.shown("steer text"));
+    try testing.expectEqual(0, try reopened.saved_queue("steer text"));
+    try reopened.h.finish();
+    const bodies = reopened.h.server.bodies.items;
+    try testing.expectEqual(1, bodies.len);
+    try testing.expectEqual(2, std.mem.count(u8, bodies[0], "steer text"));
+}
+
 // reference: src/agent_core/mail_state_test.odin:109
 test "runner restart delivers a saved subagent completion once to the parent provider" {
     const subagent_db = @import("../subagent/db.zig");

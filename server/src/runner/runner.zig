@@ -2131,6 +2131,25 @@ fn publish_user_item(runner: *Runner, user: agent_module.UserItem) !void {
     _ = try runner.publish(.@"item.completed", runner.turn.items, id, author, item, item);
 }
 
+/// The agent read the queue entry `index`: its user item, the end of its saved row and the queue
+/// without it go out in one transaction. `user` can be a view of the entry.
+fn publish_read(runner: *Runner, index: usize, user: agent_module.UserItem) !void {
+    const entry = &runner.queue.entries.items[index];
+    assert(std.mem.eql(u8, entry.id, user.id));
+    if (entry.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+    defer lines.deinit();
+    const wire = runner.begin_publish_batch(&lines, 3);
+    errdefer runner.abort_publish_batch(wire, &lines);
+    try runner.publish_user_item(user);
+    try Queue.discard(runner.writer.db, entry.id);
+    runner.queue.remove(runner.gpa, index);
+    _ = try runner.publish_queue(arena_state.allocator());
+    try runner.end_publish_batch(wire, &lines);
+}
+
 /// The agent's run ended; the turn is still busy until `end_turn` completes it.
 fn publish_run_ended(runner: *Runner) !void {
     _ = try runner.publish(
@@ -2325,6 +2344,7 @@ fn close_agent_message_text(
 fn mark_interrupted(runner: *Runner) !void {
     try runner.close_reasoning(.completed);
     if (runner.message_id.items.len > 0) try runner.close_agent_message(.completed);
+    try runner.sweep_steers();
     try runner.publish_notice(.{ .level = .info, .text = INTERRUPTED_MARK });
 }
 
@@ -2880,7 +2900,9 @@ fn begin_prompt(
     };
     if (try runner.agent.submit(user, .prompt, model_prefix)) |accepted| {
         assert(accepted);
-        return;
+        // Shown now: a stop drops the outputs that the runner did not take yet.
+        const output = runner.agent.next() orelse unreachable;
+        return runner.publish_user_item(output.user_item);
     }
     try runner.publish_user_item(user);
     if (model_prefix.len == 0) return runner.agent.prompt(input);
@@ -2922,6 +2944,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
         }
         try runner.end_publish_batch(wire, &lines);
     }
+    try runner.sweep_steers();
     try runner.close_answered_turn_said(status);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn = id_buffer[0..runner.turn.items.len];
@@ -2953,10 +2976,26 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     try runner.begin_queued_turn();
 }
 
+/// Takes each unread steer back from the agent, for the next turn. One that the agent read gets
+/// its user item now: the agent's own output of it can be gone with a stop.
+fn sweep_steers(runner: *Runner) !void {
+    var index: usize = 0;
+    while (index < runner.queue.len()) {
+        const entry = &runner.queue.entries.items[index];
+        if (runner.take_back(entry)) {
+            index += 1;
+        } else {
+            try runner.publish_read(index, entry.user_item());
+        }
+    }
+}
+
 fn begin_queued_turn(runner: *Runner) !void {
     if (runner.user_command != null) return;
-    var entry = runner.queue.take(null) orelse return;
+    // A steer that the last turn did not read goes before the prompts for a later turn.
+    var entry = runner.queue.take(.steer) orelse runner.queue.take(null) orelse return;
     defer entry.deinit(runner.gpa);
+    assert(entry.handoff == .waiting);
     if (entry.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
     // begin_turn publishes the queue without the entry and submits the user item.
     try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
@@ -2974,14 +3013,9 @@ pub fn step(runner: *Runner) !void {
     try runner.report_calls();
     if (!runner.busy()) return;
     if (runner.approval_request.items.len > 0) return;
-    if (runner.queue.first(.steer)) |index| {
+    if (runner.queue.first_waiting_steer()) |index| {
         const entry = &runner.queue.entries.items[index];
-        const user: agent_module.UserItem = .{
-            .id = entry.id,
-            .input = entry.prompt.input,
-            .mode = entry.mode,
-            .author = entry.author,
-        };
+        const user = entry.user_item();
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -2999,18 +3033,18 @@ pub fn step(runner: *Runner) !void {
             .text = try std.mem.concat(arena, u8, &.{ prefix, user.input.text }),
             .images = user.input.images,
         })) {
-            var accepted = runner.queue.entries.orderedRemove(index);
-            defer accepted.deinit(runner.gpa);
-            if (accepted.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
-            if (tracked == null) try runner.publish_user_item(user);
-            try Queue.discard(runner.writer.db, accepted.id);
-            _ = try runner.publish_queue(arena);
+            // A tracked steer stays in the queue until its user item says that the agent read it.
+            if (tracked == null) return runner.publish_read(index, user);
+            entry.handoff = .offered;
             return;
         }
     }
     const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
     switch (output) {
-        .user_item => |user| try runner.publish_user_item(user),
+        .user_item => |user| if (runner.queue.find(user.id)) |index|
+            try runner.publish_read(index, user)
+        else
+            try runner.publish_user_item(user),
         .message_start => {
             var lines: std.Io.Writer.Allocating = .init(runner.gpa);
             defer lines.deinit();
@@ -8730,6 +8764,22 @@ fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.reply(message.id, protocol.QueueResult{ .queue = try runner.queue.view(arena) });
 }
 
+/// The answer to a cancel that came after the agent read the prompt.
+const READ_ALREADY = "The agent already read this message";
+
+/// Takes the agent's unread copy of `entry` back. False: the agent read it, and its user item
+/// follows in this turn.
+fn take_back(runner: *Runner, entry: *Queue.Entry) bool {
+    switch (entry.handoff) {
+        .waiting => return true,
+        .offered => switch (runner.agent.withdraw(entry.id)) {
+            .withdrawn => entry.handoff = .waiting,
+            .taken => return false,
+        },
+    }
+    return true;
+}
+
 fn queue_cancel(
     runner: *Runner,
     arena: std.mem.Allocator,
@@ -8738,7 +8788,9 @@ fn queue_cancel(
 ) !void {
     const params = try runner.params_of(protocol.QueueCancelParams, arena, message) orelse return;
     const index = runner.queue.find(params.id) orelse {
-        return runner.reply_kind(message.id, .not_found, "no queued prompt with this id");
+        const read = try Queue.delivered(runner.writer.db, params.id);
+        const why = if (read) READ_ALREADY else "no queued prompt with this id";
+        return runner.reply_kind(message.id, .not_found, why);
     };
     const entry = &runner.queue.entries.items[index];
     if (!std.mem.eql(u8, entry.author.id, caller.author.id) and !caller.admin()) {
@@ -8748,6 +8800,7 @@ fn queue_cancel(
             "only its author or an admin cancels a queued prompt",
         );
     }
+    if (!runner.take_back(entry)) return runner.reply_kind(message.id, .not_found, READ_ALREADY);
     // The pull of the agent's queue publishes the queue as it is. Each other entry then goes
     // back in its order, and the queue shows the entries back so far before the held ones.
     // The queue without the cancelled entry follows; the answer has its seq.
@@ -8805,9 +8858,17 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
     _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
     // The pull of the agent's queue publishes the queue as it is; the cleared queue follows.
     _ = try runner.publish_queue(arena);
-    const withdrawn = try arena.alloc(protocol.QueueEntry, runner.queue.len());
-    for (runner.queue.entries.items, withdrawn) |entry, *out| {
-        out.* = .{
+    var withdrawn: std.ArrayList(protocol.QueueEntry) = .empty;
+    try withdrawn.ensureTotalCapacity(arena, runner.queue.len());
+    var index: usize = 0;
+    while (index < runner.queue.len()) {
+        const entry = &runner.queue.entries.items[index];
+        // The agent read this one: it stays until its user item comes.
+        if (!runner.take_back(entry)) {
+            index += 1;
+            continue;
+        }
+        withdrawn.appendAssumeCapacity(.{
             .id = try arena.dupe(u8, entry.id),
             .author = .{
                 .id = try arena.dupe(u8, entry.author.id),
@@ -8817,13 +8878,16 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
             .text = try arena.dupe(u8, entry.prompt.input.text),
             .mode = entry.mode,
             .at = try arena.dupe(u8, entry.at),
-        };
+        });
+        try Queue.discard(runner.writer.db, entry.id);
+        runner.queue.remove(runner.gpa, index);
     }
-    try runner.writer.db.exec("DELETE FROM queue");
-    if (runner.queue.len() > 0) runner.continuation.invalidate(.Queue_Edit);
-    for (0..runner.queue.len()) |_| runner.queue.remove(runner.gpa, runner.queue.len() - 1);
+    if (withdrawn.items.len > 0) runner.continuation.invalidate(.Queue_Edit);
     const seq = try runner.publish_queue(arena);
-    try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });
+    try runner.reply(message.id, protocol.QueueClearResult{
+        .withdrawn = withdrawn.items,
+        .seq = seq,
+    });
 }
 
 /// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.
