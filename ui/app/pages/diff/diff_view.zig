@@ -200,7 +200,7 @@ pub fn file_status(file: File) FileStatusBadge {
         .modified => if (file.old_path_len > 0)
             .{ .color = .warning, .letter = "R" }
         else
-            .{ .color = .accent, .letter = "M" },
+            .{ .color = .accent_text, .letter = "M" },
     };
 }
 
@@ -4888,6 +4888,7 @@ test "diff view: file_status badges, test-file filter, subagent toolbar width, a
     try std.testing.expectEqualStrings("A", file_status(f_add).letter);
     try std.testing.expectEqual(titan.command.ColorToken.success, file_status(f_add).color);
     try std.testing.expectEqualStrings("M", file_status(f_mod).letter);
+    try std.testing.expectEqual(.accent_text, file_status(f_mod).color);
     try std.testing.expectEqualStrings("D", file_status(f_del).letter);
     try std.testing.expectEqual(titan.command.ColorToken.danger, file_status(f_del).color);
     try std.testing.expectEqualStrings("R", file_status(f_ren).letter);

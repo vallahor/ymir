@@ -104,9 +104,9 @@ pub const ItemKind = enum(u8) {
 
     pub fn color(kind: ItemKind) ColorToken {
         return switch (kind) {
-            .session => .accent,
+            .session => .accent_text,
             .project => .strong,
-            .open_folder => .accent,
+            .open_folder => .accent_text,
             .worktree => .warning,
             .file => .muted,
             .command => .faint,
@@ -315,7 +315,7 @@ pub const QuickSwitcher = struct {
                     const st_col = sidebar.status_icon(row_st).color;
                     item.set_status(st_lbl, st_col);
                 } else if (app.is_current(idx)) {
-                    item.set_status("Active", .accent);
+                    item.set_status("Active", .accent_text);
                 }
                 out[count] = item;
                 count += 1;
@@ -354,7 +354,7 @@ pub const QuickSwitcher = struct {
                     branch;
                 item.set_detail(detail_str);
                 if (cwd.len > 0 and std.mem.eql(u8, cwd, app.project_root())) {
-                    item.set_status("Current", .accent);
+                    item.set_status("Current", .accent_text);
                 }
                 out[count] = item;
                 count += 1;

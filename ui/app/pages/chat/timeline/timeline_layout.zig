@@ -376,7 +376,7 @@ pub fn draw_mail_tag(ctx: *Context, sender: []const u8, subagents: []const Subag
         var tree = elements.open(ctx);
         defer tree.close();
         break :id try tree.lower_id(ctx, div().at(@src()).tag("mail_tag").gap(.xs).items_center()
-            .child(kit.Label.small(text).text_color(.accent).whitespace_nowrap()));
+            .child(kit.Label.small(text).text_color(.accent_text).whitespace_nowrap()));
     };
     try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
 }
@@ -1188,7 +1188,7 @@ pub fn draw_unseen_divider(ctx: *Context, label: []const u8) Error!f32 {
     defer tree.close();
     try tree.lower(ctx, div().at(@src()).tag("unseen_divider").w(.grow).h(.{ .fixed = h })
         .items_center().gap(.sm).child(div().size_full())
-        .child(kit.Label.small(label).text_color(.accent).whitespace_nowrap())
+        .child(kit.Label.small(label).text_color(.accent_text).whitespace_nowrap())
         .child(div().size_full()));
     return h;
 }

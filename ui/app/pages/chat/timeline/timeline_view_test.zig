@@ -1424,11 +1424,11 @@ test "timeline notice: a long body shows 3 lines and Show more opens the rest" {
         "\"yw_one · Message → me\"") != null);
     try testing.expect(std.mem.find(u8, folded, "role=small color=faint_text \"l3\"") != null);
     try testing.expect(std.mem.find(u8, folded, "\"l4\"") == null);
-    try testing.expect(std.mem.find(u8, folded, "role=small color=accent \"Show more\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "role=small color=accent_text \"Show more\"") != null);
     try click(&f, try label_center(&try f.frame(), "Show more"));
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "role=small color=faint_text \"l5\"") != null);
-    try testing.expect(std.mem.find(u8, open, "role=small color=accent \"Show less\"") != null);
+    try testing.expect(std.mem.find(u8, open, "role=small color=accent_text \"Show less\"") != null);
     try click(&f, try label_center(&try f.frame(), "Show less"));
     const again = try f.record();
     try testing.expect(std.mem.find(u8, again, "\"l4\"") == null);
