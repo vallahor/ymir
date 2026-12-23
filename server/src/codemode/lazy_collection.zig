@@ -3054,6 +3054,7 @@ pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
 fn derived_metatable(ev: *Eval, index: Value, state: usize) LuaFailure!TableId {
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
+    try value.raw_set_str(&ev.o, ev.arena, mt, DEFINED_KEY, value.bool_value(false));
     if (state > 0) {
         const block = value.bool_value(state == 2);
         try value.raw_set_str(&ev.o, ev.arena, mt, repo_query.HIDDEN_BLOCK_KEY, block);
@@ -3071,17 +3072,51 @@ fn row_block(ev: *Eval, row: TableId) Value {
     return value.raw_get_str(&ev.o, mt, repo_query.HIDDEN_BLOCK_KEY);
 }
 
-fn derived_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+/// In a derived metatable: false, or the metatable with the same values for a row with a column
+/// that the script defined under a removed name.
+const DEFINED_KEY = "_defined";
+
+/// The script gave `row` a column under a removed name, and its value is nil: a read of it gives
+/// nil, not the refusal of the removed name.
+pub fn accept_defined_column(ev: *Eval, row: TableId) LuaFailure!void {
+    const mt = ev.o.tables.items(.mt)[@backingInt(row)];
+    if (mt == .none) return;
+    const known = value.raw_get_str(&ev.o, mt, DEFINED_KEY);
+    // Nil: a metatable of the script, or one that accepts the column already.
+    if (known.kind == .nil) return;
+    const accepts = if (known.kind == .table) known.u.t else made: {
+        const index = try lib.builtin(ev, "__index", defined_index);
+        const made = try value.new_table(&ev.o, ev.arena, 0, .none);
+        try value.raw_set_str(&ev.o, ev.arena, made, "__index", index);
+        for ([_][]const u8{ repo_query.HIDDEN_BLOCK_KEY, repo_query.HIDDEN_PATH_KEY }) |key| {
+            const held = value.raw_get_str(&ev.o, mt, key);
+            if (held.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, made, key, held);
+        }
+        try value.raw_set_str(&ev.o, ev.arena, mt, DEFINED_KEY, value.table_value(made));
+        break :made made;
+    };
+    ev.o.tables.items(.mt)[@backingInt(row)] = accepts;
+}
+
+fn derived_index(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]const Value {
+    const row = lib.arg(args, 0);
+    const key = lib.arg(args, 1);
+    if (row.kind == .table and key.kind == .string) {
+        // A nil here would keep or drop every row of a callback.
+        if (TestScope.RemovedColumn.of(value.as_str(&ev.o, key))) |removed| {
+            const has_block = value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil;
+            return eval.throw(ev, removed.next_step(has_block));
+        }
+    }
+    return defined_index(ev, args, func);
+}
+
+fn defined_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const row = lib.arg(args, 0);
     const key = lib.arg(args, 1);
     if (row.kind != .table or key.kind != .string) return lib.ret1(ev, NIL);
     const name = value.as_str(&ev.o, key);
     if (std.mem.eql(u8, name, TestScope.COLUMN)) return lib.ret1(ev, row_block(ev, row.u.t));
-    // A nil here would keep or drop every row of a callback.
-    if (TestScope.RemovedColumn.of(name)) |removed| {
-        const has_block = value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil;
-        return eval.throw(ev, removed.next_step(has_block));
-    }
     const column = std.meta.stringToEnum(DerivedColumn, name) orelse return lib.ret1(ev, NIL);
     // Only a files{} row has `ext`; the name of another row is not the name of its file.
     if (column == .name and value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil)

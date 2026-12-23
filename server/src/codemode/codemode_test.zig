@@ -18223,6 +18223,14 @@ test "codemode collections: a callback reads the derived columns; a missing path
     errdefer std.debug.print("removed: {s}\n", .{r.result.text});
     try testing.expect(r.result.failed);
     try expect_has(r.result.text, "in_test is not a column. Test files: glob=");
+    // A column that the script defines under a removed name can be nil on some rows.
+    try r.go(
+        \\local xs = symbols{path="src"}:extend{pub=function(r) return r.name:re_match("^b") end}
+        \\return xs:where(function(r) return r.pub end):count() .. "/" .. xs:count()
+    , o);
+    errdefer std.debug.print("defined: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "1/2");
 
     try r.go(
         \\return files{path="src/nope"}:where(function(r) return r.ext == "c" end):count()
