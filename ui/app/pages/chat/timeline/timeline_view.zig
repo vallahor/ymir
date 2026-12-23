@@ -2507,6 +2507,13 @@ pub const View = struct {
         }
     }
 
+    /// The columns of `first`, from the top of the higher box to the bottom of the lower one.
+    fn rows_union(first: titan.metrics.Rect, second: titan.metrics.Rect) titan.metrics.Rect {
+        const top = @min(first.y, second.y);
+        const bottom = @max(first.y + first.height, second.y + second.height);
+        return .{ .x = first.x, .y = top, .width = first.width, .height = bottom - top };
+    }
+
     /// Adds `target`, a drawn part of open script `script`, to the area of its card.
     fn extend_script_area(
         view: *View,
@@ -2516,10 +2523,10 @@ pub const View = struct {
     ) void {
         if (view.script_area) |*area| {
             if (area.script == script) {
-                const box = &area.target.box;
-                const bottom = @max(box.y + box.height, target.box.y + target.box.height);
-                box.y = @min(box.y, target.box.y);
-                box.height = bottom - box.y;
+                // The clip is the visible part of one element: the card needs that of all.
+                const seen = target.clip orelse target.box;
+                area.target.clip = rows_union(area.target.clip orelse area.target.box, seen);
+                area.target.box = rows_union(area.target.box, target.box);
                 return;
             }
         }
@@ -2531,7 +2538,9 @@ pub const View = struct {
     fn close_script_area(view: *View, ctx: *Context) void {
         const area = view.script_area orelse return;
         view.script_area = null;
-        if (ctx.hovered(area.target)) view.hot_script_next = area.script;
+        // Not `hovered`: a press on an action holds the capture, and the action must stay
+        // until the release.
+        if (ctx.pointer_match(area.target) == .yes) view.hot_script_next = area.script;
     }
 
     /// The Show all, Wrap, executed-input and whole-diff flags of tool `row`, as bits.
@@ -3048,7 +3057,8 @@ pub const View = struct {
             const row_index = line.row;
             if (last_row == row_index) continue;
             const row = timeline.row(row_index);
-            const has_code = line.kind == .script_code or view.open.isSet(row_index);
+            // The other lines of the row, as the header of its group, need no layout.
+            const has_code = line.kind == .script_code or line.input;
             if (!is_script(row) or !has_code) continue;
             last_row = row_index;
             view.touch_row_caches(row_index);
@@ -3952,7 +3962,8 @@ pub const View = struct {
             if (ended) _ = try view.add(gpa, title);
             return;
         }
-        if (script_card.Reason.of(row.body).alone) return;
+        const failure = script_card.Phase.of(row).is_failure();
+        if (failure and script_card.Reason.of(row.body).alone) return;
         const at = view.cached.items.len;
         if (!try view.add(gpa, title)) return;
         if (view.output_closed.isSet(row.index)) {
@@ -11110,6 +11121,7 @@ fn draw_line(
         .note,
         .script_reason,
         .script_code,
+        .section,
         => view.selection.add_skip(row_id),
         else => {},
     }

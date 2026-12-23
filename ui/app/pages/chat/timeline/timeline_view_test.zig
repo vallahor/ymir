@@ -2431,7 +2431,6 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     try click(&f, header);
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
-    try testing.expect(std.mem.find(u8, open, "\"local a = 1\"") == null);
     try testing.expect(f.ctx.find_tag("markdown_fence") != null);
     try show_actions(&f);
     try click(&f, try Testing.center_of(f.ctx, "code_copy"));
@@ -2582,8 +2581,15 @@ fn expect_tool_selection(
     try testing.expect(selected);
 }
 
+/// Scripts wrap their output from the start; this draws its lines uncut, as `w` does.
+fn unwrap_output(f: *MarkdownFrame) void {
+    f.view.output_wrap_set.set(0);
+    f.view.output_wrap.unset(0);
+}
+
 /// Puts the pointer on the title of the code of an open script, which shows its actions.
 fn show_actions(f: *MarkdownFrame) !void {
+    _ = try f.record();
     try f.renderer.move_to(f.ctx, "script_section");
     for (0..2) |_| _ = try f.record();
 }
@@ -3046,6 +3052,7 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     // The pointer is on the card, so its other actions show too.
     _ = try f.record();
     try click(&f, try Testing.center_of(f.ctx, "output_copy"));
+    _ = try f.record();
     // The test renderer keeps the start of a copy.
     const kept = @min(lines.items.len, titan.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(lines.items[0..kept], f.renderer.clipboard_text());
@@ -3102,7 +3109,7 @@ test "script card: closed, each state is one line, and a failure adds its reason
         .{
             .status = "running",
             .data = code,
-            .shows = &.{ "color=accent \"running\"", "\"local a = 1\"" },
+            .shows = &.{ "color=muted \"running\"", "\"local a = 1\"" },
             .hides = &.{ "icon=close", "icon=square" },
         },
         .{
@@ -3155,7 +3162,7 @@ test "script card: closed, each state is one line, and a failure adds its reason
         var f = try MarkdownFrame.init_tool("codemode", case.data, case.status);
         defer f.deinit();
         _ = try f.record();
-        if (std.mem.eql(u8, case.status, "completed")) try open_group(&f);
+        try open_group(&f);
         const drawn = try f.record();
         errdefer std.debug.print("{s}\n", .{drawn});
         for (case.shows) |text| _ = try text_at(drawn, text);
@@ -3174,7 +3181,9 @@ test "script card: Up and Down stop only on the calls that show" {
     try open_group(&f);
     f.view.cursor = 0;
     f.view.key(&f.timeline, .down);
-    // Closed, no call shows, and no row is below them.
+    // Closed, no call shows: the cursor passes all ten to the end of the chat.
+    try testing.expectEqual(null, f.view.cursor);
+    f.view.key(&f.timeline, .up);
     try testing.expectEqual(0, f.view.cursor.?);
     f.view.set_open(0, true);
     f.view.calls_open.set(0);
@@ -3288,6 +3297,7 @@ test "script card: a running script with no output yet has no output section" {
         "running",
     );
     defer f.deinit();
+    try open_group(&f);
     f.view.set_open(0, true);
     const open = try f.record();
     _ = try text_at(open, "\"Code\"");
@@ -3333,6 +3343,7 @@ test "script card: a shows all of one card, then its limits again with the title
     try testing.expectEqual(cut_lines + 24 + 184, f.view.row_lines(1).len);
     f.view.key(&f.timeline, .follow);
     for (0..2) |_| _ = try f.record();
+    f.view.cursor = 1;
     f.view.key(&f.timeline, .show_all);
     _ = try f.record();
     try testing.expectEqual(cut_lines, f.view.row_lines(1).len);
@@ -3483,13 +3494,12 @@ test "script card: vertical bar hides at 16 lines with trailing newline and afte
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
-    _ = try f.record();
-    try click(&f, try label_center(&try f.frame(), "Wrap"));
+    // A script wraps its output from the start.
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
-    _ = try f.record();
+    for (0..2) |_| _ = try f.record();
     try testing.expect(f.ctx.find_tag("output_vbar") != null);
-    try click(&f, try label_center(&try f.frame(), "No wrap"));
+    try click(&f, try Testing.center_of(f.ctx, "output_wrap"));
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.record();
@@ -3512,6 +3522,7 @@ test "script card: a sideways wheel over a wide output moves it without the curs
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
+    unwrap_output(&f);
     const before = try f.record();
     _ = try text_at(before, "BEGIN");
     try f.renderer.move_to(f.ctx, "tool_output");
@@ -3535,6 +3546,7 @@ fn wide_output_frame(wide: *[168]u8) !MarkdownFrame {
     errdefer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
+    unwrap_output(&f);
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.record();
@@ -3598,6 +3610,7 @@ test "script card: a wide output only scrolls vertically when it hides lines" {
         defer f.deinit();
         try open_group(&f);
         f.view.set_open(0, true);
+        unwrap_output(&f);
         _ = try f.record();
         try f.renderer.move_to(f.ctx, "tool_output");
         _ = try f.record();
@@ -4684,6 +4697,7 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
+    try show_actions(&f);
     const first = try f.frame();
     _ = try label_box(&first, "Show as executed");
     _ = try label_box(&first, "ok");
@@ -4814,9 +4828,9 @@ test "script card: a long script line wraps inside the card under its indent" {
     // The first row starts after its 4-column indent; a continuation row 2 columns further.
     try testing.expectApproxEqAbs(head.x + 2 * column, tail.x, 0.01);
     // Copy keeps the script's bytes.
-    try f.renderer.move_to(f.ctx, "markdown_fence");
+    try show_actions(&f);
+    try click(&f, try Testing.center_of(f.ctx, "code_copy"));
     _ = try f.record();
-    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
     const code = try std.mem.concat(gpa, u8, &.{
         "edit{path=\"a.zig\", old=[=[\n", line.items, "\n]=]}",
     });
