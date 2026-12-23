@@ -3927,17 +3927,15 @@ test "harness files: refused FIFO read neither opens nor releases a blocked writ
     };
     var writer: Writer = .{ .path = full_z };
     const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
-    var reader_done = false;
-    defer {
-        if (!reader_done) {
-            writer.cancel.store(true, .release);
-            if (!writer.opened.load(.acquire)) {
-                const fd = std.c.open(&full_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
-                if (fd >= 0) _ = std.c.close(fd);
-            }
+    var joined = false;
+    defer if (!joined) {
+        writer.cancel.store(true, .release);
+        if (!writer.opened.load(.acquire)) {
+            const fd = std.c.open(&full_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+            if (fd >= 0) _ = std.c.close(fd);
         }
         thread.join();
-    }
+    };
 
     try writer.ready.waitTimeout(testing.io, .{
         .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
@@ -3956,7 +3954,9 @@ test "harness files: refused FIFO read neither opens nor releases a blocked writ
     defer _ = std.c.close(rd);
     var got: [16]u8 = undefined;
     const got_len = std.c.read(rd, &got, got.len);
-    reader_done = true;
+    // The writer stores its result after its write, thus the reader can be ahead of it.
+    thread.join();
+    joined = true;
     try testing.expectEqual(@as(isize, 5), got_len);
     try testing.expectEqualStrings("data\n", got[0..5]);
     try testing.expect(writer.opened.load(.acquire));
