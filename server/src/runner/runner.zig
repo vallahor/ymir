@@ -994,16 +994,17 @@ pub fn open(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
     };
-    runner.end_stale_turn() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Session,
-    };
-    runner.restart_ledger_pending = !options.subagent and runner.turns > 0;
+    errdefer runner.turn.deinit(gpa);
     errdefer runner.queue.deinit(gpa);
     runner.queue.restore(gpa, runner.writer.db) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
     };
+    runner.end_stale_turn(options.session) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Session,
+    };
+    runner.restart_ledger_pending = !options.subagent and runner.turns > 0;
     if (runner.queue.len() > 0) runner.id_count = @intCast(runner.writer.last_seq);
     try runner.open_oracle();
     return runner;
@@ -1333,11 +1334,26 @@ fn end_stale_requests(runner: *Runner) !void {
     }
 }
 
-fn end_stale_turn(runner: *Runner) !void {
+fn end_stale_turn(runner: *Runner, session_id: []const u8) !void {
     var buffer: [256]u8 = undefined;
     const turn = try runner.writer.stale_turn(&buffer) orelse return;
     var copy: [256]u8 = undefined;
     @memcpy(copy[0..turn.len], turn);
+    if (runner.queue.len() > 0) {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const ids = try Queue.read_by_agent(
+            arena_state.allocator(),
+            runner.writer.db,
+            session_id,
+        );
+        try runner.turn.appendSlice(runner.gpa, copy[0..turn.len]);
+        defer runner.turn.clearRetainingCapacity();
+        for (ids) |id| {
+            const index = runner.queue.find(id) orelse continue;
+            try runner.publish_read(index, runner.queue.entries.items[index].user_item());
+        }
+    }
     _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol
         .TurnCompletedData{
         .status = .interrupted,
@@ -2124,7 +2140,6 @@ fn publish_user_item(runner: *Runner, user: agent_module.UserItem) !void {
             .images = user.input.images,
             .mode = user.mode,
             .client = USER_CLIENT,
-            .@"x-ymir/mention-original-bytes" = user.mention_original_bytes,
         },
     };
     _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);

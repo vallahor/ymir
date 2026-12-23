@@ -1941,6 +1941,79 @@ test "fork btw: excludes x-ymir/state and runtime settings while main is busy" {
     );
 }
 
+// A fork does not take the queue, but it copies the queue.updated events of the running turn.
+test "fork: the snapshot of a fork of a running parent has no queue row" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const parent_path = try session_module.db_path(gpa, root, "s_parent");
+    defer gpa.free(parent_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(parent_path).?);
+    var refusal: store.Refusal = .{};
+    {
+        var db = try store.open(.session, parent_path, .read_write, &refusal);
+        defer db.close();
+        try store.ensure(db, schema.in_place.agent_message, &refusal);
+        try db.exec(
+            "INSERT INTO meta (k, id, created, title) VALUES (0, 's_parent', 1, 'main');" ++
+                "INSERT INTO event (seq, type, item, at, data) VALUES " ++
+                "(1, 'turn.started', '', 10, '{\"data\":{\"id\":\"t_1\"}}'), " ++
+                "(2, 'item.completed', 'i1', 10, '{}'), " ++
+                "(3, 'queue.updated', '', 20, '{\"data\":[{\"id\":\"q_1\"}]}'), " ++
+                "(4, 'item.completed', 'i2', 30, '{}');" ++
+                "INSERT INTO item (id, seq, kind, data) VALUES " ++
+                "('i1', 2, 'user_message', '{}'), ('i2', 4, 'user_message', '{}');" ++
+                "INSERT INTO queue (pos, author, text, at) VALUES (1, " ++
+                "'{\"item\":\"q_1\",\"author\":" ++
+                "{\"id\":\"u\",\"name\":\"\",\"via\":\"local\"}}', " ++
+                "'queued', 20);",
+        );
+    }
+    const forks = [_]struct { id: []const u8, before_item: []const u8 }{
+        .{ .id = "s_full", .before_item = "" },
+        .{ .id = "s_cut", .before_item = "i2" },
+    };
+    for (forks) |fork_case| {
+        const path = try session_module.db_path(gpa, root, fork_case.id);
+        defer gpa.free(path);
+        var job: ForkJob = .{
+            .gpa = gpa,
+            .io = io,
+            .parent = "s_parent",
+            .session = fork_case.id,
+            .before_item = fork_case.before_item,
+            .dir = std.fs.path.dirname(path).?,
+            .from = parent_path,
+            .to = path,
+            .now_ms = 50,
+        };
+        fork_run(&job);
+        try testing.expect(job.outcome.? == .written);
+        {
+            var db = try store.open(.session, path, .read_only, &refusal);
+            defer db.close();
+            try testing.expectEqual(1, try test_count(
+                db,
+                "SELECT count(*) FROM event WHERE type = 'queue.updated'",
+            ));
+        }
+        for ([_]bool{ false, true }) |runner_ready| {
+            var read = try session_module.read_subscribe(gpa, .{
+                .db_path = path,
+                .session = fork_case.id,
+                .project_id = "",
+                .runner_ready = runner_ready,
+            });
+            defer read.deinit(gpa);
+            try testing.expectEqual(session_module.Failure.none, read.failure);
+            try testing.expect(std.mem.find(u8, read.snapshot, "\"queue\"") == null);
+        }
+    }
+}
+
 test "fork before_item: selective copy truncates history and recomputes usage" {
     const gpa = testing.allocator;
     const io = testing.io;

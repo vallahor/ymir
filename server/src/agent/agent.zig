@@ -681,7 +681,6 @@ const Item = struct {
     retry: union { start: types.Retry, end: types.RetryEnd } = undefined,
     user_input: ?OwnedInput = null,
     user_mode: protocol.TurnMode = .steer,
-    mention_original_bytes: i64 = 0,
     failure_kind: seam.FailureKind = .other,
     /// A step limit failure: the turn committed or changed files.
     failure_progress: bool = false,
@@ -734,7 +733,6 @@ const Item = struct {
                 .author = .{ .id = item.b, .name = item.c, .via = item.d },
                 .mode = item.user_mode,
                 .input = item.user_input.?.input,
-                .mention_original_bytes = item.mention_original_bytes,
             } },
             .message_start => .message_start,
             .delta => .{ .delta = item.a },
@@ -1009,7 +1007,7 @@ fn start_prompt(
     _ = native.end_task();
     native.abort.store(false, .release);
     if (input.images.len > 0 and !native.takes_images()) {
-        try native.push_prompt_item(user, input, 0);
+        try native.push_prompt_item(user, input);
         native.running = true;
         return native.push_text(.failure, "the selected model does not accept images") catch
             error.OutOfMemory;
@@ -1028,7 +1026,7 @@ fn start_prompt(
             ) catch
                 "the history in session.db has a row that is not valid",
         };
-        try native.push_prompt_item(user, input, 0);
+        try native.push_prompt_item(user, input);
         native.running = true;
         return native.push_text(.failure, why) catch error.OutOfMemory;
     };
@@ -1037,15 +1035,14 @@ fn start_prompt(
     var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
     defer mention_arena.deinit();
     const arena = mention_arena.allocator();
-    const expanded = try native.expand_mentions(arena, input);
-    var model_input = expanded.input;
+    var model_input = try native.expand_mentions(arena, input);
     if (model_prefix.len > 0) {
         model_input.text = try std.mem.concat(arena, u8, &.{ model_prefix, model_input.text });
     }
-    native.append_user_input(model_input) catch |err| switch (err) {
+    native.append_prompt(model_input, if (user) |item| item.id else null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HistoryFull => {
-            try native.push_prompt_item(user, input, 0);
+            try native.push_prompt_item(user, input);
             native.running = true;
             return native.push_text(
                 .failure,
@@ -1053,7 +1050,8 @@ fn start_prompt(
             ) catch error.OutOfMemory;
         },
     };
-    try native.push_prompt_item(user, expanded.input, expanded.original_bytes);
+    // The user item keeps the text of the user; only the model gets the mentioned source.
+    try native.push_prompt_item(user, input);
     const request_bytes = model_prefix.len + input.text.len;
     native.tools.request(model_input.text[0..request_bytes]);
     native.guide.request();
@@ -1069,14 +1067,12 @@ fn push_prompt_item(
     native: *Native,
     user: ?seam.UserItem,
     input: protocol.Input,
-    original_bytes: i64,
 ) Allocator.Error!void {
     var item = try Item.user_header(native.gpa, user orelse return);
     item.user_input = OwnedInput.init(native.gpa, input) catch |err| {
         item.free(native.gpa);
         return err;
     };
-    item.mention_original_bytes = original_bytes;
     native.lock();
     defer native.unlock();
     native.enqueue_locked(item) catch |err| switch (err) {
@@ -1667,6 +1663,7 @@ fn save_rows(native: *Native, mark: transcript.Mark) error{OutOfMemory}!void {
             .notice = mark.notice,
             .context_ratio = if (message.role == .assistant) native.context_ratio else null,
             .answer = if (index + 1 == messages.len) mark.answer else null,
+            .user_item = if (index + 1 == messages.len) mark.user_item else null,
         }, at_ms);
         var first: i64 = transcript.KEEP_NONE;
         for (rows, 0..) |row, k| {
@@ -2157,11 +2154,10 @@ fn take_steer(native: *Native) TurnError!bool {
     native.lock();
     defer native.unlock();
     assert(native.steers.items[0].taken);
-    if (user) |read| {
+    if (user) |input| {
         var item = native.steers.items[0].user.?;
         native.steers.items[0].user = null;
-        item.user_input = read.input;
-        item.mention_original_bytes = read.original_bytes;
+        item.user_input = input;
         native.remove_steer(0);
         try native.enqueue_locked(item);
         native.wake.call();
@@ -2171,10 +2167,8 @@ fn take_steer(native: *Native) TurnError!bool {
     return true;
 }
 
-const ReadSteer = struct { input: OwnedInput, original_bytes: i64 };
-
 /// Appends a claimed steer to the history. The result is the input of its user item.
-fn read_steer(native: *Native, steer: Steer) TurnError!?ReadSteer {
+fn read_steer(native: *Native, steer: Steer) TurnError!?OwnedInput {
     assert(steer.taken);
     const input = steer.owned.input;
     if (steer.skill) |origin| {
@@ -2193,32 +2187,24 @@ fn read_steer(native: *Native, steer: Steer) TurnError!?ReadSteer {
     var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
     defer mention_arena.deinit();
     const arena = mention_arena.allocator();
-    const expanded = try native.expand_mentions(arena, input);
-    var model_input = expanded.input;
+    var model_input = try native.expand_mentions(arena, input);
     model_input.text = try std.mem.concat(arena, u8, &.{ steer.model_prefix, model_input.text });
-    var read: ?ReadSteer = if (steer.user == null) null else .{
-        .input = try .init(native.gpa, expanded.input),
-        .original_bytes = expanded.original_bytes,
-    };
-    errdefer if (read) |*value| value.input.deinit(native.gpa);
+    var read: ?OwnedInput = if (steer.user == null) null else try .init(native.gpa, input);
+    errdefer if (read) |*value| value.deinit(native.gpa);
     // Each steer starts a user step, including a steer with no images.
-    try native.append_user_input(model_input);
+    try native.append_prompt(model_input, if (steer.user) |item| item.a else null);
     return read;
 }
 
-const ExpandedInput = struct {
-    input: protocol.Input,
-    original_bytes: i64 = 0,
-};
-
-/// Give only an appended, valid envelope a trusted byte boundary.
+/// The input for the model: `input` with the source that its mentions name, when the result is a
+/// valid envelope.
 fn expand_mentions(
     native: *Native,
     arena: Allocator,
     input: protocol.Input,
-) Allocator.Error!ExpandedInput {
+) Allocator.Error!protocol.Input {
     const reader: mention.Reader = .{ .context = native, .read_fn = mention_read };
-    const text = (try mention.expand(arena, input.text, reader)) orelse return .{ .input = input };
+    const text = (try mention.expand(arena, input.text, reader)) orelse return input;
     const boundary: i64 = @intCast(input.text.len);
     _ = mention.mention_envelope(arena, text, boundary) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2229,12 +2215,9 @@ fn expand_mentions(
         error.InvalidSourceFrame,
         error.UnmatchedMention,
         error.StatusMismatch,
-        => return .{ .input = input },
+        => return input,
     };
-    return .{
-        .input = .{ .text = text, .images = input.images },
-        .original_bytes = boundary,
-    };
+    return .{ .text = text, .images = input.images };
 }
 
 const MENTION_CALL_ID = "mention";
@@ -2266,6 +2249,25 @@ fn mention_read(
         .mention_source_left = source_left,
     }, &native.stop);
     return .{ .text = result.text, .failed = result.is_error, .details = result.details };
+}
+
+/// Appends the input of the user item `id` and saves it at once with that id. A runner that dies
+/// before it publishes the item finds it in the history at the next open.
+fn append_prompt(
+    native: *Native,
+    input: protocol.Input,
+    id: ?[]const u8,
+) error{ OutOfMemory, HistoryFull }!void {
+    const item = id orelse return native.append_user_input(input);
+    // The rows before it have no part in the item.
+    try native.save(false);
+    try native.append_user_input(input);
+    native.save_rows(.{
+        .user_item = .{ .session = native.config.session, .id = item },
+    }) catch |err| switch (err) {
+        // The history has it: the next save writes the row, without the id.
+        error.OutOfMemory => std.log.warn("agent: the row of a user item was not saved", .{}),
+    };
 }
 
 fn append_user_input(

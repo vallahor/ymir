@@ -39,7 +39,6 @@ pub const UserItem = struct {
     author: protocol.Author,
     mode: protocol.TurnMode,
     input: protocol.Input,
-    mention_original_bytes: i64 = 0,
 };
 
 pub const Delivery = enum { prompt, steer };

@@ -24,6 +24,9 @@ const highlight = @import("../syntax/highlight.zig");
 
 pub const Db = sqlite.Db;
 
+/// The JSON of `queue.author`: the wire id of the queued prompt and its author.
+pub const QueueAuthor = struct { item: []const u8, author: protocol.Author };
+
 /// The start of every `event` line; the params object follows, then "}".
 pub const EVENT_PREFIX = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":";
 
@@ -691,10 +694,13 @@ fn snapshot(
     // The data of the running turn's turn.started: the client shows a turn that already ran
     // when it subscribed. A turn.started after `seq` comes as an event.
     var turn: []const u8 = "";
+    // The prompt of the running turn. Its queue row stays until its user item is saved.
+    var turn_input: []const u8 = "";
     if (request.stopped()) return .read;
     {
         var statement = try db.prepare("SELECT type, seq, json_extract(data, '$.data'), " ++
-            "length(CAST(json_extract(data, '$.data') AS BLOB)) " ++
+            "length(CAST(json_extract(data, '$.data') AS BLOB)), " ++
+            "COALESCE(json_extract(data, '$.data.input_item'), '') " ++
             "FROM event WHERE type IN ('turn.started', 'turn.completed') AND seq <= ? ORDER BY " ++
             "seq DESC LIMIT 1");
         defer statement.finalize();
@@ -708,6 +714,7 @@ fn snapshot(
                 if (statement.column_int(3) > SNAPSHOT_BYTES) return .limit;
                 const data = statement.column_text(2);
                 if (std.mem.startsWith(u8, data, "{")) turn = try arena.dupe(u8, data);
+                turn_input = try arena.dupe(u8, statement.column_text(4));
             }
         }
     }
@@ -762,24 +769,37 @@ fn snapshot(
             try items.append(arena, data);
         }
     }
-    // The queue as the last queue.updated since the last turn began left it. Also with no turn:
-    // a prompt waits while a command of the user runs.
-    var queue: []const u8 = "";
+    // The rows that a runner has, or restores when it opens. The last queue.updated is not the
+    // queue: a fork copies the event and not the rows.
+    var queue: std.ArrayList(protocol.QueueEntry) = .empty;
     if (request.stopped()) return .read;
     {
-        var statement = try db.prepare("SELECT payload, length(CAST(payload AS BLOB)) FROM " ++
-            "(SELECT json_extract(data, '$.data') AS payload " ++
-            "FROM event WHERE type = 'queue.updated' AND seq <= ? AND json_valid(data) AND seq " ++
-            "> (SELECT COALESCE(MAX(seq), 0) " ++
-            "FROM event WHERE type = 'turn.started' AND seq <= ?) ORDER BY seq DESC LIMIT 1)");
+        var statement = try db.prepare("SELECT author, text, mode, at, " ++
+            "json_array_length(images), length(CAST(author AS BLOB)) + " ++
+            "length(CAST(text AS BLOB)) FROM queue " ++
+            "WHERE json_extract(author, '$.item') <> ? AND NOT EXISTS " ++
+            "(SELECT 1 FROM item WHERE id = json_extract(queue.author, '$.item')) " ++
+            "ORDER BY pos, id LIMIT ?");
         defer statement.finalize();
-        try statement.bind_int(1, seq);
-        try statement.bind_int(2, seq);
-        if (try statement.step()) {
-            if (statement.column_int(1) > SNAPSHOT_BYTES) return .limit;
-            queue = try arena.dupe(u8, statement.column_text(0));
+        try statement.bind_text(1, turn_input);
+        try statement.bind_int(2, protocol.QUEUE_MAX);
+        var size: i64 = 0;
+        while (try statement.step()) {
+            size += statement.column_int(5);
+            if (size > SNAPSHOT_BYTES) return .limit;
+            const author = try arena.dupe(u8, statement.column_text(0));
+            const saved = try codec.decode(QueueAuthor, arena, author, null);
+            var time_buffer: [24]u8 = undefined;
+            try queue.append(arena, .{
+                .id = saved.item,
+                .author = saved.author,
+                .text = try arena.dupe(u8, statement.column_text(1)),
+                .mode = std.meta.stringToEnum(protocol.TurnMode, statement.column_text(2)) orelse
+                    return .read,
+                .at = try arena.dupe(u8, rfc3339_ms(&time_buffer, statement.column_int(3))),
+                .image_count = std.math.cast(u8, statement.column_int(4)) orelse return .read,
+            });
         }
-        if (!std.mem.startsWith(u8, queue, "[{")) queue = "";
     }
     var skills: []const u8 = "";
     if (request.stopped()) return .read;
@@ -812,7 +832,10 @@ fn snapshot(
         try w.writeByte(']');
     }
     if (skills.len > 0) try w.print(",\"x-ymir/skills\":{s}", .{skills});
-    if (queue.len > 0) try w.print(",\"queue\":{s}", .{queue});
+    if (queue.items.len > 0) {
+        try w.writeAll(",\"queue\":");
+        try codec.encode(w, queue.items);
+    }
     if (request.project_db_path) |proj_db| {
         if (!request.stopped()) {
             const subagents = subagent_info.read_subagents_db(

@@ -7554,19 +7554,13 @@ test "agent core: eager mention read outcomes reach the provider without source"
     }
 }
 
-fn expect_mention_data(data: std.json.ObjectMap, text: []const u8, original: []const u8) !void {
-    const boundary = data.get("x-ymir/mention-original-bytes") orelse
-        return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(i64, @intCast(original.len)), boundary.integer);
-    try testing.expectEqualStrings(text, data.get("text").?.string);
+fn expect_mention_data(data: std.json.ObjectMap, original: []const u8) !void {
+    try testing.expectEqualStrings(original, data.get("text").?.string);
+    // The shown text has no suffix, so it has no boundary.
+    try testing.expect(data.get("x-ymir/mention-original-bytes") == null);
 }
 
-fn expect_mention_items(
-    arena: std.mem.Allocator,
-    live: []const u8,
-    snapshot: []const u8,
-    texts: [2][]const u8,
-) !void {
+fn expect_mention_items(arena: std.mem.Allocator, live: []const u8, snapshot: []const u8) !void {
     const originals = [2][]const u8{ MENTION_PROMPT, MENTION_STEER };
     var count: usize = 0;
     var lines = std.mem.tokenizeScalar(u8, live, '\n');
@@ -7579,7 +7573,7 @@ fn expect_mention_items(
         const item = params.object.get("data").?.object;
         if (!std.mem.eql(u8, item.get("kind").?.string, "user_message")) continue;
         try testing.expect(count < 4);
-        try expect_mention_data(item.get("data").?.object, texts[count / 2], originals[count / 2]);
+        try expect_mention_data(item.get("data").?.object, originals[count / 2]);
         count += 1;
     }
     try testing.expectEqual(4, count);
@@ -7589,11 +7583,11 @@ fn expect_mention_items(
     for (saved.object.get("items").?.array.items) |value| {
         const item = value.object;
         if (!std.mem.eql(u8, item.get("kind").?.string, "user_message")) continue;
-        try testing.expect(count < texts.len);
-        try expect_mention_data(item.get("data").?.object, texts[count], originals[count]);
+        try testing.expect(count < originals.len);
+        try expect_mention_data(item.get("data").?.object, originals[count]);
         count += 1;
     }
-    try testing.expectEqual(texts.len, count);
+    try testing.expectEqual(originals.len, count);
 }
 
 fn expect_provider_envelope(arena: std.mem.Allocator, text: []const u8) !void {
@@ -7640,8 +7634,9 @@ fn step_mention_turn(runner: *Runner) !void {
     try runner.step();
 }
 
-// A steer is raw while queued. Its next request, live events and saved item carry the suffix.
-test "agent core: a mention envelope reaches the next request and the session user item" {
+// Production puts the switching agent of `runner/claude.zig` between the runner and the own
+// backend. The model gets the suffix; the live events and the saved items keep the user's text.
+test "agent core: a mention envelope reaches the next request, not the text of the user items" {
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             if (std.mem.find(u8, call.args, "blocked.zig") != null) {
@@ -7673,17 +7668,32 @@ test "agent core: a mention envelope reaches the next request and the session us
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
+    const claude_module = @import("../runner/claude.zig");
+    const clock = h.clock.clock();
+    var claude: claude_module.ClaudeAgent = .init(gpa, testing.io, clock, .{
+        .cwd = root,
+        .env = &.{},
+        .path_env = "",
+    });
+    defer claude.deinit();
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = h.native.agent(),
+        .claude = &claude,
+    };
+    const options: Runner.Options = .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = backend_agent.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend_sink = backend_agent.backend_sink(),
+    };
     {
-        var runner = try Runner.open(gpa, testing.io, &out.writer, .{
-            .root = root,
-            .session = "s_test",
-            .launch_folder = root,
-            .settings_files = .{},
-            .agent = h.native.agent(),
-            .clock = h.clock.clock(),
-            .lock_wait_ms = 0,
-        });
+        var runner = try Runner.open(gpa, testing.io, &out.writer, options);
         defer runner.close();
+        backend_agent.backend = runner.backend;
         const request = "{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":";
         const start = ",\"params\":{\"session\":\"s_test\",\"input\":{\"text\":";
         const initial = try std.json.Stringify.valueAlloc(arena, MENTION_PROMPT, .{});
@@ -7722,16 +7732,23 @@ test "agent core: a mention envelope reaches the next request and the session us
     try testing.expectEqual(.deferred, initial.records[0].status);
     try expect_provider_envelope(arena, next);
 
+    // Again after a restart of the runner.
+    const live = try arena.dupe(u8, out.written());
     const db_path = try session.db_path(arena, root, "s_test");
-    var snapshot = try session.read_subscribe(gpa, .{
-        .db_path = db_path,
-        .session = "s_test",
-        .project_id = "",
-        .runner_ready = true,
-    });
-    defer snapshot.deinit(gpa);
-    try testing.expectEqual(session.Failure.none, snapshot.failure);
-    try expect_mention_items(arena, out.written(), snapshot.snapshot, .{ first, next });
+    for ([_]bool{ false, true }) |restarted| {
+        var runner =
+            if (restarted) try Runner.open(gpa, testing.io, &out.writer, options) else null;
+        defer if (runner) |*open| open.close();
+        var snapshot = try session.read_subscribe(gpa, .{
+            .db_path = db_path,
+            .session = "s_test",
+            .project_id = "",
+            .runner_ready = true,
+        });
+        defer snapshot.deinit(gpa);
+        try testing.expectEqual(session.Failure.none, snapshot.failure);
+        try expect_mention_items(arena, live, snapshot.snapshot);
+    }
 }
 
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {
@@ -10122,6 +10139,18 @@ const SteerRig = struct {
             "instr(data, ?) > 0", text);
     }
 
+    /// A copy of the session file as a kill of the runner now leaves it. The caller frees the path.
+    fn killed_copy(rig: *SteerRig) ![:0]u8 {
+        const gpa = testing.allocator;
+        const copy = try std.fs.path.joinZ(gpa, &.{ rig.root, "copy.db" });
+        errdefer gpa.free(copy);
+        var statement = try rig.runner.writer.db.prepare("VACUUM INTO ?");
+        defer statement.finalize();
+        try statement.bind_text(1, copy);
+        _ = try statement.step();
+        return copy;
+    }
+
     fn interrupt(rig: *SteerRig) !void {
         try rig.runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/interrupt\"," ++
             "\"id\":2,\"params\":{\"session\":\"s_test\"}}");
@@ -10268,9 +10297,52 @@ test "pending steer: a stop after the agent read it shows it and does not send i
     try testing.expectEqual(0, try rig.saved_queue("steer text"));
 }
 
-// The state of a kill between the save of the read steer in the history and its user item. The
-// saved step has no item id, so the new runner cannot know that the history has the message.
-test "pending steer: a kill between the history save and the user item sends it twice" {
+/// `copy` is the state of a kill between the save of a read prompt in the history and its user
+/// item; `rig` still has the queue row. Each later open gives one item and one delivery.
+fn expect_sent_once(rig: *SteerRig, copy: []const u8, text: []const u8) !void {
+    const gpa = testing.allocator;
+    var first: SteerRig = undefined;
+    try first.open(&.{}, copy);
+    defer first.close();
+    try first.settle();
+    // The interrupted turn shows it. It starts no turn: the next request has it.
+    try testing.expectEqual(1, try first.shown(text));
+    try testing.expectEqual(0, try first.saved_queue(text));
+    try testing.expectEqual(rig.runner.turns, first.runner.turns);
+
+    // The state of a kill between that item and the end of the queue row.
+    const db = first.runner.writer.db;
+    const source = try session.db_path(gpa, rig.root, "s_test");
+    defer gpa.free(source);
+    {
+        var attach = try db.prepare("ATTACH ? AS source");
+        defer attach.finalize();
+        try attach.bind_text(1, source);
+        _ = try attach.step();
+    }
+    try db.exec("INSERT INTO queue SELECT * FROM source.queue; DETACH source; " ++
+        "DELETE FROM event WHERE seq = " ++
+        "(SELECT max(seq) FROM event WHERE type = 'turn.completed')");
+    try testing.expectEqual(1, try first.saved_queue(text));
+    const again = try first.killed_copy();
+    defer gpa.free(again);
+    var second: SteerRig = undefined;
+    try second.open(&.{.{ .script = .{ .text = "received" } }}, again);
+    defer second.close();
+    try second.settle();
+    try testing.expectEqual(0, try second.saved_queue(text));
+    try testing.expectEqual(rig.runner.turns, second.runner.turns);
+    try second.runner.handle_line(SteerRig.START ++ "\"go on\"}}}");
+    try second.settle();
+    try testing.expectEqual(1, try second.shown(text));
+    try second.h.finish();
+    const bodies = second.h.server.bodies.items;
+    try testing.expectEqual(1, bodies.len);
+    try testing.expectEqual(1, std.mem.count(u8, bodies[0], text));
+    try testing.expectEqual(0, std.mem.count(u8, bodies[0], "ymirUserItem"));
+}
+
+test "pending steer: a kill between the history save and the user item sends it once" {
     var rig: SteerRig = undefined;
     try rig.open(&.{
         .{ .script = .{ .tool = "ls" } },
@@ -10281,27 +10353,107 @@ test "pending steer: a kill between the history save and the user item sends it 
     try rig.queue("steer", "steer text");
     rig.release.set(testing.io);
     try rig.wait_read("steer text");
-    const gpa = testing.allocator;
-    const copy = try std.fs.path.joinZ(gpa, &.{ rig.root, "copy.db" });
-    defer gpa.free(copy);
-    {
-        var statement = try rig.runner.writer.db.prepare("VACUUM INTO ?");
-        defer statement.finalize();
-        try statement.bind_text(1, copy);
-        _ = try statement.step();
+    const copy = try rig.killed_copy();
+    defer testing.allocator.free(copy);
+    try expect_sent_once(&rig, copy, "steer text");
+}
+
+test "queued prompt: a kill between the history save and the user item sends it once" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("queue", "later text");
+    // The runner dies at the write of the user item.
+    const db = rig.runner.writer.db;
+    try db.exec("CREATE TEMP TRIGGER killed BEFORE INSERT ON main.item " ++
+        "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'killed'); END");
+    rig.release.set(testing.io);
+    if (rig.settle()) |_| return error.ItemWritten else |_| {}
+    try testing.expectEqual(2, rig.runner.turns);
+    try rig.wait_read("later text");
+    const copy = try rig.killed_copy();
+    defer testing.allocator.free(copy);
+    try db.exec("DROP TRIGGER killed");
+    try expect_sent_once(&rig, copy, "later text");
+}
+
+// A fork has the history rows of its parent, and an old session has rows with no user item.
+test "pending steer: a history row of another session or with no id leaves the queue as it is" {
+    const store = @import("../store/store.zig");
+    for ([_][:0]const u8{
+        "UPDATE agent_message SET data = " ++
+            "json_replace(data, '$.ymirUserItem.session', 's_parent')",
+        "UPDATE agent_message SET data = json_remove(data, '$.ymirUserItem')",
+    }) |change| {
+        var rig: SteerRig = undefined;
+        try rig.open(&.{
+            .{ .script = .{ .tool = "ls" } },
+            .{ .script = .{ .text = "done" } },
+        }, null);
+        defer rig.close();
+        try rig.start_held();
+        try rig.queue("steer", "steer text");
+        rig.release.set(testing.io);
+        try rig.wait_read("steer text");
+        const copy = try rig.killed_copy();
+        defer testing.allocator.free(copy);
+        {
+            var refusal: store.Refusal = .{};
+            var db = try store.open(.session, copy, .read_write, &refusal);
+            defer db.close();
+            try db.exec(change);
+        }
+        var reopened: SteerRig = undefined;
+        try reopened.open(&.{}, copy);
+        defer reopened.close();
+        try testing.expectEqual(1, reopened.runner.queue.len());
+        try testing.expectEqual(1, try reopened.saved_queue("steer text"));
+        try testing.expectEqual(0, try reopened.shown("steer text"));
     }
+}
+
+test "pending steer: a cancel finds each queue row that the snapshot of a killed session shows" {
+    const protocol = @import("../wire/protocol.zig");
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("queue", "later text");
+    try rig.queue("steer", "steer text");
+    const gpa = testing.allocator;
+    const copy = try rig.killed_copy();
+    defer gpa.free(copy);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var shown = try session.read_subscribe(gpa, .{
+        .db_path = copy,
+        .session = "s_test",
+        .project_id = "",
+    });
+    defer shown.deinit(gpa);
+    try testing.expectEqual(session.Failure.none, shown.failure);
+    const codec = @import("../wire/codec.zig");
+    const Shown = struct { queue: []const protocol.QueueEntry = &.{} };
+    const view = try codec.decode(Shown, arena_state.allocator(), shown.snapshot, null);
+    try testing.expectEqual(2, view.queue.len);
+    try testing.expectEqualDeep(try rig.runner.queue.view(arena_state.allocator()), view.queue);
+
     var reopened: SteerRig = undefined;
-    try reopened.open(&.{.{ .script = .{ .text = "received" } }}, copy);
+    try reopened.open(&.{}, copy);
     defer reopened.close();
-    try testing.expectEqual(1, try reopened.saved_queue("steer text"));
-    try testing.expectEqual(0, try reopened.shown("steer text"));
-    try reopened.settle();
-    try testing.expectEqual(1, try reopened.shown("steer text"));
+    for (view.queue) |entry| try reopened.cancel(entry.id);
+    try testing.expect(std.mem.find(u8, reopened.out.written(), "\"error\"") == null);
+    try testing.expectEqual(0, reopened.runner.queue.len());
+    try testing.expectEqual(0, try reopened.saved_queue("later text"));
     try testing.expectEqual(0, try reopened.saved_queue("steer text"));
-    try reopened.h.finish();
-    const bodies = reopened.h.server.bodies.items;
-    try testing.expectEqual(1, bodies.len);
-    try testing.expectEqual(2, std.mem.count(u8, bodies[0], "steer text"));
 }
 
 // reference: src/agent_core/mail_state_test.odin:109

@@ -11,6 +11,7 @@ const protocol = @import("../wire/protocol.zig");
 const agent_module = @import("agent.zig");
 const OwnedInput = @import("OwnedInput.zig");
 const session = @import("../session/session.zig");
+const MessageLog = @import("message_log.zig");
 const sqlite = @import("../store/sqlite.zig");
 const codec = @import("../wire/codec.zig");
 
@@ -155,7 +156,7 @@ pub fn view(
 
 // The session queue has an integer row id. Keep the wire id with its author so a
 // restored prompt gets the same user item as the original turn/start reply.
-const SavedAuthor = struct { item: []const u8, author: protocol.Author };
+const SavedAuthor = session.QueueAuthor;
 const saved_item = "json_extract(queue.author, '$.item')";
 pub const SaveError = sqlite.Error || codec.EncodeError;
 pub const LoadError = sqlite.Error || codec.DecodeError || std.mem.Allocator.Error ||
@@ -198,6 +199,30 @@ pub fn delivered(db: session.Db, id: []const u8) sqlite.Error!bool {
     defer statement.finalize();
     try statement.bind_text(1, id);
     return statement.step();
+}
+
+/// The ids of the queue rows that the agent of `session_id` has in its history: the last runner
+/// died before it published their user items. A fork has the rows of its parent, with the
+/// parent's session.
+pub fn read_by_agent(
+    arena: std.mem.Allocator,
+    db: session.Db,
+    session_id: []const u8,
+) (sqlite.Error || std.mem.Allocator.Error)![]const []const u8 {
+    if (!try MessageLog.has_table(db)) return &.{};
+    var statement = try db.prepare("SELECT " ++ saved_item ++ " FROM queue WHERE " ++ saved_item ++
+        " IN (SELECT CASE WHEN instr(data, '\"ymirUserItem\":') > 0 AND json_valid(data) AND " ++
+        "json_extract(data, '$.ymirUserItem.session') = ? " ++
+        "THEN json_extract(data, '$.ymirUserItem.id') END FROM agent_message) " ++
+        "ORDER BY pos, id LIMIT ?");
+    defer statement.finalize();
+    try statement.bind_text(1, session_id);
+    try statement.bind_int(2, QUEUE_MAX);
+    var ids: std.ArrayList([]const u8) = .empty;
+    while (try statement.step()) {
+        try ids.append(arena, try arena.dupe(u8, statement.column_text(0)));
+    }
+    return ids.items;
 }
 
 pub fn restore(queue: *Queue, gpa: std.mem.Allocator, db: session.Db) LoadError!void {
