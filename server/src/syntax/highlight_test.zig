@@ -678,6 +678,15 @@ test "highlight items: a script's code, a read's rows, an edit's patch and a scr
     try testing.expectEqual(1, read.len);
     try testing.expectEqual(.output, read[0].field);
     try testing.expectEqual(Role.keyword, wire_role_at(read[0].spans, read_output, "fn"));
+    // A read of a script asks for raw text: its rows have no line numbers.
+    const raw = try highlight.tool_highlights(&highlighter, arena, .{
+        .tool = "read",
+        .args = "{\"path\":\"a.zig\",\"raw\":true}",
+        .output = "const a = 1;\n",
+    });
+    try testing.expectEqual(1, raw.len);
+    try testing.expectEqual(.output, raw[0].field);
+    try testing.expectEqual(Role.keyword, wire_role_at(raw[0].spans, "const a = 1;\n", "const"));
     // The header and the line numbers stay plain.
     try testing.expectEqual(Role.plain, wire_role_at(read[0].spans, read_output, "path:"));
     try testing.expectEqual(Role.plain, wire_role_at(read[0].spans, read_output, "1\tfn"));

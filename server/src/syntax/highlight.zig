@@ -1125,12 +1125,12 @@ fn output_kind(
         return if (budget.cut) .patch_cut else .patch;
     }
     const source = if (details) |d| inner_object(d, "source") else null;
-    const numbered = source == null and tool == .read;
-    if (source != null or numbered) {
+    const from_args = source == null and tool == .read;
+    if (source != null or from_args) {
         const h = highlighter orelse return .source_unknown;
         const path = string_of(source orelse args, "path") orelse return .source_unknown;
         const grammar = h.grammar_of_path(path) orelse return .source_unknown;
-        const found = if (numbered)
+        const found = if (from_args and !raw_read(args))
             try h.piece_spans(arena, grammar, output, try read_pieces(arena, output), budget)
         else
             try h.cached_spans(arena, grammar, output, budget);
@@ -1218,6 +1218,16 @@ fn add_highlight(
     if (found.len == 0) return;
     const spans = try wire_spans(arena, found);
     try out.append(arena, .{ .field = field, .index = index, .spans = spans });
+}
+
+/// Whether a read asked for the bytes of the file, as the reads of a script do: its text has
+/// no line numbers.
+fn raw_read(args: ?std.json.ObjectMap) bool {
+    const object = args orelse return false;
+    return switch (object.get("raw") orelse return false) {
+        .bool => |raw| raw,
+        else => false,
+    };
 }
 
 /// The source of each row of a read's text: the bytes after the tab of each `  N\t` or
