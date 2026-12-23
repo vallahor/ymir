@@ -6067,6 +6067,47 @@ test "link: a blocking open that times out keeps the subscribe of another sessio
     try testing.expectEqualStrings(link.HOST_SILENT, s.app.composer.notice());
 }
 
+test "link: a frame during the decode of an opened session leaves its reply to the decode" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const project: link.Project = .{ .root = "/repo" };
+    s.client.served.insert(.@"turn/start");
+    try s.app.set_sessions(&.{
+        .{ .id = "s_a", .status = .idle },
+        .{ .id = "s_b", .status = .idle },
+    });
+    try s.app.set_current("s_a");
+    // The prompt of A gets no reply while the user opens B.
+    s.app.composer.set_text("waits");
+    s.app.ask(.{ .submit = .queue });
+    try link.perform(&s.app, &s.client, arena, project);
+    try testing.expect(s.client.has_async_tag(.turn_start, "s_a"));
+    s.app.ask(.{ .open = s.app.find_session("s_b") orelse return error.MissingSession });
+    try link.perform(&s.app, &s.client, arena, project);
+    const request = find_async_id(&s.client, .session_subscribe, "s_b") orelse
+        return error.NoRequest;
+    var writer = s.peer.writer(testing.io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":1," ++
+        "\"snapshot\":{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s_b\",\"status\":\"idle\"," ++
+        "\"last_seq\":1}},\"items\":[]}}}}}}\n", .{request});
+    _ = try read_ready(&s.app, &s.client, arena, project);
+    try testing.expect(s.app.snapshot_job != null);
+    // The rest of that frame, and the next ones, run while the decode has not been taken.
+    try link.perform(&s.app, &s.client, arena, project);
+    try testing.expect(!try link.drain_async(&s.app, &s.client, arena, project));
+    try testing.expect(s.app.snapshot_job != null);
+    try testing.expect(s.client.has_async_tag(.session_subscribe, "s_b"));
+    try settle_open_in(&s.app, &s.client, arena, project);
+    try testing.expectEqualStrings("s_b", s.app.current() orelse "");
+    try testing.expect(s.client.has_async_tag(.turn_start, "s_a"));
+}
+
 test "link: late subscribes of sessions that nobody shows free their slots" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
