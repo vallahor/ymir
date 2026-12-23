@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const vt = @import("vt");
 const ymir_client = @import("ymir_client");
 const test_options = @import("test_options");
+const graphics_test = @import("graphics_test.zig");
 const tty_test = @import("tty_test.zig");
 
 const testing = std.testing;
@@ -12,6 +13,7 @@ const posix = std.posix;
 const c = std.c;
 const discover = ymir_client.discover;
 const wire = ymir_client.wire;
+const Fixture = ymir_client.fixture.Fixture;
 const Pty = tty_test.Pty;
 
 const TIMEOUT_MS = ymir_client.fixture.TIMEOUT_MS;
@@ -202,6 +204,24 @@ const Screen = struct {
     /// sequence, in the order the program wrote them; a test sets `signals_len` to 0.
     signals_bytes: [SIGNALS_SEEN_BYTES_MAX]u8 = undefined,
     signals_len: usize = 0,
+    placed: u32 = 0,
+    /// The bytes of a placement command that came so far.
+    placed_match: u8 = 0,
+
+    /// Counts the kitty graphics commands that put an image on the screen.
+    fn count_placed(screen: *Screen, bytes: []const u8) void {
+        const COMMAND = "\x1b_Ga=p,";
+        for (bytes) |byte| {
+            if (byte != COMMAND[screen.placed_match]) {
+                screen.placed_match = @intFromBool(byte == COMMAND[0]);
+                continue;
+            }
+            screen.placed_match += 1;
+            if (screen.placed_match < COMMAND.len) continue;
+            screen.placed_match = 0;
+            screen.placed += 1;
+        }
+    }
 
     /// Reads what the program wrote into the model; it keeps the last bytes.
     fn pump(screen: *Screen, master: posix.fd_t, stream: *Stream) void {
@@ -215,6 +235,7 @@ const Screen = struct {
             // ends a sequence a write cut, and ymir-tui's writes end whole.
             var parts = std.mem.splitScalar(u8, bytes, 0x18);
             while (parts.next()) |part| stream.nextSlice(part);
+            screen.count_placed(bytes);
             screen.keep_tail(bytes);
             screen.keep_clipboard(bytes);
             screen.keep_signals(bytes);
@@ -5369,4 +5390,169 @@ test "tui mouse: SGR click on wrapped Approval chips at 50x20 triggers exact dec
         try rig.wait_gone("[Esc] Cancel");
     }
     try rig.quit();
+}
+
+fn paste_text(master: posix.fd_t, text: []const u8) !void {
+    try write_all(master, "\x1b[200~");
+    try write_all(master, text);
+    try write_all(master, "\x1b[201~");
+}
+
+/// Checks that `turn/start` has the text and the one image; the caller answers it.
+fn expect_image_turn(
+    rig: *RequestRig,
+    text: []const u8,
+    name: []const u8,
+    base64: []const u8,
+) !i64 {
+    const message = try request(rig.peer, rig.arena_state.allocator(), .@"turn/start");
+    const sent = message.params.object.get("input") orelse return error.MissingInput;
+    try testing.expectEqualStrings(text, sent.object.get("text").?.string);
+    const images = sent.object.get("images") orelse return error.MissingImages;
+    try testing.expectEqual(1, images.array.items.len);
+    const image = images.array.items[0].object;
+    try testing.expectEqualStrings("image/png", image.get("mime_type").?.string);
+    try testing.expectEqualStrings(name, image.get("name").?.string);
+    try testing.expectEqualStrings(base64, image.get("base64").?.string);
+    return message.id;
+}
+
+test "tui images: a failed send, the queue and Alt+Up keep the image with its text" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect_with(.{ .methods = ",\"queue/list\",\"queue/cancel\"" });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    try rig.answer_each(&.{
+        .{
+            .method = .@"session/subscribe",
+            .result = try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
+        },
+        .{ .method = .@"queue/list", .result = "{\"queue\":[]}" },
+        .{
+            .method = .@"session/read",
+            .result = try empty_read_json(arena, REQUEST_SESSION, "Asks"),
+        },
+        .{ .method = .@"settings/read", .result = REQUEST_SETTINGS },
+        .{ .method = .@"commands/list", .result = U1_COMMANDS_LIST },
+    });
+    try rig.wait_for("Asks");
+    const master = rig.pty.master;
+    const image = try graphics_test.png(arena, 16, 16, 0x40);
+    const base64 = try graphics_test.base64_of(arena, image);
+    const path = try std.fs.path.join(arena, &.{ rig.h.project_path(), "a b.png" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = image });
+
+    // Alt+Enter queues only while a turn runs.
+    try write_all(master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for("Working");
+
+    // The host refuses the first send: the text and the image stay in the composer.
+    try paste_text(master, try arena.print("{s}/a\\ b.png", .{rig.h.project_path()}));
+    try rig.wait_for("[Image #1] a b.png · PNG · 16×16 · 1 KB");
+    try write_all(master, "later\x1b\r");
+    const refused = try expect_image_turn(&rig, "later", "a b.png", base64);
+    try respond_error(rig.peer, refused, "busy", "try again");
+    try rig.wait_for("try again");
+    try rig.wait_for("[Image #1] a b.png");
+    try expect_prompt(&rig, "later");
+
+    try write_all(master, "\x1b\r");
+    const queued = try expect_image_turn(&rig, "later", "a b.png", base64);
+    try respond(rig.peer, queued, "{\"item\":\"u_3\",\"queued\":true,\"seq\":3}");
+    try send_queue(&rig, 3, "{\"id\":\"q_2\",\"text\":\"later\",\"mode\":\"queue\"," ++
+        "\"at\":\"2026-12-11T08:00:01.000Z\",\"image_count\":1}");
+    try rig.wait_for("[follow-up] [1 image] later");
+    try rig.wait_gone("[Image #1]");
+
+    // Alt+Up takes both back.
+    try write_all(master, "\x1b[1;3A");
+    const cancel = try request(rig.peer, arena, .@"queue/cancel");
+    try respond(rig.peer, cancel.id, try arena.print(
+        "{{\"seq\":4,\"images\":[{{\"mime_type\":\"image/png\",\"base64\":\"{s}\"," ++
+            "\"name\":\"a b.png\"}}]}}",
+        .{base64},
+    ));
+    try send_queue(&rig, 4, "");
+    try rig.wait_for("[Image #1] a b.png");
+    try expect_prompt(&rig, "later");
+    // Ctrl+C empties the prompt and its images.
+    try write_all(master, "\x03");
+    try rig.wait_gone("[Image #1]");
+    try rig.quit();
+}
+
+/// Waits until the last request to the fake provider holds each of `needles`.
+fn wait_body(fixture: *const Fixture, needles: []const []const u8) ![]const u8 {
+    const gpa = testing.allocator;
+    const path = try std.fs.path.join(gpa, &.{ fixture.root(), Fixture.BODY_FILE });
+    defer gpa.free(path);
+    for (0..POLLS_MAX) |_| {
+        try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
+        const body = std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(4 << 20)) catch
+            continue;
+        for (needles) |needle| {
+            if (std.mem.find(u8, body, needle) == null) break;
+        } else return body;
+        gpa.free(body);
+    }
+    return error.BodyTimeout;
+}
+
+test "tui images: a pasted path and an @image reach the provider as images, and are drawn" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: Fixture = .{ .capture_body = true };
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "answered" });
+    const pasted = try graphics_test.png(arena, 32, 32, 0x40);
+    const named = try graphics_test.png(arena, 32, 32, 0x90);
+    const project = fixture.project();
+    for ([_][]const u8{ "my shot.png", "pic.png" }, [_][]const u8{ pasted, named }) |name, data| {
+        const path = try std.fs.path.join(arena, &.{ project, name });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+    }
+
+    var pty: Pty = undefined;
+    try pty.open(REQUEST_COLUMNS, REQUEST_ROWS);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{
+        .cols = REQUEST_COLUMNS,
+        .rows = REQUEST_ROWS,
+    }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+    const root = fixture.root();
+    const state = fixture.state_dir();
+    var tui = try Tui.start_args(&pty, root, project, project, state, .default, &.{});
+    defer tui.stop(&pty);
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Ask anything");
+    // The answer of a terminal with kitty graphics, also when the probe ended before it.
+    try write_all(pty.master, "\x1b_Gi=31;OK\x1b\\\x1bP>|ghostty 1.2.0\x1b\\\x1b[?62;22c");
+
+    try paste_text(pty.master, try arena.print("{s}/my\\ shot.png", .{project}));
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "[Image #1] my shot.png");
+    try write_all(pty.master, "first\r");
+    const pasted_base64 = try graphics_test.base64_of(arena, pasted);
+    const first = try wait_body(&fixture, &.{ "first", pasted_base64 });
+    defer gpa.free(first);
+    try testing.expectEqual(null, std.mem.find(u8, first, "my shot.png"));
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "answered");
+    try testing.expect(screen.placed > 0);
+
+    try write_all(pty.master, "see @pic.png now\r");
+    const named_base64 = try graphics_test.base64_of(arena, named);
+    const second = try wait_body(&fixture, &.{ "see pic.png now", pasted_base64, named_base64 });
+    gpa.free(second);
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "[Image #1] pic.png");
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
 }
