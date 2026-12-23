@@ -207,11 +207,19 @@ const Screen = struct {
     placed: u32 = 0,
     /// The bytes of a placement command that came so far.
     placed_match: u8 = 0,
+    /// The image id of the last placement command.
+    placed_id: u32 = 0,
+    placed_id_open: bool = false,
 
     /// Counts the kitty graphics commands that put an image on the screen.
     fn count_placed(screen: *Screen, bytes: []const u8) void {
-        const COMMAND = "\x1b_Ga=p,";
+        const COMMAND = "\x1b_Ga=p,i=";
         for (bytes) |byte| {
+            screen.placed_id_open = screen.placed_id_open and std.ascii.isDigit(byte);
+            if (screen.placed_id_open) {
+                screen.placed_id = screen.placed_id *| 10 +| (byte - '0');
+                continue;
+            }
             if (byte != COMMAND[screen.placed_match]) {
                 screen.placed_match = @intFromBool(byte == COMMAND[0]);
                 continue;
@@ -219,6 +227,8 @@ const Screen = struct {
             screen.placed_match += 1;
             if (screen.placed_match < COMMAND.len) continue;
             screen.placed_match = 0;
+            screen.placed_id = 0;
+            screen.placed_id_open = true;
             screen.placed += 1;
         }
     }
@@ -2673,6 +2683,7 @@ const RequestRig = struct {
     seq: i64 = 1,
     /// More methods the host serves, after `REQUEST_METHODS`.
     extra_methods: []const u8 = "",
+    cancel_images: bool = false,
 
     /// What a rig starts with beyond the defaults.
     const Options = struct {
@@ -2682,6 +2693,8 @@ const RequestRig = struct {
         env: []const [:0]const u8 = &.{},
         /// More quoted method names, each after a comma.
         methods: []const u8 = "",
+        /// The host says that `queue/cancel` returns the images.
+        cancel_images: bool = false,
         /// Terminal dimensions (defaults to 80x24).
         cols: u16 = REQUEST_COLUMNS,
         rows: u16 = REQUEST_ROWS,
@@ -2722,6 +2735,7 @@ const RequestRig = struct {
     fn connect_with(rig: *RequestRig, options: Options) !void {
         const extra_env = options.env;
         rig.extra_methods = options.methods;
+        rig.cancel_images = options.cancel_images;
         const io = testing.io;
         var env_buffer: [8][:0]const u8 = undefined;
         std.debug.assert(extra_env.len < env_buffer.len);
@@ -2775,8 +2789,9 @@ const RequestRig = struct {
             "{{\"protocol_version\":1,\"server_info\":{{\"name\":\"test host\"," ++
                 "\"version\":\"1\"}},\"client\":{{\"id\":\"c\",\"level\":\"drive\"}}," ++
                 "\"host\":{{\"id\":\"h\",\"projects\":[]}}," ++
-                "\"capabilities\":{{\"methods\":[" ++ REQUEST_METHODS ++ "{s}]}}}}",
-            .{rig.extra_methods},
+                "\"capabilities\":{{\"methods\":[" ++ REQUEST_METHODS ++
+                "{s}],\"queue_cancel_images\":{}}}}}",
+            .{ rig.extra_methods, rig.cancel_images },
         );
         try exchange(rig.peer, arena, .initialize, init_reply);
         const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
@@ -5421,7 +5436,7 @@ test "tui images: a failed send, the queue and Alt+Up keep the image with its te
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var rig: RequestRig = undefined;
-    try rig.connect_with(.{ .methods = ",\"queue/list\",\"queue/cancel\"" });
+    try rig.connect_with(.{ .methods = ",\"queue/list\",\"queue/cancel\"", .cancel_images = true });
     defer rig.deinit();
     const arena = rig.arena_state.allocator();
     try rig.answer_each(&.{
@@ -5482,6 +5497,53 @@ test "tui images: a failed send, the queue and Alt+Up keep the image with its te
     try write_all(master, "\x03");
     try rig.wait_gone("[Image #1]");
     try rig.quit();
+}
+
+test "tui images: Alt+Up never loses the images of a queued prompt without a notice" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    // An older host does not say that it returns the images: the prompt stays in the queue.
+    // A host that says so and returns none: the notice tells what is lost.
+    for ([_]bool{ false, true }) |cancel_images| {
+        var rig: RequestRig = undefined;
+        try rig.connect_with(.{
+            .methods = ",\"queue/list\",\"queue/cancel\"",
+            .cancel_images = cancel_images,
+        });
+        defer rig.deinit();
+        const arena = rig.arena_state.allocator();
+        try rig.answer_each(&.{
+            .{
+                .method = .@"session/subscribe",
+                .result = try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
+            },
+            .{ .method = .@"queue/list", .result = "{\"queue\":[]}" },
+            .{
+                .method = .@"session/read",
+                .result = try empty_read_json(arena, REQUEST_SESSION, "Asks"),
+            },
+            .{ .method = .@"settings/read", .result = REQUEST_SETTINGS },
+            .{ .method = .@"commands/list", .result = U1_COMMANDS_LIST },
+        });
+        try rig.wait_for("Asks");
+        try send_queue(&rig, 2, "{\"id\":\"q_2\",\"text\":\"later\",\"mode\":\"queue\"," ++
+            "\"at\":\"2026-12-11T08:00:01.000Z\",\"image_count\":2}");
+        try rig.wait_for("[2 images] later");
+        try write_all(rig.pty.master, "\x1b[1;3A");
+        if (cancel_images) {
+            const cancel = try request(rig.peer, arena, .@"queue/cancel");
+            try respond(rig.peer, cancel.id, "{\"seq\":3}");
+            try send_queue(&rig, 3, "");
+            try rig.wait_for("The host did not return 2 images of this prompt");
+            try expect_prompt(&rig, "later");
+            try write_all(rig.pty.master, "\x03");
+        } else {
+            // A cancel call would wait for its reply, and no notice would show.
+            try rig.wait_for("This older host cannot return images; the prompt stays queued");
+            try rig.wait_for("[2 images] later");
+        }
+        try rig.quit();
+    }
 }
 
 /// Waits until the last request to the fake provider holds each of `needles`.
@@ -5547,6 +5609,10 @@ test "tui images: a pasted path and an @image reach the provider as images, and 
     try testing.expectEqual(null, std.mem.find(u8, first, "my shot.png"));
     try wait_for_text_event(&screen, &stream, &pty, &tui, "answered");
     try testing.expect(screen.placed > 0);
+    // The program took ids of its own run, not the base of a screen in a test.
+    const fixed: @import("graphics.zig") = .{};
+    try testing.expect(screen.placed_id >= 0x4000_0000);
+    try testing.expect(screen.placed_id != fixed.id_base);
 
     try write_all(pty.master, "see @pic.png now\r");
     const named_base64 = try graphics_test.base64_of(arena, named);

@@ -1068,12 +1068,17 @@ fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
         return;
     }
     const newest = app.queue[app.queue.len - 1];
+    if (newest.image_count > 0 and !client.cancel_returns_images) {
+        app.set_notice("This older host cannot return images; the prompt stays queued");
+        return;
+    }
     if (app.attachments.count + newest.image_count > prompt_image.COUNT_MAX) {
         app.set_notice("The images of the queued prompt do not fit; remove images first");
         return;
     }
     // A `queue.updated` during the call replaces the copies.
     const text = try arena.dupe(u8, newest.text);
+    const image_count = newest.image_count;
     const cancelled = client.call(arena, .@"queue/cancel", .{
         .session = app.session(),
         .id = newest.id,
@@ -1085,7 +1090,16 @@ fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
     app.editor.move_to(app.editor.len);
     app.insert(text, .block);
     for (cancelled.images) |image| try app.restore_image(image.name, image.base64);
+    // The runner of the session can be older than the host that spoke for it.
+    if (cancelled.images.len < image_count) {
+        const lost = image_count - cancelled.images.len;
+        var note: [NOTICE_BYTES_MAX]u8 = undefined;
+        const text_format = "The host did not return {d} image{s} of this prompt";
+        const plural = if (lost == 1) "" else "s";
+        app.set_notice(std.mem.print(&note, text_format, .{ lost, plural }) catch unreachable);
+    }
 }
+
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
     const created = try client.call(arena, .@"session/create", app.project);
     try app.open(client, created.session.id);
