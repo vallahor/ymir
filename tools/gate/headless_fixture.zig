@@ -123,7 +123,7 @@ const USES = [_]Uses{
     } },
     .{ .builder = .themes_custom, .scripts = &.{"themes_custom"} },
     .{ .builder = .theme_accent, .scripts = &.{"wave1_text_btns"} },
-    .{ .builder = .themes_diff, .scripts = &.{"themes_diff"} },
+    .{ .builder = .themes_diff, .scripts = &.{ "themes_diff", "diff_failed" } },
     .{ .builder = .themes_matrix, .scripts = &.{"themes_matrix"} },
     .{ .builder = .files_tree, .scripts = &.{
         "files_chip",             "files_inset",             "files_tree",

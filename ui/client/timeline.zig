@@ -390,6 +390,8 @@ pub const Timeline = struct {
     retry_rev: u32 = 0,
     /// The seq of the last durable event applied, or of the loaded snapshot.
     last_seq: i64 = 0,
+    /// The seq of the last event that added a prompt of the user.
+    prompt_seq: i64 = 0,
     /// Each change of a row and each clear takes the next revision (it wraps at maxInt).
     revision: u32 = 0,
     /// The change log may miss a change at or before this revision: a clear, or an entry
@@ -427,6 +429,7 @@ pub const Timeline = struct {
         timeline.running_compactions = 0;
         timeline.retry = null;
         timeline.last_seq = 0;
+        timeline.prompt_seq = 0;
         timeline.history_len = 0;
         timeline.forget_rows();
     }
@@ -783,7 +786,13 @@ pub const Timeline = struct {
                 break :change .applied;
             },
             .@"item.started", .@"item.completed" => change: {
+                const rows = timeline.row_count();
                 try timeline.put_item(scratch, try decode(wire.Item, scratch, event.data));
+                if (timeline.row_count() > rows) {
+                    const added = timeline.row(rows);
+                    if (added.kind == .user_message and !added.automatic)
+                        timeline.prompt_seq = event.seq orelse timeline.last_seq;
+                }
                 break :change .applied;
             },
             .@"item.delta" => try timeline.put_delta(

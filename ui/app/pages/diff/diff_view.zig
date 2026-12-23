@@ -171,6 +171,8 @@ const FOLDED_DIRS_MAX = 128;
 const TREE_NODES_MAX = FILES_MAX * 2;
 const TREE_INDENT_PX: f32 = 8;
 const ERROR_BYTES_MAX = 256;
+/// After this many failed reads in sequence only the user, or an open, starts another one.
+pub const FAILED_ASKS_MAX: u8 = 3;
 const VIEWED_LABEL_BYTES_MAX = 32;
 
 const TreeNode = struct {
@@ -445,6 +447,8 @@ pub const DiffView = struct {
     truncated: bool = false,
     error_bytes: [ERROR_BYTES_MAX]u8 = undefined,
     error_len: u16 = 0,
+    /// The reads that failed since the last good one.
+    failed_asks: u8 = 0,
     subagent: SubagentContext = .{},
     tree: bool = false,
     folded_dirs: [FOLDED_DIRS_MAX]u64 = undefined,
@@ -660,6 +664,7 @@ pub const DiffView = struct {
         view.paths_len = 0;
         view.tests_count = 0;
         view.error_len = 0;
+        view.failed_asks = 0;
         view.reanchor_scroll = false;
 
         // Latch `default_open = true` once a source has <= DEFAULT_OPEN_LINES so live edits
@@ -838,10 +843,13 @@ pub const DiffView = struct {
         view.base_len = @intCast(len);
     }
 
-    pub fn set_error(view: *DiffView, message: []const u8) void {
+    /// A read failed: its error shows with a Retry, and the files of the last good read stay.
+    pub fn ask_failed(view: *DiffView, message: []const u8) void {
+        assert(message.len > 0);
         const len = @min(message.len, ERROR_BYTES_MAX);
         @memcpy(view.error_bytes[0..len], message[0..len]);
         view.error_len = @intCast(len);
+        view.failed_asks +|= 1;
     }
 
     pub fn error_text(view: *const DiffView) []const u8 {
@@ -1239,19 +1247,23 @@ pub fn draw(
             "Changes shown are incomplete. Totals include all changes.")
             .text_role(.small).text_color(.muted)));
     }
-    const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).h(.grow));
     const visible = view.visible_count();
-    const show_empty = view.request == null and (view.error_len > 0 or
-        (view.source != .pending and visible == 0));
+    if (view.error_len > 0 and visible > 0) try draw_old_note(view, ctx);
+    const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).h(.grow));
+    const show_empty = view.request == null and visible == 0 and
+        (view.error_len > 0 or view.source != .pending);
     const files_action: Action = if (show_empty) empty: {
         var empty_buf: [192]u8 = undefined;
         var tree = elements.open(ctx);
         defer tree.close();
-        try tree.lower(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow).h(.grow)
-            .items_center().justify_center().px(.md).gap(.sm)
-            .child(titan.components.Icon.new(.file_diff).icon_size(.normal).text_color(.faint))
-            .child(elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
-            .text_color(if (view.error_len > 0) .danger else .faint)));
+        var empty = try tree.begin(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow)
+            .h(.grow).items_center().justify_center().px(.md).gap(.sm));
+        defer empty.end(ctx);
+        try empty.lower(ctx, titan.components.Icon.new(.file_diff).icon_size(.normal)
+            .text_color(.faint));
+        try empty.lower(ctx, elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
+            .text_color(if (view.error_len > 0) .danger else .faint));
+        if (view.error_len > 0) try retry_button(view, ctx);
         break :empty .none;
     } else try draw_files(view, ctx, sizes, pane_width, options);
     if (view.tree and visible > 0) try draw_tree(view, ctx, sizes);
@@ -1263,6 +1275,34 @@ pub fn draw(
         return .refresh;
     }
     return if (action == .none) files_action else action;
+}
+
+/// The row over the files of the last good read when a later read failed.
+fn draw_old_note(view: *DiffView, ctx: *Context) Error!void {
+    var note_buf: [ERROR_BYTES_MAX + 64]u8 = undefined;
+    const note = std.mem.print(
+        &note_buf,
+        "Old diff. Refresh failed: {s}",
+        .{view.error_text()},
+    ) catch unreachable;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, div().at(@src()).tag("diff_old").w(.grow).px(.md).py(.xs)
+        .gap(.md).items_center().bg(.code).border(.thin)
+        .border_sides(.{ .left = false, .right = false, .top = false }));
+    defer row.end(ctx);
+    try row.lower(ctx, div().at(@src()).w(.grow)
+        .child(elements.text(note).text_role(.small).text_color(.danger)));
+    try retry_button(view, ctx);
+}
+
+fn retry_button(view: *DiffView, ctx: *Context) Error!void {
+    if (try titan.Button.draw(ctx, @src(), "Retry", .{
+        .tag = "diff_retry",
+        .variant = .secondary,
+        .size = .compact,
+        .icon = .refresh,
+    })) view.wants_refresh = true;
 }
 
 pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {

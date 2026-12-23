@@ -127,14 +127,16 @@ test "paste origin: native paste and field paste both submit a prompt" {
         try t.press_key(.enter, .{});
         _ = try t.settle(ctx, &app);
         try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.intent);
+        try link.perform(&app, &client, arena.allocator(), .{ .id = "p" });
+        const line = try take_request(&reader);
         try writer.interface.print(
             "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":" ++
                 "{{\"item\":\"i\",\"seq\":1,\"queued\":false}}}}\n",
             .{id},
         );
-        try link.perform(&app, &client, arena.allocator(), .{ .id = "p" });
-        const line = try reader.interface.takeDelimiter('\n') orelse
-            return error.TestUnexpectedResult;
+        // The next prompt goes to the local queue while the start of this one has no reply.
+        try testing.expect(try read_ready(&app, &client, arena.allocator(), .{ .id = "p" }));
+        try testing.expect(app.pending_turn_start == null);
         const Request = struct { method: wire.Method, params: wire.TurnStartParams };
         const request = try std.json.parseFromSliceLeaky(Request, arena.allocator(), line, .{
             .ignore_unknown_fields = true,
@@ -146,6 +148,33 @@ test "paste origin: native paste and field paste both submit a prompt" {
             try testing.expectEqualStrings(example, request.params.input.text);
         }
     }
+}
+
+/// The next request line that the client sent. A request that does not come is an error, not an
+/// endless wait.
+pub fn take_request(reader: *std.Io.net.Stream.Reader) ![]const u8 {
+    const io = reader.io;
+    const buffered = &reader.interface;
+    const deadline = (std.Io.Timeout{
+        .duration = .{ .raw = .fromMilliseconds(TIMEOUT_MS), .clock = .awake },
+    }).toDeadline(io);
+    // Each pass reads at least one byte into a buffer of a fixed size.
+    while (std.mem.findScalar(u8, buffered.buffered(), '\n') == null) {
+        if (buffered.bufferedLen() == buffered.buffer.len) return error.RequestTooLong;
+        try buffered.rebase(buffered.bufferedLen() + 1);
+        var vectors = [1][]u8{buffered.buffer[buffered.end..]};
+        const result = io.operateTimeout(.{ .net_read = .{
+            .socket_handle = reader.stream.socket.handle,
+            .data = &vectors,
+        } }, deadline) catch |err| switch (err) {
+            error.Timeout => return error.RequestMissing,
+            else => |rest| return rest,
+        };
+        const read = try result.net_read;
+        if (read.data_len == 0) return error.EndOfStream;
+        buffered.end += read.data_len;
+    }
+    return try buffered.takeDelimiter('\n') orelse error.EndOfStream;
 }
 
 /// A short unix socket in the test directory.
@@ -5986,6 +6015,9 @@ test "link: a late prompt past a fixed deadline does not hold the other replies"
         .session = "s_1",
         .input = .{ .text = "hello" },
     }, .{ .tag = "s_1" });
+    for (&s.client.async_slots) |*slot| {
+        if (slot.active and slot.kind == .turn_start) slot.deadline = s.client.deadline.?;
+    }
     const settings = try s.client.begin_async(.settings_read, .@"settings/read", .{
         .session = "s_1",
     }, .{ .tag = "s_1" });
