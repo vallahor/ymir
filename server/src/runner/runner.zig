@@ -994,16 +994,17 @@ pub fn open(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
     };
-    runner.end_stale_turn() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Session,
-    };
-    runner.restart_ledger_pending = !options.subagent and runner.turns > 0;
+    errdefer runner.turn.deinit(gpa);
     errdefer runner.queue.deinit(gpa);
     runner.queue.restore(gpa, runner.writer.db) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
     };
+    runner.end_stale_turn(options.session) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Session,
+    };
+    runner.restart_ledger_pending = !options.subagent and runner.turns > 0;
     if (runner.queue.len() > 0) runner.id_count = @intCast(runner.writer.last_seq);
     try runner.open_oracle();
     return runner;
@@ -1333,11 +1334,26 @@ fn end_stale_requests(runner: *Runner) !void {
     }
 }
 
-fn end_stale_turn(runner: *Runner) !void {
+fn end_stale_turn(runner: *Runner, session_id: []const u8) !void {
     var buffer: [256]u8 = undefined;
     const turn = try runner.writer.stale_turn(&buffer) orelse return;
     var copy: [256]u8 = undefined;
     @memcpy(copy[0..turn.len], turn);
+    if (runner.queue.len() > 0) {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const ids = try Queue.read_by_agent(
+            arena_state.allocator(),
+            runner.writer.db,
+            session_id,
+        );
+        try runner.turn.appendSlice(runner.gpa, copy[0..turn.len]);
+        defer runner.turn.clearRetainingCapacity();
+        for (ids) |id| {
+            const index = runner.queue.find(id) orelse continue;
+            try runner.publish_read(index, runner.queue.entries.items[index].user_item());
+        }
+    }
     _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol
         .TurnCompletedData{
         .status = .interrupted,
@@ -2124,11 +2140,29 @@ fn publish_user_item(runner: *Runner, user: agent_module.UserItem) !void {
             .images = user.input.images,
             .mode = user.mode,
             .client = USER_CLIENT,
-            .@"x-ymir/mention-original-bytes" = user.mention_original_bytes,
         },
     };
     _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);
     _ = try runner.publish(.@"item.completed", runner.turn.items, id, author, item, item);
+}
+
+/// The agent read the queue entry `index`: its user item, the end of its saved row and the queue
+/// without it go out in one transaction. `user` can be a view of the entry.
+fn publish_read(runner: *Runner, index: usize, user: agent_module.UserItem) !void {
+    const entry = &runner.queue.entries.items[index];
+    assert(std.mem.eql(u8, entry.id, user.id));
+    if (entry.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+    defer lines.deinit();
+    const wire = runner.begin_publish_batch(&lines, 3);
+    errdefer runner.abort_publish_batch(wire, &lines);
+    try runner.publish_user_item(user);
+    try Queue.discard(runner.writer.db, entry.id);
+    runner.queue.remove(runner.gpa, index);
+    _ = try runner.publish_queue(arena_state.allocator());
+    try runner.end_publish_batch(wire, &lines);
 }
 
 /// The agent's run ended; the turn is still busy until `end_turn` completes it.
@@ -2325,6 +2359,7 @@ fn close_agent_message_text(
 fn mark_interrupted(runner: *Runner) !void {
     try runner.close_reasoning(.completed);
     if (runner.message_id.items.len > 0) try runner.close_agent_message(.completed);
+    try runner.sweep_steers();
     try runner.publish_notice(.{ .level = .info, .text = INTERRUPTED_MARK });
 }
 
@@ -2785,9 +2820,21 @@ fn begin_turn(
     try runner.begin_prompt(user_id, input, mode, author, .user);
 }
 
-/// `continuation` and `mail`: the agent's own text in the user role, stored as a notice
-/// (src/agent_core/agent_core.odin:849 notice_message), so the app draws it as one.
-const PromptSource = enum { user, continuation, mail };
+/// `queued`: a prompt that has its queue row. `continuation` and `mail`: the agent's own text in
+/// the user role, stored as a notice (src/agent_core/agent_core.odin:849 notice_message), so the
+/// app draws it as one.
+const PromptSource = enum { user, queued, continuation, mail };
+
+/// The user item of a prompt and the end of its queue row, in one transaction.
+fn publish_prompt(runner: *Runner, user: agent_module.UserItem) !void {
+    var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+    defer lines.deinit();
+    const wire = runner.begin_publish_batch(&lines, 2);
+    errdefer runner.abort_publish_batch(wire, &lines);
+    try runner.publish_user_item(user);
+    try Queue.discard(runner.writer.db, user.id);
+    try runner.end_publish_batch(wire, &lines);
+}
 
 fn begin_prompt(
     runner: *Runner,
@@ -2837,7 +2884,7 @@ fn begin_prompt(
         runner.start_notice = "";
     }
     switch (source) {
-        .user => {},
+        .user, .queued => {},
         .continuation, .mail => {
             try runner.publish_notice_input(user_id, input.text);
             return runner.agent.prompt(input);
@@ -2878,11 +2925,22 @@ fn begin_prompt(
         }
         break :blk pb.written();
     };
+    // The agent saves the input before the runner can save its user item. With this row the next
+    // runner knows a prompt that is only in the history, and gives a lost one to the agent.
+    if (source == .user) try Queue.save(
+        user,
+        arena,
+        runner.writer.db,
+        runner.writer.last_seq + 1,
+        runner.clock.wall_ms(),
+    );
     if (try runner.agent.submit(user, .prompt, model_prefix)) |accepted| {
         assert(accepted);
-        return;
+        // Shown now: a stop drops the outputs that the runner did not take yet.
+        const output = runner.agent.next() orelse unreachable;
+        return runner.publish_prompt(output.user_item);
     }
-    try runner.publish_user_item(user);
+    try runner.publish_prompt(user);
     if (model_prefix.len == 0) return runner.agent.prompt(input);
     const text = try std.mem.concat(arena, u8, &.{ model_prefix, input.text });
     try runner.agent.prompt(.{ .text = text, .images = input.images });
@@ -2922,6 +2980,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
         }
         try runner.end_publish_batch(wire, &lines);
     }
+    try runner.sweep_steers();
     try runner.close_answered_turn_said(status);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn = id_buffer[0..runner.turn.items.len];
@@ -2953,14 +3012,29 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     try runner.begin_queued_turn();
 }
 
+/// Takes each unread steer back from the agent, for the next turn. One that the agent read gets
+/// its user item now: the agent's own output of it can be gone with a stop.
+fn sweep_steers(runner: *Runner) !void {
+    var index: usize = 0;
+    while (index < runner.queue.len()) {
+        const entry = &runner.queue.entries.items[index];
+        if (runner.take_back(entry)) {
+            index += 1;
+        } else {
+            try runner.publish_read(index, entry.user_item());
+        }
+    }
+}
+
 fn begin_queued_turn(runner: *Runner) !void {
     if (runner.user_command != null) return;
-    var entry = runner.queue.take(null) orelse return;
+    // A steer that the last turn did not read goes before the prompts for a later turn.
+    var entry = runner.queue.take(.steer) orelse runner.queue.take(null) orelse return;
     defer entry.deinit(runner.gpa);
+    assert(entry.handoff == .waiting);
     if (entry.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
-    // begin_turn publishes the queue without the entry and submits the user item.
-    try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
-    try Queue.discard(runner.writer.db, entry.id);
+    // begin_prompt publishes the queue without the entry and submits the user item.
+    try runner.begin_prompt(entry.id, entry.prompt.input, entry.mode, entry.author, .queued);
 }
 
 /// Moves the running turn one agent output forward. A queued steer goes in at a message
@@ -2974,14 +3048,9 @@ pub fn step(runner: *Runner) !void {
     try runner.report_calls();
     if (!runner.busy()) return;
     if (runner.approval_request.items.len > 0) return;
-    if (runner.queue.first(.steer)) |index| {
+    if (runner.queue.first_waiting_steer()) |index| {
         const entry = &runner.queue.entries.items[index];
-        const user: agent_module.UserItem = .{
-            .id = entry.id,
-            .input = entry.prompt.input,
-            .mode = entry.mode,
-            .author = entry.author,
-        };
+        const user = entry.user_item();
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -2999,18 +3068,18 @@ pub fn step(runner: *Runner) !void {
             .text = try std.mem.concat(arena, u8, &.{ prefix, user.input.text }),
             .images = user.input.images,
         })) {
-            var accepted = runner.queue.entries.orderedRemove(index);
-            defer accepted.deinit(runner.gpa);
-            if (accepted.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
-            if (tracked == null) try runner.publish_user_item(user);
-            try Queue.discard(runner.writer.db, accepted.id);
-            _ = try runner.publish_queue(arena);
+            // A tracked steer stays in the queue until its user item says that the agent read it.
+            if (tracked == null) return runner.publish_read(index, user);
+            entry.handoff = .offered;
             return;
         }
     }
     const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
     switch (output) {
-        .user_item => |user| try runner.publish_user_item(user),
+        .user_item => |user| if (runner.queue.find(user.id)) |index|
+            try runner.publish_read(index, user)
+        else
+            try runner.publish_user_item(user),
         .message_start => {
             var lines: std.Io.Writer.Allocating = .init(runner.gpa);
             defer lines.deinit();
@@ -6080,7 +6149,7 @@ fn turn_start(
         const index = runner.queue.len() - 1;
         runner.queue.entries.items[index].said_id = said_id;
         Queue.save(
-            &runner.queue.entries.items[index],
+            runner.queue.entries.items[index].user_item(),
             arena,
             runner.writer.db,
             runner.writer.last_seq + 1,
@@ -8730,6 +8799,22 @@ fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.reply(message.id, protocol.QueueResult{ .queue = try runner.queue.view(arena) });
 }
 
+/// The answer to a cancel that came after the agent read the prompt.
+const READ_ALREADY = "The agent already read this message";
+
+/// Takes the agent's unread copy of `entry` back. False: the agent read it, and its user item
+/// follows in this turn.
+fn take_back(runner: *Runner, entry: *Queue.Entry) bool {
+    switch (entry.handoff) {
+        .waiting => return true,
+        .offered => switch (runner.agent.withdraw(entry.id)) {
+            .withdrawn => entry.handoff = .waiting,
+            .taken => return false,
+        },
+    }
+    return true;
+}
+
 fn queue_cancel(
     runner: *Runner,
     arena: std.mem.Allocator,
@@ -8738,7 +8823,9 @@ fn queue_cancel(
 ) !void {
     const params = try runner.params_of(protocol.QueueCancelParams, arena, message) orelse return;
     const index = runner.queue.find(params.id) orelse {
-        return runner.reply_kind(message.id, .not_found, "no queued prompt with this id");
+        const read = try Queue.delivered(runner.writer.db, params.id);
+        const why = if (read) READ_ALREADY else "no queued prompt with this id";
+        return runner.reply_kind(message.id, .not_found, why);
     };
     const entry = &runner.queue.entries.items[index];
     if (!std.mem.eql(u8, entry.author.id, caller.author.id) and !caller.admin()) {
@@ -8748,6 +8835,7 @@ fn queue_cancel(
             "only its author or an admin cancels a queued prompt",
         );
     }
+    if (!runner.take_back(entry)) return runner.reply_kind(message.id, .not_found, READ_ALREADY);
     // The pull of the agent's queue publishes the queue as it is. Each other entry then goes
     // back in its order, and the queue shows the entries back so far before the held ones.
     // The queue without the cancelled entry follows; the answer has its seq.
@@ -8805,25 +8893,63 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
     _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
     // The pull of the agent's queue publishes the queue as it is; the cleared queue follows.
     _ = try runner.publish_queue(arena);
-    const withdrawn = try arena.alloc(protocol.QueueEntry, runner.queue.len());
-    for (runner.queue.entries.items, withdrawn) |entry, *out| {
-        out.* = .{
-            .id = try arena.dupe(u8, entry.id),
-            .author = .{
-                .id = try arena.dupe(u8, entry.author.id),
-                .name = try arena.dupe(u8, entry.author.name),
-                .via = try arena.dupe(u8, entry.author.via),
-            },
-            .text = try arena.dupe(u8, entry.prompt.input.text),
-            .mode = entry.mode,
-            .at = try arena.dupe(u8, entry.at),
-        };
+    // All the memory first: a failure leaves each prompt in the queue and in its saved row.
+    const entries = runner.queue.entries.items;
+    const copies = try arena.alloc(protocol.QueueEntry, entries.len);
+    for (entries, copies) |*entry, *copy| copy.* = .{
+        .id = try arena.dupe(u8, entry.id),
+        .author = .{
+            .id = try arena.dupe(u8, entry.author.id),
+            .name = try arena.dupe(u8, entry.author.name),
+            .via = try arena.dupe(u8, entry.author.via),
+        },
+        .text = try arena.dupe(u8, entry.prompt.input.text),
+        .mode = entry.mode,
+        .at = try arena.dupe(u8, entry.at),
+    };
+    var withdrawn: std.ArrayList(protocol.QueueEntry) = try .initCapacity(arena, entries.len);
+    var kept: std.ArrayList(protocol.QueueEntry) = try .initCapacity(arena, entries.len);
+    for (entries, copies) |*entry, copy| {
+        // The agent read this one: it stays until its user item comes.
+        if (runner.take_back(entry)) {
+            withdrawn.appendAssumeCapacity(copy);
+        } else {
+            kept.appendAssumeCapacity(entry.view());
+        }
     }
-    try runner.writer.db.exec("DELETE FROM queue");
-    if (runner.queue.len() > 0) runner.continuation.invalidate(.Queue_Edit);
-    for (0..runner.queue.len()) |_| runner.queue.remove(runner.gpa, runner.queue.len() - 1);
-    const seq = try runner.publish_queue(arena);
-    try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });
+    const seq = try runner.store_clear(withdrawn.items, kept.items);
+    for (withdrawn.items) |entry| {
+        runner.queue.remove(runner.gpa, runner.queue.find(entry.id).?);
+    }
+    if (withdrawn.items.len > 0) runner.continuation.invalidate(.Queue_Edit);
+    try runner.reply(message.id, protocol.QueueClearResult{
+        .withdrawn = withdrawn.items,
+        .seq = seq,
+    });
+}
+
+/// Deletes the rows of `withdrawn` and publishes the queue `kept` in one transaction.
+fn store_clear(
+    runner: *Runner,
+    withdrawn: []const protocol.QueueEntry,
+    kept: []const protocol.QueueEntry,
+) !i64 {
+    var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+    defer lines.deinit();
+    try runner.writer.begin_batch();
+    const wire = runner.out;
+    runner.out = &lines.writer;
+    const seq = stored: {
+        errdefer {
+            runner.out = wire;
+            runner.writer.rollback_batch();
+        }
+        for (withdrawn) |entry| try Queue.discard(runner.writer.db, entry.id);
+        const turn = runner.turn_or_null();
+        break :stored try runner.publish(.@"queue.updated", turn, null, null, kept, null);
+    };
+    try runner.end_publish_batch(wire, &lines);
+    return seq;
 }
 
 /// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.

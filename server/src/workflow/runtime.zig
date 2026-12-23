@@ -62,6 +62,9 @@ pub const ChildSpec = struct {
     base_branch: []const u8 = "",
     handoff: []const u8 = "",
     from: []const u8 = "",
+    /// The earlier run of the same stage: it resumes with `task`. When it cannot resume, the new
+    /// run starts from its branch.
+    rework: []const u8 = "",
     worktree: bool = false,
     group: []const u8 = "",
     /// Execution target: empty or `"local"` runs locally; any other value names a remote host.
@@ -977,6 +980,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
     const base_branch = try opt_field_str(ev, tbl, "base_branch", fn_name);
     const handoff = try opt_field_str(ev, tbl, "handoff", fn_name);
     const from = try opt_field_str(ev, tbl, "from", fn_name);
+    const rework = try opt_field_str(ev, tbl, "rework", fn_name);
     const target = try opt_field_str(ev, tbl, "target", fn_name);
 
     rt.stage_index += 1;
@@ -1121,6 +1125,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         .base_branch = base_branch,
         .handoff = handoff,
         .from = from,
+        .rework = rework,
         .worktree = start_worktree(ev, tbl, kind),
         .group = field_str(ev, tbl, "group"),
         .target = target,

@@ -14,6 +14,7 @@ pub const tokens = @import("tokens/root.zig");
 pub const controls = @import("controls/root.zig");
 pub const overlays = @import("overlays/root.zig");
 pub const containers = @import("containers/root.zig");
+pub const route = @import("route/route.zig");
 pub const shell = @import("shell/root.zig");
 pub const content = @import("content/root.zig");
 pub const layout = @import("layout/root.zig");
@@ -276,6 +277,9 @@ test {
     _ = @import("overlays/root.zig");
     _ = @import("containers/root.zig");
     _ = @import("shell/root.zig");
+    _ = @import("route/route_test.zig");
+    _ = @import("route/router_test.zig");
+    _ = @import("route/notes_test.zig");
     _ = @import("content/root.zig");
     _ = @import("layout/root.zig");
     _ = @import("gallery/root.zig");

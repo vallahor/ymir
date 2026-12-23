@@ -359,6 +359,24 @@ phases[3]{n,verb,state,cause,attempt,child}:
 ```
 
 A cut phase list adds `shown: S of T phases (use query{from="runs",where={id="ID"}} for full details)`.
+The last 4 `check` steps that failed or were skipped give one line each, after the `revision` line (or after the
+`summary` line when there is no revision) and before the phases (`workflow/return_format.zig:write_check_notes`).
+The reason is the first line of the check output, at most 240 bytes (`workflow/journal.zig:check_note`):
+
+```text
+check step 3 failed (exit 1): src/a.zig:1: error: expected ';'
+check step 3 skipped: no project check command configured
+```
+
+A failed check with no exit code omits ` (exit N)`.
+
+`workflow.status` of a workflow run adds one line after the head line and before the `event` lines
+(`runner/coordination.zig:status_lines_write`). The reason is the error of a failed step, or the line of the last
+ended `check` step when it failed or was skipped; with no reason the line ends after the state:
+
+```text
+workflow lane: step 4 start done · check step 3 skipped: no project check command configured
+```
 
 ### Other users of the helpers
 

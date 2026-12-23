@@ -112,9 +112,19 @@ pub const CoreContext = struct {
         return runtime.elements[runtime.element_depth - 1];
     }
 
+    /// What state without an id is kept for: the element scope, in the id scope that is open. Two
+    /// instances of one page can be in the same element scope, or in none.
+    pub fn state_owner(core: *const CoreContext) ymui.Id {
+        const ui = core.ui;
+        const around = core.current_element();
+        if (ui.id_scope_count == 0) return around;
+        const seed = ui.id_scopes[ui.id_scope_count - 1].seed;
+        return @fromBackingInt(std.hash.Wyhash.hash(@backingInt(seed), std.mem.asBytes(&around)));
+    }
+
     /// The value of type `T` kept for the current element scope.
     pub fn use_state(core: *CoreContext, comptime T: type, initial: T) Error!*T {
-        return core.state_at(T, core.current_element(), 0, initial);
+        return core.state_at(T, core.state_owner(), 0, initial);
     }
 
     /// The value of type `T` kept for element `id` and `tag`.

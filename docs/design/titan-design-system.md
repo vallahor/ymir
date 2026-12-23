@@ -1317,37 +1317,10 @@ ui/app/
   state/               App state, wire client adapters, intents (zero drawing / zero Titan imports)
 ```
 
-#### Retained Page Lifecycle & Typed Closed-Set Routing
+#### Routes and page state
 
-```zig
-pub const Presentation = enum(u8) { full, modal };
-
-pub const Route = union(enum) {
-    hub: HubPage.Params,
-    session: SessionPage.Params,
-    settings: SettingsPage.Params,
-
-    pub fn cache_key(route: Route) u64 { ... }
-};
-
-pub const RouteEntry = struct {
-    route: Route,
-    presentation: Presentation = .full,
-};
-
-/// Contract implemented by every page (`HubPage`, `SessionPage`, `SettingsPage`):
-/// - `init(gpa, params)` allocates retained page state once on navigation.
-/// - `load(self, app_state)` dispatches non-blocking wire RPCs (never blocks a frame; sets `.loading`).
-/// - `render(self, app_state, cx)` draws in immediate mode using `ui.*` + `titan.cached` + `titan.layout`.
-/// - `deinit(self, gpa)` releases retained buffers when evicted from `PageCache`.
-pub const NavStack = struct {
-    entries: [32]RouteEntry = undefined,
-    len: u8 = 0,
-    /// Bounded LRU cache of live page instances (e.g., last 8 visited sessions),
-    /// preserving scroll offsets, composer drafts, and open split panes across navigation.
-    cache: PageCache(8),
-};
-```
+The router is `titan.route` (`docs/titan/routes.md`): one typed tree of layouts, pages, panels and
+overlays, with one instance of state for each page. `ui/app/` does not use it yet.
 
 - **Persistent Layout (`layouts/main.zig`):** Stays alive across route transitions so the sidebar retains its scroll offset, keyboard cursor, expanded project groups, and active search query when switching between `hub`, `session`, and `settings`.
 - **Dual Presentation for Settings:** Navigating to `.{ .route = .{ .settings = .{ .section = .themes } }, .presentation = .modal }` mounts `SettingsPage` inside a Titan `Dialog` modal overlay; `.presentation = .full` mounts the exact same retained `SettingsPage` inside the main layout slot.

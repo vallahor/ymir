@@ -305,6 +305,8 @@ pub const BackendAgent = struct {
         .prompt = forward_prompt,
         .steer = forward_steer,
         .steer_pending = forward_steer_pending,
+        .submit = forward_submit,
+        .withdraw = forward_withdraw,
         .abort = forward_abort,
         .next = forward_next,
         .answer = forward_answer,
@@ -346,16 +348,36 @@ pub const BackendAgent = struct {
     fn forward_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
         const backend_agent = from(context);
         if (backend_agent.uses_native()) {
-            if (backend_agent.native_dirty) {
-                backend_agent.native_dirty = false;
-                if (backend_agent.on_native_resume_fn) |resume_fn| {
-                    resume_fn(backend_agent.on_native_resume_ctx);
-                }
-            }
+            backend_agent.resume_native();
         } else {
             backend_agent.native_dirty = true;
         }
         return backend_agent.current().prompt(input);
+    }
+
+    /// The own backend loads the history again when a turn of another backend came meanwhile.
+    fn resume_native(backend_agent: *BackendAgent) void {
+        if (!backend_agent.native_dirty) return;
+        backend_agent.native_dirty = false;
+        if (backend_agent.on_native_resume_fn) |resume_fn| {
+            resume_fn(backend_agent.on_native_resume_ctx);
+        }
+    }
+
+    /// Null (the backend has no `submit`): the runner calls `prompt` or `steer`.
+    fn forward_submit(
+        context: *anyopaque,
+        item: agent_module.UserItem,
+        delivery: agent_module.Delivery,
+        model_prefix: []const u8,
+    ) error{OutOfMemory}!?bool {
+        const backend_agent = from(context);
+        if (delivery == .prompt and backend_agent.uses_native()) backend_agent.resume_native();
+        return backend_agent.current().submit(item, delivery, model_prefix);
+    }
+
+    fn forward_withdraw(context: *anyopaque, id: []const u8) agent_module.Withdrawal {
+        return from(context).current().withdraw(id);
     }
 
     fn forward_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {

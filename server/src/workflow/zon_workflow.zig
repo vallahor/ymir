@@ -1404,6 +1404,20 @@ fn emit_stage_body(
     }
 }
 
+/// Whether a second visit of a stage with `role` continues the run of the first. A review and an
+/// evaluation start again: they judge the new work without their old answer.
+fn reworks_in_place(role: run_module.TaskKind) bool {
+    return switch (role) {
+        .code, .fix, .design, .docs => true,
+        .review, .investigate, .integrate, .eval, .summarize => false,
+    };
+}
+
+fn is_local_target(target: ?[]const u8) bool {
+    const name = target orelse return true;
+    return name.len == 0 or std.mem.eql(u8, name, "local");
+}
+
 fn emit_agent_stage(
     gpa: Allocator,
     out: *std.ArrayList(u8),
@@ -1437,6 +1451,19 @@ fn emit_agent_stage(
         stage.skills,
     );
     try out.appendSlice(gpa, " }\n");
+    if (reworks_in_place(role) and is_local_target(eff_target)) {
+        // A stage that runs again corrects its earlier work, in the same run when it can.
+        try out.appendSlice(gpa, "    local _prior = _runs[");
+        try append_lua_string(gpa, out, stage.id);
+        try out.appendSlice(
+            gpa,
+            "]\n    if _prior and _prior ~= \"\" then\n" ++
+                "      _call.rework = _prior\n" ++
+                "      if not _call.task:find(_feedback, 1, true) then\n" ++
+                "        _call.task = _call.task .. \"\\n\\nFeedback:\\n\" .. _feedback\n" ++
+                "      end\n    end\n",
+        );
+    }
 
     if (stage.of) |of_id| {
         try out.appendSlice(gpa, "    local _of_run = _runs[");
@@ -1568,7 +1595,10 @@ fn emit_check_stage(
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, "] = _txt\n");
     try out.appendSlice(gpa, "    _prev = _txt\n");
-    try out.appendSlice(gpa, "    local _stage_ok = (_c and _c.ok == true) or false\n");
+    try out.appendSlice(
+        gpa,
+        "    local _stage_ok = (_c and (_c.ok == true or _c.status == \"skipped\")) or false\n",
+    );
     try out.appendSlice(gpa, "    if not _stage_ok then _feedback = _txt end\n");
     try emit_transition(gpa, out, stage, "_c");
 }

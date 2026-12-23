@@ -39,10 +39,13 @@ pub const UserItem = struct {
     author: protocol.Author,
     mode: protocol.TurnMode,
     input: protocol.Input,
-    mention_original_bytes: i64 = 0,
 };
 
 pub const Delivery = enum { prompt, steer };
+
+/// The answer to a withdrawal. `withdrawn`: the agent has no copy and will not read one.
+/// `taken`: the agent read the steer or reads it now.
+pub const Withdrawal = enum { withdrawn, taken };
 
 pub const Output = union(enum) {
     /// The user input as taken into history. Valid until the next call.
@@ -835,13 +838,17 @@ pub const Agent = struct {
         /// A user steer is queued for the next model request.
         steer_pending: ?*const fn (context: *anyopaque) bool = null,
         /// Delivers a user item. Null: use prompt/steer and publish the raw item instead.
-        /// False: the steer stays queued. True: the agent emits the user item when taken.
+        /// False: the steer stays queued. True: the agent emits the user item when taken. The
+        /// item of a prompt is the first output of its turn.
         submit: ?*const fn (
             context: *anyopaque,
             item: UserItem,
             delivery: Delivery,
             model_prefix: []const u8,
         ) error{OutOfMemory}!?bool = null,
+        /// Removes the unread steer `id` that `submit` accepted; also after `abort` or the
+        /// turn's last output. An agent with `submit` for steers has it.
+        withdraw: ?*const fn (context: *anyopaque, id: []const u8) Withdrawal = null,
         /// Stops the running turn; false: no turn runs.
         abort: *const fn (context: *anyopaque) bool,
         /// The next output of the running turn; null: no turn runs.
@@ -910,6 +917,12 @@ pub const Agent = struct {
     ) error{OutOfMemory}!?bool {
         const function = agent.vtable.submit orelse return null;
         return function(agent.context, item, delivery, model_prefix);
+    }
+
+    pub fn withdraw(agent: Agent, id: []const u8) Withdrawal {
+        // An agent without it holds no unread copy.
+        const function = agent.vtable.withdraw orelse return .withdrawn;
+        return function(agent.context, id);
     }
 
     pub fn abort(agent: Agent) bool {

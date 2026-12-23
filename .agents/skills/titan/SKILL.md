@@ -62,6 +62,25 @@ a source file.
    `cx.theme.resolve_custom(...)`, record provenance with `cx.core.runtime.inspector.record(...)`,
    open parts with `cx.core.open_part(...)`, and pass `const` pointers to `titan.parts.make_slot`.
 
+### Add a screen to a route tree
+
+`titan.route` keeps one instance of state for each page (`docs/titan/routes.md`; example:
+`ui/ymui/titan/route/notes/`). `ui/app/` has no route tree yet: there, use the folders of section 1.
+
+1. Add one line to the tree, in the layout that contains the screen.
+2. Make the file: `const Cx = app.Cx(@This());` and `draw`. Run `zig build check`. The compiler
+   says what is missing and gives the line to write.
+3. `Params` is the identity. If two values must have two states, the value is a parameter.
+   If a change must keep the state (a filter, a tab), it is a field.
+4. State is a field with a default. `saved` names what returns after a restart. Hover and
+   animation stay in the control (`use_state`).
+5. Host data comes from `load`. Its other inputs are in `Depends`. State keeps ids, not indices
+   into `Data`, because `Data` can load again.
+   An event changes that data in `receive`; the router keeps it while a load runs.
+6. Open it with `cx.nav.go`, `cx.nav.open` or, in a layout, `cx.panel`. Never with a bool.
+   At `error.NoPlace` from `cx.panel`, the layout says why.
+7. What the page owns in a service, its `deinit` closes with `d.services` and `d.params`.
+
 ## 4. Levi styles
 
 - `levi.Style` is a value built by chained calls:

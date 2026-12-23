@@ -24,6 +24,8 @@ pub const JSON_DEPTH_MAX: u32 = 16;
 pub const RENDER_SOFT_CAP: usize = 256 * 1024;
 /// Maximum bytes of `run_id` embedded inside `query{}` pointers.
 pub const RUN_ID_DISPLAY_MAX: usize = 128;
+/// Maximum number of `check` notes rendered; the newest stay.
+pub const CHECK_NOTES_MAX: usize = 4;
 
 /// Closed terminal status set for formatted workflow completion payloads.
 pub const ReturnStatus = enum {
@@ -61,6 +63,7 @@ pub fn format_completion(gpa: Allocator, input: FormatInput) Allocator.Error![]u
 
     try write_summary_line(w, input);
     try write_revision_line(w, input.source_revision, input.enqueued_commit);
+    try write_check_notes(gpa, w, input.steps);
     try write_phases_section(gpa, w, input);
 
     if (input.err.len > 0) {
@@ -164,6 +167,22 @@ fn write_revision_line(
         if (src.len > 0) write_all(w, " ") catch return error.OutOfMemory;
         const short_com = com[0..utf8_floor_boundary(com, @min(com.len, SHORT_COMMIT_MAX))];
         model_text.raw(w, short_com) catch return error.OutOfMemory;
+    }
+}
+
+/// One line per `check` step that failed or was skipped, so the parent sees it without a query.
+fn write_check_notes(gpa: Allocator, w: *Writer, steps: []const journal.Step) Allocator.Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var notes: std.ArrayList([]const u8) = .empty;
+    for (steps) |step| {
+        if (step.verb != .check or step.state != .done) continue;
+        const note = try journal.check_note(arena_state.allocator(), step.n, step.result orelse "");
+        if (note.len > 0) try notes.append(arena_state.allocator(), note);
+    }
+    for (notes.items[notes.items.len -| CHECK_NOTES_MAX..]) |note| {
+        write_all(w, "\n") catch return error.OutOfMemory;
+        model_text.raw(w, note) catch return error.OutOfMemory;
     }
 }
 

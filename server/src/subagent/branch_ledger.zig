@@ -288,6 +288,18 @@ pub fn record_run_end(
     _ = try stmt.step();
 }
 
+/// Forgets the review verdict of a branch whose run works on it again: the verdict is about the
+/// old tip. The `review` rows stay.
+pub fn clear_verdict(db: Db, run_id: []const u8) Error!void {
+    if (run_id.len == 0 or !try table_exists(db)) return;
+    var stmt = try db.prepare(
+        "UPDATE branch SET verdict = NULL, verdict_run = '', verdict_text = '' WHERE run = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    _ = try stmt.step();
+}
+
 /// Marks an existing branch row as `merged` when git reports the branch is in base.
 /// Deletes any stored bundle file and clears `branch.bundle`.
 pub fn mark_merged(db: Db, io: Io, run_id: []const u8, now_ms: i64) Error!bool {

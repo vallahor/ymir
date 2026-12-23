@@ -196,6 +196,20 @@ fn failed_step_reason(
     return "";
 }
 
+/// Why the workflow is where it is: the failure of its last step, else what its last `check`
+/// step found when it did not pass.
+fn workflow_reason(
+    arena: std.mem.Allocator,
+    state: journal.State,
+    cause: journal.Cause,
+    result_text: []const u8,
+    check_n: i64,
+    check_result: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (state == .failed) return failed_step_reason(arena, cause, result_text);
+    return journal.check_note(arena, std.math.cast(u32, check_n) orelse 0, check_result);
+}
+
 fn workflow_step_table_exists(db: store.Db) db_module.Error!bool {
     var exists = try db.prepare(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workflow_step'",
@@ -212,10 +226,13 @@ pub fn load_workflow_steps(
 ) ReadError![]const WorkflowStep {
     if (!try workflow_step_table_exists(db)) return &.{};
     var statement = try db.prepare(
-        \\SELECT s.run, s.n, s.verb, s.state, s.cause, coalesce(s.result, '')
+        \\SELECT s.run, s.n, s.verb, s.state, s.cause, coalesce(s.result, ''),
+        \\ coalesce(c.n, 0), coalesce(c.result, '')
         \\ FROM workflow_step s
         \\ JOIN (SELECT run, max(n) AS max_n FROM workflow_step GROUP BY run) last
         \\   ON s.run = last.run AND s.n = last.max_n
+        \\ LEFT JOIN workflow_step c ON c.run = s.run AND c.n = (SELECT max(n)
+        \\   FROM workflow_step WHERE run = s.run AND verb = 'check' AND state = 'done')
         \\ LIMIT ?1
     );
     defer statement.finalize();
@@ -230,10 +247,14 @@ pub fn load_workflow_steps(
         const cause = journal.Cause.from_sql(statement.column_text(4)) catch .none;
         const step_n_raw = statement.column_int(1);
         const step_n: u32 = if (step_n_raw > 0) @intCast(step_n_raw) else 0;
-        const reason = if (state == .failed)
-            try failed_step_reason(arena, cause, statement.column_text(5))
-        else
-            "";
+        const reason = try workflow_reason(
+            arena,
+            state,
+            cause,
+            statement.column_text(5),
+            statement.column_int(6),
+            statement.column_text(7),
+        );
         try steps.append(arena, .{
             .run = try arena.dupe(u8, statement.column_text(0)),
             .step = step_n,
@@ -256,8 +277,12 @@ pub fn load_workflow_for_run(
         return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
     }
     var statement = try db.prepare(
-        \\SELECT n, verb, state, cause, coalesce(result, '')
-        \\ FROM workflow_step WHERE run = ?1 ORDER BY n DESC LIMIT 1
+        \\SELECT s.n, s.verb, s.state, s.cause, coalesce(s.result, ''),
+        \\ coalesce(c.n, 0), coalesce(c.result, '')
+        \\ FROM workflow_step s
+        \\ LEFT JOIN workflow_step c ON c.run = s.run AND c.n = (SELECT max(n)
+        \\   FROM workflow_step WHERE run = s.run AND verb = 'check' AND state = 'done')
+        \\ WHERE s.run = ?1 ORDER BY s.n DESC LIMIT 1
     );
     defer statement.finalize();
     try statement.bind_text(1, run.id);
@@ -273,10 +298,14 @@ pub fn load_workflow_for_run(
     const cause = journal.Cause.from_sql(statement.column_text(3)) catch .none;
     const step_n_raw = statement.column_int(0);
     const step_n: u32 = if (step_n_raw > 0) @intCast(step_n_raw) else 0;
-    const reason = if (state == .failed)
-        try failed_step_reason(arena, cause, statement.column_text(4))
-    else
-        "";
+    const reason = try workflow_reason(
+        arena,
+        state,
+        cause,
+        statement.column_text(4),
+        statement.column_int(5),
+        statement.column_text(6),
+    );
     return .{
         .name = run.workflow_name,
         .step = step_n,
