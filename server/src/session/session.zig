@@ -762,10 +762,11 @@ fn snapshot(
             try items.append(arena, data);
         }
     }
-    // The queue as the last queue.updated of the running turn left it.
+    // The queue as the last queue.updated since the last turn began left it. Also with no turn:
+    // a prompt waits while a command of the user runs.
     var queue: []const u8 = "";
     if (request.stopped()) return .read;
-    if (running) {
+    {
         var statement = try db.prepare("SELECT payload, length(CAST(payload AS BLOB)) FROM " ++
             "(SELECT json_extract(data, '$.data') AS payload " ++
             "FROM event WHERE type = 'queue.updated' AND seq <= ? AND json_valid(data) AND seq " ++

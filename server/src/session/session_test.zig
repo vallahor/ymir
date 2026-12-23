@@ -423,7 +423,7 @@ test "session: a cancelled read stops a full snapshot before its statements" {
     try testing.expectEqual(session.Failure.none, full.failure);
 }
 
-test "session: snapshot shape, cut, turn and queue only when running, read while a writer holds the file" {
+test "session: snapshot shape, cut, turn only when running, read while a writer holds the file" {
     var dir = try TestDir.init();
     defer dir.deinit();
     const path = try dir.db("s_1");
@@ -489,7 +489,8 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     });
     defer idle.deinit(testing.allocator);
     try testing.expect(std.mem.find(u8, idle.snapshot, "\"status\":\"idle\"") != null);
-    try testing.expect(std.mem.find(u8, idle.snapshot, "\"queue\"") == null);
+    // Prompts can wait with no turn: while a user command runs, or after the runner ended.
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"queue\":[{\"id\":\"q_1\"}]") != null);
     try testing.expect(std.mem.find(u8, idle.snapshot, "\"turn\"") == null);
     try testing.expect(std.mem.find(u8, idle.snapshot, "history_cursor") == null);
     try testing.expectEqual(
