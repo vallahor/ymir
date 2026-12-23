@@ -3136,7 +3136,7 @@ pub const App = struct {
             app.diff.pick = .all;
             app.diff.turn = 0;
         }
-        app.diff_pending = true;
+        app.ask_diff();
     }
 
     /// After a diff load: the kept choices of the view on screen go on its files. A subagent
@@ -3541,6 +3541,12 @@ pub const App = struct {
         if (app.intent == .none) app.intent = intent;
     }
 
+    /// A diff read that the user or an open asks for: failed reads before it do not count.
+    pub fn ask_diff(app: *App) void {
+        app.diff.failed_asks = 0;
+        app.diff_pending = true;
+    }
+
     pub fn take_diff(app: *App, files: []const diff_view.FileInput) void {
         const id = app.current() orelse return;
         const index = app.find_session(id);
@@ -3551,7 +3557,7 @@ pub const App = struct {
         const blen = @min(base_slice.len, base_copy.len);
         @memcpy(base_copy[0..blen], base_slice[0..blen]);
         app.diff.load_ordered(files, branch, base_copy[0..blen]) catch |err| {
-            app.composer.set_notice(.failure, "Cannot display changes: {t}", .{err});
+            app.diff.ask_failed(@errorName(err));
         };
         if (branch.len > 0 and !app.git.has_repo) {
             app.git.set_branch(branch, false, 0, 0, false);
@@ -4215,7 +4221,7 @@ pub const App = struct {
     /// Shows the right pane, overriding narrow-window hiding as well.
     pub fn panel_show(app: *App) void {
         _ = app.panels.panel_show();
-        if (app.current() != null) app.diff_pending = true;
+        if (app.current() != null) app.ask_diff();
     }
 
     /// Expands the right pane (showing it first when hidden or narrow) or restores the layout.
@@ -4231,7 +4237,10 @@ pub const App = struct {
         }
         app.panel_maxed = false;
         app.panels.toggle(side);
-        if (side == .right and app.current() != null) app.diff_pending = app.panels.shown(.right);
+        if (side == .right and app.current() != null) {
+            app.diff_pending = false;
+            if (app.panels.shown(.right)) app.ask_diff();
+        }
         if (side == .left) app.focus = if (app.panels.shown(.left)) .sidebar else .composer;
     }
 
@@ -5711,7 +5720,7 @@ pub const App = struct {
         if (pane_action != .none) ctx.refresh(@src());
         switch (pane_action) {
             .none => {},
-            .refresh => app.diff_pending = app.current() != null,
+            .refresh => if (app.current() != null) app.ask_diff(),
             .close => app.toggle_side(.right),
             .maximize => app.panel_maxed = true,
             .restore => app.panel_maxed = false,

@@ -426,6 +426,7 @@ pub const CommandKind = enum(u8) {
     @"agent-bg",
     @"agent-file",
     @"agent-fail",
+    @"diff-fail",
     @"agent-exit",
     @"agent-start",
     @"agent-expect",
@@ -544,6 +545,8 @@ pub const Command = union(enum) {
     /// The agent lines of a file, one event each: a range of `events`.
     agent_file: Range,
     agent_fail: struct { command: agent.CommandType, message: Span },
+    /// `diff-fail "message"`: the next read of the Git diff fails with the message.
+    diff_fail: Span,
     agent_exit: struct { session: Span, code: i32, stderr: Span },
     agent_start,
     /// `agent-oracle [SESSION [TITLE [DESCRIPTION]]]`: attach a scripted Oracle to a session.
@@ -1335,6 +1338,7 @@ fn decode(
             .command = try agent.command_type_of(argument(args, 0)),
             .message = try script.add_text(gpa, argument(args, 1)),
         } },
+        .@"diff-fail" => .{ .diff_fail = try script.add_text(gpa, argument(args, 0)) },
         .@"agent-exit" => .{ .agent_exit = .{
             .session = try script.add_text(gpa, session_word),
             .code = try number_or(i32, args, 0, 0),

@@ -709,6 +709,8 @@ const Runner = struct {
     paused_subagents: std.ArrayList([]const u8) = .empty,
     subagent_models: std.ArrayList(SubagentModelOverride) = .empty,
     project_patch: ?[]const u8 = null,
+    /// The error text of the next read of the Git diff (`diff-fail`).
+    diff_fail: ?headless.Span = null,
     files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
     usage_host: ?UsageHost = null,
@@ -1435,6 +1437,10 @@ const Runner = struct {
     fn load_scripted_diff(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
         if (app.diff.pick.recorded()) return runner.load_scripted_recorded_diff(arena);
+        if (runner.diff_fail) |message| {
+            runner.diff_fail = null;
+            return app.diff.ask_failed(runner.text(message));
+        }
         if (app.active_subagent_tab()) |tab| {
             const subagent_id = app.subagent_tab_id(tab);
             if (runner.host_state) |*parsed| {
@@ -4314,6 +4320,7 @@ const Runner = struct {
                 try runner.settle();
             },
             .agent_fail => |item| runner.fails.set(item.command, item.message),
+            .diff_fail => |message| runner.diff_fail = message,
             .agent_exit => |item| {
                 const open = try runner.agent_session("agent-exit", item.session);
                 try runner.start_session(open);

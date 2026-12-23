@@ -104,6 +104,14 @@ pub const ReportAction = union(enum) {
         };
     }
 
+    fn is_load_diff(action: ReportAction) bool {
+        return switch (action) {
+            .intent => |tag| tag == .load_diff,
+            .load_diff => true,
+            else => false,
+        };
+    }
+
     pub fn user_label(action: ReportAction) []const u8 {
         return switch (action) {
             .intent => |tag| intent_label(tag),
@@ -971,9 +979,19 @@ fn report_from(
         ),
     }
 
+    // The Diff page shows the failure of its read, over the files of the last good one.
+    if (action.is_load_diff()) {
+        const refusal = remote.message();
+        app.diff.ask_failed(if (err != error.Remote)
+            release_error_text(err)
+        else if (refusal.len > 0) refusal else "request refused");
+        return;
+    }
+
     const policy = app.composer.notice_policy;
     if (class == .background and policy == .release) return;
-    if (class == .background and err == error.Timeout and host_silent_shown(app)) return;
+    // The user did not ask for this read, and the next one can get its answer.
+    if (class == .background and err == error.Timeout) return;
 
     const subagent_prefix: []const u8 = if (origin == .subagent) "Subagent: " else "";
     switch (policy) {
@@ -1410,7 +1428,7 @@ fn show_opened(
     if (details == .connected) {
         if (!snapshot_hydrated) try read_session(app, client, arena, id);
         _ = try load_model_catalog(app, client, arena, id);
-        app.diff_pending = true;
+        app.ask_diff();
         app.offer_grammars();
     }
     if (before.len > 0 and !std.mem.eql(u8, before, id)) {
@@ -2011,7 +2029,7 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
         try begin_subagents_list_async(app, client, app.btw.parent_of(id), id);
     }
     app.offer_grammars();
-    app.diff_pending = true;
+    app.ask_diff();
     if (app.open_palette_due and intent != .palette_load and client.catalog_id == null) {
         try begin_palette_load_async(app, client, false);
         app.open_palette_due = false;
@@ -2267,6 +2285,8 @@ fn perform_intent(
     }
 }
 
+const FAILED_DIFFS_MAX = @import("../pages/diff/diff_view.zig").FAILED_ASKS_MAX;
+
 /// Send the Git request via `async_slots`; only the host pump takes its result. Recorded sources
 /// stay local.
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -2282,6 +2302,7 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     app.diff.request = null;
     client.cancel_diff();
     if (app.diff.pick.recorded()) return load_recorded(app, arena);
+    if (app.diff.failed_asks >= FAILED_DIFFS_MAX) return;
     _ = try begin_vcs_diff_async(app, client, arena, session);
 }
 
@@ -2326,7 +2347,6 @@ fn diff_failure(app: *App, client: *Client, arena: Allocator, err: Error) Error!
             app.diff.pick = .all;
             return load_recorded(app, arena);
         }
-        app.diff.set_error(client.last_error.message());
     }
     return err;
 }
@@ -2347,15 +2367,13 @@ fn finish_vcs_diff_slot(
         return false;
     }
     app.diff.request = null;
-    if (pending.refresh_again) {
-        client.cancel_async_id(view.id);
-        app.diff_pending = true;
-        return true;
-    }
+    // A failure counts also when a newer read replaces this one.
+    if (pending.refresh_again) app.diff_pending = true;
     const result = client.take_async(arena, view.id, .@"vcs/diff") catch |err| {
         try diff_failure(app, client, arena, err);
         return true;
     };
+    if (pending.refresh_again) return true;
     try install_diff(app, arena, result);
     return true;
 }
@@ -2380,15 +2398,12 @@ fn finish_diff(app: *App, client: *Client, arena: Allocator) Error!bool {
     }
     if (client.diff_wait_ms() != 0) return false;
     app.diff.request = null;
-    if (pending.refresh_again) {
-        client.cancel_diff();
-        app.diff_pending = true;
-        return true;
-    }
+    if (pending.refresh_again) app.diff_pending = true;
     const result = client.take_diff(arena) catch |err| {
         try diff_failure(app, client, arena, err);
         return true;
     };
+    if (pending.refresh_again) return true;
     try install_diff(app, arena, result.?);
     return true;
 }
