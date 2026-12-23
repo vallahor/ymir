@@ -1516,6 +1516,7 @@ const script_snapshot_json =
     "[178,4,5],[183,6,8]]}]}},\n" ++
     \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
     \\   "args":{"path":"a.zig","old":"x","new":"y\nz"},
+    \\   "result":{"path":"a.zig","patch":"@@ -1,1 +1,2 @@\n-x\n+y\n+z\n"},
     \\   "parent":"i_1","x-ymir/call_id":"c_1/1"}}
     \\ ]}
 ;
@@ -1539,8 +1540,8 @@ fn script_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     app.view.toggle_group(0);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") != null);
-    // A closed script row shows its first line; open, the whole script.
-    try testing.expect(std.mem.find(u8, t.recorded(), "\"+9 lines\"") != null);
+    // A closed script says what its calls did; open, it has the whole script.
+    try testing.expect(std.mem.find(u8, t.recorded(), "code=keyword") == null);
     app.view.set_open(0, true);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "code=keyword") != null);

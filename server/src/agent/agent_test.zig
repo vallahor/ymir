@@ -10649,6 +10649,33 @@ test "pending steer: a kill between the history save and the user item sends it 
     try expect_sent_once(&rig, copy, "steer text");
 }
 
+test "pending steer: the open after a kill ends the open call, then shows the steer that was read" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("steer", "steer text");
+    rig.release.set(testing.io);
+    try rig.wait_read("steer text");
+    const copy = try rig.killed_copy();
+    defer testing.allocator.free(copy);
+    var reopened: SteerRig = undefined;
+    try reopened.open(&.{}, copy);
+    defer reopened.close();
+    const lines = reopened.out.written();
+    const ended = "\"stop_reason\":\"host_ended\"";
+    const ended_at = std.mem.find(u8, lines, ended) orelse return error.CallNotEnded;
+    try testing.expectEqual(ended_at, std.mem.findLast(u8, lines, ended).?);
+    const steer_at = std.mem.find(u8, lines, "\"kind\":\"user_message\"") orelse
+        return error.SteerNotShown;
+    try testing.expect(ended_at < steer_at);
+    try testing.expectEqual(1, try reopened.shown("steer text"));
+    try testing.expectEqual(0, reopened.runner.queue.len());
+}
+
 test "queued prompt: a kill between the history save and the user item sends it once" {
     var rig: SteerRig = undefined;
     try rig.open(&.{
@@ -10976,6 +11003,10 @@ test "pending steer: a cancel finds each queue row that the snapshot of a killed
     var reopened: SteerRig = undefined;
     try reopened.open(&.{}, copy);
     defer reopened.close();
+    // The open ends the `ls` call of the killed host; the check is of the replies to the cancels.
+    const ended = "\"stop_reason\":\"host_ended\"";
+    try testing.expect(std.mem.find(u8, reopened.out.written(), ended) != null);
+    reopened.out.clearRetainingCapacity();
     for (view.queue) |entry| try reopened.cancel(entry.id);
     try testing.expect(std.mem.find(u8, reopened.out.written(), "\"error\"") == null);
     try testing.expectEqual(0, reopened.runner.queue.len());

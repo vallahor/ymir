@@ -536,55 +536,58 @@ test "dock split: dropping on a pane outer edge splits it and dropping on its st
 // the reference repo shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind draws, drags to another strip, splits, floats and closes" {
     const kinds = [_]dock.Item{ .files, .file, .plan, .subagent, .settings };
-    inline for (kinds) |kind| {
-        const tag = "dock_tab_" ++ @tagName(kind);
-        var f: Fixture = undefined;
-        try f.init();
-        defer f.deinit();
-        f.app.dock_open(kind, f.app.dock.find(.views).leaf);
-        _ = try f.t.settle(f.ctx, &f.app);
-        try std.testing.expect(f.ctx.find_tag(tag) != null);
-        // Drag to chat tab strip.
-        const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
-        try drag(
-            &f.t,
-            f.ctx,
-            &f.app,
-            (try box(f.ctx, tag)).center(),
-            .{ .x = chat_rect.x + chat_rect.width - 24, .y = chat_rect.y + 12 },
-        );
-        try std.testing.expectEqual(f.app.dock.find(.chat).leaf, f.app.dock.find(kind).leaf);
-        // Drag to bottom edge to split.
-        const chat_after = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
-        try drag(
-            &f.t,
-            f.ctx,
-            &f.app,
-            (try box(f.ctx, tag)).center(),
-            .{ .x = chat_after.x + chat_after.width / 2, .y = chat_after.y + chat_after.height - 12 },
-        );
-        const joint = try parent_split(&f.app, kind);
-        try std.testing.expectEqual(.vertical, joint.axis);
-        // Drag outside main window to float.
-        try drag(&f.t, f.ctx, &f.app, (try box(f.ctx, tag)).center(), .{ .x = -80, .y = 300 });
-        const slot = f.app.dock.float_of(f.app.dock.find(kind).leaf) orelse return error.NotFloating;
-        const ctx = try ui.Context.create(gpa, .{});
-        defer ctx.destroy(gpa);
-        var t: Testing = .init(gpa, .pixels(.{ .width = 500, .height = 400 }, 1));
-        defer t.deinit();
-        var screen = f.app.float_screen(slot);
-        _ = try t.settle(ctx, &screen);
-        try std.testing.expect(ctx.find_tag(tag) != null);
-        // Close floating window -> docks back.
-        f.app.dock_float_close(slot);
-        try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
-        _ = try f.t.settle(f.ctx, &f.app);
-        try std.testing.expect(f.ctx.find_tag(tag) != null);
-        // Close panel -> removed from dock tree.
-        f.app.dock_close(kind);
-        try std.testing.expect(!f.app.dock.contains(kind));
-        try std.testing.expect(f.app.dock.valid());
-    }
+    // One call for each kind: an `App` is large, and the stack must hold only one at a time.
+    inline for (kinds) |kind| try expect_dock_panel(kind);
+}
+
+fn expect_dock_panel(comptime kind: dock.Item) !void {
+    const tag = "dock_tab_" ++ @tagName(kind);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.app.dock_open(kind, f.app.dock.find(.views).leaf);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag(tag) != null);
+    // Drag to chat tab strip.
+    const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    try drag(
+        &f.t,
+        f.ctx,
+        &f.app,
+        (try box(f.ctx, tag)).center(),
+        .{ .x = chat_rect.x + chat_rect.width - 24, .y = chat_rect.y + 12 },
+    );
+    try std.testing.expectEqual(f.app.dock.find(.chat).leaf, f.app.dock.find(kind).leaf);
+    // Drag to bottom edge to split.
+    const chat_after = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    try drag(
+        &f.t,
+        f.ctx,
+        &f.app,
+        (try box(f.ctx, tag)).center(),
+        .{ .x = chat_after.x + chat_after.width / 2, .y = chat_after.y + chat_after.height - 12 },
+    );
+    const joint = try parent_split(&f.app, kind);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    // Drag outside main window to float.
+    try drag(&f.t, f.ctx, &f.app, (try box(f.ctx, tag)).center(), .{ .x = -80, .y = 300 });
+    const slot = f.app.dock.float_of(f.app.dock.find(kind).leaf) orelse return error.NotFloating;
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 500, .height = 400 }, 1));
+    defer t.deinit();
+    var screen = f.app.float_screen(slot);
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expect(ctx.find_tag(tag) != null);
+    // Close floating window -> docks back.
+    f.app.dock_float_close(slot);
+    try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag(tag) != null);
+    // Close panel -> removed from dock tree.
+    f.app.dock_close(kind);
+    try std.testing.expect(!f.app.dock.contains(kind));
+    try std.testing.expect(f.app.dock.valid());
 }
 
 // no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
