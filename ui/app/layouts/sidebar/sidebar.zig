@@ -14,6 +14,7 @@ const ask_file = @import("../../pages/chat/ask/ask.zig");
 const markdown = titan.markdown;
 const subagents = @import("../../pages/chat/subagents/subagent_tabs.zig");
 const subagent_activity = @import("../../pages/chat/subagents/subagent_activity.zig");
+const Anchors = @import("Anchors.zig");
 const sidebar_card = @import("sidebar_card.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 
@@ -28,6 +29,7 @@ const sidebar_actions = @import("sidebar_actions.zig");
 const sidebar_plan = @import("sidebar_plan.zig");
 const ctx_menu_file = @import("../overlays/ctx_menu.zig");
 const CleanupDialog = @import("../overlays/CleanupDialog.zig");
+const PinRead = @import("../../state/PinRead.zig");
 const state_file = @import("../../state/state.zig");
 pub const SidebarSort = state_file.SidebarSort;
 pub const SidebarFilter = state_file.SidebarFilter;
@@ -277,6 +279,40 @@ pub const Project = struct {
     toggled: bool = false,
     /// The rows it lists after "Show more"; 0: `PROJECT_ROWS`, and no "Show less".
     shown: u32 = 0,
+    paging: Paging = .{},
+};
+/// The older pages of one project's list: the cursor of the next one and its request.
+pub const Paging = struct {
+    /// `wanted` and `failed` have no request; the link sends one for `wanted`, and only a click
+    /// asks again after `failed`.
+    pub const Request = enum { idle, wanted, loading, failed };
+
+    bytes: [CURSOR_BYTES_MAX]u8 = undefined,
+    len: u16 = 0,
+    request: Request = .idle,
+    /// The newest page came; `cursor` null then means that every row is loaded.
+    listed: bool = false,
+    /// The rows of the pins that no page has.
+    pins: PinRead = .start,
+
+    pub fn cursor(paging: *const Paging) ?[]const u8 {
+        return if (paging.len == 0) null else paging.bytes[0..paging.len];
+    }
+
+    pub fn set_cursor(paging: *Paging, next: ?[]const u8) void {
+        const text = next orelse "";
+        assert(text.len <= CURSOR_BYTES_MAX);
+        @memcpy(paging.bytes[0..text.len], text);
+        paging.len = @intCast(text.len);
+    }
+
+    /// The time of the cursor (`<ms>:<id>`), at or before the oldest loaded page row.
+    pub fn cursor_seconds(paging: *const Paging) i64 {
+        const text = paging.cursor() orelse return std.math.minInt(i64);
+        const digits, _ = std.mem.cutScalar(u8, text, ':') orelse return std.math.maxInt(i64);
+        const ms = std.fmt.parseInt(i64, digits, 10) catch return std.math.maxInt(i64);
+        return @divFloor(ms, 1000);
+    }
 };
 
 /// A session's status as its row shows it: the color of its role icon
@@ -345,6 +381,9 @@ pub const More = struct {
     /// The sessions left out.
     count: u32,
     next_page: bool,
+    request: Paging.Request = .idle,
+    /// The line of the Pinned section: some pins did not load.
+    pins: bool = false,
 };
 
 pub const Child = struct {
@@ -572,9 +611,6 @@ pub const Side = struct {
     first: u32 = 0,
     first_px: f32 = 0,
     wheel_remainder: f32 = 0,
-    next_bytes: [CURSOR_BYTES_MAX]u8 = undefined,
-    next_len: u16 = 0,
-    next_group: u8 = 0,
     background: subagents.Background,
     /// Stable session-ID subagent collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
     collapsed_ids: [COLLAPSED_MAX]subagents.RunId = undefined,
@@ -584,7 +620,9 @@ pub const Side = struct {
     subagent_page_count: u32 = 0,
     pending: ?subagents.RunId = null,
     wheeled: bool = false,
-    revealed: u32 = 0,
+    /// The session that the last frame selected: an update can move its index.
+    revealed: Anchors.Key = .none,
+    anchors: Anchors = .{},
     forest_cache: SubagentForestCache = .{},
     hover_card: HoverCard = .{},
     /// Hover/click popover for multi-issue/PR/subagent association chips.
@@ -627,18 +665,6 @@ pub const Side = struct {
         side.items = side.items_list.items;
         side.item_count = 0;
     }
-    pub fn next_cursor(side: *const Side) ?[]const u8 {
-        if (side.next_len == 0) return null;
-        return side.next_bytes[0..side.next_len];
-    }
-
-    pub fn set_next_cursor(side: *Side, next: ?[]const u8) void {
-        const cursor = next orelse "";
-        assert(cursor.len <= CURSOR_BYTES_MAX);
-        @memcpy(side.next_bytes[0..cursor.len], cursor);
-        side.next_len = @intCast(cursor.len);
-    }
-
     pub fn lines(side: *const Side) []const Item {
         return side.items[0..side.item_count];
     }
@@ -718,11 +744,10 @@ pub const RowFixture = struct {
 };
 
 pub const FixtureError = std.mem.Allocator.Error ||
-    error{ TooManyProjects, TooManyRows, UnknownSession, UnknownProject, BadTime };
+    error{ TooManyProjects, UnknownSession, UnknownProject, BadTime };
 
 /// Takes a fixture's projects and rows; the sessions are in the app already.
 pub fn load_fixture(app: *App, fixture: Fixture) FixtureError!void {
-    if (fixture.rows.len > app_file.SESSIONS_MAX) return error.TooManyRows;
     if (fixture.projects.len > PROJECTS_MAX) return error.TooManyProjects;
     const side = &app.side;
     if (fixture.now.len > 0) side.now_s = epoch_seconds(fixture.now) orelse return error.BadTime;
@@ -1734,8 +1759,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     var toggled_n: usize = 0;
     var shown_buf: [PROJECTS_MAX + 1]sidebar_plan.Shown = undefined;
     var shown_n: usize = 0;
-    var keep_buf: [app_file.SESSIONS_MAX][]const u8 = undefined;
-    var keep_n: usize = 0;
+    var keep: std.ArrayList([]const u8) = .empty;
 
     for (0..count) |index_usize| {
         const index: u32 = @intCast(index_usize);
@@ -1744,10 +1768,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         if (p < side.project_count) {
             try project_indices[p].append(arena, index);
         }
-        if (kept(app, index, current) and keep_n < keep_buf.len) {
-            keep_buf[keep_n] = app.session_id(index);
-            keep_n += 1;
-        }
+        if (kept(app, index, current)) try keep.append(arena, app.session_id(index));
     }
 
     if (!side.path_index_valid) rebuild_path_index(app);
@@ -1836,7 +1857,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         .{
             .current = current_id,
             .launch_dir = proj_keys[0],
-            .keep = keep_buf[0..keep_n],
+            .keep = keep.items,
             .toggled = toggled_buf[0..toggled_n],
             .shown = shown_buf[0..shown_n],
             .loose = loose_flags[0..side.project_count],
@@ -1846,14 +1867,24 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         },
     );
     var jump_n: u32 = 0;
-    if (planned.pins.len > 0) {
+    const pins_failed = for (side.projects[0..side.project_count]) |*project| {
+        if (project.paging.pins.state == .failed) break true;
+    } else false;
+    const pinned = planned.pins.len > 0 or pins_failed;
+    if (pinned) {
         try side.add(app.gpa, .{ .line = .pinned_head });
         for (planned.pins) |ref| {
             const s_idx = project_indices[ref.project].items[ref.session];
             try add_session(app, arena, s_idx, true, false, &jump_n);
         }
+        if (pins_failed) try side.add(app.gpa, .{ .line = .{ .more = .{
+            .project = 0,
+            .count = 0,
+            .next_page = false,
+            .pins = true,
+        } } });
     }
-    var card = planned.pins.len > 0;
+    var card = pinned;
 
     for (planned.projects) |prow| {
         const project: u8 = @intCast(prow.project);
@@ -1894,12 +1925,16 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
             const s_idx = idxs[slot];
             try add_session(app, arena, s_idx, false, card, &jump_n);
         }
-        const next = project == side.next_group and !prow.folded and !side.active_only and
-            side.filter == .all and side.next_cursor() != null and
-            app.session_count() < app_file.SESSIONS_MAX;
+        const next = !prow.folded and !side.active_only and side.filter == .all and
+            st.paging.cursor() != null;
         if (prow.more > 0 or next or (!prow.folded and st.shown > 0)) {
             try side.add(app.gpa, .{
-                .line = .{ .more = .{ .project = project, .count = prow.more, .next_page = next } },
+                .line = .{ .more = .{
+                    .project = project,
+                    .count = prow.more,
+                    .next_page = next,
+                    .request = st.paging.request,
+                } },
                 .card = card,
             });
         }
@@ -3233,6 +3268,50 @@ const RowClip = extern struct {
     const CLIP_NONE = std.math.floatMax(f32);
 };
 
+/// The identity of a line; `none` for a line that names no session and no group.
+fn anchor_key(app: *const App, item: Item) Anchors.Key {
+    return switch (item.line) {
+        .session => |session| .of(.session, app.session_id(session.index)),
+        .project => |head| .of(.project, app.side.projects[head.project].cwd.get()),
+        .loose => .of(.loose, ""),
+        else => .none,
+    };
+}
+
+/// Lines came, went or moved since the last frame: scroll so that the lines in view stay where
+/// they were. The top of the list stays the top, and a place that the app set since is kept.
+fn keep_place(app: *App, sizes: Sizes, pixels: bool) void {
+    const side = &app.side;
+    const anchors = &side.anchors;
+    const items = side.lines();
+    if (anchors.count == 0 or (anchors.first == 0 and anchors.first_px == 0)) return;
+    if (side.first != anchors.first or side.first_px != anchors.first_px) return;
+    for (anchors.keys[0..anchors.count], anchors.rows[0..anchors.count]) |key, row| {
+        if (row >= items.len or anchor_key(app, items[row]) != key) break;
+    } else return;
+    var found: [Anchors.COUNT_MAX]?Anchors.Found = @splat(null);
+    var last: Anchors.Key = .none;
+    var last_slot: ?usize = null;
+    for (items, 0..) |item, row| {
+        const key = anchor_key(app, item);
+        if (key == .none) continue;
+        if (last_slot) |slot| found[slot].?.after = key;
+        last_slot = anchors.slot_of(key);
+        if (last_slot) |slot| found[slot] = .{ .row = @intCast(row), .before = last };
+        last = key;
+    }
+    const slot = anchors.kept(&found) orelse return;
+    var row = found[slot].?.row;
+    var above = anchors.tops[slot];
+    while (above > 0 and row > 0) {
+        row -= 1;
+        above -= line_height(sizes, items[row]);
+    }
+    if (!pixels and above < 0) row += 1;
+    side.first = row;
+    side.first_px = if (pixels) @max(0, -above) else 0;
+}
+
 /// The first line in view and its pixels above the list: the wheel over the list moves it (by
 /// pixels in a window, by lines in a terminal), and the cursor's row stays in view until the
 /// wheel moves the list.
@@ -3246,8 +3325,13 @@ fn scroll_first(
     const side = &app.side;
     const items = side.lines();
     const pixels = ctx.metrics.unit == .pixel;
-    if (side.revealed != app.selected) side.wheeled = false;
-    side.revealed = app.selected;
+    const selected: Anchors.Key = if (app.selected < app.sessions.items.len)
+        .of(.session, app.session_id(app.selected))
+    else
+        .none;
+    if (side.revealed != .none and side.revealed != selected) side.wheeled = false;
+    side.revealed = selected;
+    keep_place(app, sizes, pixels);
     var lines: i64 = 0;
     var delta: f32 = 0;
     if (ctx.target_of(id)) |target| {
@@ -3336,9 +3420,22 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
     const list = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag("sessions")
         .flex_col().w(.grow).h(.{ .fixed = frame.height }).overflow_hidden()
         .child_offset(0, y - card_lead));
+    const anchors = &app.side.anchors;
+    anchors.* = .{ .first = first, .first_px = top.px };
     var card: ?elements.Tree = null;
     for (items[first..], first..) |item, at| {
         if (y >= frame.height) break;
+        const key = if (anchors.count < Anchors.COUNT_MAX) anchor_key(app, item) else .none;
+        if (key != .none) {
+            if (anchors.count == 0) {
+                var before = at;
+                while (before > 0 and anchors.before == .none) {
+                    before -= 1;
+                    anchors.before = anchor_key(app, items[before]);
+                }
+            }
+            anchors.add(key, @intCast(at), y);
+        }
         const height = line_height(sizes, item);
         const clip: RowClip = .of(y, height, frame.height);
         y += height;
@@ -3498,11 +3595,19 @@ const PlainLine = struct {
                 const more = cx.listener(pick_more);
                 var links = row.h(.{ .fixed = s.more }).gap(.xs)
                     .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0));
+                if (line.more.pins) {
+                    const text = elements.text("Could not load all pinned sessions. Try again");
+                    return links.child(kit.TextLink.new(text).tag("retry_pins").on_click(more));
+                }
                 if (line.more.count > 0) {
                     const text = elements.fmt_text("Show {d} more", .{line.more.count});
                     links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
                 } else if (line.more.next_page) {
-                    const text = elements.text("Show more");
+                    const text = elements.text(switch (line.more.request) {
+                        .idle => "Show more",
+                        .wanted, .loading => "Loading older sessions…",
+                        .failed => "Could not load older sessions. Try again",
+                    });
                     links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
                 }
                 if (!line.less) return links;
@@ -5627,17 +5732,36 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at:
     try elements.mount(ctx, PlainLine, &line, PlainLine.render);
     switch (line.picked) {
         .none, .need_you => {},
-        .more => if (more.count > 0) {
-            shown_ptr.* = (if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS) +| PROJECT_MORE;
+        // Each step doubles the rows, so that thousands are a few clicks away.
+        .more => if (more.pins) {
+            for (app.side.projects[0..app.side.project_count]) |*project| {
+                if (project.paging.pins.state == .failed) project.paging.pins = .start;
+            }
             ctx.refresh(@src());
-        } else if (app.intent == .none) {
-            app.intent = .more_sessions;
-        },
+        } else if (more.count > 0) {
+            const shown = if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS;
+            shown_ptr.* = shown +| @max(PROJECT_MORE, if (shown_ptr.* > 0) shown else 0);
+            ctx.refresh(@src());
+        } else want_page(app, ctx, more),
         .less => {
             shown_ptr.* = 0;
             ctx.refresh(@src());
         },
     }
+    // The end of an expanded list came into view: its next page loads without a click.
+    if (more.next_page and more.count == 0 and more.request == .idle and shown_ptr.* > 0)
+        want_page(app, ctx, more);
+}
+
+/// Asks for the next page of a group; `link.poll_sessions` sends it.
+fn want_page(app: *App, ctx: *Context, more: More) void {
+    assert(more.next_page);
+    const paging = &app.side.projects[more.project].paging;
+    switch (paging.request) {
+        .idle, .failed => paging.request = .wanted,
+        .wanted, .loading => return,
+    }
+    ctx.refresh(@src());
 }
 
 /// `text` when it fits in `width` in `role`, else its longest start with "…" that fits;
@@ -5746,6 +5870,7 @@ test "sidebar: an RFC 3339 time in UTC to seconds, another form to null" {
 
 test {
     _ = @import("sidebar_child_test.zig");
+    _ = Anchors;
 }
 
 // reference: src/gui/app_sidebar.odin:191 (age_short)

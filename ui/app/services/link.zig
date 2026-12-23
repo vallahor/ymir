@@ -126,10 +126,6 @@ pub const Project = union(enum) {
 /// The hex digits of a host's build id that its notice shows.
 const HOST_BUILD_SHOWN = 12;
 
-comptime {
-    std.debug.assert(SESSIONS_PAGE <= app_file.SESSIONS_MAX);
-}
-
 const Rosters = @FieldType(@FieldType(App, "side"), "background");
 /// The rosters one session page fetches: the rows its group shows first.
 const PAGE_ROSTERS_MAX = sidebar.PROJECT_ROWS;
@@ -216,9 +212,7 @@ pub fn install_sessions(app: *App, page: *const SessionPage) app_file.SessionsEr
 }
 
 fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.SessionsError!void {
-    try app.set_project_sessions(page.sessions, group);
-    app.side.set_next_cursor(page.next);
-    app.side.next_group = group;
+    try app.refresh_sessions(page.sessions, group, page.next);
     drop_group_rosters(app, page);
     var partial = page.partial;
     for (page.sessions[0..@min(page.sessions.len, PAGE_ROSTERS_MAX)], 0..) |summary, index| {
@@ -520,7 +514,7 @@ pub const GroupFetch = struct {
         gone,
         /// The host refused the folder as a project folder: it leaves the saved list.
         refused,
-        listed: []const wire.SessionSummary,
+        listed: wire.ProjectSessionsResult,
         /// Another failure: a notice, or the lost link; `remote` is the host's error reply.
         failed: struct { err: ymir_client.client.Error, remote: ymir_client.client.RemoteError },
     };
@@ -567,7 +561,7 @@ pub fn fetch_project_groups(
                 else => continue,
             }
         };
-        group.outcome = .{ .listed = listed.sessions };
+        group.outcome = .{ .listed = listed };
     }
     return fetched;
 }
@@ -575,7 +569,6 @@ pub fn fetch_project_groups(
 /// Each fetched project in its own sidebar group. A folder that is gone is left out; a folder
 /// the host refused as not a project folder (for example `/` or `$HOME` persisted from an
 /// earlier bare launch) is pruned silently; any other failure is a notice and the rest load.
-/// It comes before `install_sessions`, which sets the app's group cursor.
 pub fn install_project_groups(app: *App, fetched: []const GroupFetch) LinkError!void {
     const action: ReportAction = .{ .method = .@"project/sessions" };
     for (fetched) |group| switch (group.outcome) {
@@ -589,10 +582,10 @@ pub fn install_project_groups(app: *App, fetched: []const GroupFetch) LinkError!
             action,
             failed.err,
         ),
-        .listed => |sessions| {
+        .listed => |page| {
             const index = sidebar.add_project_group(app, group.root) catch |err|
                 return report_from(app, &.{}, .background, .project, action, err);
-            app.set_project_sessions(sessions, index) catch |err|
+            app.refresh_sessions(page.sessions, index, page.next) catch |err|
                 try report_from(app, &.{}, .background, .project, action, err);
         },
     };
@@ -689,7 +682,6 @@ fn active_origin(app: *const App) ReportOrigin {
 fn intent_report_class(intent: app_file.Intent) ReportClass {
     return switch (intent) {
         .none,
-        .more_sessions,
         .older_items,
         .subagent_read,
         .subagent_poll,
@@ -753,7 +745,6 @@ fn intent_report_origin(app: *const App, intent: app_file.Intent) ReportOrigin {
         .start_chat,
         .start_worktree,
         .open_worktree,
-        .more_sessions,
         .refresh_projects,
         => .project,
         .set_subagent_model => |pick| .{ .subagent = pick.subagent.get() },
@@ -771,7 +762,6 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .open => "Open session",
         .fork_session => "Fork session",
         .restart_session => "Restart session",
-        .more_sessions => "Load sessions",
         .older_items => "Load history",
         .subagent_read => "Load subagent",
         .subagent_poll => "Update subagent",
@@ -820,6 +810,7 @@ fn method_label(method: wire.Method) []const u8 {
     return switch (method) {
         .initialize => "Connect to host",
         .@"project/sessions" => "Load sessions",
+        .@"x-ymir/sessions/find" => "Find sessions",
         .@"session/create" => "Create session",
         .@"session/close" => "End session",
         .@"session/fork" => "Open side session",
@@ -1647,34 +1638,200 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting);
 }
 
-fn more_sessions(app: *App, client: *Client, project: Project) Error!void {
-    _ = try begin_more_sessions_async(app, client, project);
+/// The `x-ymir/sessions/find` requests of one kind at a time, one for each group: with many
+/// projects the host refuses the rest.
+pub const FINDS_MAX = 4;
+
+/// Sends the list requests that the sidebar and the session search wait for: the next page of
+/// a group, the pinned sessions that no page has, and the text of the search. A full request
+/// table leaves the rest for the next call. True: something on screen changed.
+pub fn poll_sessions(app: *App, client: *Client, project: Project, now_ms: u64) Error!bool {
+    var pins_out = finds_out(app, client, .pinned_sessions, "");
+    for (0..app.side.project_count) |index| {
+        const group: u8 = @intCast(index);
+        try poll_more(app, client, project, group);
+        if (try poll_pins(app, client, project, group, now_ms, pins_out < FINDS_MAX)) pins_out += 1;
+    }
+    return poll_search(app, client, project, now_ms);
 }
 
-/// Starts a non-blocking `project/sessions` page fetch for the sidebar's "More" button.
-/// Deduplicates in-flight requests for the same cursor.
-pub fn begin_more_sessions_async(app: *App, client: *Client, project: Project) Error!bool {
-    const before = app.side.next_cursor() orelse return false;
-    const room = app_file.SESSIONS_MAX - app.session_count();
-    if (room == 0 or !client.serves(.@"project/sessions")) return false;
-    if (client.has_async_tag(.more_sessions, before)) return false;
-    // The cursor belongs to the group that got the first page, maybe not the app's folder.
-    const group = app.side.next_group;
+/// The time until `poll_sessions` asks again for what the host refused; null: nothing waits.
+pub fn sessions_wait_ms(app: *const App, client: *const Client, now_ms: u64) ?u32 {
+    if (!client.serves(.@"x-ymir/sessions/find")) return null;
+    const search = &app.session_search;
+    var due_ms: ?u64 = if (search.state == .loading and search.due_ms > 0) search.due_ms else null;
+    for (app.side.projects[0..app.side.project_count]) |*project| {
+        const read = &project.paging.pins;
+        if (read.state == .waiting) due_ms = @min(due_ms orelse read.due_ms, read.due_ms);
+    }
+    return @intCast((due_ms orelse return null) -| now_ms);
+}
+
+/// The groups that have a request of `kind` with `tag` out.
+fn finds_out(
+    app: *const App,
+    client: *const Client,
+    kind: ymir_client.client.AsyncKind,
+    tag: []const u8,
+) u32 {
+    var count: u32 = 0;
+    for (0..app.side.project_count) |group| {
+        if (client.has_async_tag_u8(kind, tag, @intCast(group))) count += 1;
+    }
+    return count;
+}
+
+/// The project of a sidebar group; a group with no folder is the app's project.
+fn group_project(app: *const App, group: u8, project: Project) Project {
     const folder = app.side.projects[group].cwd.get();
-    const owner: Project = if (folder.len > 0) .{ .root = folder } else project;
-    const limit: u32 = @min(room, SESSIONS_PAGE);
-    const params: wire.ProjectSessionsParams = switch (owner) {
-        .id => |id| .{ .project = id, .limit = limit, .before = before },
-        .root => |root| .{ .root = root, .limit = limit, .before = before },
+    return if (folder.len > 0) .{ .root = folder } else project;
+}
+
+fn poll_more(app: *App, client: *Client, project: Project, group: u8) Error!void {
+    const paging = &app.side.projects[group].paging;
+    const before = paging.cursor() orelse {
+        paging.request = .idle;
+        return;
     };
-    _ = client.begin_async(.more_sessions, .@"project/sessions", params, .{
-        .tag = before,
+    const pending = client.has_async_tag_u8(.more_sessions, before, group);
+    switch (paging.request) {
+        .idle, .failed => return,
+        // The link was lost, or the newest page moved the cursor.
+        .loading => {
+            if (!pending) paging.request = .idle;
+            return;
+        },
+        .wanted => {},
+    }
+    if (!pending) {
+        const params: wire.ProjectSessionsParams = switch (group_project(app, group, project)) {
+            .id => |id| .{ .project = id, .limit = SESSIONS_PAGE, .before = before },
+            .root => |root| .{ .root = root, .limit = SESSIONS_PAGE, .before = before },
+        };
+        _ = client.begin_async(.more_sessions, .@"project/sessions", params, .{
+            .tag = before,
+            .aux_u8 = group,
+        }) catch |err| switch (err) {
+            error.Backlog => return,
+            else => return err,
+        };
+    }
+    paging.request = .loading;
+}
+
+/// The ids of one `x-ymir/sessions/find` call, the host's limit.
+const FIND_IDS_MAX = 200;
+
+/// Asks each group for the pinned sessions that are not loaded: the pin list does not name the
+/// project of a pin. The host leaves out an id that the project does not have.
+/// True: a request went out, which `room` allows.
+fn poll_pins(
+    app: *App,
+    client: *Client,
+    project: Project,
+    group: u8,
+    now_ms: u64,
+    room: bool,
+) Error!bool {
+    const paging = &app.side.projects[group].paging;
+    const read = &paging.pins;
+    const pins = app.ui_state.pinned_sessions.items;
+    if (!paging.listed or !client.serves(.@"x-ymir/sessions/find")) return false;
+    if (client.has_async_tag_u8(.pinned_sessions, "", group)) return false;
+    // The request that was out had no good reply, or was lost with its link.
+    read.refused(now_ms);
+    if (!read.is_due(now_ms) or !room) return false;
+    var ids: [FIND_IDS_MAX][]const u8 = undefined;
+    var count: usize = 0;
+    var at: usize = @min(read.at.?, pins.len);
+    while (at < pins.len and count < ids.len) : (at += 1) {
+        if (app.find_session(pins[at]) != null) continue;
+        ids[count] = pins[at];
+        count += 1;
+    }
+    const next: ?u32 = if (at < pins.len) @intCast(at) else null;
+    if (count == 0) {
+        read.at = next;
+        return false;
+    }
+    const wanted = ids[0..count];
+    const params: wire.SessionsFindParams = switch (group_project(app, group, project)) {
+        .id => |id| .{ .project = id, .ids = wanted, .limit = FIND_IDS_MAX },
+        .root => |root| .{ .root = root, .ids = wanted, .limit = FIND_IDS_MAX },
+    };
+    _ = client.begin_async(.pinned_sessions, .@"x-ymir/sessions/find", params, .{
         .aux_u8 = group,
     }) catch |err| switch (err) {
         error.Backlog => return false,
         else => return err,
     };
+    read.sent(next, @intCast(pins.len));
     return true;
+}
+
+fn poll_search(app: *App, client: *Client, project: Project, now_ms: u64) Error!bool {
+    const search = &app.session_search;
+    switch (search.state) {
+        .idle, .done, .failed, .unsupported => return false,
+        .waiting => {
+            if (now_ms < search.due_ms) return false;
+            client.cancel_async(.find_sessions);
+            if (!client.serves(.@"x-ymir/sessions/find")) {
+                search.state = .unsupported;
+                return true;
+            }
+            search.start();
+        },
+        .loading => {},
+    }
+    const text = search.query();
+    if (now_ms < search.due_ms) return false;
+    search.due_ms = 0;
+    var out = finds_out(app, client, .find_sessions, text);
+    while (out < FINDS_MAX) : (out += 1) {
+        const group = search.next(app.side.project_count) orelse break;
+        const params: wire.SessionsFindParams = switch (group_project(app, group, project)) {
+            .id => |id| .{ .project = id, .query = text, .limit = SESSIONS_PAGE },
+            .root => |root| .{ .root = root, .query = text, .limit = SESSIONS_PAGE },
+        };
+        _ = client.begin_async(.find_sessions, .@"x-ymir/sessions/find", params, .{
+            .tag = text,
+            .aux_u8 = group,
+        }) catch |err| switch (err) {
+            error.Backlog => return false,
+            else => return err,
+        };
+        search.sent(group);
+    }
+    return out == 0 and search.end_round(now_ms);
+}
+
+/// The rows of a finished `x-ymir/sessions/find`, for the pins or for the search, join their
+/// group. A reply to an older text of the search is dropped.
+fn take_found(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    view: ymir_client.client.AsyncSlotView,
+) Error!void {
+    const group = view.aux_u8;
+    const searched = view.kind == .find_sessions;
+    const search = &app.session_search;
+    const current = !searched or std.mem.eql(u8, view.tag, search.query());
+    const found = client.take_async(arena, view.id, .@"x-ymir/sessions/find") catch |err| {
+        // `poll_sessions` asks again; the picker or the Pinned section shows the end of that.
+        if (err == error.Remote or err == error.Timeout) return;
+        const action: ReportAction = .{ .method = .@"x-ymir/sessions/find" };
+        return report_with(app, client, .background, .project, action, err);
+    };
+    if (!current or group >= app.side.project_count) return;
+    if (searched)
+        search.answered(group)
+    else
+        app.side.projects[group].paging.pins.answered(@intCast(
+            app.ui_state.pinned_sessions.items.len,
+        ));
+    try app.append_sessions(found.sessions, group);
 }
 
 /// Starts a non-blocking `project/sessions` refresh for session title reconciliation.
@@ -1938,7 +2095,6 @@ fn perform_intent(
                 return err;
             };
         },
-        .more_sessions => try more_sessions(app, client, project),
         .older_items => |target| try older_items(app, client, target),
         .fork_session => |index| {
             const before_item = try arena.dupe(u8, app.take_fork_before_item());
@@ -2422,9 +2578,11 @@ fn list_sessions(app: *App, client: *Client, arena: Allocator, project: Project)
             err,
         );
     const group = sidebar.current_project(app);
-    try app.set_project_sessions(listed.sessions, group);
-    app.side.set_next_cursor(listed.next);
-    app.side.next_group = group;
+    try app.refresh_sessions(listed.sessions, group, listed.next);
+    // A lost link can have dropped a request for pins; a failed read gets a new chance.
+    for (app.side.projects[0..app.side.project_count]) |*project_group| {
+        project_group.paging.pins = .start;
+    }
     drop_group_rosters(app, &.{ .sessions = &.{} });
 }
 
@@ -6752,11 +6910,19 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
             },
             .more_sessions => {
                 const group: u8 = view.aux_u8;
+                if (group >= app.side.project_count) {
+                    client.cancel_async_id(view.id);
+                    continue;
+                }
+                const paging = &app.side.projects[group].paging;
+                const cursor = paging.cursor() orelse "";
+                const current = std.mem.eql(u8, cursor, tag);
                 const page = client.take_async(
                     arena,
                     view.id,
                     .@"project/sessions",
                 ) catch |err| {
+                    if (current) paging.request = .failed;
                     try report_with(
                         app,
                         client,
@@ -6772,6 +6938,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                     if (next.len == 0 or next.len > sidebar.CURSOR_BYTES_MAX or
                         std.mem.eql(u8, next, tag))
                     {
+                        if (current) paging.request = .failed;
                         try report_with(
                             app,
                             client,
@@ -6784,13 +6951,22 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                         continue;
                     }
                 }
-                if (group >= app.side.project_count or app.side.next_group != group) continue;
-                const cur_cursor = app.side.next_cursor() orelse continue;
-                if (!std.mem.eql(u8, cur_cursor, tag)) continue;
-                try app.append_sessions(page.sessions, group);
-                app.side.set_next_cursor(page.next);
+                if (!current) continue;
+                app.append_sessions(page.sessions, group) catch |err| {
+                    paging.request = .failed;
+                    return err;
+                };
+                paging.set_cursor(page.next);
+                paging.request = .idle;
                 const shown = &app.side.projects[group].shown;
-                shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
+                shown.* = @max(shown.*, sidebar.PROJECT_ROWS) +| @max(
+                    sidebar.PROJECT_MORE,
+                    @as(u32, @intCast(page.sessions.len)),
+                );
+                changed = true;
+            },
+            .pinned_sessions, .find_sessions => {
+                try take_found(app, client, arena, view);
                 changed = true;
             },
             .vcs_diff => {

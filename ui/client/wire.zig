@@ -101,6 +101,7 @@ pub const ErrorKind = enum {
 pub const Method = enum {
     initialize,
     @"project/sessions",
+    @"x-ymir/sessions/find",
     @"session/create",
     @"session/close",
     @"session/fork",
@@ -369,6 +370,16 @@ pub const ProjectSessionsParams = struct {
     root: ?[]const u8 = null,
     limit: ?i64 = null,
     before: ?[]const u8 = null,
+};
+/// `ids` (at most 200) gives those sessions, `query` the ones whose title or id has the text.
+pub const SessionsFindParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+    ids: []const []const u8 = &.{},
+    limit: ?i64 = null,
+    before: ?[]const u8 = null,
+    pub const omit_empty = .{"ids"};
 };
 
 pub const SessionSummary = struct {
@@ -1882,6 +1893,7 @@ pub fn Params(comptime method: Method) type {
     return switch (method) {
         .initialize => InitializeParams,
         .@"project/sessions" => ProjectSessionsParams,
+        .@"x-ymir/sessions/find" => SessionsFindParams,
         .@"session/create" => SessionCreateParams,
         .@"session/close" => SessionCloseParams,
         .@"session/fork" => ForkParams,
@@ -1965,7 +1977,7 @@ pub fn Params(comptime method: Method) type {
 pub fn Result(comptime method: Method) type {
     return switch (method) {
         .initialize => InitializeResult,
-        .@"project/sessions" => ProjectSessionsResult,
+        .@"project/sessions", .@"x-ymir/sessions/find" => ProjectSessionsResult,
         .@"session/create", .@"session/fork", .@"subagents/start" => SessionResult,
         .@"session/close" => SessionCloseResult,
         .@"session/update" => SessionUpdateResult,

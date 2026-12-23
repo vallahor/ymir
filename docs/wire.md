@@ -190,6 +190,7 @@ later `initialize` replies.
 | `vcs/diff` | view | runner | `session`, `path?`, `against?`, `worker?` | `{diff, files?, omitted?, truncated?, worktree?, base?, shared?, removed?}` |
 | `x-ymir/session/trash` | admin | host | `session`, `project` or `root`, `force` | `{trashed, trash_path, ended, held, held_outside, lock}` |
 | `x-ymir/session/untrash` | admin | host | `session`, `project` or `root` | `{restored}` |
+| `x-ymir/sessions/find` | view | host | `project` or `root`, `ids` or `query`, `limit`, `before` | `{sessions, next}` |
 | `x-ymir/sessions/open` | drive | host | `op` (`get` or `set`), `sessions` | `{sessions}` |
 | `x-ymir/host/summary` | view | host | `project` or `root` | `{active_workers, cleanup_workers, dirty_worktrees, caches, reclaimable_bytes}` |
 | `x-ymir/host/shutdown` | admin | host | `{close_clients?}` | `{ok}` (stops the host cleanly; when `close_clients` is true, sends `x-ymir/host/closing` to other connected clients first) |
@@ -308,6 +309,11 @@ Notes on the served methods:
 - `x-ymir/session/trash` closes the session's runner (honouring `force`) and moves the session's files into the
   project's trash folder (`{trashed, trash_path, ended, held, held_outside, lock}`); `x-ymir/session/untrash` moves
   them back (`{restored}`).
+- `x-ymir/sessions/find` gives the rows of `project/sessions` for at most 200 `ids`, or for a `query` that is in the
+  title or the id (ASCII case is ignored, at most 256 bytes), newest first in pages. Not both. A session with no
+  files gives no row and no error. A client uses it only when the host lists the method in `methods`.
+  A request with another `query` ends the older searches of the same client: each of them that still runs gets
+  `conflict`. `overloaded` means that all read slots are in use: the client asks again later.
 - `x-ymir/sessions/open` reads (`op: "get"`) or saves (`op: "set"`) the user's open session list in the state root
   (`sessions[].{session, project, root, active}`).
 - `x-ymir/host/summary` reports active workers, workers awaiting cleanup, dirty worktrees (`run_id`, `path`,
@@ -502,7 +508,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 The `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
 `x-ymir/grammars.installed`, `x-ymir/session/trash`,
-`x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/host/shutdown`, `x-ymir/subagents/cleanup` and
+`x-ymir/session/untrash`, `x-ymir/sessions/find`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/host/shutdown`, `x-ymir/subagents/cleanup` and
 `x-ymir/worktree/create`, `x-ymir/worktree/list`, `x-ymir/worktree/branches`,
 `x-ymir/worktree/remove`, `x-ymir/worktree/merge`, `x-ymir/git/panel` and
 `x-ymir/git/action` are not in the schema file. The schema includes `files/history`, `files/undo` and `session/export`.
