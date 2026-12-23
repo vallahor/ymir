@@ -16600,7 +16600,9 @@ fn lua_unified_edit(ev: *Eval, given_args: []const Value, _: FuncId) LuaFailure!
     if (has_mixed_edit_fields(ev, fields.u.t)) {
         return eval.throw_at_caller(ev, MIXED_EDIT_MODE_ERR);
     }
-    if (try nil_target_refusal(ev, fields.u.t)) |why| return eval.throw_at_caller(ev, why);
+    // `find_items_as_steps` makes a new table; the nil keys stand at the table of the script.
+    const written = lib.arg(given_args, 0).u.t;
+    if (try nil_target_refusal(ev, written)) |why| return eval.throw_at_caller(ev, why);
     var form: CallForm = .{};
     const enabled = runner.options.outcome.contains(.expect);
     const given = if (enabled) try entry_expect(ev, "edit", null, args, &form) else args;
@@ -17334,11 +17336,17 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
 const GREP_BODY_HUGE = "body=true reads no file over 8 MiB. Remove body.";
 
 /// `big.log 8.5 MiB` for the first huge file that `path` or `paths` names; null without one.
+/// The read rules come first: a path that they deny gives no size, and the gate refuses it later.
 fn named_huge_file(ev: *Eval, runner: *Runner, fields: TableId) LuaFailure!?[]const u8 {
     const io = runner.options.io orelse return null;
     const one = value.raw_get_str(&ev.o, fields, "path");
     const list = value.raw_get_str(&ev.o, fields, "paths");
     const list_len = if (list.kind == .table) value.raw_len(&ev.o, list.u.t) else 0;
+    var scratch_arena: std.heap.ArenaAllocator = .init(runner.gpa orelse runner.arena);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+    var read_filter: capability.ReadFilter = undefined;
+    const allows_read = try grep_read_gate(runner, scratch, &read_filter);
     for (0..@intCast(list_len + 1)) |index| {
         const given = if (index == 0)
             one
@@ -17347,6 +17355,7 @@ fn named_huge_file(ev: *Eval, runner: *Runner, fields: TableId) LuaFailure!?[]co
         if (given.kind != .string) continue;
         const path = value.as_str(&ev.o, given);
         const full = try std.fs.path.resolve(ev.arena, &.{ runner.options.root, path });
+        if (allows_read) |gate| if (!try gate.allows_fn(gate.context, scratch, full)) continue;
         const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
         if (stat.kind != .file or stat.size <= huge_file.NORMAL_BYTES_MAX) continue;
         const size = try huge_file.size_text(ev.arena, stat.size);

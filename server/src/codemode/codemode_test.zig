@@ -18395,6 +18395,47 @@ test "codemode huge file: edit writes the counted matches, or nothing" {
     try testing.expectEqual(before.permissions, after.permissions);
 }
 
+test "codemode huge file: a grep with body gives no size of a file that the read rules deny" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "blocked");
+    try write_huge_text(tmp.dir, "blocked/big.log", HUGE_LINES);
+    try write_huge_text(tmp.dir, "open.log", HUGE_LINES);
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null,                                                                  null, null,
+        "{\"mode\":\"auto\",\"rules\":[{\"deny\":\"file.read blocked/**\"}]}",
+    }, .{ .workspace = root, .project = root }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const open = "return grep{path=\"open.log\", pattern=\"needle\", body=true}";
+    const allowed = try run_session_cm(arena, tools, &stop, open);
+    try expect_has(allowed.text, "open.log 8.5 MiB");
+    // The path is built at run time, so no check of the source can refuse it before the call.
+    const closed = "local dir = (\"BLOCKED\"):lower()\n" ++
+        "return grep{path=dir .. \"/big.log\", pattern=\"needle\", body=true}";
+    const denied = try run_session_cm(arena, tools, &stop, closed);
+    errdefer std.debug.print("{s}\n", .{denied.text});
+    try testing.expect(denied.is_error);
+    try expect_has(denied.text, "deny file.read blocked/**");
+    try testing.expect(std.mem.find(u8, denied.text, "MiB") == null);
+}
 test "codemode edit: a target key with a nil value is refused, no key covers the glob" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -18413,6 +18454,12 @@ test "codemode edit: a target key with a nil value is refused, no key covers the
             } }).check(&tree);
         }
     }
+    // The item form becomes steps in a new table; the check still finds the nil key.
+    try (HugeCase{
+        .code = "local q\nreturn edit{qid=q, glob=\"*.txt\", edits={{find=\"alpha\", with=\"beta\"}}}",
+        .is_error = true,
+        .has = &.{ "qid= is nil", "No file was written" },
+    }).check(&tree);
     try (HugeCase{
         .code = "return grep{pattern=\"alpha\", icase=false}:count()",
         .has = &.{"3"},
