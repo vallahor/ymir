@@ -195,14 +195,14 @@ fn inline_state(
 
 pub const HousekeepReply = struct { text: []const u8, details_json: []const u8 = "" };
 
-/// Null means the host holds the call until the delete job ends.
+/// Null means the host holds the call until its delete or lookup job ends.
 pub const Housekeeper = struct {
     context: *anyopaque,
     begin: *const fn (*anyopaque, Allocator, db_module.Mail, housekeeping.Delete) Scheduler.Error!?Reply,
     /// The project whose run folders a purge removes with the rows; null: the folders stay.
     folders: ?lifetime.Folders = null,
     /// Host-level peer resolution and discovery (`peer_resolve`, `peer_projects`, `peer_sessions`).
-    peer: ?*const fn (*anyopaque, Allocator, db_module.Mail, Request) Scheduler.Error!Reply = null,
+    peer: ?*const fn (*anyopaque, Allocator, db_module.Mail, Request) Scheduler.Error!?Reply = null,
     /// Optional multi-host ownership filter: when set, only matching request rows are claimed.
     owner_filter: ?db_module.RequestOwnerFilter = null,
 };
@@ -306,7 +306,7 @@ fn dispatch(
             .ok = false,
             .@"error" = "peer discovery requires the host",
         };
-        return try handler(current.context, arena, mail, parsed);
+        return handler(current.context, arena, mail, parsed);
     }
     if (parsed.kind != .housekeep) return try handle(scheduler, arena, mail.sender, parsed);
     const current = housekeeper orelse return .{

@@ -52,6 +52,7 @@ pub const pool_settings = @import("pool_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
 pub const vcs_ops = @import("vcs_ops.zig");
 pub const wal_fold = @import("wal_fold.zig");
+pub const peer = @import("peer.zig");
 pub const gui_ops = @import("gui_ops.zig");
 const keep_awake = @import("keep_awake.zig");
 const Bell = @import("../subagent/bell.zig");
@@ -144,6 +145,8 @@ pub const Kind = enum(u5) {
     vcs_op,
     /// The WAL fold of an ended runner's database.
     wal_fold,
+    /// A peer lookup of a running agent (`peer.zig`).
+    peer_lookup,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -369,6 +372,7 @@ pub const Host = struct {
     plugin_job: ?plugin_settings.Job = null,
     vcs_ops: [vcs_ops.OPS_JOBS]vcs_ops.Job = @splat(.{}),
     wal_folds: [wal_fold.JOBS]wal_fold.Job = @splat(.{}),
+    peer_jobs: [peer.JOBS]peer.Job = @splat(.{}),
     /// The subagents of each project, by project index; `PROJECTS_MAX` slots that never move.
     subagents: []subagents.Project = &.{},
     /// The last Settings > Subagents limits a client sent; a project that opens later gets them.
@@ -1412,7 +1416,11 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         };
     }
     if (index == .@"session/create") return create_session(h, ref, id, params, known);
-    if (index == .@"project/sessions") return session_index.serve(h, ref, id, params, known);
+    if (index == .@"project/sessions" or index == .@"x-ymir/sessions/find") {
+        const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+        const find = index == .@"x-ymir/sessions/find";
+        return session_index.serve(h, ref, id, params, raw, known, if (find) .find else .list);
+    }
     if (index == .@"plan/read") return plans.serve(h, ref, id, params, known);
     if (index) |host_index| switch (host_index) {
         .@"x-ymir/session/trash",

@@ -134,6 +134,60 @@ pub const FileEntry = struct {
     hunks: []const Hunk = &.{},
 };
 
+const LineKind = enum(u8) {
+    status_header,
+    status_file,
+    status_tail,
+    staged_header,
+    staged_file,
+    changes_header,
+    working_file,
+};
+
+/// A line of the Status or the Files tab. A file line has its index in `Panel.files`.
+const Line = union(LineKind) {
+    status_header,
+    status_file: u32,
+    status_tail,
+    staged_header,
+    staged_file: u32,
+    changes_header,
+    working_file: u32,
+
+    /// The id stays with the file when the list scrolls.
+    fn id(line: Line, tab: titan.Id) titan.Id {
+        const kinds = @typeInfo(LineKind).@"enum".field_names.len;
+        const kind: usize = @backingInt(std.meta.activeTag(line));
+        const index: usize = switch (line) {
+            .status_file, .staged_file, .working_file => |idx| idx,
+            .status_header, .status_tail, .staged_header, .changes_header => 0,
+        };
+        return titan.id.make(tab, @src(), .{ .number = index * kinds + kind });
+    }
+};
+
+/// The heights of the lines of a tab, for one frame. Each one includes the gap under it.
+const Lines = struct {
+    panel: *const Panel,
+    tab: Tab,
+    tab_id: titan.Id,
+    gap: f32,
+
+    fn height_of(context: *const anyopaque, ctx: *const Context, at: u32) f32 {
+        const lines: *const Lines = @ptrCast(@alignCast(context));
+        const line = lines.panel.line_at(lines.tab, at);
+        if (lines.panel.shows_hunks(line)) {
+            if (ctx.box_of(line.id(lines.tab_id))) |box| return box.height + lines.gap;
+        }
+        return lines.known(ctx, line) + lines.gap;
+    }
+
+    fn known(lines: *const Lines, ctx: *const Context, kind: LineKind) f32 {
+        const height = lines.panel.line_heights.get(kind);
+        return if (height > 0) height else ctx.metrics.control_height(.compact);
+    }
+};
+
 /// Input stat record used to build the merged Status file list (`gp_files`).
 pub const StatInput = struct {
     path: []const u8,
@@ -433,6 +487,8 @@ pub const Panel = struct {
     worktrees_refresh_wanted: bool = false,
     /// Commit history (`Status` preview and `Commits`/`Log` tab).
     commits: std.ArrayList(CommitEntry) = .empty,
+    /// The host left files out of `files`.
+    has_more_files: bool = false,
     has_more_commits: bool = false,
     stashes: std.ArrayList(StashEntry) = .empty,
 
@@ -460,9 +516,23 @@ pub const Panel = struct {
     confirm_ref_bytes: [CONFIRM_REF_BYTES_MAX]u8 = undefined,
     confirm_ref_len: u16 = 0,
 
-    /// Keyboard selection row index within the active tab.
+    /// The files of the staged and of the working section: indices in `files`.
+    staged_rows: std.ArrayList(u32) = .empty,
+    working_rows: std.ArrayList(u32) = .empty,
+
+    /// Keyboard selection: a file row of the active tab, in the order on the screen.
     cursor: u32 = 0,
+    /// The list keeps the cursor in view until the wheel moves it.
+    cursor_active: bool = false,
+    /// The first line in view of each tab; the fraction is the part of it above the view.
     scroll: [6]f32 = .{ 0, 0, 0, 0, 0, 0 },
+    wheel_remainder: f32 = 0,
+    vbar_grab: f32 = 0,
+    /// The focus of the last frame: a control that takes it by Tab scrolls into view.
+    focus_seen: titan.Id = .none,
+    body_height: f32 = 0,
+    /// The last drawn height of each kind of line; 0: not drawn yet.
+    line_heights: std.enums.EnumArray(LineKind, f32) = .initFill(0),
     keyboard_focused: bool = false,
     /// Colocated Jujutsu sub-state.
     jj: jj_panel.State,
@@ -483,6 +553,8 @@ pub const Panel = struct {
 
     pub fn deinit(panel: *Panel) void {
         panel.files.deinit(panel.gpa);
+        panel.staged_rows.deinit(panel.gpa);
+        panel.working_rows.deinit(panel.gpa);
         panel.branches.deinit(panel.gpa);
         panel.worktrees.deinit(panel.gpa);
         panel.commits.deinit(panel.gpa);
@@ -516,7 +588,9 @@ pub const Panel = struct {
         const key = std.hash.Wyhash.hash(0, session);
         if (panel.session_key == key) return;
         if (panel.session_key != 0) {
-            panel.files.clearRetainingCapacity();
+            panel.clear_files();
+            panel.cursor = 0;
+            panel.cursor_active = false;
             panel.branches.clearRetainingCapacity();
             panel.commits.clearRetainingCapacity();
             panel.stashes.clearRetainingCapacity();
@@ -578,6 +652,7 @@ pub const Panel = struct {
             .age = from.age,
         };
         try panel.set_files(files);
+        panel.has_more_files = result.more_files;
         try panel.set_branches(branches);
         try panel.set_commits(commits, result.more_commits);
         try panel.set_stashes(stashes);
@@ -625,6 +700,7 @@ pub const Panel = struct {
         if (panel.tab == tab) return;
         panel.tab = tab;
         panel.cursor = 0;
+        panel.cursor_active = false;
         panel.clear_confirm();
         if (tab == .worktrees) panel.worktrees_refresh_wanted = true;
     }
@@ -708,11 +784,18 @@ pub const Panel = struct {
         panel.open_hashes_len = keep.open_hashes_len;
         @memcpy(panel.open_hashes[0..keep.open_hashes_len], keep.open_hashes[0..keep.open_hashes_len]);
         panel.cursor = 0;
+        panel.cursor_active = false;
         panel.clear_confirm();
     }
 
-    pub fn set_files(panel: *Panel, entries: []const FileEntry) Allocator.Error!void {
+    fn clear_files(panel: *Panel) void {
         panel.files.clearRetainingCapacity();
+        panel.staged_rows.clearRetainingCapacity();
+        panel.working_rows.clearRetainingCapacity();
+    }
+
+    pub fn set_files(panel: *Panel, entries: []const FileEntry) Allocator.Error!void {
+        panel.clear_files();
         const alloc = panel.arena.allocator();
         for (entries) |e| {
             var hunks_copy: []Hunk = &.{};
@@ -737,6 +820,11 @@ pub const Panel = struct {
                 .hunks = hunks_copy,
             });
         }
+        for (panel.files.items, 0..) |file, idx| {
+            if (file.staged) try panel.staged_rows.append(panel.gpa, @intCast(idx));
+            if (file.working) try panel.working_rows.append(panel.gpa, @intCast(idx));
+        }
+        panel.cursor = @min(panel.cursor, panel.cursor_count(panel.tab) -| 1);
     }
 
     pub fn set_branches(panel: *Panel, entries: []const BranchEntry) Allocator.Error!void {
@@ -800,19 +888,66 @@ pub const Panel = struct {
         }
     }
     pub fn staged_count(panel: *const Panel) u32 {
-        var n: u32 = 0;
-        for (panel.files.items) |f| {
-            if (f.staged) n += 1;
-        }
-        return n;
+        return @intCast(panel.staged_rows.items.len);
     }
 
     pub fn working_count(panel: *const Panel) u32 {
-        var n: u32 = 0;
-        for (panel.files.items) |f| {
-            if (f.working) n += 1;
+        return @intCast(panel.working_rows.items.len);
+    }
+
+    /// The rows of the staged section; jj has no index.
+    fn staged_shown(panel: *const Panel) u32 {
+        return if (panel.is_jj) 0 else panel.staged_count();
+    }
+
+    /// The file rows that the cursor can reach in `tab`.
+    fn cursor_count(panel: *const Panel, tab: Tab) u32 {
+        return switch (tab) {
+            .status => @intCast(panel.files.items.len),
+            .files => panel.staged_shown() + panel.working_count(),
+            .branches, .commits, .stash, .worktrees => 0,
+        };
+    }
+
+    fn line_count(panel: *const Panel, tab: Tab) u32 {
+        const files = panel.cursor_count(tab);
+        if (tab == .status) return files + 2;
+        return files + 1 + @intFromBool(panel.staged_shown() > 0);
+    }
+
+    fn line_of_cursor(panel: *const Panel, tab: Tab, position: u32) u32 {
+        assert(position < panel.cursor_count(tab));
+        if (tab == .status) return position + 1;
+        const staged = panel.staged_shown();
+        return position + 1 + @intFromBool(staged > 0 and position >= staged);
+    }
+
+    fn line_at(panel: *const Panel, tab: Tab, at: u32) Line {
+        assert(at < panel.line_count(tab));
+        if (tab == .status) {
+            if (at == 0) return .status_header;
+            if (at > panel.files.items.len) return .status_tail;
+            return .{ .status_file = at - 1 };
         }
-        return n;
+        const staged = panel.staged_shown();
+        var rest = at;
+        if (staged > 0) {
+            if (rest == 0) return .staged_header;
+            if (rest <= staged) return .{ .staged_file = panel.staged_rows.items[rest - 1] };
+            rest -= staged + 1;
+        }
+        if (rest == 0) return .changes_header;
+        return .{ .working_file = panel.working_rows.items[rest - 1] };
+    }
+
+    /// An open file with hunks has its own height.
+    fn shows_hunks(panel: *const Panel, line: Line) bool {
+        const idx = switch (line) {
+            .staged_file, .working_file => |idx| idx,
+            else => return false,
+        };
+        const file = panel.files.items[idx];
+        return file.hunks.len > 0 and panel.is_open("p", file.path);
     }
 
     /// Submits a commit using the composer message. Refuses empty messages in Git mode or
@@ -867,6 +1002,25 @@ pub const Panel = struct {
         panel.confirm = .none;
     }
 
+    /// After a mouse click no control keeps the focus, so the arrow keys move the cursor. A
+    /// control that the Tab key reached keeps it.
+    fn give_keys(ctx: *Context) void {
+        if (!ctx.tabs.visible) ctx.focus = .none;
+    }
+
+    /// Opens a file of the Status tab in the Files tab, with the cursor on it.
+    fn open_in_files(panel: *Panel, idx: u32) void {
+        const path = panel.files.items[idx].path;
+        panel.set_tab(.files);
+        if (!panel.is_open("p", path)) panel.toggle_open("p", path);
+        if (std.mem.findScalar(u32, panel.working_rows.items, idx)) |at| {
+            panel.cursor = panel.staged_shown() + @as(u32, @intCast(at));
+        } else if (std.mem.findScalar(u32, panel.staged_rows.items, idx)) |at| {
+            panel.cursor = @intCast(at);
+        }
+        panel.cursor_active = true;
+    }
+
     /// Handles a keyboard shortcut when the Git panel holds focus (`src/gui/app_git_tabs.odin:504-588`).
     pub fn handle_key(panel: *Panel, key: titan.event.Key) bool {
         if (key.code == .escape) {
@@ -884,12 +1038,32 @@ pub const Panel = struct {
         if (key.code == .enter and (key.mods.super or key.mods.ctrl)) {
             return panel.submit_commit();
         }
+        if (key.code == .enter and panel.cursor_active and
+            panel.cursor < panel.cursor_count(panel.tab))
+        {
+            switch (panel.tab) {
+                .status => panel.open_in_files(panel.cursor),
+                .files => {
+                    const line = panel.line_of_cursor(.files, panel.cursor);
+                    switch (panel.line_at(.files, line)) {
+                        .staged_file, .working_file => |idx| {
+                            panel.toggle_open("p", panel.files.items[idx].path);
+                        },
+                        else => unreachable,
+                    }
+                },
+                .branches, .commits, .stash, .worktrees => return false,
+            }
+            return true;
+        }
         if (key.code == .down or (key.code == .codepoint and key.codepoint == 'j')) {
-            panel.cursor += 1;
+            panel.cursor = @min(panel.cursor + 1, panel.cursor_count(panel.tab) -| 1);
+            panel.cursor_active = true;
             return true;
         }
         if (key.code == .up or (key.code == .codepoint and key.codepoint == 'k')) {
-            if (panel.cursor > 0) panel.cursor -= 1;
+            panel.cursor -|= 1;
+            panel.cursor_active = true;
             return true;
         }
         if (key.code == .codepoint and !key.mods.ctrl and !key.mods.super and !key.mods.alt) {
@@ -900,14 +1074,18 @@ pub const Panel = struct {
                     return true;
                 }
             }
-            if (cp == ' ' and panel.tab == .files and panel.cursor < panel.files.items.len) {
-                const f = panel.files.items[panel.cursor];
-                if (panel.is_jj) {
-                    _ = panel.jj.request_split_file(f.path, panel.commit_msg());
-                } else if (f.staged and !f.working) {
-                    panel.pending_action = .{ .unstage_file = f.path };
-                } else {
-                    panel.pending_action = .{ .stage_file = f.path };
+            if (cp == ' ' and panel.tab == .files and panel.cursor < panel.cursor_count(.files)) {
+                switch (panel.line_at(.files, panel.line_of_cursor(.files, panel.cursor))) {
+                    .staged_file => |idx| panel.pending_action = .{
+                        .unstage_file = panel.files.items[idx].path,
+                    },
+                    .working_file => |idx| {
+                        const path = panel.files.items[idx].path;
+                        if (panel.is_jj) {
+                            _ = panel.jj.request_split_file(path, panel.commit_msg());
+                        } else panel.pending_action = .{ .stage_file = path };
+                    },
+                    else => unreachable,
                 }
                 return true;
             }
@@ -943,13 +1121,13 @@ pub const Panel = struct {
         try panel.draw_confirm_strip(ctx);
 
         {
-            const panel_body = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            const body_id = try ctx.make_id(@src(), .none);
+            const panel_body = try elements.open(ctx).begin_and_close(ctx, div().with_id(body_id)
                 .flex_col().tag("git_panel_body").size_full().overflow_y_hidden());
             defer panel_body.end(ctx);
 
             switch (panel.tab) {
-                .status => try panel.draw_status_tab(ctx),
-                .files => try panel.draw_files_tab(ctx),
+                .status, .files => |tab| try panel.draw_lines(ctx, tab, body_id),
                 .branches => if (panel.is_jj)
                     try panel.jj.draw_bookmarks_tab(ctx)
                 else
@@ -1118,6 +1296,7 @@ pub const Panel = struct {
         if (!result.changed) return;
         panel.set_tab(all[selected]);
         panel.keyboard_focused = true;
+        give_keys(ctx);
         ctx.refresh(@src());
     }
 
@@ -1199,15 +1378,16 @@ pub const Panel = struct {
             ctx.refresh(@src());
         }
     }
-    fn draw_status_tab(panel: *Panel, ctx: *Context) Error!void {
-        const status_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
-            .at(@src()).tag("git_status_tab"));
-        defer status_tab.end(ctx);
-
+    /// The Status tab up to its first file.
+    fn draw_status_header(panel: *Panel, ctx: *Context) Error!void {
         // Changes header + Stage all / Unstage all
         {
             var hdr_buf: [48]u8 = undefined;
-            const hdr = std.mem.print(&hdr_buf, "{s} ({d})", .{ Strings.changes, panel.files.items.len }) catch Strings.changes;
+            const hdr = std.mem.print(&hdr_buf, "{s} ({d}{s})", .{
+                Strings.changes,
+                panel.files.items.len,
+                if (panel.has_more_files) "+" else "",
+            }) catch Strings.changes;
             const header = kit.SectionHeader.new(hdr);
             try header.begin(ctx, @src());
 
@@ -1245,43 +1425,47 @@ pub const Panel = struct {
                 panel.pending_action = .fetch;
                 ctx.refresh(@src());
             }
-        } else {
-            for (panel.files.items, 0..) |f, idx| {
-                const status_file_id = try ctx.make_id(@src(), .{ .number = idx });
-                const status_file = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
-                    .with_id(status_file_id).tag("git_status_file"));
-                defer status_file.end(ctx);
+        }
+    }
 
-                if (!panel.is_jj) {
-                    const full = f.staged and !f.working;
-                    const mixed = f.staged and f.working;
-                    var checked = f.staged;
-                    if (try titan.Checkbox.new(.{ .number = idx }).checked(&checked)
-                        .tag("git_status_box").mixed(mixed).disabled(panel.busy)
-                        .show(ctx, @src()))
-                    {
-                        panel.pending_action = if (full)
-                            .{ .unstage_file = f.path }
-                        else
-                            .{ .stage_file = f.path };
-                        ctx.refresh(@src());
-                    }
-                }
+    fn draw_status_file(panel: *Panel, ctx: *Context, id: titan.Id, idx: u32) Error!void {
+        const f = panel.files.items[idx];
+        const status_file = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+            .with_id(id).tag("git_status_file"));
+        defer status_file.end(ctx);
 
-                if (try kit.ListRow.end(ctx, try kit.ListRow.begin(ctx, @src(), .{
-                    .key = .{ .number = idx },
-                    .tag = "git_status_file_open",
-                    .title = f.path,
-                    .size = .compact,
-                }))) {
-                    panel.set_tab(.files);
-                    if (!panel.is_open("p", f.path)) panel.toggle_open("p", f.path);
-                    ctx.refresh(@src());
-                }
+        if (!panel.is_jj) {
+            const full = f.staged and !f.working;
+            const mixed = f.staged and f.working;
+            var checked = f.staged;
+            if (try titan.Checkbox.new(.{ .number = idx }).checked(&checked)
+                .tag("git_status_box").mixed(mixed).disabled(panel.busy)
+                .show(ctx, @src()))
+            {
+                panel.pending_action = if (full)
+                    .{ .unstage_file = f.path }
+                else
+                    .{ .stage_file = f.path };
+                ctx.refresh(@src());
             }
         }
 
-        // Ask the agent
+        const row = try kit.ListRow.begin(ctx, @src(), .{
+            .key = .{ .number = idx },
+            .tag = "git_status_file_open",
+            .title = f.path,
+            .size = .compact,
+            .selected = panel.cursor_active and panel.cursor == idx,
+        });
+        if (try kit.ListRow.end(ctx, row)) {
+            panel.open_in_files(idx);
+            give_keys(ctx);
+            ctx.refresh(@src());
+        }
+    }
+
+    /// The agent actions and the recent history under the files.
+    fn draw_status_tail(panel: *Panel, ctx: *Context) Error!void {
         try kit.SectionHeader.new(Strings.ask_agent).tag("git_ask_agent_hdr")
             .show(ctx, @src());
         {
@@ -1346,47 +1530,266 @@ pub const Panel = struct {
         }
     }
 
-    fn draw_files_tab(panel: *Panel, ctx: *Context) Error!void {
-        const files_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
-            .at(@src()).tag("git_files_tab"));
-        defer files_tab.end(ctx);
+    /// Draws the lines of the Status or the Files tab. Lines that do not fit in `body` scroll, and
+    /// only the lines in view are drawn: the work of a frame does not grow with the files.
+    fn draw_lines(panel: *Panel, ctx: *Context, tab: Tab, body: titan.Id) Error!void {
+        const body_box = ctx.box_of(body);
+        const body_height = if (body_box) |box| box.height else ctx.metrics.size.height;
+        if (panel.body_height != body_height) {
+            panel.body_height = body_height;
+            ctx.refresh(@src());
+        }
+        for (ctx.frame_events()) |event| {
+            // The body has its new size only after the layout of this frame.
+            if (event.data == .resize) ctx.refresh(@src());
+        }
+        const tab_id = titan.id.make(body, @src(), .{ .number = @backingInt(tab) });
+        const tab_body = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .with_id(tab_id).tag(if (tab == .status) "git_status_tab" else "git_files_tab"));
+        defer tab_body.end(ctx);
 
-        const n_staged = panel.staged_count();
-        const n_working = panel.working_count();
-
-        // Staged changes section (Git only)
-        if (!panel.is_jj and n_staged > 0) {
-            {
-                var hdr_buf: [48]u8 = undefined;
-                const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch "Staged changes";
-                const header = kit.SectionHeader.new(hdr).tag("git_staged_hdr");
-                try header.begin(ctx, @src());
-
-                if (try titan.Button.draw(ctx, @src(), Strings.unstage_all, .{
-                    .tag = "git_unstage_all",
-                    .variant = .subtle,
-                    .size = .compact,
-                    .disabled = panel.busy,
-                })) {
-                    panel.pending_action = .unstage_all;
-                    ctx.refresh(@src());
-                }
-                try header.end(ctx);
-            }
-
-            for (panel.files.items, 0..) |f, idx| {
-                if (!f.staged) continue;
-                try panel.draw_file_section_row(ctx, f, idx, true);
-            }
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const view = @max(ctx.metrics.line, body_height - 2 * gap);
+        const lines: Lines = .{ .panel = panel, .tab = tab, .tab_id = tab_id, .gap = gap };
+        const heights: titan.scroll.RowHeights = .{
+            .context = &lines,
+            .height_of = Lines.height_of,
+        };
+        const count = panel.line_count(tab);
+        const end = first_ending_at(heights, ctx, count, view + gap);
+        if (end.row == 0 and end.px <= 0) {
+            for (0..count) |at| try panel.draw_line(ctx, tab, tab_id, @intCast(at));
+            return;
         }
 
-        // Unstaged / Working copy @ section
+        const area_id = try ctx.make_id(@src(), .none);
+        const bar_id = try ctx.make_id(@src(), .none);
+        const area_box = ctx.box_of(area_id);
+        const top = panel.scroll_lines(ctx, tab, .{
+            .heights = heights,
+            .end = end,
+            .height = view + gap,
+            .body = body,
+            .bar = bar_id,
+            .box = area_box,
+        });
+        ctx.record_scroll(.{
+            .id = body,
+            .wheel_id = body,
+            .can_up = top.row > 0 or top.px > 0,
+            .can_down = before(top, end),
+        });
+
+        const area = try elements.open(ctx).begin_and_close(ctx, div().with_id(area_id)
+            .flex_row().w(.grow).h(.{ .fixed = view }));
+        defer area.end(ctx);
+        // One line more on each side keeps a Tab stop there, so that Tab walks out of the view.
+        const first = top.row -| 1;
+        var y = -titan.scroll.snap_pixel(top.px, ctx.metrics.density);
+        if (first < top.row) y -= Lines.height_of(&lines, ctx, first);
+        const stops_before = ctx.tabs.stops.items.len;
+        {
+            const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .tag("git_lines").flex_col().w(.grow).h(.{ .fixed = view }).gap(.sm)
+                .overflow_hidden().child_offset(0, y));
+            defer column.end(ctx);
+            for (first..count) |at| {
+                const below = y >= view;
+                try panel.draw_line(ctx, tab, tab_id, @intCast(at));
+                if (below) break;
+                y += Lines.height_of(&lines, ctx, @intCast(at));
+            }
+        }
+        const gutter = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .w(.{ .fixed = titan.scroll.VerticalBar.gutter_width(ctx) }));
+        gutter.end(ctx);
+        const box = area_box orelse return ctx.refresh(@src());
+        const bar = lines_bar(ctx, heights, count, top, end);
+        try titan.scroll.VerticalBar.draw(ctx, bar_id, "git_lines_bar", box, bar);
+
+        if (panel.focus_seen == ctx.focus) return;
+        panel.focus_seen = ctx.focus;
+        if (!ctx.tabs.visible) return;
+        for (ctx.tabs.stops.items[stops_before..]) |stop| {
+            if (stop.id != ctx.focus) continue;
+            const focused = ctx.box_of(stop.id) orelse return;
+            const below = focused.y + focused.height - (box.y + box.height);
+            const delta = if (focused.y < box.y) focused.y - box.y else @max(0, below);
+            if (delta == 0) return;
+            const next = heights.moved(ctx, top, delta, end);
+            panel.scroll[@backingInt(tab)] = heights.rows(ctx, next);
+            panel.cursor_active = false;
+            return ctx.refresh(@src());
+        }
+    }
+
+    const ScrollArea = struct {
+        heights: titan.scroll.RowHeights,
+        /// The position at the end of the list.
+        end: titan.scroll.Top,
+        /// The height of the view with the gap under its last line.
+        height: f32,
+        body: titan.Id,
+        bar: titan.Id,
+        box: ?titan.metrics.Rect,
+    };
+
+    /// The position of the lines of `tab` after the wheel, the bar and the cursor of this frame.
+    fn scroll_lines(panel: *Panel, ctx: *Context, tab: Tab, area: ScrollArea) titan.scroll.Top {
+        const heights = area.heights;
+        const count = panel.line_count(tab);
+        const kept = &panel.scroll[@backingInt(tab)];
+        const last: f32 = @floatFromInt(count - 1);
+        var top = heights.at_rows(ctx, std.math.clamp(kept.*, 0, last));
+        if (ctx.metrics.unit == .cell) top.px = @round(top.px);
+        if (before(area.end, top)) top = area.end;
+
+        if (area.box) |box| {
+            var bar = lines_bar(ctx, heights, count, top, area.end);
+            if (titan.scroll.VerticalBar.drag(&panel.vbar_grab, ctx, area.bar, box, &bar)) {
+                top = heights.at_rows(ctx, bar.offset);
+                if (before(area.end, top)) top = area.end;
+                panel.cursor_active = false;
+            }
+        }
+        if (ctx.target_of(area.body)) |target| {
+            for (ctx.frame_events()) |*event| {
+                const wheel = switch (event.data) {
+                    .wheel => |wheel| wheel,
+                    else => continue,
+                };
+                if (ctx.match(event, target, @src()) != .yes) continue;
+                const down, _ = titan.scroll.wheel_axes(wheel);
+                if (down == 0 or !std.math.isFinite(down)) continue;
+                ctx.handle(event, @src());
+                const limit = titan.scroll.WHEEL_ROWS_MAX;
+                const steps: f32 = if (ctx.metrics.unit == .pixel)
+                    std.math.clamp(down, -limit, limit)
+                else
+                    @floatFromInt(titan.scroll.wheel_rows(&panel.wheel_remainder, down));
+                top = heights.moved(ctx, top, steps * ctx.metrics.line, area.end);
+                panel.cursor_active = false;
+            }
+        }
+        if (panel.cursor_active and panel.cursor < panel.cursor_count(tab)) {
+            const line = panel.line_of_cursor(tab, panel.cursor);
+            const lowest = first_ending_at(heights, ctx, line + 1, area.height);
+            if (before(top, lowest)) top = lowest;
+            // A line taller than the view shows its start.
+            const start: titan.scroll.Top = .{ .row = line };
+            if (before(start, top)) top = start;
+            if (before(area.end, top)) top = area.end;
+        }
+        kept.* = heights.rows(ctx, top);
+        return top;
+    }
+
+    fn lines_bar(
+        ctx: *const Context,
+        heights: titan.scroll.RowHeights,
+        count: u32,
+        top: titan.scroll.Top,
+        end: titan.scroll.Top,
+    ) titan.scroll.VerticalBar {
+        const content: f32 = @floatFromInt(count);
+        return .{
+            .offset = heights.rows(ctx, top),
+            .view_height = content - heights.rows(ctx, end),
+            .content_height = content,
+        };
+    }
+
+    fn before(a: titan.scroll.Top, b: titan.scroll.Top) bool {
+        return a.row < b.row or (a.row == b.row and a.px < b.px);
+    }
+
+    /// The first line of a view of `height` that ends with line `count - 1`, and its part above
+    /// the view.
+    fn first_ending_at(
+        heights: titan.scroll.RowHeights,
+        ctx: *const Context,
+        count: u32,
+        height: f32,
+    ) titan.scroll.Top {
+        assert(count > 0);
+        var row = count;
+        var used: f32 = 0;
+        while (row > 0) : (row -= 1) {
+            const added = heights.height_of(heights.context, ctx, row - 1);
+            if (used + added > height) {
+                return .{ .row = row - 1, .px = used + added - height };
+            }
+            used += added;
+        }
+        return .{};
+    }
+
+    fn draw_line(panel: *Panel, ctx: *Context, tab: Tab, tab_id: titan.Id, at: u32) Error!void {
+        const line = panel.line_at(tab, at);
+        const id = line.id(tab_id);
+        if (ctx.box_of(id)) |box| {
+            const known = panel.line_heights.getPtr(line);
+            if (!panel.shows_hunks(line) and known.* != box.height) {
+                known.* = box.height;
+                ctx.refresh(@src());
+            }
+        }
+        switch (line) {
+            .status_file => |idx| return panel.draw_status_file(ctx, id, idx),
+            .staged_file => |idx| {
+                const position = at - 1;
+                return panel.draw_file_section_row(ctx, id, idx, position, true);
+            },
+            .working_file => |idx| {
+                const position = at - 1 - @intFromBool(panel.staged_shown() > 0);
+                return panel.draw_file_section_row(ctx, id, idx, position, false);
+            },
+            .status_header, .status_tail, .staged_header, .changes_header => {},
+        }
+        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).flex_col()
+            .w(.grow).gap(.sm));
+        defer column.end(ctx);
+        switch (line) {
+            .status_header => try panel.draw_status_header(ctx),
+            .status_tail => try panel.draw_status_tail(ctx),
+            .staged_header => try panel.draw_staged_header(ctx),
+            .changes_header => try panel.draw_changes_header(ctx),
+            .status_file, .staged_file, .working_file => unreachable,
+        }
+    }
+
+    fn draw_staged_header(panel: *Panel, ctx: *Context) Error!void {
+        const n_staged = panel.staged_count();
+        var hdr_buf: [48]u8 = undefined;
+        const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch
+            "Staged changes";
+        const header = kit.SectionHeader.new(hdr).tag("git_staged_hdr");
+        try header.begin(ctx, @src());
+
+        if (try titan.Button.draw(ctx, @src(), Strings.unstage_all, .{
+            .tag = "git_unstage_all",
+            .variant = .subtle,
+            .size = .compact,
+            .disabled = panel.busy,
+        })) {
+            panel.pending_action = .unstage_all;
+            ctx.refresh(@src());
+        }
+
+        try header.end(ctx);
+    }
+
+    /// The working copy section up to its first file.
+    fn draw_changes_header(panel: *Panel, ctx: *Context) Error!void {
+        const n_staged = panel.staged_count();
+        const n_working = panel.working_count();
+        const more = if (panel.has_more_files) "+" else "";
         {
             var hdr_buf: [48]u8 = undefined;
             const hdr = if (panel.is_jj)
                 std.mem.print(&hdr_buf, jj_panel.Strings.working_copy_fmt, .{n_working}) catch "Working copy @"
             else
-                std.mem.print(&hdr_buf, "Changes ({d})", .{n_working}) catch "Changes";
+                std.mem.print(&hdr_buf, "Changes ({d}{s})", .{ n_working, more }) catch "Changes";
             const header = kit.SectionHeader.new(hdr).tag("git_changes_hdr");
             try header.begin(ctx, @src());
 
@@ -1433,20 +1836,22 @@ pub const Panel = struct {
                 panel.pending_action = .fetch;
                 ctx.refresh(@src());
             }
-        } else {
-            for (panel.files.items, 0..) |f, idx| {
-                if (!f.working) continue;
-                try panel.draw_file_section_row(ctx, f, idx, false);
-            }
         }
     }
 
-    fn draw_file_section_row(panel: *Panel, ctx: *Context, f: FileEntry, idx: usize, staged_half: bool) Error!void {
+    fn draw_file_section_row(
+        panel: *Panel,
+        ctx: *Context,
+        id: titan.Id,
+        idx: u32,
+        position: u32,
+        staged_half: bool,
+    ) Error!void {
+        const f = panel.files.items[idx];
         const key_num: usize = idx * 2 + (if (staged_half) @as(usize, 1) else 0);
         const opened = panel.is_open("p", f.path);
 
-        const column_id = try ctx.make_id(@src(), .{ .number = key_num });
-        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
+        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
             .flex_col().w(.grow).gap(.xs));
         defer column.end(ctx);
 
@@ -1455,7 +1860,7 @@ pub const Panel = struct {
                 .tag = if (staged_half) "git_staged_file" else "git_working_file",
                 .lead = .{ .icon = .{ .icon = kit.Chevron.icon_of(opened) } },
                 .title = f.path,
-                .selected = opened,
+                .selected = opened or (panel.cursor_active and panel.cursor == position),
                 .size = .compact,
             });
 
@@ -1500,6 +1905,8 @@ pub const Panel = struct {
             }
             if (try kit.ListRow.end(ctx, row)) {
                 panel.toggle_open("p", f.path);
+                panel.cursor = position;
+                give_keys(ctx);
                 ctx.refresh(@src());
             }
         }

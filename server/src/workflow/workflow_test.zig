@@ -1380,7 +1380,9 @@ test "workflow patch: golden texts for workflow tool, codemode helper, decide, p
                     "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
                     "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}," ++
                     "\"idempotency_key\":{\"type\":\"string\"}," ++
-                    "\"source_revision\":{\"type\":\"string\",\"enum\":[\"latest\",\"pinned\"]}}}",
+                    "\"source_revision\":{\"type\":\"string\",\"enum\":[\"latest\",\"pinned\"]}," ++
+                    "\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"}," ++
+                    "\"models\":{\"type\":\"object\"}}}",
                 tool.schema_json,
             );
         }
@@ -5951,6 +5953,46 @@ test "workflow contract: the call in the chip directive starts each bundled work
         } else return error.TestUnexpectedResult;
         try testing.expectEqualStrings(entry.name, child.workflow_name);
         try testing.expect(child.state != .failed);
+    }
+}
+
+test "workflow contract: a nested start resolves a short model name next to its args" {
+    const Case = struct { code: []const u8, args: ?[]const u8 = null, why: []const u8 = "" };
+    for ([_]Case{
+        .{
+            .code = "return workflow.start{name=\"solo\", args={task=\"x\"}, model=\"opus 5.6\"}",
+            .args = "\"model\":\"claude-subscription/claude-opus-5-6\"",
+        },
+        .{
+            .code = "return workflow.start{name=\"solo\", args={task=\"x\"}, model=\"none\"}",
+            .why = "matches no available model",
+        },
+        .{
+            .code = "return workflow.start{code=\"return 1\", model=\"opus 5.6\"}",
+            .why = contract.LUA_CHOICE_REFUSAL,
+        },
+    }) |case| {
+        var rig = try Rig.init();
+        defer rig.deinit();
+        var s = rig.scheduler(16);
+        defer s.deinit();
+        try subagents_db.workflow_models_put(
+            rig.t.db,
+            "[{\"provider\":\"claude-subscription\",\"id\":\"claude-opus-5-6\",\"login\":true}]",
+        );
+        const wf = try make_workflow("yw_contract_par02", "sup:s1", "caller", case.code);
+        const parent = try s.start(wf);
+        const child: ?run_module.Run = for (s.actor.entries.items) |item| {
+            if (std.mem.eql(u8, item.run.parent, "yw_contract_par02")) break item.run;
+        } else null;
+        try testing.expectEqual(case.args != null, child != null);
+        if (case.args) |args| {
+            try testing.expect(std.mem.find(u8, child.?.workflow_args, args) != null);
+        } else {
+            const failed = s.actor.get(parent);
+            errdefer std.debug.print("{s}\n", .{failed.@"error"});
+            try testing.expect(std.mem.find(u8, failed.@"error", case.why) != null);
+        }
     }
 }
 

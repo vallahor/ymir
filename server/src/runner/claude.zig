@@ -506,6 +506,9 @@ pub const BackendAgent = struct {
                 .@"claude-code", .codex, .ymir, .fake => {},
             }
         }
+        for (out.items) |*row| {
+            row.login = row.login or products.parse_id(row.provider) != null;
+        }
         return out.items;
     }
 

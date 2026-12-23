@@ -16,8 +16,11 @@ pub const FILES_MAX: u32 = 10_000;
 pub const SHOWN: u32 = 20;
 /// The bytes of a preview line.
 pub const PREVIEW: u32 = 120;
-/// The most bytes of one pattern call (the text, the pattern and the replacement).
-pub const TEXT_MAX: usize = 1_048_000;
+/// The most bytes of a file that the caller names in edit{}: the limit of a raw read.
+pub const EDIT_BYTES_MAX: usize = 8 << 20;
+/// The most bytes of one pattern call (the text, the pattern and the replacement): a file of
+/// EDIT_BYTES_MAX, with room for its growth in earlier steps.
+pub const TEXT_MAX: usize = EDIT_BYTES_MAX + (1 << 20);
 /// An insert anchor's statement spans at most these lines.
 pub const STATEMENT_LINES: u32 = 200;
 /// The most bytes of a file that one helper value holds (read_json, replace_all); read_all
@@ -69,6 +72,8 @@ pub const QidLookup = union(enum) {
 pub const Files = struct {
     context: *anyopaque,
     vtable: *const VTable,
+    /// The paths of the call are the rows of a query: a file with no match is no failure.
+    searched: bool = false,
 
     pub const VTable = struct {
         read: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Failure!Read,
@@ -308,9 +313,9 @@ pub const Replaced = struct {
 
 fn too_big(arena: Allocator, n: usize) Allocator.Error![]const u8 {
     return arena.print(
-        "the text is {d} bytes, over the 1 MiB of one pattern call: match per line (for l in " ++
+        "the text is {d} bytes, over the {d} MiB of one pattern call: match per line (for l in " ++
             "string.lines(s) do ... end) or on parts",
-        .{n},
+        .{ n, TEXT_MAX >> 20 },
     );
 }
 

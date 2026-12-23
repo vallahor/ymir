@@ -265,7 +265,12 @@ pub fn wait_ms(connection: *const HostConnection, app: *const App, now: u64) ?u3
     }
     if (connection.future != null) return POLL_MS;
     if (app.host_status.state == .retrying) return @intCast(connection.retry_at_ms -| now);
-    if (online(app)) return connection.client.async_wait_ms();
+    if (online(app)) {
+        const client = &connection.client;
+        const again_ms = link.sessions_wait_ms(app, client, now) orelse
+            return client.async_wait_ms();
+        return @min(again_ms, client.async_wait_ms() orelse again_ms);
+    }
     return null;
 }
 
@@ -427,12 +432,14 @@ pub fn pump(connection: *HostConnection, app: *App, arena: Allocator, now: u64) 
         return true;
     }
     if (!online(app)) return false;
-    const changed = link.read_connected(app, client, arena, connection.project) catch |err|
+    const read = link.read_connected(app, client, arena, connection.project) catch |err|
+        return connection.read_error(app, now, err);
+    const listed = link.poll_sessions(app, client, connection.project, now) catch |err|
         return connection.read_error(app, now, err);
     const clock = ymir_app.ProviderUsage.Clock.read(client.io);
     const usage = link.update_usage(app, client, clock) catch |err|
         return connection.read_error(app, now, err);
-    return changed or usage;
+    return read or listed or usage;
 }
 
 /// Refreshes local project sessions directly via read-only SQLite WAL (`local_store`).
