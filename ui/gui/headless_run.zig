@@ -92,6 +92,8 @@ const SETTLE_POLL_MS = 4;
 const JOB_TIMEOUT_MS = 10_000;
 /// Starting virtual clock for scripted runs: above zero so `0` keeps its unset meaning in timers.
 const VIRTUAL_CLOCK_START_MS: u64 = 1_000_000;
+/// The free bytes that a scripted run reads: no warning, and the same frame on each machine.
+const SCRIPT_DISK_FREE: u64 = 100 << 30;
 /// The frames a settle runs before SETTLE_MS can end it: the frame that takes the input, the
 /// frame that draws its result and a redo. A Debug frame over the Settings modal can take
 /// longer than SETTLE_MS, and the drawn frame must still show what the input changed.
@@ -4727,6 +4729,7 @@ pub fn run(
     app.set_project_root(project_root);
     app.set_project(std.fs.path.basename(project_root));
     if (!options.real) {
+        app.status.disk_free_fixed = SCRIPT_DISK_FREE;
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }
     const home = options.environ_map.get("HOME");
