@@ -35,7 +35,8 @@ fn expect_summary(
     defer timeline.deinit();
     try apply(&timeline, arena, try arena.print(
         "{{\"id\":\"s\",\"kind\":\"tool_call\",\"status\":\"{s}\"," ++
-            "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"\\n  local a = 1\\nb()\"}}{s}}}}}",
+            "\"data\":{{\"tool\":\"codemode\"," ++
+            "\"args\":{{\"code\":\"\\n  local a = 1\\nb()\"}}{s}}}}}",
         .{ status, fields },
     ));
     for (calls, 0..) |call, index| try apply(&timeline, arena, try arena.print(
