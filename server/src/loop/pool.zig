@@ -24,9 +24,9 @@ joined: std.Io.Event = .unset,
 
 mutex: std.Io.Mutex = .init,
 stopping: bool = false,
-/// The tasks that run, and how many of them run a background job.
+/// The tasks that run, and how many of them run a job of each class.
 running: u32 = 0,
-background_running: u32 = 0,
+class_running: [CLASS_COUNT]u32 = @splat(0),
 /// Queued jobs of all classes, and one ring for each class.
 jobs_count: u32 = 0,
 queues: [CLASS_COUNT]Queue,
@@ -45,6 +45,9 @@ pub const Class = enum {
     launch,
     /// A client waits for the reply.
     request,
+    /// A Git read with a time limit of some seconds, whose reply a client waits for. At most half
+    /// of the threads. It does not wait for a background job, and one thread stays for requests.
+    git_read,
     /// Git, a copy or the delete of a tree: can take minutes. At most half of the threads.
     background,
 };
@@ -205,19 +208,25 @@ fn has_room(self: *const Pool, class: Class) bool {
     return switch (class) {
         .launch => self.running < self.tasks_max + 1,
         .request => self.running < self.tasks_max,
-        .background => self.running < self.tasks_max and
-            self.background_running < @max(1, self.tasks_max / 2),
+        .git_read, .background => self.running < self.tasks_max and
+            self.running_of(class) < @max(1, self.tasks_max / 2) and
+            self.running_of(.git_read) + self.running_of(.background) <
+                @max(2, self.tasks_max - 1),
     };
+}
+
+fn running_of(self: *const Pool, class: Class) u32 {
+    return self.class_running[@backingInt(class)];
 }
 
 fn count_start(self: *Pool, class: Class) void {
     self.running += 1;
-    if (class == .background) self.background_running += 1;
+    self.class_running[@backingInt(class)] += 1;
 }
 
 fn count_end(self: *Pool, class: Class) void {
     self.running -= 1;
-    if (class == .background) self.background_running -= 1;
+    self.class_running[@backingInt(class)] -= 1;
 }
 
 /// Under the mutex: the next queued job whose class has room, in the order of `Class`.
@@ -249,8 +258,8 @@ pub fn take_done(self: *Pool, out: []Token) []Token {
 }
 
 /// One task: runs `first`, then the queued jobs that have room, and ends when there is none.
-/// A background job that stays queued has a running task of its class, which takes it. The
-/// jobs in flight bound the passes.
+/// A job that stays queued has a running task of a class that keeps it out, which takes it when
+/// it ends. The jobs in flight bound the passes.
 fn run_tasks(self: *Pool, first: Job) void {
     const capacity: u32 = @intCast(self.done.len);
     var job = first;
@@ -344,6 +353,41 @@ test "loop pool: a stop timeout keeps the context of a job that still runs" {
     gate.release.set(testing.io);
     try pool.stop_timeout(seconds(2));
     try testing.expectEqualSlices(Token, &.{9}, pool.take_done(&tokens));
+}
+
+test "loop pool: a Git read does not wait for the background jobs" {
+    var system: SystemClock = .init(testing.io);
+    var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
+    defer loop.deinit();
+    var pool = try Pool.init(testing.allocator, testing.io, &loop, 100, .{});
+    defer pool.deinit();
+    var slow: [4]Gate = @splat(.{});
+    defer for (&slow) |*gate| gate.release.set(testing.io);
+    for (&slow, 0..) |*gate, i| try pool.submit(.{
+        .run = Gate.wait,
+        .context = gate,
+        .token = i,
+        .class = .background,
+    });
+    var reads: [2]Gate = @splat(.{});
+    defer for (&reads) |*gate| gate.release.set(testing.io);
+    for (&reads, 10..) |*gate, i| try pool.submit(.{
+        .run = Gate.wait,
+        .context = gate,
+        .token = i,
+        .class = .git_read,
+    });
+    try reads[0].started.waitTimeout(testing.io, seconds(2));
+    // The last thread is for a request, not for the second read.
+    var request: Gate = .{};
+    defer request.release.set(testing.io);
+    try pool.submit(.{ .run = Gate.wait, .context = &request, .token = 20 });
+    try request.started.waitTimeout(testing.io, seconds(2));
+    try testing.expect(!reads[1].started.isSet());
+    // The queued read comes before the queued background jobs.
+    slow[0].release.set(testing.io);
+    try reads[1].started.waitTimeout(testing.io, seconds(2));
+    try testing.expect(!slow[2].started.isSet());
 }
 
 test "loop pool: slow background jobs leave a thread for a request and a launch" {

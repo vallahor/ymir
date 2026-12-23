@@ -55,6 +55,7 @@ const CaseName = enum {
     group_cancel,
     group_stop,
     group_restart,
+    diff_queue,
 };
 
 const Skipped = enum {
@@ -2118,6 +2119,81 @@ fn case_oracle(p: *Probe) !?[]const u8 {
     return null;
 }
 
+/// The time that one checkout of the diff_queue case takes: longer than the wait for a diff.
+const CHECKOUT_SECONDS = "40";
+/// The background threads of the host.
+const CHECKOUTS = 2;
+const DIFF_REPLY_MS_MAX = 10_000;
+
+/// The entries of a folder; 0 when it is not there.
+fn entry_count(p: *Probe, path: []const u8) !u32 {
+    var dir = Io.Dir.cwd().openDir(p.io, path, .{ .iterate = true }) catch return 0;
+    defer dir.close(p.io);
+    var entries = dir.iterate();
+    var count: u32 = 0;
+    while (try entries.next(p.io)) |_| count += 1;
+    return count;
+}
+
+/// diff_queue: two subagents make worktrees with a slow checkout, which takes each background
+/// thread of the host. A client reads the diff of a session with no runner: the host serves it,
+/// and the reply does not wait for the checkouts.
+fn case_diff_queue(p: *Probe) !?[]const u8 {
+    try p.write_file(try p.join(&.{ p.project, "slow.txt" }), "one\n");
+    try p.write_file(
+        try p.join(&.{ p.project, ".gitattributes" }),
+        "slow.txt filter=slow\n",
+    );
+    try p.write_file(try p.join(&.{ p.project, ".gitignore" }), ".ymir/\n");
+    _ = try git(p, p.project, &.{ "add", "slow.txt", ".gitattributes", ".gitignore" });
+    const base = try git(p, p.project, &.{ "commit", "-qm", "init" });
+    if (!base.ok()) return try p.print("git commit: {s}", .{Probe.opt(base.failure)});
+    const filter = try git(p, p.project, &.{
+        "config", "filter.slow.smudge", "sleep " ++ CHECKOUT_SECONDS ++ "; cat",
+    });
+    if (!filter.ok()) return try p.print("git config: {s}", .{Probe.opt(filter.failure)});
+    try p.write_file(try p.join(&.{ p.project, "new.txt" }), "two\n");
+    const start = "workflow.start{name=\"lane\", args={task=\"x\"}}\n";
+    const fake = try fake_codemode(p, start ++ start ++ "return 1");
+    const host = try p.host_start(fake.url, null, null);
+    const c = try p.connect(host.socket, null);
+    const idle = try p.create(c);
+    const session = try p.create(c);
+    try p.subscribe(c, session, false);
+    _ = try p.turn(c, session, "go");
+    const trees = try p.join(&.{ p.project, ".ymir", "local", "worktrees" });
+    const deadline = p.after(WAIT_MS);
+    while (try entry_count(p, trees) < CHECKOUTS and p.left_ms(deadline) > 0) p.sleep(POLL_MS);
+    const started = try entry_count(p, trees);
+    if (started < CHECKOUTS) {
+        const rows = try p.sqlite_run(
+            try p.project_db(),
+            "SELECT id, state, substr(data, 1, 900) FROM run",
+            true,
+        );
+        const turn = try c.completed(p, session, null);
+        return try p.print("{d} checkouts started; runs: {s} {s}\n{s}", .{
+            started, rows.stdout, rows.stderr, try host_link.encode(p.arena, turn orelse .null),
+        });
+    }
+    _ = try p.session_call(c, "session/close", idle);
+    const asked = Io.Timestamp.now(p.io, .awake);
+    const reply = try c.call(p, "vcs/diff", try p.print(
+        "{{\"session\":{s},\"against\":\"HEAD\"}}",
+        .{try p.q(idle)},
+    ));
+    const reply_ms = p.ms_since(asked);
+    c.close(p);
+    p.kill(host.proc);
+    p.kill(fake.proc);
+    try p.say(try p.print("diff_queue: vcs/diff reply {d:.0} ms", .{reply_ms}));
+    if (!contains(text_of(get(reply, "diff")) orelse "", "new.txt")) {
+        return try p.print("the diff: {s}", .{try host_link.encode(p.arena, reply)});
+    }
+    if (reply_ms > DIFF_REPLY_MS_MAX) return "the diff waited for the checkouts";
+    return null;
+}
+
 fn run_body(p: *Probe, name: CaseName) !?[]const u8 {
     return switch (name) {
         .turn => case_turn(p),
@@ -2138,6 +2214,7 @@ fn run_body(p: *Probe, name: CaseName) !?[]const u8 {
         .group_cancel => group_end(p, .cancel),
         .group_stop => group_end(p, .stop),
         .group_restart => group_end(p, .restart),
+        .diff_queue => case_diff_queue(p),
     };
 }
 
