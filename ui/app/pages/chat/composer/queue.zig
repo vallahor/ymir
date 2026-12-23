@@ -29,7 +29,8 @@ pub const Source = enum { local, remote };
 pub const Action = struct {
     source: Source,
     key: Key,
-    kind: enum { remove, send, back, edit, cancel_edit },
+    /// `send` is a choice of the user; `start` is the queue that starts its first prompt.
+    kind: enum { remove, send, start, back, edit, cancel_edit },
 };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 /// Why the rows wait for the user. `row`: the prompt that failed is still a row. `draft`: its

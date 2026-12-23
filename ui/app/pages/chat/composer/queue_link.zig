@@ -116,7 +116,7 @@ pub fn enqueue_text(
 
 /// The view goes to the end when the user sends a prompt to the open session. Only the send
 /// moves it: a queue that comes with a switch or from the host leaves the place of the user.
-fn follow_sent(app: *App, session: []const u8) void {
+pub fn follow_sent(app: *App, session: []const u8) void {
     const current = app.current() orelse return;
     if (!std.mem.eql(u8, current, session)) return;
     app.view.cursor = null;
@@ -137,7 +137,9 @@ pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     if (editor == .steer and running) q.modes[index] = .steer;
     if (q.modes[index] != .steer) return;
     const mode: wire.TurnMode = if (running) .steer else .queue;
-    try send(app, client, arena, app.current().?, &app.pending, q, index, mode);
+    const session = app.current().?;
+    try send(app, client, arena, session, &app.pending, q, index, mode);
+    follow_sent(app, session);
 }
 
 pub fn save_local(app: *App) Error!void {
@@ -493,6 +495,21 @@ fn send(
     try begin_turn_start(app, client, arena, session, q, body, input, mode, false, key);
 }
 
+/// Sends a queued row on the order of the user: the view goes to the end if the row went.
+fn send_now(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    q: *queue.Queue,
+    i: u32,
+    mode: wire.TurnMode,
+) Error!void {
+    const before = client.next_id;
+    try send(app, client, arena, session, &app.pending, q, i, mode);
+    if (client.next_id != before) follow_sent(app, session);
+}
+
 /// Mark a queued steer as awaiting host delivery and retain its image chips for withdrawal.
 pub fn record_steer(
     app: *App,
@@ -584,9 +601,11 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
             }
             switch (a.kind) {
                 .remove => q.remove(i, .local),
-                .send => {
+                .send, .start => {
                     const mode: wire.TurnMode = if (app.turn_running()) .steer else .queue;
-                    try send(app, client, arena, session, &app.pending, q, i, mode);
+                    if (a.kind == .send) {
+                        try send_now(app, client, arena, session, q, i, mode);
+                    } else try send(app, client, arena, session, &app.pending, q, i, mode);
                 },
                 .edit => try edit_local(app, q, i),
                 .back => q.modes[i] = .queue,
@@ -596,7 +615,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
         .remote => {
             const q = &app.pending;
             const i = q.find(a.key) orelse return;
-            if (a.kind == .send) return;
+            if (a.kind == .send or a.kind == .start) return;
             const body = q.text(i);
             const held = try app.queues.get(app.gpa, session);
             const raw_len = held.steered_raw_len(body) orelse body.len;
