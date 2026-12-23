@@ -171,6 +171,8 @@ pub const Toasts = struct {
     live_ms: ?u64 = null,
     /// The oldest toasts that the last frame had no room to draw; their time does not run.
     waiting: u32 = 0,
+    /// The frame clock's time of the last frame that left toasts to wait.
+    waiting_ms: u64 = 0,
     card_seen: CardSeen = .{},
     /// The frames that `draw` still asks for so that the stack follows the card.
     card_frames: u8 = 0,
@@ -200,7 +202,7 @@ pub const Toasts = struct {
                 return;
             }
         }
-        if (toasts.count == TOAST_MAX) toasts.remove(0);
+        if (toasts.count == TOAST_MAX) toasts.drop_one();
         assert(toasts.count < TOAST_MAX);
         var toast: Toast = .{
             .kind = kind,
@@ -264,7 +266,7 @@ pub const Toasts = struct {
             toasts.remove(@intCast(at));
             break;
         };
-        if (toasts.count == TOAST_MAX) toasts.remove(0);
+        if (toasts.count == TOAST_MAX) toasts.drop_one();
         const shown = clip_utf8(text, TEXT_BYTES_MAX);
         var toast: Toast = .{
             .kind = .undo,
@@ -335,11 +337,11 @@ pub const Toasts = struct {
     }
 
     /// Runs the newest Undo toast on ⌘Z when outside an active text edit
-    /// (src/gui/app_toasts.odin:146).
+    /// (src/gui/app_toasts.odin:146). A toast that waits unseen keeps its action.
     pub fn undo_key(toasts: *Toasts, allow_undo: bool) Action {
         if (!allow_undo) return .none;
         var index = toasts.count;
-        while (index > 0) {
+        while (index > toasts.waiting) {
             index -= 1;
             if (toasts.list[index].undo_kind.is_undoable()) {
                 return toasts.undo_toast(index);
@@ -370,8 +372,25 @@ pub const Toasts = struct {
         }
     }
 
+    /// Moves the end of each toast that waited since the last frame on by the time between.
+    fn hold_waiting(toasts: *Toasts, now_ms: u64) void {
+        assert(toasts.waiting <= toasts.count);
+        const waited = now_ms -| toasts.waiting_ms;
+        for (toasts.list[0..toasts.waiting]) |*toast| toast.until_ms +|= waited;
+        toasts.waiting_ms = now_ms;
+    }
+
+    /// Makes room for a new toast: the oldest goes, but an error that waits unseen goes last.
+    fn drop_one(toasts: *Toasts) void {
+        assert(toasts.count > 0);
+        var index: u32 = 0;
+        while (index < toasts.waiting and toasts.list[index].kind == .failure) index += 1;
+        toasts.remove(if (index < toasts.count) index else 0);
+    }
+
     pub fn remove(toasts: *Toasts, index: u32) void {
         assert(index < toasts.count);
+        if (index < toasts.waiting) toasts.waiting -= 1;
         const rest = toasts.list[index + 1 .. toasts.count];
         @memmove(toasts.list[index .. toasts.count - 1], rest);
         toasts.count -= 1;
@@ -556,7 +575,7 @@ fn error_card(ctx: *Context, card: *const Card, height: *f32, button: []const u8
     const label = measure.label(.{ .role = .ui }, button);
     const padding = 2 * metrics.gap(.md);
     const count_float: f32 = @floatFromInt(card.count);
-    const room = @max(0, metrics.size.height - card.lift_y - 2 * metrics.gap(.xxl) -
+    const room = @max(0, metrics.size.height - card.lift_y - metrics.gap(.xxl) - card.top_y -
         (count_float - 1) * metrics.gap(.md));
     const rows = @floor((room / count_float - padding) / label.height);
     const limit: u8 = @intFromFloat(std.math.clamp(rows, 1, ERROR_LINES_MAX));
@@ -595,10 +614,23 @@ fn popup_card_top(ctx: *const Context, toast_width: f32) ?f32 {
     return if (box.x + box.width > toasts_x) box.y else null;
 }
 
-/// How many toasts fit between the top inset of the window and `base_y`.
-fn toasts_above(ctx: *const Context, base_y: f32) u32 {
+/// The highest base of a lifted stack: over it the toasts would cover the tab bar.
+fn base_y_min(ctx: *const Context) f32 {
+    return 8 * ctx.metrics.line;
+}
+
+/// The highest top of a stack above an open card: the top inset of the window, or the tab bar.
+fn stack_top_y(ctx: *const Context) f32 {
+    const inset = ctx.metrics.gap(.xxl);
+    const tabs = ctx.box_of(ctx.find_tag("center_tabs") orelse return inset) orelse return inset;
+    return @max(inset, tabs.y + tabs.height);
+}
+
+/// How many toasts fit between `top_y` and `base_y`.
+fn toasts_above(ctx: *const Context, top_y: f32, base_y: f32) u32 {
+    if (base_y < base_y_min(ctx)) return 0;
     const gap = ctx.metrics.gap(.md);
-    const rows = @floor((base_y - ctx.metrics.gap(.xxl) + gap) / (ToastCard.height(ctx) + gap));
+    const rows = @floor((base_y - top_y + gap) / (ToastCard.height(ctx) + gap));
     return @intFromFloat(std.math.clamp(rows, 0, @as(f32, @floatFromInt(TOAST_MAX))));
 }
 
@@ -608,14 +640,13 @@ fn toasts_above(ctx: *const Context, base_y: f32) u32 {
 pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
     const margin = ctx.metrics.gap(.xxl);
     const gap = ctx.metrics.gap(.md);
-    const min_y = 8 * ctx.metrics.line;
     const base = ctx.metrics.size.height - margin;
     if (popup_card_top(ctx, toast_width)) |top| return @min(base, top - gap);
     const composer_id = ctx.find_tag("composer_area") orelse
         ctx.find_tag("prompt_card") orelse return base;
     const c = ctx.box_of(composer_id) orelse return base;
     if (c.x + c.width > ctx.metrics.size.width - toast_width - margin and
-        c.y < base and c.y - gap >= min_y)
+        c.y < base and c.y - gap >= base_y_min(ctx))
     {
         return @min(base, c.y - gap);
     }
@@ -656,7 +687,9 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const lift_y = if (pixel and base_y < default_base) default_base - base_y else 0;
     const card_top = if (pixel) popup_card_top(ctx, toast_w) else null;
     if (pixel) follow_card(toasts, ctx, card_top);
-    const shown_max = if (card_top != null) toasts_above(ctx, base_y) else TOAST_MAX;
+    const top_y = if (card_top != null) stack_top_y(ctx) else ctx.metrics.gap(.xxl);
+    const shown_max = if (card_top != null) toasts_above(ctx, top_y, base_y) else TOAST_MAX;
+    toasts.hold_waiting(now);
     if (shown_max == 0) {
         toasts.waiting = toasts.count;
         return .none;
@@ -666,9 +699,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     while (index > 0) {
         index -= 1;
         const toast = &toasts.list[index];
-        if (held or index < toasts.waiting) {
-            toast.until_ms = @max(toast.until_ms, now + HOLD_MS);
-        }
+        if (held) toast.until_ms = @max(toast.until_ms, now + HOLD_MS);
         if (now >= toast.until_ms) toasts.remove(index);
     }
     if (toasts.count == 0) ctx.refresh(@src());
@@ -686,6 +717,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             .count = toasts.count - first,
             .width = toast_w,
             .lift_y = lift_y,
+            .top_y = top_y,
         };
         try elements.mount(ctx, Card, &card, Card.render);
         switch (card.pressed) {
@@ -720,6 +752,8 @@ const Card = struct {
     count: u32,
     width: f32,
     lift_y: f32,
+    /// The highest top that the stack may take.
+    top_y: f32,
     pressed: Press = .none,
     /// The text that fits in one line, until the frame has it.
     line_buffer: [CutLabel.LINE_BYTES_MAX]u8 = undefined,
@@ -890,6 +924,20 @@ test "toasts: a fifth drops the oldest, and the newest is last" {
     try std.testing.expectEqualStrings("e1", toasts.items()[0].text());
     try std.testing.expectEqualStrings("e4", toasts.items()[TOAST_MAX - 1].text());
     try std.testing.expectEqual(ERROR_MS, toasts.items()[0].until_ms);
+}
+
+test "toasts: a new toast drops one that was seen before an error that waits unseen" {
+    var toasts: Toasts = .{};
+    toasts.push_error("unseen", 0);
+    toasts.push(.info, "also unseen", 100);
+    toasts.push(.info, "seen", 100);
+    toasts.push(.info, "newest", 100);
+    toasts.waiting = 2;
+    toasts.push(.info, "next", 100);
+    try std.testing.expectEqual(TOAST_MAX, toasts.count);
+    try std.testing.expectEqualStrings("unseen", toasts.items()[0].text());
+    try std.testing.expectEqualStrings("seen", toasts.items()[1].text());
+    try std.testing.expectEqual(1, toasts.waiting);
 }
 
 test "toasts: repeats match the kind and the bytes beyond the visible prefix" {

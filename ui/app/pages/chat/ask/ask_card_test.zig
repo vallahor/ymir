@@ -961,24 +961,61 @@ test "ask card: only the notices that fit above a tall card show, and the older 
     screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 500 }, 1);
     try screen.settle();
     screen.app.toasts.push(.info, "The parser is ready", screen.t.clock_ms + 4000);
+    screen.app.toasts.push(.info, "The build is ready", std.math.maxInt(u32));
     screen.app.toasts.observe_disk(15 << 30);
     try screen.settle();
+    // There is no room between the tab bar and the card: all wait.
+    try testing.expect(screen.ctx.find_tag("toast") == null);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 640 }, 1);
+    try screen.settle();
     const tall = try rect_of(&screen, "card");
-    const newest = try rect_of(&screen, "toast");
-    try testing.expectEqual(tall.y - 8, newest.y + newest.height);
-    try testing.expect(newest.y >= 24);
+    const above = try rect_of(&screen, "toast");
+    const tabs = try rect_of(&screen, "center_tabs");
+    try testing.expectEqual(tall.y - 8, above.y + 2 * above.height + 8);
+    try testing.expect(above.y >= tabs.y + tabs.height);
+    try testing.expect(screen.shows("The build is ready"));
     try testing.expect(!screen.shows("The parser is ready"));
-    // The time of a notice that nobody can read does not run.
+    // ⌘Z takes back only what the user can see.
+    screen.app.toasts.list[0].undo_kind = .restore_layout;
+    try testing.expectEqual(.none, screen.app.toasts.undo_key(true));
+    screen.app.toasts.list[0].undo_kind = .info;
+    // The time of a notice does not run while it waits, so it then shows for all of its 4000 ms.
     screen.t.clock_ms += 60_000;
     try screen.settle();
-    try testing.expectEqual(2, screen.app.toasts.count);
-    screen.t.frame_metrics = pixels;
+    try testing.expectEqual(3, screen.app.toasts.count);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 900 }, 1);
     try screen.settle();
     try testing.expect(screen.shows("The parser is ready"));
-    // Then it goes at its time, as each notice.
-    screen.t.clock_ms += 60_000;
+    screen.t.clock_ms += 2000;
     try screen.settle();
-    try testing.expectEqual(1, screen.app.toasts.count);
+    try testing.expect(screen.shows("The parser is ready"));
+    screen.t.clock_ms += 2000;
+    try screen.settle();
+    try testing.expect(!screen.shows("The parser is ready"));
+    try testing.expectEqual(2, screen.app.toasts.count);
+}
+
+test "ask card: the notices above a tall card never cover the tab bar" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(THREE);
+    screen.app.toasts.push(.info, "The parser is ready", std.math.maxInt(u32));
+    const LONG: [360]u8 = @splat('w');
+    screen.app.toasts.push(.failure, &LONG, std.math.maxInt(u32));
+    var shown: u32 = 0;
+    var height: f32 = 260;
+    while (height <= 900) : (height += 20) {
+        screen.t.frame_metrics = .pixels(.{ .width = 900, .height = height }, 1);
+        try screen.settle();
+        const strip = try rect_of(&screen, "center_tabs");
+        const id = screen.ctx.find_tag("toast") orelse continue;
+        const toast = screen.ctx.box_of(id) orelse return error.TagNotFound;
+        shown += 1;
+        try testing.expect(toast.y >= strip.y + strip.height);
+        try testing.expect(toast.y + toast.height <= (try rect_of(&screen, "card")).y);
+    }
+    try testing.expect(shown > 0);
 }
 
 test "ask card: the note keeps globs, dunder names and code; only paired bold marks go" {
