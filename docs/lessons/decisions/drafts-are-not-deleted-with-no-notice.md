@@ -14,5 +14,5 @@ The 51st draft deleted the oldest one with no notice.
 
 ## Fix
 
-User decision 2026-12-22: raise the limit. At the limit, tell the user and let the user
+User decision 2026-12-22: raise the limit to 200. At the limit, tell the user and let the user
 choose what to discard. Never delete a draft with no notice.
