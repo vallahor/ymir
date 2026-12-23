@@ -265,7 +265,9 @@ pub const TOOLS = [_]Tool{
             "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
             "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}," ++
             "\"idempotency_key\":{\"type\":\"string\"}," ++
-            "\"source_revision\":{\"type\":\"string\",\"enum\":[\"latest\",\"pinned\"]}}}",
+            "\"source_revision\":{\"type\":\"string\",\"enum\":[\"latest\",\"pinned\"]}," ++
+            "\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"}," ++
+            "\"models\":{\"type\":\"object\"}}}",
         .effect = .agents,
         .fields = &.{
             "action",

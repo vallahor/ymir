@@ -17861,8 +17861,21 @@ test "codemode edit: a list read records its lines; edits={} with find= names bo
     try expect_has(moved.text, "ONE\nONE2\ntwo\nTHREE\nfour");
     try testing.expect(std.mem.find(u8, moved.text, "not previously read") == null);
 
+    // Find items alone are steps; a file over 1 MiB that the call names is edited too.
+    const big = try tree.memory.allocator().alloc(u8, 2 << 20);
+    @memset(big, '\n');
+    @memcpy(big[0..3], "two");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big });
+    const found = try tree.run(
+        \\edit{path="big.txt", edits={{find="two", with="2"}}}
+        \\return read{path="big.txt", lines={1,2}}.content
+    );
+    errdefer std.debug.print("found: {s}\n", .{found.text});
+    try testing.expect(!found.is_error);
+    try testing.expect(std.mem.startsWith(u8, found.text, "2\n"));
+
     const item = try tree.run(
-        \\edit{path="l2.txt", edits={{find="two", with="2"}}}
+        \\edit{path="l2.txt", edits={{find="two", with="2"}, {line=1, replace="x"}}}
     );
     errdefer std.debug.print("item: {s}\n", .{item.text});
     try testing.expect(item.is_error);

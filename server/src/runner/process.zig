@@ -3356,6 +3356,14 @@ fn is_subscription(id: []const u8) bool {
         std.mem.eql(u8, id, CodexLogin.PROVIDER);
 }
 
+/// The provider runs on a subscription or OAuth login, not on an API key.
+fn is_login(entries: []const plugin.Registry.Entry, id: []const u8) bool {
+    // An agent program (Claude Code, Antigravity, Codex) has its own login.
+    if (is_subscription(id) or backend_products.parse_id(id) != null) return true;
+    const provider = plugin_provider_of(entries, id) orelse return false;
+    return provider.credential_strategy != null;
+}
+
 /// A Claude Code token from the environment is a fallback to the explicit Ymir token.
 const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
@@ -5302,6 +5310,9 @@ const Models = struct {
                 }
             }
         }
+        const entries: []const plugin.Registry.Entry =
+            if (models.fold_plugins) |host| host.registry.entries else &.{};
+        for (list.items) |*row| row.login = is_login(entries, row.provider);
         models.last_refresh_due = due_refresh;
         if (scope == .session and use_disk_cache and due_refresh.count() > 0) {
             models.kick_background_refresh(due_refresh);
