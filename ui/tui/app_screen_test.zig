@@ -4428,7 +4428,7 @@ test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter se
     try rig.quit();
 }
 /// The busy rule with its spinner frame and elapsed time masked: they change with the clock.
-const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt";
+const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt · Enter queues · Alt+Enter steers";
 
 /// `rows` with each busy rule shown as `ACTIVITY_RULE`.
 fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
@@ -4439,7 +4439,8 @@ fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
         if (!first) try out.writer.writeByte('\n');
         first = false;
         const working = std.mem.find(u8, line, " Working ") != null;
-        const interrupt = std.mem.find(u8, line, " · Esc to interrupt ─") != null;
+        const keys = " · Esc to interrupt · Enter queues · Alt+Enter steers ─";
+        const interrupt = std.mem.find(u8, line, keys) != null;
         if (working and interrupt and std.mem.startsWith(u8, line, "── ")) {
             try out.writer.writeAll(ACTIVITY_RULE);
         } else {
@@ -4451,6 +4452,24 @@ fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
 
 /// The row of the busy rule over the framed editor.
 const ACTIVITY_ROW = 18;
+test "tui composer hint: 80 and 40 columns name both send keys while a turn runs" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    for ([_]u16{ 80, 40 }, [_][]const u8{
+        " Working 0s · Esc to interrupt · Enter queues · Alt+Enter steers ─",
+        " Enter queue · Alt+Enter steer ─",
+    }) |cols, hint| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .cols = cols });
+        defer rig.deinit();
+        const idle = try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW);
+        try testing.expect(std.mem.find(u8, idle, "Enter") == null);
+        try write_all(rig.pty.master, "start\r");
+        try rig.expect_turn("start", "steer");
+        try rig.wait_for(hint);
+        try rig.quit();
+    }
+}
 
 test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.completed" {
     // skip: missing test_options.ymir_tui build artifact.
@@ -4463,10 +4482,11 @@ test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.c
     try rig.wait_for("Esc to interrupt");
     const first = try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW);
     try testing.expect(std.mem.startsWith(u8, first, "── "));
-    try testing.expect(std.mem.find(u8, first, " Working 0s · Esc to interrupt ─") != null);
+    const keys = " · Esc to interrupt · Enter queues · Alt+Enter steers ─";
+    try testing.expect(std.mem.find(u8, first, " Working 0s" ++ keys) != null);
     // No key and no event comes: only the tick of the turn draws the next frame.
     try rig.wait_gone(first[0 .. first.len - 1]);
-    try rig.wait_for(" Working 1s · Esc to interrupt ─");
+    try rig.wait_for(" Working 1s" ++ keys);
     rig.seq += 1;
     var buffer: [256]u8 = undefined;
     try send(rig.peer, try std.mem.print(
