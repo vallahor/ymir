@@ -54,7 +54,10 @@ pub const Mods = bitpack struct(u16) {
     /// The cell is on the selection fill. It is no SGR attribute: `diff.resolve` shows it in
     /// reverse video where the colors cannot set it apart (16 colors, no colors).
     selection: bool = false,
-    _padding: u4 = 0,
+    /// The cell marks one row of an image (`graphics.zig`), which takes the mark away before
+    /// the frame goes to the terminal.
+    image: bool = false,
+    _padding: u3 = 0,
 };
 
 /// An index into the URL table of one buffer, plus one; `none` is no link.
