@@ -92,6 +92,11 @@ pub const ColorToken = enum(u8) {
     accent_ink,
     /// The accent fill of a pressed control.
     accent_active,
+
+    /// The color of a state for its words: `accent` is a fill, so words take `accent_text`.
+    pub fn text_ink(token: ColorToken) ColorToken {
+        return if (token == .accent) .accent_text else token;
+    }
 };
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its

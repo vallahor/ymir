@@ -327,7 +327,7 @@ pub const QuickSwitcher = struct {
                 const row_st = session_row_status(app, idx);
                 if (row_st != .idle) {
                     const st_lbl = sidebar.status_label(row_st);
-                    const st_col = sidebar.status_icon(row_st).color;
+                    const st_col = sidebar.status_icon(row_st).color.text_ink();
                     item.set_status(st_lbl, st_col);
                 } else if (app.is_current(idx)) {
                     item.set_status("Active", .accent_text);
@@ -882,6 +882,7 @@ test "quick switcher: fuzzy ranking unifies sessions, projects, worktrees, files
             .session => {
                 saw_session = true;
                 try testing.expectEqualStrings("Running", item.status_text());
+                try testing.expectEqual(.accent_text, item.status_color);
             },
             .worktree => {
                 saw_worktree = true;

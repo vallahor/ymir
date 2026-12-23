@@ -1024,8 +1024,8 @@ fn line(
     const shown = if (center) fit_role(ctx, role, bytes, width, &buffer) else bytes;
     const box = div().w(.{ .fixed = width }).overflow_x_hidden();
     if (center) _ = box.justify_center();
-    return box.child(elements.fmt_text("{s}", .{shown}).text_role(role).text_color(color)
-        .whitespace_nowrap());
+    return box.child(elements.fmt_text("{s}", .{shown}).text_role(role)
+        .text_color(color.text_ink()).whitespace_nowrap());
 }
 
 /// The kind line: the role's icon, role/agent, and optional live model+effort pill.
@@ -1059,7 +1059,7 @@ fn role_line(ctx: *const Context, view: *const View, width: f32) Element {
             .child(div().tag("card_model_badge").bg(.raised).rounded(.round)
             .px(.text_pad).py(.xs)
             .child(elements.fmt_text("{s}", .{view.model_badge}).text_role(.small)
-            .text_color(.accent).whitespace_nowrap()));
+            .text_color(.accent_text).whitespace_nowrap()));
     }
     return row;
 }

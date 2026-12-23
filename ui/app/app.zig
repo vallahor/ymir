@@ -5457,10 +5457,7 @@ pub const App = struct {
                 .{
                     .tag = "subagent_bar_state",
                     .text = if (state_said) "" else caption,
-                    .color = switch (snap.state.color()) {
-                        .accent => .accent_text,
-                        else => |color| color,
-                    },
+                    .color = snap.state.color().text_ink(),
                 },
             };
             for (header_parts, 0..) |part, index| {
