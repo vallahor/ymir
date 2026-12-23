@@ -103,6 +103,48 @@ test "script card: one call shows its subject, and a script that runs shows its 
     try expect_summary("local a = 1", "running", "", &.{});
 }
 
+test "script card: only a stop that its details name is quiet, live and after a load" {
+    const cases = [_]struct { details: []const u8, phase: script_card.Phase }{
+        .{ .details = "{\"stop_reason\":\"cancelled\"}", .phase = .stopped },
+        .{ .details = "{\"stop_reason\":\"steered\"}", .phase = .stopped },
+        .{ .details = "{\"stop_reason\":\"turn_failed\"}", .phase = .failed },
+        .{ .details = "{\"stop_reason\":\"backend_ended\"}", .phase = .failed },
+        .{ .details = "{\"stop_reason\":\"host_ended\"}", .phase = .failed },
+        // An older server gave no cause.
+        .{ .details = "null", .phase = .failed },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cases) |case| for ([_][]const u8{ "failed", "interrupted" }) |turn_status| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.details, turn_status });
+        const item = try arena.print(
+            "{{\"id\":\"s\",\"turn\":\"t_1\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+                "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"a()\"}}," ++
+                "\"result\":{s},\"error\":\"interrupted\"}}}}",
+            .{case.details},
+        );
+        var live: timeline_file.Timeline = .init(testing.allocator);
+        defer live.deinit();
+        try apply(&live, arena, item);
+        try testing.expectEqual(case.phase, script_card.Phase.of(live.row(0)));
+
+        const text = try arena.print(
+            "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\"," ++
+                "\"last_seq\":1}},\"turn\":{{\"id\":\"t_1\",\"status\":\"{s}\"}}," ++
+                "\"items\":[{s}]}}",
+            .{ turn_status, item },
+        );
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, text, .{
+            .ignore_unknown_fields = true,
+        });
+        var loaded: timeline_file.Timeline = .init(testing.allocator);
+        defer loaded.deinit();
+        try loaded.load(arena, snapshot);
+        try testing.expectEqual(case.phase, script_card.Phase.of(loaded.row(0)));
+    };
+}
+
 test "script card: the reason follows the last failure head, never the script's own output" {
     const Case = struct {
         text: []const u8,

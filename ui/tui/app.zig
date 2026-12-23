@@ -22,6 +22,9 @@ const wire = client_file.wire;
 const Client = client_file.Client;
 const ask = client_file.ask;
 const Timeline = client_file.timeline.Timeline;
+const lua_format = client_file.lua_format;
+const script_card = client_file.script_card;
+const RowView = client_file.timeline.RowView;
 const Allocator = std.mem.Allocator;
 const App = @This();
 pub const Error = client_file.timeline.Error || client_file.client.Error || error{NoSnapshot};
@@ -2292,7 +2295,8 @@ pub fn last_reply(app: *const App) ?[]const u8 {
     return null;
 }
 
-/// The source of the newest script in the chat, as it ran; null when there is none.
+/// The code of the newest script in the chat; null when there is none. In the view as executed
+/// it is the code that ran, and in the formatted view the code as the model wrote it.
 pub fn last_script(app: *const App) ?[]const u8 {
     const source = app.chat_timeline();
     var index = source.row_count();
@@ -2300,9 +2304,21 @@ pub fn last_script(app: *const App) ?[]const u8 {
         index -= 1;
         const row = source.row(index);
         if (row.detail != .tool or row.detail.tool.verb != .codemode) continue;
-        if (row.subject.len > 0) return row.subject;
+        if (row.subject.len == 0) continue;
+        return if (app.shows_executed(row)) script_card.source_of(row) else row.subject;
     }
     return null;
+}
+
+/// Whether the card of script `row` shows its code as it ran: by the switch, or because the
+/// code has no layout.
+fn shows_executed(app: *const App, row: RowView) bool {
+    if (app.script_executed) return true;
+    // With no repair the two views copy the same bytes.
+    if (row.source.len == 0) return false;
+    var script = lua_format.Script.init(app.gpa, row.source, &.{}) catch return true;
+    defer script.deinit(app.gpa);
+    return !script.has_layout(row.state == .running);
 }
 
 fn copy_script(app: *App) InputOutcome {

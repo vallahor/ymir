@@ -1496,13 +1496,44 @@ const STORE_KEY_MAX: usize = 1024;
 const STORE_KEY_PREFIX: usize = 900;
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
-/// call. `gpa` holds the parse and the run.
+/// call. `gpa` holds the parse and the run. When the code that ran is not `script`, the details
+/// say so, for the views that show it: `source` is the whole code after a repair (`error_line`
+/// is a line of it), and `resumed` says that `error_line` is a line of the kept script.
 pub fn run(
     gpa: Allocator,
     arena: Allocator,
     catalog: Catalog,
     script: []const u8,
     options: Options,
+) Allocator.Error!Result {
+    var ran: Ran = .{ .source = script };
+    var result = try run_source(gpa, arena, catalog, script, options, &ran);
+    const is_repaired = !std.mem.eql(u8, ran.source, script);
+    if (!is_repaired and !ran.is_resume) return result;
+    const details = result.details_json;
+    assert(details.len > 1 and details[details.len - 1] == '}');
+    result.details_json = try std.mem.concat(arena, u8, &.{
+        details[0 .. details.len - 1],
+        if (is_repaired) ",\"source\":" else "",
+        if (is_repaired) try std.json.Stringify.valueAlloc(arena, ran.source, .{}) else "",
+        if (ran.is_resume) ",\"resumed\":true}" else "}",
+    });
+    return result;
+}
+
+/// The code of one run: the arguments' code or its repair, and whether it resumed a kept run.
+const Ran = struct {
+    source: []const u8,
+    is_resume: bool = false,
+};
+
+fn run_source(
+    gpa: Allocator,
+    arena: Allocator,
+    catalog: Catalog,
+    script: []const u8,
+    options: Options,
+    ran: *Ran,
 ) Allocator.Error!Result {
     const budget_guard: ?WindowGuard = if (options.budget_inputs) |inputs|
         .enter_with_budget(inputs)
@@ -1518,6 +1549,7 @@ pub fn run(
         );
     }
     const repaired = try repair.escapes(arena, script);
+    ran.source = repaired;
     var kept: ?*resume_module.Kept = null;
     if (options.kept) |slot| {
         switch (try resume_module.parse_continue(gpa, arena, repaired)) {
@@ -1534,15 +1566,18 @@ pub fn run(
                 resume_module.CONTINUE_ALONE,
                 repaired.len,
             ),
-            .spec => |spec| return resume_run(
-                gpa,
-                arena,
-                catalog,
-                slot,
-                spec.to_args(),
-                repaired.len,
-                options,
-            ),
+            .spec => |spec| {
+                ran.is_resume = true;
+                return resume_run(
+                    gpa,
+                    arena,
+                    catalog,
+                    slot,
+                    spec.to_args(),
+                    repaired.len,
+                    options,
+                );
+            },
         }
         switch (try resume_module.form(gpa, arena, repaired)) {
             .other => {},
@@ -1558,15 +1593,18 @@ pub fn run(
                 resume_module.RESUME_ALONE,
                 repaired.len,
             ),
-            .args => |args| return resume_run(
-                gpa,
-                arena,
-                catalog,
-                slot,
-                args,
-                repaired.len,
-                options,
-            ),
+            .args => |args| {
+                ran.is_resume = true;
+                return resume_run(
+                    gpa,
+                    arena,
+                    catalog,
+                    slot,
+                    args,
+                    repaired.len,
+                    options,
+                );
+            },
         }
         kept = try resume_module.Kept.create(gpa, options.mem_limit);
     }
@@ -1624,6 +1662,7 @@ pub fn run(
         long_rep = try repair.long_strings(gpa, arena, err_source, err_message);
     }
     if (long_rep) |rep| {
+        ran.source = rep.fixed.source;
         if (options.kept) |slot| {
             var resumed: ?Result = null;
             switch (try resume_module.parse_continue(gpa, arena, rep.fixed.source)) {
@@ -1640,15 +1679,18 @@ pub fn run(
                     resume_module.CONTINUE_ALONE,
                     rep.fixed.source.len,
                 ),
-                .spec => |spec| resumed = try resume_run(
-                    gpa,
-                    arena,
-                    catalog,
-                    slot,
-                    spec.to_args(),
-                    rep.fixed.source.len,
-                    options,
-                ),
+                .spec => |spec| {
+                    ran.is_resume = true;
+                    resumed = try resume_run(
+                        gpa,
+                        arena,
+                        catalog,
+                        slot,
+                        spec.to_args(),
+                        rep.fixed.source.len,
+                        options,
+                    );
+                },
             }
             if (resumed == null) {
                 switch (try resume_module.form(gpa, arena, rep.fixed.source)) {
@@ -1665,15 +1707,18 @@ pub fn run(
                         resume_module.RESUME_ALONE,
                         rep.fixed.source.len,
                     ),
-                    .args => |args| resumed = try resume_run(
-                        gpa,
-                        arena,
-                        catalog,
-                        slot,
-                        args,
-                        rep.fixed.source.len,
-                        options,
-                    ),
+                    .args => |args| {
+                        ran.is_resume = true;
+                        resumed = try resume_run(
+                            gpa,
+                            arena,
+                            catalog,
+                            slot,
+                            args,
+                            rep.fixed.source.len,
+                            options,
+                        );
+                    },
                 }
             }
             if (resumed) |*result| {
@@ -1697,6 +1742,8 @@ pub fn run(
         );
         return result;
     }
+    // `source` can be in the kept memory, which goes with this call; `repaired` has its bytes.
+    if (err_source.ptr == script.ptr) ran.source = script;
     const body = if (err_message.len > 0) err_message else "the script does not parse";
     return read_ahead(arena, try syntax_refusal(arena, err_source, body, catalog, null), &options);
 }

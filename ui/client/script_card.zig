@@ -362,7 +362,13 @@ pub fn output_of(script: RowView) []const u8 {
     return if (std.mem.eql(u8, script.body, NO_OUTPUT)) "" else script.body;
 }
 
-/// Whether the server changed the script before it ran: the code is the code as written.
+/// The code that ran: the source that the server repaired, or the code as the model wrote it.
+/// The spans of the block, the failed line and the views all belong to it.
+pub fn source_of(script: RowView) []const u8 {
+    return if (script.source.len > 0) script.source else script.subject;
+}
+
+/// Whether the server changed the script before it ran.
 pub fn is_repaired(script: RowView) bool {
     return std.mem.startsWith(u8, script.body, REPAIRED_HEAD);
 }

@@ -844,6 +844,34 @@ pub const COMMAND_DENIED = "the user denied it";
 const OPEN_TOOLS_MAX = 64;
 /// The error of a tool call that the end of its turn stopped.
 pub const TOOL_INTERRUPTED = "interrupted";
+
+/// Why the runner ended an open tool call: the `stop_reason` of its details. Only `cancelled`
+/// (the user) and `steered` (a message) are stops that a person asked for.
+const ToolStop = enum {
+    cancelled,
+    steered,
+    /// The turn ended with an error.
+    turn_failed,
+    /// The turn was done, and the call never ended.
+    turn_ended,
+    /// The backend's process or stream ended before the turn did.
+    backend_ended,
+    /// A limit of the session ended the turn.
+    run_limit,
+    /// A second call with the same id took its place.
+    replaced,
+    /// The session closed with the call open.
+    host_closed,
+    /// The runner of the call died: the session opened again.
+    host_ended,
+
+    /// The result of an open call that ends for this reason.
+    fn output(stop: ToolStop) ToolOutput {
+        return .{ .error_text = TOOL_INTERRUPTED, .details = switch (stop) {
+            inline else => |tag| "{\"stop_reason\":\"" ++ @tagName(tag) ++ "\"}",
+        } };
+    }
+};
 /// The text of the notice that a stop adds (src/i18n/i18n.odin:892).
 const INTERRUPTED_MARK = "Interrupted";
 
@@ -1338,11 +1366,50 @@ fn end_stale_turn(runner: *Runner) !void {
     const turn = try runner.writer.stale_turn(&buffer) orelse return;
     var copy: [256]u8 = undefined;
     @memcpy(copy[0..turn.len], turn);
+    try runner.end_stale_tools(copy[0..turn.len]);
     _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol
         .TurnCompletedData{
         .status = .interrupted,
         .usage = zero_usage,
     }, null);
+}
+
+/// The tool calls that `turn` left open when its runner died end failed, in start order.
+fn end_stale_tools(runner: *Runner, turn: []const u8) !void {
+    assert(!runner.busy());
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stale: std.ArrayList(OpenTool) = .empty;
+    {
+        var statement = try runner.writer.db.prepare(
+            "SELECT id, json_extract(data, '$.data.\"x-ymir/call_id\"'), " ++
+                "json_extract(data, '$.data.tool'), json_extract(data, '$.data.args'), " ++
+                "json_extract(data, '$.data.parent'), json_extract(data, '$.data.started_ms') " ++
+                "FROM item WHERE kind = 'tool_call' AND json_valid(data) " ++
+                "AND json_extract(data, '$.status') = 'running' " ++
+                "AND json_extract(data, '$.turn') = ? ORDER BY seq LIMIT ?",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, turn);
+        try statement.bind_int(2, OPEN_TOOLS_MAX);
+        while (try statement.step()) try stale.append(arena, .{
+            .item = try arena.dupe(u8, statement.column_text(0)),
+            .call_id = try arena.dupe(u8, statement.column_text(1)),
+            .name = try arena.dupe(u8, statement.column_text(2)),
+            .args = try arena.dupe(u8, statement.column_text(3)),
+            .parent = try arena.dupe(u8, statement.column_text(4)),
+            .started_ms = statement.column_int(5),
+        });
+    }
+    if (stale.items.len == 0) return;
+    // The items name the turn that ran them.
+    try runner.turn.appendSlice(runner.gpa, turn);
+    defer runner.turn.clearRetainingCapacity();
+    for (stale.items) |*tool| {
+        const ended = ToolStop.host_ended.output();
+        try runner.publish_tool_item(.@"item.completed", tool, .failed, ended);
+    }
 }
 
 /// Ends the finds and the grammar jobs and waits for their threads. Call it before the
@@ -1369,7 +1436,7 @@ pub fn close(runner: *Runner) void {
             "runner: the approval was not cancelled at close: {t}",
             .{err},
         );
-        runner.end_turn(.interrupted, false) catch |err| std.log.warn(
+        runner.end_turn(.interrupted, .host_closed, false) catch |err| std.log.warn(
             "runner: the turn did not end at close: {t}",
             .{err},
         );
@@ -2601,8 +2668,8 @@ fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
         // started ends once, and the end of the call goes to the newer one.
         var stale = runner.take_open_tool(index);
         defer stale.free(gpa);
-        const interrupted: ToolOutput = .{ .error_text = TOOL_INTERRUPTED };
-        try runner.publish_tool_item(.@"item.completed", &stale, .failed, interrupted);
+        const replaced = ToolStop.replaced.output();
+        try runner.publish_tool_item(.@"item.completed", &stale, .failed, replaced);
     }
     if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
     try runner.open_tools.ensureUnusedCapacity(gpa, 1);
@@ -2669,9 +2736,10 @@ fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
     });
 }
 
-/// The turn ends before its tool calls: each open one ends failed with "interrupted", in start
-/// order. Their events take one session transaction; their lines go out after it commits.
-fn fail_open_tools(runner: *Runner) !void {
+/// The turn ends before its tool calls: each open one ends failed with "interrupted" and the
+/// reason `stop`, in start order. Their events take one session transaction; their lines go out
+/// after it commits.
+fn fail_open_tools(runner: *Runner, stop: ToolStop) !void {
     if (runner.open_tools.items.len == 0) return;
     var lines: std.Io.Writer.Allocating = .init(runner.gpa);
     defer lines.deinit();
@@ -2682,8 +2750,7 @@ fn fail_open_tools(runner: *Runner) !void {
         defer runner.drop_open_tools(ended);
         for (runner.open_tools.items) |*tool| {
             ended += 1;
-            const interrupted: ToolOutput = .{ .error_text = TOOL_INTERRUPTED };
-            try runner.publish_tool_item(.@"item.completed", tool, .failed, interrupted);
+            try runner.publish_tool_item(.@"item.completed", tool, .failed, stop.output());
         }
     }
     try runner.end_publish_batch(wire, &lines);
@@ -2901,8 +2968,14 @@ fn workflow_directive(
     return chips.build_directive(arena, runner.io, runner.work, runner.home, text);
 }
 
-/// Ends the running turn. `drain`: the first queued prompt starts the next turn.
-fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
+/// Ends the running turn; `stop` is the reason that its open tool calls name. `drain`: the first
+/// queued prompt starts the next turn.
+fn end_turn(
+    runner: *Runner,
+    status: protocol.TurnStatus,
+    stop: ToolStop,
+    drain: bool,
+) !void {
     assert(runner.busy());
     runner.agent_waiting = false;
     {
@@ -2912,7 +2985,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
         const events = runner.open_tools.items.len + runner.open_items_count();
         const wire = runner.begin_publish_batch(&lines, events);
         errdefer runner.abort_publish_batch(wire, &lines);
-        try runner.fail_open_tools();
+        try runner.fail_open_tools(stop);
         try runner.close_reasoning(if (status == .failed) .failed else .completed);
         // A stop is no failure of the streamed answer: the turn says it was interrupted
         // (reference: src/runner/runner.odin:770-771). A failure closes its message with the
@@ -3008,7 +3081,8 @@ pub fn step(runner: *Runner) !void {
             return;
         }
     }
-    const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
+    const output = runner.agent.next() orelse
+        return runner.end_turn(.completed, .turn_ended, true);
     switch (output) {
         .user_item => |user| try runner.publish_user_item(user),
         .message_start => {
@@ -3051,7 +3125,7 @@ pub fn step(runner: *Runner) !void {
         .thinking => |text| try runner.reasoning_delta(text),
         .done => {
             try runner.publish_run_ended();
-            try runner.end_turn(.completed, true);
+            try runner.end_turn(.completed, .turn_ended, true);
         },
         .approval => |approval| try runner.open_approval(approval),
         .pending => runner.agent_waiting = true,
@@ -3124,7 +3198,11 @@ pub fn step(runner: *Runner) !void {
             runner.message_has_fence = false;
             runner.message_highlight_closed_len = null;
             try runner.publish_run_ended();
-            try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
+            if (output == .ended) {
+                try runner.end_turn(.interrupted, .backend_ended, true);
+            } else {
+                try runner.end_turn(.failed, .turn_failed, true);
+            }
         },
     }
 }
@@ -3245,7 +3323,7 @@ fn ask_limit(runner: *Runner, data: *const protocol.UsageData, now: i64) !void {
     try runner.publish_notice_item(text);
     runner.last_text.clearRetainingCapacity();
     try runner.last_text.appendSlice(runner.gpa, text);
-    try runner.end_turn(.interrupted, true);
+    try runner.end_turn(.interrupted, .run_limit, true);
 }
 
 // Approvals
@@ -8479,7 +8557,7 @@ fn turn_interrupt(
     }
     try runner.cancel_approval();
     try runner.mark_interrupted();
-    try runner.end_turn(.interrupted, !has_then);
+    try runner.end_turn(.interrupted, if (has_then) .steered else .cancelled, !has_then);
     if (has_then) {
         const said_id = try runner.capture_user_said(arena, then.?.text, caller.author);
         if (said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);

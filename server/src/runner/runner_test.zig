@@ -3430,6 +3430,120 @@ test "runner: open tools: start, status, end and the turn end; each line after i
     try testing.expectEqual(runner.last_seq(), wire.last_seq);
 }
 
+/// The calls that are open when each turn of the end-of-turn tests ends.
+const OPEN_CALLS = [_]agent_seam.Output{
+    .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{\"code\":\"f()\"}" } },
+    .{ .tool_start = .{ .call_id = "c1/1", .name = "read", .args = "{}", .parent = "c1" } },
+};
+
+/// Fails unless both calls of `OPEN_CALLS` ended in `lines` with `stop_reason`, and with the
+/// error text that they always had.
+fn expect_stop_reason(lines: []const u8, stop_reason: []const u8) !void {
+    errdefer std.debug.print("{s}\n{s}\n", .{ stop_reason, lines });
+    var ended: u32 = 0;
+    var split = std.mem.splitScalar(u8, lines, '\n');
+    while (split.next()) |line| {
+        if (std.mem.find(u8, line, "\"type\":\"item.completed\"") == null) continue;
+        if (std.mem.find(u8, line, "\"kind\":\"tool_call\"") == null) continue;
+        ended += 1;
+        try testing.expect(std.mem.find(u8, line, "\"status\":\"failed\"") != null);
+        try testing.expect(std.mem.find(u8, line, "\"error\":\"interrupted\"") != null);
+        var buffer: [64]u8 = undefined;
+        const details = try std.mem.print(&buffer, "\"stop_reason\":\"{s}\"", .{stop_reason});
+        try testing.expect(std.mem.find(u8, line, details) != null);
+    }
+    try testing.expectEqual(OPEN_CALLS.len, ended);
+}
+
+test "runner: an open call ends with the cause that ended its turn" {
+    const End = union(enum) { output: agent_seam.Output, request: []const u8, close };
+    const interrupt = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\"";
+    const cases = [_]struct { end: End, stop_reason: []const u8 }{
+        .{
+            .end = .{ .output = .{ .failure = .{ .text = "http 500" } } },
+            .stop_reason = "turn_failed",
+        },
+        .{
+            .end = .{ .output = .{ .ended = "Claude Code ended before the turn was done" } },
+            .stop_reason = "backend_ended",
+        },
+        .{ .end = .{ .output = .done }, .stop_reason = "turn_ended" },
+        .{ .end = .{ .request = interrupt ++ "}}" }, .stop_reason = "cancelled" },
+        .{
+            .end = .{ .request = interrupt ++ ",\"then\":{\"text\":\"do this\"}}}" },
+            .stop_reason = "steered",
+        },
+        .{ .end = .close, .stop_reason = "host_closed" },
+    };
+    for (cases) |case| {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        const outputs = OPEN_CALLS ++ [_]agent_seam.Output{switch (case.end) {
+            .output => |output| output,
+            .request, .close => .pending,
+        }};
+        var script: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var options = fixture.options(fixture.root, null);
+        options.agent = script.agent();
+        var runner = try Runner.open(testing.allocator, testing.io, &out.writer, options);
+        {
+            defer runner.close();
+            try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+            for (0..STEPS_MAX) |_| {
+                if (runner.open_tools.items.len == OPEN_CALLS.len) break;
+                try runner.step();
+            }
+            try testing.expectEqual(OPEN_CALLS.len, runner.open_tools.items.len);
+            switch (case.end) {
+                .output => for (0..STEPS_MAX) |_| {
+                    if (runner.open_tools.items.len == 0) break;
+                    try runner.step();
+                },
+                .request => |line| try runner.handle_line(line),
+                .close => {},
+            }
+        }
+        try expect_stop_reason(out.written(), case.stop_reason);
+    }
+}
+
+test "runner: a call that a dead host left open ends when its session opens again" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = OPEN_CALLS ++ [_]agent_seam.Output{.pending};
+    var script: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script.agent();
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var runner = try Runner.open(testing.allocator, testing.io, &out.writer, options);
+        defer runner.close();
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+        for (0..STEPS_MAX) |_| {
+            if (runner.open_tools.items.len == OPEN_CALLS.len) break;
+            try runner.step();
+        }
+        try testing.expectEqual(OPEN_CALLS.len, runner.open_tools.items.len);
+        // The host dies: nothing ends the turn.
+        runner.turn.clearRetainingCapacity();
+    }
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    script.given = std.math.maxInt(u32);
+    var again = try Runner.open(testing.allocator, testing.io, &out.writer, options);
+    defer again.close();
+    try expect_stop_reason(out.written(), "host_ended");
+    const tool_at = std.mem.findLast(u8, out.written(), "\"kind\":\"tool_call\"").?;
+    const turn_at = std.mem.find(u8, out.written(), "\"type\":\"turn.completed\"").?;
+    try testing.expect(tool_at < turn_at);
+}
+
 const COMPACT_REQUEST =
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"context/compact\"," ++
     "\"params\":{\"session\":\"s_1\"}}";

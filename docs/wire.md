@@ -660,6 +660,7 @@ The server colours code; a client only draws. `x-ymir/highlight` is a list of en
 | `field` | The text | When |
 |---|---|---|
 | `args.code` | a codemode call's script | the language of the script (Lua) |
+| `result.source` | the whole code of a codemode call that the server repaired; replaces `args.code` | the language of the script (Lua) |
 | `output` | numbered `read` lines or declared source output | the grammar of the source path |
 | `result.patch` | a tool's typed patch | the path's grammar, on `+`, `-` and context lines |
 | `x-ymir/nested` | record `index` of a script's `x-ymir/nested` calls (`index` absent: 0) | the grammar of the record's path; offsets in the record's `details.patch` |

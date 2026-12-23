@@ -1400,11 +1400,12 @@ pub const ScriptCache = struct {
         row: timeline.RowView,
     ) Allocator.Error!*const lua_format.Script {
         const slot = &cache.slots[row.index % SLOTS];
-        const key = lua_format.Script.key_of(row.subject, row.block_code);
+        const source = script_card.source_of(row);
+        const key = lua_format.Script.key_of(source, row.block_code);
         if (slot.*) |*held| {
             if (held.key == key) return held;
         }
-        const script: lua_format.Script = try .init(gpa, row.subject, row.block_code);
+        const script: lua_format.Script = try .init(gpa, source, row.block_code);
         if (slot.*) |*held| held.deinit(gpa);
         slot.* = script;
         cache.formatted += 1;
@@ -2480,15 +2481,16 @@ fn draw_codemode_card(
     try draw_script_reason(lines, reason_text, indent);
 
     var code: ScriptCode = .{};
-    if (row.subject.len > 0 and (open or phase.is_failure())) {
+    const code_source = script_card.source_of(row);
+    if (code_source.len > 0 and (open or phase.is_failure())) {
         const shown = try scripts.get(app.gpa, row);
         code.has_layout = shown.has_layout(phase == .running);
         const executed = !code.has_layout or (open and app.script_executed);
         const form: lua_format.Form = if (executed) .executed else .formatted;
-        code.text = trim_trailing_newline(if (executed) row.subject else shown.text);
+        code.text = trim_trailing_newline(if (executed) code_source else shown.text);
         code.spans = if (executed) shown.source_spans else shown.text_spans;
         if (phase.is_failure()) {
-            code.failed = shown.statement_at(row.subject, row.detail.tool.error_line, form);
+            code.failed = shown.statement_at(code_source, row.detail.tool.error_line, form);
         }
     }
     var is_cut = false;

@@ -2761,7 +2761,7 @@ test "script card: a stop is quiet, a time limit or a run limit is a failure wit
     }
 }
 
-test "script card: a call that the end of its turn closed is quiet, with a chevron at rest" {
+test "script card: an old call that the end of its turn closed does not say who stopped it" {
     var f = try MarkdownFrame.init_tool(
         "codemode",
         "\"args\":{\"code\":\"text(1)\"},\"error\":\"interrupted\"",
@@ -2769,8 +2769,8 @@ test "script card: a call that the end of its turn closed is quiet, with a chevr
     );
     defer f.deinit();
     const drawn = try f.record();
-    try testing.expect(std.mem.find(u8, drawn, "color=muted \"stopped\"") != null);
-    try testing.expect(std.mem.find(u8, drawn, "icon=close") == null);
+    try testing.expect(std.mem.find(u8, drawn, "\"stopped\"") == null);
+    try testing.expect(std.mem.find(u8, drawn, "color=danger \"failed\"") != null);
     // The header has its chevron with no pointer on the row.
     try testing.expect(std.mem.find(u8, drawn, "icon=chevron_right") != null);
 }
@@ -3321,6 +3321,133 @@ test "script card: a running script with no output yet has no output section" {
     try testing.expect(std.mem.find(u8, open, "\"Output") == null);
 }
 
+/// The frame of the running script at the end of the chat, in a window of the final size.
+fn running_script_frame(f: *MarkdownFrame) ![]const u8 {
+    f.renderer.frame_metrics = .pixels(.{ .width = 560, .height = 700 }, 1);
+    f.lines = 32;
+    f.view.key(&f.timeline, .follow);
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
+    for (0..6) |_| _ = try f.record();
+    return f.record();
+}
+
+test "script card: a running script after deltas, scroll and resize draws as in a new view" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const line = "a long output line that wraps in a narrow window, one two three four five six";
+    const code = "\"args\":{\"code\":\"local a={1}\\ntext(a)\"}," ++
+        "\"x-ymir/call_id\":\"c1\",\"output\":\"";
+    const call = "{\"id\":\"n1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":" ++
+        "{\"tool\":\"read\",\"parent\":\"c1\",\"args\":{\"path\":\"a.zig\"}}}";
+    var others: std.ArrayList(u8) = .empty;
+    for (0..60) |n| try others.print(arena, ",{{\"id\":\"m{d}\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"completed\",\"data\":{{\"text\":\"message {d}\"}}}}", .{ n, n });
+    const head = others.items[1..];
+    var all: std.ArrayList(u8) = .empty;
+    try all.appendSlice(arena, line);
+    var f = try script_chat(&.{
+        head,
+        try script_item(arena, "a", "running", code ++ line ++ "\""),
+        call,
+    });
+    defer f.deinit();
+    f.view.groups_open.set(60);
+    f.view.set_open(60, true);
+    f.view.calls_open.set(60);
+    for (0..3) |_| _ = try f.record();
+    for (0..12) |round| {
+        const more = try arena.print("\n{d} {s}", .{ round, line });
+        try apply(&f.timeline, arena, try arena.print(
+            "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
+                "\"field\":\"output\",\"offset\":{d},\"text\":{f}}}}}",
+            .{ all.items.len, std.json.fmt(more, .{}) },
+        ));
+        try all.appendSlice(arena, more);
+        // The script leaves the window with a delta to come, and shows again.
+        if (round % 3 == 1) f.view.goto_row(0) else f.view.key(&f.timeline, .follow);
+        f.view.calls_open.setValue(60, round % 2 == 1);
+        f.renderer.frame_metrics = .pixels(.{
+            .width = if (round % 4 < 2) 760 else 420,
+            .height = 900,
+        }, 1);
+        f.view.output_wrap_set.set(60);
+        if (round % 2 == 0) f.view.output_wrap.unset(60) else f.view.output_wrap.set(60);
+        _ = try f.record();
+    }
+    const warm = try arena.dupe(u8, try running_script_frame(&f));
+    errdefer std.debug.print("{s}\n", .{warm});
+    _ = try text_at(warm, "11 a long output");
+
+    const output = try arena.print("{f}", .{std.json.fmt(all.items, .{})});
+    var g = try script_chat(&.{
+        head,
+        try script_item(arena, "a", "running", try std.mem.concat(arena, u8, &.{
+            code, output[1..],
+        })),
+        call,
+    });
+    defer g.deinit();
+    g.view.groups_open.set(60);
+    g.view.set_open(60, true);
+    g.view.calls_open.set(60);
+    g.view.output_wrap_set.set(60);
+    g.view.output_wrap.set(60);
+    try testing.expectEqualStrings(try running_script_frame(&g), warm);
+}
+test "script card: after a repair both views show, mark and copy the code of that view" {
+    const raw = "local s = \"a\nb\"\nfail(s)\nc()";
+    const ran = "local s = \"a\\nb\"\nfail(s)\nc()";
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const fields = try arena_state.allocator().print(
+        "\"args\":{{\"code\":{f}}},\"result\":{{\"error_line\":2,\"source\":{f}}}," ++
+            "\"error\":\"(repaired the quotes: 1)\\nboom\"",
+        .{ std.json.fmt(raw, .{}), std.json.fmt(ran, .{}) },
+    );
+    var f = try MarkdownFrame.init_tool("codemode", fields, "failed");
+    defer f.deinit();
+    f.focused = true;
+    f.view.cursor = 0;
+    f.view.set_open(0, true);
+    try show_actions(&f);
+    for ([_][]const u8{ "Show as executed", "Show formatted" }, [_][]const u8{ raw, ran }) |
+        action,
+        copied,
+    | {
+        errdefer std.debug.print("before {s}\n{s}\n", .{ action, f.renderer.recorded() });
+        try testing.expectEqual(1, try failed_lines(&f));
+        const card = try tag_box(&f, "markdown_fence");
+        const drawn = try f.frame();
+        const failed = try label_box(&drawn, "fail");
+        for (drawn.commands) |cmd| {
+            if (cmd.kind == .text or cmd.box.width != 3 or cmd.box.height < 8) continue;
+            if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+            try testing.expect(cmd.box.y <= failed.center().y);
+            try testing.expect(cmd.box.y + cmd.box.height >= failed.center().y);
+        }
+        try testing.expect(std.mem.find(u8, try f.record(), "a\\\\nb") != null);
+        f.view.key(&f.timeline, .copy_code);
+        _ = try f.record();
+        try testing.expectEqualStrings(copied, f.renderer.clipboard_text());
+        try click(&f, try label_center(&try f.frame(), action));
+    }
+}
+
+test "script card: a failed resume call marks no line, its error is of the kept script" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"resume{\\n run='r1',\\n from=2}\"}," ++
+            "\"result\":{\"error_line\":2,\"resumed\":true},\"error\":\"boom\"",
+        "failed",
+    );
+    defer f.deinit();
+    f.view.set_open(0, true);
+    try show_actions(&f);
+    try testing.expectEqual(0, try failed_lines(&f));
+    try click(&f, try label_center(&try f.frame(), "Show as executed"));
+    try testing.expectEqual(0, try failed_lines(&f));
+}
 test "script card: a repaired script says so over the code as it was written" {
     var f = try MarkdownFrame.init_tool(
         "codemode",
@@ -7683,6 +7810,19 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         try testing.expect(out_vbar.y >= out_box.y);
         try testing.expect(out_vbar.y + out_vbar.height <= out_box.y + out_box.height);
         try testing.expect(wrap_box.y + wrap_box.height <= out_vbar.y);
+        // At the first line of the output the thumb is at its highest.
+        for ([_]f32{ -100, 100 }) |delta| {
+            try f.renderer.push(.{ .wheel = .{
+                .position = out_box.center(),
+                .delta = .{ .x = 0, .y = delta },
+            } });
+            _ = try f.frame();
+            _ = try f.frame();
+            const thumb = try tag_box(&f, "output_vbar");
+            try testing.expect(if (delta < 0) thumb.y < out_vbar.y else thumb.y == out_vbar.y);
+            try testing.expect(thumb.y >= out_box.y);
+            try testing.expect(wrap_box.y + wrap_box.height <= thumb.y);
+        }
 
         // 3. Unwrapped output text is clipped to the left of output_vbar.
         var clip_stack: [16]f32 = undefined;

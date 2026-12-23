@@ -3558,6 +3558,36 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
     );
 }
 
+test "codemode: the details hold the whole source of a repaired script, for the failed line" {
+    const cases = [_]struct { code: []const u8, line: []const u8 = "error('x')" }{
+        .{ .code = "-- note\nlocal s = \"a\nb\"\nprint(s)\nerror('x')" },
+        .{ .code = "-- note\nlocal s=[=[a\nb=]\nprint(s)\nerror('x')" },
+        // The escape is repaired, and the script still does not parse.
+        .{ .code = "local s = 'a\\('\nreturn s(", .line = "return s(" },
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ case.code, r.result.details_json });
+        try r.go(case.code, r.opts());
+        try testing.expect(r.result.failed);
+        const Details = struct { error_line: u32, source: []const u8 };
+        const details = try std.json.parseFromSliceLeaky(
+            Details,
+            r.arena.allocator(),
+            r.result.details_json,
+            .{ .ignore_unknown_fields = true },
+        );
+        try testing.expect(!std.mem.eql(u8, case.code, details.source));
+        var lines = std.mem.splitScalar(u8, details.source, '\n');
+        for (1..details.error_line) |_| _ = lines.next();
+        try testing.expectEqualStrings(case.line, lines.next().?);
+    }
+    // With no repair the arguments hold the source.
+    try r.go("error('x')", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.details_json, "\"source\"") == null);
+}
+
 test "codemode: early-closed long strings auto-repair cleanly on whole and streamed runs" {
     var r: Run = .init();
     defer r.deinit();
@@ -4674,6 +4704,8 @@ test "codemode resume: a resumed run that fails again is kept under a new id" {
     try go_kept(&r, &slot, KEPT_SCRIPT);
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[error(\"again\")]]}");
     try expect_has(r.result.text, "\nresume: run r2 kept.");
+    // The failed line is a line of the kept script, not of the call that a client shows.
+    try expect_has(r.result.details_json, "\"resumed\":true");
     try testing.expectEqual(@as(u32, 2), slot.kept.?.id);
 }
 

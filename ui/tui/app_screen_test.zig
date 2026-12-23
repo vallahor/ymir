@@ -3623,7 +3623,7 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
         try rig.card_rows(head.y + 2, head.y + 14),
     );
 
-    // Copy gives the bytes that ran, in either view.
+    // Copy gives the bytes that ran, in either view: the server repaired nothing.
     const source = "local a = 1\ntext(git{x=1,\n\ty=2})\nb()";
     var buffer: [128]u8 = undefined;
     const encoded = std.base64.standard.Encoder.encode(&buffer, source);
@@ -3634,6 +3634,48 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
     try rig.quit();
 }
 
+test "tui script card: after a repair both views show, mark and copy the code of that view" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const raw = "local s = \"a\nb\"\nfail(s)\nc()";
+    const ran = "local s = \"a\\nb\"\nfail(s)\nc()";
+    try rig.event("item.completed", try rig.arena_state.allocator().print(
+        "{{\"id\":\"s1\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{{" ++
+            "\"tool\":\"codemode\",\"args\":{{\"code\":{f}}}," ++
+            "\"result\":{{\"error_line\":2,\"source\":{f}}},\"error\":\"boom\"}}}}",
+        .{ std.json.fmt(raw, .{}), std.json.fmt(ran, .{}) },
+    ));
+    try rig.wait_for("failed ✗ ▸");
+    try write_all(rig.pty.master, "\x0f");
+    const terminal = &rig.screen.terminal;
+    const views = [_]struct { hint: []const u8, copied: []const u8 }{
+        .{ .hint = "Alt+E as executed", .copied = raw },
+        .{ .hint = "Alt+E formatted", .copied = ran },
+    };
+    for (views, 0..) |view, index| {
+        errdefer std.debug.print("{s}\n", .{view.hint});
+        if (index > 0) try write_all(rig.pty.master, "\x1be");
+        try rig.wait_for(view.hint);
+        _ = vt_find_ascii(terminal, "local s = \"a\\nb\"") orelse return error.NotTheCodeThatRan;
+        try testing.expectEqual(null, vt_find_ascii(terminal, "c()  ▌"));
+        const failed = vt_find_ascii(terminal, "fail(s)") orelse return error.NoFailedLine;
+        try expect_tinted_row(&rig, failed.y, true);
+        try expect_tinted_row(&rig, failed.y - 1, false);
+        try expect_tinted_row(&rig, failed.y + 1, false);
+        var buffer: [128]u8 = undefined;
+        const encoded = std.base64.standard.Encoder.encode(&buffer, view.copied);
+        try write_all(rig.pty.master, "\x1bc");
+        for (0..200) |_| {
+            if (std.mem.find(u8, rig.screen.clipboard(), encoded) != null) break;
+            try rig.wait_for(view.hint);
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.NotCopied;
+    }
+    try rig.quit();
+}
 test "tui script card: a stop is quiet, a time limit or a run limit is a failure" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3680,7 +3722,8 @@ test "tui script card: a call that passes, runs or was stopped has no failure ma
     defer rig.deinit();
     try send_script(&rig, "s1", .completed, ",\"output\":\"done\"");
     try rig.wait_for("✓ ▸");
-    try send_script(&rig, "s2", .failed, ",\"error\":\"interrupted\"");
+    const stop = ",\"result\":{\"stop_reason\":\"cancelled\"},\"error\":\"interrupted\"";
+    try send_script(&rig, "s2", .failed, stop);
     try rig.wait_for("stopped ■ ▸");
     try send_script(&rig, "s3", .running, "");
     try rig.wait_for("… ▸");

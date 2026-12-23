@@ -2575,11 +2575,13 @@ pub const View = struct {
         };
     }
 
-    /// Copies `part` of `row`; a script with no output has nothing to copy.
+    /// Copies `part` of `row`; a script with no output has nothing to copy. The code is the code
+    /// that the view shows, and in the formatted view the code as the model wrote it.
     fn copy_row(view: *View, ctx: *Context, row: RowView, part: CopyPart) Error!void {
         if (!is_script(row)) return ctx.copy(copy_text(row));
         if (part == .code) {
-            try ctx.copy(input_of(row));
+            const formatted = view.input_source(row) == .display;
+            try ctx.copy(if (formatted) row.subject else input_of(row));
         } else {
             if (script_card.output_of(row).len == 0) return;
             try ctx.copy(copy_text(row));
@@ -5420,7 +5422,8 @@ fn input_of(row: RowView) []const u8 {
     return switch (row.detail) {
         .tool => |tool| switch (tool.verb) {
             // The whole source: a script's block can end before it.
-            .codemode, .bash, .shell_list => row.subject,
+            .codemode => script_card.source_of(row),
+            .bash, .shell_list => row.subject,
             .read, .edit, .write, .ls, .ask_user, .other => "",
         },
         else => "",
