@@ -129,6 +129,10 @@ pub const Tag = enum(u8) {
     /// The end of a `try(expr)` expression (b: the argument count bits of its call). The
     /// protected run of `try_enter` stops here; the ordinary call passes it.
     try_leave,
+    /// A `read` item of `workflow.start{context={...}}`: R[a] = the value of the instructions to
+    /// the `try_leave` at pc b, which run as in `try_enter`, then pc = b + 1. A failed item is a
+    /// value, so it does not stop the start.
+    item_enter,
     /// Fused data-helper pipeline (`xs:filter(...):map(...):take(n)` or `filter(xs, ...):take(n)`).
     /// R[a] gets c results (or OPEN); R[a+1] is base; R[a+2..] are stage args packed in order.
     /// `extra[b]` holds stage_count, flags (bit 0: first_is_global, bit 1: tail), then 3 words per
@@ -166,6 +170,14 @@ pub const Inst = struct {
 
 /// The global whose one-argument call is `try(expr)`.
 const TRY_NAME = "try";
+/// The call whose table field holds items that may fail (`Tag.item_enter`).
+const CONTEXT_CALL: struct { base: []const u8, name: []const u8, field: []const u8 } = .{
+    .base = "workflow",
+    .name = "start",
+    .field = "context",
+};
+/// The only item that runs at once: the other queries are lazy.
+const CONTEXT_READ = "read";
 /// A call's results are the open list; a call's argument count bits.
 pub const OPEN: u32 = std.math.maxInt(u32);
 pub const ARGS_OPEN: u32 = 1 << 31;
@@ -330,6 +342,8 @@ const Lower = struct {
     stream: bool = false,
     top_pcs: std.ArrayList(u32) = .empty,
     chunk_mark: u32 = OPEN,
+    /// The `context` table of the call that is lowered now (`context_table`), or 0.
+    context: NodeId = 0,
 
     fn emit(l: *Lower, tag: Tag, a: u32, b: u32, c: u32, src: NodeId) Fail!u32 {
         const pc: u32 = @intCast(l.insts.len);
@@ -555,6 +569,38 @@ const Lower = struct {
         args: []const NodeId,
     };
 
+    /// The table of `workflow.start{context={...}}`, or 0.
+    fn context_table(l: *const Lower, id: NodeId) NodeId {
+        const list = l.kids(id, .list);
+        if (list.len != 1 or l.kind(list[0]) != .table) return 0;
+        const callee = l.data(id).lhs;
+        if (l.kind(callee) != .index) return 0;
+        const d = l.data(callee);
+        if (!l.is_global(d.lhs, CONTEXT_CALL.base)) return 0;
+        if (!l.is_text(d.rhs, CONTEXT_CALL.name)) return 0;
+        for (l.kids(list[0], .list), l.kids(list[0], .list2)) |v, k| {
+            if (k != 0 and l.is_text(k, CONTEXT_CALL.field) and l.kind(v) == .table) return v;
+        }
+        return 0;
+    }
+
+    /// `read{...}`, with or without methods after it.
+    fn is_context_read(l: *const Lower, id: NodeId) bool {
+        var e = id;
+        while (l.kind(e) == .method_call or l.kind(e) == .paren) e = l.data(e).lhs;
+        return l.kind(e) == .call and l.is_global(l.data(e).lhs, CONTEXT_READ);
+    }
+
+    fn is_global(l: *const Lower, id: NodeId, name: []const u8) bool {
+        return l.kind(id) == .global and l.data(id).lhs == 0 and
+            std.mem.eql(u8, eval_ast.name_text(l.c, l.data(id).rhs), name);
+    }
+
+    fn is_text(l: *const Lower, id: NodeId, text: []const u8) bool {
+        return l.kind(id) == .string and
+            std.mem.eql(u8, eval_ast.str_text(l.c, @intCast(l.data(id).lhs)), text);
+    }
+
     /// Recognizes a chain of 2..PIPE_STAGES_MAX fusible helper calls and emits one `Tag.pipe`.
     fn try_pipe(l: *Lower, id: NodeId, dst: ?u32, want: u32, tail: bool) Fail!bool {
         if (l.kind(id) != .method_call) return false;
@@ -668,6 +714,12 @@ const Lower = struct {
     fn call(l: *Lower, id: NodeId, dst: ?u32, want: u32, tail: bool) Fail!void {
         if (try l.try_pipe(id, dst, want, tail)) return;
         const d = l.data(id);
+        const outer = l.context;
+        defer l.context = outer;
+        if (l.kind(id) == .call) {
+            const table_id = l.context_table(id);
+            if (table_id != 0) l.context = table_id;
+        }
         const list = l.kids(id, .list);
         const mark = l.top;
         var base: u32 = undefined;
@@ -757,6 +809,17 @@ const Lower = struct {
         );
     }
 
+    fn context_item(l: *Lower, id: NodeId) Fail!u32 {
+        const r = l.alloc(1);
+        const enter = try l.emit(.item_enter, r, 0, 0, id);
+        const mark = l.top;
+        try l.expr(id, l.alloc(1));
+        l.top = mark;
+        const leave = try l.emit(.try_leave, r, 1, 0, id);
+        l.insts.items(.b)[enter] = leave;
+        return r;
+    }
+
     fn table(l: *Lower, id: NodeId, dst: u32) Fail!void {
         const vals = l.kids(id, .list);
         const keys = l.kids(id, .list2);
@@ -767,7 +830,8 @@ const Lower = struct {
             defer l.top = mark;
             if (k != 0) {
                 if (l.kind(k) == .string) {
-                    const r = try l.operand(v);
+                    const guarded = id == l.context and l.is_context_read(v);
+                    const r = if (guarded) try l.context_item(v) else try l.operand(v);
                     _ = try l.emit(.init_field, dst, l.data(k).lhs, r, id);
                 } else {
                     const kr = try l.operand(k);
@@ -1277,7 +1341,7 @@ test "lua ir: every function of a chunk is lowered" {
         for (f.tags, f.a, f.b, f.c) |t, a, b, cc| {
             const target: ?u32 = switch (t) {
                 .jump, .loop => a,
-                .jump_if, .jump_if_not, .for_prep, .for_loop, .try_enter => b,
+                .jump_if, .jump_if_not, .for_prep, .for_loop, .try_enter, .item_enter => b,
                 .gfor_call => cc,
                 else => null,
             };

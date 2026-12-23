@@ -18,6 +18,8 @@ const prompt_texts = @import("../prompts/texts.zig");
 const surface = @import("surface.zig");
 const discovery = @import("discovery.zig");
 const file_helpers = @import("file_helpers.zig");
+const context_capture = @import("context_capture.zig");
+const workflow_context = @import("../subagent/workflow_context.zig");
 const check_items = @import("check_items.zig");
 const tool_fields = @import("tool_fields.zig");
 const checks_config = @import("checks_config.zig");
@@ -987,12 +989,33 @@ fn lua_workflow_catalog(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]
     return lua_workflow_action(ev, args, f, .catalog);
 }
 
+const TakenContext = struct { rest: Value, captured: context_capture.Captured };
+
+/// Takes `context` out of the arguments of workflow.start; `rest` is a copy without it.
+fn take_context(ev: *Eval, args: []const Value) LuaFailure!?TakenContext {
+    if (args.len == 0 or args[0].kind != .table) return null;
+    const given = value.raw_get_str(&ev.o, args[0].u.t, "context");
+    if (given.kind == .nil) return null;
+    const captured = try context_capture.capture(ev, given);
+    const rest = try value.new_table(&ev.o, ev.arena, 0, .none);
+    var it: json.Entries = .{};
+    while (it.next(&ev.o, args[0].u.t)) |entry| {
+        if (entry.k.kind == .string and
+            std.mem.eql(u8, value.as_str(&ev.o, entry.k), "context")) continue;
+        try value.raw_set(&ev.o, ev.arena, rest, entry.k, entry.v);
+    }
+    return .{ .rest = value.table_value(rest), .captured = captured };
+}
+
 fn lua_workflow_action(
     ev: *Eval,
-    args: []const Value,
+    call_args: []const Value,
     f: FuncId,
     action: WorkflowAction,
 ) LuaFailure![]const Value {
+    // Before the checks below: a failed value of `context` is a line, and does not stop the start.
+    const captured = if (action == .start) try take_context(ev, call_args) else null;
+    const args: []const Value = if (captured) |taken| &.{taken.rest} else call_args;
     if (action != .catalog) try codemode.refuse_mutating_after_read_error(ev);
     try eval.check_tainted_args(ev, args);
     const context: *Context = @ptrCast(@alignCast(
@@ -1014,11 +1037,17 @@ fn lua_workflow_action(
     else
         try lib.check_table(ev, args, 0, fn_name);
     const allowed: []const []const u8 = switch (action) {
-        .run, .start => &.{
+        .run => &.{
             "code",            "path",   "name",
             "args",            "model",  "effort",
             "models",          "inline", "idempotency_key",
             "source_revision",
+        },
+        .start => &.{
+            "code",            "path",    "name",
+            "args",            "model",   "effort",
+            "models",          "inline",  "idempotency_key",
+            "source_revision", "context",
         },
         .@"resume" => &.{ "ref", "run", "id" },
         .patch => &.{ "run", "ref", "id", "code" },
@@ -1039,20 +1068,43 @@ fn lua_workflow_action(
     while (it.next(&ev.o, tbl)) |entry| {
         try value.raw_set(&ev.o, ev.arena, req_tbl, entry.k, entry.v);
     }
-    const args_json = try ev.arena.dupe(
+    var args_json: []const u8 = try ev.arena.dupe(
         u8,
         try json.encode(ev, &.{value.table_value(req_tbl)}),
     );
     // C18: a computed argument meets the gate here; a literal one met it before the script ran.
     if (try codemode.gate_check(ev, "workflow", args_json)) |why| return eval.throw(ev, why);
+    if (captured) |taken| {
+        // The items only read, and each read meets the gate of the agent that runs it.
+        const data = try workflow_context.encode(ev.arena, taken.captured.items);
+        const data_val = try value.str_copy(&ev.o, ev.arena, data);
+        try value.raw_set_str(&ev.o, ev.arena, req_tbl, "context", data_val);
+        args_json = try ev.arena.dupe(
+            u8,
+            try json.encode(ev, &.{value.table_value(req_tbl)}),
+        );
+    }
     const r = try link.call(link.context, ev.arena, .workflow, args_json, context.stop, null);
     if (r.failed) return eval.throw(ev, r.text);
     if (r.details_json.len == 0) {
         return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
     }
     const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, r.details_json));
-    if (decoded.kind == .table) return lib.ret1(ev, text_result(ev, decoded.u.t));
-    return lib.ret1(ev, decoded);
+    if (decoded.kind != .table) return lib.ret1(ev, decoded);
+    if (captured) |taken| {
+        const text = value.raw_get_str(&ev.o, decoded.u.t, "text");
+        const head = if (text.kind == .string) value.as_str(&ev.o, text) else r.text;
+        const inline_stages = value.truthy(value.raw_get_str(&ev.o, tbl, "inline"));
+        const joined = try std.mem.concat(ev.arena, u8, &.{
+            head,
+            "\n",
+            taken.captured.receipt,
+            if (inline_stages) "\n  not sent to inline stages: this session has the values" else "",
+        });
+        const joined_val = try value.str_copy(&ev.o, ev.arena, joined);
+        try value.raw_set_str(&ev.o, ev.arena, decoded.u.t, "text", joined_val);
+    }
+    return lib.ret1(ev, text_result(ev, decoded.u.t));
 }
 
 /// A path argument as an error shows it: the text, or "nil" or the type of a value that is

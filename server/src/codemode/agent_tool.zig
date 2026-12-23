@@ -230,6 +230,39 @@ pub fn subagent_evidence(
     return tool.start_targets(arena, mapped, stop, targets);
 }
 
+/// Runs one item of the workflow `context` at the start of the agent, as a call of the agent.
+pub fn run_context(
+    tool: *AgentTool,
+    arena: Allocator,
+    code: []const u8,
+    params_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!codemode.Result {
+    const id = "workflow_context";
+    var policy: NestedPolicy = .{
+        .gate = tool.gate,
+        .io = tool.io,
+        .call_id = id,
+        .stop = stop,
+        .approval = null,
+    };
+    return codemode.run(tool.gpa, arena, tool.catalog, code, .{
+        .params = params_json,
+        .stop = stop,
+        .parent_call_id = id,
+        .io = tool.io,
+        .gate = policy.evaluator_gate(),
+        .coordination = tool.coordination,
+        .virtual_handles = tool.virtual_handles,
+        .env = tool.env,
+        .files = tool.files(),
+        .root = tool.root(),
+        // No session store: the start text can cut an item, and a later read of the same file
+        // must not answer "unchanged".
+        .disabled_caps = .full,
+    });
+}
+
 /// A subagent's start notice: `prompt` (its brief and mail), its `scout_map` (the parent's
 /// selection read in this checkout, "" for none) and, after one blank line, its
 /// `<start_evidence>` section. The brief alone selects the block. The notice becomes the
