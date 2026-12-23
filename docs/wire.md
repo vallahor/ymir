@@ -269,7 +269,12 @@ Notes on the served methods:
   a path). Another text that starts with `/ymir-` is a client's own command: it is no prompt. All reply with item
   `""`, start no turn and make no user item.
   `before` is the id of a queued message: the input goes in the queue in front of it. When that message is gone,
-  the input goes to the end of the queue; when no turn runs, it starts a turn as without `before`.
+  the input goes to the end of the queue; when no turn runs, it starts a turn as without `before`. A session whose
+  runner is older than the host (`--runner-bin`) answers `before` with `invalid_params` and `queue/update` with
+  `method_not_found`.
+- When a queued message cannot start its turn, it keeps its place in the queue. A `status.updated` with the level
+  `error` says that the queue waits and when the runner tries again: after 1 s, then after two times the last wait,
+  at most 64 s.
 - `queue/update` changes one queued message. The caller is its author or an admin; another author gets
   `forbidden`. Give one of `mode` and `move`; both or none gets `invalid_params`. `mode` (`steer`, `queue`) keeps the
   message in its place in the queue. A message that becomes a `steer` goes to the running turn; the request itself
@@ -277,12 +282,17 @@ Notes on the served methods:
   the other mode keep their places. The first or the last message of its mode, or the mode that it has, gives
   `changed: false` and no event. When the agent already read the message (or, for `move`, its neighbor), the answer is
   `conflict` and the queue does not change. An unknown id gets `not_found`. The order and the modes stay after a
-  restart.
+  restart. The author rule is for the message that the request names: a `move`, or a `before` of `turn/start`, can
+  change the place of another author's message.
 - To edit a queued message, send `queue/cancel`, which gives the images back, then `turn/start` with the old `mode`
   and with `before` set to the id that followed it. The message gets a new id. While it is out of the queue, the
   other messages do not wait for it. To cancel the edit, send the same `turn/start` with the old text and images.
-  Keep the text until the reply comes: after `overloaded` or a lost link only the client has it. Send the request
-  again with the same `client_request_id`, so that the message goes in one time.
+  Keep the text until the reply comes: after `overloaded` or a lost link only the client has it. After a lost link,
+  send the request again with the same `client_request_id`: the host gives the first result again. The host keeps
+  that id only in memory and only after the runner replied. When the host or the runner ended before the reply,
+  read `queue/list` and the last items first: the message can be there, and a second request adds it again.
+- `queue/cancel` and `queue/clear` change the saved queue and publish it in one transaction. After an error nothing
+  is changed, and the client can send the request again.
 - `queue/cancel` answers `not_found` for a message that the agent read and for one that is not in the queue.
 - `queue.updated` and `queue/list` give the places in the queue. The agent gets every `steer` before every `queue`
   message, each group in that order: the queue [Q1, S1, Q2] arrives as S1, Q1, Q2. A client draws that order

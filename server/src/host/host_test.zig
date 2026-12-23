@@ -120,7 +120,7 @@ const StubStarter = struct {
         else
             null;
         const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
-            "{\"session\":\"s_1\",\"last_seq\":0}}\n";
+            "{\"session\":\"s_1\",\"last_seq\":0,\"queue_update\":true}}\n";
         _ = c.write(pair[1], ready, ready.len);
         const length = @min(request.session.len, self.session.len);
         @memcpy(self.session[0..length], request.session[0..length]);
@@ -7329,6 +7329,11 @@ test "host: read methods reply while runner launches and forward once ready" {
         .{stats_fwd[stats_id_start..stats_id_end]},
     ));
     _ = try c1.expect("\"id\":2,");
+
+    // This runner did not say that it reads `before`: the host refuses it.
+    const refused_before = try send_request(&c2, &line, 23, "turn/start", "{\"session\":" ++
+        "\"s_launch\",\"input\":{\"text\":\"go\"},\"before\":\"i0\"}");
+    try testing.expect(std.mem.find(u8, refused_before, "older than the host") != null);
 
     // Live ready runner now receives forwarded session/read, settings/read, and session/items.
     const methods_to_check = [_]struct { id: u32, name: []const u8, marker: []const u8 }{

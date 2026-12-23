@@ -14,8 +14,8 @@ pub const TEXT_BYTES_MAX: u32 = 2048;
 pub const READ_LIMIT_DEFAULT: u32 = 100;
 pub const READ_LIMIT_MAX: u32 = 1000;
 
-/// The `call_id` of a mention read is this and the id of the user item that has the mention.
-pub const ITEM_MENTION_PREFIX = "mention:";
+/// The `call_id` of the reads that the mentions of a prompt make. A model can read this column.
+pub const MENTION_CALL_ID = "mention";
 
 pub const Decision = enum { deny, ask, sandbox_deny };
 

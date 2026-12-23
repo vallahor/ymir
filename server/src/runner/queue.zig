@@ -173,12 +173,17 @@ pub fn first_waiting_steer(queue: *const Queue) ?usize {
     return null;
 }
 
-/// Takes the first entry of `mode` (null: of any mode) out of the queue. The caller frees it.
-pub fn take(queue: *Queue, mode: ?protocol.TurnMode) ?Entry {
+/// The index of the prompt that starts the next turn. A steer that the last turn did not read goes
+/// before the prompts for a later turn. An entry that is offered while no turn runs is one that the
+/// agent read: only its user item is missing.
+pub fn next_prompt(queue: *const Queue) ?usize {
+    var first: ?usize = null;
     for (queue.entries.items, 0..) |entry, index| {
-        if (mode == null or entry.mode == mode.?) return queue.entries.orderedRemove(index);
+        if (entry.handoff == .offered) continue;
+        if (entry.mode == .steer) return index;
+        if (first == null) first = index;
     }
-    return null;
+    return first;
 }
 
 /// The queue as the API shows it; the strings are views of the entries.
@@ -191,6 +196,19 @@ pub fn view(
     return out;
 }
 
+/// `view` without the entry `id`, which leaves the queue with this event.
+pub fn view_without(
+    queue: *const Queue,
+    arena: std.mem.Allocator,
+    id: []const u8,
+) error{OutOfMemory}![]const protocol.QueueEntry {
+    var out: std.ArrayList(protocol.QueueEntry) = try .initCapacity(arena, queue.entries.items.len);
+    for (queue.entries.items) |*entry| {
+        if (!std.mem.eql(u8, entry.id, id)) out.appendAssumeCapacity(entry.view());
+    }
+    return out.items;
+}
+
 // The session queue has an integer row id. Keep the wire id with its author so a
 // restored prompt gets the same user item as the original turn/start reply.
 const SavedAuthor = session.QueueAuthor;
@@ -199,9 +217,16 @@ const saved_item = "json_extract(queue.author, '$.item')";
 const history_items = "(SELECT CASE WHEN instr(data, '\"ymirUserItem\":') > 0 AND " ++
     "json_valid(data) AND json_extract(data, '$.ymirUserItem.session') = ? " ++
     "THEN json_extract(data, '$.ymirUserItem.id') END FROM agent_message)";
-pub const SaveError = sqlite.Error || codec.EncodeError;
+pub const SaveError = sqlite.Error || codec.EncodeError || error{QueueTooLarge};
 pub const LoadError = sqlite.Error || codec.DecodeError || std.mem.Allocator.Error ||
     error{ InvalidQueue, QueueTooLarge };
+
+fn rows(db: session.Db) sqlite.Error!i64 {
+    var statement = try db.prepare("SELECT count(*) FROM queue");
+    defer statement.finalize();
+    if (!try statement.step()) return error.Sqlite;
+    return statement.column_int(0);
+}
 
 /// Saves the row of `user`. It stays until the user item is in the transcript.
 pub fn save(
@@ -211,6 +236,7 @@ pub fn save(
     position: i64,
     at_ms: i64,
 ) SaveError!void {
+    if (try rows(db) >= ROWS_MAX) return error.QueueTooLarge;
     var encoded: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&encoded.writer, SavedAuthor{ .item = user.id, .author = user.author });
     var images: std.Io.Writer.Allocating = .init(arena);
@@ -342,7 +368,7 @@ pub fn restore(queue: *Queue, gpa: std.mem.Allocator, db: session.Db) LoadError!
 
 const testing = std.testing;
 
-test "runner queue: push, find, take by mode, remove" {
+test "runner queue: push, find, next prompt, remove" {
     const gpa = testing.allocator;
     var queue: Queue = .{};
     defer queue.deinit(gpa);
@@ -351,12 +377,14 @@ test "runner queue: push, find, take by mode, remove" {
     try queue.push(gpa, "q2", author, .{ .text = "now" }, .steer, "T");
     try testing.expectEqual(@as(u32, 2), queue.len());
     try testing.expectEqual(@as(?usize, 1), queue.find("q2"));
-    var steer = queue.take(.steer).?;
-    defer steer.deinit(gpa);
-    try testing.expectEqualStrings("now", steer.prompt.input.text);
-    try testing.expectEqualStrings("Ana", steer.author.name);
-    try testing.expect(queue.take(.steer) == null);
-    queue.remove(gpa, queue.find("q1").?);
+    // The steer goes first, but not when the agent read it.
+    try testing.expectEqual(1, queue.next_prompt());
+    try testing.expectEqualStrings("Ana", queue.entries.items[1].author.name);
+    queue.entries.items[1].handoff = .offered;
+    try testing.expectEqual(0, queue.next_prompt());
+    queue.remove(gpa, 0);
+    try testing.expectEqual(null, queue.next_prompt());
+    queue.remove(gpa, 0);
     try testing.expectEqual(@as(u32, 0), queue.len());
 }
 

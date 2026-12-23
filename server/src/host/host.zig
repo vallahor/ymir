@@ -1673,8 +1673,17 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         runners.submit_launches(h);
         return;
     }
+    if (index == .@"turn/start" and !h.runners[slot].queue_update) {
+        const before = members_module.find(params, "before");
+        if (before != null and before.?.kind != .null) {
+            return reply_error(h, ref, id, .invalid_params, OLD_RUNNER_BEFORE);
+        }
+    }
     runners.forward(h, ref, slot, id, method, params, index == .@"session/export");
 }
+
+const OLD_RUNNER_BEFORE = "the runner of this session is older than the host and cannot put a " ++
+    "message in front of another one; send it without `before`";
 
 fn vcs_op_kind(index: methods.Index) ?vcs_ops.OpKind {
     return switch (index) {

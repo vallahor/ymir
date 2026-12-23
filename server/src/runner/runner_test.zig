@@ -342,7 +342,7 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         const ready = try fixture.take();
         defer testing.allocator.free(ready);
         try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"param" ++
-            "s\":{\"session\":\"s_1\",\"last_seq\":0}}\n", ready);
+            "s\":{\"session\":\"s_1\",\"last_seq\":0,\"queue_update\":true}}\n", ready);
 
         try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params" ++
             "\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
@@ -1119,10 +1119,9 @@ test "runner: a queue/clear that fails keeps each prompt in the queue and in its
     if (runner.handle_line(clear)) |_| return error.Cleared else |_| {}
     try testing.expectEqual(2, runner.queue.len());
     try testing.expectEqual(2, try queue_rows(db));
-    // The one stored event is the pull before the delete.
-    try testing.expectEqual(seq + 1, runner.writer.last_seq);
+    try testing.expectEqual(seq, runner.writer.last_seq);
     try testing.expectEqual(1, count(fixture.out.written(), "the events were not stored"));
-    try testing.expectEqual(1, count(fixture.out.written(), "queue.updated"));
+    try testing.expectEqual(0, count(fixture.out.written(), "queue.updated"));
     try db.exec("DROP TRIGGER no_commit");
     for (0..FAILURES_MAX) |fail_index| {
         var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
@@ -1167,6 +1166,114 @@ test "runner: no prompt gets a row while an open has one row over QUEUE_MAX" {
     try testing.expectEqual(0, count(fixture.out.written(), "overloaded"));
     try testing.expect(runner.busy());
     try testing.expectEqual(Runner.QUEUE_MAX, try queue_rows(runner.writer.db));
+}
+
+test "runner: a queue/cancel that fails keeps the prompt, and the client can send it again" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"mode\":\"queue\",\"input\":{\"text\":";
+    for ([_][]const u8{ "\"first\"}}}", "\"qa\"}}}", "\"qb\"}}}" }) |text| {
+        var line: [256]u8 = undefined;
+        try runner.handle_line(try std.mem.print(&line, "{s}{s}", .{ start, text }));
+    }
+    var buffer: [256]u8 = undefined;
+    const cancel = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":" ++
+        "\"queue/cancel\",\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\"}}}}", .{
+        runner.queue.entries.items[0].id,
+    });
+    const db = runner.writer.db;
+    // The row goes, then the last event of the cancel is refused.
+    for ([_][:0]const u8{
+        "CREATE TEMP TRIGGER refused BEFORE INSERT ON main.event WHEN NEW.type = " ++
+            "'queue.updated' AND (SELECT count(*) FROM queue) = 1 " ++
+            "BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        "CREATE TEMP TRIGGER refused BEFORE DELETE ON main.queue " ++
+            "BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    }) |trigger| {
+        try db.exec(trigger);
+        const seq = runner.writer.last_seq;
+        fixture.out.clearRetainingCapacity();
+        if (runner.handle_line(cancel)) |_| return error.Cancelled else |_| {}
+        try testing.expectEqual(0, count(fixture.out.written(), "\"result\""));
+        try testing.expectEqual(0, count(fixture.out.written(), "queue.updated"));
+        try testing.expectEqual(seq, runner.writer.last_seq);
+        try testing.expectEqual(2, runner.queue.len());
+        try testing.expectEqual(2, try queue_rows(db));
+        try db.exec("DROP TRIGGER refused");
+    }
+    const reply = try send(fixture, &runner, cancel);
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(1, count(reply, "\"result\""));
+    try testing.expectEqual(1, runner.queue.len());
+    try testing.expectEqual(1, try queue_rows(db));
+}
+
+test "runner: a queued prompt whose turn cannot start keeps its place, and the loop waits" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"more\"}}}";
+    {
+        var runner = try fixture.open();
+        defer runner.close();
+        try runner.writer.db.exec("WITH RECURSIVE n(i) AS " ++
+            "(SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64) " ++
+            "INSERT INTO queue (pos, mode, author, text, images, at) SELECT i, 'queue', " ++
+            "'{\"item\":\"q_' || i || '\",\"author\":" ++
+            "{\"id\":\"u\",\"name\":\"\",\"via\":\"local\"}}', 'p' || i, '[]', 1 FROM n");
+    }
+    var runner = try fixture.open();
+    defer runner.close();
+    const db = runner.writer.db;
+    try testing.expect(runner.wants_step());
+    // First the start of the turn fails, then the user item, before the agent has the prompt.
+    for ([_][:0]const u8{
+        "CREATE TEMP TRIGGER refused BEFORE INSERT ON main.event " ++
+            "WHEN NEW.type = 'turn.started' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        "CREATE TEMP TRIGGER refused BEFORE INSERT ON main.item " ++
+            "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    }) |trigger| {
+        try db.exec(trigger);
+        var last_wait: u64 = 0;
+        for (0..3) |_| {
+            fixture.out.clearRetainingCapacity();
+            try runner.step();
+            try testing.expect(!runner.busy());
+            try testing.expect(!runner.wants_step());
+            const wait = runner.retry_wait_ns() orelse return error.NoWait;
+            try testing.expect(wait > last_wait);
+            last_wait = wait;
+            try testing.expectEqual(1, count(fixture.out.written(), "the queue waits"));
+            try testing.expectEqual(Runner.QUEUE_MAX, runner.queue.len());
+            try testing.expectEqualStrings("q_1", runner.queue.entries.items[0].id);
+            try testing.expectEqual(Runner.QUEUE_MAX, try queue_rows(db));
+            // The last queue that the clients got has the prompt again.
+            const at = std.mem.findLast(u8, fixture.out.written(), "queue.updated") orelse
+                return error.NoQueue;
+            const last = fixture.out.written()[at..];
+            try testing.expect(std.mem.find(u8, last, "\"id\":\"q_1\"") != null);
+            const refused = try send(fixture, &runner, start);
+            defer testing.allocator.free(refused);
+            try testing.expectEqual(1, count(refused, "overloaded"));
+            try testing.expectEqual(Runner.QUEUE_MAX, try queue_rows(db));
+        }
+        try db.exec("DROP TRIGGER refused");
+        runner.retry_count = 0;
+    }
+    try runner.step();
+    try testing.expect(runner.busy());
+    try testing.expectEqual(null, runner.retry_wait_ns());
+    try testing.expectEqual(Runner.QUEUE_MAX - 1, runner.queue.len());
+    try testing.expectEqual(Runner.QUEUE_MAX - 1, try queue_rows(db));
+    // The rows have a limit of their own: at 65 no message goes in.
+    try db.exec("INSERT INTO queue (pos, mode, author, text, images, at) " ++
+        "SELECT pos + 100, mode, author, text, images, at FROM queue LIMIT 2");
+    try testing.expectError(error.QueueTooLarge, runner.handle_line(start));
+    try testing.expectEqual(Runner.QUEUE_MAX - 1, runner.queue.len());
+    try testing.expectEqual(Runner.QUEUE_MAX + 1, try queue_rows(db));
 }
 
 fn queue_rows(db: session.Db) !i64 {
@@ -7389,6 +7496,15 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         (try subagent_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1")).?,
     );
 
+    // A queue with one row over QUEUE_MAX has no row for the answer: the calls wait.
+    while (!oracle.queue.over_full()) {
+        try oracle.queue.push(gpa, "q", Runner.LOCAL_AUTHOR, .{ .text = "t" }, .queue, "T");
+    }
+    oracle.oracle_checked_ms = 0;
+    try oracle.oracle_check();
+    try testing.expect(!oracle.busy());
+    while (oracle.queue.len() > 0) oracle.queue.remove(gpa, 0);
+    oracle.oracle_checked_ms = 0;
     // The oracle takes the call into a turn; main sees it routed, not waiting.
     try oracle.oracle_check();
     try testing.expect(oracle.busy());

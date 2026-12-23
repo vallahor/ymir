@@ -6949,8 +6949,9 @@ test "agent core: each request reads the instruction files again; a change adopt
 test "agent core: an eager mention reaches the provider expanded; a refused read gives no body" {
     const DenyRead = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
-            if (std.mem.eql(u8, call.name, "read")) return .{ .deny = "Blocked by the test probe" };
-            return .allow;
+            // The policy log keeps this id, and a model can read that log.
+            const denied = std.mem.eql(u8, call.name, "read") and std.mem.eql(u8, call.id, "mention");
+            return if (denied) .{ .deny = "Blocked by the test probe" } else .allow;
         }
     };
     const read_json = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"first\",\"kind\":\"function\"," ++
@@ -10321,14 +10322,16 @@ test "queue/update: a steer that the agent took gives conflict and nothing chang
     const seq = rig.runner.last_seq();
     // The agent's thread waits for the held call: it does not read the list now.
     rig.h.native.steers.items[0].taken = true;
+    const this = "\"The agent already read this message\"";
+    const neighbor = "\"The agent already read the message that this one changes places with\"";
     inline for (.{
-        .{ 0, "\"mode\":\"queue\"" },
-        .{ 0, "\"move\":\"down\"" },
-        .{ 1, "\"move\":\"up\"" },
+        .{ 0, "\"mode\":\"queue\"", this },
+        .{ 0, "\"move\":\"down\"", this },
+        .{ 1, "\"move\":\"up\"", neighbor },
     }) |change| {
         const refused = try rig.update(change[0], change[1]);
         try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
-        try testing.expect(std.mem.find(u8, refused, "already read") != null);
+        try testing.expect(std.mem.find(u8, refused, change[2]) != null);
         try testing.expectEqual(seq, rig.runner.last_seq());
         try rig.expect_queue(&.{ "text s1", "text s2" });
         try rig.expect_agent_order();
@@ -10376,6 +10379,15 @@ test "queue/update: a failed COMMIT keeps the list, the rows and the agent's ord
     try rig.allow_commit();
     // The agent gave the second steer back: the next step offers it again.
     try testing.expectEqual(.waiting, rig.runner.queue.entries.items[1].handoff);
+    try rig.runner.step();
+    try testing.expectEqual(2, rig.h.native.steers.items.len);
+    try rig.expect_agent_order();
+    // A cancel that fails keeps the message; the agent gets the steer again.
+    try rig.refuse_commit("DELETE");
+    if (rig.cancel(rig.runner.queue.entries.items[0].id)) |_| return error.Cancelled else |_| {}
+    try testing.expectEqual(seq + 1, rig.runner.last_seq());
+    try rig.allow_commit();
+    try rig.expect_queue(&.{ "text s1", "text s2" });
     try rig.runner.step();
     try testing.expectEqual(2, rig.h.native.steers.items.len);
     try rig.expect_agent_order();
@@ -10651,13 +10663,40 @@ test "queued prompt: a kill between the history save and the user item sends it 
     try db.exec("CREATE TEMP TRIGGER killed BEFORE INSERT ON main.item " ++
         "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'killed'); END");
     rig.release.set(testing.io);
-    if (rig.settle()) |_| return error.ItemWritten else |_| {}
+    for (0..SteerRig.STEPS_MAX) |_| {
+        if (rig.runner.turns == 2) break;
+        _ = try step_runner(&rig.runner, &rig.h.wake);
+    }
     try testing.expectEqual(2, rig.runner.turns);
     try rig.wait_read("later text");
+    {
+        const copy = try rig.killed_copy();
+        defer testing.allocator.free(copy);
+        try expect_sent_once(&rig, copy, "later text");
+        try std.Io.Dir.cwd().deleteFile(testing.io, copy);
+    }
+    // The turn ends: the agent has the prompt, so the queue keeps it and does not start it again.
+    try rig.settle();
+    try testing.expect(!rig.runner.busy());
+    try testing.expectEqual(2, rig.runner.turns);
+    try testing.expectEqual(0, try rig.shown("later text"));
+    try testing.expectEqual(1, rig.runner.queue.len());
+    try testing.expectEqual(1, try rig.saved_queue("later text"));
+    // The next runner does the same, and the next turn shows it.
     const copy = try rig.killed_copy();
     defer testing.allocator.free(copy);
-    try db.exec("DROP TRIGGER killed");
-    try expect_sent_once(&rig, copy, "later text");
+    var reopened: SteerRig = undefined;
+    try reopened.open(&.{.{ .script = .{ .text = "received" } }}, copy);
+    defer reopened.close();
+    reopened.runner.id_epoch += 1;
+    try testing.expect(!reopened.runner.wants_step());
+    try testing.expectEqual(1, reopened.runner.queue.len());
+    try reopened.runner.handle_line(SteerRig.START ++ "\"go on\"}}}");
+    try reopened.settle();
+    try reopened.h.finish();
+    try testing.expectEqual(1, try reopened.shown("later text"));
+    try testing.expectEqual(0, try reopened.saved_queue("later text"));
+    try testing.expectEqual(1, reopened.requests("later text"));
 }
 
 test "direct prompt: a kill between the history save and the end of its row sends it once" {
@@ -10673,9 +10712,9 @@ test "direct prompt: a kill between the history save and the end of its row send
         defer rig.close();
         const db = rig.runner.writer.db;
         try db.exec(killed);
-        if (rig.runner.handle_line(SteerRig.START ++ "\"idle text\"}}}")) |_|
-            return error.ItemWritten
-        else |_| {}
+        // The agent has the prompt: the request worked, and the item waits in the queue.
+        try rig.runner.handle_line(SteerRig.START ++ "\"idle text\"}}}");
+        try testing.expectEqual(0, try rig.shown("idle text"));
         try rig.wait_read("idle text");
         const copy = try rig.killed_copy();
         defer testing.allocator.free(copy);
@@ -10692,9 +10731,8 @@ test "direct prompt: a kill before the history save starts it one time at the ne
     const db = rig.runner.writer.db;
     try db.exec("CREATE TEMP TRIGGER killed BEFORE INSERT ON main.item " ++
         "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'killed'); END");
-    if (rig.runner.handle_line(SteerRig.START ++ "\"idle text\"}}}")) |_|
-        return error.ItemWritten
-    else |_| {}
+    try rig.runner.handle_line(SteerRig.START ++ "\"idle text\"}}}");
+    try testing.expectEqual(0, try rig.shown("idle text"));
     try rig.wait_read("idle text");
     const copy = try rig.killed_copy();
     defer testing.allocator.free(copy);
@@ -10746,6 +10784,77 @@ test "direct prompt: a kill before its row or after its item starts nothing at t
         try testing.expectEqual(0, try reopened.saved_queue("first"));
         try testing.expectEqual(rig.runner.turns, reopened.runner.turns);
     }
+}
+
+test "pending steer: a user item that cannot be saved stays in the queue, and a later step saves it" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("steer", "steer text");
+    try rig.refuse_commit("DELETE");
+    rig.release.set(testing.io);
+    if (rig.settle()) |_| return error.ItemSaved else |_| {}
+    try testing.expectEqual(1, rig.runner.queue.len());
+    try testing.expectEqual(1, try rig.saved_queue("steer text"));
+    try testing.expectEqual(0, try rig.shown("steer text"));
+    try testing.expect(!rig.runner.wants_step());
+    try rig.allow_commit();
+    rig.runner.retry_at_ns = null;
+    try rig.settle();
+    try testing.expectEqual(0, rig.runner.queue.len());
+    try testing.expectEqual(0, try rig.saved_queue("steer text"));
+    try testing.expectEqual(1, try rig.shown("steer text"));
+    try rig.h.finish();
+    try testing.expectEqual(1, rig.requests("steer text"));
+}
+
+test "queued prompt: a submit that fails puts it back and ends the turn; the retry starts it" {
+    const Refuse = struct {
+        fn submit(
+            _: *anyopaque,
+            _: seam.UserItem,
+            _: seam.Delivery,
+            _: []const u8,
+        ) error{OutOfMemory}!?bool {
+            return error.OutOfMemory;
+        }
+    };
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("queue", "text q1");
+    try rig.queue("queue", "text q2");
+    const agent = rig.runner.agent;
+    var vtable = agent.vtable.*;
+    vtable.submit = Refuse.submit;
+    rig.runner.agent.vtable = &vtable;
+    rig.release.set(testing.io);
+    try testing.expectError(error.OutOfMemory, rig.settle());
+    // The prompt is where it was, and the turn that the clients saw has its end.
+    try testing.expect(!rig.runner.busy());
+    try rig.expect_queue(&.{ "text q1", "text q2" });
+    try testing.expectEqual(0, try rig.rows("SELECT count(*) FROM (SELECT type FROM event " ++
+        "WHERE type IN ('turn.started', 'turn.completed') AND ? <> '' " ++
+        "ORDER BY seq DESC LIMIT 1) WHERE type = 'turn.started'", "x"));
+    rig.runner.agent = agent;
+    try testing.expect(rig.runner.retry_wait_ns() != null);
+    rig.runner.retry_at_ns = null;
+    try rig.settle();
+    try testing.expectEqual(1, try rig.shown("text q1"));
+    try testing.expectEqual(1, try rig.shown("text q2"));
+    try rig.h.finish();
+    const bodies = rig.h.server.bodies.items;
+    try testing.expectEqual(1, std.mem.count(u8, bodies[bodies.len - 1], "text q1"));
 }
 
 test "direct prompt: a failed submit deletes its row; a row that the agent read stays" {

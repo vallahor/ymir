@@ -2205,6 +2205,7 @@ pub fn run(
         // A holder serves its subagents' approvals while it works too.
         if (runner.oracle_wants_check() or !runner.busy() or runner.approvals != null)
             timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
+        if (runner.retry_wait_ns()) |wait_ns| timeout = @min(timeout orelse wait_ns, wait_ns);
         if (runner.subagent_stats_wait_ms()) |wait_ms| {
             const wait_ns = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
             timeout = @min(timeout orelse wait_ns, wait_ns);
@@ -7298,6 +7299,10 @@ pub fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) Dr
                     error.Store => .{
                         .kind = .internal,
                         .text = "session store write failed (Store)",
+                    },
+                    error.QueueTooLarge => .{
+                        .kind = .overloaded,
+                        .text = "the saved queue is full (QueueTooLarge)",
                     },
                     error.Sqlite => .{ .kind = .internal, .text = "database error (Sqlite)" },
                     error.Busy => .{ .kind = .internal, .text = "database is busy (Busy)" },
