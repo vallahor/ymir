@@ -707,7 +707,8 @@ pub const TurnStartParams = struct {
     input: Input,
     /// Null: steer while a turn runs, else start a turn.
     mode: ?TurnMode = null,
-    /// The queued message that the input goes in front of. A host without `queue/update` ignores it.
+    /// The queued message that the input goes in front of. A host without `queue/update`
+    /// ignores it.
     before: ?[]const u8 = null,
     client_request_id: ?[]const u8 = null,
 };

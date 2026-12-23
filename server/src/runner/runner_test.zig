@@ -766,9 +766,8 @@ test "runner: queue/update of a steer that a backend without withdraw took gives
     try runner.handle_line(start ++ "\"now\"},\"mode\":\"steer\"}}");
     var buffer: [256]u8 = undefined;
     const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":" ++
-        "\"queue/update\",\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\",\"mode\":\"queue\"}}}}", .{
-        runner.queue.entries.items[0].id,
-    });
+        "\"queue/update\",\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\"," ++
+        "\"mode\":\"queue\"}}}}", .{runner.queue.entries.items[0].id});
     try runner.step();
     try testing.expectEqual(0, runner.queue.len());
     const reply = try send(fixture, &runner, line);

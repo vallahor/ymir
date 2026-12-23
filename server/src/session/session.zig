@@ -869,8 +869,8 @@ const SUBAGENTS_TAIL_BYTES = ",\"history_cursor\":\"\"}".len + 20;
 /// Marks the entries that the last `queue.updated` up to `seq` shows as offered.
 fn mark_offered(db: Db, seq: i64, queue: []protocol.QueueEntry) sqlite.Error!void {
     var statement = try db.prepare("SELECT json_extract(entry.value, '$.id') FROM (SELECT data " ++
-        "FROM event WHERE type = 'queue.updated' AND seq <= ? ORDER BY seq DESC LIMIT 1) AS last, " ++
-        "json_each(last.data, '$.data') AS entry " ++
+        "FROM event WHERE type = 'queue.updated' AND seq <= ? " ++
+        "ORDER BY seq DESC LIMIT 1) AS last, json_each(last.data, '$.data') AS entry " ++
         "WHERE json_extract(entry.value, '$.handoff') = 'offered'");
     defer statement.finalize();
     try statement.bind_int(1, seq);
