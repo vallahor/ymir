@@ -303,3 +303,163 @@ test "continuation: banner renders state, first line, and runs /continue_at sile
     try testing.expect(std.mem.find(u8, req, "\"text\":\"/continue_at edit-time\"") != null);
     try testing.expectEqualStrings("user draft stays", app.composer.text());
 }
+
+test "held mail: a notice for a session that is not open shows when that session opens" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_owner", .title = "Owner", .status = .idle },
+        .{ .id = "s_other", .title = "Other", .status = .idle },
+    });
+    try app.set_current("s_other");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena,
+        \\{"session":"s_owner","seq":5,"type":"inbox.updated",
+        \\ "data":{"count":1,"items":[{"id":"m1","from":"w1","text":"done","at":""}]}}
+    , .{});
+    _ = try link.apply(&app, arena, .{ .event = event });
+    try app.set_current("s_owner");
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("status_held_continue") != null);
+}
+
+const TWO_OWNERS: []const wire.SessionSummary = &.{
+    .{ .id = "s_one", .title = "One", .status = .idle, .held_mail = 1 },
+    .{ .id = "s_two", .title = "Two", .status = .idle, .held_mail = 2 },
+    .{ .id = "s_none", .title = "None", .status = .idle },
+};
+
+test "held mail: after a restart each owner shows only its own, and its row a named mark" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(TWO_OWNERS);
+    try app.set_current("s_none");
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(null, ctx.find_tag("status_held_open"));
+    try testing.expectEqual(null, ctx.find_tag("status_held_continue"));
+    try testing.expect(ctx.find_tag("session_mail_0") != null);
+    try testing.expect(ctx.find_tag("session_mail_1") != null);
+    try testing.expectEqual(null, ctx.find_tag("session_mail_2"));
+    try expect_status_named(ctx, &t, &app, "1 message waits", true);
+    try expect_status_named(ctx, &t, &app, "2 messages wait", true);
+
+    try app.set_current("s_two");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Continue · 2 waiting") != null);
+    try app.set_current("s_one");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Continue · 1 waiting") != null);
+
+    // Its runner gave the mail to the session: the mark of that session alone goes away.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena,
+        \\{"session":"s_two","seq":5,"type":"inbox.updated","data":{"count":0,"items":[]}}
+    , .{});
+    try testing.expectEqual(.applied, try link.apply(&app, arena, .{ .event = event }));
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("session_mail_0") != null);
+    try testing.expectEqual(null, ctx.find_tag("session_mail_1"));
+    try testing.expect(std.mem.find(u8, t.recorded(), "Continue · 1 waiting") != null);
+    try expect_status_named(ctx, &t, &app, "2 messages wait", false);
+}
+
+fn expect_status_named(
+    ctx: *titan.Context,
+    t: *titan.testing.Testing,
+    app: *App,
+    name: []const u8,
+    expected: bool,
+) !void {
+    const frame = try titan.renderer.run_frame(ctx, t, app);
+    var tree = try titan.a11y.build(gpa, &frame);
+    defer tree.deinit(gpa);
+    const found = for (tree.nodes) |node| {
+        if (node.role == .status and std.mem.eql(u8, tree.name_of(node), name)) break true;
+    } else false;
+    try testing.expectEqual(expected, found);
+}
+
+test "held mail: Open mail shows the message and sends nothing; a refused Continue keeps it" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(TWO_OWNERS);
+    try app.set_current("s_one");
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "status_held_open");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.held_open, app.intent);
+
+    const io = std.testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "held-open", .timeout_ms = 10_000 });
+    defer client.deinit();
+    try client.connect(host.path());
+    client.served.insert(.@"inbox/list");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    var writer = peer.writer(io, &.{});
+    var buffer: [512]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listed = client.next_id;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const list = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, list, "\"method\":\"inbox/list\"") != null);
+    try testing.expect(std.mem.find(u8, list, "\"session\":\"s_one\"") != null);
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"count\":1," ++
+        "\"items\":[{{\"id\":\"7\",\"from\":\"yw_1\",\"text\":\"The lane is merged.\"," ++
+        "\"at\":\"\"}}]}}}}\n", .{listed});
+    for (0..100) |_| {
+        _ = try link.drain_async(&app, &client, arena, .{ .id = "p_1" });
+        if (!client.has_async(.inbox_list)) break;
+        const handle = client.wait_handle() orelse return error.NotConnected;
+        _ = try ymir_client.Wake.wait_ready(handle, 1000);
+    } else return error.Timeout;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "The lane is merged.") != null);
+
+    // To close it reads nothing: the next request is the turn that Continue starts.
+    try t.click_tag(ctx, "held_mail_cancel");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.held_mail.open);
+    try testing.expect(ctx.find_tag("status_held_open") != null);
+    try testing.expect(ctx.find_tag("session_mail_0") != null);
+
+    try t.click_tag(ctx, "status_held_open");
+    _ = try t.settle(ctx, &app);
+    app.intent = .none;
+    try t.click_tag(ctx, "held_mail_continue");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.held_continue, app.intent);
+    try testing.expectEqual(null, ctx.find_tag("session_mail_0"));
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000," ++
+        "\"message\":\"busy\"}}}}\n", .{client.next_id});
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const turn = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, turn, "\"text\":\"/ymir-continue\"") != null);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("session_mail_0") != null);
+    try testing.expect(ctx.find_tag("status_held_open") != null);
+}

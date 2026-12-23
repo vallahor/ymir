@@ -541,6 +541,8 @@ const Ref = host.Ref;
 const Member = host.Member;
 const members_module = host.members_module;
 const runners = @import("runners.zig");
+const inbox = @import("inbox.zig");
+const subagent_db = @import("../subagent/db.zig");
 const vcs_ops = @import("vcs_ops.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
@@ -569,7 +571,7 @@ pub fn created(h: *Host, index: u32, row: New) void {
 }
 
 /// An event of runner `slot`, after its seq counted: activity at a turn's start and end, the
-/// title at session.updated. Other events write nothing.
+/// title at session.updated; the runner's own count of held mail. Other events write nothing.
 pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8) void {
     const entry = &h.runners[slot];
     switch (kind) {
@@ -595,6 +597,7 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
                     .{ entry.session, err },
                 );
         },
+        .@"inbox.updated" => entry.held_mail = event_held_mail(line) orelse return,
         else => {},
     }
 }
@@ -655,6 +658,17 @@ fn event_title(h: *Host, line: []const u8) ?[]const u8 {
     return host.string_member(h, data, "title");
 }
 
+/// data.count of an inbox.updated line; null when the event has none.
+fn event_held_mail(line: []const u8) ?u32 {
+    var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const message = members_module.members(line, &list_buffer) catch return null;
+    var params_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const params = host.object_members(message, "params", &params_buffer);
+    var data_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const data = host.object_members(params, "data", &data_buffer);
+    return std.math.cast(u32, host.int_member(data, "count") orelse return null);
+}
+
 /// `running` while a turn of the session's live runner is open, else `idle`.
 pub fn status_of(h: *Host, session: []const u8) protocol.SessionStatus {
     const slot = runners.runner_of(h, session) orelse return .idle;
@@ -700,6 +714,8 @@ pub const Found = struct {
 
 const File = struct {
     size_bytes: ?u64 = null,
+    /// Unread mail for the session in project.db; a live runner knows better what it holds.
+    unread_mail: u32 = 0,
 };
 
 pub const Outcome = union(enum) {
@@ -761,6 +777,10 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, job: Read) ReadError!Outcome {
             file.size_bytes = stat.size;
         } else |_| {}
     }
+    if (opened) |db| count_mail(db, page.rows, files) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.log.warn("host: the unread mail of {s} was not read: {t}", .{ job.root, err }),
+    };
     var next: ?[]const u8 = null;
     if (page.more) {
         const last = page.rows[page.rows.len - 1];
@@ -773,6 +793,13 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, job: Read) ReadError!Outcome {
         .next = next,
         .on_disk = job.find,
     } };
+}
+fn count_mail(db: Db, rows: []const Listed, files: []File) subagent_db.Error!void {
+    assert(rows.len == files.len);
+    var buffer: [inbox.RECIPIENT_BYTES_MAX]u8 = undefined;
+    for (rows, files) |row, *file| {
+        file.unread_mail = try subagent_db.mail_unread(db, inbox.recipient_of(&buffer, row.id));
+    }
 }
 
 /// The index of a project, also of one that the host has not opened: without it each page and
@@ -876,6 +903,7 @@ fn page_json(
             .lock = if (has_runner) .held else if (held_outside) .held_outside else null,
             .size_bytes = file.size_bytes,
             .events = row.last_seq,
+            .held_mail = runners.held_mail_of(h, row.id) orelse file.unread_mail,
         });
     }
     return page_json_of(arena, .{ .sessions = summaries.items, .next = found.next });
