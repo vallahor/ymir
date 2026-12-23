@@ -2116,16 +2116,16 @@ pub fn run(
                 },
                 head,
             );
-            const workflow_notice = if (coordinated) try workflow_context_notice(
+            if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
+        }
+        if (coordinated and workflow_context.due(run_row)) {
+            const notice = try workflow_context_notice(
                 arena,
                 coordination.db,
                 run_row,
                 &session_catalog.codemode,
-            ) else "";
-            const start_text = try join_subagent_notice(arena, &.{ notice, workflow_notice });
-            if (start_text.len > 0) {
-                try runner.agent.send_notice(.{ .text = start_text, .literal = true });
-            }
+            );
+            if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
         }
         const drift = if (note_sources.focus) |*focus| &focus.drift else null;
         const waits = if (coordinated) &coordination else null;

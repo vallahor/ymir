@@ -57,6 +57,12 @@ pub fn of_run(arena: Allocator, db: db_module.Db, run: run_module.Run) db_module
     return "";
 }
 
+/// The next turn of `run` needs the context: its first start, or work that came back. Any other
+/// resume has the packet in its transcript.
+pub fn due(run: run_module.Run) bool {
+    return run.resume_text.len == 0 or run.context_due;
+}
+
 fn owner_of(run: run_module.Run) []const u8 {
     return if (run.workflow_id.len > 0) run.workflow_id else run.parent;
 }

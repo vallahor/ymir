@@ -31,7 +31,8 @@ pub const Captured = struct {
 
 /// Runs each value once, so that the caller sees an empty or failed one. A failure stays in its
 /// item: only a wrong shape of `context` throws.
-pub fn capture(ev: *Eval, context: Value) LuaFailure!Captured {
+/// `root` is the checkout of the caller: a path below it becomes relative to each agent's own.
+pub fn capture(ev: *Eval, context: Value, root: []const u8) LuaFailure!Captured {
     if (context.kind != .table) return eval.throw(ev, USAGE);
     const table = context.u.t;
     if (ev.o.tables.items(.lazy_plan)[@backingInt(table)] != 0) return eval.throw(ev, USAGE);
@@ -48,7 +49,7 @@ pub fn capture(ev: *Eval, context: Value) LuaFailure!Captured {
     var used: usize = 0;
     for (entries.items) |entry| {
         try receipt.print(ev.arena, "\n  {s}: ", .{entry.key});
-        var item = try capture_item(ev, entry.key, entry.val, &receipt);
+        var item = try capture_item(ev, entry.key, entry.val, root, &receipt);
         const size = (try workflow_context.encode(ev.arena, &.{item})).len;
         if (items.items.len == workflow_context.ITEMS_MAX) {
             // The text of the item ends its line: the limit goes after it.
@@ -73,11 +74,12 @@ fn capture_item(
     ev: *Eval,
     key: []const u8,
     v: Value,
+    root: []const u8,
     receipt: *std.ArrayList(u8),
 ) LuaFailure!Item {
     const arena = ev.arena;
     // The text comes first: a run fills the table of the value with rows.
-    const source = try source_of(ev, v);
+    const source = try source_of(ev, v, root);
     if (try force(ev, v)) |failure| {
         try receipt.print(arena, "failed: {s}", .{failure});
         if (source) |text| return .{ .key = key, .source = text };
@@ -243,9 +245,9 @@ fn encode(ev: *Eval, v: Value) LuaFailure!?[]const u8 {
 }
 
 /// The Lua expression that makes `v` again, or null when the script holds a part of it.
-fn source_of(ev: *Eval, v: Value) LuaFailure!?[]const u8 {
+fn source_of(ev: *Eval, v: Value, root: []const u8) LuaFailure!?[]const u8 {
     if (v.kind != .table) return null;
-    var writer: SourceWriter = .{ .ev = ev, .store = store_of(ev) };
+    var writer: SourceWriter = .{ .ev = ev, .store = store_of(ev), .root = root };
     const whole = if (writer.plan_of(v.u.t)) |plan|
         try writer.query(plan, 0)
     else
@@ -268,6 +270,7 @@ const StoredField = enum {
     callees,
     offset,
     pattern,
+    patterns,
     regex,
     icase,
     extract,
@@ -282,6 +285,7 @@ const StoredField = enum {
 const SourceWriter = struct {
     ev: *Eval,
     store: ?*lazy_collection.Store,
+    root: []const u8,
     out: std.ArrayList(u8) = .empty,
 
     /// The plan of a table, also after the table got its rows.
@@ -342,12 +346,17 @@ const SourceWriter = struct {
                     },
                     .callee, .callees => "name",
                     .paths => "path",
+                    .patterns => "pattern",
                     else => key,
                 };
                 if (more) try w.text(", ");
                 more = true;
                 try w.name(public);
-                if (!try w.literal(entry.v, depth + 1)) return false;
+                const written = switch (field) {
+                    .path, .paths => try w.path_literal(entry.v, depth + 1),
+                    else => try w.literal(entry.v, depth + 1),
+                };
+                if (!written) return false;
             }
         }
         if (source.symbols_body) {
@@ -384,9 +393,9 @@ const SourceWriter = struct {
         const o = &w.ev.o;
         const path = value.raw_get_str(o, table, "path");
         if (path.kind == .string) {
-            const lines = read_lines(o, table) orelse return false;
+            const lines = read_lines(o, table) orelse return w.file_ranges(table, path);
             try w.text("read{path=");
-            try w.string(value.as_str(o, path));
+            try w.file_path(value.as_str(o, path));
             if (lines.first > 1 or lines.last < lines.total) {
                 try w.out.print(w.ev.arena, ", lines={{{d}, {d}}}", .{ lines.first, lines.last });
             }
@@ -405,7 +414,29 @@ const SourceWriter = struct {
             const item_path = value.raw_get_str(o, row.u.t, "path");
             if (item_path.kind != .string) return false;
             if (i > 0) try w.text(", ");
-            try w.string(value.as_str(o, item_path));
+            try w.file_path(value.as_str(o, item_path));
+        }
+        try w.text("}}");
+        return true;
+    }
+
+    /// read{path=, lines={{1, 2}, {4, 5}}}: the result has an entry for each range.
+    fn file_ranges(w: *SourceWriter, table: TableId, path: Value) LuaFailure!bool {
+        const o = &w.ev.o;
+        const entries = value.raw_get_str(o, table, "entries");
+        if (entries.kind != .table) return false;
+        const rows = o.tables.items(.arr)[@backingInt(entries.u.t)].items;
+        if (rows.len == 0) return false;
+        try w.text("read{path=");
+        try w.file_path(value.as_str(o, path));
+        try w.text(", lines={");
+        for (rows, 0..) |row, i| {
+            if (row.kind != .table) return false;
+            const first = value.raw_get_str(o, row.u.t, "first");
+            const last = value.raw_get_str(o, row.u.t, "last");
+            if (first.kind != .int or last.kind != .int or first.u.i < 1) return false;
+            if (i > 0) try w.text(", ");
+            try w.out.print(w.ev.arena, "{{{d}, {d}}}", .{ first.u.i, last.u.i });
         }
         try w.text("}}");
         return true;
@@ -420,6 +451,28 @@ const SourceWriter = struct {
         const total = value.raw_get_str(o, table, "total");
         if (first.kind != .int or last.kind != .int or total.kind != .int) return null;
         return .{ .first = first.u.i, .last = last.u.i, .total = total.u.i };
+    }
+
+    /// The path or the list of paths of a query.
+    fn path_literal(w: *SourceWriter, v: Value, depth: u32) LuaFailure!bool {
+        if (v.kind == .string) {
+            try w.file_path(value.as_str(&w.ev.o, v));
+            return true;
+        }
+        if (v.kind != .table or w.plan_of(v.u.t) != null) return w.literal(v, depth);
+        const rows = w.ev.o.tables.items(.arr)[@backingInt(v.u.t)].items;
+        for (rows) |row| if (row.kind != .string) return w.literal(v, depth);
+        try w.text("{");
+        for (rows, 0..) |row, i| {
+            if (i > 0) try w.text(", ");
+            try w.file_path(value.as_str(&w.ev.o, row));
+        }
+        try w.text("}");
+        return true;
+    }
+
+    fn file_path(w: *SourceWriter, path: []const u8) std.mem.Allocator.Error!void {
+        try w.string(try relative(w.ev.arena, path, w.root));
     }
 
     /// False when the value has no Lua text, as a function.
@@ -493,6 +546,28 @@ const SourceWriter = struct {
         try w.out.append(arena, '"');
     }
 };
+
+/// The state that all checkouts of a project share: another checkout has no copy of it.
+const SHARED_FOLDER = ".ymir/local";
+
+/// An absolute `path` below the checkout `root` as a path from that checkout. Any other path stays
+/// as it is, and the read policy of the agent decides.
+fn relative(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    root: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (root.len == 0 or !std.fs.path.isAbsolute(path)) return path;
+    const top = try std.fs.path.resolveAlloc(arena, &.{root});
+    const full = try std.fs.path.resolveAlloc(arena, &.{path});
+    if (!std.mem.startsWith(u8, full, top)) return path;
+    if (full.len == top.len) return ".";
+    if (!std.fs.path.isSep(full[top.len])) return path;
+    const rest = full[top.len + 1 ..];
+    if (std.mem.startsWith(u8, rest, SHARED_FOLDER) and
+        (rest.len == SHARED_FOLDER.len or std.fs.path.isSep(rest[SHARED_FOLDER.len]))) return path;
+    return rest;
+}
 
 const KEYWORDS: std.StaticStringMap(void) = .initComptime(.{
     .{"and"},   .{"break"},    .{"do"},     .{"else"},   .{"elseif"}, .{"end"},   .{"false"},

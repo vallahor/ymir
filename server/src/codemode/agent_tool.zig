@@ -230,6 +230,9 @@ pub fn subagent_evidence(
     return tool.start_targets(arena, mapped, stop, targets);
 }
 
+/// The time of one item of the workflow `context`: the agent starts after the last one.
+const CONTEXT_TIMEOUT_MS: u32 = 30_000;
+
 /// Runs one item of the workflow `context` at the start of the agent, as a call of the agent.
 pub fn run_context(
     tool: *AgentTool,
@@ -246,13 +249,19 @@ pub fn run_context(
         .stop = stop,
         .approval = null,
     };
+    var symbols_gate: SymbolsGate = undefined;
+    const link: ?helpers.Coordination = if (tool.coordination) |inner| link: {
+        symbols_gate = .{ .policy = &policy, .inner = inner };
+        break :link .{ .context = &symbols_gate, .call = SymbolsGate.call };
+    } else null;
     return codemode.run(tool.gpa, arena, tool.catalog, code, .{
         .params = params_json,
         .stop = stop,
         .parent_call_id = id,
         .io = tool.io,
+        .timeout_ms = CONTEXT_TIMEOUT_MS,
         .gate = policy.evaluator_gate(),
-        .coordination = tool.coordination,
+        .coordination = link,
         .virtual_handles = tool.virtual_handles,
         .env = tool.env,
         .files = tool.files(),
@@ -262,6 +271,65 @@ pub fn run_context(
         .disabled_caps = .full,
     });
 }
+
+/// The evaluator has no policy check for symbols{}, which gives source text: here its paths pass
+/// the check of a grep{} of the same paths.
+const SymbolsGate = struct {
+    policy: *NestedPolicy,
+    inner: helpers.Coordination,
+
+    fn call(
+        context: *anyopaque,
+        arena: Allocator,
+        helper: helpers.Helper,
+        args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+        deadline_ms: ?i64,
+    ) Allocator.Error!catalog_module.Result {
+        const gate: *SymbolsGate = @ptrCast(@alignCast(context));
+        if (helper == .symbols) {
+            const refused = try gate.refusal(arena, args_json);
+            if (refused.len > 0) return .{ .text = refused, .failed = true };
+        }
+        return gate.inner.call(gate.inner.context, arena, helper, args_json, stop, deadline_ms);
+    }
+
+    fn refusal(
+        gate: *SymbolsGate,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error![]const u8 {
+        const Scope = struct { path: std.json.Value = .null, paths: std.json.Value = .null };
+        const scope = std.json.parseFromSliceLeaky(Scope, arena, args_json, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "symbols: the policy check could not read the arguments",
+        };
+        const whole = scope.path == .null and scope.paths == .null;
+        const given = [_]std.json.Value{
+            if (whole) .{ .string = "." } else scope.path,
+            scope.paths,
+        };
+        for (given) |value| {
+            const one = [_]std.json.Value{value};
+            const list: []const std.json.Value = switch (value) {
+                .null => continue,
+                .array => |array| array.items,
+                else => &one,
+            };
+            for (list) |path| {
+                const args = try std.json.Stringify.valueAlloc(arena, .{
+                    .pattern = ".",
+                    .path = path,
+                }, .{});
+                const checked = try NestedPolicy.check(gate.policy, arena, "grep", args, 0);
+                if (checked.refused.len > 0) return checked.refused;
+            }
+        }
+        return "";
+    }
+};
 
 /// A subagent's start notice: `prompt` (its brief and mail), its `scout_map` (the parent's
 /// selection read in this checkout, "" for none) and, after one blank line, its

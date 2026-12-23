@@ -992,11 +992,11 @@ fn lua_workflow_catalog(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]
 const TakenContext = struct { rest: Value, captured: context_capture.Captured };
 
 /// Takes `context` out of the arguments of workflow.start; `rest` is a copy without it.
-fn take_context(ev: *Eval, args: []const Value) LuaFailure!?TakenContext {
+fn take_context(ev: *Eval, args: []const Value, root: []const u8) LuaFailure!?TakenContext {
     if (args.len == 0 or args[0].kind != .table) return null;
     const given = value.raw_get_str(&ev.o, args[0].u.t, "context");
     if (given.kind == .nil) return null;
-    const captured = try context_capture.capture(ev, given);
+    const captured = try context_capture.capture(ev, given, root);
     const rest = try value.new_table(&ev.o, ev.arena, 0, .none);
     var it: json.Entries = .{};
     while (it.next(&ev.o, args[0].u.t)) |entry| {
@@ -1013,14 +1013,14 @@ fn lua_workflow_action(
     f: FuncId,
     action: WorkflowAction,
 ) LuaFailure![]const Value {
-    // Before the checks below: a failed value of `context` is a line, and does not stop the start.
-    const captured = if (action == .start) try take_context(ev, call_args) else null;
-    const args: []const Value = if (captured) |taken| &.{taken.rest} else call_args;
-    if (action != .catalog) try codemode.refuse_mutating_after_read_error(ev);
-    try eval.check_tainted_args(ev, args);
     const context: *Context = @ptrCast(@alignCast(
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))].?,
     ));
+    // Before the checks below: a failed value of `context` is a line, and does not stop the start.
+    const captured = if (action == .start) try take_context(ev, call_args, context.root) else null;
+    const args: []const Value = if (captured) |taken| &.{taken.rest} else call_args;
+    if (action != .catalog) try codemode.refuse_mutating_after_read_error(ev);
+    try eval.check_tainted_args(ev, args);
     const link = context.coordination orelse return eval.throw(
         ev,
         "workflow: not available in this server yet",

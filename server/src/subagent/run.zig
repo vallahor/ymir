@@ -1083,6 +1083,9 @@ pub const Run = struct {
     resume_text: []const u8 = "",
     /// `resume_text` holds the orchestrator's text (a resume, a steer), not a scheduler notice.
     resume_task: bool = false,
+    /// The next start sends the workflow context again: its work came back from a check or a
+    /// review. A later restart of the same turn has the context in its transcript.
+    context_due: bool = false,
     /// The head of the resume note of the end that the next start resumes from
     /// (`resume_note.head`); the runner adds the facts it reads. Empty: no note.
     note: []const u8 = "",

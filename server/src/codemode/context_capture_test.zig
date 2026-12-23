@@ -303,6 +303,96 @@ test "workflow context: the read policy of the agent refuses a path that it may 
     try testing.expectEqual(null, std.mem.find(u8, text, "4711;"));
     try expect_part(text, "failed");
     try expect_part(text, "return 1;");
+
+    // Without a body symbols{} reads no file through the evaluator.
+    _ = try caller.run(
+        \\return workflow.start{name="solo", context={names=symbols{path="secret"}}}
+    );
+    try expect_part(try caller.packet(caller.context, 16 << 10), "hidden");
+    const names = try agent.packet(caller.context, 16 << 10);
+    try testing.expectEqual(null, std.mem.find(u8, names, "hidden"));
+    try expect_part(names, "failed");
+}
+
+/// The Lua text of the one item of the last workflow.start.
+fn only_source(c: *Checkout) ![]const u8 {
+    const items = try workflow_context.decode(c.memory.allocator(), c.context);
+    try testing.expectEqual(1, items.len);
+    return items[0].source;
+}
+
+test "workflow context: a grep of more than one pattern runs again on the changed code" {
+    var caller: Checkout = undefined;
+    try caller.init(null);
+    defer caller.deinit();
+    const receipt = try caller.run(
+        \\return workflow.start{name="solo", context={
+        \\  both=grep{pattern={"fn wake", "return [0-9]+"}, path="src/wake.zig"},
+        \\}}.text
+    );
+    try expect_part(receipt, "both: 2 rows, runs again in each agent");
+    try caller.write("src/wake.zig", "pub fn wake() u32 {\n    return 22;\n}\n");
+    const text = try caller.packet(caller.context, 16 << 10);
+    try expect_part(text, "return 22;");
+    try testing.expectEqual(null, std.mem.find(u8, text, "return 1;"));
+}
+
+test "workflow context: a read of more than one range runs again on the changed code" {
+    var caller: Checkout = undefined;
+    try caller.init(null);
+    defer caller.deinit();
+    _ = try caller.run(
+        \\return workflow.start{name="solo", context={
+        \\  parts=read{path="src/wake.zig", lines={{2, 2}, {3, 3}}},
+        \\}}
+    );
+    try testing.expectEqualStrings(
+        "read{path=\"src/wake.zig\", lines={{2, 2}, {3, 3}}}",
+        try only_source(&caller),
+    );
+    try caller.write("src/wake.zig", "pub fn wake() u32 {\n    return 22;\n}\n");
+    const text = try caller.packet(caller.context, 16 << 10);
+    try expect_part(text, "return 22;");
+    try testing.expectEqual(null, std.mem.find(u8, text, "return 1;"));
+}
+
+test "workflow context: an absolute path of the caller's checkout is read in the agent's own" {
+    // skip: a Lua text of this test holds POSIX paths.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var caller: Checkout = undefined;
+    try caller.init(null);
+    defer caller.deinit();
+    var agent: Checkout = undefined;
+    try agent.init(null);
+    defer agent.deinit();
+    const arena = caller.memory.allocator();
+    const root = try caller.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const outside = try agent.tmp.dir.realPathFileAlloc(testing.io, "src/b.zig", arena);
+    try caller.write(".ymir/local/note.md", "shared note\n");
+    try agent.write("src/wake.zig", "pub fn wake() u32 {\n    return 22;\n}\n");
+    _ = try caller.run(try arena.print(
+        \\return workflow.start{{name="solo", context={{
+        \\  file=read{{path="{s}/src/wake.zig"}},
+        \\  found=grep{{pattern="return [0-9]+", path={{"{s}/src/wake.zig", "{s}/src/a.zig"}}}},
+        \\}}}}
+    , .{ root, root, root }));
+    const text = try agent.packet(caller.context, 16 << 10);
+    try testing.expectEqual(2, std.mem.count(u8, text, "return 22;"));
+    try testing.expectEqual(null, std.mem.find(u8, text, "return 1;"));
+    try testing.expectEqual(null, std.mem.find(u8, text, root));
+
+    // The project state is in no other checkout; a path outside is for the agent's policy.
+    const note = try arena.print("{s}/.ymir/local/note.md", .{root});
+    for ([_][]const u8{ note, outside }) |path| {
+        _ = try caller.run(try arena.print(
+            "return workflow.start{{name=\"solo\", context={{one=read{{path=\"{s}\"}}}}}}",
+            .{path},
+        ));
+        try testing.expectEqualStrings(
+            try arena.print("read{{path=\"{s}\"}}", .{path}),
+            try only_source(&caller),
+        );
+    }
 }
 
 test "workflow context: the byte limit names what it cut" {
