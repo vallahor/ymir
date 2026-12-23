@@ -4,6 +4,7 @@
 const std = @import("std");
 
 const assert = std.debug.assert;
+const Fence = @import("markdown_fence").Fence;
 
 pub const Kind = enum(u8) { text, code, fence, heading, list, rule, quote, table_head, table_body };
 
@@ -20,6 +21,8 @@ pub const Lines = struct {
     markdown: bool = true,
     position: u32 = 0,
     in_code: bool = false,
+    /// The fence that opened the last code block.
+    fence: ?Fence = null,
     table_columns: u8 = 0,
     table_aligns: [TABLE_COLUMNS_MAX]TableAlign = @splat(.left),
 
@@ -66,11 +69,13 @@ pub const Lines = struct {
                     }
                 }
             }
-            if (is_fence(line_bytes)) {
+            if (lines.in_code) {
+                lines.in_code = !lines.fence.?.closed_by(line_bytes);
+                kind = if (lines.in_code) .code else .fence;
+            } else if (Fence.of(line_bytes)) |fence| {
                 kind = .fence;
-                lines.in_code = !lines.in_code;
-            } else if (lines.in_code) {
-                kind = .code;
+                lines.in_code = true;
+                lines.fence = fence;
             } else if (heading_of(line_bytes) != null) {
                 kind = .heading;
             } else if (is_rule(line_bytes)) {
@@ -91,11 +96,7 @@ pub const Lines = struct {
         var end = scan.position;
         for (0..line_limit) |_| {
             const line = scan.next() orelse return null;
-            if (!scan.in_code) {
-                const closing = std.mem.trim(u8, scan.bytes(line), " \t");
-                if (std.mem.trim(u8, closing, "`").len != 0) return null;
-                return .{ .end = end, .after = scan };
-            }
+            if (!scan.in_code) return .{ .end = end, .after = scan };
             end = line.start + line.len;
         }
         return null;
@@ -108,14 +109,6 @@ pub const Lines = struct {
     }
 };
 
-/// Three or more backticks after at most three spaces; an info text may follow.
-pub fn is_fence(line: []const u8) bool {
-    var index: usize = 0;
-    while (index < line.len and index < 3 and line[index] == ' ') index += 1;
-    const ticks = line[index..];
-    return ticks.len >= 3 and std.mem.startsWith(u8, ticks, "```");
-}
-
 fn is_blockquote_line(line: []const u8) bool {
     var index: usize = 0;
     while (index < line.len and index < 3 and line[index] == ' ') index += 1;
@@ -123,7 +116,7 @@ fn is_blockquote_line(line: []const u8) bool {
 }
 
 fn is_table_interrupter(line: []const u8) bool {
-    return is_fence(line) or
+    return Fence.of(line) != null or
         heading_of(line) != null or
         is_rule(line) or
         list_item_of(line) != null or
@@ -1473,10 +1466,8 @@ pub const ShellLang = enum {
 
 /// Extracts the first language word from a fenced code block's opening line.
 pub fn fence_language(fence_line: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < fence_line.len and i < 3 and fence_line[i] == ' ') i += 1;
-    while (i < fence_line.len and fence_line[i] == '`') i += 1;
-    const rest = std.mem.trimStart(u8, fence_line[i..], " \t");
+    const fence = Fence.of(fence_line) orelse return "";
+    const rest = fence.info(fence_line);
     var end: usize = 0;
     while (end < rest.len and !is_space(rest[end])) end += 1;
     return rest[0..end];
@@ -1583,6 +1574,27 @@ test "markdown: a fence takes at most three spaces before it and three backticks
         true,
         &.{ .{ .fence, "   ```" }, .{ .code, "    ```" }, .{ .code, "``" } },
     );
+}
+
+test "markdown: a fence closes with its own mark and count, and with no text after it" {
+    try expect_lines("````md\n```zig\na\n```\n````\nb", true, &.{
+        .{ .fence, "````md" }, .{ .code, "```zig" }, .{ .code, "a" },
+        .{ .code, "```" },     .{ .fence, "````" },  .{ .text, "b" },
+    });
+    try expect_lines("```zig\na\n```zig\nb\n``` x\n``` \nc", true, &.{
+        .{ .fence, "```zig" }, .{ .code, "a" },     .{ .code, "```zig" }, .{ .code, "b" },
+        .{ .code, "``` x" },   .{ .fence, "``` " }, .{ .text, "c" },
+    });
+    try expect_lines("~~~ zig\n```\n~~~~\nb", true, &.{
+        .{ .fence, "~~~ zig" }, .{ .code, "```" }, .{ .fence, "~~~~" }, .{ .text, "b" },
+    });
+    try testing.expectEqualStrings("zig", fence_language("~~~ zig"));
+
+    // The probe for the end of a block has the same rule.
+    var lines: Lines = .init("````\n```\n````\n", true);
+    _ = lines.next();
+    const closed = lines.closed_fence(8) orelse return error.TestExpectedEnd;
+    try testing.expectEqualStrings("```", lines.text[lines.position..closed.end]);
 }
 
 test "markdown: with markdown off a fence is text" {

@@ -216,10 +216,16 @@ pub const Item = ItemOf(Raw);
 /// Attachment limits for one input, before base64 and JSON encoding.
 pub const INPUT_IMAGES_MAX = 8;
 pub const INPUT_IMAGE_BYTES_MAX = 2 * 1024 * 1024;
+/// The longest file name that common file systems take.
+pub const INPUT_IMAGE_NAME_BYTES_MAX = 255;
 
 pub const Image = struct {
     mime_type: []const u8,
     base64: []const u8,
+    /// The file name for a person, with no control character; empty: the client gave none.
+    name: []const u8 = "",
+
+    pub const omit_empty = .{"name"};
 };
 
 pub const Input = struct {
@@ -1005,6 +1011,10 @@ pub const ServerCapabilities = struct {
     methods: []const []const u8,
     events: []const []const u8,
     limits: Limits,
+    /// `queue/cancel` returns the images of the prompt; absent: the host is older.
+    queue_cancel_images: bool = false,
+
+    pub const omit_empty = .{"queue_cancel_images"};
 };
 
 pub const ProjectRef = struct {
@@ -1862,6 +1872,14 @@ pub const QueueCancelParams = struct {
     session: []const u8,
     id: []const u8,
     client_request_id: ?[]const u8 = null,
+};
+
+/// `images` are those of the cancelled prompt, so that a client can edit the prompt again.
+pub const QueueCancelResult = struct {
+    seq: i64,
+    images: []const Image = &.{},
+
+    pub const omit_empty = .{"images"};
 };
 
 /// The params of a mutating method that needs only the session.
@@ -2889,7 +2907,7 @@ pub const method_types = [_]MethodTypes{
     types("turn/start", TurnStartParams, TurnStartResult),
     types("turn/interrupt", TurnInterruptParams, SeqResult),
     types("queue/list", SessionParams, QueueResult),
-    types("queue/cancel", QueueCancelParams, SeqResult),
+    types("queue/cancel", QueueCancelParams, QueueCancelResult),
     types("queue/clear", MutateParams, QueueClearResult),
     types("command/exec", CommandExecParams, ItemResult),
     types("command/interrupt", CommandInterruptParams, SeqResult),

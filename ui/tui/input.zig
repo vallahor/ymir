@@ -45,7 +45,29 @@ pub const Reply = union(enum) {
     /// CPR `CSI row ; column R`, 0-based. Only while a request waits (`expect_cursor_position`):
     /// without one, the same bytes are Shift+F3 and the like.
     cursor_position: CursorPosition,
+    /// The answer to the kitty graphics query with the id `GRAPHICS_QUERY_ID`: true for `OK`.
+    kitty_graphics: bool,
+    /// XTVERSION `DCS > | name version ST`.
+    terminal: Terminal,
 };
+
+/// The terminals that draw images with the iTerm2 protocol; no query of that protocol exists.
+pub const Terminal = enum {
+    iterm2,
+    wezterm,
+    other,
+
+    pub fn of(version: []const u8) Terminal {
+        if (std.mem.startsWith(u8, version, "iTerm2")) return .iterm2;
+        if (std.mem.startsWith(u8, version, "WezTerm")) return .wezterm;
+        return .other;
+    }
+};
+
+/// The image id of the kitty graphics query of the probe.
+pub const GRAPHICS_QUERY_ID = 31;
+/// The start of a DCS or APC answer that is kept; the rest says nothing that is used.
+const ANSWER_BYTES_MAX = 32;
 
 pub const ModeReport = struct { mode: u16, state: u8 };
 pub const CursorPosition = struct { row: u16, column: u16 };
@@ -87,6 +109,9 @@ pub const Parser = struct {
     click: Click = .{},
     replies: [REPLIES_MAX]Reply = undefined,
     replies_len: u32 = 0,
+    /// The introducer and the first bytes of the DCS or APC string that is open.
+    answer: [ANSWER_BYTES_MAX]u8 = undefined,
+    answer_len: u8 = 0,
 
     pub fn init() Parser {
         return .{ .vt_parser = .init() };
@@ -239,6 +264,10 @@ pub const Parser = struct {
             return p.byte_after_escape(gpa, byte, events);
         }
         const state_before = p.vt_parser.state;
+        if (p.answer_len > 0 and p.answer_len < ANSWER_BYTES_MAX and byte != 0x1b) {
+            p.answer[p.answer_len] = byte;
+            p.answer_len += 1;
+        }
         p.sequence_len +|= 1;
         if (sequence_limit(state_before)) |limit| {
             if (p.sequence_len > limit) {
@@ -251,7 +280,8 @@ pub const Parser = struct {
             const action = maybe_action orelse continue;
             switch (action) {
                 .csi_dispatch => |sequence| try p.dispatch_csi(gpa, sequence, now_ms, events),
-                // OSC, DCS and APC replies, and C0 bytes inside a sequence, mean nothing here yet.
+                // `end_answer` reads the DCS and APC answers; an OSC answer and a C0 byte inside
+                // a sequence mean nothing here.
                 else => {},
             }
         }
@@ -278,13 +308,19 @@ pub const Parser = struct {
         if (ends_string and byte == '\\') {
             // ST: the end of the string before.
             p.reset_sequence();
+            p.end_answer();
             return;
         }
+        p.answer_len = 0;
         switch (byte) {
             '[', 'P', ']', 'X', '^', '_' => {
                 p.escape_ends_string = false;
                 p.sequence_second = byte;
                 p.sequence_len = 2;
+                if (byte == 'P' or byte == '_') {
+                    p.answer[0] = byte;
+                    p.answer_len = 1;
+                }
                 // Entering the sequence dispatches nothing that matters here (APC start).
                 _ = p.vt_parser.next(byte);
                 return;
@@ -305,6 +341,19 @@ pub const Parser = struct {
         }
         if (ends_string) return p.emit_ascii(gpa, byte, events);
         return p.emit_alt_ascii(gpa, byte, events);
+    }
+
+    /// ST came: the answer to a query of the probe, or a string that means nothing here.
+    fn end_answer(p: *Parser) void {
+        const text = p.answer[0..p.answer_len];
+        p.answer_len = 0;
+        const graphics_start = std.fmt.comptimePrint("_Gi={d};", .{GRAPHICS_QUERY_ID});
+        if (std.mem.startsWith(u8, text, graphics_start)) {
+            const status = text[graphics_start.len..];
+            p.push_reply(.{ .kitty_graphics = std.mem.eql(u8, status, "OK") });
+        } else if (std.mem.startsWith(u8, text, "P>|")) {
+            p.push_reply(.{ .terminal = .of(text["P>|".len..]) });
+        }
     }
 
     fn dispatch_csi(p: *Parser, gpa: std.mem.Allocator, c: vt.CSI, now_ms: i64, events: *ev.EventList) Error!void {

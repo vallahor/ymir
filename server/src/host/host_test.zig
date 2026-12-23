@@ -200,7 +200,7 @@ fn wait_bell(bell: *@import("../subagent/bell.zig")) !void {
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)
 test "wire: the session/export schema id" {
-    try testing.expectEqualStrings("9e14dcdc246d6980", &host.wire_id());
+    try testing.expectEqualStrings("27bcb56e44c83f6d", &host.wire_id());
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
@@ -460,6 +460,7 @@ fn handshake_and_exit(source: ExitSource) !void {
         try std.mem.print(&wire_buffer, "\"wire\":\"{s}\"", .{&wire}),
     ) != null);
     try testing.expect(std.mem.find(u8, init_reply, "\"build\":\"test\"") != null);
+    try testing.expect(std.mem.find(u8, init_reply, "\"queue_cancel_images\":true}") != null);
     try testing.expect(std.mem.startsWith(
         u8,
         init_reply,

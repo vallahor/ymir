@@ -13,9 +13,13 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Fence = @import("markdown_fence").Fence;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const lua_prepare = @import("lua_prepare.zig");
+const lua_file_texts = @import("lua_file_texts.zig");
+const cut_text = @import("cut_text.zig");
+const lua_display_wire = @import("lua_display_wire.zig");
 const Store = @import("installer.zig");
 const protocol = @import("../wire/protocol.zig");
 const NestedStatus = @import("../codemode/tool_names.zig").NestedStatus;
@@ -39,15 +43,17 @@ const REGEX_BYTES_MAX: usize = 64 << 10;
 const PATTERN_BYTES_MAX: u32 = 512;
 /// Name parts dropped at most to find a capture's role.
 const NAME_PARTS_MAX: u32 = 4;
-/// Fence lines of one message read at most.
+/// Lines of one message read at most in the search for its fences.
 const FENCE_LINES_MAX: u32 = 1 << 16;
 
 pub const Span = struct { start: u32, len: u32, role: Role };
 
-/// What one item may still use: input bytes and spans.
+/// What one item may still use: input bytes, spans and the parses of its hunks.
 pub const Budget = struct {
     bytes: u32 = INPUT_BYTES_MAX,
     spans: u32 = SPANS_MAX,
+    /// The bytes left to find the code around the hunks.
+    completion_bytes: u32 = cut_text.PARSE_BYTES_MAX,
     cut: bool = false,
 };
 
@@ -196,8 +202,7 @@ const SpanCache = struct {
         source_len: u32,
         span_start: u32,
         span_len: u32,
-        span_limit: u32,
-        lua_mode: lua_prepare.Mode = .standard,
+        mode: Mode = .standard,
     };
 
     entries: [ENTRIES_MAX]Entry = undefined,
@@ -246,6 +251,9 @@ const SpanCache = struct {
         cache.spans.appendSliceAssumeCapacity(found);
     }
 };
+
+/// How a text is read: a file, a codemode script, or a side of a hunk, which is cut out of a file.
+pub const Mode = enum { standard, codemode, cut };
 
 /// The highlighter: one compiled highlight query per grammar. Its queries and programs live in
 /// its arena; `deinit` frees them.
@@ -416,7 +424,7 @@ pub const Highlighter = struct {
         grammar: Grammar,
         source: []const u8,
         budget: *Budget,
-        lua_mode: lua_prepare.Mode,
+        mode: Mode,
     ) Allocator.Error![]const Span {
         const id = (try highlighter.query_of(grammar)) orelse return &.{};
         const compiled = &highlighter.compiled[@backingInt(id)];
@@ -426,20 +434,34 @@ pub const Highlighter = struct {
         const length: u32 = @intCast(read.len);
         const lua = grammar.language == grammars.builtin_grammar(.lua).language;
         const prepared: ?lua_prepare.Prepared = if (lua)
-            try lua_prepare.prepare(arena, read, lua_mode)
+            try lua_prepare.prepare(arena, read, switch (mode) {
+                .codemode => .codemode,
+                .standard, .cut => .standard,
+            })
         else
             null;
         const long: []const lua_prepare.LongToken = if (prepared) |p| p.long_tokens else &.{};
-        const code = if (prepared) |p| p.parse_slice() else read;
+        var code = if (prepared) |p| p.parse_slice() else read;
         var captures: std.ArrayList(Capture) = .empty;
         if (code.len > 0) {
             const parser = ts.ts_parser_new() orelse return &.{};
             defer ts.ts_parser_delete(parser);
             if (!ts.ts_parser_set_language(parser, grammar.language)) return &.{};
             const code_len: u32 = @intCast(code.len);
-            const tree = ts.ts_parser_parse_string(parser, null, code.ptr, code_len) orelse
+            var tree = ts.ts_parser_parse_string(parser, null, code.ptr, code_len) orelse
                 return &.{};
             defer ts.ts_tree_delete(tree);
+            // The bytes of `code` before the text.
+            var before: u32 = 0;
+            if (mode == .cut) if (grammar.cut) |rule| {
+                const left = &budget.completion_bytes;
+                if (try cut_text.complete(arena, parser, rule, code, tree, left)) |completed| {
+                    ts.ts_tree_delete(tree);
+                    tree = completed.tree;
+                    code = completed.source;
+                    before = completed.before;
+                }
+            };
             const cursor = ts.ts_query_cursor_new() orelse return &.{};
             defer ts.ts_query_cursor_delete(cursor);
             ts.ts_query_cursor_exec(cursor, compiled.query.?, ts.ts_tree_root_node(tree));
@@ -454,8 +476,8 @@ pub const Highlighter = struct {
                     if (capture.index >= compiled.roles.len) continue;
                     const role = compiled.roles[capture.index];
                     if (role == .plain) continue;
-                    const raw_start = ts.ts_node_start_byte(capture.node);
-                    const raw_end = @min(ts.ts_node_end_byte(capture.node), code_len);
+                    const raw_start = ts.ts_node_start_byte(capture.node) -| before;
+                    const raw_end = @min(ts.ts_node_end_byte(capture.node) -| before, code_len);
                     if (raw_start >= raw_end) continue;
                     const start = if (prepared) |p| p.source_offset(raw_start) else raw_start;
                     const end = @min(
@@ -498,7 +520,7 @@ pub const Highlighter = struct {
         grammar: Grammar,
         source: []const u8,
         budget: *Budget,
-        lua_mode: lua_prepare.Mode,
+        mode: Mode,
     ) Allocator.Error![]const Span {
         const id = (try highlighter.query_of(grammar)) orelse return &.{};
         const read = prefix_of(source, budget.bytes);
@@ -511,8 +533,7 @@ pub const Highlighter = struct {
             .source_start = 0,
             .span_start = 0,
             .span_len = 0,
-            .span_limit = budget.spans,
-            .lua_mode = lua_mode,
+            .mode = mode,
         };
         const cache = &highlighter.cache;
         {
@@ -520,8 +541,8 @@ pub const Highlighter = struct {
             defer highlighter.mutex.unlock(highlighter.io);
             for (cache.entries[0..cache.count]) |entry| {
                 if (entry.query != key.query or entry.hash != key.hash or
-                    entry.span_limit != budget.spans or entry.source_len != read.len or
-                    entry.lua_mode != key.lua_mode) continue;
+                    entry.span_len > budget.spans or entry.source_len != read.len or
+                    entry.mode != key.mode) continue;
                 const stored = cache.source.items[entry.source_start..][0..entry.source_len];
                 if (!std.mem.eql(u8, read, stored)) continue;
                 const cached = cache.spans.items[entry.span_start..][0..entry.span_len];
@@ -531,9 +552,9 @@ pub const Highlighter = struct {
                 return found;
             }
         }
-        const found = try highlighter.spans_with_mode(arena, grammar, source, budget, lua_mode);
-        // Only cache complete results: a hit must not hide a cut at the span limit.
-        if (budget.cut) return found;
+        const found = try highlighter.spans_with_mode(arena, grammar, source, budget, mode);
+        // Only cache complete results: a hit must not hide a cut at a limit.
+        if (budget.cut or budget.completion_bytes == 0) return found;
         highlighter.mutex.lockUncancelable(highlighter.io);
         defer highlighter.mutex.unlock(highlighter.io);
         try cache.insert(highlighter.arena.child_allocator, key, read, found);
@@ -549,6 +570,7 @@ pub const Highlighter = struct {
         text: []const u8,
         pieces: []const Piece,
         budget: *Budget,
+        mode: Mode,
     ) Allocator.Error![]const Span {
         var joined: std.ArrayList(u8) = .empty;
         var starts: std.ArrayList(u32) = .empty;
@@ -562,7 +584,8 @@ pub const Highlighter = struct {
             try joined.appendSlice(arena, text[piece.start..][0..piece.len]);
             try joined.append(arena, '\n');
         }
-        const found = try highlighter.cached_spans(arena, grammar, joined.items, budget);
+        const source = joined.items;
+        const found = try highlighter.cached_spans_with_mode(arena, grammar, source, budget, mode);
         var out: std.ArrayList(Span) = .empty;
         var at: usize = 0;
         for (found) |span| {
@@ -619,7 +642,7 @@ pub const Highlighter = struct {
         var md_budget: Budget = .{};
         const base = try highlighter.spans(arena, grammar, source, &md_budget);
         if (ranges.items.len == 0) return base;
-        return merge_markdown_spans(arena, base, fences, ranges.items);
+        return merge_ranges(arena, base, fences, ranges.items);
     }
 
     const ByteRange = struct { start: u32, end: u32 };
@@ -633,6 +656,7 @@ pub const Highlighter = struct {
     ) Allocator.Error![]const Span {
         var out: std.ArrayList(Span) = .empty;
         var fence: ?Fence = null;
+        var language: []const u8 = "";
         var block_start: u32 = 0;
         var position: usize = 0;
         var lines: u32 = 0;
@@ -641,12 +665,10 @@ pub const Highlighter = struct {
             const line = text[position..end];
             const next = if (end < text.len) end + 1 else end;
             defer position = next;
-            const found = fence_of(line) orelse continue;
             if (fence) |open| {
-                const closes = found.mark == open.mark and found.count >= open.count;
-                if (!closes or found.info.len > 0) continue;
+                if (!open.closed_by(line)) continue;
                 fence = null;
-                const grammar = highlighter.grammar_of_language(open.info) orelse continue;
+                const grammar = highlighter.grammar_of_language(language) orelse continue;
                 const block_end: u32 = @intCast(position);
                 if (ranges) |list| try list.append(arena, .{
                     .start = block_start,
@@ -662,14 +684,15 @@ pub const Highlighter = struct {
                         .role = span.role,
                     });
                 }
-            } else {
-                fence = found;
+            } else if (Fence.of(line)) |open| {
+                fence = open;
+                const info = open.info(line);
+                language = info[0 .. std.mem.findAny(u8, info, " \t{") orelse info.len];
                 block_start = @intCast(next);
             }
         }
-        const open = fence orelse return out.items;
-        if (position < text.len) return out.items;
-        const grammar = highlighter.grammar_of_language(open.info) orelse return out.items;
+        if (fence == null or position < text.len) return out.items;
+        const grammar = highlighter.grammar_of_language(language) orelse return out.items;
         if (ranges) |list| try list.append(arena, .{
             .start = block_start,
             .end = @intCast(text.len),
@@ -686,7 +709,44 @@ pub const Highlighter = struct {
         return out.items;
     }
 
-    fn merge_markdown_spans(
+    /// The spans `base` of script `code`, with the text of each edit and write call in the
+    /// colors of its file. A text that `budget` has no room for keeps the color of a string.
+    fn script_text_spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        code: []const u8,
+        base: []const Span,
+        budget: *Budget,
+    ) Allocator.Error![]const Span {
+        var ranges: std.ArrayList(ByteRange) = .empty;
+        var inner: std.ArrayList(Span) = .empty;
+        for (try lua_file_texts.find(arena, code)) |text| {
+            if (budget.spans <= 1 or budget.bytes == 0) break;
+            const grammar = highlighter.grammar_of_path(text.path) orelse continue;
+            // The merge can cut the span of the string in two.
+            budget.spans -= 1;
+            budget.cut = false;
+            const source = code[text.start..text.end];
+            const found = try highlighter.cached_spans(arena, grammar, source, budget);
+            if (found.len == 0) continue;
+            const last = found[found.len - 1];
+            try ranges.append(arena, .{
+                .start = text.start,
+                .end = if (budget.cut) text.start + last.start + last.len else text.end,
+            });
+            try inner.ensureUnusedCapacity(arena, found.len);
+            for (found) |span| inner.appendAssumeCapacity(.{
+                .start = text.start + span.start,
+                .len = span.len,
+                .role = span.role,
+            });
+        }
+        if (ranges.items.len == 0) return base;
+        return merge_ranges(arena, base, inner.items, ranges.items);
+    }
+
+    /// The spans `base` outside `ranges` and the spans `fences` inside them, in byte order.
+    fn merge_ranges(
         arena: Allocator,
         base: []const Span,
         fences: []const Span,
@@ -793,23 +853,6 @@ fn prefix_of(source: []const u8, bytes_max: u32) []const u8 {
     if (source.len <= bytes_max) return source;
     const cut = std.mem.findScalarLast(u8, source[0..bytes_max], '\n') orelse return "";
     return source[0 .. cut + 1];
-}
-
-/// A fence line: up to three spaces, three or more backticks or tildes, then the info string.
-const Fence = struct { mark: u8, count: u32, info: []const u8 };
-
-fn fence_of(line: []const u8) ?Fence {
-    var at: usize = 0;
-    while (at < line.len and at < 3 and line[at] == ' ') at += 1;
-    if (at == line.len) return null;
-    const mark = line[at];
-    if (mark != '`' and mark != '~') return null;
-    var count: u32 = 0;
-    while (at < line.len and line[at] == mark) : (at += 1) count += 1;
-    if (count < 3) return null;
-    const info = std.mem.trim(u8, line[at..], " \t\r");
-    const word = info[0 .. std.mem.findAny(u8, info, " \t{") orelse info.len];
-    return .{ .mark = mark, .count = count, .info = word };
 }
 
 /// Compiles the regex of each match predicate of `pattern` once per string id.
@@ -1072,19 +1115,12 @@ fn present_fields(
     var budget: Budget = .{};
     var out: std.ArrayList(protocol.Highlight) = .empty;
     const tool = std.meta.stringToEnum(HighlightTool, name);
-    if (tool == .codemode) {
-        if (string_of(args, "code")) |code| {
-            if (highlighter) |h| if (h.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-                const found = try h.cached_spans_with_mode(
-                    arena,
-                    grammar,
-                    code,
-                    &budget,
-                    .codemode,
-                );
-                try add_highlight(arena, &out, .@"args.code", 0, found);
-            };
-        }
+    const code = if (tool == .codemode) string_of(args, "code") orelse "" else "";
+    var script: []const Span = &.{};
+    if (code.len > 0) {
+        if (highlighter) |h| if (h.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
+            script = try h.cached_spans_with_mode(arena, grammar, code, &budget, .codemode);
+        };
     }
     // Only a cut in the output field affects its presentation.
     budget.cut = false;
@@ -1099,7 +1135,18 @@ fn present_fields(
         &budget,
         &out,
     );
-    if (highlighter) |h| if (details) |d| try nested_highlights(h, arena, d, &budget, &out);
+    if (highlighter) |h| {
+        if (details) |d| try nested_highlights(h, arena, d, &budget, &out);
+        // The texts of the script take what the output and the patches leave of the budget.
+        if (script.len > 0) {
+            script = try h.script_text_spans(arena, code, script, &budget);
+            try out.insert(arena, 0, .{
+                .field = .@"args.code",
+                .index = 0,
+                .spans = try wire_spans(arena, script),
+            });
+        }
+    }
     return .{ .presentation = kind, .highlights = out.items };
 }
 
@@ -1119,19 +1166,25 @@ fn output_kind(
         const path = string_of(args, "path") orelse return .patch;
         const h = highlighter orelse return .patch;
         const grammar = h.grammar_of_path(path) orelse return .patch;
-        const pieces = try patch_pieces(arena, patch);
-        const found = try h.piece_spans(arena, grammar, patch, pieces, budget);
+        const found = try edit_patch_spans(h, arena, grammar, patch, budget);
         try add_highlight(arena, out, .@"result.patch", 0, found);
         return if (budget.cut) .patch_cut else .patch;
     }
     const source = if (details) |d| inner_object(d, "source") else null;
-    const numbered = source == null and tool == .read;
-    if (source != null or numbered) {
+    const from_args = source == null and tool == .read;
+    if (source != null or from_args) {
         const h = highlighter orelse return .source_unknown;
         const path = string_of(source orelse args, "path") orelse return .source_unknown;
         const grammar = h.grammar_of_path(path) orelse return .source_unknown;
-        const found = if (numbered)
-            try h.piece_spans(arena, grammar, output, try read_pieces(arena, output), budget)
+        const found = if (from_args and !raw_read(args))
+            try h.piece_spans(
+                arena,
+                grammar,
+                output,
+                try read_pieces(arena, output),
+                budget,
+                .standard,
+            )
         else
             try h.cached_spans(arena, grammar, output, budget);
         try add_highlight(arena, out, .output, 0, found);
@@ -1174,15 +1227,14 @@ fn nested_highlights(
         const patch = string_of(inner_object(call.object, "details"), "patch") orelse continue;
         const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
         const grammar = highlighter.grammar_of_path(path) orelse continue;
-        const pieces = try patch_pieces(arena, patch);
-        const found = try highlighter.piece_spans(arena, grammar, patch, pieces, budget);
+        const found = try edit_patch_spans(highlighter, arena, grammar, patch, budget);
         try add_highlight(arena, out, .@"x-ymir/nested", @intCast(index), found);
     }
     return;
 }
 
 /// The wire spans of script text `text` (a script's display); none when the server has no
-/// script grammar.
+/// script grammar. The texts of its edits do not take the display over its limit of colors.
 pub fn script_spans(
     highlighter: *Highlighter,
     arena: Allocator,
@@ -1190,9 +1242,13 @@ pub fn script_spans(
 ) Allocator.Error![]const protocol.HighlightSpan {
     var budget: Budget = .{};
     const grammar = highlighter.grammar_of_language(SCRIPT_LANGUAGE) orelse return &.{};
+    const base =
+        try highlighter.cached_spans_with_mode(arena, grammar, text, &budget, .codemode);
+    const colors_left = lua_display_wire.COLORS_MAX -| @as(u32, @intCast(base.len));
+    budget.spans = @min(budget.spans, colors_left);
     return wire_spans(
         arena,
-        try highlighter.cached_spans_with_mode(arena, grammar, text, &budget, .codemode),
+        try highlighter.script_text_spans(arena, text, base, &budget),
     );
 }
 
@@ -1220,6 +1276,16 @@ fn add_highlight(
     try out.append(arena, .{ .field = field, .index = index, .spans = spans });
 }
 
+/// Whether a read asked for the bytes of the file, as the reads of a script do: its text has
+/// no line numbers.
+fn raw_read(args: ?std.json.ObjectMap) bool {
+    const object = args orelse return false;
+    return switch (object.get("raw") orelse return false) {
+        .bool => |raw| raw,
+        else => false,
+    };
+}
+
 /// The source of each row of a read's text: the bytes after the tab of each `  N\t` or
 /// `  N#xx\t` line.
 fn read_pieces(arena: Allocator, output: []const u8) Allocator.Error![]const Piece {
@@ -1245,31 +1311,13 @@ fn read_pieces(arena: Allocator, output: []const u8) Allocator.Error![]const Pie
     return out.items;
 }
 
-/// The source of each line of a unified patch: the bytes after the mark of each context,
-/// removed or added line.
-fn patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Piece {
-    var out: std.ArrayList(Piece) = .empty;
-    var position: usize = 0;
-    while (position < patch.len) {
-        const end = std.mem.findScalarPos(u8, patch, position, '\n') orelse patch.len;
-        defer position = end + 1;
-        if (end == position) continue;
-        switch (patch[position]) {
-            ' ', '-', '+' => try out.append(arena, .{
-                .start = @intCast(position + 1),
-                .len = @intCast(end - position - 1),
-            }),
-            else => {},
-        }
-    }
-    return out.items;
-}
-
 /// The source lines of one side of one hunk: context and removed lines are the old file,
 /// context and added lines the new file.
 const HunkSides = struct {
     old: std.ArrayList(Piece) = .empty,
     new: std.ArrayList(Piece) = .empty,
+    /// The old side has a line of its own: without one the new side has all the lines.
+    removes: bool = false,
 };
 
 /// The spans of one hunk of `patch`, appended to `out` in byte order. Each side is read
@@ -1285,8 +1333,11 @@ fn hunk_spans(
     out: *std.ArrayList(Span),
 ) Allocator.Error!void {
     if (sides.new.items.len == 0 and sides.old.items.len == 0) return;
-    const new = try highlighter.piece_spans(arena, grammar, patch, sides.new.items, budget);
-    const old = try highlighter.piece_spans(arena, grammar, patch, sides.old.items, budget);
+    const new = try highlighter.piece_spans(arena, grammar, patch, sides.new.items, budget, .cut);
+    const old: []const Span = if (sides.removes)
+        try highlighter.piece_spans(arena, grammar, patch, sides.old.items, budget, .cut)
+    else
+        &.{};
     var new_at: usize = 0;
     var piece_at: usize = 0;
     for (old) |span| {
@@ -1354,10 +1405,39 @@ fn diff_file_spans(
 ) Allocator.Error![]const protocol.HighlightSpan {
     const grammar = highlighter.grammar_of_path(path) orelse return &.{};
     var budget: Budget = .{};
+    // The lines before the first hunk are the headers of git.
+    const found = try patch_spans(highlighter, arena, grammar, file_patch, false, &budget);
+    return wire_spans(arena, found);
+}
+
+/// The spans of the patch of an edit or a write: it has no file header, and a patch with no
+/// hunk line is one hunk.
+fn edit_patch_spans(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    grammar: Grammar,
+    patch: []const u8,
+    budget: *Budget,
+) Allocator.Error![]const Span {
+    const has_hunks = std.mem.startsWith(u8, patch, "@@ ") or
+        std.mem.find(u8, patch, "\n@@ ") != null;
+    return patch_spans(highlighter, arena, grammar, patch, !has_hunks, budget);
+}
+
+/// The spans of a patch of one file, each hunk and each side of it read apart, all within
+/// `budget`. `starts_in_hunk`: the lines before the first hunk line are code too.
+fn patch_spans(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    grammar: Grammar,
+    file_patch: []const u8,
+    starts_in_hunk: bool,
+    budget: *Budget,
+) Allocator.Error![]const Span {
     var found: std.ArrayList(Span) = .empty;
     var sides: HunkSides = .{};
     var position: usize = 0;
-    var in_hunk = false;
+    var in_hunk = starts_in_hunk;
     while (position < file_patch.len) {
         const end = std.mem.findScalarPos(u8, file_patch, position, '\n') orelse file_patch.len;
         defer position = end + 1;
@@ -1365,9 +1445,10 @@ fn diff_file_spans(
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "@@ ")) {
             // A new hunk follows a gap of unknown lines: both sides start again.
-            try hunk_spans(highlighter, arena, grammar, file_patch, &sides, &budget, &found);
+            try hunk_spans(highlighter, arena, grammar, file_patch, &sides, budget, &found);
             sides.old.clearRetainingCapacity();
             sides.new.clearRetainingCapacity();
+            sides.removes = false;
             in_hunk = true;
             continue;
         }
@@ -1378,13 +1459,16 @@ fn diff_file_spans(
                 try sides.old.append(arena, piece);
                 try sides.new.append(arena, piece);
             },
-            '-' => try sides.old.append(arena, piece),
+            '-' => {
+                try sides.old.append(arena, piece);
+                sides.removes = true;
+            },
             '+' => try sides.new.append(arena, piece),
             else => {},
         }
     }
-    try hunk_spans(highlighter, arena, grammar, file_patch, &sides, &budget, &found);
-    return wire_spans(arena, found.items);
+    try hunk_spans(highlighter, arena, grammar, file_patch, &sides, budget, &found);
+    return found.items;
 }
 
 /// Fills missing display metadata on historical items without replacing stored spans.

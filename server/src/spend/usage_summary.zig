@@ -158,12 +158,27 @@ pub const SessionTreeCost = struct {
 pub const Error = sqlite.Error || Allocator.Error || error{BadValue};
 pub const TreeCostError = sqlite.Error || error{ BadValue, TooManyRows };
 
-const SESSION_TREE_COST_SQL =
+/// Up to this many new ledger ids are read in id order, whatever their session; more (the first
+/// read of a tree, or a long pause) go through the session indexes.
+const NEW_IDS_SCAN_MAX: i64 = 10_000;
+
+const TREE_LIMIT_SQL = " LIMIT " ++
+    std.fmt.comptimePrint("{d}", .{SESSION_TREE_ROWS_MAX + 1});
+const TREE_COLUMNS_SQL =
     "SELECT session_id, run_id, provider, model, rate_model, speed, model_calls, " ++
     "input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, " ++
-    "output_tokens, reported_cost_usd FROM usage_ledger " ++
-    "WHERE root_session_id = ? OR (root_session_id = '' AND session_id = ?) " ++
-    "LIMIT " ++ std.fmt.comptimePrint("{d}", .{SESSION_TREE_ROWS_MAX + 1});
+    "output_tokens, reported_cost_usd, id, ts_ms FROM usage_ledger WHERE ";
+// A unary `+` keeps a term from the choice of an index. Both forms give the same rows in the
+// same order, so the sum does not depend on the form.
+const TREE_ROWS_WHERE_SQL =
+    "(root_session_id = ?1 OR (+root_session_id = '' AND session_id = ?1))";
+const TREE_ROWS_BY_SESSION_SQL = TREE_COLUMNS_SQL ++ TREE_ROWS_WHERE_SQL ++
+    " AND +id > ?2 ORDER BY +id" ++ TREE_LIMIT_SQL;
+const TREE_ROWS_BY_ID_SQL = TREE_COLUMNS_SQL ++
+    "id > ?2 AND (+root_session_id = ?1 OR (+root_session_id = '' AND +session_id = ?1))" ++
+    " ORDER BY id" ++ TREE_LIMIT_SQL;
+const TREE_COUNT_SQL = "SELECT COUNT(*) FROM (SELECT 1 FROM usage_ledger WHERE " ++
+    TREE_ROWS_WHERE_SQL ++ TREE_LIMIT_SQL ++ ")";
 
 /// Computes effective USD cost (provider-reported when present, else estimated via `pricer`)
 /// split into main session rows (`run_id = ''` and `session_id = root_session_id`) versus
@@ -173,21 +188,136 @@ pub fn session_tree_cost(
     pricer: prices.Pricer,
     root_session_id: []const u8,
 ) TreeCostError!SessionTreeCost {
-    if (root_session_id.len == 0) return .{};
-    var statement = try db.prepare(SESSION_TREE_COST_SQL);
-    defer statement.finalize();
-    try statement.bind_text(1, root_session_id);
-    try statement.bind_text(2, root_session_id);
+    var reader: TreeCostReader = .init(pricer, root_session_id);
+    defer reader.deinit();
+    return reader.read(db);
+}
 
-    var cached_pricer: prices.CachedPricer = .init(pricer);
-    defer cached_pricer.deinit();
+/// The running `session_tree_cost` of one session: each read adds only the ledger rows that
+/// are new since the last one. Rows are only inserted, or purged by age. The total starts
+/// again from zero when a purge took one of its rows, when a price it used changed, and after
+/// an error. A reader serves one session; another session has its own reader.
+pub const TreeCostReader = struct {
+    /// The caller owns it; it outlives the reader.
+    root_session_id: []const u8,
+    pricer: prices.CachedPricer,
+    cost: SessionTreeCost = .{},
+    rows: u32 = 0,
+    /// The newest ledger row, of any session, that the total covers. SQLite can give the id of
+    /// a purged newest row again, so its presence is checked before each read.
+    newest: ?RowKey = null,
+    /// The tree's row with the least time: a purge by age that takes a row of the tree takes
+    /// this one too.
+    oldest: ?RowKey = null,
+    /// The last read passed `SESSION_TREE_ROWS_MAX`: count before the rows are priced again.
+    over_limit: bool = false,
 
-    var out: SessionTreeCost = .{};
-    var rows_scanned: u32 = 0;
-    while (try statement.step()) {
-        if (rows_scanned >= SESSION_TREE_ROWS_MAX) return error.TooManyRows;
-        rows_scanned += 1;
+    const RowKey = struct { id: i64, ts_ms: i64 };
 
+    pub fn init(pricer: prices.Pricer, root_session_id: []const u8) TreeCostReader {
+        return .{ .root_session_id = root_session_id, .pricer = .init(pricer) };
+    }
+
+    pub fn deinit(reader: *TreeCostReader) void {
+        reader.pricer.deinit();
+        reader.* = undefined;
+    }
+
+    pub fn read(reader: *TreeCostReader, db: Db) TreeCostError!SessionTreeCost {
+        if (reader.root_session_id.len == 0) return .{};
+        errdefer reader.reset();
+        if (reader.over_limit) {
+            if (try reader.over_limit_now(db)) return error.TooManyRows;
+            reader.over_limit = false;
+        }
+        if (!try reader.is_current(db)) reader.reset();
+        // Read before the rows: a row that lands between the two reads is above this id, and
+        // `add_rows` moves `newest` to the last row that it adds.
+        const newest = try newest_row(db) orelse return reader.cost;
+        const after = if (reader.newest) |row| row.id else 0;
+        if (newest.id > after) try reader.add_rows(db, after, newest);
+        return reader.cost;
+    }
+
+    fn reset(reader: *TreeCostReader) void {
+        var fresh: TreeCostReader = .init(reader.pricer.inner, reader.root_session_id);
+        fresh.over_limit = reader.over_limit;
+        reader.pricer.deinit();
+        reader.* = fresh;
+    }
+
+    fn is_current(reader: *TreeCostReader, db: Db) sqlite.Error!bool {
+        if (reader.newest) |row| {
+            if (!try row_exists(db, row)) return false;
+        }
+        if (reader.oldest) |row| {
+            if (!try row_exists(db, row)) return false;
+        }
+        return reader.pricer.is_current();
+    }
+
+    fn row_exists(db: Db, row: RowKey) sqlite.Error!bool {
+        var statement = try db.prepare("SELECT 1 FROM usage_ledger WHERE id = ? AND ts_ms = ?");
+        defer statement.finalize();
+        try statement.bind_int(1, row.id);
+        try statement.bind_int(2, row.ts_ms);
+        return statement.step();
+    }
+
+    fn newest_row(db: Db) sqlite.Error!?RowKey {
+        var statement = try db.prepare(
+            "SELECT id, ts_ms FROM usage_ledger ORDER BY id DESC LIMIT 1",
+        );
+        defer statement.finalize();
+        if (!try statement.step()) return null;
+        return .{ .id = statement.column_int(0), .ts_ms = statement.column_int(1) };
+    }
+
+    fn over_limit_now(reader: *const TreeCostReader, db: Db) sqlite.Error!bool {
+        var statement = try db.prepare(TREE_COUNT_SQL);
+        defer statement.finalize();
+        try statement.bind_text(1, reader.root_session_id);
+        if (!try statement.step()) return false;
+        return statement.column_int(0) > SESSION_TREE_ROWS_MAX;
+    }
+
+    fn add_rows(
+        reader: *TreeCostReader,
+        db: Db,
+        after: i64,
+        newest: RowKey,
+    ) TreeCostError!void {
+        var statement = try db.prepare(if (newest.id - after > NEW_IDS_SCAN_MAX)
+            TREE_ROWS_BY_SESSION_SQL
+        else
+            TREE_ROWS_BY_ID_SQL);
+        defer statement.finalize();
+        try statement.bind_text(1, reader.root_session_id);
+        try statement.bind_int(2, after);
+        reader.newest = newest;
+        while (try statement.step()) {
+            if (reader.rows >= SESSION_TREE_ROWS_MAX) {
+                reader.over_limit = true;
+                return error.TooManyRows;
+            }
+            reader.rows += 1;
+            const row: RowKey = .{
+                .id = statement.column_int(13),
+                .ts_ms = statement.column_int(14),
+            };
+            if (row.id > newest.id) reader.newest = row;
+            if (reader.oldest == null or row.ts_ms < reader.oldest.?.ts_ms) reader.oldest = row;
+            try add_row(&reader.cost, &reader.pricer, reader.root_session_id, statement);
+        }
+        reader.cost.total_usd = reader.cost.main_usd + reader.cost.subagents_usd;
+    }
+
+    fn add_row(
+        out: *SessionTreeCost,
+        cached_pricer: *prices.CachedPricer,
+        root_session_id: []const u8,
+        statement: sqlite.Statement,
+    ) error{BadValue}!void {
         const session_id = statement.column_text(0);
         const run_id = statement.column_text(1);
         const provider = statement.column_text(2);
@@ -240,9 +370,7 @@ pub fn session_tree_cost(
             },
         }
     }
-    out.total_usd = out.main_usd + out.subagents_usd;
-    return out;
-}
+};
 
 const BucketState = struct {
     key: []const u8,

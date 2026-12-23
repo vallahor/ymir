@@ -218,7 +218,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "state_paths", .module = state_paths }},
     });
+    const markdown_fence = b.addModule("markdown_fence", .{
+        .root_source_file = b.path("shared/markdown_fence.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     for (modules) |module| {
+        module.addImport("markdown_fence", markdown_fence);
         module.addImport("state_paths", state_paths);
         module.addImport("safe_root", safe_root);
     }
@@ -591,6 +597,7 @@ pub fn build(b: *std.Build) void {
     query_db_bench_mod.addImport("ymir_version", version_module);
     query_db_bench_mod.addImport("state_paths", state_paths);
     query_db_bench_mod.addImport("safe_root", safe_root);
+    query_db_bench_mod.addImport("markdown_fence", markdown_fence);
     query_db_bench_mod.addImport("state_db", state_db);
     link_tree_sitter(b, &.{query_db_bench_mod}, target);
     const query_db_bench = b.addExecutable(.{
@@ -737,6 +744,7 @@ pub fn build(b: *std.Build) void {
         .sqlite = sqlite,
         .state_paths = state_paths,
         .safe_root = safe_root,
+        .markdown_fence = markdown_fence,
         .pty = pty,
         .levi = levi,
         .levi_test_run = &levi_test_run.step,
@@ -843,6 +851,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("ymir_version", version_module);
         mod.addImport("state_paths", state_paths);
         mod.addImport("safe_root", safe_root);
+        mod.addImport("markdown_fence", markdown_fence);
         mod.addImport("state_db", state_db);
         mod.addImport("sqlite", sqlite);
         if (leaf.needs_pty) mod.addImport("pty", pty);
@@ -1201,6 +1210,7 @@ const UiOptions = struct {
     sqlite: *std.Build.Module,
     state_paths: *std.Build.Module,
     safe_root: *std.Build.Module,
+    markdown_fence: *std.Build.Module,
     pty: *std.Build.Module,
     levi: *std.Build.Module,
     levi_test_run: *std.Build.Step,
@@ -1223,6 +1233,9 @@ const SharedUi = struct {
     client_test: *std.Build.Module,
     oneshot: *std.Build.Module,
     vt: *std.Build.Module,
+    stb_png: StbPng,
+    image_shrink: *std.Build.Module,
+    image_shrink_test: *std.Build.Module,
 };
 
 const SERVER_LINT_PATHS = [_][]const u8{
@@ -1299,6 +1312,7 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .optimize = opt.optimize,
     });
     client.addImport("safe_root", opt.safe_root);
+    client.addImport("markdown_fence", opt.markdown_fence);
     client.addImport("state_paths", opt.state_paths);
     client.addImport("sqlite", opt.sqlite);
     const client_no_fixture_options = b.addOptions();
@@ -1313,12 +1327,15 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     client.addOptions("build_options", client_build_options);
 
     // Print mode needs the wire client and its start_at preference, but no terminal renderer.
+    const stb_png = link_app_stb_png(b, opt.target, opt.optimize);
+    const image_shrink = add_image_shrink(b, opt, client, stb_png);
     const oneshot = b.addModule("oneshot", .{
         .root_source_file = b.path("ui/tui/oneshot.zig"),
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
             .{ .name = "ymir_client", .module = client },
+            .{ .name = "image_shrink", .module = image_shrink },
             .{ .name = "state_db", .module = opt.state_db },
             .{ .name = "state_paths", .module = opt.state_paths },
         },
@@ -1340,6 +1357,7 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .optimize = opt.optimize,
     });
     client_test.addImport("safe_root", opt.safe_root);
+    client_test.addImport("markdown_fence", opt.markdown_fence);
     client_test.addImport("state_paths", opt.state_paths);
     client_test.addImport("sqlite", opt.sqlite);
     const client_fixture_options = b.addOptions();
@@ -1361,6 +1379,9 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .client_test = client_test,
         .oneshot = oneshot,
         .vt = vt,
+        .stb_png = stb_png,
+        .image_shrink = image_shrink,
+        .image_shrink_test = add_image_shrink(b, opt, client_test, stb_png),
     };
     const tui_step = add_tui(b, opt, shared_ui, ui_test);
     const gui_step = add_gui(b, opt, shared_ui);
@@ -1400,6 +1421,7 @@ fn add_tui(
         .imports = &.{
             .{ .name = "vt", .module = shared_ui.vt },
             .{ .name = "ymir_client", .module = shared_ui.client },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink },
         },
     });
     const tui_test = b.createModule(.{
@@ -1410,6 +1432,7 @@ fn add_tui(
         .imports = &.{
             .{ .name = "vt", .module = shared_ui.vt },
             .{ .name = "ymir_client", .module = shared_ui.client_test },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink_test },
         },
     });
     // The restore tests start this program in a pseudo terminal and end it on each exit path.
@@ -1591,7 +1614,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = opt.optimize,
     });
 
-    const stb_png = link_app_stb_png(b, opt.target, opt.optimize);
+    const stb_png = shared_ui.stb_png;
     const app = b.addModule("ymir_app", .{
         .root_source_file = b.path("ui/app/root.zig"),
         .target = opt.target,
@@ -1601,6 +1624,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink },
         },
     });
     app.linkLibrary(stb_png.library);
@@ -1613,6 +1637,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .{ .name = "ymir_client", .module = shared_ui.client_test },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink_test },
         },
     });
     app_test.linkLibrary(stb_png.library);
@@ -2427,6 +2452,26 @@ fn settings_store(
     });
 }
 
+/// The image scaler of a client: its tests need the client of the test build.
+fn add_image_shrink(
+    b: *std.Build,
+    opt: UiOptions,
+    client: *std.Build.Module,
+    stb_png: StbPng,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("ui/client/image_shrink.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "ymir_client", .module = client },
+            .{ .name = "stb_png", .module = stb_png.module },
+        },
+    });
+    module.linkLibrary(stb_png.library);
+    return module;
+}
+
 fn link_app_stb_png(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -2714,6 +2759,7 @@ fn create_syntax_rules_module(b: *std.Build, optimize: std.lang.OptimizeMode) *s
     _ = wf.addCopyFile(b.path("server/src/syntax/ast_rules_test.zig"), "syntax/ast_rules_test.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/ast_query.zig"), "syntax/ast_query.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/grammars.zig"), "syntax/grammars.zig");
+    _ = wf.addCopyFile(b.path("server/src/syntax/cut_text.zig"), "syntax/cut_text.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/ts.zig"), "syntax/ts.zig");
     _ = wf.addCopyDirectory(b.path("server/src/syntax/queries"), "syntax/queries", .{});
     _ = wf.addCopyFile(b.path("server/src/scout/finder.zig"), "scout/finder.zig");

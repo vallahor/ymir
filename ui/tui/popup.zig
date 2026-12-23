@@ -1658,12 +1658,12 @@ pub const HelpOverlay = struct {
         .{
             .group = .editor,
             .keys = "Enter",
-            .description = "Send prompt or command; while busy, steer the turn",
+            .description = "Send prompt or command; while busy, queue it",
         },
         .{
             .group = .editor,
             .keys = "Shift+Enter / Alt+Enter",
-            .description = "Newline (Alt+Enter while busy: queue a follow-up)",
+            .description = "Newline (Alt+Enter while busy: steer the turn)",
         },
         .{ .group = .editor, .keys = "Alt+Up", .description = "Edit the last queued prompt" },
         .{ .group = .editor, .keys = "Left / Right", .description = "Move cursor" },
@@ -1677,7 +1677,11 @@ pub const HelpOverlay = struct {
             .keys = "Home / End",
             .description = "Move to line start / end (also Ctrl+A / Ctrl+E)",
         },
-        .{ .group = .editor, .keys = "Backspace / Delete", .description = "Erase character" },
+        .{
+            .group = .editor,
+            .keys = "Backspace / Delete",
+            .description = "Erase character; at the start, the last image",
+        },
         .{
             .group = .editor,
             .keys = "Ctrl+W / Alt+Backspace",
@@ -1699,6 +1703,7 @@ pub const HelpOverlay = struct {
             .keys = "Up / Down",
             .description = "Move line; on the first / last line recall prompts",
         },
+        .{ .group = .editor, .keys = "Ctrl+V", .description = "Attach the image in the clipboard" },
         .{ .group = .editor, .keys = "Ctrl+G", .description = "Edit prompt in $VISUAL or $EDITOR" },
         .{ .group = .navigation, .keys = "PageUp / PageDown", .description = "Scroll transcript" },
         .{ .group = .navigation, .keys = "Ctrl+T", .description = "Show or hide thinking" },

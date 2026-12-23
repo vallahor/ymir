@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const ts = @import("ts.zig");
+const cut_text = @import("cut_text.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 /// The grammars compiled into the binary. build.zig lists the same ids (`BUILTIN_GRAMMARS`).
@@ -86,6 +87,7 @@ pub const BuiltinEntry = struct {
     /// The pinned highlight query (build.zig embeds it as `<dependency>_highlights`).
     highlights: []const u8,
     precedence: Precedence = .first,
+    cut: ?cut_text.Rule = null,
 };
 
 pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
@@ -94,6 +96,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/odin/outline.scm"),
         .extensions = &.{"odin"},
         .highlights = @embedFile("grammar_odin_highlights"),
+        .cut = cut_text.ODIN,
         .precedence = .last,
     },
     .lua = .{
@@ -108,12 +111,14 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/go/outline.scm"),
         .extensions = &.{"go"},
         .highlights = @embedFile("grammar_go_highlights"),
+        .cut = cut_text.GO,
     },
     .rust = .{
         .language = tree_sitter_rust,
         .outline = @embedFile("queries/rust/outline.scm"),
         .extensions = &.{"rs"},
         .highlights = @embedFile("grammar_rust_highlights"),
+        .cut = cut_text.RUST,
     },
     .cpp = .{
         .language = tree_sitter_cpp,
@@ -122,18 +127,21 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
             "cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "tpp", "inl",
         },
         .highlights = @embedFile("grammar_cpp_highlights"),
+        .cut = cut_text.CPP,
     },
     .java = .{
         .language = tree_sitter_java,
         .outline = @embedFile("queries/java/outline.scm"),
         .extensions = &.{"java"},
         .highlights = @embedFile("grammar_java_highlights"),
+        .cut = cut_text.CLASSES,
     },
     .csharp = .{
         .language = tree_sitter_c_sharp,
         .outline = @embedFile("queries/csharp/outline.scm"),
         .extensions = &.{ "cs", "csx" },
         .highlights = @embedFile("grammar_csharp_highlights"),
+        .cut = cut_text.CLASSES,
     },
     .ruby = .{
         .language = tree_sitter_ruby,
@@ -154,6 +162,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/zig/outline.scm"),
         .extensions = &.{ "zig", "zon" },
         .highlights = @embedFile("grammar_zig_highlights"),
+        .cut = cut_text.ZIG,
         .precedence = .last,
     },
     .javascript = .{
@@ -161,12 +170,14 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/javascript/outline.scm"),
         .extensions = &.{ "js", "mjs", "cjs", "jsx" },
         .highlights = @embedFile("grammar_javascript_highlights"),
+        .cut = cut_text.SCRIPT,
     },
     .typescript = .{
         .language = tree_sitter_typescript,
         .outline = @embedFile("queries/typescript/outline.scm"),
         .extensions = &.{ "ts", "mts", "cts" },
         .highlights = @embedFile("grammar_typescript_highlights"),
+        .cut = cut_text.SCRIPT,
     },
     .yaml = .{
         .language = tree_sitter_yaml,
@@ -179,6 +190,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/c/outline.scm"),
         .extensions = &.{ "c", "h" },
         .highlights = @embedFile("grammar_c_highlights"),
+        .cut = cut_text.C,
     },
     .python = .{
         .language = tree_sitter_python,
@@ -191,6 +203,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/json/outline.scm"),
         .extensions = &.{ "json", "jsonc", "json5", "jsonl", "ndjson", "geojson" },
         .highlights = @embedFile("grammar_json_highlights"),
+        .cut = cut_text.JSON,
     },
     .markdown = .{
         .language = tree_sitter_markdown,
@@ -211,6 +224,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/typescript/outline.scm"),
         .extensions = &.{"tsx"},
         .highlights = @embedFile("grammar_tsx_highlights"),
+        .cut = cut_text.SCRIPT,
     },
     .toml = .{
         .language = tree_sitter_toml,
@@ -230,6 +244,7 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/css/outline.scm"),
         .extensions = &.{"css"},
         .highlights = @embedFile("grammar_css_highlights"),
+        .cut = cut_text.CSS,
     },
     .dockerfile = .{
         .language = tree_sitter_dockerfile,
@@ -695,6 +710,8 @@ pub const Grammar = struct {
     outline: []const u8,
     highlights: []const u8 = "",
     precedence: Precedence = .first,
+    /// How to read a cut part of a file; null: the part is read as it is.
+    cut: ?cut_text.Rule = null,
     invalid_custom_outline: bool = false,
 };
 
@@ -706,6 +723,7 @@ pub fn builtin_grammar(builtin: Builtin) Grammar {
         .outline = entry.outline,
         .highlights = entry.highlights,
         .precedence = entry.precedence,
+        .cut = entry.cut,
     };
 }
 

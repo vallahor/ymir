@@ -11,6 +11,7 @@ pub const provider_usage = @import("provider_usage.zig");
 pub const ProviderUsage = @import("ProviderUsage.zig");
 pub const usage_format = @import("usage_format.zig");
 pub const markdown = @import("markdown.zig");
+pub const prompt_image = @import("prompt_image.zig");
 pub const status = @import("status.zig");
 pub const workflow_status = @import("workflow_status.zig");
 pub const wire = @import("wire.zig");
@@ -34,6 +35,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("client_test.zig");
     _ = @import("lua_format_test.zig");
+    _ = prompt_image;
     _ = @import("client_link_test.zig");
     _ = @import("usage_wire_test.zig");
     _ = @import("local_store_test.zig");

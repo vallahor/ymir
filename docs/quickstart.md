@@ -109,10 +109,10 @@ The last line names the provider keys that the host has, or tells you to set one
 | `n` | the sessions list | makes a new session |
 | Ctrl+B | everywhere | shows or hides the sessions list |
 | Tab | everywhere | moves the focus: the sessions list, the timeline, the prompt |
-| Enter | the prompt | sends the prompt |
+| Enter | the prompt | sends the prompt; while a turn runs, puts it in the queue for after the turn |
 | Enter | the sessions list | opens the session |
 | Enter | the timeline | opens or closes a tool row |
-| Alt+Enter | the prompt | starts a new line (Shift+Enter also, in a terminal that sends it) |
+| Alt+Enter | the prompt | starts a new line (Shift+Enter also, in a terminal that sends it); while a turn runs, sends the prompt to that turn as a steer |
 | Esc | while a turn runs | stops the turn or the shell line |
 | Esc | the palette, a question | goes back one level, or closes |
 | `/` | an empty prompt | opens the palette: the commands and each setting with its value. Type to filter: the better match comes first. Enter turns a setting on or off, or opens its choices or a typed value. A choice closes the palette and counts at once |

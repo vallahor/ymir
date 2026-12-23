@@ -1051,3 +1051,168 @@ test "spend usage_summary: 24h window buckets by local hour and supports model f
     try testing.expectEqualStrings("claude", only_model.hourly[0].provider);
     try testing.expectApproxEqAbs(@as(f64, 1.25), only_model.cost.total, 1e-12);
 }
+
+/// The tree cost by the definition: each row of the ledger, priced alone with no cache.
+fn reference_tree_cost(
+    db: sqlite.Db,
+    pricer: prices.Pricer,
+    root: []const u8,
+) !summary.SessionTreeCost {
+    var statement = try db.prepare("SELECT session_id, run_id, provider, model, rate_model, " ++
+        "speed, model_calls, input_tokens, cache_read_tokens, cache_write_tokens, " ++
+        "cache_write_1h_tokens, output_tokens, reported_cost_usd, root_session_id " ++
+        "FROM usage_ledger ORDER BY id");
+    defer statement.finalize();
+    var out: summary.SessionTreeCost = .{};
+    while (try statement.step()) {
+        const session = statement.column_text(0);
+        const row_root = statement.column_text(13);
+        const owner = if (row_root.len > 0) row_root else session;
+        if (!std.mem.eql(u8, owner, root)) continue;
+        const rate_model = statement.column_text(4);
+        const cost = pricer.breakdown(statement.column_text(2), statement.column_text(3), .{
+            .tokens = .{
+                .input = @intCast(statement.column_int(7)),
+                .cache_read = @intCast(statement.column_int(8)),
+                .cache_write = @intCast(statement.column_int(9)),
+                .cache_write_1h = @intCast(statement.column_int(10)),
+                .output = @intCast(statement.column_int(11)),
+            },
+            .model_calls = @intCast(statement.column_int(6)),
+            .reported_cost_usd = if (statement.column_type(12) == .null)
+                null
+            else
+                statement.column_float(12),
+            .speed = std.meta.stringToEnum(prices.Speed, statement.column_text(5)) orelse
+                return error.BadValue,
+            .rate_model = if (rate_model.len > 0) rate_model else null,
+        });
+        const calls: u64 = @intCast(statement.column_int(6));
+        if (cost.source == .unpriced) {
+            out.unknown_calls += calls;
+            continue;
+        }
+        out.priced_calls += calls;
+        if (statement.column_text(1).len == 0 and std.mem.eql(u8, session, root)) {
+            out.main_usd += cost.total;
+        } else {
+            out.subagents_usd += cost.total;
+        }
+    }
+    out.total_usd = out.main_usd + out.subagents_usd;
+    return out;
+}
+
+fn record_random_row(db: sqlite.Db, random: std.Random) !void {
+    const Owner = struct { session: []const u8, root: []const u8, run: []const u8 };
+    const owners = [_]Owner{
+        .{ .session = "tree", .root = "tree", .run = "" },
+        .{ .session = "tree", .root = "", .run = "" },
+        .{ .session = "yw_1", .root = "tree", .run = "yw_1" },
+        .{ .session = "yw_2", .root = "tree", .run = "yw_2" },
+        .{ .session = "other", .root = "other", .run = "" },
+        .{ .session = "other", .root = "", .run = "" },
+    };
+    const Model = struct { provider: []const u8, model: []const u8, rate_model: []const u8 = "" };
+    const models = [_]Model{
+        .{ .provider = "anthropic", .model = "model-alpha" },
+        .{ .provider = "openai", .model = "model-beta" },
+        .{ .provider = "openai", .model = "alias", .rate_model = "model-beta" },
+        .{ .provider = "openai", .model = "not-listed" },
+    };
+    const owner = owners[random.uintLessThan(usize, owners.len)];
+    const model = models[random.uintLessThan(usize, models.len)];
+    const cache_write = if (random.boolean()) random.uintLessThan(u64, 40_000) else 0;
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS + random.uintLessThan(u32, 1_000_000),
+        .session_id = owner.session,
+        .root_session_id = owner.root,
+        .run_id = owner.run,
+        .provider = model.provider,
+        .model = model.model,
+        .rate_model = model.rate_model,
+        .speed = random.enumValue(prices.Speed),
+        .model_calls = 1 + random.uintLessThan(u32, 3),
+        .tokens = .{
+            .input = random.uintLessThan(u64, 500_000),
+            .output = random.uintLessThan(u64, 20_000),
+            .cache_read = random.uintLessThan(u64, 200_000),
+            .cache_write = cache_write,
+            .cache_write_1h = if (random.boolean()) 0 else cache_write / 2,
+        },
+        .reported_cost_usd = if (random.uintLessThan(u32, 4) == 0) random.float(f64) else null,
+    });
+}
+
+test "spend usage_summary: a running tree cost equals the cost of its rows after each change" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try seed_prices(db);
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    var reader: summary.TreeCostReader = .init(pricer, "tree");
+    defer reader.deinit();
+    var other: summary.TreeCostReader = .init(pricer, "other");
+    defer other.deinit();
+    try testing.expectEqual(summary.SessionTreeCost{}, try reader.read(db));
+
+    var prng: std.Random.DefaultPrng = .init(0x7ee);
+    const random = prng.random();
+    for (0..24) |round| {
+        for (0..random.uintLessThan(u32, 40)) |_| try record_random_row(db, random);
+        switch (round) {
+            // A price gets another value, then a model with no price gets one.
+            5, 6 => try prices.put_manual(db, testing.allocator, .{
+                .provider = "openai",
+                .model = if (round == 5) "model-beta" else "not-listed",
+                .kind = .manual,
+                .source_url = "",
+                .fetched_at = 0,
+                .snapshot = "{\"rates\":{\"input\":1.7,\"output\":9.1,\"cache_read\":0.2," ++
+                    "\"cache_write\":2.3}}",
+            }),
+            10 => try testing.expect(try ledger.prune_before(db, BASE_TS + 300_000) > 0),
+            // The purge takes all rows, and SQLite gives their ids again.
+            15 => {
+                _ = try ledger.prune_before(db, std.math.maxInt(i64));
+                for (0..500) |_| try record_random_row(db, random);
+            },
+            else => {},
+        }
+        errdefer std.debug.print("round {d}\n", .{round});
+        const expected = try reference_tree_cost(db, pricer, "tree");
+        try testing.expectEqual(expected, try reader.read(db));
+        try testing.expectEqual(expected, try reader.read(db));
+        try testing.expectEqual(expected, try summary.session_tree_cost(db, pricer, "tree"));
+        const expected_other = try reference_tree_cost(db, pricer, "other");
+        try testing.expectEqual(expected_other, try other.read(db));
+    }
+}
+
+test "spend usage_summary: a running tree cost passes the row limit and comes back after a purge" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    var reader: summary.TreeCostReader = .init(.none, "tree");
+    defer reader.deinit();
+    const insert = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n " ++
+        "WHERE i < 50000) INSERT INTO usage_ledger (ts_ms, session_id, root_session_id, " ++
+        "provider, model, kind, reported_cost_usd) " ++
+        "SELECT i, 'tree', 'tree', 'p', 'm', 'conversation', 0.5 FROM n";
+    try db.exec(insert);
+    try testing.expectEqual(25_000.0, (try reader.read(db)).total_usd);
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = 60_000,
+        .session_id = "tree",
+        .root_session_id = "tree",
+        .provider = "p",
+        .model = "m",
+        .reported_cost_usd = 0.25,
+    }));
+    for (0..2) |_| try testing.expectError(error.TooManyRows, reader.read(db));
+    try testing.expectEqual(49_990, try ledger.prune_before(db, 49_991));
+    try testing.expectEqual(5.25, (try reader.read(db)).total_usd);
+}

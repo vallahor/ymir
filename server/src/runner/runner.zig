@@ -343,6 +343,10 @@ pricer: prices.Pricer = .none,
 price_source: ?prices.Source = null,
 /// Wall ms of the last throttled live subagent tree-cost check (0: never).
 subagent_cost_checked_ms: i64 = 0,
+/// A subagent note came after the last `publish_stats`.
+subagent_stats_due: bool = false,
+/// The running tree cost of this session; each stats answer adds the new ledger rows.
+tree_cost_reader: usage_summary.TreeCostReader,
 /// Last published `tree_cost.total` and `tree_cost.subagents` (-1: never published).
 last_published_tree_total: f64 = -1,
 last_published_tree_subagents: f64 = -1,
@@ -905,6 +909,7 @@ pub fn open(
         .usage_reader = options.usage_reader,
         .ymir_db = options.ymir_db,
         .pricer = options.pricer,
+        .tree_cost_reader = .init(options.pricer, session_id),
         .price_source = options.price_source,
         .grants = options.grants,
         .policy = options.policy,
@@ -1422,6 +1427,7 @@ pub fn close(runner: *Runner) void {
     runner.settings_arena.deinit();
     runner.settings_set_arena.deinit();
     runner.languages_arena.deinit();
+    runner.tree_cost_reader.deinit();
     runner.gpa.free(runner.session_id);
     runner.gpa.free(runner.root);
     runner.gpa.free(runner.session_db_path);
@@ -2150,6 +2156,7 @@ fn publish_busy(runner: *Runner) !void {
 
 fn publish_stats(runner: *Runner) !void {
     try runner.publish_stats_of(runner.stats());
+    runner.subagent_stats_due = false;
 }
 
 fn publish_stats_of(runner: *Runner, current: protocol.SessionStats) !void {
@@ -2157,7 +2164,6 @@ fn publish_stats_of(runner: *Runner, current: protocol.SessionStats) !void {
     if (current.tree_cost) |tc| {
         runner.last_published_tree_total = tc.total;
         runner.last_published_tree_subagents = tc.subagents;
-        runner.subagent_cost_checked_ms = runner.clock.wall_ms();
     }
     _ = try runner.publish(
         .@"stats.updated",
@@ -2174,8 +2180,6 @@ fn publish_stats_of(runner: *Runner, current: protocol.SessionStats) !void {
     );
 }
 
-/// Pushes `stats.updated` at most once per `SUBAGENT_COST_CHECK_MS` while active subagents
-/// run and `tree_cost.total` or `tree_cost.subagents` changed in `usage_ledger`.
 fn has_active_subagents(runner: *const Runner) bool {
     var statement = runner.project_db.prepare(
         "SELECT 1 FROM run WHERE session = ?1 " ++
@@ -2186,13 +2190,30 @@ fn has_active_subagents(runner: *const Runner) bool {
     return statement.step() catch false;
 }
 
+/// The time until the stats that a subagent note asked for may go out; null: none are due.
+pub fn subagent_stats_wait_ms(runner: *const Runner) ?i64 {
+    if (!runner.subagent_stats_due) return null;
+    return runner.subagent_cost_wait_ms();
+}
+
+fn subagent_cost_wait_ms(runner: *const Runner) i64 {
+    if (runner.subagent_cost_checked_ms == 0) return 0;
+    const elapsed = runner.clock.wall_ms() - runner.subagent_cost_checked_ms;
+    // A wall clock that went back does not hold the check.
+    if (elapsed < 0) return 0;
+    return @max(0, SUBAGENT_COST_CHECK_MS - elapsed);
+}
+
+/// Pushes `stats.updated` at most once per `SUBAGENT_COST_CHECK_MS`: after a subagent note, so
+/// that a burst of notes gives one now and one after its last note, and while active subagents
+/// run and `tree_cost.total` or `tree_cost.subagents` changed in `usage_ledger`.
 pub fn subagent_cost_poll(runner: *Runner) !void {
-    if (runner.subagent or runner.oracle_source.len > 0) return;
     if (runner.ymir_db == null) return;
-    const now = runner.clock.wall_ms();
-    if (runner.subagent_cost_checked_ms != 0 and
-        now - runner.subagent_cost_checked_ms < SUBAGENT_COST_CHECK_MS) return;
-    runner.subagent_cost_checked_ms = now;
+    const due = runner.subagent_stats_due;
+    if (!due and (runner.subagent or runner.oracle_source.len > 0)) return;
+    if (runner.subagent_cost_wait_ms() > 0) return;
+    runner.subagent_cost_checked_ms = runner.clock.wall_ms();
+    if (due) return runner.publish_stats();
     if (!runner.has_active_subagents()) return;
     const current = runner.stats();
     const tc = current.tree_cost orelse return;
@@ -4661,7 +4682,9 @@ fn subagent_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope
     const Note = struct { data: protocol.SubagentUpdatedData };
     const note = codec.decode(Note, arena, message.params.json, null) catch return;
     _ = try runner.publish(.@"subagent.updated", null, null, null, note.data, null);
-    if (runner.ymir_db != null) try runner.publish_stats();
+    if (runner.ymir_db == null) return;
+    runner.subagent_stats_due = true;
+    try runner.subagent_cost_poll();
 }
 
 fn reply(
@@ -4762,7 +4785,7 @@ fn count_of(of: agent_module.Stats) protocol.UsageCount {
     };
 }
 
-fn stats(runner: *const Runner) protocol.SessionStats {
+fn stats(runner: *Runner) protocol.SessionStats {
     const of = runner.agent.stats();
     const saved = &runner.saved_usage;
     const input = of.input +| saved.input;
@@ -4802,7 +4825,7 @@ fn finite_non_negative(value: f64) f64 {
 }
 
 fn tree_cost(
-    runner: *const Runner,
+    runner: *Runner,
     of: agent_module.Stats,
     accounting: ?protocol.CostAccounting,
 ) ?protocol.TreeCost {
@@ -4815,7 +4838,7 @@ fn tree_cost(
 
     if (!runner.subagent and runner.oracle_source.len == 0) {
         if (runner.ymir_db) |db| {
-            if (usage_summary.session_tree_cost(db, runner.pricer, runner.session_id)) |ledger| {
+            if (runner.tree_cost_reader.read(db)) |ledger| {
                 if (ledger.priced_calls > 0 or ledger.unknown_calls > 0) {
                     const main_usd = @max(finite_non_negative(ledger.main_usd), local_main);
                     const subagents_usd = finite_non_negative(ledger.subagents_usd);
@@ -4831,7 +4854,7 @@ fn tree_cost(
                     };
                 }
             } else |err| {
-                std.log.warn("runner: session_tree_cost failed: {t}", .{err});
+                std.log.warn("runner: the tree cost did not read: {t}", .{err});
             }
         }
     }
@@ -5840,6 +5863,17 @@ fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     );
 }
 
+/// Valid UTF-8 with no C0 or C1 control character and no DEL.
+fn plain_text(text: []const u8) bool {
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var points = view.iterator();
+    while (points.nextCodepoint()) |point| switch (point) {
+        0...0x1f, 0x7f...0x9f => return false,
+        else => {},
+    };
+    return true;
+}
+
 fn input_problem(arena: std.mem.Allocator, input: protocol.Input) !?[]const u8 {
     if (input.images.len == 0) return if (input.text.len == 0) "input.text: empty" else null;
     if (input.images.len > protocol.INPUT_IMAGES_MAX) return "input.images: at most 8 images";
@@ -5854,6 +5888,10 @@ fn input_problem(arena: std.mem.Allocator, input: protocol.Input) !?[]const u8 {
         if (size == 0) return "input.images: empty image";
         if (size > left) return "input.images: more than 2 MiB of image data";
         left -= size;
+        if (image.name.len > protocol.INPUT_IMAGE_NAME_BYTES_MAX)
+            return "input.images: a name is longer than 255 bytes";
+        if (!plain_text(image.name))
+            return "input.images: a name has a control character or broken UTF-8";
         const bytes = try arena.alloc(u8, size);
         decoder.decode(bytes, image.base64) catch return "input.images: invalid base64";
     }
@@ -5901,6 +5939,34 @@ test "image input: enforce the count and decoded byte limits" {
         "input.images: more than 2 MiB of image data",
         (try input_problem(arena, .{ .text = "", .images = &.{ large, small } })).?,
     );
+}
+
+test "image input: a name has a length limit and no control character" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = "input.images: a name is longer than 255 bytes";
+    const control = "input.images: a name has a control character or broken UTF-8";
+    const Case = struct { name: []const u8, why: ?[]const u8 };
+    for ([_]Case{
+        .{ .name = "", .why = null },
+        .{ .name = "my é 😀.png", .why = null },
+        .{ .name = &@as([255]u8, @splat('a')), .why = null },
+        .{ .name = &@as([256]u8, @splat('a')), .why = long },
+        .{ .name = "a\nb.png", .why = control },
+        .{ .name = "\x1b[31m.png", .why = control },
+        .{ .name = "a\x7f.png", .why = control },
+        .{ .name = "a\xc2\x9b.png", .why = control },
+        .{ .name = "a\xff.png", .why = control },
+    }) |case| {
+        const why = try input_problem(arena, .{ .text = "", .images = &.{
+            .{ .mime_type = "image/png", .base64 = "YWJj", .name = case.name },
+        } });
+        if (case.why) |expected| {
+            try testing.expectEqualStrings(expected, why orelse return error.NoProblem);
+        } else try testing.expectEqual(null, why);
+    }
 }
 
 fn turn_start(
@@ -8691,11 +8757,18 @@ fn queue_cancel(
         const view = try cancel_view(arena, entries, index, back);
         _ = try runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, view, null);
     }
+    // The entry frees its input: the answer needs a copy.
+    const images = try arena.alloc(protocol.Image, entry.prompt.input.images.len);
+    for (images, entry.prompt.input.images) |*out, image| out.* = .{
+        .mime_type = try arena.dupe(u8, image.mime_type),
+        .base64 = try arena.dupe(u8, image.base64),
+        .name = try arena.dupe(u8, image.name),
+    };
     try Queue.discard(runner.writer.db, entry.id);
     runner.queue.remove(runner.gpa, index);
     runner.continuation.invalidate(.Queue_Edit);
     const seq = try runner.publish_queue(arena);
-    try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+    try runner.reply(message.id, protocol.QueueCancelResult{ .seq = seq, .images = images });
 }
 
 /// The queue while a cancel puts the other entries back: the first `back` entries other than

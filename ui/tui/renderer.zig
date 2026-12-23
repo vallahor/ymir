@@ -7,6 +7,7 @@ const diff = @import("diff.zig");
 const event = @import("event.zig");
 const tty = @import("tty.zig");
 const input = @import("input.zig");
+const graphics = @import("graphics.zig");
 
 const assert = std.debug.assert;
 const Buffer = cells.Buffer;
@@ -79,6 +80,9 @@ pub const ProbeReport = struct {
     explicit_width: bool = false,
     /// The DECRPM state of mode 2027: 0 unknown, 1 set, 2 reset, 3 always set, 4 always reset.
     mode_2027: u8 = 0,
+    /// The terminal takes kitty graphics.
+    kitty_graphics: bool = false,
+    terminal: input.Terminal = .other,
     /// DA1 came: every terminal answers it last.
     done: bool = false,
 
@@ -90,6 +94,8 @@ pub const ProbeReport = struct {
             },
             // 0-based: the space moved the cursor from column 0 to column 1.
             .cursor_position => |position| report.explicit_width = position.column == 1,
+            .kitty_graphics => |supported| report.kitty_graphics = supported,
+            .terminal => |terminal| report.terminal = terminal,
             .kitty_keyboard => {},
         }
     }
@@ -220,6 +226,11 @@ pub const Renderer = struct {
     output: std.Io.Writer.Allocating,
     terminal: ?tty.Tty = null,
     parser: input.Parser,
+    /// How the terminal draws images, from its answers to the probe.
+    image_protocol: graphics.Protocol = .none,
+    /// The answers to the probe; those that come late (a slow link) still count for the images.
+    probe_report: ProbeReport = .{},
+    cell_pixels: graphics.CellPixels = .{},
     /// Erase the screen in the next frame and draw it whole: the first frame and a resize.
     clear_next: bool = true,
     /// The terminal is gone (its read gave the end): the loop ends, and `wait` returns at once.
@@ -274,6 +285,7 @@ pub const Renderer = struct {
             return err;
         };
         const size = try r.terminal.?.size();
+        r.cell_pixels = .of(size);
         try r.resize(size.columns, size.rows);
     }
 
@@ -282,7 +294,13 @@ pub const Renderer = struct {
     pub fn probe(r: *Renderer) WaitError!void {
         const terminal = &(r.terminal orelse return);
         r.parser.expect_cursor_position();
-        const probe_seq = "\x1b[H\x1b]66;w=1; \x1b\\\x1b[6n\x1b[?2027$p\x1b[c";
+        // The graphics query sends one pixel, which the terminal checks and does not keep.
+        const graphics_query = std.fmt.comptimePrint(
+            "\x1b_Gi={d},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+            .{input.GRAPHICS_QUERY_ID},
+        );
+        const probe_seq = "\x1b[H\x1b]66;w=1; \x1b\\\x1b[6n\x1b[?2027$p" ++ graphics_query ++
+            "\x1b[>0q\x1b[c";
         terminal.write(probe_seq) catch |err| switch (err) {
             error.TerminalLost => {
                 r.input_ended = true;
@@ -297,7 +315,7 @@ pub const Renderer = struct {
             },
             else => return err,
         };
-        var report: ProbeReport = .{};
+        const report = &r.probe_report;
         const deadline = r.clock_ms() + PROBE_WAIT_MS;
         for (0..PROBE_WAITS_MAX) |_| {
             const now = r.clock_ms();
@@ -326,6 +344,7 @@ pub const Renderer = struct {
             if (report.done) break;
         }
         r.options.method = report.method();
+        r.image_protocol = graphics.protocol_of(report.kitty_graphics, report.terminal);
         if (report.method() == .grapheme_cluster and report.mode_2027 == 2) {
             terminal.grapheme_clusters_on() catch |err| switch (err) {
                 error.TerminalLost => {
@@ -364,6 +383,7 @@ pub const Renderer = struct {
     fn take_size(r: *Renderer) WaitError!void {
         const terminal = &r.terminal.?;
         const size = try terminal.size();
+        r.cell_pixels = .of(size);
         try r.resize(size.columns, size.rows);
         try r.event_list.append(r.gpa, .{ .resize = .{
             .width = @floatFromInt(r.front.cols),
@@ -420,8 +440,9 @@ pub const Renderer = struct {
             else => return err,
         };
         try r.parser.flush(r.gpa, r.clock_ms(), &r.event_list);
-        // Replies outside the probe have no reader yet.
-        _ = r.parser.take_replies();
+        for (r.parser.take_replies()) |reply| r.probe_report.add(reply);
+        const report = r.probe_report;
+        r.image_protocol = graphics.protocol_of(report.kitty_graphics, report.terminal);
         if (r.event_list.events.items.len > 0) return .input;
         if (ready.handles != 0) return .{ .handle = @ctz(ready.handles) };
         return .timeout;

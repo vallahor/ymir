@@ -47,7 +47,13 @@ pub const Error = error{
     TooManyHandles,
 };
 
-pub const CellSize = struct { columns: u16, rows: u16 };
+/// The size of the screen; the pixel sizes are 0 when the terminal does not say them.
+pub const CellSize = struct {
+    columns: u16,
+    rows: u16,
+    width_px: u16 = 0,
+    height_px: u16 = 0,
+};
 
 /// What woke `wait`.
 pub const Ready = struct {
@@ -567,7 +573,12 @@ pub const Tty = struct {
             if (is_terminal_loss_errno(c.errno(rc))) return error.TerminalLost;
             return error.NotATerminal;
         }
-        return .{ .columns = window.col, .rows = window.row };
+        return .{
+            .columns = window.col,
+            .rows = window.row,
+            .width_px = window.xpixel,
+            .height_px = window.ypixel,
+        };
     }
 
     /// Wait for input, a resize or one of `handles` (descriptors/handles to read, at most

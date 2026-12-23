@@ -1955,8 +1955,10 @@ fn write_initialize(
         if (index > 0) try w.writeByte(',');
         try quote(w, name);
     }
-    try w.print("],\"events\":[],\"limits\":{{\"message_bytes\":{d},\"queue\":{d}}}}},\"host\":{" ++
-        "{\"id\":\"{s}\",\"projects\":[", .{ frame.MESSAGE_BYTES_MAX, QUEUE, &h.id });
+    try w.print("],\"events\":[],\"limits\":{{\"message_bytes\":{d},\"queue\":{d}}}," ++
+        "\"queue_cancel_images\":true}},\"host\":{{\"id\":\"{s}\",\"projects\":[", .{
+        frame.MESSAGE_BYTES_MAX, QUEUE, &h.id,
+    });
     for (h.projects.items, 0..) |entry_project, index| {
         if (index > 0) try w.writeByte(',');
         try w.writeAll("{\"id\":");

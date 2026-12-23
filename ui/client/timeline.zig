@@ -275,6 +275,8 @@ pub const Row = struct {
     /// The base64 data of a user message's images, one per line (a line break is not base64):
     /// the chat shows them from here, as the session keeps them in the item.
     images: Span = .{},
+    /// The names of these images, one per line in the same order; a line can be empty.
+    image_names: Span = .{},
     /// The code spans of the body, the block and the patch.
     code: Code = .initFill(.{}),
     /// The timeline's revision at the last change of the row: a view keys its cache by it.
@@ -343,6 +345,8 @@ pub const RowView = struct {
     image_count: u32 = 0,
     /// The base64 data of the images of a user message, one per line (`Row.images`).
     images: []const u8 = "",
+    /// The names of these images, one per line (`Row.image_names`).
+    image_names: []const u8 = "",
     /// The code spans of `body`, `block` and `patch`.
     body_code: []const CodeSpan,
     block_code: []const CodeSpan,
@@ -604,6 +608,7 @@ pub const Timeline = struct {
             .mention_original_bytes = data.mention_original_bytes,
             .image_count = data.image_count,
             .images = timeline.text(data.images),
+            .image_names = timeline.text(data.image_names),
             .body_code = timeline.code_of(data.code.get(.body)),
             .block_code = timeline.code_of(data.code.get(.block)),
             .patch_code = timeline.code_of(data.code.get(.patch)),
@@ -654,18 +659,31 @@ pub const Timeline = struct {
         data.detail = .text;
         try timeline.set(&data.body, body);
         data.image_count = @intCast(@min(images.len, std.math.maxInt(u32)));
-        if (images.len > 0) {
-            var joined: std.ArrayList(u8) = .empty;
-            for (images, 0..) |image, at| {
-                if (at > 0) try joined.append(scratch, '\n');
-                try joined.appendSlice(scratch, image.base64);
-            }
-            try timeline.set(&data.images, joined.items);
-        }
+        try timeline.set_images(scratch, &data, images);
         timeline.rows.set(index, data);
         timeline.touch(index);
     }
 
+    fn set_images(
+        timeline: *Timeline,
+        scratch: Allocator,
+        data: *Row,
+        images: []const wire.Image,
+    ) Error!void {
+        var joined: std.ArrayList(u8) = .empty;
+        var names: std.ArrayList(u8) = .empty;
+        for (images, 0..) |image, at| {
+            if (at > 0) try joined.append(scratch, '\n');
+            try joined.appendSlice(scratch, image.base64);
+            if (at > 0) try names.append(scratch, '\n');
+            // A control byte in a name must not split the list or reach a terminal.
+            for (image.name) |byte| {
+                try names.append(scratch, if (std.ascii.isControl(byte)) '_' else byte);
+            }
+        }
+        try timeline.set(&data.images, joined.items);
+        try timeline.set(&data.image_names, names.items);
+    }
     /// Reconciles the optimistic pending user row once `turn/start` returns `item_id`.
     /// Renames it in place if the server item event has not arrived yet; drops it if already
     /// present under `item_id` or if the command produced no item.
@@ -691,6 +709,7 @@ pub const Timeline = struct {
         timeline.drop(data.body);
         timeline.drop(data.extra);
         timeline.drop(data.images);
+        timeline.drop(data.image_names);
         timeline.rows.orderedRemove(index);
         timeline.forget_rows();
     }
@@ -844,6 +863,7 @@ pub const Timeline = struct {
         data.mention_original_bytes = null;
         data.image_count = 0;
         try timeline.set(&data.images, "");
+        try timeline.set(&data.image_names, "");
         data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
@@ -858,14 +878,7 @@ pub const Timeline = struct {
                 data.mention_original_bytes = fields.@"x-ymir/mention-original-bytes";
                 const images = fields.images orelse &.{};
                 data.image_count = @intCast(@min(images.len, std.math.maxInt(u32)));
-                if (images.len > 0) {
-                    var joined: std.ArrayList(u8) = .empty;
-                    for (images, 0..) |image, at| {
-                        if (at > 0) try joined.append(scratch, '\n');
-                        try joined.appendSlice(scratch, image.base64);
-                    }
-                    try timeline.set(&data.images, joined.items);
-                }
+                try timeline.set_images(scratch, &data, images);
                 data.steer = !data.automatic and timeline.in_turn(index, data.turn);
             },
             .reasoning => {
@@ -1283,6 +1296,7 @@ pub const Timeline = struct {
             timeline.rows.items(.body),
             timeline.rows.items(.extra),
             timeline.rows.items(.images),
+            timeline.rows.items(.image_names),
         };
         for (columns) |column| {
             for (column) |*span| move(old, &fresh, span);
@@ -1313,7 +1327,11 @@ pub const Timeline = struct {
 /// Moves a row behind `rows` rows put before it: its texts behind `bytes` store bytes, its
 /// code ranges behind `spans` code spans, and the rows it names behind `rows`.
 fn shift_row(row: *Row, bytes: u32, spans: u32, rows: u32) void {
-    for ([_]*Span{ &row.id, &row.turn, &row.title, &row.body, &row.extra, &row.images }) |span|
+    for ([_]*Span{
+        &row.id,          &row.turn,  &row.title,
+        &row.body,        &row.extra, &row.images,
+        &row.image_names,
+    }) |span|
         span.start += bytes;
     for (std.enums.values(CodeTarget)) |target| row.code.getPtr(target).start += spans;
     switch (row.detail) {
@@ -1334,7 +1352,7 @@ fn shift_row(row: *Row, bytes: u32, spans: u32, rows: u32) void {
     }
 }
 
-/// The base64 data of image `ordinal` (1-based) of `RowView.images`; null: no such image.
+/// Line `ordinal` (1-based) of `RowView.images` or `RowView.image_names`; null: no such image.
 pub fn user_image(images: []const u8, ordinal: u32) ?[]const u8 {
     assert(ordinal > 0);
     if (images.len == 0) return null;

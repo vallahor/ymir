@@ -19,6 +19,8 @@ const theme = @import("theme.zig");
 const tty = @import("tty.zig");
 const activity = @import("activity.zig");
 const table_render = @import("table_render.zig");
+const graphics = @import("graphics.zig");
+const Attachments = @import("attachments.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Color = cells.Color;
@@ -33,6 +35,9 @@ const SCROLLBACK_LINES_MAX = 2048;
 const PROMPT_ROWS_MAX = 8;
 /// Lines of the code, and of the output, that an open script card shows after Alt+A.
 const SCRIPT_LINES_MAX: u32 = 4000;
+/// The rows of the images above the prompt text.
+const ATTACH_ROWS_MAX = 4;
+const ATTACH_HINT = " · Backspace at the start: remove";
 const COLLAPSE_OUTPUT_LINES: usize = 6;
 const COLLAPSE_DIFF_LINES: usize = 12;
 const EXPANDED_LINES_MAX: usize = 200;
@@ -151,6 +156,8 @@ pub const Lines = struct {
     right_pad: u16 = 0,
     column: u16 = 0,
     key: Key = .{ .item = 0, .part = 0 },
+    /// The images of the chat; null: a list or a dialog, which shows none.
+    images: ?*graphics = null,
     pub fn init(
         arena: Allocator,
         width: u16,
@@ -180,7 +187,7 @@ pub const Lines = struct {
         lines.column = 0;
     }
 
-    fn record_blank(lines: *Lines, x: u16, style: Style) !void {
+    pub fn record_blank(lines: *Lines, x: u16, style: Style) Allocator.Error!void {
         if (style.eql(.{}) and lines.active_link.len == 0) return;
         try lines.cells.append(lines.output.allocator, .{
             .x = x,
@@ -883,6 +890,7 @@ pub const CacheContext = struct {
     thinking_shown: bool = false,
     subagent_session_hash: u64 = 0,
     subagent_session_len: u8 = 0,
+    image_look: graphics.Look = .{},
 
     pub fn eql(a: CacheContext, b: CacheContext) bool {
         return std.meta.eql(a, b);
@@ -1089,6 +1097,7 @@ const ChatCacheKey = struct {
     thinking_shown: bool = false,
     subagent_session_hash: u64 = 0,
     subagent_session_len: u8 = 0,
+    image_look: graphics.Look = .{},
     loading_session: bool = false,
     turn_running: bool = false,
     notice_hash: u64 = 0,
@@ -1363,9 +1372,11 @@ session_serial: u32 = 0,
 row_cache: RowCache = .{},
 chat_cache: ChatCache = .{},
 scripts: ScriptCache = .{},
+images: graphics = .{},
 
 pub fn deinit(screen: *Screen, gpa: Allocator) void {
     screen.scripts.deinit(gpa);
+    screen.images.deinit(gpa);
     screen.row_cache.deinit(gpa);
     screen.chat_cache.deinit(gpa);
 }
@@ -1509,10 +1520,13 @@ fn layout_chat(
         .thinking_shown = app.thinking_shown,
         .subagent_session_hash = sub_key.hash,
         .subagent_session_len = sub_key.len,
+        .image_look = screen.images.look(),
     });
     const now_ms = now_s * 1000;
     // Measure the rows from the end: the rows above the start would not show.
     var measure = Lines.init(arena, lines.width, lines.method, lines.depth, lines.palette);
+    lines.images = &screen.images;
+    measure.images = &screen.images;
     var staging: FrameStaging = .{};
     const lines_max = lines_wanted +| SCROLLBACK_LINES_MAX;
     var start = count;
@@ -1665,14 +1679,23 @@ fn draw_row(
     const body = markdown.clip_utf8(row.body, BODY_BYTES_MAX);
     switch (row.kind) {
         .user_message => {
-            if (body.len == 0) return;
-            try draw_user_card(lines, body);
+            if (body.len > 0) try draw_user_card(lines, body);
+            try graphics.draw_prompt_images(lines, app.gpa, row);
         },
         .agent_message => {
             if (body.len == 0 and row.extra.len == 0) return;
             try draw_agent_block(lines, body, row.extra, row.body_code);
         },
-        .tool_call => try draw_tool_card(lines, app, row, body, now_ms, children, scripts),
+        .tool_call => {
+            try draw_tool_card(lines, app, row, body, now_ms, children, scripts);
+            try graphics.draw_read_image(lines, app.gpa, app.cwd, row);
+            var child = children.first_child(row.index);
+            for (0..NESTED_CHILDREN_MAX) |_| {
+                if (child == ChildIndex.NONE) break;
+                try graphics.draw_read_image(lines, app.gpa, app.cwd, source.row(child));
+                child = children.next_child(child);
+            }
+        },
         .command => try draw_command_card(lines, app, row, body),
         .reasoning => try draw_reasoning(
             lines,
@@ -4023,6 +4046,48 @@ fn line_one(text: []const u8) []const u8 {
 /// The clock of a running turn, on the awake clock: the rule shows its activity.
 const Running = struct { started_ms: i64, now_ms: i64, retry: ?timeline.Retry };
 
+/// What the rule shows for a running turn: its activity, then the keys.
+const BusyHint = struct {
+    /// Without the activity, only its spinner frame stands before the keys.
+    activity: bool = true,
+    keys: []const u8,
+};
+
+/// The forms of the busy hint, from the longest to the shortest: the rule takes the first
+/// that fits.
+const BUSY_HINTS = [_]BusyHint{
+    .{ .keys = " · Esc to interrupt · Enter queues · Alt+Enter steers" },
+    .{ .keys = " · Esc stop · Enter queue · Alt+Enter steer" },
+    .{ .keys = " · Enter queue · Alt+Enter steer" },
+    .{ .activity = false, .keys = " Enter queue · Alt+Enter steer" },
+    .{ .keys = "" },
+};
+/// The same while a card or the command list takes Enter first.
+const BUSY_HINTS_UNFOCUSED = [_]BusyHint{
+    .{ .keys = " · Esc to interrupt" },
+    .{ .keys = "" },
+};
+
+/// Writes the longest busy hint that fits in `columns`; the shortest when none fits.
+fn write_busy_hint(
+    lines: *const Lines,
+    writer: *Writer,
+    label: []const u8,
+    focused: bool,
+    columns: u16,
+) void {
+    const hints: []const BusyHint = if (focused) &BUSY_HINTS else &BUSY_HINTS_UNFOCUSED;
+    const frame = label[0 .. std.mem.findScalar(u8, label, ' ') orelse label.len];
+    for (hints, 1..) |hint, count| {
+        const head = if (hint.activity) label else frame;
+        const fits = lines.measure(head) +| lines.measure(hint.keys) <= columns;
+        if (fits or count == hints.len) {
+            buf_write(writer, head);
+            buf_write(writer, hint.keys);
+            return;
+        }
+    }
+}
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
@@ -4034,27 +4099,23 @@ fn layout_editor_rule(
 ) !void {
     const border_color = if (focused) lines.palette.border_focus else lines.palette.border;
     const rule_style: Style = .{ .fg = border_color };
-    var label_buf: [activity.LABEL_BYTES_MAX + 48]u8 = undefined;
+    var tail_buf: [96]u8 = undefined;
+    var tw: Writer = .fixed(&tail_buf);
+    if (overflow_lines > 0) buf_print(&tw, " · ↑ {d} more", .{overflow_lines});
+    if (scroll_offset > 0) buf_print(&tw, " · ↑ {d} lines · End", .{scroll_offset});
+    const tail = tw.buffered();
+    var label_buf: [activity.LABEL_BYTES_MAX + 176]u8 = undefined;
     var lw: Writer = .fixed(&label_buf);
     if (link_try > 0) {
         buf_print(&lw, "Disconnected, try {d}", .{link_try});
     } else if (running) |turn| {
         var act_buf: [activity.LABEL_BYTES_MAX]u8 = undefined;
-        buf_write(&lw, activity.label(
-            &act_buf,
-            turn.started_ms,
-            turn.now_ms,
-            turn.retry,
-        ));
+        const act = activity.label(&act_buf, turn.started_ms, turn.now_ms, turn.retry);
+        // `put_rule` puts two rule cells and a space before the label, and a space after it.
+        const columns = lines.width -| 4 -| lines.measure(tail);
+        write_busy_hint(lines, &lw, act, focused, columns);
     }
-    if (overflow_lines > 0) {
-        if (lw.end > 0) buf_write(&lw, " · ");
-        buf_print(&lw, "↑ {d} more", .{overflow_lines});
-    }
-    if (scroll_offset > 0) {
-        if (lw.end > 0) buf_write(&lw, " · ");
-        buf_print(&lw, "↑ {d} lines · End", .{scroll_offset});
-    }
+    buf_write(&lw, if (lw.end > 0) tail else std.mem.cutPrefix(u8, tail, " · ") orelse tail);
     const label = lw.buffered();
     const label_style: Style = if (link_try > 0)
         .{ .fg = lines.palette.warning, .mods = .{ .bold = true } }
@@ -4067,10 +4128,113 @@ fn layout_editor_rule(
     try lines.put_rule(label, label_style, rule_style, .default);
 }
 
+test "tui composer hint: each width shows whole keys, and the short form when narrow" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app = App.init(testing.allocator, .{ .root = "/p", .cwd = "/p" }, "/p", "/home/u");
+    defer app.deinit();
+    const pal = theme.palette(app.theme_preset);
+    const working: Running = .{ .started_ms = 0, .now_ms = 0, .retry = null };
+    const long: Running = .{ .started_ms = 0, .now_ms = 3_599_000, .retry = null };
+    const retry: Running = .{
+        .started_ms = 0,
+        .now_ms = 0,
+        .retry = .{ .attempt = 2, .max = 10, .delay_ms = 500 },
+    };
+    const Case = struct {
+        width: u16,
+        turn: Running = working,
+        focused: bool = true,
+        scroll: u32 = 0,
+        label: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .width = 80,
+            .label = "⠋ Working 0s · Esc to interrupt" ++ " · Enter queues · Alt+Enter steers",
+        },
+        .{
+            .width = 80,
+            .turn = long,
+            .label = "⠋ Working 59m 59s · Esc to interrupt · Enter queues · Alt+Enter steers",
+        },
+        .{
+            .width = 80,
+            .turn = retry,
+            .label = "⠋ Retrying (attempt 2 of 10) 0s" ++
+                " · Esc stop · Enter queue · Alt+Enter steer",
+        },
+        .{
+            .width = 80,
+            .scroll = 5,
+            .label = "⠋ Working 0s · Esc stop · Enter queue · Alt+Enter steer" ++
+                " · ↑ 5 lines · End",
+        },
+        .{ .width = 60, .label = "⠋ Working 0s · Esc stop · Enter queue · Alt+Enter steer" },
+        .{ .width = 50, .label = "⠋ Working 0s · Enter queue · Alt+Enter steer" },
+        .{ .width = 40, .label = "⠋ Enter queue · Alt+Enter steer" },
+        .{ .width = 30, .label = "⠋ Working 0s" },
+        // An open card or the command list takes Enter first: the rule leaves out the send keys.
+        .{ .width = 80, .focused = false, .label = "⠋ Working 0s · Esc to interrupt" },
+    };
+    for (cases) |case| {
+        var rule = Lines.init(arena, case.width, .grapheme_cluster, .truecolor, pal);
+        try layout_editor_rule(&rule, case.focused, case.turn, 0, 0, case.scroll);
+        const start = try arena.print("── {s} ", .{case.label});
+        const row = try test_strip_ansi(arena, rule.row_text(0));
+        try testing.expectEqualStrings(start, row[0..@min(start.len, row.len)]);
+        // The rest of the row is only the rule.
+        try testing.expectEqualStrings("", std.mem.trim(u8, row[start.len..], "─"));
+    }
+    // From 35 columns up, no width loses or cuts a key.
+    for (35..121) |width| {
+        for ([_]Running{ working, long, retry }) |turn| {
+            var rule = Lines.init(arena, @intCast(width), .grapheme_cluster, .truecolor, pal);
+            try layout_editor_rule(&rule, true, turn, 0, 0, 0);
+            const row = try test_strip_ansi(arena, rule.row_text(0));
+            try testing.expect(std.mem.find(u8, row, " Enter queue") != null);
+            try testing.expect(std.mem.find(u8, row, " · Alt+Enter steer") != null);
+        }
+    }
+}
+
 /// The queued prompts the strip shows at most; a count stands for the older ones.
 const QUEUE_ROWS_MAX = 3;
 
 /// The strip over the editor: the newest queued prompts with their badge, then the key.
+/// The images of the prompt, one row each, above its text; the last row counts those left out.
+fn layout_attachments(lines: *Lines, attachments: *const Attachments, rows_max: u16) !void {
+    assert(rows_max > 0);
+    const list = attachments.items();
+    const shown = if (list.len <= rows_max) list.len else rows_max - 1;
+    var buffer: [Attachments.NAME_BYTES_MAX + 96]u8 = undefined;
+    for (list[0..shown], 1..) |item, number| {
+        const label = std.mem.print(&buffer, "  [Image #{d}] ", .{number}) catch unreachable;
+        try lines.put(label, .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }, false);
+        const detail = std.mem.print(&buffer, "{s} · {s} · {d}×{d} · {d} KB", .{
+            item.name,
+            graphics.type_name(item.mime),
+            item.size.w,
+            item.size.h,
+            std.math.divCeil(u32, item.bytes, 1024) catch unreachable,
+        }) catch unreachable;
+        try lines.put(detail, .{ .fg = lines.palette.muted }, false);
+        if (number == list.len and lines.column + ATTACH_HINT.len <= lines.width) {
+            try lines.put(ATTACH_HINT, lines.s_dim(), false);
+        }
+        try lines.newline();
+    }
+    if (shown < list.len) {
+        const more = std.mem.print(&buffer, "  +{d} more images", .{
+            list.len - shown,
+        }) catch unreachable;
+        try lines.put(more, lines.s_dim(), false);
+        try lines.newline();
+    }
+}
+
 fn layout_queue(lines: *Lines, queue: []const wire.QueueEntry, max_rows: u16) !void {
     assert(queue.len > 0);
     assert(max_rows > 0);
@@ -4086,6 +4250,14 @@ fn layout_queue(lines: *Lines, queue: []const wire.QueueEntry, max_rows: u16) !v
         try lines.put(badge, .{ .fg = color, .mods = .{ .bold = true } }, false);
         const first_line = std.mem.cutScalar(u8, entry.text, '\n');
         const shown_text = if (first_line) |cut| cut[0] else entry.text;
+        if (entry.image_count > 0) {
+            var count_buffer: [32]u8 = undefined;
+            const plural = if (entry.image_count == 1) "" else "s";
+            const count = std.mem.print(&count_buffer, "[{d} image{s}] ", .{
+                entry.image_count, plural,
+            }) catch unreachable;
+            try lines.put(count, .{ .fg = lines.palette.muted }, false);
+        }
         try lines.put(shown_text, lines.s_normal(), false);
         try lines.newline();
     }
@@ -6245,7 +6417,14 @@ pub fn draw(
     const hint_rows: u16 = @intFromBool(text_rows > prompt_rows and hint_fits);
     const frame_rows: u16 = if (text_rows >= prompt_rows + hint_rows + 2) 2 else 0;
     const top_rule_rows: u16 = frame_rows / 2;
-    const raw_above_prompt = text_rows - prompt_rows - hint_rows - frame_rows;
+    var attached = Lines.init(arena, width, method, depth, pal);
+    const attach_rows: u16 = if (card == null and !overlay_open) @min(
+        app.attachments.count,
+        ATTACH_ROWS_MAX,
+        text_rows - prompt_rows - hint_rows - frame_rows,
+    ) else 0;
+    if (attach_rows > 0) try layout_attachments(&attached, &app.attachments, attach_rows);
+    const raw_above_prompt = text_rows - prompt_rows - hint_rows - frame_rows - attach_rows;
     // Leave 1 blank breathing row above the composer top rule when room permits.
     const gap_fits = raw_above_prompt >= @max(2, card_rows_min + 1);
     const composer_gap: u16 = @intFromBool(frame_rows == 2 and gap_fits);
@@ -6280,7 +6459,8 @@ pub fn draw(
     }
     const chat_rows = area_above_prompt - popup_rows;
     const frame_top_row = chat_rows + popup_rows + composer_gap;
-    const prompt_row = frame_top_row + top_rule_rows;
+    const attach_row = frame_top_row + top_rule_rows;
+    const prompt_row = attach_row + attach_rows;
     const frame_bottom_row = prompt_row + prompt_rows;
     const hint_row = frame_bottom_row + top_rule_rows;
     app.page_rows = @max(1, chat_rows);
@@ -6290,7 +6470,11 @@ pub fn draw(
         screen.session_serial = app.session_serial;
         screen.exported = null;
     }
+    var image_bytes: Writer.Allocating = .init(arena);
+    try screen.images.sync_session(app.gpa, app.session_serial, front, &image_bytes.writer);
+    try terminal.write(image_bytes.written());
     var overlay_cursor: ?Position = null;
+    var scrolled: u32 = 0;
     if (app.status.usage.shown) {
         app.hit_map.add(.{ .x = 0, .y = 0, .w = width, .h = text_rows }, .usage_overlay_area);
         chat.width = width;
@@ -6385,6 +6569,7 @@ pub fn draw(
             .thinking_shown = app.thinking_shown,
             .subagent_session_hash = sub_key.hash,
             .subagent_session_len = sub_key.len,
+            .image_look = screen.images.look(),
             .loading_session = app.loading_session(),
             .turn_running = source.turn_status == .running,
             .notice_hash = std.hash.Wyhash.hash(0, notice_text),
@@ -6418,6 +6603,7 @@ pub fn draw(
             );
             // Each spooled line scrolled the terminal up by one row.
             front.scroll_up(spooled);
+            scrolled = spooled;
         }
         const tail_start = count -| chat_rows;
         app.page_offset = @intCast(@min(app.page_offset, tail_start));
@@ -6470,6 +6656,7 @@ pub fn draw(
             try layout_editor_rule(&bottom_rule, focused, null, 0, 0, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
+        if (attach_rows > 0) paint_lines(back, &attached, 0, attach_rows, attach_row);
         if (prompt_rows > 0) {
             paint_lines(back, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);
             app.hit_map.add(
@@ -6504,6 +6691,15 @@ pub fn draw(
         if (!app.hit_map.contains_kind(active_hover)) app.hover = null;
     }
     if (clear) front.clear();
+    const image_update = try screen.images.present(
+        app.gpa,
+        arena,
+        app.chat_timeline(),
+        front,
+        back,
+        .{ .clear = clear, .scrolled = scrolled },
+    );
+    try terminal.write(image_update.before);
     var out: Writer.Allocating = .init(arena);
     _ = try diff.diff(front, back, &out.writer, .{
         .depth = depth,
@@ -6512,6 +6708,7 @@ pub fn draw(
         .sync = false,
     });
     try terminal.write(out.written());
+    try terminal.write(image_update.after);
     std.mem.swap(cells.Buffer, front, back);
     const show_cursor = !overlay_open and card == null and prompt_rows > 0;
     if (overlay_cursor) |position| {
