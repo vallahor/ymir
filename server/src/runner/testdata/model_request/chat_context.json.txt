@@ -76,7 +76,7 @@ lines,text}},text,total} (NO top-level .lines)\n  path={\"a\",\"b\"} or r:read(o
 {{path,content,text,total,first,last}},paths,text} (<=400L/file)\n  json=true -> {path,data,json
 ,content,text} | jsonl=true -> {rows,items,content,text}\n- grep{pattern=\"re\"|{\"a\",\"b\"}, p
 ath?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={\"code\"|\"comment\"|\"string\"}
-, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,en
+, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,en
 d_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=false literal; extract=true: 1 
 row/match (match+<k>); multiline auto on (?s)/\\n; body=true: enclosing defs with N#tag (no extr
 act/lookaround/named); skips binary files (binary=true: 1 excerpt/match) and, in a folder,

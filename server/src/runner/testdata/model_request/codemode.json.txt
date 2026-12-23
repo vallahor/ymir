@@ -68,7 +68,7 @@ ies={{first,last,content,lines,text}},text,total} (NO top-level .lines)\n  path=
 n=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}\n- grep{patter
 n=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={\"code\
 "|\"comment\"|\"string\"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,co
-l?,text,match,cap1?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex
+l?,text,match,cap1..cap9?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex
 =false literal; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\\n; body=true: en
 closing defs with N#tag (no extract/lookaround/named); skips binary files (binary=true: 1 excerp
 t/match) and, in a folder, files >8 MiB (huge=true takes them, also in edit).\n- files{path?, gl

@@ -114,7 +114,7 @@ nes)\n  path={\"a\",\"b\"} or r:read(opts?) -> {items={{path,content,text,total,
 hs,text} (<=400L/file)\n  json=true -> {path,data,json,content,text} | jsonl=true -> {rows,items
 ,content,text}\n- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?
 , multiline?, kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?, binary?, huge?} -> #ref
-:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,test_block?,<named>?} (+ .p
+:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,test_block?,<named>?} (+ .p
 aths). (?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); multiline au
 to on (?s)/\\n; body=true: enclosing defs with N#tag (no extract/lookaround/named); skips binary
  files (binary=true: 1 excerpt/match) and, in a folder, files >8 MiB (huge=true takes them, also
