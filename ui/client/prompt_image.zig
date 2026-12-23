@@ -7,7 +7,7 @@ const assert = std.debug.assert;
 pub const COUNT_MAX = 8;
 /// Allow base64 expansion and leave room for the prompt and the JSON envelope.
 pub const PROMPT_BYTES_MAX = 2 * 1024 * 1024;
-/// Maximum file size probed on attach (reference: `src/attach/attach.odin:14`, 8 * 5 MiB).
+/// Maximum file size probed on attach (8 images of 5 MiB).
 pub const READ_BYTES_MAX: u32 = 40 * 1024 * 1024;
 pub const PATH_BYTES_MAX = 4096;
 
@@ -113,7 +113,6 @@ pub fn clipboard_file_path(buf: []u8, url: []const u8) ?[]const u8 {
 }
 
 /// Parse a dropped or pasted local path (`file://` URI or absolute `/` path).
-/// reference: src/attach/attach.odin:142 (`file_path`)
 pub fn parse_file_path(buf: []u8, text: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (std.mem.startsWith(u8, trimmed, "file://")) {
@@ -161,7 +160,6 @@ fn hex_digit(byte: u8) ?u4 {
 }
 
 /// Recognize an existing local path dropped or pasted as text.
-/// reference: src/gui/app_attach.odin:169 (`attach_drop_path`)
 pub fn drop_path(io: std.Io, buf: []u8, text: []const u8) ?[]const u8 {
     const parsed = parse_file_path(buf, text) orelse return null;
     if (std.mem.findAny(u8, parsed, "\n\x00") != null) return null;
@@ -297,7 +295,6 @@ fn webp_size(data: []const u8) ?Size {
 }
 
 /// Format an attachment error using the reference message wording.
-/// reference: src/gui/app_attach.odin:175 (`attach_error`), src/i18n/i18n.odin:1796-1799
 pub fn format_error(buf: []u8, err: Error, name: []const u8) []const u8 {
     const label = if (name.len > 0) name else "image";
     const limit_mib: u32 = PROMPT_BYTES_MAX >> 20;
