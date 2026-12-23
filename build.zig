@@ -2726,6 +2726,7 @@ fn create_syntax_rules_module(b: *std.Build, optimize: std.lang.OptimizeMode) *s
     _ = wf.addCopyFile(b.path("server/src/syntax/ast_rules_test.zig"), "syntax/ast_rules_test.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/ast_query.zig"), "syntax/ast_query.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/grammars.zig"), "syntax/grammars.zig");
+    _ = wf.addCopyFile(b.path("server/src/syntax/cut_text.zig"), "syntax/cut_text.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/ts.zig"), "syntax/ts.zig");
     _ = wf.addCopyDirectory(b.path("server/src/syntax/queries"), "syntax/queries", .{});
     _ = wf.addCopyFile(b.path("server/src/scout/finder.zig"), "scout/finder.zig");

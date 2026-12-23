@@ -18,6 +18,7 @@ const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const lua_prepare = @import("lua_prepare.zig");
 const lua_file_texts = @import("lua_file_texts.zig");
+const cut_text = @import("cut_text.zig");
 const lua_display_wire = @import("lua_display_wire.zig");
 const Store = @import("installer.zig");
 const protocol = @import("../wire/protocol.zig");
@@ -47,10 +48,12 @@ const FENCE_LINES_MAX: u32 = 1 << 16;
 
 pub const Span = struct { start: u32, len: u32, role: Role };
 
-/// What one item may still use: input bytes and spans.
+/// What one item may still use: input bytes, spans and the parses of its hunks.
 pub const Budget = struct {
     bytes: u32 = INPUT_BYTES_MAX,
     spans: u32 = SPANS_MAX,
+    /// The bytes left to find the code around the hunks.
+    completion_bytes: u32 = cut_text.PARSE_BYTES_MAX,
     cut: bool = false,
 };
 
@@ -199,7 +202,7 @@ const SpanCache = struct {
         source_len: u32,
         span_start: u32,
         span_len: u32,
-        lua_mode: lua_prepare.Mode = .standard,
+        mode: Mode = .standard,
     };
 
     entries: [ENTRIES_MAX]Entry = undefined,
@@ -248,6 +251,9 @@ const SpanCache = struct {
         cache.spans.appendSliceAssumeCapacity(found);
     }
 };
+
+/// How a text is read: a file, a codemode script, or a side of a hunk, which is cut out of a file.
+pub const Mode = enum { standard, codemode, cut };
 
 /// The highlighter: one compiled highlight query per grammar. Its queries and programs live in
 /// its arena; `deinit` frees them.
@@ -418,7 +424,7 @@ pub const Highlighter = struct {
         grammar: Grammar,
         source: []const u8,
         budget: *Budget,
-        lua_mode: lua_prepare.Mode,
+        mode: Mode,
     ) Allocator.Error![]const Span {
         const id = (try highlighter.query_of(grammar)) orelse return &.{};
         const compiled = &highlighter.compiled[@backingInt(id)];
@@ -428,20 +434,34 @@ pub const Highlighter = struct {
         const length: u32 = @intCast(read.len);
         const lua = grammar.language == grammars.builtin_grammar(.lua).language;
         const prepared: ?lua_prepare.Prepared = if (lua)
-            try lua_prepare.prepare(arena, read, lua_mode)
+            try lua_prepare.prepare(arena, read, switch (mode) {
+                .codemode => .codemode,
+                .standard, .cut => .standard,
+            })
         else
             null;
         const long: []const lua_prepare.LongToken = if (prepared) |p| p.long_tokens else &.{};
-        const code = if (prepared) |p| p.parse_slice() else read;
+        var code = if (prepared) |p| p.parse_slice() else read;
         var captures: std.ArrayList(Capture) = .empty;
         if (code.len > 0) {
             const parser = ts.ts_parser_new() orelse return &.{};
             defer ts.ts_parser_delete(parser);
             if (!ts.ts_parser_set_language(parser, grammar.language)) return &.{};
             const code_len: u32 = @intCast(code.len);
-            const tree = ts.ts_parser_parse_string(parser, null, code.ptr, code_len) orelse
+            var tree = ts.ts_parser_parse_string(parser, null, code.ptr, code_len) orelse
                 return &.{};
             defer ts.ts_tree_delete(tree);
+            // The bytes of `code` before the text.
+            var before: u32 = 0;
+            if (mode == .cut) if (grammar.cut) |rule| {
+                const left = &budget.completion_bytes;
+                if (try cut_text.complete(arena, parser, rule, code, tree, left)) |completed| {
+                    ts.ts_tree_delete(tree);
+                    tree = completed.tree;
+                    code = completed.source;
+                    before = completed.before;
+                }
+            };
             const cursor = ts.ts_query_cursor_new() orelse return &.{};
             defer ts.ts_query_cursor_delete(cursor);
             ts.ts_query_cursor_exec(cursor, compiled.query.?, ts.ts_tree_root_node(tree));
@@ -456,8 +476,8 @@ pub const Highlighter = struct {
                     if (capture.index >= compiled.roles.len) continue;
                     const role = compiled.roles[capture.index];
                     if (role == .plain) continue;
-                    const raw_start = ts.ts_node_start_byte(capture.node);
-                    const raw_end = @min(ts.ts_node_end_byte(capture.node), code_len);
+                    const raw_start = ts.ts_node_start_byte(capture.node) -| before;
+                    const raw_end = @min(ts.ts_node_end_byte(capture.node) -| before, code_len);
                     if (raw_start >= raw_end) continue;
                     const start = if (prepared) |p| p.source_offset(raw_start) else raw_start;
                     const end = @min(
@@ -500,7 +520,7 @@ pub const Highlighter = struct {
         grammar: Grammar,
         source: []const u8,
         budget: *Budget,
-        lua_mode: lua_prepare.Mode,
+        mode: Mode,
     ) Allocator.Error![]const Span {
         const id = (try highlighter.query_of(grammar)) orelse return &.{};
         const read = prefix_of(source, budget.bytes);
@@ -513,7 +533,7 @@ pub const Highlighter = struct {
             .source_start = 0,
             .span_start = 0,
             .span_len = 0,
-            .lua_mode = lua_mode,
+            .mode = mode,
         };
         const cache = &highlighter.cache;
         {
@@ -522,7 +542,7 @@ pub const Highlighter = struct {
             for (cache.entries[0..cache.count]) |entry| {
                 if (entry.query != key.query or entry.hash != key.hash or
                     entry.span_len > budget.spans or entry.source_len != read.len or
-                    entry.lua_mode != key.lua_mode) continue;
+                    entry.mode != key.mode) continue;
                 const stored = cache.source.items[entry.source_start..][0..entry.source_len];
                 if (!std.mem.eql(u8, read, stored)) continue;
                 const cached = cache.spans.items[entry.span_start..][0..entry.span_len];
@@ -532,9 +552,9 @@ pub const Highlighter = struct {
                 return found;
             }
         }
-        const found = try highlighter.spans_with_mode(arena, grammar, source, budget, lua_mode);
-        // Only cache complete results: a hit must not hide a cut at the span limit.
-        if (budget.cut) return found;
+        const found = try highlighter.spans_with_mode(arena, grammar, source, budget, mode);
+        // Only cache complete results: a hit must not hide a cut at a limit.
+        if (budget.cut or budget.completion_bytes == 0) return found;
         highlighter.mutex.lockUncancelable(highlighter.io);
         defer highlighter.mutex.unlock(highlighter.io);
         try cache.insert(highlighter.arena.child_allocator, key, read, found);
@@ -550,6 +570,7 @@ pub const Highlighter = struct {
         text: []const u8,
         pieces: []const Piece,
         budget: *Budget,
+        mode: Mode,
     ) Allocator.Error![]const Span {
         var joined: std.ArrayList(u8) = .empty;
         var starts: std.ArrayList(u32) = .empty;
@@ -563,7 +584,8 @@ pub const Highlighter = struct {
             try joined.appendSlice(arena, text[piece.start..][0..piece.len]);
             try joined.append(arena, '\n');
         }
-        const found = try highlighter.cached_spans(arena, grammar, joined.items, budget);
+        const source = joined.items;
+        const found = try highlighter.cached_spans_with_mode(arena, grammar, source, budget, mode);
         var out: std.ArrayList(Span) = .empty;
         var at: usize = 0;
         for (found) |span| {
@@ -1155,7 +1177,14 @@ fn output_kind(
         const path = string_of(source orelse args, "path") orelse return .source_unknown;
         const grammar = h.grammar_of_path(path) orelse return .source_unknown;
         const found = if (from_args and !raw_read(args))
-            try h.piece_spans(arena, grammar, output, try read_pieces(arena, output), budget)
+            try h.piece_spans(
+                arena,
+                grammar,
+                output,
+                try read_pieces(arena, output),
+                budget,
+                .standard,
+            )
         else
             try h.cached_spans(arena, grammar, output, budget);
         try add_highlight(arena, out, .output, 0, found);
@@ -1304,9 +1333,9 @@ fn hunk_spans(
     out: *std.ArrayList(Span),
 ) Allocator.Error!void {
     if (sides.new.items.len == 0 and sides.old.items.len == 0) return;
-    const new = try highlighter.piece_spans(arena, grammar, patch, sides.new.items, budget);
+    const new = try highlighter.piece_spans(arena, grammar, patch, sides.new.items, budget, .cut);
     const old: []const Span = if (sides.removes)
-        try highlighter.piece_spans(arena, grammar, patch, sides.old.items, budget)
+        try highlighter.piece_spans(arena, grammar, patch, sides.old.items, budget, .cut)
     else
         &.{};
     var new_at: usize = 0;

@@ -458,6 +458,7 @@ test "highlight pieces: spans map back to each piece and none crosses a piece's 
         patch,
         &pieces,
         &budget,
+        .standard,
     );
     try expect_sorted(found);
     try testing.expectEqual(Role.keyword, role_at(found, patch, "local a = 1"));
@@ -851,6 +852,226 @@ fn script_role(
     try expect_wire_sorted(found[0].spans, code.len);
     if (std.mem.find(u8, code, needle) == null) return error.NoNeedle;
     return wire_role_at(found[0].spans, code, needle);
+}
+
+/// A hunk with the lines `[first, last)` of `complete`, each with `sign`, has on each byte the
+/// role that `complete` has there.
+fn expect_cut_colors(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    path: []const u8,
+    complete: []const u8,
+    range: [2]usize,
+    sign: u8,
+) !void {
+    const grammar = highlighter.grammar_of_path(path) orelse return error.NoGrammar;
+    var budget: highlight.Budget = .{};
+    const whole = try highlighter.spans(arena, grammar, complete, &budget);
+    var patch: std.ArrayList(u8) = .empty;
+    try patch.appendSlice(arena, "@@ -1,9 +1,9 @@\n");
+    // The byte of `complete` for each byte of the patch.
+    var from: std.ArrayList(?usize) = .empty;
+    try from.appendNTimes(arena, null, patch.items.len);
+    var lines = std.mem.splitScalar(u8, complete, '\n');
+    var number: usize = 0;
+    while (lines.next()) |line| : (number += 1) {
+        if (number < range[0] or number >= range[1]) continue;
+        const start = line.ptr - complete.ptr;
+        try patch.print(arena, "{c}{s}\n", .{ sign, line });
+        try from.append(arena, null);
+        for (0..line.len) |index| try from.append(arena, start + index);
+        try from.append(arena, null);
+    }
+    const found = try highlight.tool_highlights(highlighter, arena, .{
+        .tool = "edit",
+        .args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{}),
+        .details = try std.json.Stringify.valueAlloc(arena, .{ .patch = patch.items }, .{}),
+    });
+    // A hunk with no color has no highlight.
+    const spans = if (found.len == 0) &.{} else found[0].spans;
+    try expect_wire_sorted(spans, patch.items.len);
+    for (from.items, 0..) |source, at| {
+        const byte = source orelse continue;
+        const expected: Role = for (whole) |span| {
+            if (span.start <= byte and byte < span.start + span.len) break span.role;
+        } else .plain;
+        const actual = wire_role_of(spans, at);
+        if (actual == expected) continue;
+        std.debug.print("{s} {any}{c}: {t}, not {t}, at: {s}\n", .{
+            path, range, sign, actual, expected, patch.items[at..@min(at + 30, patch.items.len)],
+        });
+        return error.TestExpectedEqual;
+    }
+}
+
+test "highlight patches: a hunk that is cut out of its file has the colors of the file" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const zig =
+        \\const std = @import("std");
+        \\fn cut(text: []const u8, len: u32) []const u8 {
+        \\    // A short text ) stays whole.
+        \\    if (text.len <= len) {
+        \\        return text;
+        \\    }
+        \\    const mark = "}{(";
+        \\    defer done(text, .{ .len = len });
+        \\    return switch (len) {
+        \\        0 => empty(text),
+        \\        else => text[0..len],
+        \\    };
+        \\}
+        \\
+        \\pub const Ring = struct {
+        \\    items: []u32,
+        \\
+        \\    pub fn push(
+        \\        ring: *Ring,
+        \\        value: u32,
+        \\    ) void {
+        \\        ring.set(value);
+        \\        ring.head += 1;
+        \\    }
+        \\};
+        \\const LIMITS: Limits = .{
+        \\    // The most items.
+        \\    .items = max(u32),
+        \\    .names = 4,
+        \\};
+        \\fn pick(ring: *Ring) u32 {
+        \\    if (ring.empty()) {
+        \\        return first(ring);
+        \\    } else {
+        \\        return last(ring);
+        \\    }
+        \\}
+    ;
+    const Case = struct { path: []const u8, complete: []const u8, ranges: []const [2]usize };
+    const cases = [_]Case{
+        .{
+            .path = "a.zig",
+            .complete = zig,
+            .ranges = &.{
+                // Complete code.
+                .{ 0, 25 },  .{ 0, 13 },  .{ 14, 25 },
+                // Cut at its end: in the body, in a block, in the parameters.
+                .{ 0, 2 },   .{ 1, 5 },   .{ 1, 6 },
+                .{ 1, 10 },  .{ 14, 18 }, .{ 14, 19 },
+                .{ 14, 22 },
+                // Cut at its start, with and without a closing bracket after it.
+                .{ 2, 13 },  .{ 4, 8 },
+                .{ 6, 8 },   .{ 9, 13 },  .{ 9, 25 },
+                .{ 18, 25 }, .{ 21, 24 }, .{ 21, 25 },
+                // Cut at its start: the names of fields in a value, and an `else`.
+                .{ 27, 29 }, .{ 27, 30 }, .{ 27, 34 },
+                .{ 32, 34 }, .{ 33, 36 },
+                // Cut at the two ends.
+                .{ 10, 16 },
+                .{ 23, 36 }, .{ 22, 33 }, .{ 4, 10 },
+                .{ 7, 19 },  .{ 18, 22 },
+            },
+        },
+        .{ .path = "a.go", .complete = "package a\nfunc cut(text string) {\n" ++
+            "\tif ok(text) {\n\t\tdefer done(text)\n\t}\n\treturn\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 3, 7 },
+        } },
+        .{ .path = "a.rs", .complete = "impl Ring {\n    fn push(&mut self, value: u32) {\n" ++
+            "        if value > 0 {\n            self.set(value);\n        } else {\n" ++
+            "            self.set(0);\n        }\n" ++
+            "        let head = next(value);\n    }\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 3, 10 }, .{ 7, 9 }, .{ 3, 6 },
+        } },
+        .{ .path = "a.c", .complete = "static int cut(char *text) {\n    if (text) {\n" ++
+            "        return done(text);\n    }\n    return 0;\n}\n", .ranges = &.{
+            .{ 0, 1 }, .{ 0, 3 }, .{ 2, 6 },
+        } },
+        .{ .path = "A.java", .complete = "class Ring {\n    void push(int value) {\n" ++
+            "        if (value > 0) {\n            set(value);\n        }\n" ++
+            "    }\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 1, 6 }, .{ 3, 7 },
+        } },
+        .{ .path = "a.js", .complete = "class Ring {\n  push(value) {\n" ++
+            "    if (value > 0) {\n      this.set(value);\n    }\n" ++
+            "    return;\n  }\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 1, 7 }, .{ 3, 8 },
+        } },
+        .{ .path = "a.cpp", .complete = "class Ring {\n    int push(int value) {\n" ++
+            "        if (value > 0) {\n            return set(value);\n        }\n" ++
+            "        return 0;\n    }\n};\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 2, 8 }, .{ 3, 8 },
+        } },
+        .{ .path = "a.cs", .complete = "class Ring {\n    void Push(int value) {\n" ++
+            "        if (value > 0) {\n            Set(value);\n        }\n        return;\n" ++
+            "    }\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 1, 6 }, .{ 3, 8 },
+        } },
+        .{ .path = "a.odin", .complete = "package a\ncut :: proc(text: string) -> int {\n" ++
+            "\tif ok(text) {\n\t\treturn done(text)\n\t}\n\treturn 0\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 3, 7 },
+        } },
+        .{ .path = "a.ts", .complete = "class Ring {\n  push(value: number): void {\n" ++
+            "    const head: string = next(value);\n    set(head as string);\n" ++
+            "  }\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 },
+        } },
+        .{ .path = "a.css", .complete = "@media print {\n  a.b {\n    color: red;\n" ++
+            "    width: 10px;\n  }\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 3 }, .{ 1, 3 }, .{ 2, 4 }, .{ 3, 6 },
+        } },
+        .{ .path = "a.json", .complete = "{\n  \"a\": {\n    \"b\": [1, true],\n" ++
+            "    \"c\": null\n  }\n}\n", .ranges = &.{
+            .{ 0, 2 }, .{ 0, 3 }, .{ 2, 4 }, .{ 3, 6 },
+        } },
+    };
+    var failed: u32 = 0;
+    for (cases) |case| for (case.ranges) |range| for (" +-") |sign| {
+        expect_cut_colors(&highlighter, arena, case.path, case.complete, range, sign) catch |err| {
+            if (err != error.TestExpectedEqual) return err;
+            failed += 1;
+        };
+    };
+    try testing.expectEqual(0, failed);
+}
+
+test "highlight patches: a function name keeps its color in a hunk that ends in the body" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const patch =
+        \\@@ -4,3 +4,3 @@
+        \\-const TEXT_CUT = std.fmt.comptimePrint("..." ++
+        \\+pub const TEXT_CUT = std.fmt.comptimePrint("..." ++
+        \\     "{d} bytes", .{1});
+        \\@@ -20,4 +20,6 @@
+        \\ fn cut(text: []const u8, len: u32) []const u8 {
+        \\-    if (text.len < len) {
+        \\+    // A short text stays whole.
+        \\+    if (text.len <= len) {
+        \\         return text;
+        \\+    }
+        \\@@ -40,3 +42,3 @@
+        \\-fn old_name(text: []const u8) void {
+        \\+fn new_name(text: []const u8) void {
+        \\     if (text.len == 0) {
+        \\
+    ;
+    const found = try highlight.tool_highlights(&highlighter, arena, .{
+        .tool = "edit",
+        .args = "{\"path\":\"a.zig\"}",
+        .details = try std.json.Stringify.valueAlloc(arena, .{ .patch = patch }, .{}),
+    });
+    try testing.expectEqual(1, found.len);
+    try expect_wire_sorted(found[0].spans, patch.len);
+    for ([_][]const u8{ "cut(", "old_name", "new_name" }) |name| {
+        errdefer std.debug.print("name: {s}\n", .{name});
+        try testing.expectEqual(Role.function, wire_role_at(found[0].spans, patch, name));
+    }
 }
 
 test "highlight script text: the text of an edit or a write has the colors of its file" {
