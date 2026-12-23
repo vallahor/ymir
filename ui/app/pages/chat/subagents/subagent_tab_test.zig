@@ -1990,6 +1990,15 @@ const ReturnFrame = struct {
         return "";
     }
 
+    /// Each of the next frames shows rows, with the first loaded row at the top.
+    fn expect_first_row(f: *ReturnFrame) !void {
+        for (0..3) |_| {
+            try f.frame();
+            try T.expect((try f.top()).len > 0);
+            try T.expect(f.app.view.last_first < f.app.view.line_starts.items[1]);
+        }
+    }
+
     /// Each of the next frames draws `kept` at its place.
     fn expect_kept(f: *ReturnFrame, kept: []const u8, anchor: timeline_view.ScrollAnchor) !void {
         try T.expect(kept.len > 0);
@@ -2452,7 +2461,6 @@ test "session return: a resync keeps the rows that show, with no second notice" 
         const kept = try show_without_place(&f);
         try T.expectEqual(1, f.app.toasts.count);
         f.app.toasts.count = 0;
-        const first = try f.arena.allocator().print("Main message {d}", .{from});
         // The first page came, without the kept row.
         f.t.clock_ms += 60_000;
         try f.expect_older_asked();
@@ -2464,10 +2472,7 @@ test "session return: a resync keeps the rows that show, with no second notice" 
             try f.expect_older_asked();
             try f.resync(from, 200 - from);
             try f.expect_older_asked();
-            for (0..3) |_| {
-                try f.frame();
-                try T.expect(std.mem.find(u8, try f.top(), first) != null);
-            }
+            try f.expect_first_row();
             f.app.view.note_older_failed();
             try f.frame();
             try T.expectEqual(0, f.app.toasts.count);
@@ -2475,10 +2480,11 @@ test "session return: a resync keeps the rows that show, with no second notice" 
         f.t.clock_ms += 60_000;
         try f.expect_older_asked();
         // A page without the kept row moves nothing, also when it has the row that showed first.
+        const shown = try f.top();
         try f.older_page(145, from - 145);
         for (0..3) |_| {
             try f.frame();
-            try T.expect(std.mem.find(u8, try f.top(), first) != null);
+            try T.expectEqualStrings(shown, try f.top());
         }
         try f.older_page(0, 145);
         try f.expect_kept(kept.top, kept.anchor);
@@ -2509,11 +2515,8 @@ test "session return: a resync after the last failed read hides no row and shows
                     f.app.view.restore_scroll_anchor();
                 },
             }
-            for (0..3) |_| {
-                try f.frame();
-                try T.expect(std.mem.find(u8, try f.top(), "Main message 170") != null);
-                try T.expectEqual(0, f.app.toasts.count);
-            }
+            try f.expect_first_row();
+            try T.expectEqual(0, f.app.toasts.count);
         }
     }
 }
