@@ -67,71 +67,71 @@ or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text} (<
 son=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}\n- grep{patt
 ern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={\"cod
 e\"|\"comment\"|\"string\"}, context?, body?, binary?} -> #ref:Collection {path,dir,line,col?,te
-xt,match,cap1?,captures?,end_line?,in_test,<named>?} (+ .paths). (?<k>..)->row.k; regex=false li
-teral; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\\n; body=true: enclosing d
-efs with N#tag (no extract/lookaround/named); skips binary and >4 MiB files; binary=true searche
-s them (1 excerpt/match).\n- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(n
-o dot),lang,lines,bytes,mtime(epoch),kind,depth,in_test} (depth= adds dirs; in_test: *_test.*,/t
-esting|testdata|fixtures|bench/).\n- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"c
-alls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback, s
-kips comments/strings; name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .text 
-+ raw d.body; context=0..10).\n  All kinds have {path,dir,line,in_test} plus:\n  defs: end_line,
-lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|variable|module|
-test|section(Rust mod, impl); kind=\"fn\" = function+method),enclosing(parent type; top=\"\"),pu
-b(bool)\n  calls: callee(as written),receiver(text before the last . or ::; \"\" for a bare call
-),leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee),resolved_path,is_externa
-l(std/builtin/ext),enclosing,text\n  callers: enclosing,callee,text | refs: name,enclosing,kind(
-definition|call|use),text; also imported names, functions passed as values, JSX <Tag> (calls has
- none of these)\n  imports: target(module as written; also `export .. from`),alias,kind,module; 
-resolved_path,resolved_dir,is_external are right for Zig only\n  Syntax only, no types: a join o
-n leaf also counts same-named functions of other modules (recipe).\n  Grammars: Zig C C++ C# Go 
-Rust Python JS TS TSX Java PHP Ruby Lua Odin Bash (no refs: PHP, Bash; no imports: Odin, Bash).\
-n- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, sql?, args?, of
-?, schema?} -> #ref:Collection (full ORM pushdown; NEVER pass target= with from=; args={...} bin
-ds ?; runs/reports/handoffs scope to current session tree--pass of=sid for another; timestamps=e
-poch; full cols: schema=true):\n  runs{id,name,state(running|done|failed|cancelled|died),cause,p
-arent,created,ended,task,model,agent,role,kind,turns,cost,error,branch,answer}\n  reports{run,at
-,status(pass|issues|blocked),summary} | handoffs{run,status,summary,body,issues,not_checked,crea
-ted}\n  backlog{id,kind(task|question),text,state(open|done|blocked),run,rank,session,decision,a
-nswer,created,updated}\n  lessons{id,topic,title,symptom,cause,fix,body,paths,text,verified_comm
-it} | commits{hash,short_hash,author,date,subject,files_count,insertions,deletions}\n  sessions|
-plans|procs (cols: schema=true).\n\nCollection (#ref:Collection -- lazy immutable ORM over files
-/symbols/grep/db/read/lists; NO for/ipairs/pairs/while char/token scanners or list loops, also f
-or effects and literal lists: ({3,4}):map(function(n) return f(n) end), nested -> :flat_map, key
-s -> t:entries():map(fn(e) e.key,e.value); acc[#acc+1]=x inside :reduce OK):\n  ->{rows,count,to
-tal,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; lazy chains use .rows[1
-]/:first(), NEVER xs[1]; ->list results index normally). Bind & branch `local base = files{}|sym
-bols{}|grep{}|db{}`: cached 1x pushdown scan (trust `scan:` complete footers; never re-run).\n  
-Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :where(fn(r))\n    #ref:wher
-e ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not
-_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h\"|\"30m\"|match|not_matc
-h (prefix/suffix/contains/icontains accept str or any-of list; within=epoch).\n    IN/NOT IN sub
-query: leaf={one_of=defs:pluck(\"name\")} | name={not_in=live:pluck(\"leaf\")} (server-side semi
-/anti join pushdown).\n  Shape: :select{\"a\", alias=\"col\", calc=fn(r,i)} | :rename{old=\"new\
-"} | :extend{col=val|fn(r,i)} | :pluck(\"col\")->list\n  Agg: :agg(group?=\"c\"|{\"c1\",\"c2\"}|
-fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"m
-in(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-col\") 
-(nil group->1 row; count_if: f,!f,==/!=/</<=/>/>=,'s',:starts_with/:ends_with/:contains,and/or; 
-collect*(f,N?) skips nil/\"\" & renders inline [a;b;c]).\n  Order: :having(pred) | :order_by(\"-
-col\"|\"col\"|{\"a\",\"-b\"}) (\"-\"=desc) | :offset(k) | :limit(n) | :distinct(k?) | :top_per(g
-roup, \"-col\", n) | :window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}
-\n  Join: :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) | :left_join(rhs, same) (on: \"
-col\"|{\"a\",\"b\"}|{l=\"r\"}; drop_rk defaults true when l~=r; unmatched=nil) | :union_all(rhs)
- | :union(rhs)\n  Files/Regex: files{...}:parse_files({json=true}|{jsonl=true}|fn(content,f)->ro
-w|rows|nil) (batched, skips binary, no 400L cap, adds path/dir) | files{...}:sections(pat?)->{pa
-th,dir,index,line,end_line,header,body,lines,bytes} (default: markdown headings) | xs:extract(co
-l, pat, {keep?}?) (merges named (?<k>...) captures; drops non-matches unless keep=true)\n  Helpe
-rs: :map(k|fn)->list | :flat_map(k|fn?)->list | :group_by(k)->map | :index_by(k,val?)->map | :co
-ntains(v)->bool | :slice(first,last?)->str (lines, NOT list; :sub for chars) | :split(sep?)->lis
-t | :join(sep?)->str | :entries()\n  Sinks: :count(pred?)|:sum(k?)->num | :first(pred?)|:last(pr
-ed?)|:min_by(k)|:max_by(k)->row? | :any(pred?)|:every(pred)|:none(pred?)->bool | :reduce(init, f
-n(acc,x,i))->acc\n  Pipes (0-hit no-op): :next() | :all(max_pages?=32) | :read(opts?) | :edit(op
-ts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check() (More: help{load=\"data\"}).\n\n
-Recipes (1 call each):\n- Most used functions of module kit, by files that import it (Zig, Go; f
-or named imports, as in Python, JS or TS, count the import lists as below: an importer can have 
-its own function of that name): local api = symbols{path=\"src/kit\"}:where{kind=\"fn\", in_test
-=false}; local users = symbols{kind=\"imports\", path=\"src\"}:where{in_test=false, target={cont
-ains=\"kit\"}}; return { top = symbols{kind=\"calls\", path=\"src\"}:where{in_test=false, is_ext
+xt,match,cap1?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=fals
+e literal; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\\n; body=true: enclosi
+ng defs with N#tag (no extract/lookaround/named); skips binary and >4 MiB files; binary=true sea
+rches them (1 excerpt/match).\n- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,e
+xt(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; test files: glob=\"*_tes
+t.go\" only, \"!*_test.go\" without).\n- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"
+|\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallbac
+k, skips comments/strings; name=\"fn\"|{\"fn\",\"Type\"}; match=\"a|b\"; body=true adds N#tag .t
+ext + raw d.body; context=0..10).\n  All kinds have {path,dir,line,test_block(Zig, Rust tests; e
+lse glob)} plus:\n  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|e
+num|union|constant|variable|module|test|section(Rust mod, impl); kind=\"fn\" = function+method),
+enclosing(parent type; top=\"\")\n  calls: callee(as written),receiver(text before the last . or
+ ::; \"\" for a bare call),leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee)
+,resolved_path,is_external(std/builtin/ext),enclosing,text\n  callers: enclosing,callee,text | r
+efs: name,enclosing,kind(definition|call|use),text; also imported names, functions passed as val
+ues, JSX <Tag> (calls has none of these)\n  imports: target(module as written; also `export .. f
+rom`),alias,kind,module; resolved_path,resolved_dir,is_external are right for Zig only\n  Syntax
+ only, no types: a join on leaf also counts same-named functions of other modules (recipe).\n  G
+rammars: Zig C C++ C# Go Rust Python JS TS TSX Java PHP Ruby Lua Odin Bash (no refs: PHP, Bash; 
+no imports: Odin, Bash).\n- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\
+", from?, sql?, args?, of?, schema?} -> #ref:Collection (full ORM pushdown; NEVER pass target= w
+ith from=; args={...} binds ?; runs/reports/handoffs scope to current session tree--pass of=sid 
+for another; timestamps=epoch; full cols: schema=true):\n  runs{id,name,state(running|done|faile
+d|cancelled|died),cause,parent,created,ended,task,model,agent,role,kind,turns,cost,error,branch,
+answer}\n  reports{run,at,status(pass|issues|blocked),summary} | handoffs{run,status,summary,bod
+y,issues,not_checked,created}\n  backlog{id,kind(task|question),text,state(open|done|blocked),ru
+n,rank,session,decision,answer,created,updated}\n  lessons{id,topic,title,symptom,cause,fix,body
+,paths,text,verified_commit} | commits{hash,short_hash,author,date,subject,files_count,insertion
+s,deletions}\n  sessions|plans|procs (cols: schema=true).\n\nCollection (#ref:Collection -- lazy
+ immutable ORM over files/symbols/grep/db/read/lists; NO for/ipairs/pairs/while char/token scann
+ers or list loops, also for effects and literal lists: ({3,4}):map(function(n) return f(n) end),
+ nested -> :flat_map, keys -> t:entries():map(fn(e) e.key,e.value); acc[#acc+1]=x inside :reduce
+ OK):\n  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries
+; lazy chains use .rows[1]/:first(), NEVER xs[1]; ->list results index normally). Bind & branch 
+`local base = files{}|symbols{}|grep{}|db{}`: cached 1x pushdown scan (trust `scan:` complete fo
+oters; never re-run).\n  Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :wh
+ere(fn(r))\n    #ref:where ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|pre
+fix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|\"24h
+\"|\"30m\"|match|not_match (prefix/suffix/contains/icontains accept str or any-of list; within=e
+poch).\n    IN/NOT IN subquery: leaf={one_of=defs:pluck(\"name\")} | name={not_in=live:pluck(\"l
+eaf\")} (server-side semi/anti join pushdown).\n  Shape: :select{\"a\", alias=\"col\", calc=fn(r
+,i)} | :rename{old=\"new\"} | :extend{col=val|fn(r,i)} | :pluck(\"col\")->list\n  Agg: :agg(grou
+p?=\"c\"|{\"c1\",\"c2\"}|fn|{alias=fn}, {col=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|
+\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,
+N?)\"}, order?=\"-col\") (nil group->1 row; count_if: f,!f,==/!=/</<=/>/>=,'s',:starts_with/:end
+s_with/:contains,and/or; collect*(f,N?) skips nil/\"\" & renders inline [a;b;c]).\n  Order: :hav
+ing(pred) | :order_by(\"-col\"|\"col\"|{\"a\",\"-b\"}) (\"-\"=desc) | :offset(k) | :limit(n) | :
+distinct(k?) | :top_per(group, \"-col\", n) | :window{partition?, order?, limit?, row_number?, r
+ank?, pct?, running_sum?}\n  Join: :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) | :lef
+t_join(rhs, same) (on: \"col\"|{\"a\",\"b\"}|{l=\"r\"}; drop_rk defaults true when l~=r; unmatch
+ed=nil) | :union_all(rhs) | :union(rhs)\n  Files/Regex: files{...}:parse_files({json=true}|{json
+l=true}|fn(content,f)->row|rows|nil) (batched, skips binary, no 400L cap, adds path/dir) | files
+{...}:sections(pat?)->{path,dir,index,line,end_line,header,body,lines,bytes} (default: markdown 
+headings) | xs:extract(col, pat, {keep?}?) (merges named (?<k>...) captures; drops non-matches u
+nless keep=true)\n  Helpers: :map(k|fn)->list | :flat_map(k|fn?)->list | :group_by(k)->map | :in
+dex_by(k,val?)->map | :contains(v)->bool | :slice(first,last?)->str (lines, NOT list; :sub for c
+hars) | :split(sep?)->list | :join(sep?)->str | :entries()\n  Sinks: :count(pred?)|:sum(k?)->num
+ | :first(pred?)|:last(pred?)|:min_by(k)|:max_by(k)->row? | :any(pred?)|:every(pred)|:none(pred?
+)->bool | :reduce(init, fn(acc,x,i))->acc\n  Pipes (0-hit no-op): :next() | :all(max_pages?=32) 
+| :read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check() (More: 
+help{load=\"data\"}).\n\nRecipes (1 call each):\n- Most used functions of module kit, by files t
+hat import it (Zig, Go; for named imports, as in Python, JS or TS, count the import lists as bel
+ow: an importer can have its own function of that name): local api = symbols{path=\"src/kit\"}:w
+here{kind=\"fn\"}; local users = symbols{kind=\"imports\", path=\"src\"}:where{target={contains=
+\"kit\"}}; return { top = symbols{kind=\"calls\", path=\"src\", glob=\"!*_test.*\"}:where{is_ext
 ernal=false, leaf={one_of=api:pluck(\"name\")}, path={one_of=users:pluck(\"path\")}}:agg({\"rece
 iver\",\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):limit(15) }\n- 
 Never used, in the whole repository; a use is a name in an import list, not an equal word: local

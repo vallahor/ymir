@@ -291,6 +291,35 @@ pub fn exclude(
     return ignore.enter(arena, io, path, base, .none);
 }
 
+/// Folders that hold copies of other projects. A walk enters one only when it starts there.
+const DependencyFolder = enum {
+    vendor,
+    vendored,
+    node_modules,
+    third_party,
+    @"third-party",
+    __pycache__,
+};
+
+pub const LeftOut = enum { hidden, ignored, dependency };
+
+/// Why a walk leaves out the entry at `path`; null: the walk keeps it. The one rule of files{},
+/// grep{}, symbols{}, edit{} and read{}: the ignore files decide first, and a `!` rule shows a
+/// hidden name. `folder`: the entry is a folder.
+pub fn leaves_out(ignore: *const Ignore, levels: Levels, path: []const u8, folder: bool) ?LeftOut {
+    const name = std.fs.path.basenamePosix(path);
+    if (std.mem.eql(u8, name, ".git")) return .hidden;
+    const decided = ignore.decision(levels, path, folder);
+    if (decided == true) return .ignored;
+    if (folder and is_dependency(name)) return .dependency;
+    if (decided == null and std.mem.startsWith(u8, name, ".")) return .hidden;
+    return null;
+}
+
+pub fn is_dependency(name: []const u8) bool {
+    return std.meta.stringToEnum(DependencyFolder, name) != null;
+}
+
 /// `folder` holds a `.git` of any kind: a folder, or the file of a worktree or a submodule.
 pub fn has_git(arena: Allocator, io: Io, folder: []const u8) Allocator.Error!bool {
     const path = try std.fs.path.join(arena, &.{ folder, ".git" });

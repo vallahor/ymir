@@ -77,10 +77,10 @@ Return `symbols{...}` results **directly** (NOT `.rows`) so `body=true`, `caller
 render `N#tag` lines authorized for immediate `edit{}` without a follow-up `read{}`:
 - `name="fn"|{"fn","Type"}` (exact match; `names` also accepted as alias), `match="a|b"` (case-insensitive substring/OR on symbol names), `context=N` (`0..10` surrounding `N#tag` lines for multi-line calls or insertion context)
 - `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text, body?` (omit `name`/`match` for file outline; `body=true` emits `N#tag` bodies)
-- `callers`: call sites (`path, line, enclosing, callee, in_test, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
+- `callers`: call sites (`path, line, enclosing, callee, test_block, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
 - `refs`: all code identifiers — `kind="definition"|"call"|"use"` (`path, line, name, enclosing, kind, text`, emits `N#tag` lines; for unused/dead symbols anti-join `defs` against `refs:where{kind={ne="definition"}}` so callbacks and function values count as used)
 - `imports`: `path, line, target, alias, kind, resolved_path, module`
-- `calls`: `path, line, callee, receiver, leaf, resolved_callee, in_test, enclosing, text` (direct call sites; `resolved_callee` expands per-file imports and chained local aliases like `const a = m.sub; a.fn() -> m.sub.fn`; `in_test` covers inline test blocks and test/spec/fixture/bench paths)
+- `calls`: `path, line, callee, receiver, leaf, resolved_callee, test_block, enclosing, text` (direct call sites; `resolved_callee` expands per-file imports and chained local aliases like `const a = m.sub; a.fn() -> m.sub.fn`; `test_block` is true in a Zig `test` block and in a Rust `#[test]` or `#[cfg(test)]` item; in other languages select tests with `glob="*_test.go"` or `glob="!*_test.go"`)
 
 Signature refactor or fuzzy lookup in 1 call (ready for immediate `edit{}`):
 
@@ -624,8 +624,8 @@ Every queryable source (`files{}`, `symbols{}`, `grep{}`, `db{}`, `read{}`, list
 immutable `Collection` that maps SQL/Drizzle/Kysely clauses directly to fluent `:` methods with
 server-side pushdown and shared-scan caching:
 
-- **Uniform columns:** `in_test` and `dir` exist on `files`, `defs`, `calls`, `callers`, `refs`,
-  `imports`, and `grep`; `defs.pub`, `calls.is_external`, `calls.resolved_path`, `imports.is_external`,
+- **Uniform columns:** `dir` exists on `files`, `defs`, `calls`, `callers`, `refs`, `imports`,
+  and `grep`, and `test_block` on each of them but `files`; `calls.is_external`, `calls.resolved_path`, `imports.is_external`,
   `imports.resolved_dir` eliminate hardcoded prefix blacklists.
 - **Subquery predicates (`IN` / `NOT IN`):** `:where{leaf = {one_of = defs:pluck("name")}}` and
   `:where{name = {not_in = live:pluck("leaf")}}` compile automatically to server-side

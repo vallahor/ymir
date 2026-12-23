@@ -246,6 +246,8 @@ pub const QueryResult = struct {
     scan_truncated: bool = false,
     failed: bool = false,
     error_text: []const u8 = "",
+    /// What `test_block` does not say about the files in scope; "" when it says all.
+    test_note: []const u8 = "",
     /// A fault that the caller fixes in the model's own query for the Next step.
     fault: ?query_next.Fault = null,
 };
@@ -398,6 +400,7 @@ pub fn execute(
         req.path,
         req.files,
         req.table,
+        "",
         bounds,
     );
     if (discovered.error_text.len > 0) {
@@ -550,6 +553,8 @@ pub fn discover_files(
     explicit_files: []const []const u8,
     /// A table reads only its own file type in a directory walk; null reads every file.
     table: ?FileTable,
+    /// The glob of a folder walk, over whole paths; "" keeps every file.
+    glob: []const u8,
     bounds: Bounds,
 ) Allocator.Error!DiscoveryResult {
     const allow_hidden_env = table == .env;
@@ -607,8 +612,8 @@ pub fn discover_files(
     // Mode 2: path_spec (single file, directory, or glob)
     const spec = if (path_spec.len == 0) "." else path_spec;
     const is_glob = has_glob_meta(spec);
-    if (is_glob) {
-        if (repo_query.glob_brace_error(spec)) |why| return .{ .error_text = why };
+    if (repo_query.glob_brace_error(if (is_glob) spec else glob)) |why| {
+        return .{ .error_text = why };
     }
 
     // Validate path text before any filesystem access. For globs, check the static prefix AND
@@ -669,8 +674,11 @@ pub fn discover_files(
 
     // Directory / glob walk under root_dir using confine.open_dir + Ignore
     const walk_root_rel = if (is_glob) glob_static_prefix(spec) else trim_leading_dot_slash(spec);
-    const walk_rel = if (std.mem.eql(u8, walk_root_rel, ".")) "" else walk_root_rel;
-    const glob_pattern: []const u8 = if (is_glob) trim_leading_dot_slash(spec) else "";
+    const walk_rel = if (std.mem.eql(u8, walk_root_rel, "."))
+        ""
+    else
+        std.mem.trimEnd(u8, walk_root_rel, "/");
+    const glob_pattern: []const u8 = if (is_glob) trim_leading_dot_slash(spec) else glob;
 
     var ignore: Ignore = .{};
     var dirs_visited: usize = 0;
@@ -693,11 +701,10 @@ pub fn discover_files(
         };
     defer start_dir.close(io);
 
-    // Load root .gitignore if walking from a subdirectory
-    var root_levels: Ignore.Levels = .initFill(.none);
-    if (!allow_hidden_env) {
-        root_levels = try load_dir_ignore(io, arena, &ignore, root_dir, "", root_levels);
-    }
+    const above: Ignore.Folder = if (allow_hidden_env)
+        .{}
+    else
+        try above_ignores(io, arena, &ignore, root_dir, walk_rel);
 
     try walk_directory(
         io,
@@ -710,7 +717,7 @@ pub fn discover_files(
         if (is_glob) null else table,
         allow_hidden_env,
         &ignore,
-        root_levels,
+        above,
         bounds,
         0,
         &dirs_visited,
@@ -784,16 +791,56 @@ fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]cons
     return arena.dupe(u8, clean);
 }
 
-fn load_dir_ignore(
+/// The rules of the root and of each folder between it and `scope`, without `scope` itself.
+fn above_ignores(
+    io: Io,
+    arena: Allocator,
+    ignore: *Ignore,
+    root_dir: Io.Dir,
+    scope: []const u8,
+) Allocator.Error!Ignore.Folder {
+    var here: Ignore.Folder = .{};
+    if (try real_path(io, arena, root_dir)) |root| {
+        here.git = try Ignore.in_repository(arena, io, root);
+    }
+    here = try enter_ignores(io, arena, ignore, root_dir, "", here);
+    var from: usize = 0;
+    while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| : (from = slash + 1) {
+        const folder = scope[0..slash];
+        var dir = root_dir.openDir(io, folder, .{}) catch return here;
+        defer dir.close(io);
+        here = try enter_ignores(io, arena, ignore, dir, folder, here);
+    }
+    return here;
+}
+
+fn real_path(io: Io, arena: Allocator, dir: Io.Dir) Allocator.Error!?[]const u8 {
+    return dir.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+/// The rules inside `dir` (`rel_base` from the root): its own ignore files over `outer`. Git
+/// rules apply only inside a repository.
+pub fn enter_ignores(
     io: Io,
     arena: Allocator,
     ignore: *Ignore,
     dir: Io.Dir,
     rel_base: []const u8,
-    parent: Ignore.Levels,
-) Allocator.Error!Ignore.Levels {
-    var levels = parent;
+    outer: Ignore.Folder,
+) Allocator.Error!Ignore.Folder {
+    var here = outer;
+    if (dir.statFile(io, ".git", .{})) |_| {
+        here.git = true;
+        here.levels.set(.git, .none);
+        if (try real_path(io, arena, dir)) |folder| {
+            here.levels.set(.git, try ignore.exclude(arena, io, folder, rel_base));
+        }
+    } else |_| {}
     for ([_]Ignore.Kind{ .rg, .dot, .git }) |kind| {
+        if (kind == .git and !here.git) continue;
         const name = Ignore.FILE_NAMES.get(kind);
         if (ignore.reserve()) {
             const file = confine.open_regular(io, dir, name) catch {
@@ -813,7 +860,7 @@ fn load_dir_ignore(
                 arena,
                 text,
                 rel_base,
-                levels.get(kind),
+                here.levels.get(kind),
                 null,
             ) catch |err| {
                 ignore.release();
@@ -822,10 +869,10 @@ fn load_dir_ignore(
                     else => continue,
                 }
             };
-            if (lvl) |l| levels.set(kind, l);
+            if (lvl) |l| here.levels.set(kind, l);
         }
     }
-    return levels;
+    return here;
 }
 
 fn walk_directory(
@@ -838,7 +885,7 @@ fn walk_directory(
     file_table: ?FileTable,
     allow_hidden_env: bool,
     ignore: *Ignore,
-    parent_levels: Ignore.Levels,
+    outer: Ignore.Folder,
     bounds: Bounds,
     depth: usize,
     dirs_visited: *usize,
@@ -858,10 +905,10 @@ fn walk_directory(
     }
     dirs_visited.* += 1;
 
-    const levels = if (!allow_hidden_env and rel_dir.len > 0)
-        try load_dir_ignore(io, arena, ignore, dir, rel_dir, parent_levels)
+    const here = if (!allow_hidden_env and rel_dir.len > 0)
+        try enter_ignores(io, arena, ignore, dir, rel_dir, outer)
     else
-        parent_levels;
+        outer;
 
     var it = dir.iterate();
     while (true) {
@@ -886,12 +933,9 @@ fn walk_directory(
         if (std.mem.eql(u8, name, ".git")) continue;
         if (entry.kind == .sym_link) continue;
 
-        // Hidden entry policy: skip hidden directories and files unless env table allows .env*
-        if (name[0] == '.') {
-            const is_env_file = allow_hidden_env and entry.kind == .file and
-                std.mem.startsWith(u8, name, ".env");
-            if (!is_env_file) continue;
-        }
+        // The env table reads `.env*`, which the common rule hides.
+        const is_env_file = allow_hidden_env and entry.kind == .file and
+            std.mem.startsWith(u8, name, ".env");
 
         const rel_path = if (rel_dir.len == 0)
             try arena.dupe(u8, name)
@@ -899,16 +943,13 @@ fn walk_directory(
             try std.fmt.allocPrint(arena, "{s}/{s}", .{ rel_dir, name });
 
         const is_dir = entry.kind == .directory;
-        if (!allow_hidden_env and ignore.ignored_by(levels, rel_path, is_dir)) continue;
+        if (!is_env_file and ignore.leaves_out(here.levels, rel_path, is_dir) != null) continue;
 
         if (is_dir) {
-            // Skip common build/vendor folders
-            if (std.mem.eql(u8, name, "node_modules") or
-                std.mem.eql(u8, name, "zig-out") or
-                std.mem.eql(u8, name, ".zig-cache"))
-            {
-                continue;
-            }
+            // A folder beside the way to every file of the glob holds none of them.
+            const way = std.mem.trimStart(u8, glob_static_prefix(glob_pattern), "/");
+            const shared = common_folder(way, rel_path).len;
+            if (shared < @min(way.len, rel_path.len)) continue;
             const sub = dir.openDir(
                 io,
                 name,
@@ -925,7 +966,7 @@ fn walk_directory(
                 file_table,
                 allow_hidden_env,
                 ignore,
-                levels,
+                here,
                 bounds,
                 depth + 1,
                 dirs_visited,
@@ -2393,6 +2434,8 @@ pub const DetailsRows = struct {
     rows: []Row,
     columns: []const []const u8,
     more: bool,
+    /// The `test_block` note of the details; "" when they have none.
+    test_note: []const u8 = "",
 };
 
 /// The rows of a query result's details JSON (`{"rows":[{...}], "more":bool}`).
@@ -2423,6 +2466,10 @@ pub fn rows_from_details(arena: Allocator, details_json: []const u8) Allocator.E
         .rows = rows.items,
         .columns = try row_columns(arena, &.{}, rows.items),
         .more = more,
+        .test_note = if (parsed.object.get("test_note")) |note|
+            (if (note == .string) note.string else "")
+        else
+            "",
     };
 }
 
