@@ -1106,7 +1106,6 @@ test "app: a real host: running codemode shows its layout before item.completed"
                         const r = app.timeline.row(idx);
                         if (r.kind == .tool_call) {
                             try testing.expectEqual(.running, r.state);
-                            try testing.expect(r.lua_display.len > 0);
                             app.view.set_open(idx, true);
                             app.view.groups_open.set(idx);
                             _ = try t.settle(ctx, &app);

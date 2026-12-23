@@ -162,10 +162,6 @@ pub const Tool = struct {
     verb_text: Span = .{},
     /// Subagent run id referenced by this tool call (e.g. `msg`, `subagent`, `wait`).
     run: Span = .{},
-    /// Executed Lua form of a native codemode call; empty when absent.
-    executed: Span = .{},
-    /// Live Lua display JSON from `item.updated` (`x-ymir/lua_display`); empty when absent.
-    lua_display: Span = .{},
     /// Live transient tool progress line from `item.updated` (`status_text`); empty when absent.
     status_text: Span = .{},
     /// Whether this tool call carries a message row (`x-ymir/message`).
@@ -304,10 +300,6 @@ pub const RowView = struct {
     tool_verb: []const u8 = "",
     /// Subagent run id referenced by a tool row (`Tool.run`); empty for other rows.
     tool_run: []const u8 = "",
-    /// Executed Lua form of a native codemode call (`Tool.executed`); empty for other rows.
-    executed: []const u8 = "",
-    /// Live Lua display JSON (`Tool.lua_display`); empty for other rows.
-    lua_display: []const u8 = "",
     /// Live transient tool progress line (`Tool.status_text`); empty for other rows.
     status_text: []const u8 = "",
     detail: Detail,
@@ -568,11 +560,6 @@ pub const Timeline = struct {
             else
                 "",
             .tool_run = if (data.detail == .tool) timeline.text(data.detail.tool.run) else "",
-            .executed = if (data.detail == .tool) timeline.text(data.detail.tool.executed) else "",
-            .lua_display = if (data.detail == .tool)
-                timeline.text(data.detail.tool.lua_display)
-            else
-                "",
             .status_text = if (data.detail == .tool)
                 timeline.text(data.detail.tool.status_text)
             else
@@ -899,15 +886,6 @@ pub const Timeline = struct {
                 try timeline.set(&tool.subject, subject);
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
                 try timeline.set(&tool.verb_text, fields.tool_verb);
-                try timeline.set(&tool.executed, fields.executed orelse "");
-                // Started and completed items carry the display; an item without one keeps any
-                // update's.
-                if (fields.@"x-ymir/lua_display") |display| {
-                    if (display != .null) {
-                        const json = try std.json.Stringify.valueAlloc(scratch, display, .{});
-                        try timeline.set(&tool.lua_display, json);
-                    }
-                }
                 if (data.state != .running) try timeline.set(&tool.status_text, "");
                 tool.is_message = fields.@"x-ymir/message";
                 const failed = data.state == .failed;
@@ -1029,8 +1007,6 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.patch);
             timeline.drop(detail_old.tool.verb_text);
             timeline.drop(detail_old.tool.run);
-            timeline.drop(detail_old.tool.executed);
-            timeline.drop(detail_old.tool.lua_display);
             timeline.drop(detail_old.tool.status_text);
         }
         const is_compacting = data.kind == .compaction and data.state == .running;
@@ -1127,34 +1103,16 @@ pub const Timeline = struct {
         return .applied;
     }
 
-    /// `item.updated`: updates live `x-ymir/lua_display` and `status_text` on tool rows and
-    /// replaces code spans for the fields named in `x-ymir/highlight`.
+    /// `item.updated`: updates the live `status_text` of tool rows and replaces code spans for the
+    /// fields named in `x-ymir/highlight`.
     fn update_item(
         timeline: *Timeline,
         scratch: Allocator,
         update: wire.ItemUpdatedData,
     ) Error!Change {
-        const has_lua_display = if (update.@"x-ymir/lua_display") |v| v != .null else false;
-        const has_status_text = update.status_text != null;
-        if (update.@"x-ymir/highlight" == .null and !has_lua_display and !has_status_text) {
-            return .ignored;
-        }
+        if (update.@"x-ymir/highlight" == .null and update.status_text == null) return .ignored;
         const index = timeline.find(update.item) orelse return .ignored;
         var changed = false;
-        if (has_lua_display) {
-            const detail = &timeline.rows.items(.detail)[index];
-            if (detail.* == .tool) {
-                const json = try std.json.Stringify.valueAlloc(
-                    scratch,
-                    update.@"x-ymir/lua_display".?,
-                    .{},
-                );
-                if (!std.mem.eql(u8, timeline.text(detail.tool.lua_display), json)) {
-                    try timeline.set(&detail.tool.lua_display, json);
-                    changed = true;
-                }
-            }
-        }
         if (update.status_text) |status| {
             const detail = &timeline.rows.items(.detail)[index];
             if (detail.* == .tool) {
@@ -1302,8 +1260,6 @@ pub const Timeline = struct {
                 move(old, &fresh, &tool.patch);
                 move(old, &fresh, &tool.verb_text);
                 move(old, &fresh, &tool.run);
-                move(old, &fresh, &tool.executed);
-                move(old, &fresh, &tool.lua_display);
                 move(old, &fresh, &tool.status_text);
             },
             .request => |*request_row| {
@@ -2386,8 +2342,8 @@ test "timeline: item.updated replaces the spans of the texts it names; a delta d
     try testing.expectEqual(2, timeline.dead_spans);
 }
 
-// no reference test: Zig timeline storage of request timeout, mention bytes and lua_display
-test "timeline: stores request timeout, user mention bytes, image count and lua_display cleanly" {
+// no reference test: Zig timeline storage of request timeout and mention bytes
+test "timeline: stores request timeout, user mention bytes and image count cleanly" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2416,22 +2372,11 @@ test "timeline: stores request timeout, user mention bytes, image count and lua_
         \\"x-ymir/message":true}}}
     );
     try testing.expect(timeline.row(2).detail.tool.is_message);
-    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"session":"s","type":"item.updated","data":{"item":"t_1",
-        \\"x-ymir/lua_display":{"lines":["step 1"]}}}
-    ));
-    try testing.expectEqualStrings("{\"lines\":[\"step 1\"]}", timeline.row(2).lua_display);
+    // The client makes the layout of a script itself: the server's display changes no row.
     try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
         \\{"session":"s","type":"item.updated","data":{"item":"t_1",
         \\"x-ymir/lua_display":{"lines":["step 1"]}}}
     ));
-    // The completed item's display replaces the update's.
-    _ = try apply_text(&timeline, arena,
-        \\{"session":"s","seq":4,"type":"item.completed","data":{"id":"t_1",
-        \\"kind":"tool_call","status":"completed","data":{"tool":"codemode",
-        \\"x-ymir/lua_display":{"lines":["done"]}}}}
-    );
-    try testing.expectEqualStrings("{\"lines\":[\"done\"]}", timeline.row(2).lua_display);
 }
 
 test "timeline: a failed script keeps the line of its error and whether it was stopped" {
