@@ -6285,6 +6285,7 @@ test "link: the rows behind a refused prompt wait for the user when its session 
         try testing.expect(q.due);
         try testing.expectEqualStrings("two", q.text(0));
         try testing.expectEqual(null, q.next_send(false));
+        try testing.expectEqual(.draft, q.paused);
 
         // The next send of the user goes first, and the row goes after its turn.
         const again = s.client.next_id;
@@ -6295,6 +6296,69 @@ test "link: the rows behind a refused prompt wait for the user when its session 
         q.due = true;
         try testing.expectEqual(0, q.next_send(false));
     }
+}
+
+test "link: a dropped link names the session of a prompt that is not on the screen" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    try submit_text(&s, arena, "one", .queue);
+    try s.app.set_current("s_b");
+    // A first prompt can fail before its session has a title.
+    try s.app.set_sessions(&.{
+        .{ .id = "s_a", .title = "", .status = .idle },
+        .{ .id = "s_b", .title = "Session B", .status = .idle },
+    });
+    queue_link.freeze_turn_starts(&s.app);
+    try testing.expectEqual(1, s.app.toasts.history_count);
+    try testing.expectEqualStrings(
+        "The server did not confirm a prompt in \"New session\". " ++
+            "Open that session and check before you send it again.",
+        s.app.toasts.history[0].text(),
+    );
+    const slot = s.app.queues.slot_for("s_a") orelse return error.MissingQueue;
+    try testing.expectEqualStrings("one", slot.queue.hold.bytes.items);
+}
+
+test "link: a saved steer keeps its mode, and a button prompt does not release the rows" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    try queue_link.enqueue_text(&s.app, "s_a", "two", .queue);
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    q.pause(.draft);
+    const first = s.client.next_id;
+    try queue_link.submit_direct(&s.app, &s.client, arena, "review", .queue);
+    try testing.expectEqual(first + 1, s.client.next_id);
+    try testing.expectEqual(.draft, q.paused);
+
+    // The user saves a steer while that prompt is in flight: the row goes after it, as a steer.
+    const started = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        arena,
+        "{\"session\":\"s_a\",\"type\":\"turn.started\",\"seq\":1," ++
+            "\"data\":{\"id\":\"t_1\",\"status\":\"running\"}}",
+        .{},
+    );
+    try testing.expectEqual(.applied, try link.apply(&s.app, arena, .{ .event = started }));
+    s.app.composer.begin_edit(testing.allocator, .{ .steer = q.keys[0] }, "two");
+    try queue_link.save(&s.app, &s.client, arena);
+    try testing.expectEqual(first + 1, s.client.next_id);
+    try testing.expectEqual(.steer, q.modes[0]);
 }
 
 test "link: a steer that waits for a prompt goes into the turn, before the queued rows" {
@@ -6340,11 +6404,11 @@ test "link: a steer that waits for a prompt goes into the turn, before the queue
     try testing.expectEqualStrings("four", q.text(1));
     try testing.expectEqual(.steer, q.modes[1]);
     // A steer that cannot leave waits too: no new try at each frame.
-    q.paused = false;
+    q.paused = .none;
     s.client.served.remove(.@"turn/start");
     try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
     try testing.expectEqual(first + 3, s.client.next_id);
-    try testing.expect(q.paused);
+    try testing.expectEqual(.row, q.paused);
     try expect_prompts(&s, &.{ "one", "three", "four" }, &.{ .queue, .steer, .steer });
 }
 

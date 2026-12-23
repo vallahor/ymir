@@ -7,6 +7,7 @@ const app_file = @import("../../../app.zig");
 const App = app_file.App;
 const queue = @import("queue.zig");
 const composer = @import("composer.zig");
+const sidebar = @import("../../../layouts/sidebar/sidebar.zig");
 const Client = client_file.Client;
 const Allocator = std.mem.Allocator;
 pub const Error = client_file.client.Error || queue.Error ||
@@ -76,9 +77,26 @@ pub fn keep_text(app: *App, body: []const u8) void {
     app.composer.restore(app.gpa, &app.direct_prompt, &more);
 }
 
+/// The draft gets the text of a prompt that failed. The next prompt from the draft takes the
+/// place of that prompt, before the rows that waited behind it, also when the user changed it.
 pub fn enqueue(app: *App, session: []const u8, mode: wire.TurnMode) Error!void {
-    try enqueue_text(app, session, app.composer.text(), mode);
+    const q = try app.queues.get(app.gpa, session);
+    const body = app.composer.text();
+    try q.reserve_prompt(app.gpa, body);
+    const first = q.paused == .draft and q.hold.kind == .none;
+    const key = if (first) q.push_first(body) else q.push(body);
+    q.modes[q.find(key).?] = mode;
+    if (first) q.paused = .none else resume_rows(q);
+    follow_sent(app, session);
     app.composer.sent();
+}
+
+/// Ends a pause, but not while the text of the failed prompt is outside the rows: that prompt
+/// goes first.
+fn resume_rows(q: *queue.Queue) void {
+    if (q.hold.kind == .send) {
+        q.pause(.draft);
+    } else if (q.paused != .draft) q.paused = .none;
 }
 
 /// A steer keeps its mode in the row: it waits there for the prompt in flight.
@@ -92,7 +110,7 @@ pub fn enqueue_text(
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
     q.modes[q.count - 1] = mode;
-    q.paused = false;
+    resume_rows(q);
     follow_sent(app, session);
 }
 
@@ -108,11 +126,18 @@ fn follow_sent(app: *App, session: []const u8) void {
 pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     const editor = app.composer.editing;
     try save_local(app);
-    if (editor == .steer and app.turn_running()) {
-        const q = app.local_queue() orelse return;
-        const index = q.find(editor.steer) orelse return;
-        try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
-    }
+    const running = app.turn_running();
+    const key = switch (editor) {
+        .none => return,
+        .queue, .steer => |key| key,
+    };
+    const q = app.local_queue() orelse return;
+    const index = q.find(key) orelse return;
+    // The mode stays in the row when another prompt is in flight: the row goes after it.
+    if (editor == .steer and running) q.modes[index] = .steer;
+    if (q.modes[index] != .steer) return;
+    const mode: wire.TurnMode = if (running) .steer else .queue;
+    try send(app, client, arena, app.current().?, &app.pending, q, index, mode);
 }
 
 pub fn save_local(app: *App) Error!void {
@@ -213,14 +238,15 @@ fn begin_turn_start(
             if (local_key != .none) {
                 if (q.find(local_key)) |idx| q.remove(idx, .local);
             }
-            q.pause();
+            q.pause(.draft);
         }
         return err;
     };
     pts.request_id = req_id;
     slot.turn_start = pts;
-    // This send answers the pause, and the rows wait for the turn that it starts.
-    q.paused = false;
+    // A send from the draft or of a row answers the pause; a button prompt does not. The rows
+    // wait for the turn that it starts.
+    if (from_composer or local_key != .none) q.paused = .none;
     q.due = false;
     if (app.current()) |cur| {
         if (std.mem.eql(u8, cur, session)) {
@@ -263,9 +289,10 @@ pub fn finish_turn_start(
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
         if (refused(client, err)) {
             // The rows behind this prompt wait for the user: they must not go before it.
-            q.pause();
             // The text of a queued row is still in its row.
-            if (pts.local_key == .none or q.find(pts.local_key) == null) {
+            const in_row = pts.local_key != .none and q.find(pts.local_key) != null;
+            q.pause(if (in_row) .row else .draft);
+            if (!in_row) {
                 give_back(app, q, session, pts.raw_text.items) catch |oom| switch (oom) {
                     error.OutOfMemory => hold_prompt(app, q, &pts),
                 };
@@ -280,9 +307,10 @@ pub fn finish_turn_start(
             return true;
         }
         hold_prompt(app, q, &pts);
-        if (is_current or err == error.Closed or err == error.NotConnected) return err;
+        if (is_current) return err;
         std.log.warn("link: turn/start is not confirmed ({s}): {t}", .{ session, err });
         tell_left(app, session, .unconfirmed);
+        if (err == error.Closed or err == error.NotConnected) return err;
         return true;
     };
 
@@ -335,14 +363,18 @@ fn hold_prompt(app: *App, q: *queue.Queue, pts: *app_file.PendingTurnStart) void
     if (pts.local_key != .none) {
         if (q.find(pts.local_key)) |idx| q.remove(idx, .local);
     }
-    q.pause();
+    q.pause(.draft);
 }
 
 const Left = enum { refused, unconfirmed };
 
 /// Tells the user about a prompt of a session that is not open. Its text is in that session.
 fn tell_left(app: *App, session: []const u8, left: Left) void {
-    const title = if (app.find_session(session)) |index| app.session_title(index) else "";
+    var title_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+    const title = if (app.find_session(session)) |index|
+        sidebar.row_title(app, index, &title_buf)
+    else
+        "New session";
     var buf: [NOTICE_BYTES_MAX]u8 = undefined;
     const text = switch (left) {
         .refused => std.mem.print(
@@ -417,7 +449,12 @@ pub fn leave_late_prompt(app: *App, client: *Client, arena: Allocator) Error!?[]
 
 /// Converts each in-flight `turn/start` into an uncertain delivery hold when the link drops.
 pub fn freeze_turn_starts(app: *App) void {
-    for (app.queues.slots.items) |*slot| freeze_turn_start(app, slot);
+    for (app.queues.slots.items) |*slot| {
+        const pts = &(slot.turn_start orelse continue);
+        const session = pts.session;
+        freeze_turn_start(app, slot);
+        if (!is_open(app, session.text())) tell_left(app, session.text(), .unconfirmed);
+    }
 }
 
 fn freeze_turn_start(app: *App, slot: *queue.Sessions.Slot) void {
@@ -449,7 +486,7 @@ fn send(
     if (q.needs_snapshot) return error.CheckDelivery;
     // A steer row goes with no order of the user while the turn runs: only the pause stops it.
     const steer = q.modes[i] == .steer;
-    errdefer if (steer) q.pause();
+    errdefer if (steer) q.pause(.row);
     const body = q.text(i);
     const key = q.keys[i];
     const input = try app.composer.input_for(arena, body);
@@ -490,6 +527,7 @@ fn take_raced_prompt(
         q.hold.kind = .cancel;
         q.hold.bytes.appendSliceAssumeCapacity(body);
         q.remove(i, .local);
+        q.pause(.draft);
         return err;
     };
     pending.floor_seq = reply.seq;
