@@ -6950,8 +6950,9 @@ test "agent core: an eager mention reaches the provider expanded; a refused read
     const DenyRead = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             // The policy log keeps this id, and a model can read that log.
-            const denied = std.mem.eql(u8, call.name, "read") and std.mem.eql(u8, call.id, "mention");
-            return if (denied) .{ .deny = "Blocked by the test probe" } else .allow;
+            if (std.mem.eql(u8, call.name, "read") and std.mem.eql(u8, call.id, "mention"))
+                return .{ .deny = "Blocked by the test probe" };
+            return .allow;
         }
     };
     const read_json = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"first\",\"kind\":\"function\"," ++
@@ -10786,7 +10787,7 @@ test "direct prompt: a kill before its row or after its item starts nothing at t
     }
 }
 
-test "pending steer: a user item that cannot be saved stays in the queue, and a later step saves it" {
+test "pending steer: a user item that cannot be saved stays queued, and a later step saves it" {
     var rig: SteerRig = undefined;
     try rig.open(&.{
         .{ .script = .{ .tool = "ls" } },
