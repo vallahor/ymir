@@ -210,13 +210,13 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\rectangle 0,32 540x88 color=background radius=card
         \\scissor_start 0,32 540x34
         \\text 13,41 56x16 role=ui color=text "Changes"
-        \\text 73,43 12x12 role=small color=faint "▾" icon=chevron_down
+        \\text 73,43 12x12 role=small color=faint_text "▾" icon=chevron_down
         \\scissor_start 94,42 29x14
         \\text 94,42 28x14 role=small color=muted "main"
         \\scissor_end 0,0 0x0
         \\text 127,43 12x12 role=small color=faint "→" icon=arrow_right
         \\text 150,42 28x14 role=small color=text "main"
-        \\text 182,43 12x12 role=small color=faint "▾" icon=chevron_down
+        \\text 182,43 12x12 role=small color=faint_text "▾" icon=chevron_down
         \\text 290,41 24x16 role=mono color=success "+12"
         \\text 318,41 16x16 role=mono color=danger "-3"
         \\text 347,42 14x14 role=ui color=muted "↻" icon=refresh
@@ -241,9 +241,9 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\scissor_start 46,74 89x16
         \\text 46,74 88x16 role=ui color=strong "fixture.zig"
         \\scissor_end 0,0 0x0
-        \\text 143,76 12x12 role=ui color=faint "⧉" icon=copy
-        \\text 167,76 12x12 role=ui color=faint "▯" icon=file
-        \\text 191,76 12x12 role=ui color=faint "✓" icon=check
+        \\text 143,76 12x12 role=ui color=faint_text "⧉" icon=copy
+        \\text 167,76 12x12 role=ui color=faint_text "▯" icon=file
+        \\text 191,76 12x12 role=ui color=faint_text "✓" icon=check
         \\text 480,74 24x16 role=mono color=success "+12"
         \\text 511,74 16x16 role=mono color=danger "-3"
         \\scissor_end 0,0 0x0
