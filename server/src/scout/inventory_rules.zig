@@ -50,10 +50,11 @@ pub fn above(r: *Rules, arena: Allocator, tree: Tree, dir: []const u8) Allocator
     var at: usize = 0;
     while (at < dir.len) {
         const slash = std.mem.findScalarPos(u8, dir, at, '/') orelse break;
+        levels = r.ignore.levels_for(levels, dir[0..slash], .folder);
         levels = try r.enter(arena, tree, dir[0..slash], levels);
         at = slash + 1;
     }
-    return levels;
+    return r.ignore.levels_for(levels, dir, .folder);
 }
 
 fn exclude_path(

@@ -1964,20 +1964,24 @@ pub fn normalize_defs_where_kind(ev: *Eval, t: TableId) LuaFailure!void {
     }
 }
 
+/// The names without the empty ones: `enclosing` is "" for a hit outside every definition, and a
+/// list plucked from hits holds it.
 fn validate_symbols_names(ev: *Eval, names_val: Value) LuaFailure!TableId {
     const err_msg = "symbols{}: names must be a non-empty list of non-empty strings";
     if (names_val.kind != .table) return eval.throw_at_caller(ev, err_msg);
     const n = value.raw_len(&ev.o, names_val.u.t);
     if (n <= 0) return eval.throw_at_caller(ev, err_msg);
     const out = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var kept: i64 = 0;
     var idx: i64 = 1;
     while (idx <= n) : (idx += 1) {
         const item = value.raw_get(&ev.o, names_val.u.t, value.int_value(idx));
-        if (item.kind != .string or value.as_str(&ev.o, item).len == 0) {
-            return eval.throw_at_caller(ev, err_msg);
-        }
-        try value.raw_set(&ev.o, ev.arena, out, value.int_value(idx), item);
+        if (item.kind != .string) return eval.throw_at_caller(ev, err_msg);
+        if (value.as_str(&ev.o, item).len == 0) continue;
+        kept += 1;
+        try value.raw_set(&ev.o, ev.arena, out, value.int_value(kept), item);
     }
+    if (kept == 0) return eval.throw_at_caller(ev, err_msg);
     return out;
 }
 fn select_includes_body_keys(ev: *Eval, sel_val: Value) bool {

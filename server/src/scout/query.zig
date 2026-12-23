@@ -788,7 +788,12 @@ const Rules = struct {
     }
 
     /// The levels of `root` (a folder) before its own files.
-    fn above(rules: *Rules, scan: *Scan, root: []const u8) Allocator.Error!Scope {
+    fn above(
+        rules: *Rules,
+        scan: *Scan,
+        root: []const u8,
+        named: Ignore.Named,
+    ) Allocator.Error!Scope {
         var levels: Scope = .{};
         // A checkout below the folder of its repository is inside that repository too.
         if (scan.tree.disk_copy()) |disk| {
@@ -800,9 +805,11 @@ const Rules = struct {
         levels = try rules.enter(scan, ".", levels);
         var from: usize = 0;
         while (std.mem.findScalarPos(u8, root, from, '/')) |slash| {
+            levels.levels = rules.ignore.levels_for(levels.levels, root[0..slash], named);
             levels = try rules.enter(scan, root[0..slash], levels);
             from = slash + 1;
         }
+        levels.levels = rules.ignore.levels_for(levels.levels, root, named);
         return levels;
     }
 
@@ -920,7 +927,7 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
     try stack.append(scan.arena, .{
         .path = root,
         .kind = .directory,
-        .levels = try rules.above(scan, root),
+        .levels = try rules.above(scan, root, .folder),
     });
     // Each folder is listed once, and every listed entry is charged to the entry bound.
     while (stack.pop()) |pending| {
@@ -1343,7 +1350,7 @@ fn collect(
             }
             if (seen.contains(root)) continue;
             var rules: Rules = .{};
-            const scope = try rules.above(scan, root);
+            const scope = try rules.above(scan, root, .file);
             if (rules.ignore.leaves_out(scope.levels, root, false) != null) continue;
             try seen.put(scan.arena, root, {});
             var source: Source = .{

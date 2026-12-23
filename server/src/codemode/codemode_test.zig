@@ -8259,7 +8259,8 @@ const GLOB_TREE = [_][]const u8{
     "src/tests/deep.zig", "lib/x.ts",         "target/t.zig",   "src/build/b.ts",
     "node_modules/n.ts",  ".hidden/h.zig",    "src/.dot/d.ts",  "src/.d.ts",
     "ignored/i.zig",      "src/ignored/i.ts", "lib/ignored.ts", "src/a/skip.ts",
-    ".shown/s.ts",        "zig-out/z.zig",    "vendor/v.zig",
+    ".shown/s.ts",        "zig-out/z.zig",    "vendor/v.zig",   "sealed/in/s.ts",
+    "sealed/in/sub/u.ts",
 };
 
 /// The files of GLOB_TREE that a walk from the root gives with no glob.
@@ -8328,6 +8329,10 @@ const GLOB_CASES = [_]struct { []const u8, []const u8, []const u8 }{
         "*.ts,!**/tests/**",
         "lib/x.ts src/a/one.ts src/build/b.ts src/two.ts",
     },
+    // The rule `*` in `sealed/.gitignore` ignores the folder `in` and all files in it.
+    .{ "\".\"", "sealed/**", "" },
+    .{ "\"sealed/in\"", "*.ts", "sealed/in/s.ts sealed/in/sub/u.ts" },
+    .{ "\"sealed/in/sub\"", "*.ts", "sealed/in/sub/u.ts" },
 };
 
 /// A session with the file tools and the repository queries on one folder.
@@ -8434,6 +8439,8 @@ test "codemode glob: files, grep, symbols, edit and read select the same files" 
     });
     try dir.createDirPath(io, "src");
     try dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "/a/skip.ts\n" });
+    try dir.createDirPath(io, "sealed");
+    try dir.writeFile(io, .{ .sub_path = "sealed/.gitignore", .data = "*\n" });
     for (GLOB_TREE) |path| {
         if (std.fs.path.dirname(path)) |folder| try dir.createDirPath(io, folder);
         const is_zig = std.mem.endsWith(u8, path, ".zig");
@@ -8478,6 +8485,33 @@ test "codemode glob: files, grep, symbols, edit and read select the same files" 
         failed += 1;
     }
     try testing.expectEqual(0, failed);
+}
+test "codemode files: a filter by kind is the same as a table, as a callback and after many queries" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    for ([_][]const u8{ "a.zig", "b.zig" }) |path| {
+        try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "const a = 1;\n" });
+    }
+    const same = try tree.run(
+        \\local function all(i) return files{path=".", glob="*.zig,!x" .. i} end
+        \\local call = all(0):where(function(x) return x.kind == "file" and not x.ignored end):count()
+        \\local bad, depth = 0, 0
+        \\for i = 1, 300 do
+        \\  if #all(i):where{kind="file"}:all() ~= 2 then bad = bad + 1 end
+        \\  if #all(i):where{depth=1}:all() ~= 2 then depth = depth + 1 end
+        \\end
+        \\return "call " .. call .. " bad " .. bad .. " depth " .. depth
+    );
+    errdefer std.debug.print("same: {s}\n", .{same.text});
+    try testing.expect(!same.is_error);
+    try expect_has(same.text, "call 2 bad 0 depth 0");
+    const depth = try tree.run(
+        \\return files{path="."}:where(function(x) return x.depth == 1 end):count()
+    );
+    errdefer std.debug.print("depth: {s}\n", .{depth.text});
+    try testing.expect(depth.is_error);
+    try expect_has(depth.text, "this row has no `depth`");
 }
 
 test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
@@ -18231,6 +18265,20 @@ test "codemode collections: a callback reads the derived columns; a missing path
     errdefer std.debug.print("defined: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "1/2");
+    // `enclosing` is "" for a hit outside every definition; a slice of rows is rows.
+    try r.go(
+        \\local named = symbols{path="src", name={"", "b.zig"}}:count()
+        \\local rows = ({{id="a"}, {id="b"}, {id="c"}}):slice(2, 3)
+        \\return named .. " " .. #rows .. rows[1].id .. rows[2].id .. " " .. ({"x", "y", "z"}):slice(2, 3):replace("\n", "+")
+    , o);
+    errdefer std.debug.print("names and slice: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, " 2bc y+z");
+    try r.go(
+        \\return symbols{path="src", name={"", ""}}:count()
+    , o);
+    errdefer std.debug.print("empty names: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "names must be a non-empty list");
 
     try r.go(
         \\return files{path="src/nope"}:where(function(r) return r.ext == "c" end):count()

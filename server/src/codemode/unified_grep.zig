@@ -1981,7 +1981,13 @@ const HitRule = struct {
         const known = try rule.hidden.getOrPut(arena, path);
         if (known.found_existing) return known.value_ptr.*;
         known.value_ptr.* = false;
-        const above = try rule.ignore.above_levels(arena, rule.ctx.io, rule.ctx.root_path, path);
+        const above = try rule.ignore.above_levels(
+            arena,
+            rule.ctx.io,
+            rule.ctx.root_path,
+            path,
+            .file,
+        );
         const shown = rule.ignore.leaves_out(above.levels, path, folder) == null;
         known.value_ptr.* = shown;
         return shown;
@@ -2225,7 +2231,7 @@ fn walk_dir(
     // The ignore files of the folders above the start apply under it, as in rg and the harness
     // walk: a search under `src` keeps out what the top `.gitignore` hides.
     var outer: Ignore.Folder = if (is_workspace_relative(norm_base))
-        try ignore.above_levels(arena, ctx.io, ctx.root_path, norm_base)
+        try ignore.above_levels(arena, ctx.io, ctx.root_path, norm_base, .folder)
     else
         .{};
     outer.git = in_git;
