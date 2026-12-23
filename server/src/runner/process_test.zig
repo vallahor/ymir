@@ -1415,3 +1415,180 @@ test "runner process: drain replies with an error on failing requests and logs n
         try testing.expect(parsed.message.kind != .reply);
     }
 }
+
+const BURST_ROWS = 7000;
+const BURST_NOTES = 100;
+
+/// A runner over a ledger of `BURST_ROWS` rows in three models with tiered prices, fed through
+/// `process.drain` as the host feeds it.
+const BurstFixture = struct {
+    const ymir_store = @import("../store/ymir_db.zig");
+    const prices = @import("../spend/prices.zig");
+    const usage_ledger = @import("../spend/usage_ledger.zig");
+    const FakeClock = @import("../clock.zig").FakeClock;
+    const MODELS = [_][]const u8{ "burst-a", "burst-b", "burst-c" };
+    const T0: i64 = 1767323100000;
+
+    home: ymir_store.TestHome,
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    db: @import("../store/sqlite.zig").Db,
+    db_pricer: prices.DbPricer,
+    clock: FakeClock = .{ .wall = T0 },
+    fake: FakeAgent,
+    out: std.Io.Writer.Allocating,
+    reader: frame.LineReader,
+    runner: Runner,
+
+    fn open(fixture: *BurstFixture) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        fixture.home = try .init();
+        errdefer fixture.home.deinit();
+        fixture.db = try fixture.home.open_db();
+        errdefer fixture.db.close();
+        fixture.db_pricer = .{ .db = fixture.db, .gpa = gpa };
+        for (MODELS) |model| try prices.put_manual(fixture.db, gpa, .{
+            .provider = "burst",
+            .model = model,
+            .kind = .manual,
+            .source_url = "",
+            .fetched_at = 0,
+            .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3," ++
+                "\"cache_write\":3.75,\"cache_write_1h\":6},\"tiers\":[{\"above_tokens\":200000," ++
+                "\"rates\":{\"input\":6,\"output\":22.5,\"cache_read\":0.6," ++
+                "\"cache_write\":7.5,\"cache_write_1h\":12}}]}",
+        });
+        try fixture.db.exec("BEGIN");
+        for (0..BURST_ROWS) |index| try fixture.record(index);
+        try fixture.db.exec("COMMIT");
+        fixture.tmp = std.testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        fixture.root = try fixture.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(fixture.root);
+        fixture.clock = .{ .wall = T0 };
+        fixture.fake = .init(gpa);
+        errdefer fixture.fake.deinit();
+        fixture.out = .init(gpa);
+        errdefer fixture.out.deinit();
+        fixture.reader = try .init(gpa, frame.MESSAGE_BYTES_MAX);
+        errdefer fixture.reader.deinit(gpa);
+        fixture.runner = try .open(gpa, io, &fixture.out.writer, .{
+            .root = fixture.root,
+            .session = "s_burst",
+            .launch_folder = fixture.root,
+            .settings_files = .{},
+            .agent = fixture.fake.agent(),
+            .clock = fixture.clock.clock(),
+            .lock_wait_ms = 0,
+            .ymir_db = fixture.db,
+            .pricer = fixture.db_pricer.pricer(),
+        });
+    }
+
+    fn close(fixture: *BurstFixture) void {
+        const gpa = std.testing.allocator;
+        fixture.runner.close();
+        fixture.reader.deinit(gpa);
+        fixture.out.deinit();
+        fixture.fake.deinit();
+        gpa.free(fixture.root);
+        fixture.tmp.cleanup();
+        fixture.db.close();
+        fixture.home.deinit();
+        fixture.* = undefined;
+    }
+
+    /// Row `index`: every tenth row is of the main session, the others are of subagents.
+    fn record(fixture: *BurstFixture, index: usize) !void {
+        const main = index % 10 == 0;
+        _ = try usage_ledger.record(fixture.db, .{
+            .ts_ms = T0 + @as(i64, @intCast(index)),
+            .session_id = if (main) "s_burst" else "yw_1",
+            .root_session_id = "s_burst",
+            .run_id = if (main) "" else "yw_1",
+            .provider = "burst",
+            .model = MODELS[index % MODELS.len],
+            .tokens = .{ .input = 1000 + index, .output = 100, .cache_read = 40 * index },
+        });
+    }
+
+    fn feed(fixture: *BurstFixture, line: []const u8) !void {
+        _ = try fixture.reader.feed(std.testing.allocator, line);
+    }
+
+    fn drain(fixture: *BurstFixture) !void {
+        try process.drain(&fixture.runner, &fixture.reader, &fixture.out.writer);
+    }
+};
+
+const BURST_NOTE = "{\"jsonrpc\":\"2.0\",\"method\":\"host/subagent.updated\"," ++
+    "\"params\":{\"data\":{\"session\":\"yw_1\",\"state\":\"running\"}}}\n";
+
+/// The total of the last stats.updated of `lines`.
+fn last_tree_total(lines: []const u8) !f64 {
+    const event = std.mem.findLast(u8, lines, "\"stats.updated\"") orelse
+        return error.StatsNotFound;
+    const tree = std.mem.findPos(u8, lines, event, "\"tree_cost\":") orelse
+        return error.StatsNotFound;
+    const name = "\"total\":";
+    const start = (std.mem.findPos(u8, lines, tree, name) orelse
+        return error.StatsNotFound) + name.len;
+    const end = std.mem.findAnyPos(u8, lines, start, ",}") orelse return error.StatsNotFound;
+    return std.fmt.parseFloat(f64, lines[start..end]);
+}
+
+// 100 notes each read the whole ledger again, before the runner read the next request.
+test "runner process: a burst of subagent notes gives one stats now and one after the last note" {
+    const usage_summary = @import("../spend/usage_summary.zig");
+    var fixture: BurstFixture = undefined;
+    try fixture.open();
+    defer fixture.close();
+    const runner = &fixture.runner;
+    const pricer = fixture.db_pricer.pricer();
+    const stats = "\"stats.updated\"";
+
+    for (0..BURST_NOTES) |_| try fixture.feed(BURST_NOTE);
+    try fixture.feed("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/read\"," ++
+        "\"params\":{\"session\":\"s_burst\"}}\n");
+    try fixture.drain();
+    const burst = fixture.out.written();
+    try std.testing.expectEqual(BURST_NOTES, std.mem.count(u8, burst, "\"subagent.updated\""));
+    try std.testing.expectEqual(1, std.mem.count(u8, burst, stats));
+    try std.testing.expectEqual(1, std.mem.count(u8, burst, "\"id\":9,\"result\":"));
+
+    // The cost of the last note goes out when the interval ends, once.
+    try fixture.record(BURST_ROWS);
+    fixture.out.clearRetainingCapacity();
+    fixture.clock.wall += 1000;
+    try fixture.feed(BURST_NOTE);
+    try fixture.drain();
+    try runner.subagent_cost_poll();
+    try std.testing.expectEqual(0, std.mem.count(u8, fixture.out.written(), stats));
+    const wait_ms = Runner.SUBAGENT_COST_CHECK_MS - 1000;
+    try std.testing.expectEqual(wait_ms, runner.subagent_stats_wait_ms().?);
+    fixture.clock.wall += wait_ms;
+    try std.testing.expectEqual(0, runner.subagent_stats_wait_ms().?);
+    for (0..2) |_| try runner.subagent_cost_poll();
+    try std.testing.expectEqual(1, std.mem.count(u8, fixture.out.written(), stats));
+    const after_note = try usage_summary.session_tree_cost(fixture.db, pricer, "s_burst");
+    try std.testing.expectEqual(after_note.total_usd, try last_tree_total(fixture.out.written()));
+    try std.testing.expectEqual(null, runner.subagent_stats_wait_ms());
+
+    // The end of a turn does not wait for the interval.
+    try fixture.record(BURST_ROWS + 1);
+    fixture.out.clearRetainingCapacity();
+    try fixture.feed(BURST_NOTE);
+    try fixture.feed("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_burst\",\"input\":{\"text\":\"hi\"}}}\n");
+    try fixture.drain();
+    try std.testing.expect(runner.subagent_stats_wait_ms() != null);
+    for (0..64) |_| {
+        if (runner.busy()) try runner.step();
+    }
+    try std.testing.expect(!runner.busy());
+    const after_turn = try usage_summary.session_tree_cost(fixture.db, pricer, "s_burst");
+    try std.testing.expect(after_turn.total_usd > after_note.total_usd);
+    try std.testing.expectEqual(after_turn.total_usd, try last_tree_total(fixture.out.written()));
+    try std.testing.expectEqual(null, runner.subagent_stats_wait_ms());
+}

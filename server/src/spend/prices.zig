@@ -578,8 +578,6 @@ fn identity_valid(text: []const u8) bool {
 }
 
 const RATE_NAMES = [_][]const u8{ "input", "output", "cache_read", "cache_write" };
-/// The rates the cost reader reads: the list's four and the one-hour cache write.
-const COST_RATE_NAMES = RATE_NAMES ++ [_][]const u8{"cache_write_1h"};
 
 /// The provider whose API price a subscription's calls are estimated at, when no row prices
 /// the model under its own provider.
@@ -1225,8 +1223,9 @@ pub const DbPricer = struct {
     }
 };
 
-/// Per-query rate cache over a `Pricer`. When `inner` is backed by a `DbPricer`, each distinct
-/// `(provider, model, rate_model)` tuple hits SQLite at most once; other pricers pass through.
+/// Rate cache over a `Pricer`. When `inner` is backed by a `DbPricer`, each distinct
+/// `(provider, model, rate_model)` tuple reads SQLite and parses its snapshot at most once; other
+/// pricers pass through. A cache that outlives one query asks `is_current` before each use.
 pub const CachedPricer = struct {
     inner: Pricer,
     db_pricer: ?*DbPricer = null,
@@ -1235,6 +1234,15 @@ pub const CachedPricer = struct {
     entries: EntryMap = .empty,
     hits: u64 = 0,
     misses: u64 = 0,
+    /// A looked-up tuple has no entry (out of memory), so `is_current` cannot check it.
+    incomplete: bool = false,
+
+    const Entry = struct {
+        /// The text that `rates` was parsed from; null: no price row.
+        snapshot: ?[]const u8,
+        /// Null: no price row, or a malformed snapshot.
+        rates: ?SnapshotRates,
+    };
 
     const CacheKey = struct {
         provider: []const u8,
@@ -1263,7 +1271,7 @@ pub const CachedPricer = struct {
 
     const EntryMap = std.hash_map.Custom(
         CacheKey,
-        ?[]const u8,
+        Entry,
         CacheKey.Context,
         std.hash_map.default_max_load_percentage,
     );
@@ -1298,49 +1306,85 @@ pub const CachedPricer = struct {
         };
     }
 
-    fn lookup_snapshot(
+    /// Whether every cached rate still is the price of its tuple: one lookup per tuple. False
+    /// when that is not known (an inner pricer with its own state, or a tuple with no entry).
+    pub fn is_current(self: *CachedPricer) bool {
+        const db_pricer = self.db_pricer orelse return self.inner.context == null;
+        if (self.incomplete) return false;
+        var entries = self.entries.iterator();
+        while (entries.next()) |entry| {
+            const key = entry.key_ptr.*;
+            _ = self.row_arena.?.reset(.retain_capacity);
+            const found = DbPricer.lookup(
+                db_pricer.db,
+                self.row_arena.?.allocator(),
+                key.provider,
+                key.model,
+                if (key.rate_model.len > 0) key.rate_model else null,
+            );
+            const price = found orelse {
+                if (entry.value_ptr.snapshot != null) return false;
+                continue;
+            };
+            const snapshot = entry.value_ptr.snapshot orelse return false;
+            if (!std.mem.eql(u8, snapshot, price.snapshot)) return false;
+        }
+        return true;
+    }
+
+    /// The rates of the tuple, valid until the next lookup; null: unpriced.
+    fn lookup_rates(
         self: *CachedPricer,
         db_pricer: *DbPricer,
         provider: []const u8,
         model: []const u8,
         rate_model: ?[]const u8,
-    ) ?[]const u8 {
+    ) ?*const SnapshotRates {
         const rate_key = rate_model orelse "";
         const key: CacheKey = .{
             .provider = provider,
             .model = model,
             .rate_model = rate_key,
         };
-        if (self.entries.get(key)) |cached| {
+        if (self.entries.getPtr(key)) |cached| {
             self.hits += 1;
-            return cached;
+            return if (cached.rates) |*rates| rates else null;
         }
         self.misses += 1;
+        return self.read_rates(db_pricer, key) catch |err| switch (err) {
+            error.OutOfMemory => {
+                self.incomplete = true;
+                return null;
+            },
+        };
+    }
+
+    fn read_rates(
+        self: *CachedPricer,
+        db_pricer: *DbPricer,
+        key: CacheKey,
+    ) Allocator.Error!?*const SnapshotRates {
         _ = self.row_arena.?.reset(.retain_capacity);
         const found = DbPricer.lookup(
             db_pricer.db,
             self.row_arena.?.allocator(),
-            provider,
-            model,
-            if (rate_key.len > 0) rate_key else null,
+            key.provider,
+            key.model,
+            if (key.rate_model.len > 0) key.rate_model else null,
         );
         const cache_alloc = self.cache_arena.?.allocator();
-        const snap: ?[]const u8 = if (found) |price|
-            cache_alloc.dupe(u8, price.snapshot) catch return null
-        else
-            null;
+        var value: Entry = .{ .snapshot = null, .rates = null };
+        if (found) |price| {
+            value.snapshot = try cache_alloc.dupe(u8, price.snapshot);
+            value.rates = try SnapshotRates.parse(self.row_arena.?.allocator(), price.snapshot);
+        }
         const owned_key: CacheKey = .{
-            .provider = cache_alloc.dupe(u8, key.provider) catch return snap,
-            .model = cache_alloc.dupe(u8, key.model) catch return snap,
-            .rate_model = if (key.rate_model.len > 0)
-                cache_alloc.dupe(u8, key.rate_model) catch return snap
-            else
-                "",
+            .provider = try cache_alloc.dupe(u8, key.provider),
+            .model = try cache_alloc.dupe(u8, key.model),
+            .rate_model = try cache_alloc.dupe(u8, key.rate_model),
         };
-        self.entries.put(db_pricer.gpa, owned_key, snap) catch |err| switch (err) {
-            error.OutOfMemory => {},
-        };
-        return snap;
+        const slot = try self.entries.getOrPutValue(db_pricer.gpa, owned_key, value);
+        return if (slot.value_ptr.rates) |*rates| rates else null;
     }
 
     pub fn cost(
@@ -1350,11 +1394,8 @@ pub const CachedPricer = struct {
         tokens: Tokens,
     ) ?f64 {
         const db_pricer = self.db_pricer orelse return self.inner.cost(provider, model, tokens);
-        const snap = self.lookup_snapshot(db_pricer, provider, model, null) orelse return null;
-        _ = self.row_arena.?.reset(.retain_capacity);
-        return cost_of(self.row_arena.?.allocator(), snap, tokens) catch |err| switch (err) {
-            error.OutOfMemory => null,
-        };
+        const rates = self.lookup_rates(db_pricer, provider, model, null) orelse return null;
+        return rates.cost(tokens);
     }
 
     pub fn breakdown(
@@ -1365,12 +1406,9 @@ pub const CachedPricer = struct {
     ) CostBreakdown {
         const db_pricer = self.db_pricer orelse
             return self.inner.breakdown(provider, model, input);
-        const snap = self.lookup_snapshot(db_pricer, provider, model, input.rate_model) orelse
+        const rates = self.lookup_rates(db_pricer, provider, model, input.rate_model) orelse
             return fallback_breakdown(valid_reported(input.reported_cost_usd));
-        _ = self.row_arena.?.reset(.retain_capacity);
-        return breakdown_of(self.row_arena.?.allocator(), snap, input) catch |err| switch (err) {
-            error.OutOfMemory => fallback_breakdown(valid_reported(input.reported_cost_usd)),
-        };
+        return rates.breakdown(input);
     }
 
     fn cost_cb(
@@ -1394,45 +1432,131 @@ pub const CachedPricer = struct {
     }
 };
 
-/// The USD cost of `tokens` at `snapshot`, or null when the snapshot is malformed or a used
-/// token class has no rate. The tier is chosen by the prompt size (input and cache tokens).
-/// One-hour cache writes take `cache_write_1h`, the other cache writes `cache_write`.
-pub fn cost_of(arena: Allocator, snapshot: []const u8, tokens: Tokens) Allocator.Error!?f64 {
-    const root = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        arena,
-        snapshot,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+/// One rate of a snapshot. An invalid rate leaves a breakdown unpriced; an absent cache rate
+/// does so only when the call has tokens of its class.
+const Rate = union(enum) {
+    absent,
+    invalid,
+    usd: f64,
+
+    fn of(rates: std.json.Value, name: []const u8) Rate {
+        const value = member(rates, name) orelse return .absent;
+        return .{ .usd = number_of(value) orelse return .invalid };
+    }
+
+    fn usable(rate: Rate) ?f64 {
+        return switch (rate) {
+            .absent, .invalid => null,
+            .usd => |usd| usd,
+        };
+    }
+};
+
+/// The rates the cost reader reads: the list's four and the one-hour cache write.
+const RateSet = struct {
+    input: Rate,
+    output: Rate,
+    cache_read: Rate,
+    cache_write: Rate,
+    cache_write_1h: Rate,
+
+    fn of(rates: std.json.Value) RateSet {
+        return .{
+            .input = .of(rates, "input"),
+            .output = .of(rates, "output"),
+            .cache_read = .of(rates, "cache_read"),
+            .cache_write = .of(rates, "cache_write"),
+            .cache_write_1h = .of(rates, "cache_write_1h"),
+        };
+    }
+};
+
+/// A price snapshot as typed rates: parsed once, then used for each call at that price.
+pub const SnapshotRates = struct {
+    base: RateSet,
+    tiers: [TIERS_MAX]Tier,
+    tiers_len: u8,
+
+    const Tier = struct {
+        above_tokens: i64,
+        /// Null: the tier has no `rates`.
+        rates: ?RateSet,
     };
-    var rates = member(root, "rates") orelse return null;
-    const prompt = tokens.input + tokens.cache_read + tokens.cache_write;
-    if (member(root, "tiers")) |tiers| {
+
+    /// Null: the snapshot has no usable form. `arena` holds only the parse.
+    pub fn parse(arena: Allocator, snapshot: []const u8) Allocator.Error!?SnapshotRates {
+        const root = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            snapshot,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        var out: SnapshotRates = .{
+            .base = .of(member(root, "rates") orelse return null),
+            .tiers = undefined,
+            .tiers_len = 0,
+        };
+        const tiers = member(root, "tiers") orelse return out;
         if (tiers != .array or tiers.array.items.len > TIERS_MAX) return null;
         for (tiers.array.items) |tier| {
             const above = member(tier, "above_tokens") orelse return null;
             if (above != .integer) return null;
-            if (prompt > above.integer) rates = member(tier, "rates") orelse return null;
+            out.tiers[out.tiers_len] = .{
+                .above_tokens = above.integer,
+                .rates = if (member(tier, "rates")) |rates| .of(rates) else null,
+            };
+            out.tiers_len += 1;
         }
+        return out;
     }
-    if (tokens.cache_write_1h > tokens.cache_write) return null;
-    const counts = [_]u64{
-        tokens.input,
-        tokens.output,
-        tokens.cache_read,
-        tokens.cache_write - tokens.cache_write_1h,
-        tokens.cache_write_1h,
-    };
-    var total: f64 = 0;
-    for (COST_RATE_NAMES, counts) |name, count| {
-        if (count == 0) continue;
-        const rate = number_of(member(rates, name) orelse return null) orelse return null;
-        total += rate * @as(f64, @floatFromInt(count)) / 1_000_000.0;
+
+    /// See `cost_of`.
+    pub fn cost(self: *const SnapshotRates, tokens: Tokens) ?f64 {
+        var rates = &self.base;
+        const prompt = tokens.input + tokens.cache_read + tokens.cache_write;
+        for (self.tiers[0..self.tiers_len]) |*tier| {
+            if (prompt > tier.above_tokens) {
+                rates = if (tier.rates) |*tier_rates| tier_rates else return null;
+            }
+        }
+        if (tokens.cache_write_1h > tokens.cache_write) return null;
+        const counts = [_]u64{
+            tokens.input,
+            tokens.output,
+            tokens.cache_read,
+            tokens.cache_write - tokens.cache_write_1h,
+            tokens.cache_write_1h,
+        };
+        const used = [counts.len]Rate{
+            rates.input,
+            rates.output,
+            rates.cache_read,
+            rates.cache_write,
+            rates.cache_write_1h,
+        };
+        var total: f64 = 0;
+        for (used, counts) |rate, count| {
+            if (count == 0) continue;
+            const usd = rate.usable() orelse return null;
+            total += usd * @as(f64, @floatFromInt(count)) / 1_000_000.0;
+        }
+        if (!std.math.isFinite(total)) return null;
+        return total;
     }
-    if (!std.math.isFinite(total)) return null;
-    return total;
+
+    /// See `breakdown_of`.
+    pub const breakdown = breakdown_at;
+};
+
+/// The USD cost of `tokens` at `snapshot`, or null when the snapshot is malformed or a used
+/// token class has no rate. The tier is chosen by the prompt size (input and cache tokens).
+/// One-hour cache writes take `cache_write_1h`, the other cache writes `cache_write`.
+pub fn cost_of(arena: Allocator, snapshot: []const u8, tokens: Tokens) Allocator.Error!?f64 {
+    const rates = try SnapshotRates.parse(arena, snapshot) orelse return null;
+    return rates.cost(tokens);
 }
 
 fn valid_reported(reported: ?f64) ?f64 {
@@ -1457,57 +1581,41 @@ pub fn breakdown_of(
     snapshot: []const u8,
     input: UsageInput,
 ) Allocator.Error!CostBreakdown {
+    const rates = try SnapshotRates.parse(arena, snapshot) orelse
+        return fallback_breakdown(valid_reported(input.reported_cost_usd));
+    return rates.breakdown(input);
+}
+
+fn breakdown_at(snapshot_rates: *const SnapshotRates, input: UsageInput) CostBreakdown {
     const reported = valid_reported(input.reported_cost_usd);
     if (input.tokens.cache_write_1h > input.tokens.cache_write) {
         return fallback_breakdown(reported);
     }
-    const root = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        arena,
-        snapshot,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return fallback_breakdown(reported),
-    };
-    var rates = member(root, "rates") orelse return fallback_breakdown(reported);
+    var rates = &snapshot_rates.base;
     const calls: u64 = @max(@as(u64, 1), @as(u64, input.model_calls));
     const prompt_total: u64 = input.tokens.input +| input.tokens.cache_read +|
         input.tokens.cache_write;
     const prompt_per_call: u64 = prompt_total / calls;
     var best_above: i64 = -1;
-    if (member(root, "tiers")) |tiers| {
-        if (tiers != .array or tiers.array.items.len > TIERS_MAX) {
-            return fallback_breakdown(reported);
-        }
-        for (tiers.array.items) |tier| {
-            const above = member(tier, "above_tokens") orelse return fallback_breakdown(reported);
-            if (above != .integer or above.integer < 0) return fallback_breakdown(reported);
-            const tier_rates = member(tier, "rates") orelse return fallback_breakdown(reported);
-            if (prompt_per_call > @as(u64, @intCast(above.integer)) and
-                above.integer > best_above)
-            {
-                best_above = above.integer;
-                rates = tier_rates;
-            }
+    for (snapshot_rates.tiers[0..snapshot_rates.tiers_len]) |*tier| {
+        const above = tier.above_tokens;
+        if (above < 0) return fallback_breakdown(reported);
+        const tier_rates = if (tier.rates) |*found| found else return fallback_breakdown(reported);
+        if (prompt_per_call > above and above > best_above) {
+            best_above = above;
+            rates = tier_rates;
         }
     }
-    const input_rate = number_of(member(rates, "input") orelse
-        return fallback_breakdown(reported)) orelse return fallback_breakdown(reported);
-    const output_rate = number_of(member(rates, "output") orelse
-        return fallback_breakdown(reported)) orelse return fallback_breakdown(reported);
-    const cache_read_rate: ?f64 = if (member(rates, "cache_read")) |v|
-        number_of(v) orelse return fallback_breakdown(reported)
-    else
-        null;
-    const cache_write_rate: ?f64 = if (member(rates, "cache_write")) |v|
-        number_of(v) orelse return fallback_breakdown(reported)
-    else
-        null;
-    const cache_write_1h_rate: ?f64 = if (member(rates, "cache_write_1h")) |v|
-        number_of(v) orelse return fallback_breakdown(reported)
-    else
-        null;
+    const input_rate = rates.input.usable() orelse return fallback_breakdown(reported);
+    const output_rate = rates.output.usable() orelse return fallback_breakdown(reported);
+    if (rates.cache_read == .invalid or rates.cache_write == .invalid or
+        rates.cache_write_1h == .invalid)
+    {
+        return fallback_breakdown(reported);
+    }
+    const cache_read_rate = rates.cache_read.usable();
+    const cache_write_rate = rates.cache_write.usable();
+    const cache_write_1h_rate = rates.cache_write_1h.usable();
 
     const cache_write_5m = input.tokens.cache_write - input.tokens.cache_write_1h;
     if (input.tokens.cache_read > 0 and cache_read_rate == null) {
@@ -2672,4 +2780,278 @@ test "spend prices: secondary tier omitting cache fields inherits scaled base ca
         1e-9,
     );
     try testing.expectApproxEqAbs(@as(f64, 0.05 * (6.0 - 0.6)), bd.cache_savings, 1e-9);
+}
+// The reference of `SnapshotRates`: the cost readers over the JSON value of a snapshot.
+fn json_cost_of(arena: Allocator, snapshot: []const u8, tokens: Tokens) Allocator.Error!?f64 {
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        snapshot,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var rates = member(root, "rates") orelse return null;
+    const prompt = tokens.input + tokens.cache_read + tokens.cache_write;
+    if (member(root, "tiers")) |tiers| {
+        if (tiers != .array or tiers.array.items.len > TIERS_MAX) return null;
+        for (tiers.array.items) |tier| {
+            const above = member(tier, "above_tokens") orelse return null;
+            if (above != .integer) return null;
+            if (prompt > above.integer) rates = member(tier, "rates") orelse return null;
+        }
+    }
+    if (tokens.cache_write_1h > tokens.cache_write) return null;
+    const counts = [_]u64{
+        tokens.input,
+        tokens.output,
+        tokens.cache_read,
+        tokens.cache_write - tokens.cache_write_1h,
+        tokens.cache_write_1h,
+    };
+    var total: f64 = 0;
+    for (RATE_NAMES ++ [_][]const u8{"cache_write_1h"}, counts) |name, count| {
+        if (count == 0) continue;
+        const rate = number_of(member(rates, name) orelse return null) orelse return null;
+        total += rate * @as(f64, @floatFromInt(count)) / 1_000_000.0;
+    }
+    if (!std.math.isFinite(total)) return null;
+    return total;
+}
+
+fn json_breakdown_of(
+    arena: Allocator,
+    snapshot: []const u8,
+    input: UsageInput,
+) Allocator.Error!CostBreakdown {
+    const reported = valid_reported(input.reported_cost_usd);
+    if (input.tokens.cache_write_1h > input.tokens.cache_write) {
+        return fallback_breakdown(reported);
+    }
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        snapshot,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fallback_breakdown(reported),
+    };
+    var rates = member(root, "rates") orelse return fallback_breakdown(reported);
+    const calls: u64 = @max(@as(u64, 1), @as(u64, input.model_calls));
+    const prompt_total: u64 = input.tokens.input +| input.tokens.cache_read +|
+        input.tokens.cache_write;
+    const prompt_per_call: u64 = prompt_total / calls;
+    var best_above: i64 = -1;
+    if (member(root, "tiers")) |tiers| {
+        if (tiers != .array or tiers.array.items.len > TIERS_MAX) {
+            return fallback_breakdown(reported);
+        }
+        for (tiers.array.items) |tier| {
+            const above = member(tier, "above_tokens") orelse return fallback_breakdown(reported);
+            if (above != .integer or above.integer < 0) return fallback_breakdown(reported);
+            const tier_rates = member(tier, "rates") orelse return fallback_breakdown(reported);
+            if (prompt_per_call > @as(u64, @intCast(above.integer)) and
+                above.integer > best_above)
+            {
+                best_above = above.integer;
+                rates = tier_rates;
+            }
+        }
+    }
+    const input_rate = number_of(member(rates, "input") orelse
+        return fallback_breakdown(reported)) orelse return fallback_breakdown(reported);
+    const output_rate = number_of(member(rates, "output") orelse
+        return fallback_breakdown(reported)) orelse return fallback_breakdown(reported);
+    const cache_read_rate: ?f64 = if (member(rates, "cache_read")) |v|
+        number_of(v) orelse return fallback_breakdown(reported)
+    else
+        null;
+    const cache_write_rate: ?f64 = if (member(rates, "cache_write")) |v|
+        number_of(v) orelse return fallback_breakdown(reported)
+    else
+        null;
+    const cache_write_1h_rate: ?f64 = if (member(rates, "cache_write_1h")) |v|
+        number_of(v) orelse return fallback_breakdown(reported)
+    else
+        null;
+
+    const cache_write_5m = input.tokens.cache_write - input.tokens.cache_write_1h;
+    if (input.tokens.cache_read > 0 and cache_read_rate == null) {
+        return fallback_breakdown(reported);
+    }
+    if (cache_write_5m > 0 and cache_write_rate == null) {
+        return fallback_breakdown(reported);
+    }
+    if (input.tokens.cache_write_1h > 0 and cache_write_1h_rate == null) {
+        return fallback_breakdown(reported);
+    }
+
+    const input_cost = input_rate * @as(f64, @floatFromInt(input.tokens.input)) / 1_000_000.0;
+    const output_cost = output_rate * @as(f64, @floatFromInt(input.tokens.output)) / 1_000_000.0;
+    const cache_read_cost = if (input.tokens.cache_read > 0)
+        cache_read_rate.? * @as(f64, @floatFromInt(input.tokens.cache_read)) / 1_000_000.0
+    else
+        0.0;
+    const cache_write_cost = (if (cache_write_5m > 0)
+        cache_write_rate.? * @as(f64, @floatFromInt(cache_write_5m)) / 1_000_000.0
+    else
+        0.0) + (if (input.tokens.cache_write_1h > 0)
+        cache_write_1h_rate.? * @as(f64, @floatFromInt(input.tokens.cache_write_1h)) / 1_000_000.0
+    else
+        0.0);
+    const cache_savings: f64 = if (cache_read_rate) |cr_rate|
+        @max(
+            0.0,
+            (@as(f64, @floatFromInt(input.tokens.cache_read)) / 1_000_000.0) *
+                (input_rate - cr_rate),
+        )
+    else
+        0.0;
+    const rate_sum = input_cost + cache_read_cost + cache_write_cost + output_cost;
+    if (!std.math.isFinite(input_cost) or !std.math.isFinite(output_cost) or
+        !std.math.isFinite(cache_read_cost) or !std.math.isFinite(cache_write_cost) or
+        !std.math.isFinite(cache_savings) or !std.math.isFinite(rate_sum))
+    {
+        return fallback_breakdown(reported);
+    }
+
+    if (reported) |rep| {
+        if (rate_sum > 0.0) {
+            const scale = rep / rate_sum;
+            const scaled_input = input_cost * scale;
+            const scaled_cache_read = cache_read_cost * scale;
+            const scaled_cache_write = cache_write_cost * scale;
+            const scaled_output = output_cost * scale;
+            if (!std.math.isFinite(scale) or !std.math.isFinite(scaled_input) or
+                !std.math.isFinite(scaled_cache_read) or !std.math.isFinite(scaled_cache_write) or
+                !std.math.isFinite(scaled_output))
+            {
+                return fallback_breakdown(reported);
+            }
+            return .{
+                .total = rep,
+                .input = scaled_input,
+                .cache_read = scaled_cache_read,
+                .cache_write = scaled_cache_write,
+                .output = scaled_output,
+                .other = 0.0,
+                .cache_savings = cache_savings,
+                .speed_premium = 0.0,
+                .source = .provider_reported,
+            };
+        }
+        return .{
+            .total = rep,
+            .other = rep,
+            .cache_savings = cache_savings,
+            .source = .provider_reported,
+        };
+    }
+    return .{
+        .total = rate_sum,
+        .input = input_cost,
+        .cache_read = cache_read_cost,
+        .cache_write = cache_write_cost,
+        .output = output_cost,
+        .other = 0.0,
+        .cache_savings = cache_savings,
+        .speed_premium = 0.0,
+        .source = .model_priced,
+    };
+}
+/// A rate object with absent, invalid and usable rates.
+fn write_random_rates(random: std.Random, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const bad = [_][]const u8{ "-1", "\"3\"", "null", "1e999" };
+    try w.writeAll("{\"other\":0");
+    for (RATE_NAMES ++ [_][]const u8{"cache_write_1h"}) |name| {
+        const shape = random.uintLessThan(u32, 40);
+        if (shape < 3) continue;
+        try w.print(",\"{s}\":", .{name});
+        if (shape == 3) {
+            try w.writeAll(bad[random.uintLessThan(usize, bad.len)]);
+        } else if (shape < 12) {
+            try w.print("{d}", .{random.uintLessThan(u32, 30)});
+        } else {
+            try w.print("{d}", .{random.float(f64) * 30});
+        }
+    }
+    try w.writeByte('}');
+}
+
+fn write_random_snapshot(random: std.Random, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (random.uintLessThan(u32, 50) == 0) return w.writeAll("{\"rates\":");
+    if (random.uintLessThan(u32, 50) == 0) return w.writeAll("{\"tiers\":[]}");
+    try w.writeAll("{\"rates\":");
+    try write_random_rates(random, w);
+    const shape = random.uintLessThan(u32, 20);
+    if (shape == 0) try w.writeAll(",\"tiers\":null");
+    if (shape > 5) {
+        try w.writeAll(",\"tiers\":[");
+        const tiers_len = if (shape == 6) TIERS_MAX + 1 else random.uintAtMost(u32, 3);
+        for (0..tiers_len) |index| {
+            if (index > 0) try w.writeByte(',');
+            const fault = random.uintLessThan(u32, 60);
+            const above = random.uintLessThan(u32, 300_000);
+            switch (fault) {
+                0 => try w.writeAll("{\"above_tokens\":-5"),
+                1 => try w.writeAll("{\"above_tokens\":1.5"),
+                2 => try w.writeAll("{\"above\":1"),
+                else => try w.print("{{\"above_tokens\":{d}", .{above}),
+            }
+            if (fault != 3) {
+                try w.writeAll(",\"rates\":");
+                try write_random_rates(random, w);
+            }
+            try w.writeByte('}');
+        }
+        try w.writeByte(']');
+    }
+    try w.writeByte('}');
+}
+
+test "spend prices: typed snapshot rates cost the same as the JSON snapshot" {
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const random = prng.random();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sources: [std.meta.tags(CostSource).len]u32 = @splat(0);
+    var buffer: [8192]u8 = undefined;
+    for (0..3000) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        var w: std.Io.Writer = .fixed(&buffer);
+        try write_random_snapshot(random, &w);
+        const snapshot = w.buffered();
+        errdefer std.debug.print("snapshot: {s}\n", .{snapshot});
+        for (0..4) |_| {
+            const cache_write = random.uintLessThan(u64, 50_000);
+            const tokens: Tokens = .{
+                .input = random.uintLessThan(u64, 250_000),
+                .output = random.uintLessThan(u64, 20_000),
+                .cache_read = if (random.boolean()) random.uintLessThan(u64, 250_000) else 0,
+                .cache_write = if (random.boolean()) cache_write else 0,
+                .cache_write_1h = random.uintLessThan(u64, 4) * cache_write / 4,
+            };
+            try testing.expectEqual(
+                try json_cost_of(arena, snapshot, tokens),
+                try cost_of(arena, snapshot, tokens),
+            );
+            const input: UsageInput = .{
+                .tokens = tokens,
+                .model_calls = random.uintLessThan(u32, 4),
+                .reported_cost_usd = switch (random.uintLessThan(u32, 8)) {
+                    0, 1 => random.float(f64),
+                    2 => 0,
+                    3 => -1,
+                    else => null,
+                },
+            };
+            const expected = try json_breakdown_of(arena, snapshot, input);
+            try testing.expectEqual(expected, try breakdown_of(arena, snapshot, input));
+            sources[@backingInt(expected.source)] += 1;
+        }
+    }
+    for (sources) |seen| try testing.expect(seen > 100);
 }
