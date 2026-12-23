@@ -4,6 +4,7 @@ const app = @import("../routes.zig").app;
 const Cx = app.Cx(@This());
 
 pub fn draw(_: *@This(), cx: *Cx) Cx.Error!void {
+    if (cx.services.screens) |screens| try screens.draw_window(cx.ui);
     try cx.outlet();
 }
 

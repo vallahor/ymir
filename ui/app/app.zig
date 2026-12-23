@@ -609,6 +609,8 @@ pub const App = struct {
     pending_rename_len: u16 = 0,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
+    /// The page tree, from the first frame on.
+    pages: ?*@import("legacy.zig").Pages = null,
     /// Where each panel docks: the tree that the cards row draws.
     dock: dock_file.Tree = .default,
     /// The dock tree before the last Reset or Load layout: Undo in its notice takes it back.
@@ -930,6 +932,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
+        if (app.pages) |pages| pages.destroy(app.gpa);
         app.held_mail.deinit();
         if (app.snapshot_job) |*job| job.deinit();
         app.warm_sessions.deinit();
@@ -4262,6 +4265,15 @@ pub const App = struct {
     /// A popup takes the keys before the panes: the card and the navigation take them all; the
     /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
+        const pages = app.pages orelse pages: {
+            app.pages = try .create(app.gpa);
+            break :pages app.pages.?;
+        };
+        return pages.run(app, ctx);
+    }
+
+    /// All of the window. The page tree calls it.
+    pub fn draw_window(app: *App, ctx: *Context) Error!void {
         app.settle_overlay_focus(ctx);
         defer app.settle_overlay_focus(ctx);
         const frame_metrics = &ctx.metrics;

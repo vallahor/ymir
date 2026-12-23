@@ -36,3 +36,31 @@ test "routes: a session that comes back from the disk has its own dock" {
         bytes.written(),
     );
 }
+test "routes: the route is the session on screen, and a /btw session has the page of its parent" {
+    const App = @import("app.zig").App;
+    var old: App = .init(testing.allocator);
+    defer old.deinit();
+    const ctx = try titan.Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var t: titan.testing.Testing =
+        .init(testing.allocator, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &old);
+    const router = &old.pages.?.router;
+    try testing.expect(router.route == .home);
+
+    try old.btw.set("s_a", "s_side");
+    const steps = [_]struct { open: []const u8, page: []const u8 }{
+        .{ .open = "s_a", .page = "s_a" },
+        .{ .open = "s_b", .page = "s_b" },
+        .{ .open = "s_side", .page = "s_a" },
+    };
+    for (steps) |step| {
+        try old.set_current(step.open);
+        _ = try t.settle(ctx, &old);
+        try testing.expectEqualStrings(step.page, router.route.chat.session.id.slice());
+    }
+    try old.leave_session();
+    _ = try t.settle(ctx, &old);
+    try testing.expect(router.route == .home);
+}

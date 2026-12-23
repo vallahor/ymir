@@ -21,7 +21,7 @@ pub const positional: Site = .{ .file = "elements.zig", .function = "position_sr
 // Separate trees under these legacy scopes restart child position at zero. The root
 // scopes need names at their mounts (I4). Do not exempt named ids or other callers.
 pub const POSITIONAL_PARENTS = [_]Site{
-    .{ .file = "app.zig", .function = "run" },
+    .{ .file = "app.zig", .function = "draw_window" },
     .{ .file = "app.zig", .function = "draw_popup" },
     .{ .file = "palette.zig", .function = "draw_model_popup" },
     .{ .file = "timeline_view.zig", .function = "draw" },
