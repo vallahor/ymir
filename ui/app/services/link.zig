@@ -916,6 +916,41 @@ fn release_error_text(err: Error) []const u8 {
     };
 }
 
+fn is_prompt(action: ReportAction) bool {
+    return switch (action) {
+        .intent => |tag| switch (tag) {
+            .submit, .send_prompt, .queue_action => true,
+            else => false,
+        },
+        .method => |method| method == .@"turn/start",
+        .open_folder, .session_details, .open_session, .load_diff => false,
+    };
+}
+
+/// The reason and the next step for a prompt that did not leave the app. The text of the
+/// prompt is in the draft, in its queue row or in the hold of its session.
+fn kept_prompt_text(err: Error) ?[]const u8 {
+    return switch (err) {
+        error.Backlog => "The server is behind with other requests. Your text is kept. " ++
+            "Send it again in a moment.",
+        error.CheckDelivery => "The server did not confirm an earlier prompt. " ++
+            "Your text is kept. Review the earlier text above the draft, then send again.",
+        error.QueueTooLarge => "The queue is full. Your text is kept. " ++
+            "Remove a queued prompt, or wait until one goes.",
+        error.LineTooLong, error.TooLarge => "The prompt is too large to send. " ++
+            "Your text is kept. Make it shorter or remove an image.",
+        error.TooMany => "The prompt has too many images. Your text is kept. " ++
+            "Remove an image, then send again.",
+        error.FinishEdit => "A queued prompt is open for an edit. Your text is kept. " ++
+            "Save or cancel the edit first.",
+        error.DraftTooLarge => "The queued prompt is too long for the draft. " ++
+            "Your text is kept in the queue. Send it or remove it there.",
+        error.OutOfMemory => "The app has no free memory. Your text is kept. " ++
+            "Close other apps, then send again.",
+        else => null,
+    };
+}
+
 /// Logs the structured failure of `action` and, according to `class` and
 /// `app.composer.notice_policy`, updates the composer notice. Lost link errors propagate.
 pub fn report_with(
@@ -992,6 +1027,10 @@ fn report_from(
     if (class == .background and policy == .release) return;
     if (class == .background and err == error.Timeout and host_silent_shown(app)) return;
 
+    if (is_prompt(action)) if (kept_prompt_text(err)) |text| {
+        app.composer.set_notice(.failure, "{s}", .{text});
+        return;
+    };
     const subagent_prefix: []const u8 = if (origin == .subagent) "Subagent: " else "";
     switch (policy) {
         .debug => switch (err) {
@@ -1162,6 +1201,7 @@ fn open_warm(
     cancel_session_async(client);
     client.set_snapshot_hydrated(null);
     if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
+    queue_link.show_turn_start(app, arena);
     if (before.len > 0 and !std.mem.eql(u8, before, id)) {
         try keep_left(app, client, before);
     }
@@ -1424,6 +1464,7 @@ fn show_opened(
         );
     }
     if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
+    queue_link.show_turn_start(app, arena);
     if (details == .connected) {
         if (!snapshot_hydrated) try read_session(app, client, arena, id);
         _ = try load_model_catalog(app, client, arena, id);
@@ -2137,7 +2178,8 @@ fn perform_intent(
         .open_worktree => |index| try open_start_worktree(app, client, arena, index),
         .submit => |mode| submit(app, client, arena, project, mode) catch |err|
             try check_history(app, client, arena, err),
-        .send_prompt => try send_prompt(app, client, arena, project),
+        .send_prompt => send_prompt(app, client, arena, project) catch |err|
+            try check_history(app, client, arena, err),
         .compact => if (app.current()) |id| try compact(client, arena, id),
         .btw => |which| _ = try btw_open(app, client, arena, which),
         .btw_leave => try btw_leave(app, client, arena),
@@ -2238,7 +2280,7 @@ fn perform_intent(
         },
         .refresh_projects => try load_sessions(app, client, arena, project),
     }
-    if (app.pending_turn_start != null) {
+    if (app.queues.turn_starts() > 0) {
         _ = try drain_async(app, client, arena, project);
     }
     if (app.plan.take_read()) try begin_read_plan_async(app, client, project);
@@ -3517,7 +3559,11 @@ fn submit(
         const kept = try arena.dupe(u8, typed);
         // Emptied before the side session shows: the switch keeps this draft.
         app.composer.sent();
-        if (!try btw_open(app, client, arena, .side)) {
+        const shown = btw_open(app, client, arena, .side) catch |err| {
+            queue_link.keep_text(app, kept);
+            return err;
+        };
+        if (!shown) {
             app.composer.set_text(kept);
             return;
         }
@@ -3568,21 +3614,25 @@ fn submit(
             return;
         },
         .set => |sb_mode| {
+            const kept = try arena.dupe(u8, typed);
             app.composer.sent();
-            try write_sandbox(app, client, arena, session, .{
+            write_sandbox(app, client, arena, session, .{
                 .set = .{
                     .scope = .session,
                     .key = .sandbox,
                     .value = .{ .sandbox = sb_mode },
                 },
-            });
+            }) catch |err| {
+                queue_link.keep_text(app, kept);
+                return err;
+            };
             return;
         },
     }
-    if (mode == .queue and
-        (app.turn_running() or app.command_running() or app.has_pending_turn_start(session)))
+    if (app.has_pending_turn_start(session) or
+        (mode == .queue and (app.turn_running() or app.command_running())))
     {
-        return queue_link.enqueue(app, session);
+        return queue_link.enqueue(app, session, mode);
     }
     try queue_link.submit(app, client, arena, mode);
 }
@@ -3601,6 +3651,7 @@ fn send_prompt(
     }
     const body = try arena.dupe(u8, raw);
     app.clear_direct_prompt();
+    errdefer queue_link.keep_text(app, body);
     var draft: ?DraftSettings = null;
     if (app.current() == null) {
         const captured = capture_draft(app);
@@ -3613,7 +3664,7 @@ fn send_prompt(
     if (app.pin_draft_settings) try pin_draft_settings(app, client, arena, draft);
     const session = try arena.dupe(u8, app.current().?);
     if (app.turn_running() or app.command_running() or app.has_pending_turn_start(session)) {
-        return queue_link.enqueue_text(app, session, body);
+        return queue_link.enqueue_text(app, session, body, .queue);
     }
     try queue_link.submit_direct(app, client, arena, body, .queue);
     app.btw.mark_asked(session, body);
@@ -6064,7 +6115,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             if (exit_msg.len > 0) {
                 app.toasts.push_error(exit_msg, app.toasts.live_ms orelse 0);
             }
-            queue_link.recover_parked(app.gpa, q, &slot.pending) catch |err| {
+            queue_link.recover_parked(app.gpa, slot) catch |err| {
                 app.composer.set_notice(
                     .failure,
                     "Recovery held in {s}: {t}",
@@ -6751,7 +6802,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
             changed = true;
             if (waits_for_late_reply(app, view.kind, tag, view.extensions)) {
                 client.extend_async(view.id);
-                if (view.kind == .turn_start) queue_link.mark_late(app, arena);
+                if (view.kind == .turn_start) queue_link.mark_late(app, arena, view.id);
                 show_host_silent(app);
                 continue;
             }
@@ -7928,7 +7979,7 @@ fn apply_subagents_list(
 
 /// Preserve the app projection while the transport is offline or stopping.
 pub fn freeze_deliveries(app: *App) void {
-    queue_link.freeze_pending_turn_start(app);
+    queue_link.freeze_turn_starts(app);
     if (host_silent_shown(app)) app.composer.clear_notice();
     app.open_details = null;
     app.open_palette_due = false;

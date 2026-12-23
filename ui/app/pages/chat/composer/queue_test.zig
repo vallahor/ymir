@@ -910,6 +910,129 @@ test "queue controls: Command Shift Enter steers the first item only with an emp
     try s.requests(&.{&.{ "turn/start", "first", "\"mode\":\"steer\"" }});
 }
 
+test "queue controls: paused rows wait for Send now, and a waiting steer can go back" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("first");
+    try s.enqueue("second");
+    const q = s.app.local_queue().?;
+    q.pause(.row);
+    _ = try s.event(END);
+    try s.dispatch();
+    try t.expect(q.due);
+    try t.expectEqual(1, s.client.next_id);
+
+    // The row of a waiting steer has the look and the way back of a pending steer.
+    q.modes[1] = .steer;
+    try s.frame();
+    try s.click("steer_back");
+    try t.expectEqual(.queue, q.modes[1]);
+    try t.expectEqualStrings("second", q.text(1));
+    try t.expectEqual(1, s.client.next_id);
+
+    try s.reply(0, "\"result\":{\"item\":\"u_7\",\"queued\":false,\"seq\":7}");
+    try s.click("queue_send");
+    try t.expectEqual(.none, q.paused);
+    try t.expectEqual(1, q.count);
+    try s.requests(&.{&.{ "turn/start", "first" }});
+}
+
+test "queue controls: a paused steer row tells that it waits, and Send now sends it" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("steer one");
+    const q = s.app.local_queue().?;
+    q.modes[0] = .steer;
+    try s.frame();
+    try t.expect(!s.visible("Waits for you"));
+    q.pause(.row);
+    try s.frame();
+    try t.expect(s.visible("Waits for you"));
+    try s.view.move_to(s.ctx, "steer_edit");
+    try s.frame();
+    s.view.clock_ms += 500;
+    try s.frame();
+    try t.expect(s.visible("saving sends it"));
+    try t.expect(!s.visible("back from the agent"));
+    try s.reply(0, "\"result\":{\"item\":\"u_7\",\"queued\":true,\"seq\":7}");
+    try s.click("queue_send");
+    try t.expectEqual(0, q.count);
+    try s.requests(&.{&.{ "turn/start", "steer one", "\"mode\":\"steer\"" }});
+}
+
+test "queue controls: save of a paused steer row sends the edited text" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("steer one");
+    const q = s.app.local_queue().?;
+    q.modes[0] = .steer;
+    q.pause(.row);
+    try s.frame();
+    try s.click("steer_edit");
+    s.app.composer.set_text("edited steer");
+    try s.reply(0, "\"result\":{\"item\":\"u_7\",\"queued\":true,\"seq\":7}");
+    try s.key(.enter, .{});
+    try t.expectEqual(0, q.count);
+    try s.requests(&.{&.{ "turn/start", "edited steer", "\"mode\":\"steer\"" }});
+}
+
+test "queue controls: a failed prompt sent again during a turn goes before the paused rows" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("two");
+    try s.enqueue("three");
+    const q = s.app.local_queue().?;
+    q.pause(.draft);
+    s.app.composer.set_text("one");
+    try s.key(.enter, .{});
+    for ([_][]const u8{ "one", "two", "three" }, 0..) |text, i|
+        try t.expectEqualStrings(text, q.text(@intCast(i)));
+    try t.expectEqual(.none, q.paused);
+    try t.expectEqual(1, s.client.next_id);
+    // A row that failed in its place keeps it: a new prompt goes last.
+    q.pause(.row);
+    s.app.composer.set_text("four");
+    try s.key(.enter, .{});
+    try t.expectEqualStrings("one", q.text(0));
+    try t.expectEqualStrings("four", q.text(3));
+}
+
+test "queue controls: rows behind an unconfirmed prompt wait after the user drops its text" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("one");
+    try s.reply(0, "\"result\":{}");
+    try s.click("queue_send");
+    const q = s.app.local_queue().?;
+    try t.expectEqual(.send, q.hold.kind);
+    // This prompt comes while the first one is uncertain: it waits behind it.
+    s.app.composer.set_text("two");
+    try s.key(.enter, .{});
+    try t.expectEqualStrings("two", q.text(0));
+    try s.frame();
+    try t.expect(s.visible("Waits for you"));
+    try s.view.move_to(s.ctx, "queue_send");
+    try s.frame();
+    s.view.clock_ms += 500;
+    try s.frame();
+    try t.expect(s.visible("check that first"));
+    try s.click("queue_review");
+    try t.expectEqualStrings("one", s.app.composer.text());
+    s.app.composer.set_text("");
+    _ = try s.event(END);
+    try s.dispatch();
+    try s.frame();
+    try t.expect(s.visible("Waits for you"));
+    try t.expectEqual(2, s.client.next_id);
+}
+
 test "queue controls: pull a pending steer and retain its edited text on a failed reissue" {
     const prev_log = quiet_warnings();
     defer t.log_level = prev_log;
