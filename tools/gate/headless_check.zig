@@ -1935,12 +1935,64 @@ fn needs_files_host(name: []const u8) bool {
     return false;
 }
 
-/// Real-host fixture for `history_window`: a 260-item session on a private ymir-server host,
-/// so the GUI opens with the 200-item `auto` tail and fetches older items on scroll to top.
-fn history_window_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
-    const sid = "hw_long";
-    const total_items: u32 = 260;
-    const created_ms: i64 = 1_761_700_000_000;
+/// The scripts that open stored sessions on a private ymir-server host.
+const HistoryScript = enum {
+    history_window,
+    scroll_return_warm,
+    scroll_return_cold,
+    scroll_return_five,
+    scroll_return_width,
+    scroll_return_new,
+};
+
+/// One stored session of a `HistoryScript`. An item text is `prefix`, its number, and the body.
+const StoredSession = struct {
+    id: []const u8,
+    title: []const u8,
+    prefix: []const u8,
+    items: u32,
+    body: enum { short, long } = .short,
+};
+
+/// Longer than the 200-item `auto` tail: the GUI fetches the older items on scroll to top.
+const HISTORY_WINDOW = [_]StoredSession{
+    .{ .id = "hw_long", .title = "History window", .prefix = "HW", .items = 260 },
+};
+
+/// Two sessions to switch between, and enough others to push the first one out of the warm pool.
+const SCROLL_RETURN = [_]StoredSession{
+    .{ .id = "sr_one", .title = "Return one", .prefix = "ONE", .items = 700, .body = .long },
+    .{ .id = "sr_two", .title = "Return two", .prefix = "TWO", .items = 90, .body = .long },
+} ++ fillers: {
+    var out: [13]StoredSession = undefined;
+    for (&out, 'A'..) |*session, letter| {
+        const name = [_]u8{letter};
+        session.* = .{
+            .id = "sr_fill_" ++ name,
+            .title = "Filler " ++ name,
+            .prefix = "FILL" ++ name,
+            .items = 2,
+        };
+    }
+    break :fillers out;
+};
+
+const LONG_BODY = " The reader keeps the place in this answer while other sessions open, load and " ++
+    "close. This text wraps to a number of lines that changes with the width of the window, so " ++
+    "a kept line offset is a real position in the answer and not only the first line of it. " ++
+    "The last words of the answer make one more line at the usual width of the chat column.";
+
+/// Stores the sessions of `script` for a private ymir-server host; the GUI opens the first one.
+fn history_setup(ctx: *Ctx, job: *Job, index: usize, script: HistoryScript) Fatal!RealSetup {
+    const sessions: []const StoredSession = switch (script) {
+        .history_window => &HISTORY_WINDOW,
+        .scroll_return_warm,
+        .scroll_return_cold,
+        .scroll_return_five,
+        .scroll_return_width,
+        .scroll_return_new,
+        => &SCROLL_RETURN,
+    };
     var vars, const work = try vars_of(ctx, index);
     const base = common.dir_name(work);
     const project = try init_project(ctx, try child_dir(ctx, base, "proj"), vars, false);
@@ -1950,6 +2002,53 @@ fn history_window_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
     try guard_job(ctx, job, project, work, vars, &.{expected_socket});
 
     const local_dir = try ctx.join(&.{ project, ".ymir", "local" });
+    for (sessions, 0..) |session, order| {
+        try store_session(ctx, project, local_dir, session, @intCast(order));
+    }
+
+    // A turn of about two seconds: its answer comes while another session is open.
+    const fake_argv = &.{
+        ctx.server, "fake-provider", "--text", "NEWREPLY has come.", "--delay", "700",
+    };
+    const fake, const url = try spawn_ready(
+        ctx,
+        try clean(ctx, fake_argv, vars),
+        work,
+        "listening on ",
+        "the fake provider",
+    );
+    try ctx.expect(loopback_port(url) != null, "refuse invalid loopback fake provider URL", .{});
+    vars.set("YMIR_PROVIDER_FAKE_URL", url);
+    vars.set("YMIR_PROVIDER_FAKE_MODELS", "m");
+    vars.set("YMIR_MODEL", "fake/m");
+    vars.set("YMIR_HEADLESS_REAL", "1");
+    const host_argv = &.{ ctx.server, "--host", "--state", state, "--project", project };
+    const host, const address = try spawn_ready(
+        ctx,
+        try clean(ctx, host_argv, vars),
+        work,
+        "ready unix:",
+        "the history_window host",
+    );
+    const same = std.mem.eql(u8, address, expected_socket);
+    try ctx.expect(same, "refuse unexpected host socket: {s}", .{address});
+    job.project = project;
+    job.session = sessions[0].id;
+    job.socket = expected_socket;
+    return .{ vars, work, try ctx.arena.dupe(Handle, &.{ fake, host }) };
+}
+
+/// Writes `session` as the host stores it. The session with the least `order` is the newest.
+fn store_session(
+    ctx: *Ctx,
+    project: []const u8,
+    local_dir: []const u8,
+    session: StoredSession,
+    order: u32,
+) Fatal!void {
+    const sid = session.id;
+    const total_items = session.items;
+    const created_ms = 1_761_700_000_000 - @as(i64, order) * std.time.ms_per_min;
     const sess_dir = try ctx.join(&.{ local_dir, "sessions", sid });
     try safe_check(ctx, ctx.root.?, project, &.{ local_dir, sess_dir });
     std.Io.Dir.cwd().createDirPath(ctx.io, sess_dir) catch |err|
@@ -1963,11 +2062,13 @@ fn history_window_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
     sdb.exec("BEGIN") catch |err| return ctx.die("history_window begin: {t}", .{err});
     {
         var meta = sdb.prepare(
-            "INSERT INTO meta(k, id, created, title) VALUES (0, ?, ?, 'History window')",
+            "INSERT INTO meta(k, id, created, title) VALUES (0, ?, ?, ?)",
         ) catch |err| return ctx.die("history_window meta: {t}", .{err});
         defer meta.finalize();
         meta.bind_text(1, sid) catch |err| return ctx.die("history_window meta: {t}", .{err});
         meta.bind_int(2, created_ms) catch |err|
+            return ctx.die("history_window meta: {t}", .{err});
+        meta.bind_text(3, session.title) catch |err|
             return ctx.die("history_window meta: {t}", .{err});
         _ = meta.step() catch |err| return ctx.die("history_window meta: {t}", .{err});
     }
@@ -1978,21 +2079,27 @@ fn history_window_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
         ) catch |err| return ctx.die("history_window event: {t}", .{err});
         defer ev.finalize();
         var it = sdb.prepare(
-            "INSERT INTO item(id, seq, kind, data) VALUES (?, ?, 'user_message', ?)",
+            "INSERT INTO item(id, seq, kind, data) VALUES (?, ?, ?, ?)",
         ) catch |err| return ctx.die("history_window item: {t}", .{err});
         defer it.finalize();
-        var id_buf: [24]u8 = undefined;
-        var data_buf: [192]u8 = undefined;
+        var id_buf: [40]u8 = undefined;
+        var data_buf: [768]u8 = undefined;
         for (0..total_items) |i| {
             const seq: i64 = @intCast(i + 1);
-            const item_id = std.mem.print(&id_buf, "hw_{d}", .{i}) catch unreachable;
+            const item_id = std.mem.print(&id_buf, "{s}_{d}", .{ sid, i }) catch
+                return ctx.die("history_window: a session id is too long", .{});
+            const kind: []const u8, const text: []const u8 =
+                if (session.body == .short or i % 5 == 0)
+                    .{ "user_message", " history item" }
+                else
+                    .{ "agent_message", LONG_BODY };
             const payload = std.mem.print(
                 &data_buf,
-                "{{\"id\":\"hw_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "{{\"id\":\"{s}\",\"kind\":\"{s}\",\"status\":\"completed\"," ++
                     "\"at\":\"2026-01-01T00:00:00Z\"," ++
-                    "\"data\":{{\"text\":\"HW{d:0>3} history item\"}}}}",
-                .{ i, i },
-            ) catch unreachable;
+                    "\"data\":{{\"text\":\"{s}{d:0>3}{s}\"}}}}",
+                .{ item_id, kind, session.prefix, i, text },
+            ) catch return ctx.die("history_window: an item is too long", .{});
             ev.reset();
             ev.bind_int(1, seq) catch |err| return ctx.die("history_window ev: {t}", .{err});
             ev.bind_text(2, item_id) catch |err|
@@ -2004,7 +2111,9 @@ fn history_window_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
             it.bind_text(1, item_id) catch |err|
                 return ctx.die("history_window it: {t}", .{err});
             it.bind_int(2, seq) catch |err| return ctx.die("history_window it: {t}", .{err});
-            it.bind_text(3, payload) catch |err|
+            it.bind_text(3, kind) catch |err|
+                return ctx.die("history_window it: {t}", .{err});
+            it.bind_text(4, payload) catch |err|
                 return ctx.die("history_window it: {t}", .{err});
             _ = it.step() catch |err| return ctx.die("history_window it: {t}", .{err});
         }
@@ -2019,32 +2128,18 @@ fn history_window_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
     {
         var ps = pdb.prepare(
             "INSERT INTO session(id, kind, title, created, last_seq, last_active) " ++
-                "VALUES (?, 'user', 'History window', ?, ?, ?)",
+                "VALUES (?, 'user', ?, ?, ?, ?)",
         ) catch |err| return ctx.die("history_window ps: {t}", .{err});
         defer ps.finalize();
         ps.bind_text(1, sid) catch |err| return ctx.die("history_window ps: {t}", .{err});
-        ps.bind_int(2, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
-        ps.bind_int(3, total_items) catch |err|
+        ps.bind_text(2, session.title) catch |err|
             return ctx.die("history_window ps: {t}", .{err});
-        ps.bind_int(4, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(3, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(4, total_items) catch |err|
+            return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(5, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
         _ = ps.step() catch |err| return ctx.die("history_window ps: {t}", .{err});
     }
-
-    vars.set("YMIR_HEADLESS_REAL", "1");
-    const host_argv = &.{ ctx.server, "--host", "--state", state, "--project", project };
-    const host, const address = try spawn_ready(
-        ctx,
-        try clean(ctx, host_argv, vars),
-        work,
-        "ready unix:",
-        "the history_window host",
-    );
-    const same = std.mem.eql(u8, address, expected_socket);
-    try ctx.expect(same, "refuse unexpected host socket: {s}", .{address});
-    job.project = project;
-    job.session = sid;
-    job.socket = expected_socket;
-    return .{ vars, work, try ctx.arena.dupe(Handle, &.{host}) };
 }
 
 fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
@@ -2115,8 +2210,8 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
                     },
                     else => |rest| return rest,
                 }
-            } else if (std.mem.eql(u8, job.name, "history_window")) {
-                if (history_window_setup(ctx, job, next_index)) |set| {
+            } else if (std.meta.stringToEnum(HistoryScript, job.name)) |script| {
+                if (history_setup(ctx, job, next_index, script)) |set| {
                     vars, work, job.extra = set;
                 } else |err| switch (err) {
                     error.Fatal => {
