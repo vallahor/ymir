@@ -1083,6 +1083,9 @@ pub const Run = struct {
     resume_text: []const u8 = "",
     /// `resume_text` holds the orchestrator's text (a resume, a steer), not a scheduler notice.
     resume_task: bool = false,
+    /// The next start sends the workflow context again: its work came back from a check or a
+    /// review. A later restart of the same turn has the context in its transcript.
+    context_due: bool = false,
     /// The head of the resume note of the end that the next start resumes from
     /// (`resume_note.head`); the runner adds the facts it reads. Empty: no note.
     note: []const u8 = "",
@@ -1151,6 +1154,9 @@ pub const Run = struct {
     workflow_name: []const u8 = "",
     /// Durable workflow arguments as JSON (empty: none).
     workflow_args: []const u8 = "",
+    /// The `context` items of workflow.start as JSON (workflow_context.zig; empty: none). Each
+    /// agent of the workflow reads them from this row at its start.
+    workflow_context: []const u8 = "",
     /// Nesting depth of a workflow run (0 = top-level).
     workflow_depth: u32 = 0,
     /// Execution mode for a workflow run (`role == .workflow`).

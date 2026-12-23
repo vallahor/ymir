@@ -15,6 +15,7 @@ const backlog = @import("backlog.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
+const workflow_context = @import("workflow_context.zig");
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const requests_module = @import("requests.zig");
@@ -1478,6 +1479,40 @@ test "subagents scheduler: resume a failed subagent from its row after restart" 
     const answer = try row_answer(s.db, source.id);
     defer testing.allocator.free(answer);
     try testing.expectEqualStrings("last turn", answer);
+}
+
+test "subagents scheduler: a rework gets the workflow context again and a host restart does not" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const id = "yw_stage";
+    const DueRow = struct {
+        /// What the runner of the run reads from its row at the start.
+        fn read(db: Db) !bool {
+            var row = try db_module.run_get(db, testing.allocator, id) orelse
+                return error.MissingRun;
+            defer row.deinit(testing.allocator);
+            try testing.expect(row.resume_text.len > 0);
+            return workflow_context.due(row);
+        }
+    };
+    {
+        var s = rig.scheduler();
+        defer s.deinit();
+        const index = try s.start(try new_run(id, "sup:s1", false));
+        try testing.expect(workflow_context.due(s.actor.get(index).*));
+        try s.send(.{ .report = .{ .run = index, .status = .pass } });
+        try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
+        try testing.expectEqual(run_module.State.done, s.actor.get(index).state);
+        try testing.expect(try s.resume_for_rework("sup:s1", id, "correct the failed check"));
+        try testing.expectEqual(run_module.State.running, s.actor.get(index).state);
+        try testing.expect(try DueRow.read(rig.t.db));
+    }
+    var s = rig.scheduler();
+    defer s.deinit();
+    _ = try s.recover();
+    const index = s.actor.find(id) orelse return error.MissingRun;
+    try testing.expectEqual(run_module.State.running, s.actor.get(index).state);
+    try testing.expect(!try DueRow.read(rig.t.db));
 }
 
 fn adopted_events(db: Db) !i64 {
