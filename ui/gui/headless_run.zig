@@ -4420,6 +4420,11 @@ const Runner = struct {
                 }
                 try runner.settle();
             },
+            .disk_free => |gib| {
+                runner.app.status.disk_free_fixed = @as(u64, gib) << 30;
+                runner.app.status.disk_check_at_ms = 0;
+                try runner.settle();
+            },
             .usage_host => |host| {
                 try runner.start_usage(host.unix_ms, runner.text(host.methods));
                 try runner.settle();
