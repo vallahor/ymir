@@ -3407,6 +3407,7 @@ test "script card: a running script after deltas, scroll and resize draws as in 
         try testing.expectEqualStrings(try running_script_frame(&g), warm);
     }
 }
+
 test "script card: after a repair both views show, mark and copy the code of that view" {
     const raw = "local s = \"a\nb\"\nfail(s)\nc()";
     const ran = "local s = \"a\\nb\"\nfail(s)\nc()";
