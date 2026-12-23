@@ -15,7 +15,7 @@ scans `ui/` and fails on an import in the wrong direction; `zig build check` run
 | L0 | Platform | `ui/gui/`, `ui/tui/` | windows, terminal, input devices, GPU or cell output |
 | L1 | Core | `ui/ymui/` (context, element tree, ids, events, primitives) | frames, hit tests, focus, the draw list (no generic widgets) |
 | L2 | Levi | `ui/ymui/levi/` | layout only: style, solver, caches, snapping |
-| L3 | Titan | `ui/ymui/titan/` (`controls/`, `overlays/`, `containers/`, `shell/`, `content/`, `layout/`, `gallery/`) | tokens, recipes, behaviors, reusable controls, design systems |
+| L3 | Titan | `ui/ymui/titan/` (`controls/`, `overlays/`, `containers/`, `shell/`, `content/`, `layout/`, `route/`, `gallery/`) | tokens, recipes, behaviors, reusable controls, design systems, the router (`docs/titan/routes.md`) |
 | L4 | App components | `ui/app/components/` and the app folders | ymir widgets built from Titan |
 | L5 | Pages and layouts | `ui/app/` pages, layouts and state | screens, routes and app state |
 
@@ -84,6 +84,7 @@ tagged-union response; state never imports a drawing module. A widget that every
 - `docs/titan/levi.md`: the layout engine.
 - `docs/titan/design-system.md`: tokens, recipes, parts, slots and keyed state.
 - `docs/titan/components.md` and the generated `docs/titan/component-registry.md`: controls.
+- `docs/titan/routes.md`: routes, layouts and pages (`titan.route`), and who owns which state.
 - `docs/titan/testing.md`: windowless tests, the virtual clock and oracles.
 - `docs/titan/performance.md`: the frame budget and how to measure it.
 - `docs/titan/api-index.md`: one line per public Levi and Titan symbol.

@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3524 entries.
+3656 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3018)
+## titan (3150)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -2635,239 +2635,401 @@ titan.tokens | module | ui/ymui/titan/root.zig:13 | const tokens = @import("toke
 titan.controls | module | ui/ymui/titan/root.zig:14 | const controls = @import("controls/root.zig")
 titan.overlays | module | ui/ymui/titan/root.zig:15 | const overlays = @import("overlays/root.zig")
 titan.containers | module | ui/ymui/titan/root.zig:16 | const containers = @import("containers/root.zig")
-titan.shell | module | ui/ymui/titan/root.zig:17 | const shell = @import("shell/root.zig")
-titan.content | module | ui/ymui/titan/root.zig:18 | const content = @import("content/root.zig")
-titan.layout | module | ui/ymui/titan/root.zig:19 | const layout = @import("layout/root.zig")
-titan.gallery_mod | module | ui/ymui/titan/root.zig:20 | const gallery_mod = @import("gallery/root.zig")
-titan.testing | module | ui/ymui/titan/root.zig:21 | const testing = @import("testing/root.zig")
-titan.components | module | ui/ymui/titan/root.zig:22 | const components = @import("components.zig")
-titan.cached | alias | ui/ymui/titan/root.zig:23 | const cached = layout.cached.cached
-titan.CachedKey | alias | ui/ymui/titan/root.zig:24 | const CachedKey = layout.cached.CachedKey
-titan.List | alias | ui/ymui/titan/root.zig:25 | const List = layout.List
-titan.MeasuredList | alias | ui/ymui/titan/root.zig:26 | const MeasuredList = layout.MeasuredList
-titan.ScrollArea | alias | ui/ymui/titan/root.zig:27 | const ScrollArea = layout.ScrollArea
-titan.recipe | module | ui/ymui/titan/root.zig:28 | const recipe = @import("recipe.zig")
-titan.state | module | ui/ymui/titan/root.zig:29 | const state = @import("state.zig")
-titan.scope | module | ui/ymui/titan/root.zig:30 | const scope = @import("scope.zig")
-titan.parts | module | ui/ymui/titan/root.zig:31 | const parts = @import("parts.zig")
-titan.recipes | module | ui/ymui/titan/root.zig:32 | const recipes = @import("recipes.zig")
-titan.core | module | ui/ymui/titan/root.zig:33 | const core = @import("core.zig")
-titan.ds | module | ui/ymui/titan/root.zig:34 | const ds = @import("ds.zig")
-titan.inspector | module | ui/ymui/titan/root.zig:35 | const inspector = @import("inspector.zig")
-titan.Recipe | alias | ui/ymui/titan/root.zig:37 | const Recipe = recipe.Recipe
-titan.StylePatch | alias | ui/ymui/titan/root.zig:38 | const StylePatch = recipe.StylePatch
-titan.InteractionState | alias | ui/ymui/titan/root.zig:39 | const InteractionState = recipe.InteractionState
-titan.ResolvedStyle | alias | ui/ymui/titan/root.zig:40 | const ResolvedStyle = recipe.ResolvedStyle
-titan.PartOverrides | alias | ui/ymui/titan/root.zig:41 | const PartOverrides = parts.PartOverrides
-titan.PartSlots | alias | ui/ymui/titan/root.zig:42 | const PartSlots = parts.PartSlots
-titan.Runtime | alias | ui/ymui/titan/root.zig:43 | const Runtime = core.Runtime
-titan.CoreContext | alias | ui/ymui/titan/root.zig:44 | const CoreContext = core.CoreContext
-titan.DefaultDesignSystem | alias | ui/ymui/titan/root.zig:45 | const DefaultDesignSystem = ds.DefaultDesignSystem
-titan.validate_design_system | alias | ui/ymui/titan/root.zig:46 | const validate_design_system = ds.validate_design_system
-titan.With | alias | ui/ymui/titan/root.zig:47 | const With = ds.With
-titan.ui | const | ui/ymui/titan/root.zig:49 | const ui = With(DefaultDesignSystem) | The controls of the default design system, for screens that need no custom one.
-titan.layout_types | alias | ui/ymui/titan/root.zig:52 | const layout_types = ymui.layout_types
-titan.levi_frame | alias | ui/ymui/titan/root.zig:53 | const levi_frame = ymui.levi_frame
-titan.metrics | alias | ui/ymui/titan/root.zig:54 | const metrics = ymui.metrics
-titan.event | alias | ui/ymui/titan/root.zig:55 | const event = ymui.event
-titan.command | alias | ui/ymui/titan/root.zig:56 | const command = ymui.command
-titan.id | alias | ui/ymui/titan/root.zig:57 | const id = ymui.id
-titan.a11y | alias | ui/ymui/titan/root.zig:58 | const a11y = ymui.a11y
-titan.focus | alias | ui/ymui/titan/root.zig:59 | const focus = ymui.focus
-titan.scroll | alias | ui/ymui/titan/root.zig:60 | const scroll = ymui.scroll
-titan.text_edit | alias | ui/ymui/titan/root.zig:61 | const text_edit = ymui.text_edit
-titan.text_wrap | alias | ui/ymui/titan/root.zig:62 | const text_wrap = ymui.text_wrap
-titan.animation | alias | ui/ymui/titan/root.zig:63 | const animation = ymui.animation
-titan.anim_step | alias | ui/ymui/titan/root.zig:64 | const anim_step = ymui.anim_step
-titan.spin_angle | alias | ui/ymui/titan/root.zig:65 | const spin_angle = ymui.spin_angle
-titan.renderer | alias | ui/ymui/titan/root.zig:66 | const renderer = ymui.renderer
-titan.view | alias | ui/ymui/titan/root.zig:67 | const view = ymui.view
-titan.zones | alias | ui/ymui/titan/root.zig:68 | const zones = ymui.zones
-titan.context | alias | ui/ymui/titan/root.zig:69 | const context = ymui.context
-titan.element | alias | ui/ymui/titan/root.zig:70 | const element = ymui.element
-titan.elements | alias | ui/ymui/titan/root.zig:71 | const elements = ymui.elements
-titan.component | alias | ui/ymui/titan/root.zig:72 | const component = ymui.component
-titan.style | alias | ui/ymui/titan/root.zig:73 | const style = ymui.style
-titan.themes | alias | ui/ymui/titan/root.zig:74 | const themes = ymui.themes
-titan.drag | alias | ui/ymui/titan/root.zig:75 | const drag = ymui.drag
-titan.layer | alias | ui/ymui/titan/root.zig:76 | const layer = ymui.layer
-titan.subtree_cache | alias | ui/ymui/titan/root.zig:77 | const subtree_cache = ymui.subtree_cache
-titan.measured_list | alias | ui/ymui/titan/root.zig:78 | const measured_list = ymui.measured_list
-titan.selection | alias | ui/ymui/titan/root.zig:79 | const selection = ymui.selection
-titan.markdown | alias | ui/ymui/titan/root.zig:80 | const markdown = ymui.markdown
-titan.gallery | alias | ui/ymui/titan/root.zig:81 | const gallery = gallery_mod.gallery
-titan.GalleryKit | alias | ui/ymui/titan/root.zig:82 | const GalleryKit = gallery_mod.GalleryKit
-titan.cells | alias | ui/ymui/titan/root.zig:83 | const cells = ymui.cells
-titan.capture | alias | ui/ymui/titan/root.zig:84 | const capture = ymui.capture
-titan.sim | alias | ui/ymui/titan/root.zig:85 | const sim = ymui.sim
-titan.conformance | alias | ui/ymui/titan/root.zig:86 | const conformance = gallery_mod.conformance
-titan.styled_label | alias | ui/ymui/titan/root.zig:87 | const styled_label = ymui.styled_label
-titan.Context | alias | ui/ymui/titan/root.zig:90 | const Context = ymui.Context
-titan.Id | alias | ui/ymui/titan/root.zig:91 | const Id = ymui.Id
-titan.Key | alias | ui/ymui/titan/root.zig:93 | const Key = ymui.id.Key | The key of a retained state slot or a keyed child.
-titan.KeyEvent | alias | ui/ymui/titan/root.zig:95 | const KeyEvent = ymui.event.Key | A keyboard key of an input event.
-titan.Event | alias | ui/ymui/titan/root.zig:96 | const Event = ymui.Event
-titan.EventList | alias | ui/ymui/titan/root.zig:97 | const EventList = ymui.EventList
-titan.Metrics | alias | ui/ymui/titan/root.zig:98 | const Metrics = ymui.Metrics
-titan.Rect | alias | ui/ymui/titan/root.zig:99 | const Rect = ymui.metrics.Rect
-titan.Size | alias | ui/ymui/titan/root.zig:100 | const Size = ymui.metrics.Size
-titan.Point | alias | ui/ymui/titan/root.zig:101 | const Point = ymui.metrics.Point
-titan.Unit | alias | ui/ymui/titan/root.zig:102 | const Unit = ymui.metrics.Unit
-titan.Color | alias | ui/ymui/titan/root.zig:103 | const Color = ymui.command.Rgba
-titan.Frame | alias | ui/ymui/titan/root.zig:104 | const Frame = ymui.Frame
-titan.ScrollHint | alias | ui/ymui/titan/root.zig:105 | const ScrollHint = ymui.ScrollHint
-titan.ScrollHints | alias | ui/ymui/titan/root.zig:106 | const ScrollHints = ymui.ScrollHints
-titan.Command | alias | ui/ymui/titan/root.zig:107 | const Command = ymui.Command
-titan.CopyError | alias | ui/ymui/titan/root.zig:108 | const CopyError = ymui.CopyError
-titan.CopyFailure | alias | ui/ymui/titan/root.zig:109 | const CopyFailure = ymui.CopyFailure
-titan.WordEditMode | alias | ui/ymui/titan/root.zig:110 | const WordEditMode = ymui.WordEditMode
-titan.ImageId | alias | ui/ymui/titan/root.zig:111 | const ImageId = ymui.ImageId
-titan.Overlay | alias | ui/ymui/titan/root.zig:112 | const Overlay = ymui.Overlay
-titan.begin | alias | ui/ymui/titan/root.zig:113 | const begin = ymui.begin
-titan.end | alias | ui/ymui/titan/root.zig:114 | const end = ymui.end
-titan.dispatch | alias | ui/ymui/titan/root.zig:115 | const dispatch = ymui.dispatch
-titan.box_begin | alias | ui/ymui/titan/root.zig:116 | const box_begin = ymui.box_begin
-titan.box_end | alias | ui/ymui/titan/root.zig:117 | const box_end = ymui.box_end
-titan.label | alias | ui/ymui/titan/root.zig:118 | const label = ymui.label
-titan.row_begin | alias | ui/ymui/titan/root.zig:119 | const row_begin = ymui.row_begin
-titan.row_end | alias | ui/ymui/titan/root.zig:120 | const row_end = ymui.row_end
-titan.column_begin | alias | ui/ymui/titan/root.zig:121 | const column_begin = ymui.column_begin
-titan.column_end | alias | ui/ymui/titan/root.zig:122 | const column_end = ymui.column_end
-titan.spacer | alias | ui/ymui/titan/root.zig:123 | const spacer = ymui.spacer
-titan.divider | alias | ui/ymui/titan/root.zig:124 | const divider = ymui.divider
-titan.list_item | alias | ui/ymui/titan/root.zig:125 | const list_item = ymui.list_item
-titan.Canvas | alias | ui/ymui/titan/root.zig:126 | const Canvas = ymui.Canvas
-titan.CanvasOptions | alias | ui/ymui/titan/root.zig:127 | const CanvasOptions = ymui.CanvasOptions
-titan.canvas_begin | alias | ui/ymui/titan/root.zig:128 | const canvas_begin = ymui.canvas_begin
-titan.canvas_end | alias | ui/ymui/titan/root.zig:129 | const canvas_end = ymui.canvas_end
-titan.images | alias | ui/ymui/titan/root.zig:130 | const images = ymui.images
-titan.image | alias | ui/ymui/titan/root.zig:131 | const image = ymui.image
-titan.Field | alias | ui/ymui/titan/root.zig:134 | const Field = controls.field
-titan.Badge | alias | ui/ymui/titan/root.zig:135 | const Badge = content.kit_badge
-titan.badges | alias | ui/ymui/titan/root.zig:136 | const badges = content.badges
-titan.Button | alias | ui/ymui/titan/root.zig:137 | const Button = controls.kit_button
-titan.Clipboard | alias | ui/ymui/titan/root.zig:138 | const Clipboard = controls.clipboard
-titan.IconButton | alias | ui/ymui/titan/root.zig:139 | const IconButton = controls.icon_button
-titan.Markdown | alias | ui/ymui/titan/root.zig:140 | const Markdown = content.markdown
-titan.Spinner | alias | ui/ymui/titan/root.zig:141 | const Spinner = content.spinner
-titan.Tag | alias | ui/ymui/titan/root.zig:142 | const Tag = content.tag
-titan.TextField | alias | ui/ymui/titan/root.zig:143 | const TextField = controls.text_field
-titan.Editor | alias | ui/ymui/titan/root.zig:144 | const Editor = controls.editor
-titan.Toggle | alias | ui/ymui/titan/root.zig:145 | const Toggle = controls.kit_toggle
-titan.toggles | alias | ui/ymui/titan/root.zig:146 | const toggles = controls.toggle_widget
-titan.toggle_button | alias | ui/ymui/titan/root.zig:147 | const toggle_button = toggles.toggle_button
-titan.Segmented | alias | ui/ymui/titan/root.zig:148 | const Segmented = controls.segmented
-titan.tooltip | alias | ui/ymui/titan/root.zig:149 | const tooltip = overlays.tooltip
-titan.Tooltip | alias | ui/ymui/titan/root.zig:150 | const Tooltip = tooltip.Tooltip
-titan.Checkbox | alias | ui/ymui/titan/root.zig:151 | const Checkbox = controls.checkbox
-titan.RadioGroup | alias | ui/ymui/titan/root.zig:152 | const RadioGroup = controls.radio
-titan.progress | alias | ui/ymui/titan/root.zig:153 | const progress = content.progress
-titan.progress_bar | alias | ui/ymui/titan/root.zig:154 | const progress_bar = progress.progress_bar
-titan.progress_ring_begin | alias | ui/ymui/titan/root.zig:155 | const progress_ring_begin = progress.progress_ring_begin
-titan.progress_ring_end | alias | ui/ymui/titan/root.zig:156 | const progress_ring_end = progress.progress_ring_end
-titan.RingOptions | alias | ui/ymui/titan/root.zig:157 | const RingOptions = progress.RingOptions
-titan.Slider | alias | ui/ymui/titan/root.zig:158 | const Slider = controls.slider
-titan.NumberInput | alias | ui/ymui/titan/root.zig:159 | const NumberInput = controls.number_input
-titan.dialog | alias | ui/ymui/titan/root.zig:160 | const dialog = overlays.dialog
-titan.Dialog | alias | ui/ymui/titan/root.zig:161 | const Dialog = dialog.Dialog
-titan.AlertDialog | alias | ui/ymui/titan/root.zig:162 | const AlertDialog = dialog.AlertDialog
-titan.popover | alias | ui/ymui/titan/root.zig:163 | const popover = overlays.popover
-titan.Popover | alias | ui/ymui/titan/root.zig:164 | const Popover = popover.Popover
-titan.Menu | alias | ui/ymui/titan/root.zig:165 | const Menu = overlays.menu
-titan.ContextMenu | alias | ui/ymui/titan/root.zig:166 | const ContextMenu = overlays.context_menu
-titan.toast_host | alias | ui/ymui/titan/root.zig:167 | const toast_host = overlays.toast_host
-titan.Toasts | alias | ui/ymui/titan/root.zig:168 | const Toasts = toast_host.Toasts
-titan.ToastHost | alias | ui/ymui/titan/root.zig:169 | const ToastHost = toast_host.ToastHost
-titan.table | alias | ui/ymui/titan/root.zig:170 | const table = containers.table
-titan.plot | alias | ui/ymui/titan/root.zig:171 | const plot = content.plot
-titan.chart | alias | ui/ymui/titan/root.zig:172 | const chart = content.chart
-titan.alert | alias | ui/ymui/titan/root.zig:173 | const alert = overlays.alert
-titan.Alert | alias | ui/ymui/titan/root.zig:174 | const Alert = alert.Alert
-titan.split | alias | ui/ymui/titan/root.zig:175 | const split = shell.split
-titan.message | alias | ui/ymui/titan/root.zig:176 | const message = content.message
-titan.message_begin | alias | ui/ymui/titan/root.zig:177 | const message_begin = message.message_begin
-titan.message_body | alias | ui/ymui/titan/root.zig:178 | const message_body = message.message_body
-titan.message_end | alias | ui/ymui/titan/root.zig:179 | const message_end = message.message_end
-titan.bubble | alias | ui/ymui/titan/root.zig:180 | const bubble = content.bubble
-titan.bubble_begin | alias | ui/ymui/titan/root.zig:181 | const bubble_begin = bubble.bubble_begin
-titan.bubble_end | alias | ui/ymui/titan/root.zig:182 | const bubble_end = bubble.bubble_end
-titan.markers | alias | ui/ymui/titan/root.zig:183 | const markers = content.marker
-titan.marker | alias | ui/ymui/titan/root.zig:184 | const marker = markers.marker
-titan.marker_begin | alias | ui/ymui/titan/root.zig:185 | const marker_begin = markers.marker_begin
-titan.marker_end | alias | ui/ymui/titan/root.zig:186 | const marker_end = markers.marker_end
-titan.message_scroller | alias | ui/ymui/titan/root.zig:187 | const message_scroller = content.message_scroller
-titan.message_scroller_begin | alias | ui/ymui/titan/root.zig:188 | const message_scroller_begin = message_scroller.message_scroller_begin
-titan.message_scroller_end | alias | ui/ymui/titan/root.zig:189 | const message_scroller_end = message_scroller.message_scroller_end
-titan.attachments | alias | ui/ymui/titan/root.zig:190 | const attachments = content.attachment
-titan.attachment | alias | ui/ymui/titan/root.zig:191 | const attachment = attachments.attachment
-titan.shimmer | alias | ui/ymui/titan/root.zig:192 | const shimmer = content.shimmer
-titan.shimmer_text | alias | ui/ymui/titan/root.zig:193 | const shimmer_text = shimmer.shimmer_text
-titan.shimmer_box | alias | ui/ymui/titan/root.zig:194 | const shimmer_box = shimmer.shimmer_box
-titan.skeletons | alias | ui/ymui/titan/root.zig:195 | const skeletons = content.skeleton
-titan.skeleton | alias | ui/ymui/titan/root.zig:196 | const skeleton = skeletons.skeleton
-titan.description_lists | alias | ui/ymui/titan/root.zig:197 | const description_lists = containers.description_list
-titan.description_list | alias | ui/ymui/titan/root.zig:198 | const description_list = description_lists.description_list
-titan.InputGroup | alias | ui/ymui/titan/root.zig:199 | const InputGroup = controls.input_group
-titan.Form | alias | ui/ymui/titan/root.zig:200 | const Form = controls.form
-titan.toolbar | alias | ui/ymui/titan/root.zig:201 | const toolbar = shell.toolbar
-titan.toolbar_begin | alias | ui/ymui/titan/root.zig:202 | const toolbar_begin = toolbar.toolbar_begin
-titan.toolbar_end | alias | ui/ymui/titan/root.zig:203 | const toolbar_end = toolbar.toolbar_end
-titan.diffs | alias | ui/ymui/titan/root.zig:204 | const diffs = content.diff
-titan.diff | alias | ui/ymui/titan/root.zig:205 | const diff = diffs.diff
-titan.docks | alias | ui/ymui/titan/root.zig:206 | const docks = shell.kit_dock
-titan.dock | alias | ui/ymui/titan/root.zig:207 | const dock = docks.dock
-titan.trees | alias | ui/ymui/titan/root.zig:208 | const trees = containers.tree
-titan.tree | alias | ui/ymui/titan/root.zig:209 | const tree = trees.tree
-titan.DataTable | alias | ui/ymui/titan/root.zig:210 | const DataTable = containers.data_table
-titan.data_table_begin | alias | ui/ymui/titan/root.zig:211 | const data_table_begin = DataTable.data_table_begin
-titan.command_palettes | alias | ui/ymui/titan/root.zig:212 | const command_palettes = shell.command_palette
-titan.command_palette | alias | ui/ymui/titan/root.zig:213 | const command_palette = command_palettes.command_palette
-titan.sidebar | alias | ui/ymui/titan/root.zig:214 | const sidebar = shell.sidebar
-titan.sidebar_begin | alias | ui/ymui/titan/root.zig:215 | const sidebar_begin = sidebar.sidebar_begin
-titan.sidebar_end | alias | ui/ymui/titan/root.zig:216 | const sidebar_end = sidebar.sidebar_end
-titan.status_bar | alias | ui/ymui/titan/root.zig:217 | const status_bar = shell.status_bar
-titan.status_bar_begin | alias | ui/ymui/titan/root.zig:218 | const status_bar_begin = status_bar.status_bar_begin
-titan.status_bar_end | alias | ui/ymui/titan/root.zig:219 | const status_bar_end = status_bar.status_bar_end
-titan.title_bar | alias | ui/ymui/titan/root.zig:220 | const title_bar = shell.title_bar
-titan.title_bar_begin | alias | ui/ymui/titan/root.zig:221 | const title_bar_begin = title_bar.title_bar_begin
-titan.title_bar_end | alias | ui/ymui/titan/root.zig:222 | const title_bar_end = title_bar.title_bar_end
-titan.tags | alias | ui/ymui/titan/root.zig:223 | const tags = controls.tags_input
-titan.tags_input | alias | ui/ymui/titan/root.zig:224 | const tags_input = tags.tags_input
-titan.calendars | alias | ui/ymui/titan/root.zig:225 | const calendars = controls.calendar
-titan.calendar | alias | ui/ymui/titan/root.zig:226 | const calendar = calendars.calendar
-titan.calendar_range | alias | ui/ymui/titan/root.zig:227 | const calendar_range = calendars.calendar_range
-titan.date_pickers | alias | ui/ymui/titan/root.zig:228 | const date_pickers = controls.date_picker
-titan.date_picker | alias | ui/ymui/titan/root.zig:229 | const date_picker = date_pickers.date_picker
-titan.date_picker_range | alias | ui/ymui/titan/root.zig:230 | const date_picker_range = date_pickers.date_picker_range
-titan.date_time_picker | alias | ui/ymui/titan/root.zig:231 | const date_time_picker = date_pickers.date_time_picker
-titan.date_time_picker_range | alias | ui/ymui/titan/root.zig:232 | const date_time_picker_range = date_pickers.date_time_picker_range
-titan.time_fields | alias | ui/ymui/titan/root.zig:233 | const time_fields = controls.time_field
-titan.time_field | alias | ui/ymui/titan/root.zig:234 | const time_field = time_fields.time_field
-titan.otp_inputs | alias | ui/ymui/titan/root.zig:235 | const otp_inputs = controls.otp_input
-titan.otp_input | alias | ui/ymui/titan/root.zig:236 | const otp_input = otp_inputs.otp_input
-titan.color_pickers | alias | ui/ymui/titan/root.zig:237 | const color_pickers = controls.color_picker
-titan.color_picker | alias | ui/ymui/titan/root.zig:238 | const color_picker = color_pickers.color_picker
-titan.avatars | alias | ui/ymui/titan/root.zig:239 | const avatars = content.avatar
-titan.avatar | alias | ui/ymui/titan/root.zig:240 | const avatar = avatars.avatar
-titan.avatar_group | alias | ui/ymui/titan/root.zig:241 | const avatar_group = avatars.avatar_group
-titan.breadcrumb_trails | alias | ui/ymui/titan/root.zig:242 | const breadcrumb_trails = shell.breadcrumbs
-titan.breadcrumbs | alias | ui/ymui/titan/root.zig:243 | const breadcrumbs = breadcrumb_trails.breadcrumbs
-titan.pages | alias | ui/ymui/titan/root.zig:244 | const pages = containers.pagination
-titan.pagination | alias | ui/ymui/titan/root.zig:245 | const pagination = pages.pagination
-titan.ratings | alias | ui/ymui/titan/root.zig:246 | const ratings = controls.rating
-titan.rating | alias | ui/ymui/titan/root.zig:247 | const rating = ratings.rating
-titan.steppers | alias | ui/ymui/titan/root.zig:248 | const steppers = controls.stepper
-titan.stepper | alias | ui/ymui/titan/root.zig:249 | const stepper = steppers.stepper
-titan.carousels | alias | ui/ymui/titan/root.zig:250 | const carousels = containers.carousel
-titan.carousel_begin | alias | ui/ymui/titan/root.zig:251 | const carousel_begin = carousels.carousel_begin
-titan.carousel_end | alias | ui/ymui/titan/root.zig:252 | const carousel_end = carousels.carousel_end
-titan.grid_layout | alias | ui/ymui/titan/root.zig:253 | const grid_layout = containers.grid_layout
-titan.grid_begin | alias | ui/ymui/titan/root.zig:254 | const grid_begin = grid_layout.grid_begin
-titan.grid_end | alias | ui/ymui/titan/root.zig:255 | const grid_end = grid_layout.grid_end
-titan.tile_begin | alias | ui/ymui/titan/root.zig:256 | const tile_begin = grid_layout.tile_begin
-titan.tile_end | alias | ui/ymui/titan/root.zig:257 | const tile_end = grid_layout.tile_end
-titan.questionnaires | alias | ui/ymui/titan/root.zig:258 | const questionnaires = containers.questionnaire
-titan.questionnaire | alias | ui/ymui/titan/root.zig:259 | const questionnaire = questionnaires.questionnaire
+titan.route | module | ui/ymui/titan/root.zig:17 | const route = @import("route/route.zig")
+titan.shell | module | ui/ymui/titan/root.zig:18 | const shell = @import("shell/root.zig")
+titan.content | module | ui/ymui/titan/root.zig:19 | const content = @import("content/root.zig")
+titan.layout | module | ui/ymui/titan/root.zig:20 | const layout = @import("layout/root.zig")
+titan.gallery_mod | module | ui/ymui/titan/root.zig:21 | const gallery_mod = @import("gallery/root.zig")
+titan.testing | module | ui/ymui/titan/root.zig:22 | const testing = @import("testing/root.zig")
+titan.components | module | ui/ymui/titan/root.zig:23 | const components = @import("components.zig")
+titan.cached | alias | ui/ymui/titan/root.zig:24 | const cached = layout.cached.cached
+titan.CachedKey | alias | ui/ymui/titan/root.zig:25 | const CachedKey = layout.cached.CachedKey
+titan.List | alias | ui/ymui/titan/root.zig:26 | const List = layout.List
+titan.MeasuredList | alias | ui/ymui/titan/root.zig:27 | const MeasuredList = layout.MeasuredList
+titan.ScrollArea | alias | ui/ymui/titan/root.zig:28 | const ScrollArea = layout.ScrollArea
+titan.recipe | module | ui/ymui/titan/root.zig:29 | const recipe = @import("recipe.zig")
+titan.state | module | ui/ymui/titan/root.zig:30 | const state = @import("state.zig")
+titan.scope | module | ui/ymui/titan/root.zig:31 | const scope = @import("scope.zig")
+titan.parts | module | ui/ymui/titan/root.zig:32 | const parts = @import("parts.zig")
+titan.recipes | module | ui/ymui/titan/root.zig:33 | const recipes = @import("recipes.zig")
+titan.core | module | ui/ymui/titan/root.zig:34 | const core = @import("core.zig")
+titan.ds | module | ui/ymui/titan/root.zig:35 | const ds = @import("ds.zig")
+titan.inspector | module | ui/ymui/titan/root.zig:36 | const inspector = @import("inspector.zig")
+titan.Recipe | alias | ui/ymui/titan/root.zig:38 | const Recipe = recipe.Recipe
+titan.StylePatch | alias | ui/ymui/titan/root.zig:39 | const StylePatch = recipe.StylePatch
+titan.InteractionState | alias | ui/ymui/titan/root.zig:40 | const InteractionState = recipe.InteractionState
+titan.ResolvedStyle | alias | ui/ymui/titan/root.zig:41 | const ResolvedStyle = recipe.ResolvedStyle
+titan.PartOverrides | alias | ui/ymui/titan/root.zig:42 | const PartOverrides = parts.PartOverrides
+titan.PartSlots | alias | ui/ymui/titan/root.zig:43 | const PartSlots = parts.PartSlots
+titan.Runtime | alias | ui/ymui/titan/root.zig:44 | const Runtime = core.Runtime
+titan.CoreContext | alias | ui/ymui/titan/root.zig:45 | const CoreContext = core.CoreContext
+titan.DefaultDesignSystem | alias | ui/ymui/titan/root.zig:46 | const DefaultDesignSystem = ds.DefaultDesignSystem
+titan.validate_design_system | alias | ui/ymui/titan/root.zig:47 | const validate_design_system = ds.validate_design_system
+titan.With | alias | ui/ymui/titan/root.zig:48 | const With = ds.With
+titan.ui | const | ui/ymui/titan/root.zig:50 | const ui = With(DefaultDesignSystem) | The controls of the default design system, for screens that need no custom one.
+titan.layout_types | alias | ui/ymui/titan/root.zig:53 | const layout_types = ymui.layout_types
+titan.levi_frame | alias | ui/ymui/titan/root.zig:54 | const levi_frame = ymui.levi_frame
+titan.metrics | alias | ui/ymui/titan/root.zig:55 | const metrics = ymui.metrics
+titan.event | alias | ui/ymui/titan/root.zig:56 | const event = ymui.event
+titan.command | alias | ui/ymui/titan/root.zig:57 | const command = ymui.command
+titan.id | alias | ui/ymui/titan/root.zig:58 | const id = ymui.id
+titan.a11y | alias | ui/ymui/titan/root.zig:59 | const a11y = ymui.a11y
+titan.focus | alias | ui/ymui/titan/root.zig:60 | const focus = ymui.focus
+titan.scroll | alias | ui/ymui/titan/root.zig:61 | const scroll = ymui.scroll
+titan.text_edit | alias | ui/ymui/titan/root.zig:62 | const text_edit = ymui.text_edit
+titan.text_wrap | alias | ui/ymui/titan/root.zig:63 | const text_wrap = ymui.text_wrap
+titan.animation | alias | ui/ymui/titan/root.zig:64 | const animation = ymui.animation
+titan.anim_step | alias | ui/ymui/titan/root.zig:65 | const anim_step = ymui.anim_step
+titan.spin_angle | alias | ui/ymui/titan/root.zig:66 | const spin_angle = ymui.spin_angle
+titan.renderer | alias | ui/ymui/titan/root.zig:67 | const renderer = ymui.renderer
+titan.view | alias | ui/ymui/titan/root.zig:68 | const view = ymui.view
+titan.zones | alias | ui/ymui/titan/root.zig:69 | const zones = ymui.zones
+titan.context | alias | ui/ymui/titan/root.zig:70 | const context = ymui.context
+titan.element | alias | ui/ymui/titan/root.zig:71 | const element = ymui.element
+titan.elements | alias | ui/ymui/titan/root.zig:72 | const elements = ymui.elements
+titan.component | alias | ui/ymui/titan/root.zig:73 | const component = ymui.component
+titan.style | alias | ui/ymui/titan/root.zig:74 | const style = ymui.style
+titan.themes | alias | ui/ymui/titan/root.zig:75 | const themes = ymui.themes
+titan.drag | alias | ui/ymui/titan/root.zig:76 | const drag = ymui.drag
+titan.layer | alias | ui/ymui/titan/root.zig:77 | const layer = ymui.layer
+titan.subtree_cache | alias | ui/ymui/titan/root.zig:78 | const subtree_cache = ymui.subtree_cache
+titan.measured_list | alias | ui/ymui/titan/root.zig:79 | const measured_list = ymui.measured_list
+titan.selection | alias | ui/ymui/titan/root.zig:80 | const selection = ymui.selection
+titan.markdown | alias | ui/ymui/titan/root.zig:81 | const markdown = ymui.markdown
+titan.gallery | alias | ui/ymui/titan/root.zig:82 | const gallery = gallery_mod.gallery
+titan.GalleryKit | alias | ui/ymui/titan/root.zig:83 | const GalleryKit = gallery_mod.GalleryKit
+titan.cells | alias | ui/ymui/titan/root.zig:84 | const cells = ymui.cells
+titan.capture | alias | ui/ymui/titan/root.zig:85 | const capture = ymui.capture
+titan.sim | alias | ui/ymui/titan/root.zig:86 | const sim = ymui.sim
+titan.conformance | alias | ui/ymui/titan/root.zig:87 | const conformance = gallery_mod.conformance
+titan.styled_label | alias | ui/ymui/titan/root.zig:88 | const styled_label = ymui.styled_label
+titan.Context | alias | ui/ymui/titan/root.zig:91 | const Context = ymui.Context
+titan.Id | alias | ui/ymui/titan/root.zig:92 | const Id = ymui.Id
+titan.Key | alias | ui/ymui/titan/root.zig:94 | const Key = ymui.id.Key | The key of a retained state slot or a keyed child.
+titan.KeyEvent | alias | ui/ymui/titan/root.zig:96 | const KeyEvent = ymui.event.Key | A keyboard key of an input event.
+titan.Event | alias | ui/ymui/titan/root.zig:97 | const Event = ymui.Event
+titan.EventList | alias | ui/ymui/titan/root.zig:98 | const EventList = ymui.EventList
+titan.Metrics | alias | ui/ymui/titan/root.zig:99 | const Metrics = ymui.Metrics
+titan.Rect | alias | ui/ymui/titan/root.zig:100 | const Rect = ymui.metrics.Rect
+titan.Size | alias | ui/ymui/titan/root.zig:101 | const Size = ymui.metrics.Size
+titan.Point | alias | ui/ymui/titan/root.zig:102 | const Point = ymui.metrics.Point
+titan.Unit | alias | ui/ymui/titan/root.zig:103 | const Unit = ymui.metrics.Unit
+titan.Color | alias | ui/ymui/titan/root.zig:104 | const Color = ymui.command.Rgba
+titan.Frame | alias | ui/ymui/titan/root.zig:105 | const Frame = ymui.Frame
+titan.ScrollHint | alias | ui/ymui/titan/root.zig:106 | const ScrollHint = ymui.ScrollHint
+titan.ScrollHints | alias | ui/ymui/titan/root.zig:107 | const ScrollHints = ymui.ScrollHints
+titan.Command | alias | ui/ymui/titan/root.zig:108 | const Command = ymui.Command
+titan.CopyError | alias | ui/ymui/titan/root.zig:109 | const CopyError = ymui.CopyError
+titan.CopyFailure | alias | ui/ymui/titan/root.zig:110 | const CopyFailure = ymui.CopyFailure
+titan.WordEditMode | alias | ui/ymui/titan/root.zig:111 | const WordEditMode = ymui.WordEditMode
+titan.ImageId | alias | ui/ymui/titan/root.zig:112 | const ImageId = ymui.ImageId
+titan.Overlay | alias | ui/ymui/titan/root.zig:113 | const Overlay = ymui.Overlay
+titan.begin | alias | ui/ymui/titan/root.zig:114 | const begin = ymui.begin
+titan.end | alias | ui/ymui/titan/root.zig:115 | const end = ymui.end
+titan.dispatch | alias | ui/ymui/titan/root.zig:116 | const dispatch = ymui.dispatch
+titan.box_begin | alias | ui/ymui/titan/root.zig:117 | const box_begin = ymui.box_begin
+titan.box_end | alias | ui/ymui/titan/root.zig:118 | const box_end = ymui.box_end
+titan.label | alias | ui/ymui/titan/root.zig:119 | const label = ymui.label
+titan.row_begin | alias | ui/ymui/titan/root.zig:120 | const row_begin = ymui.row_begin
+titan.row_end | alias | ui/ymui/titan/root.zig:121 | const row_end = ymui.row_end
+titan.column_begin | alias | ui/ymui/titan/root.zig:122 | const column_begin = ymui.column_begin
+titan.column_end | alias | ui/ymui/titan/root.zig:123 | const column_end = ymui.column_end
+titan.spacer | alias | ui/ymui/titan/root.zig:124 | const spacer = ymui.spacer
+titan.divider | alias | ui/ymui/titan/root.zig:125 | const divider = ymui.divider
+titan.list_item | alias | ui/ymui/titan/root.zig:126 | const list_item = ymui.list_item
+titan.Canvas | alias | ui/ymui/titan/root.zig:127 | const Canvas = ymui.Canvas
+titan.CanvasOptions | alias | ui/ymui/titan/root.zig:128 | const CanvasOptions = ymui.CanvasOptions
+titan.canvas_begin | alias | ui/ymui/titan/root.zig:129 | const canvas_begin = ymui.canvas_begin
+titan.canvas_end | alias | ui/ymui/titan/root.zig:130 | const canvas_end = ymui.canvas_end
+titan.images | alias | ui/ymui/titan/root.zig:131 | const images = ymui.images
+titan.image | alias | ui/ymui/titan/root.zig:132 | const image = ymui.image
+titan.Field | alias | ui/ymui/titan/root.zig:135 | const Field = controls.field
+titan.Badge | alias | ui/ymui/titan/root.zig:136 | const Badge = content.kit_badge
+titan.badges | alias | ui/ymui/titan/root.zig:137 | const badges = content.badges
+titan.Button | alias | ui/ymui/titan/root.zig:138 | const Button = controls.kit_button
+titan.Clipboard | alias | ui/ymui/titan/root.zig:139 | const Clipboard = controls.clipboard
+titan.IconButton | alias | ui/ymui/titan/root.zig:140 | const IconButton = controls.icon_button
+titan.Markdown | alias | ui/ymui/titan/root.zig:141 | const Markdown = content.markdown
+titan.Spinner | alias | ui/ymui/titan/root.zig:142 | const Spinner = content.spinner
+titan.Tag | alias | ui/ymui/titan/root.zig:143 | const Tag = content.tag
+titan.TextField | alias | ui/ymui/titan/root.zig:144 | const TextField = controls.text_field
+titan.Editor | alias | ui/ymui/titan/root.zig:145 | const Editor = controls.editor
+titan.Toggle | alias | ui/ymui/titan/root.zig:146 | const Toggle = controls.kit_toggle
+titan.toggles | alias | ui/ymui/titan/root.zig:147 | const toggles = controls.toggle_widget
+titan.toggle_button | alias | ui/ymui/titan/root.zig:148 | const toggle_button = toggles.toggle_button
+titan.Segmented | alias | ui/ymui/titan/root.zig:149 | const Segmented = controls.segmented
+titan.tooltip | alias | ui/ymui/titan/root.zig:150 | const tooltip = overlays.tooltip
+titan.Tooltip | alias | ui/ymui/titan/root.zig:151 | const Tooltip = tooltip.Tooltip
+titan.Checkbox | alias | ui/ymui/titan/root.zig:152 | const Checkbox = controls.checkbox
+titan.RadioGroup | alias | ui/ymui/titan/root.zig:153 | const RadioGroup = controls.radio
+titan.progress | alias | ui/ymui/titan/root.zig:154 | const progress = content.progress
+titan.progress_bar | alias | ui/ymui/titan/root.zig:155 | const progress_bar = progress.progress_bar
+titan.progress_ring_begin | alias | ui/ymui/titan/root.zig:156 | const progress_ring_begin = progress.progress_ring_begin
+titan.progress_ring_end | alias | ui/ymui/titan/root.zig:157 | const progress_ring_end = progress.progress_ring_end
+titan.RingOptions | alias | ui/ymui/titan/root.zig:158 | const RingOptions = progress.RingOptions
+titan.Slider | alias | ui/ymui/titan/root.zig:159 | const Slider = controls.slider
+titan.NumberInput | alias | ui/ymui/titan/root.zig:160 | const NumberInput = controls.number_input
+titan.dialog | alias | ui/ymui/titan/root.zig:161 | const dialog = overlays.dialog
+titan.Dialog | alias | ui/ymui/titan/root.zig:162 | const Dialog = dialog.Dialog
+titan.AlertDialog | alias | ui/ymui/titan/root.zig:163 | const AlertDialog = dialog.AlertDialog
+titan.popover | alias | ui/ymui/titan/root.zig:164 | const popover = overlays.popover
+titan.Popover | alias | ui/ymui/titan/root.zig:165 | const Popover = popover.Popover
+titan.Menu | alias | ui/ymui/titan/root.zig:166 | const Menu = overlays.menu
+titan.ContextMenu | alias | ui/ymui/titan/root.zig:167 | const ContextMenu = overlays.context_menu
+titan.toast_host | alias | ui/ymui/titan/root.zig:168 | const toast_host = overlays.toast_host
+titan.Toasts | alias | ui/ymui/titan/root.zig:169 | const Toasts = toast_host.Toasts
+titan.ToastHost | alias | ui/ymui/titan/root.zig:170 | const ToastHost = toast_host.ToastHost
+titan.table | alias | ui/ymui/titan/root.zig:171 | const table = containers.table
+titan.plot | alias | ui/ymui/titan/root.zig:172 | const plot = content.plot
+titan.chart | alias | ui/ymui/titan/root.zig:173 | const chart = content.chart
+titan.alert | alias | ui/ymui/titan/root.zig:174 | const alert = overlays.alert
+titan.Alert | alias | ui/ymui/titan/root.zig:175 | const Alert = alert.Alert
+titan.split | alias | ui/ymui/titan/root.zig:176 | const split = shell.split
+titan.message | alias | ui/ymui/titan/root.zig:177 | const message = content.message
+titan.message_begin | alias | ui/ymui/titan/root.zig:178 | const message_begin = message.message_begin
+titan.message_body | alias | ui/ymui/titan/root.zig:179 | const message_body = message.message_body
+titan.message_end | alias | ui/ymui/titan/root.zig:180 | const message_end = message.message_end
+titan.bubble | alias | ui/ymui/titan/root.zig:181 | const bubble = content.bubble
+titan.bubble_begin | alias | ui/ymui/titan/root.zig:182 | const bubble_begin = bubble.bubble_begin
+titan.bubble_end | alias | ui/ymui/titan/root.zig:183 | const bubble_end = bubble.bubble_end
+titan.markers | alias | ui/ymui/titan/root.zig:184 | const markers = content.marker
+titan.marker | alias | ui/ymui/titan/root.zig:185 | const marker = markers.marker
+titan.marker_begin | alias | ui/ymui/titan/root.zig:186 | const marker_begin = markers.marker_begin
+titan.marker_end | alias | ui/ymui/titan/root.zig:187 | const marker_end = markers.marker_end
+titan.message_scroller | alias | ui/ymui/titan/root.zig:188 | const message_scroller = content.message_scroller
+titan.message_scroller_begin | alias | ui/ymui/titan/root.zig:189 | const message_scroller_begin = message_scroller.message_scroller_begin
+titan.message_scroller_end | alias | ui/ymui/titan/root.zig:190 | const message_scroller_end = message_scroller.message_scroller_end
+titan.attachments | alias | ui/ymui/titan/root.zig:191 | const attachments = content.attachment
+titan.attachment | alias | ui/ymui/titan/root.zig:192 | const attachment = attachments.attachment
+titan.shimmer | alias | ui/ymui/titan/root.zig:193 | const shimmer = content.shimmer
+titan.shimmer_text | alias | ui/ymui/titan/root.zig:194 | const shimmer_text = shimmer.shimmer_text
+titan.shimmer_box | alias | ui/ymui/titan/root.zig:195 | const shimmer_box = shimmer.shimmer_box
+titan.skeletons | alias | ui/ymui/titan/root.zig:196 | const skeletons = content.skeleton
+titan.skeleton | alias | ui/ymui/titan/root.zig:197 | const skeleton = skeletons.skeleton
+titan.description_lists | alias | ui/ymui/titan/root.zig:198 | const description_lists = containers.description_list
+titan.description_list | alias | ui/ymui/titan/root.zig:199 | const description_list = description_lists.description_list
+titan.InputGroup | alias | ui/ymui/titan/root.zig:200 | const InputGroup = controls.input_group
+titan.Form | alias | ui/ymui/titan/root.zig:201 | const Form = controls.form
+titan.toolbar | alias | ui/ymui/titan/root.zig:202 | const toolbar = shell.toolbar
+titan.toolbar_begin | alias | ui/ymui/titan/root.zig:203 | const toolbar_begin = toolbar.toolbar_begin
+titan.toolbar_end | alias | ui/ymui/titan/root.zig:204 | const toolbar_end = toolbar.toolbar_end
+titan.diffs | alias | ui/ymui/titan/root.zig:205 | const diffs = content.diff
+titan.diff | alias | ui/ymui/titan/root.zig:206 | const diff = diffs.diff
+titan.docks | alias | ui/ymui/titan/root.zig:207 | const docks = shell.kit_dock
+titan.dock | alias | ui/ymui/titan/root.zig:208 | const dock = docks.dock
+titan.trees | alias | ui/ymui/titan/root.zig:209 | const trees = containers.tree
+titan.tree | alias | ui/ymui/titan/root.zig:210 | const tree = trees.tree
+titan.DataTable | alias | ui/ymui/titan/root.zig:211 | const DataTable = containers.data_table
+titan.data_table_begin | alias | ui/ymui/titan/root.zig:212 | const data_table_begin = DataTable.data_table_begin
+titan.command_palettes | alias | ui/ymui/titan/root.zig:213 | const command_palettes = shell.command_palette
+titan.command_palette | alias | ui/ymui/titan/root.zig:214 | const command_palette = command_palettes.command_palette
+titan.sidebar | alias | ui/ymui/titan/root.zig:215 | const sidebar = shell.sidebar
+titan.sidebar_begin | alias | ui/ymui/titan/root.zig:216 | const sidebar_begin = sidebar.sidebar_begin
+titan.sidebar_end | alias | ui/ymui/titan/root.zig:217 | const sidebar_end = sidebar.sidebar_end
+titan.status_bar | alias | ui/ymui/titan/root.zig:218 | const status_bar = shell.status_bar
+titan.status_bar_begin | alias | ui/ymui/titan/root.zig:219 | const status_bar_begin = status_bar.status_bar_begin
+titan.status_bar_end | alias | ui/ymui/titan/root.zig:220 | const status_bar_end = status_bar.status_bar_end
+titan.title_bar | alias | ui/ymui/titan/root.zig:221 | const title_bar = shell.title_bar
+titan.title_bar_begin | alias | ui/ymui/titan/root.zig:222 | const title_bar_begin = title_bar.title_bar_begin
+titan.title_bar_end | alias | ui/ymui/titan/root.zig:223 | const title_bar_end = title_bar.title_bar_end
+titan.tags | alias | ui/ymui/titan/root.zig:224 | const tags = controls.tags_input
+titan.tags_input | alias | ui/ymui/titan/root.zig:225 | const tags_input = tags.tags_input
+titan.calendars | alias | ui/ymui/titan/root.zig:226 | const calendars = controls.calendar
+titan.calendar | alias | ui/ymui/titan/root.zig:227 | const calendar = calendars.calendar
+titan.calendar_range | alias | ui/ymui/titan/root.zig:228 | const calendar_range = calendars.calendar_range
+titan.date_pickers | alias | ui/ymui/titan/root.zig:229 | const date_pickers = controls.date_picker
+titan.date_picker | alias | ui/ymui/titan/root.zig:230 | const date_picker = date_pickers.date_picker
+titan.date_picker_range | alias | ui/ymui/titan/root.zig:231 | const date_picker_range = date_pickers.date_picker_range
+titan.date_time_picker | alias | ui/ymui/titan/root.zig:232 | const date_time_picker = date_pickers.date_time_picker
+titan.date_time_picker_range | alias | ui/ymui/titan/root.zig:233 | const date_time_picker_range = date_pickers.date_time_picker_range
+titan.time_fields | alias | ui/ymui/titan/root.zig:234 | const time_fields = controls.time_field
+titan.time_field | alias | ui/ymui/titan/root.zig:235 | const time_field = time_fields.time_field
+titan.otp_inputs | alias | ui/ymui/titan/root.zig:236 | const otp_inputs = controls.otp_input
+titan.otp_input | alias | ui/ymui/titan/root.zig:237 | const otp_input = otp_inputs.otp_input
+titan.color_pickers | alias | ui/ymui/titan/root.zig:238 | const color_pickers = controls.color_picker
+titan.color_picker | alias | ui/ymui/titan/root.zig:239 | const color_picker = color_pickers.color_picker
+titan.avatars | alias | ui/ymui/titan/root.zig:240 | const avatars = content.avatar
+titan.avatar | alias | ui/ymui/titan/root.zig:241 | const avatar = avatars.avatar
+titan.avatar_group | alias | ui/ymui/titan/root.zig:242 | const avatar_group = avatars.avatar_group
+titan.breadcrumb_trails | alias | ui/ymui/titan/root.zig:243 | const breadcrumb_trails = shell.breadcrumbs
+titan.breadcrumbs | alias | ui/ymui/titan/root.zig:244 | const breadcrumbs = breadcrumb_trails.breadcrumbs
+titan.pages | alias | ui/ymui/titan/root.zig:245 | const pages = containers.pagination
+titan.pagination | alias | ui/ymui/titan/root.zig:246 | const pagination = pages.pagination
+titan.ratings | alias | ui/ymui/titan/root.zig:247 | const ratings = controls.rating
+titan.rating | alias | ui/ymui/titan/root.zig:248 | const rating = ratings.rating
+titan.steppers | alias | ui/ymui/titan/root.zig:249 | const steppers = controls.stepper
+titan.stepper | alias | ui/ymui/titan/root.zig:250 | const stepper = steppers.stepper
+titan.carousels | alias | ui/ymui/titan/root.zig:251 | const carousels = containers.carousel
+titan.carousel_begin | alias | ui/ymui/titan/root.zig:252 | const carousel_begin = carousels.carousel_begin
+titan.carousel_end | alias | ui/ymui/titan/root.zig:253 | const carousel_end = carousels.carousel_end
+titan.grid_layout | alias | ui/ymui/titan/root.zig:254 | const grid_layout = containers.grid_layout
+titan.grid_begin | alias | ui/ymui/titan/root.zig:255 | const grid_begin = grid_layout.grid_begin
+titan.grid_end | alias | ui/ymui/titan/root.zig:256 | const grid_end = grid_layout.grid_end
+titan.tile_begin | alias | ui/ymui/titan/root.zig:257 | const tile_begin = grid_layout.tile_begin
+titan.tile_end | alias | ui/ymui/titan/root.zig:258 | const tile_end = grid_layout.tile_end
+titan.questionnaires | alias | ui/ymui/titan/root.zig:259 | const questionnaires = containers.questionnaire
+titan.questionnaire | alias | ui/ymui/titan/root.zig:260 | const questionnaire = questionnaires.questionnaire
+titan.route.check.NODES_MAX | const | ui/ymui/titan/route/check.zig:6 | const NODES_MAX = 128
+titan.route.check.Flat | struct | ui/ymui/titan/route/check.zig:10 | const Flat = struct { node, parent }
+titan.route.check.flatten | fn | ui/ymui/titan/route/check.zig:35 | fn flatten(comptime root: Node) []const Flat | The nodes of the tree in one list; a parent is always before its children.
+titan.route.check.has_params | fn | ui/ymui/titan/route/check.zig:74 | fn has_params(comptime File: type) bool
+titan.route.check.app | fn | ui/ymui/titan/route/check.zig:138 | fn app(comptime App: type) void | All the rules of one app. `Router.init` calls it, so an app that runs has passed it.
+titan.route.notes.empty.needs | const | ui/ymui/titan/route/notes/empty.zig:7 | const needs = .{List}
+titan.route.notes.empty.draw | fn | ui/ymui/titan/route/notes/empty.zig:9 | fn draw(_: *@This(), cx: *Cx) Cx.Error!void
+titan.route.notes.list.Data | struct | ui/ymui/titan/route/notes/list.zig:9 | const Data = struct { rows }
+titan.route.notes.list.Depends | struct | ui/ymui/titan/route/notes/list.zig:10 | const Depends = struct { revision }
+titan.route.notes.list.saved | const | ui/ymui/titan/route/notes/list.zig:11 | const saved = .{.scroll}
+titan.route.notes.list.depends | fn | ui/ymui/titan/route/notes/list.zig:15 | fn depends(_: *const List, in: Cx.Inputs) Depends
+titan.route.notes.list.load | fn | ui/ymui/titan/route/notes/list.zig:19 | fn load(l: Cx.Load) route.LoadError!?Data
+titan.route.notes.list.draw | fn | ui/ymui/titan/route/notes/list.zig:24 | fn draw(_: *List, cx: *Cx) Cx.Error!void
+titan.route.notes.list.failed | fn | ui/ymui/titan/route/notes/list.zig:38 | fn failed(_: *List, cx: *Cx.Early, failure: app.Failure) Cx.Error!void | A note that fails shows here, below the list, which stays. With no `failed` in this file,
+titan.route.notes.note.Params | struct | ui/ymui/titan/route/notes/note.zig:9 | const Params = struct { id }
+titan.route.notes.note.Data | struct | ui/ymui/titan/route/notes/note.zig:10 | const Data = struct { text }
+titan.route.notes.note.Event | union | ui/ymui/titan/route/notes/note.zig:11 | const Event = union(enum) { renamed }
+titan.route.notes.note.saved | const | ui/ymui/titan/route/notes/note.zig:12 | const saved = .{ .draft, .scroll }
+titan.route.notes.note.load | fn | ui/ymui/titan/route/notes/note.zig:19 | fn load(l: Cx.Load) route.LoadError!?Data
+titan.route.notes.note.receive | fn | ui/ymui/titan/route/notes/note.zig:24 | fn receive(note: *Note, _: *Data, event: Event) void
+titan.route.notes.note.draw | fn | ui/ymui/titan/route/notes/note.zig:30 | fn draw(note: *Note, cx: *Cx) Cx.Error!void
+titan.route.notes.routes.app | const | ui/ymui/titan/route/notes/routes.zig:5 | const app = route.App(@import("services.zig"), titan.Context, .layout(.window, @import("window.zig"), .{ .contexts = 1 }, &.{ .layout(.list, @import("list.zi...
+titan.route.notes.services.NoteId | enum | ui/ymui/titan/route/notes/services.zig:6 | const NoteId = enum(u32) { _ }
+titan.route.notes.services.NoteText | const | ui/ymui/titan/route/notes/services.zig:7 | const NoteText = route.Text(256)
+titan.route.notes.services.Row | struct | ui/ymui/titan/route/notes/services.zig:8 | const Row = struct { id, title }
+titan.route.notes.services.Call | struct | ui/ymui/titan/route/notes/services.zig:9 | const Call = struct { ticket, note, answered }
+titan.route.notes.services.CALLS_MAX | const | ui/ymui/titan/route/notes/services.zig:14 | const CALLS_MAX = 8
+titan.route.notes.services.NOTES_MAX | const | ui/ymui/titan/route/notes/services.zig:15 | const NOTES_MAX = 16
+titan.route.notes.services.add | fn | ui/ymui/titan/route/notes/services.zig:25 | fn add(services: *Services, text: []const u8) error{ TextTooLong, TooManyNotes }!NoteId
+titan.route.notes.services.save | fn | ui/ymui/titan/route/notes/services.zig:33 | fn save(services: *Services, id: NoteId, text: NoteText) void
+titan.route.notes.services.ask_list | fn | ui/ymui/titan/route/notes/services.zig:38 | fn ask_list(services: *Services, ticket: route.Ticket) void
+titan.route.notes.services.ask_note | fn | ui/ymui/titan/route/notes/services.zig:42 | fn ask_note(services: *Services, ticket: route.Ticket, id: NoteId) void
+titan.route.notes.services.answer | fn | ui/ymui/titan/route/notes/services.zig:56 | fn answer(services: *Services) void | The outside answers all calls.
+titan.route.notes.services.cancel | fn | ui/ymui/titan/route/notes/services.zig:60 | fn cancel(services: *Services, ticket: route.Ticket) void
+titan.route.notes.services.take_list | fn | ui/ymui/titan/route/notes/services.zig:77 | fn take_list(services: *Services, ticket: route.Ticket, arena: std.mem.Allocator) route.LoadError!?[]const Row
+titan.route.notes.services.take_note | fn | ui/ymui/titan/route/notes/services.zig:89 | fn take_note(services: *Services, ticket: route.Ticket, arena: std.mem.Allocator) route.LoadError!?[]const u8
+titan.route.notes.settings.Params | struct | ui/ymui/titan/route/notes/settings.zig:6 | const Params = struct { tab }
+titan.route.notes.settings.saved | const | ui/ymui/titan/route/notes/settings.zig:7 | const saved = .{}
+titan.route.notes.settings.draw | fn | ui/ymui/titan/route/notes/settings.zig:11 | fn draw(_: *@This(), cx: *Cx) Cx.Error!void
+titan.route.notes.window.draw | fn | ui/ymui/titan/route/notes/window.zig:6 | fn draw(_: *@This(), cx: *Cx) Cx.Error!void
+titan.route.notes.window.loading | fn | ui/ymui/titan/route/notes/window.zig:15 | fn loading(_: *@This(), cx: *Cx.Early) Cx.Error!void
+titan.route.notes.window.failed | fn | ui/ymui/titan/route/notes/window.zig:19 | fn failed(_: *@This(), cx: *Cx.Early, failure: app.Failure) Cx.Error!void
+titan.route.route.test_kit | module | ui/ymui/titan/route/route.zig:14 | const test_kit = @import("test_kit.zig")
+titan.route.route.NODES_MAX | alias | ui/ymui/titan/route/route.zig:16 | const NODES_MAX = check.NODES_MAX
+titan.route.route.HISTORY_MAX | const | ui/ymui/titan/route/route.zig:18 | const HISTORY_MAX = 64 | The routes that Back and Forward know. Over it, the oldest one goes out.
+titan.route.route.OVERLAYS_MAX | const | ui/ymui/titan/route/route.zig:19 | const OVERLAYS_MAX = 4
+titan.route.route.DETAIL_BYTES_MAX | const | ui/ymui/titan/route/route.zig:20 | const DETAIL_BYTES_MAX = 120
+titan.route.route.STATE_VERSION | alias | ui/ymui/titan/route/route.zig:21 | const STATE_VERSION = state_file.STATE_VERSION
+titan.route.route.STATE_BYTES_MAX | alias | ui/ymui/titan/route/route.zig:22 | const STATE_BYTES_MAX = state_file.STATE_BYTES_MAX
+titan.route.route.LoadError | error_set | ui/ymui/titan/route/route.zig:24 | const LoadError = error{ NotFound, Offline, Denied, Failed, OutOfMemory }
+titan.route.route.DrawError | error_set | ui/ymui/titan/route/route.zig:25 | const DrawError = error{ CapacityExceeded, OutOfMemory }
+titan.route.route.RekeyError | error_set | ui/ymui/titan/route/route.zig:26 | const RekeyError = error{ KeyInUse, UnknownKey }
+titan.route.route.Kind | enum | ui/ymui/titan/route/route.zig:28 | const Kind = enum { layout, page, panel, overlay }
+titan.route.route.Options | struct | ui/ymui/titan/route/route.zig:32 | const Options = struct { contexts, loaded, saved } | The named limits of one node. `contexts`: instances kept whole. `loaded`: how many of them
+titan.route.route.Node | struct | ui/ymui/titan/route/route.zig:34 | const Node = struct { name, kind, File, options, children }
+titan.route.route.Node.layout | fn | ui/ymui/titan/route/route.zig:41 | fn layout(comptime name: @EnumLiteral(), comptime File: type, comptime options: Options, comptime children: []const Node) Node
+titan.route.route.Node.page | fn | ui/ymui/titan/route/route.zig:56 | fn page(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
+titan.route.route.Node.panel | fn | ui/ymui/titan/route/route.zig:60 | fn panel(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
+titan.route.route.Node.overlay | fn | ui/ymui/titan/route/route.zig:64 | fn overlay(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
+titan.route.route.Ticket | enum | ui/ymui/titan/route/route.zig:70 | const Ticket = enum(u64) { none, _ } | One load of one node instance. A value of an older load never equals a newer one.
+titan.route.route.Ref | struct | ui/ymui/titan/route/route.zig:73 | const Ref = struct { node, slot, generation } | A weak name of an instance for things outside the pages (a process, a job).
+titan.route.route.Text | fn | ui/ymui/titan/route/route.zig:76 | fn Text(comptime BYTES_MAX: u32) type | Text with a limit, stored in the value. It is JSON text on disk.
+titan.route.route.Text.set | fn | ui/ymui/titan/route/route.zig:84 | fn set(text: *Self, value: []const u8) error{TextTooLong}!void
+titan.route.route.Text.slice | fn | ui/ymui/titan/route/route.zig:92 | fn slice(text: *const Self) []const u8
+titan.route.route.Text.jsonStringify | fn | ui/ymui/titan/route/route.zig:96 | fn jsonStringify(text: *const Self, json: *std.json.Stringify) std.json.Stringify.Error!void
+titan.route.route.Text.jsonParseFromValue | fn | ui/ymui/titan/route/route.zig:103 | fn jsonParseFromValue(_: Allocator, source: std.json.Value, _: std.json.ParseOptions) std.json.ParseFromValueError!Self
+titan.route.route.Text.change_for_test | fn | ui/ymui/titan/route/route.zig:114 | fn change_for_test(text: *Self) void
+titan.route.route.Detail | const | ui/ymui/titan/route/route.zig:121 | const Detail = Text(DETAIL_BYTES_MAX)
+titan.route.route.App | fn | ui/ymui/titan/route/route.zig:134 | fn App(comptime ServicesType: type, comptime UiType: type, comptime root: Node) type | One app: the services it has, the drawing context and the route tree.
+titan.route.route.App.Services | alias | ui/ymui/titan/route/route.zig:136 | const Services = ServicesType
+titan.route.route.App.Ui | alias | ui/ymui/titan/route/route.zig:137 | const Ui = UiType
+titan.route.route.App.Store | const | ui/ymui/titan/route/route.zig:138 | const Store = store_file.Store(ServicesType, root)
+titan.route.route.App.NodeId | alias | ui/ymui/titan/route/route.zig:140 | const NodeId = Store.NodeId
+titan.route.route.App.Route | alias | ui/ymui/titan/route/route.zig:142 | const Route = Store.Route | What the main area shows.
+titan.route.route.App.Overlay | alias | ui/ymui/titan/route/route.zig:144 | const Overlay = Store.Overlay | What can open over a page.
+titan.route.route.App.Key | alias | ui/ymui/titan/route/route.zig:146 | const Key = Store.Key | All the parameters that identify a node: its own and those of the nodes above it.
+titan.route.route.App.Panel | alias | ui/ymui/titan/route/route.zig:149 | const Panel = Store.Panel | What a layout can draw beside its outlet: its panels, and its own pages. The parameters
+titan.route.route.App.STORE_BYTES | const | ui/ymui/titan/route/route.zig:151 | const STORE_BYTES = @sizeOf(Store.Pools) | The bytes that `init` takes. The app can lock it with a comptime assert.
+titan.route.route.App.Error | error_set | ui/ymui/titan/route/route.zig:153 | const Error = DrawError || UiError(Ui)
+titan.route.route.App.Failure | struct | ui/ymui/titan/route/route.zig:154 | const Failure = struct { node, err, detail }
+titan.route.route.App.Cx | fn | ui/ymui/titan/route/route.zig:168 | fn Cx(comptime File: type) type | The context of `draw`: the page's own data, the layouts it names in `needs`, services
+titan.route.route.App.Cx.Error | alias | ui/ymui/titan/route/route.zig:182 | const Error = App_.Error
+titan.route.route.App.Cx.Early | struct | ui/ymui/titan/route/route.zig:185 | const Early = struct { ui, services, params, nav } | `loading` and `failed` get this: there is no data yet.
+titan.route.route.App.Cx.Inputs | struct | ui/ymui/titan/route/route.zig:192 | const Inputs = struct { services, params, handle } | `depends` gets this.
+titan.route.route.App.Cx.Inputs.layout | fn | ui/ymui/titan/route/route.zig:197 | fn layout(in: Inputs, comptime Above: type) *const Store.DataOf(Above)
+titan.route.route.App.Cx.Load | struct | ui/ymui/titan/route/route.zig:202 | const Load = struct { services, params, depends, arena, ticket, begin, detail } | `load` gets this. What it reads from above comes only through `depends`.
+titan.route.route.App.Cx.layout | fn | ui/ymui/titan/route/route.zig:213 | fn layout(cx: *const Self, comptime Above: type) *const Store.DataOf(Above)
+titan.route.route.App.Cx.outlet | fn | ui/ymui/titan/route/route.zig:218 | fn outlet(cx: *Self) App_.Error!void | Draws the page or layout below this layout.
+titan.route.route.App.Cx.panel | fn | ui/ymui/titan/route/route.zig:227 | fn panel(cx: *Self, which: Panel(id_of(File))) App_.Error!void | Draws one panel of this node. Drawing it keeps it alive; no other list exists.
+titan.route.route.App.Nav | struct | ui/ymui/titan/route/route.zig:277 | const Nav = struct { requests } | Asks. The router acts between frames, so a frame never sees two routes. The last
+titan.route.route.App.Nav.go | fn | ui/ymui/titan/route/route.zig:280 | fn go(nav: Nav, route: Route) void
+titan.route.route.App.Nav.replace | fn | ui/ymui/titan/route/route.zig:283 | fn replace(nav: Nav, route: Route) void
+titan.route.route.App.Nav.back | fn | ui/ymui/titan/route/route.zig:287 | fn back(nav: Nav) void | Closes the overlay on top, else goes to the route before this one.
+titan.route.route.App.Nav.forward | fn | ui/ymui/titan/route/route.zig:290 | fn forward(nav: Nav) void
+titan.route.route.App.Nav.open | fn | ui/ymui/titan/route/route.zig:293 | fn open(nav: Nav, overlay: Overlay) void
+titan.route.route.App.Nav.close | fn | ui/ymui/titan/route/route.zig:296 | fn close(nav: Nav) void
+titan.route.route.App.Nav.prepare | fn | ui/ymui/titan/route/route.zig:301 | fn prepare(nav: Nav, route: Route) void | The user shows the intent to open `route`: start its load now. It uses only a free
+titan.route.route.App.Nav.retry | fn | ui/ymui/titan/route/route.zig:304 | fn retry(nav: Nav) void
+titan.route.route.App.Router | struct | ui/ymui/titan/route/route.zig:309 | const Router = struct { store, route, prepared, overlays, overlay_count, history, history_len, history_at, requests, serial, draws, refused, retrying }
+titan.route.route.App.Router.init | fn | ui/ymui/titan/route/route.zig:326 | fn init(gpa: Allocator, services: *Services, first: Route) Allocator.Error!Router
+titan.route.route.App.Router.deinit | fn | ui/ymui/titan/route/route.zig:347 | fn deinit(router: *Router) void
+titan.route.route.App.Router.nav | fn | ui/ymui/titan/route/route.zig:352 | fn nav(router: *Router) Nav
+titan.route.route.App.Router.pending | fn | ui/ymui/titan/route/route.zig:357 | fn pending(router: *const Router) bool | True when a request waits for `step`: the app must draw one more frame.
+titan.route.route.App.Router.find | fn | ui/ymui/titan/route/route.zig:365 | fn find(router: *Router, comptime id: NodeId, key: Key(id)) ?u16
+titan.route.route.App.Router.has_place | fn | ui/ymui/titan/route/route.zig:371 | fn has_place(router: *Router, comptime id: NodeId, key: Key(id)) bool | False when each place of `id` holds a page that must stay. Ask it before you start
+titan.route.route.App.Router.alive | fn | ui/ymui/titan/route/route.zig:375 | fn alive(router: *Router, ref: Ref) bool
+titan.route.route.App.Router.step | fn | ui/ymui/titan/route/route.zig:389 | fn step(router: *Router) void | Applies what the last frame asked for, then moves the loads. Call it before `draw`.
+titan.route.route.App.Router.deliver | fn | ui/ymui/titan/route/route.zig:592 | fn deliver(router: *Router, comptime id: NodeId, key: Key(id), event: file(id).Event) bool | Gives an event to the instance of `key`, on screen or not. False: no such
+titan.route.route.App.Router.rekey | fn | ui/ymui/titan/route/route.zig:607 | fn rekey(router: *Router, comptime id: NodeId, old: Key(id), new: Key(id)) RekeyError!void | Gives a node and all nodes below it a new identity. The state stays in place, and
+titan.route.route.App.Router.draw | fn | ui/ymui/titan/route/route.zig:635 | fn draw(router: *Router, ui: *Ui) App_.Error!void | Draws the present route and its overlays. `step` must have run at least one time.
+titan.route.route.App.Router.write_state | fn | ui/ymui/titan/route/route.zig:839 | fn write_state(router: *Router, w: *std.Io.Writer) std.Io.Writer.Error!void | One record for each instance or saved value; each has its own version.
+titan.route.route.App.Router.read_state | fn | ui/ymui/titan/route/route.zig:845 | fn read_state(router: *Router, scratch: Allocator, bytes: []const u8) error{BadState}!u32 | Reads records into the saved values. Call it before the first `step`. A record that
+titan.route.state.STATE_VERSION | const | ui/ymui/titan/route/state.zig:6 | const STATE_VERSION = 1
+titan.route.state.STATE_BYTES_MAX | const | ui/ymui/titan/route/state.zig:8 | const STATE_BYTES_MAX = 8 * 1024 * 1024 | `read` refuses a larger file before it parses a byte of it.
+titan.route.state.State | fn | ui/ymui/titan/route/state.zig:11 | fn State(comptime Store: type) type | `Store` is the store type of the app.
+titan.route.state.State.Read | struct | ui/ymui/titan/route/state.zig:16 | const Read = struct { route, skipped }
+titan.route.state.State.write | fn | ui/ymui/titan/route/state.zig:22 | fn write(store: *Store, route: Store.Route, w: *std.Io.Writer) std.Io.Writer.Error!void
+titan.route.state.State.read | fn | ui/ymui/titan/route/state.zig:65 | fn read(store: *Store, scratch: Allocator, bytes: []const u8) error{BadState}!Read
+titan.route.store.FRAME_FIRST | const | ui/ymui/titan/route/store.zig:12 | const FRAME_FIRST = 1 | The frame number before the first step. Zero means "never".
+titan.route.store.Empty | union | ui/ymui/titan/route/store.zig:15 | const Empty = union(enum) { none } | A choice with nothing to choose, for a tree with no overlay or a layout with no panel.
+titan.route.store.Status | enum | ui/ymui/titan/route/store.zig:17 | const Status = enum { idle, loading, ready, refreshing, failed }
+titan.route.store.Store | fn | ui/ymui/titan/route/store.zig:19 | fn Store(comptime ServicesType: type, comptime root: route.Node) type
+titan.route.store.Store.Services | alias | ui/ymui/titan/route/store.zig:28 | const Services = ServicesType
+titan.route.store.Store.flat | const | ui/ymui/titan/route/store.zig:29 | const flat = check.flatten(root)
+titan.route.store.Store.NodeId | const | ui/ymui/titan/route/store.zig:33 | const NodeId = blk: { var names: [flat.len][]const u8 = undefined; var values: [flat.len]u16 = undefined; for (flat, 0..) |entry, i| { names[i] = @tagName(en...
+titan.route.store.Store.file | fn | ui/ymui/titan/route/store.zig:43 | fn file(comptime id: NodeId) type
+titan.route.store.Store.kind_of | fn | ui/ymui/titan/route/store.zig:47 | fn kind_of(comptime id: NodeId) Kind
+titan.route.store.Store.id_of | fn | ui/ymui/titan/route/store.zig:51 | fn id_of(comptime File: type) NodeId
+titan.route.store.Store.node_of | fn | ui/ymui/titan/route/store.zig:63 | fn node_of(comptime Set: type, comptime tag: std.meta.Tag(Set)) NodeId | The node of one tag of `Route`, `Overlay` or a `Panel`.
+titan.route.store.Store.chain | fn | ui/ymui/titan/route/store.zig:68 | fn chain(comptime id: NodeId) []const NodeId | The nodes from the root down to `id`.
+titan.route.store.Store.in_chain | fn | ui/ymui/titan/route/store.zig:80 | fn in_chain(comptime id: NodeId, comptime above: NodeId) bool
+titan.route.store.Store.Key | fn | ui/ymui/titan/route/store.zig:85 | fn Key(comptime id: NodeId) type | All the parameters that identify a node: its own and those of the nodes above it.
+titan.route.store.Store.part_key | fn | ui/ymui/titan/route/store.zig:117 | fn part_key(comptime above: NodeId, comptime below: NodeId, key: Key(below)) Key(above) | The key of a node above, from the key of a node below it.
+titan.route.store.Store.Route | const | ui/ymui/titan/route/store.zig:145 | const Route = Choice(.page, null)
+titan.route.store.Store.Overlay | const | ui/ymui/titan/route/store.zig:146 | const Overlay = Choice(.overlay, null)
+titan.route.store.Store.Panel | fn | ui/ymui/titan/route/store.zig:148 | fn Panel(comptime host: NodeId) type
+titan.route.store.Store.DataOf | fn | ui/ymui/titan/route/store.zig:170 | fn DataOf(comptime File: type) type
+titan.route.store.Store.DependsOf | fn | ui/ymui/titan/route/store.zig:174 | fn DependsOf(comptime File: type) type
+titan.route.store.Store.SavedOf | fn | ui/ymui/titan/route/store.zig:180 | fn SavedOf(comptime File: type) type
+titan.route.store.Store.keeps_saved | fn | ui/ymui/titan/route/store.zig:193 | fn keeps_saved(comptime File: type) bool
+titan.route.store.Store.saved_version | fn | ui/ymui/titan/route/store.zig:198 | fn saved_version(comptime File: type) u32
+titan.route.store.Store.save_page | fn | ui/ymui/titan/route/store.zig:202 | fn save_page(comptime File: type, page: *const File) SavedOf(File)
+titan.route.store.Store.Slot | fn | ui/ymui/titan/route/store.zig:220 | fn Slot(comptime id: NodeId) type
+titan.route.store.Store.Slot.has_data | fn | ui/ymui/titan/route/store.zig:244 | fn has_data(slot: *const @This()) bool
+titan.route.store.Store.Slot.in_flight | fn | ui/ymui/titan/route/store.zig:248 | fn in_flight(slot: *const @This()) bool
+titan.route.store.Store.SavedRow | fn | ui/ymui/titan/route/store.zig:258 | fn SavedRow(comptime id: NodeId) type
+titan.route.store.Store.Pools | const | ui/ymui/titan/route/store.zig:273 | const Pools = blk: { var types: [flat.len]type = undefined; for (&types, 0..) |*T, i| T.* = Pool(@fromBackingInt(i)); break :blk @Tuple(&types); }
+titan.route.store.Store.init | fn | ui/ymui/titan/route/store.zig:279 | fn init(gpa: Allocator, services: *Services) Allocator.Error!Self
+titan.route.store.Store.deinit | fn | ui/ymui/titan/route/store.zig:291 | fn deinit(store: *Self) void
+titan.route.store.Store.pool | fn | ui/ymui/titan/route/store.zig:300 | fn pool(store: *Self, comptime id: NodeId) *Pool(id)
+titan.route.store.Store.find | fn | ui/ymui/titan/route/store.zig:304 | fn find(store: *Self, comptime id: NodeId, key: Key(id)) ?u16
+titan.route.store.Store.has_place | fn | ui/ymui/titan/route/store.zig:312 | fn has_place(store: *Self, comptime id: NodeId, key: Key(id)) bool | True when `ensure` can give a slot to `key`. It changes nothing.
+titan.route.store.Store.ensure | fn | ui/ymui/titan/route/store.zig:317 | fn ensure(store: *Self, comptime id: NodeId, key: Key(id)) error{CapacityExceeded}!u16 | The instance of `key`: the live one, or a new one from its saved value.
+titan.route.store.Store.hint | fn | ui/ymui/titan/route/store.zig:333 | fn hint(store: *Self, comptime id: NodeId, key: Key(id)) ?u16 | The instance of `key` for an early load. A hint never evicts a page.
+titan.route.store.Store.keep_all | fn | ui/ymui/titan/route/store.zig:418 | fn keep_all(store: *Self) void | Brings the rows of all live instances up to date.
+titan.route.store.Store.sweep | fn | ui/ymui/titan/route/store.zig:437 | fn sweep(store: *Self) void | Stops the loads that nobody waits for, and drops the oldest data over `loaded`.
+titan.route.store.Store.rekey | fn | ui/ymui/titan/route/store.zig:480 | fn rekey(store: *Self, comptime id: NodeId, old: Key(id), new: Key(id)) route.RekeyError!void | Gives a node and all nodes below it a new identity. The state and the old data stay,
+titan.route.store.Store.rekey_choice | fn | ui/ymui/titan/route/store.zig:513 | fn rekey_choice(comptime id: NodeId, comptime Set: type, choice: *Set, old: Key(id), new: Key(id)) void | The same change in one value of `Route`, `Overlay` or a request.
+titan.route.test_kit.CheckError | error_set | ui/ymui/titan/route/test_kit.zig:7 | const CheckError = Allocator.Error || std.Io.Writer.Error || error{ BadState, CapacityExceeded, TestExpectedEqual, TestUnexpectedResult }
+titan.route.test_kit.change | fn | ui/ymui/titan/route/test_kit.zig:11 | fn change(comptime T: type, value: *T) void | Changes a value to a different value of its type.
+titan.route.test_kit.check_pages | fn | ui/ymui/titan/route/test_kit.zig:54 | fn check_pages(comptime app: type, gpa: Allocator, comptime ready: fn (*app.Services) void) CheckError!u32 | Runs these checks for each layout, page, panel and overlay, and returns their number:
 titan.scope.MAX_OVERRIDE_DEPTH | const | ui/ymui/titan/scope.zig:19 | const MAX_OVERRIDE_DEPTH: u32 = 32
 titan.scope.MAX_PROVIDERS | const | ui/ymui/titan/scope.zig:20 | const MAX_PROVIDERS: u32 = 16
 titan.scope.MAX_DS_SLOTS | const | ui/ymui/titan/scope.zig:21 | const MAX_DS_SLOTS: u32 = 4
@@ -2997,50 +3159,20 @@ titan.shell.kit_dock.Panels | struct | ui/ymui/titan/shell/kit_dock.zig:44 | con
 titan.shell.kit_dock.Options | struct | ui/ymui/titan/shell/kit_dock.zig:51 | const Options = struct { key, tag, disabled, tab_index, width, height, variant }
 titan.shell.kit_dock.Content | struct | ui/ymui/titan/shell/kit_dock.zig:62 | const Content = struct { draw } | Embed the interface in the caller's content. `disabled` applies to its controls too.
 titan.shell.kit_dock.dock | fn | ui/ymui/titan/shell/kit_dock.zig:70 | fn dock(ctx: *Context, src: SourceLocation, layout: *Layout, panels: Panels, content: *Content, options: Options) Error!bool | Draw the active panel, if any, in each visible region. An empty edge has no divider.
-titan.shell.nav_stack.Presentation | enum | ui/ymui/titan/shell/nav_stack.zig:10 | const Presentation = enum(u8) { full, modal } | How a route shows: a whole page, or a modal over the topmost `full` page under it.
-titan.shell.nav_stack.Error | error_set | ui/ymui/titan/shell/nav_stack.zig:12 | const Error = error{CapacityExceeded}
-titan.shell.nav_stack.NavStack | fn | ui/ymui/titan/shell/nav_stack.zig:14 | fn NavStack(comptime Route: type, comptime MAX_DEPTH: usize) type
-titan.shell.nav_stack.NavStack.depth_max | alias | ui/ymui/titan/shell/nav_stack.zig:22 | const depth_max: u32 = MAX_DEPTH
-titan.shell.nav_stack.NavStack.Entry | struct | ui/ymui/titan/shell/nav_stack.zig:24 | const Entry = struct { route, presentation }
-titan.shell.nav_stack.NavStack.init | fn | ui/ymui/titan/shell/nav_stack.zig:29 | fn init(root: Route) Stack
-titan.shell.nav_stack.NavStack.push | fn | ui/ymui/titan/shell/nav_stack.zig:37 | fn push(stack: *Stack, route: Route, presentation: Presentation) Error!void | Shows `route` on top. At `MAX_DEPTH` routes it is `error.CapacityExceeded` and the
-titan.shell.nav_stack.NavStack.pop | fn | ui/ymui/titan/shell/nav_stack.zig:44 | fn pop(stack: *Stack) ?Entry | Removes the top entry and returns it; null at the root.
-titan.shell.nav_stack.NavStack.replace | fn | ui/ymui/titan/shell/nav_stack.zig:52 | fn replace(stack: *Stack, route: Route) Route | Swaps the route of the top entry and keeps its presentation (the root stays `full`).
-titan.shell.nav_stack.NavStack.pop_to_root | fn | ui/ymui/titan/shell/nav_stack.zig:61 | fn pop_to_root(stack: *Stack) u32 | Removes every entry over the root; returns how many went.
-titan.shell.nav_stack.NavStack.current | fn | ui/ymui/titan/shell/nav_stack.zig:68 | fn current(stack: *const Stack) Entry
-titan.shell.nav_stack.NavStack.page | fn | ui/ymui/titan/shell/nav_stack.zig:74 | fn page(stack: *const Stack) Entry | The topmost `full` entry: the page that shows under the modals on top of it.
-titan.shell.nav_stack.NavStack.modals | fn | ui/ymui/titan/shell/nav_stack.zig:84 | fn modals(stack: *const Stack) []const Entry | The modal entries over `page()`, bottom first.
-titan.shell.nav_stack.NavStack.depth | fn | ui/ymui/titan/shell/nav_stack.zig:93 | fn depth(stack: *const Stack) u32
-titan.shell.nav_stack.NavStack.can_pop | fn | ui/ymui/titan/shell/nav_stack.zig:97 | fn can_pop(stack: *const Stack) bool
-titan.shell.nav_stack.NavStack.items | fn | ui/ymui/titan/shell/nav_stack.zig:102 | fn items(stack: *const Stack) []const Entry | All entries, root first.
-titan.shell.nav_stack.PageCache | fn | ui/ymui/titan/shell/nav_stack.zig:110 | fn PageCache(comptime Route: type, comptime PageState: type, comptime CAPACITY: usize) type | A fixed cache of `PageState` by route. `get_or_put` and `get` mark a page as just used;
-titan.shell.nav_stack.PageCache.capacity | alias | ui/ymui/titan/shell/nav_stack.zig:121 | const capacity: u32 = CAPACITY
-titan.shell.nav_stack.PageCache.empty | const | ui/ymui/titan/shell/nav_stack.zig:122 | const empty: Cache = .{}
-titan.shell.nav_stack.PageCache.Entry | struct | ui/ymui/titan/shell/nav_stack.zig:124 | const Entry = struct { state, evicted, created }
-titan.shell.nav_stack.PageCache.get | fn | ui/ymui/titan/shell/nav_stack.zig:133 | fn get(cache: *Cache, route: Route) ?*PageState | The state of `route` and marks it used, or null.
-titan.shell.nav_stack.PageCache.get_or_put | fn | ui/ymui/titan/shell/nav_stack.zig:141 | fn get_or_put(cache: *Cache, route: Route, initial: PageState) Entry | The state of `route`; a missing route gets `initial`, evicting the least recently
-titan.shell.nav_stack.PageCache.put | fn | ui/ymui/titan/shell/nav_stack.zig:155 | fn put(cache: *Cache, route: Route, state: PageState) ?Route | Stores `state` for `route`; returns the evicted route, or null.
-titan.shell.nav_stack.PageCache.remove | fn | ui/ymui/titan/shell/nav_stack.zig:162 | fn remove(cache: *Cache, route: Route) bool | Drops the state of `route`; returns whether it was there.
-titan.shell.nav_stack.PageCache.count | fn | ui/ymui/titan/shell/nav_stack.zig:168 | fn count(cache: *const Cache) u32
-titan.shell.nav_stack.PageCache.clear | fn | ui/ymui/titan/shell/nav_stack.zig:174 | fn clear(cache: *Cache) void
-titan.shell.dock | module | ui/ymui/titan/shell/root.zig:7 | const dock = @import("dock.zig")
-titan.shell.Dock | alias | ui/ymui/titan/shell/root.zig:8 | const Dock = dock.Dock
-titan.shell.DockState | alias | ui/ymui/titan/shell/root.zig:9 | const DockState = dock.DockState
-titan.shell.nav_stack | module | ui/ymui/titan/shell/root.zig:10 | const nav_stack = @import("nav_stack.zig")
-titan.shell.NavStack | alias | ui/ymui/titan/shell/root.zig:11 | const NavStack = nav_stack.NavStack
-titan.shell.PageCache | alias | ui/ymui/titan/shell/root.zig:12 | const PageCache = nav_stack.PageCache
-titan.shell.Presentation | alias | ui/ymui/titan/shell/root.zig:13 | const Presentation = nav_stack.Presentation
-titan.shell.kit_dock | module | ui/ymui/titan/shell/root.zig:15 | const kit_dock = @import("kit_dock.zig")
-titan.shell.split | module | ui/ymui/titan/shell/root.zig:16 | const split = @import("split.zig")
-titan.shell.sidebar | module | ui/ymui/titan/shell/root.zig:17 | const sidebar = @import("sidebar.zig")
-titan.shell.side_row | module | ui/ymui/titan/shell/root.zig:18 | const side_row = @import("side_row.zig")
-titan.shell.title_bar | module | ui/ymui/titan/shell/root.zig:19 | const title_bar = @import("title_bar.zig")
-titan.shell.status_bar | module | ui/ymui/titan/shell/root.zig:20 | const status_bar = @import("status_bar.zig")
-titan.shell.toolbar | module | ui/ymui/titan/shell/root.zig:21 | const toolbar = @import("toolbar.zig")
-titan.shell.command_palette | module | ui/ymui/titan/shell/root.zig:22 | const command_palette = @import("command_palette.zig")
-titan.shell.breadcrumbs | module | ui/ymui/titan/shell/root.zig:23 | const breadcrumbs = @import("breadcrumbs.zig")
-titan.shell.settings_page | module | ui/ymui/titan/shell/root.zig:24 | const settings_page = @import("settings_page.zig")
-titan.shell.settings_row | module | ui/ymui/titan/shell/root.zig:25 | const settings_row = @import("settings_row.zig")
+titan.shell.dock | module | ui/ymui/titan/shell/root.zig:6 | const dock = @import("dock.zig")
+titan.shell.Dock | alias | ui/ymui/titan/shell/root.zig:7 | const Dock = dock.Dock
+titan.shell.DockState | alias | ui/ymui/titan/shell/root.zig:8 | const DockState = dock.DockState
+titan.shell.kit_dock | module | ui/ymui/titan/shell/root.zig:10 | const kit_dock = @import("kit_dock.zig")
+titan.shell.split | module | ui/ymui/titan/shell/root.zig:11 | const split = @import("split.zig")
+titan.shell.sidebar | module | ui/ymui/titan/shell/root.zig:12 | const sidebar = @import("sidebar.zig")
+titan.shell.side_row | module | ui/ymui/titan/shell/root.zig:13 | const side_row = @import("side_row.zig")
+titan.shell.title_bar | module | ui/ymui/titan/shell/root.zig:14 | const title_bar = @import("title_bar.zig")
+titan.shell.status_bar | module | ui/ymui/titan/shell/root.zig:15 | const status_bar = @import("status_bar.zig")
+titan.shell.toolbar | module | ui/ymui/titan/shell/root.zig:16 | const toolbar = @import("toolbar.zig")
+titan.shell.command_palette | module | ui/ymui/titan/shell/root.zig:17 | const command_palette = @import("command_palette.zig")
+titan.shell.breadcrumbs | module | ui/ymui/titan/shell/root.zig:18 | const breadcrumbs = @import("breadcrumbs.zig")
+titan.shell.settings_page | module | ui/ymui/titan/shell/root.zig:19 | const settings_page = @import("settings_page.zig")
+titan.shell.settings_row | module | ui/ymui/titan/shell/root.zig:20 | const settings_row = @import("settings_row.zig")
 titan.shell.settings_page.PAGES_MAX | const | ui/ymui/titan/shell/settings_page.zig:28 | const PAGES_MAX = 32
 titan.shell.settings_page.GROUPS_MAX | const | ui/ymui/titan/shell/settings_page.zig:29 | const GROUPS_MAX = 64
 titan.shell.settings_page.ITEMS_MAX | const | ui/ymui/titan/shell/settings_page.zig:30 | const ITEMS_MAX = 128

@@ -9,8 +9,8 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 - `tools/`: native Zig programs built and run via `build.zig` (move touched `tools/*.lua` to Zig).
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).
-- `docs/titan/`: UI layers L0-L5, Levi, design systems, testing, and the generated API index and
-  component registry (`zig build titan_index`; `doc_check` fails when they are stale).
+- `docs/titan/`: UI layers L0-L5, Levi, design systems, routes, testing, and the generated API
+  index and component registry (`zig build titan_index`; `doc_check` fails when they are stale).
 - `docs/architecture/model-text.md`: result formats a model reads (fx2/TOON); cite it before changing any output.
 - `docs/development.md` & `docs/codemode-fine-tuning.md`: coding, review, gate, and codemode fine-tuning/anti-regression rules.
 - `docs/testing.md`: testing policy, capability placement, contract tests, and test hygiene.
