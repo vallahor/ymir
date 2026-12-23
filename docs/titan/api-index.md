@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3656 entries.
+3668 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3150)
+## titan (3162)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -2069,18 +2069,19 @@ titan.core.CoreContext.make_id | fn | ui/ymui/titan/core.zig:87 | fn make_id(cor
 titan.core.CoreContext.push_element_scope | fn | ui/ymui/titan/core.zig:95 | fn push_element_scope(core: *CoreContext, id: ymui.Id) Error!void
 titan.core.CoreContext.pop_element_scope | fn | ui/ymui/titan/core.zig:102 | fn pop_element_scope(core: *CoreContext, id: ymui.Id) void
 titan.core.CoreContext.current_element | fn | ui/ymui/titan/core.zig:109 | fn current_element(core: *const CoreContext) ymui.Id
-titan.core.CoreContext.use_state | fn | ui/ymui/titan/core.zig:116 | fn use_state(core: *CoreContext, comptime T: type, initial: T) Error!*T | The value of type `T` kept for the current element scope.
-titan.core.CoreContext.state_at | fn | ui/ymui/titan/core.zig:121 | fn state_at(core: *CoreContext, comptime T: type, id: ymui.Id, tag: u32, initial: T) Error!*T | The value of type `T` kept for element `id` and `tag`.
-titan.core.CoreContext.interact | fn | ui/ymui/titan/core.zig:136 | fn interact(core: *CoreContext, src: std.lang.SourceLocation, id: ymui.Id, inert: bool) Error!press.PressStatus | The press status of element `id` from this frame's input.
-titan.core.CoreContext.open_box | fn | ui/ymui/titan/core.zig:154 | fn open_box(core: *CoreContext, id: ymui.Id, style: *const recipe.ResolvedStyle, meta: BoxMeta) Error!void
-titan.core.CoreContext.open_part | fn | ui/ymui/titan/core.zig:164 | fn open_part(core: *CoreContext, src: std.lang.SourceLocation, key: ymui.id.Key, style: *const recipe.ResolvedStyle) Error!ymui.Id | A box with no semantic role for one part of a component.
-titan.core.CoreContext.close_box | fn | ui/ymui/titan/core.zig:175 | fn close_box(core: *CoreContext) void
-titan.core.CoreContext.text | fn | ui/ymui/titan/core.zig:179 | fn text(core: *CoreContext, src: std.lang.SourceLocation, key: ymui.id.Key, content: []const u8, style: *const recipe.ResolvedStyle) Error!ymui.Id
-titan.core.CoreContext.record | fn | ui/ymui/titan/core.zig:195 | fn record(core: *CoreContext, entry: inspector_file.ProvenanceRecord) void
-titan.core.CoreContext.metrics | fn | ui/ymui/titan/core.zig:199 | fn metrics(core: *CoreContext) *recipe.RecipeMetrics
-titan.core.CoreContext.timer_start | fn | ui/ymui/titan/core.zig:203 | fn timer_start(core: *const CoreContext) i96
-titan.core.CoreContext.timer_stop | fn | ui/ymui/titan/core.zig:208 | fn timer_stop(core: *CoreContext, start: i96, caller_patch: bool) void
-titan.core.box_options | fn | ui/ymui/titan/core.zig:264 | fn box_options(ui: *const ymui.Context, style: *const recipe.ResolvedStyle, meta: BoxMeta) element.BoxOptions | Maps a resolved style onto the ymui box options.
+titan.core.CoreContext.state_owner | fn | ui/ymui/titan/core.zig:117 | fn state_owner(core: *const CoreContext) ymui.Id | What state without an id is kept for: the element scope, in the id scope that is open. Two
+titan.core.CoreContext.use_state | fn | ui/ymui/titan/core.zig:126 | fn use_state(core: *CoreContext, comptime T: type, initial: T) Error!*T | The value of type `T` kept for the current element scope.
+titan.core.CoreContext.state_at | fn | ui/ymui/titan/core.zig:131 | fn state_at(core: *CoreContext, comptime T: type, id: ymui.Id, tag: u32, initial: T) Error!*T | The value of type `T` kept for element `id` and `tag`.
+titan.core.CoreContext.interact | fn | ui/ymui/titan/core.zig:146 | fn interact(core: *CoreContext, src: std.lang.SourceLocation, id: ymui.Id, inert: bool) Error!press.PressStatus | The press status of element `id` from this frame's input.
+titan.core.CoreContext.open_box | fn | ui/ymui/titan/core.zig:164 | fn open_box(core: *CoreContext, id: ymui.Id, style: *const recipe.ResolvedStyle, meta: BoxMeta) Error!void
+titan.core.CoreContext.open_part | fn | ui/ymui/titan/core.zig:174 | fn open_part(core: *CoreContext, src: std.lang.SourceLocation, key: ymui.id.Key, style: *const recipe.ResolvedStyle) Error!ymui.Id | A box with no semantic role for one part of a component.
+titan.core.CoreContext.close_box | fn | ui/ymui/titan/core.zig:185 | fn close_box(core: *CoreContext) void
+titan.core.CoreContext.text | fn | ui/ymui/titan/core.zig:189 | fn text(core: *CoreContext, src: std.lang.SourceLocation, key: ymui.id.Key, content: []const u8, style: *const recipe.ResolvedStyle) Error!ymui.Id
+titan.core.CoreContext.record | fn | ui/ymui/titan/core.zig:205 | fn record(core: *CoreContext, entry: inspector_file.ProvenanceRecord) void
+titan.core.CoreContext.metrics | fn | ui/ymui/titan/core.zig:209 | fn metrics(core: *CoreContext) *recipe.RecipeMetrics
+titan.core.CoreContext.timer_start | fn | ui/ymui/titan/core.zig:213 | fn timer_start(core: *const CoreContext) i96
+titan.core.CoreContext.timer_stop | fn | ui/ymui/titan/core.zig:218 | fn timer_stop(core: *CoreContext, start: i96, caller_patch: bool) void
+titan.core.box_options | fn | ui/ymui/titan/core.zig:274 | fn box_options(ui: *const ymui.Context, style: *const recipe.ResolvedStyle, meta: BoxMeta) element.BoxOptions | Maps a resolved style onto the ymui box options.
 titan.ds.Error | alias | ui/ymui/titan/ds.zig:31 | const Error = parts.Error
 titan.ds.NoExtraColor | enum | ui/ymui/titan/ds.zig:33 | const NoExtraColor = enum(u8) { none } | The extra color roles of a design system that adds none.
 titan.ds.DefaultDesignSystem | struct | ui/ymui/titan/ds.zig:38 | const DefaultDesignSystem = struct { } | The design system of `titan.ui`: the default variants and the default recipes.
@@ -2873,7 +2874,8 @@ titan.route.check.NODES_MAX | const | ui/ymui/titan/route/check.zig:6 | const NO
 titan.route.check.Flat | struct | ui/ymui/titan/route/check.zig:10 | const Flat = struct { node, parent }
 titan.route.check.flatten | fn | ui/ymui/titan/route/check.zig:35 | fn flatten(comptime root: Node) []const Flat | The nodes of the tree in one list; a parent is always before its children.
 titan.route.check.has_params | fn | ui/ymui/titan/route/check.zig:74 | fn has_params(comptime File: type) bool
-titan.route.check.app | fn | ui/ymui/titan/route/check.zig:138 | fn app(comptime App: type) void | All the rules of one app. `Router.init` calls it, so an app that runs has passed it.
+titan.route.check.saved_fields | fn | ui/ymui/titan/route/check.zig:87 | fn saved_fields(comptime node: Node) void | The store calls it before it makes a type from the names in `saved`.
+titan.route.check.app | fn | ui/ymui/titan/route/check.zig:203 | fn app(comptime App: type) void | All the rules of one app. `Router.init` calls it, so an app that runs has passed it.
 titan.route.notes.empty.needs | const | ui/ymui/titan/route/notes/empty.zig:7 | const needs = .{List}
 titan.route.notes.empty.draw | fn | ui/ymui/titan/route/notes/empty.zig:9 | fn draw(_: *@This(), cx: *Cx) Cx.Error!void
 titan.route.notes.list.Data | struct | ui/ymui/titan/route/notes/list.zig:9 | const Data = struct { rows }
@@ -2888,7 +2890,7 @@ titan.route.notes.note.Data | struct | ui/ymui/titan/route/notes/note.zig:10 | c
 titan.route.notes.note.Event | union | ui/ymui/titan/route/notes/note.zig:11 | const Event = union(enum) { renamed }
 titan.route.notes.note.saved | const | ui/ymui/titan/route/notes/note.zig:12 | const saved = .{ .draft, .scroll }
 titan.route.notes.note.load | fn | ui/ymui/titan/route/notes/note.zig:19 | fn load(l: Cx.Load) route.LoadError!?Data
-titan.route.notes.note.receive | fn | ui/ymui/titan/route/notes/note.zig:24 | fn receive(note: *Note, _: *Data, event: Event) void
+titan.route.notes.note.receive | fn | ui/ymui/titan/route/notes/note.zig:24 | fn receive(note: *Note, r: Cx.Receive) route.LoadError!void
 titan.route.notes.note.draw | fn | ui/ymui/titan/route/notes/note.zig:30 | fn draw(note: *Note, cx: *Cx) Cx.Error!void
 titan.route.notes.routes.app | const | ui/ymui/titan/route/notes/routes.zig:5 | const app = route.App(@import("services.zig"), titan.Context, .layout(.window, @import("window.zig"), .{ .contexts = 1 }, &.{ .layout(.list, @import("list.zi...
 titan.route.notes.services.NoteId | enum | ui/ymui/titan/route/notes/services.zig:6 | const NoteId = enum(u32) { _ }
@@ -2918,116 +2920,126 @@ titan.route.route.OVERLAYS_MAX | const | ui/ymui/titan/route/route.zig:19 | cons
 titan.route.route.DETAIL_BYTES_MAX | const | ui/ymui/titan/route/route.zig:20 | const DETAIL_BYTES_MAX = 120
 titan.route.route.STATE_VERSION | alias | ui/ymui/titan/route/route.zig:21 | const STATE_VERSION = state_file.STATE_VERSION
 titan.route.route.STATE_BYTES_MAX | alias | ui/ymui/titan/route/route.zig:22 | const STATE_BYTES_MAX = state_file.STATE_BYTES_MAX
-titan.route.route.LoadError | error_set | ui/ymui/titan/route/route.zig:24 | const LoadError = error{ NotFound, Offline, Denied, Failed, OutOfMemory }
-titan.route.route.DrawError | error_set | ui/ymui/titan/route/route.zig:25 | const DrawError = error{ CapacityExceeded, OutOfMemory }
-titan.route.route.RekeyError | error_set | ui/ymui/titan/route/route.zig:26 | const RekeyError = error{ KeyInUse, UnknownKey }
-titan.route.route.Kind | enum | ui/ymui/titan/route/route.zig:28 | const Kind = enum { layout, page, panel, overlay }
-titan.route.route.Options | struct | ui/ymui/titan/route/route.zig:32 | const Options = struct { contexts, loaded, saved } | The named limits of one node. `contexts`: instances kept whole. `loaded`: how many of them
-titan.route.route.Node | struct | ui/ymui/titan/route/route.zig:34 | const Node = struct { name, kind, File, options, children }
-titan.route.route.Node.layout | fn | ui/ymui/titan/route/route.zig:41 | fn layout(comptime name: @EnumLiteral(), comptime File: type, comptime options: Options, comptime children: []const Node) Node
-titan.route.route.Node.page | fn | ui/ymui/titan/route/route.zig:56 | fn page(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
-titan.route.route.Node.panel | fn | ui/ymui/titan/route/route.zig:60 | fn panel(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
-titan.route.route.Node.overlay | fn | ui/ymui/titan/route/route.zig:64 | fn overlay(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
-titan.route.route.Ticket | enum | ui/ymui/titan/route/route.zig:70 | const Ticket = enum(u64) { none, _ } | One load of one node instance. A value of an older load never equals a newer one.
-titan.route.route.Ref | struct | ui/ymui/titan/route/route.zig:73 | const Ref = struct { node, slot, generation } | A weak name of an instance for things outside the pages (a process, a job).
-titan.route.route.Text | fn | ui/ymui/titan/route/route.zig:76 | fn Text(comptime BYTES_MAX: u32) type | Text with a limit, stored in the value. It is JSON text on disk.
-titan.route.route.Text.set | fn | ui/ymui/titan/route/route.zig:84 | fn set(text: *Self, value: []const u8) error{TextTooLong}!void
-titan.route.route.Text.slice | fn | ui/ymui/titan/route/route.zig:92 | fn slice(text: *const Self) []const u8
-titan.route.route.Text.jsonStringify | fn | ui/ymui/titan/route/route.zig:96 | fn jsonStringify(text: *const Self, json: *std.json.Stringify) std.json.Stringify.Error!void
-titan.route.route.Text.jsonParseFromValue | fn | ui/ymui/titan/route/route.zig:103 | fn jsonParseFromValue(_: Allocator, source: std.json.Value, _: std.json.ParseOptions) std.json.ParseFromValueError!Self
-titan.route.route.Text.change_for_test | fn | ui/ymui/titan/route/route.zig:114 | fn change_for_test(text: *Self) void
-titan.route.route.Detail | const | ui/ymui/titan/route/route.zig:121 | const Detail = Text(DETAIL_BYTES_MAX)
-titan.route.route.App | fn | ui/ymui/titan/route/route.zig:134 | fn App(comptime ServicesType: type, comptime UiType: type, comptime root: Node) type | One app: the services it has, the drawing context and the route tree.
-titan.route.route.App.Services | alias | ui/ymui/titan/route/route.zig:136 | const Services = ServicesType
-titan.route.route.App.Ui | alias | ui/ymui/titan/route/route.zig:137 | const Ui = UiType
-titan.route.route.App.Store | const | ui/ymui/titan/route/route.zig:138 | const Store = store_file.Store(ServicesType, root)
-titan.route.route.App.NodeId | alias | ui/ymui/titan/route/route.zig:140 | const NodeId = Store.NodeId
-titan.route.route.App.Route | alias | ui/ymui/titan/route/route.zig:142 | const Route = Store.Route | What the main area shows.
-titan.route.route.App.Overlay | alias | ui/ymui/titan/route/route.zig:144 | const Overlay = Store.Overlay | What can open over a page.
-titan.route.route.App.Key | alias | ui/ymui/titan/route/route.zig:146 | const Key = Store.Key | All the parameters that identify a node: its own and those of the nodes above it.
-titan.route.route.App.Panel | alias | ui/ymui/titan/route/route.zig:149 | const Panel = Store.Panel | What a layout can draw beside its outlet: its panels, and its own pages. The parameters
-titan.route.route.App.STORE_BYTES | const | ui/ymui/titan/route/route.zig:151 | const STORE_BYTES = @sizeOf(Store.Pools) | The bytes that `init` takes. The app can lock it with a comptime assert.
-titan.route.route.App.Error | error_set | ui/ymui/titan/route/route.zig:153 | const Error = DrawError || UiError(Ui)
-titan.route.route.App.Failure | struct | ui/ymui/titan/route/route.zig:154 | const Failure = struct { node, err, detail }
-titan.route.route.App.Cx | fn | ui/ymui/titan/route/route.zig:168 | fn Cx(comptime File: type) type | The context of `draw`: the page's own data, the layouts it names in `needs`, services
-titan.route.route.App.Cx.Error | alias | ui/ymui/titan/route/route.zig:182 | const Error = App_.Error
-titan.route.route.App.Cx.Early | struct | ui/ymui/titan/route/route.zig:185 | const Early = struct { ui, services, params, nav } | `loading` and `failed` get this: there is no data yet.
-titan.route.route.App.Cx.Inputs | struct | ui/ymui/titan/route/route.zig:192 | const Inputs = struct { services, params, handle } | `depends` gets this.
-titan.route.route.App.Cx.Inputs.layout | fn | ui/ymui/titan/route/route.zig:197 | fn layout(in: Inputs, comptime Above: type) *const Store.DataOf(Above)
-titan.route.route.App.Cx.Load | struct | ui/ymui/titan/route/route.zig:202 | const Load = struct { services, params, depends, arena, ticket, begin, detail } | `load` gets this. What it reads from above comes only through `depends`.
-titan.route.route.App.Cx.layout | fn | ui/ymui/titan/route/route.zig:213 | fn layout(cx: *const Self, comptime Above: type) *const Store.DataOf(Above)
-titan.route.route.App.Cx.outlet | fn | ui/ymui/titan/route/route.zig:218 | fn outlet(cx: *Self) App_.Error!void | Draws the page or layout below this layout.
-titan.route.route.App.Cx.panel | fn | ui/ymui/titan/route/route.zig:227 | fn panel(cx: *Self, which: Panel(id_of(File))) App_.Error!void | Draws one panel of this node. Drawing it keeps it alive; no other list exists.
-titan.route.route.App.Nav | struct | ui/ymui/titan/route/route.zig:277 | const Nav = struct { requests } | Asks. The router acts between frames, so a frame never sees two routes. The last
-titan.route.route.App.Nav.go | fn | ui/ymui/titan/route/route.zig:280 | fn go(nav: Nav, route: Route) void
-titan.route.route.App.Nav.replace | fn | ui/ymui/titan/route/route.zig:283 | fn replace(nav: Nav, route: Route) void
-titan.route.route.App.Nav.back | fn | ui/ymui/titan/route/route.zig:287 | fn back(nav: Nav) void | Closes the overlay on top, else goes to the route before this one.
-titan.route.route.App.Nav.forward | fn | ui/ymui/titan/route/route.zig:290 | fn forward(nav: Nav) void
-titan.route.route.App.Nav.open | fn | ui/ymui/titan/route/route.zig:293 | fn open(nav: Nav, overlay: Overlay) void
-titan.route.route.App.Nav.close | fn | ui/ymui/titan/route/route.zig:296 | fn close(nav: Nav) void
-titan.route.route.App.Nav.prepare | fn | ui/ymui/titan/route/route.zig:301 | fn prepare(nav: Nav, route: Route) void | The user shows the intent to open `route`: start its load now. It uses only a free
-titan.route.route.App.Nav.retry | fn | ui/ymui/titan/route/route.zig:304 | fn retry(nav: Nav) void
-titan.route.route.App.Router | struct | ui/ymui/titan/route/route.zig:309 | const Router = struct { store, route, prepared, overlays, overlay_count, history, history_len, history_at, requests, serial, draws, refused, retrying }
-titan.route.route.App.Router.init | fn | ui/ymui/titan/route/route.zig:326 | fn init(gpa: Allocator, services: *Services, first: Route) Allocator.Error!Router
-titan.route.route.App.Router.deinit | fn | ui/ymui/titan/route/route.zig:347 | fn deinit(router: *Router) void
-titan.route.route.App.Router.nav | fn | ui/ymui/titan/route/route.zig:352 | fn nav(router: *Router) Nav
-titan.route.route.App.Router.pending | fn | ui/ymui/titan/route/route.zig:357 | fn pending(router: *const Router) bool | True when a request waits for `step`: the app must draw one more frame.
-titan.route.route.App.Router.find | fn | ui/ymui/titan/route/route.zig:365 | fn find(router: *Router, comptime id: NodeId, key: Key(id)) ?u16
-titan.route.route.App.Router.has_place | fn | ui/ymui/titan/route/route.zig:371 | fn has_place(router: *Router, comptime id: NodeId, key: Key(id)) bool | False when each place of `id` holds a page that must stay. Ask it before you start
-titan.route.route.App.Router.alive | fn | ui/ymui/titan/route/route.zig:375 | fn alive(router: *Router, ref: Ref) bool
-titan.route.route.App.Router.step | fn | ui/ymui/titan/route/route.zig:389 | fn step(router: *Router) void | Applies what the last frame asked for, then moves the loads. Call it before `draw`.
-titan.route.route.App.Router.deliver | fn | ui/ymui/titan/route/route.zig:592 | fn deliver(router: *Router, comptime id: NodeId, key: Key(id), event: file(id).Event) bool | Gives an event to the instance of `key`, on screen or not. False: no such
-titan.route.route.App.Router.rekey | fn | ui/ymui/titan/route/route.zig:607 | fn rekey(router: *Router, comptime id: NodeId, old: Key(id), new: Key(id)) RekeyError!void | Gives a node and all nodes below it a new identity. The state stays in place, and
-titan.route.route.App.Router.draw | fn | ui/ymui/titan/route/route.zig:635 | fn draw(router: *Router, ui: *Ui) App_.Error!void | Draws the present route and its overlays. `step` must have run at least one time.
-titan.route.route.App.Router.write_state | fn | ui/ymui/titan/route/route.zig:839 | fn write_state(router: *Router, w: *std.Io.Writer) std.Io.Writer.Error!void | One record for each instance or saved value; each has its own version.
-titan.route.route.App.Router.read_state | fn | ui/ymui/titan/route/route.zig:845 | fn read_state(router: *Router, scratch: Allocator, bytes: []const u8) error{BadState}!u32 | Reads records into the saved values. Call it before the first `step`. A record that
+titan.route.route.EVENTS_KEPT_MAX | alias | ui/ymui/titan/route/route.zig:23 | const EVENTS_KEPT_MAX = store_file.EVENTS_KEPT_MAX
+titan.route.route.LoadError | error_set | ui/ymui/titan/route/route.zig:25 | const LoadError = error{ NotFound, Offline, Denied, Failed, OutOfMemory }
+titan.route.route.DrawError | error_set | ui/ymui/titan/route/route.zig:28 | const DrawError = error{ NoPlace, OutOfMemory } | `NoPlace`: each place of the panel holds one that must stay. A full drawing context has other
+titan.route.route.RekeyError | error_set | ui/ymui/titan/route/route.zig:29 | const RekeyError = error{ KeyInUse, UnknownKey }
+titan.route.route.Kind | enum | ui/ymui/titan/route/route.zig:31 | const Kind = enum { layout, page, panel, overlay }
+titan.route.route.Options | struct | ui/ymui/titan/route/route.zig:35 | const Options = struct { contexts, loaded, saved } | The named limits of one node. `contexts`: instances kept whole. `loaded`: how many of them
+titan.route.route.Node | struct | ui/ymui/titan/route/route.zig:37 | const Node = struct { name, kind, File, options, children }
+titan.route.route.Node.layout | fn | ui/ymui/titan/route/route.zig:44 | fn layout(comptime name: @EnumLiteral(), comptime File: type, comptime options: Options, comptime children: []const Node) Node
+titan.route.route.Node.page | fn | ui/ymui/titan/route/route.zig:59 | fn page(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
+titan.route.route.Node.panel | fn | ui/ymui/titan/route/route.zig:63 | fn panel(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
+titan.route.route.Node.overlay | fn | ui/ymui/titan/route/route.zig:67 | fn overlay(comptime name: @EnumLiteral(), comptime File: type, comptime o: Options) Node
+titan.route.route.Ticket | enum | ui/ymui/titan/route/route.zig:73 | const Ticket = enum(u64) { none, _ } | One load of one node instance. A value of an older load never equals a newer one.
+titan.route.route.Ref | struct | ui/ymui/titan/route/route.zig:76 | const Ref = struct { node, slot, generation } | A weak name of an instance for things outside the pages (a process, a job).
+titan.route.route.Text | fn | ui/ymui/titan/route/route.zig:79 | fn Text(comptime BYTES_MAX: u32) type | Text with a limit, stored in the value. It is JSON text on disk.
+titan.route.route.Text.set | fn | ui/ymui/titan/route/route.zig:87 | fn set(text: *Self, value: []const u8) error{TextTooLong}!void
+titan.route.route.Text.slice | fn | ui/ymui/titan/route/route.zig:95 | fn slice(text: *const Self) []const u8
+titan.route.route.Text.jsonStringify | fn | ui/ymui/titan/route/route.zig:99 | fn jsonStringify(text: *const Self, json: *std.json.Stringify) std.json.Stringify.Error!void
+titan.route.route.Text.jsonParseFromValue | fn | ui/ymui/titan/route/route.zig:106 | fn jsonParseFromValue(_: Allocator, source: std.json.Value, _: std.json.ParseOptions) std.json.ParseFromValueError!Self
+titan.route.route.Text.change_for_test | fn | ui/ymui/titan/route/route.zig:128 | fn change_for_test(text: *Self) void
+titan.route.route.Detail | const | ui/ymui/titan/route/route.zig:135 | const Detail = Text(DETAIL_BYTES_MAX)
+titan.route.route.App | fn | ui/ymui/titan/route/route.zig:148 | fn App(comptime ServicesType: type, comptime UiType: type, comptime root: Node) type | One app: the services it has, the drawing context and the route tree.
+titan.route.route.App.Services | alias | ui/ymui/titan/route/route.zig:150 | const Services = ServicesType
+titan.route.route.App.Ui | alias | ui/ymui/titan/route/route.zig:151 | const Ui = UiType
+titan.route.route.App.Store | const | ui/ymui/titan/route/route.zig:152 | const Store = store_file.Store(ServicesType, root)
+titan.route.route.App.NodeId | alias | ui/ymui/titan/route/route.zig:154 | const NodeId = Store.NodeId
+titan.route.route.App.Route | alias | ui/ymui/titan/route/route.zig:156 | const Route = Store.Route | What the main area shows.
+titan.route.route.App.Overlay | alias | ui/ymui/titan/route/route.zig:158 | const Overlay = Store.Overlay | What can open over a page.
+titan.route.route.App.Key | alias | ui/ymui/titan/route/route.zig:160 | const Key = Store.Key | All the parameters that identify a node: its own and those of the nodes above it.
+titan.route.route.App.Panel | alias | ui/ymui/titan/route/route.zig:163 | const Panel = Store.Panel | What a layout can draw beside its outlet: its panels, and its own pages. The parameters
+titan.route.route.App.STORE_BYTES | const | ui/ymui/titan/route/route.zig:165 | const STORE_BYTES = @sizeOf(Store.Pools) | The bytes that `init` takes. The app can lock it with a comptime assert.
+titan.route.route.App.Error | error_set | ui/ymui/titan/route/route.zig:167 | const Error = DrawError || UiError(Ui)
+titan.route.route.App.Failure | struct | ui/ymui/titan/route/route.zig:168 | const Failure = struct { node, err, detail }
+titan.route.route.App.Cx | fn | ui/ymui/titan/route/route.zig:182 | fn Cx(comptime File: type) type | The context of `draw`: the page's own data, the layouts it names in `needs`, services
+titan.route.route.App.Cx.Error | alias | ui/ymui/titan/route/route.zig:196 | const Error = App_.Error
+titan.route.route.App.Cx.Early | struct | ui/ymui/titan/route/route.zig:199 | const Early = struct { ui, services, params, nav } | `loading` and `failed` get this: there is no data yet.
+titan.route.route.App.Cx.Inputs | struct | ui/ymui/titan/route/route.zig:206 | const Inputs = struct { services, params, handle } | `depends` gets this.
+titan.route.route.App.Cx.Inputs.layout | fn | ui/ymui/titan/route/route.zig:211 | fn layout(in: Inputs, comptime Above: type) *const Store.DataOf(Above)
+titan.route.route.App.Cx.Load | struct | ui/ymui/titan/route/route.zig:216 | const Load = struct { services, params, depends, arena, ticket, begin, detail } | `load` gets this. What it reads from above comes only through `depends`.
+titan.route.route.App.Cx.Receive | const | ui/ymui/titan/route/route.zig:227 | const Receive = Store.Receive(File) | `receive` gets this.
+titan.route.route.App.Cx.Deinit | const | ui/ymui/titan/route/route.zig:229 | const Deinit = Store.Deinit(File) | `deinit` gets this.
+titan.route.route.App.Cx.layout | fn | ui/ymui/titan/route/route.zig:231 | fn layout(cx: *const Self, comptime Above: type) *const Store.DataOf(Above)
+titan.route.route.App.Cx.outlet | fn | ui/ymui/titan/route/route.zig:236 | fn outlet(cx: *Self) App_.Error!void | Draws the page or layout below this layout.
+titan.route.route.App.Cx.panel | fn | ui/ymui/titan/route/route.zig:245 | fn panel(cx: *Self, which: Panel(id_of(File))) App_.Error!void | Draws one panel of this node. Drawing it keeps it alive; no other list exists.
+titan.route.route.App.Nav | struct | ui/ymui/titan/route/route.zig:295 | const Nav = struct { requests } | Asks. The router acts between frames, so a frame never sees two routes. The last
+titan.route.route.App.Nav.go | fn | ui/ymui/titan/route/route.zig:298 | fn go(nav: Nav, route: Route) void
+titan.route.route.App.Nav.replace | fn | ui/ymui/titan/route/route.zig:301 | fn replace(nav: Nav, route: Route) void
+titan.route.route.App.Nav.back | fn | ui/ymui/titan/route/route.zig:305 | fn back(nav: Nav) void | Closes the overlay on top, else goes to the route before this one.
+titan.route.route.App.Nav.forward | fn | ui/ymui/titan/route/route.zig:308 | fn forward(nav: Nav) void
+titan.route.route.App.Nav.open | fn | ui/ymui/titan/route/route.zig:311 | fn open(nav: Nav, overlay: Overlay) void
+titan.route.route.App.Nav.close | fn | ui/ymui/titan/route/route.zig:314 | fn close(nav: Nav) void
+titan.route.route.App.Nav.prepare | fn | ui/ymui/titan/route/route.zig:319 | fn prepare(nav: Nav, route: Route) void | The user shows the intent to open `route`: start its load now. It uses only a free
+titan.route.route.App.Nav.retry | fn | ui/ymui/titan/route/route.zig:322 | fn retry(nav: Nav) void
+titan.route.route.App.Router | struct | ui/ymui/titan/route/route.zig:327 | const Router = struct { store, route, prepared, overlays, overlay_count, history, history_len, history_at, requests, serial, draws, refused, retrying }
+titan.route.route.App.Router.init | fn | ui/ymui/titan/route/route.zig:344 | fn init(gpa: Allocator, services: *Services, first: Route) Allocator.Error!Router
+titan.route.route.App.Router.deinit | fn | ui/ymui/titan/route/route.zig:365 | fn deinit(router: *Router) void
+titan.route.route.App.Router.nav | fn | ui/ymui/titan/route/route.zig:370 | fn nav(router: *Router) Nav
+titan.route.route.App.Router.pending | fn | ui/ymui/titan/route/route.zig:375 | fn pending(router: *const Router) bool | True when a request waits for `step`: the app must draw one more frame.
+titan.route.route.App.Router.find | fn | ui/ymui/titan/route/route.zig:383 | fn find(router: *Router, comptime id: NodeId, key: Key(id)) ?u16
+titan.route.route.App.Router.has_place | fn | ui/ymui/titan/route/route.zig:389 | fn has_place(router: *Router, comptime id: NodeId, key: Key(id)) bool | False when each place of `id` holds a page that must stay. Ask it before you start
+titan.route.route.App.Router.alive | fn | ui/ymui/titan/route/route.zig:393 | fn alive(router: *Router, ref: Ref) bool
+titan.route.route.App.Router.step | fn | ui/ymui/titan/route/route.zig:407 | fn step(router: *Router) void | Applies what the last frame asked for, then moves the loads. Call it before `draw`.
+titan.route.route.App.Router.deliver | fn | ui/ymui/titan/route/route.zig:616 | fn deliver(router: *Router, comptime id: NodeId, key: Key(id), event: file(id).Event) bool | Gives an event to the instance of `key`, on screen or not. While a load runs, the
+titan.route.route.App.Router.rekey | fn | ui/ymui/titan/route/route.zig:627 | fn rekey(router: *Router, comptime id: NodeId, old: Key(id), new: Key(id)) RekeyError!void | Gives a node and all nodes below it a new identity. The state stays in place, and
+titan.route.route.App.Router.draw | fn | ui/ymui/titan/route/route.zig:655 | fn draw(router: *Router, ui: *Ui) App_.Error!void | Draws the present route and its overlays. `step` must have run at least one time.
+titan.route.route.App.Router.write_state | fn | ui/ymui/titan/route/route.zig:863 | fn write_state(router: *Router, w: *std.Io.Writer) state_file.WriteError!void | One record for each instance or saved value; each has its own version. A value that
+titan.route.route.App.Router.read_state | fn | ui/ymui/titan/route/route.zig:869 | fn read_state(router: *Router, scratch: Allocator, bytes: []const u8) error{BadState}!u32 | Reads records into the saved values. Call it before the first `step`. A record that
 titan.route.state.STATE_VERSION | const | ui/ymui/titan/route/state.zig:6 | const STATE_VERSION = 1
-titan.route.state.STATE_BYTES_MAX | const | ui/ymui/titan/route/state.zig:8 | const STATE_BYTES_MAX = 8 * 1024 * 1024 | `read` refuses a larger file before it parses a byte of it.
+titan.route.state.STATE_BYTES_MAX | const | ui/ymui/titan/route/state.zig:8 | const STATE_BYTES_MAX = 8 * 1024 * 1024 | `write` refuses to make a larger file, and `read` refuses it before it parses a byte of it.
+titan.route.state.WriteError | error_set | ui/ymui/titan/route/state.zig:9 | const WriteError = std.Io.Writer.Error || error{StateTooLarge}
 titan.route.state.State | fn | ui/ymui/titan/route/state.zig:11 | fn State(comptime Store: type) type | `Store` is the store type of the app.
 titan.route.state.State.Read | struct | ui/ymui/titan/route/state.zig:16 | const Read = struct { route, skipped }
-titan.route.state.State.write | fn | ui/ymui/titan/route/state.zig:22 | fn write(store: *Store, route: Store.Route, w: *std.Io.Writer) std.Io.Writer.Error!void
-titan.route.state.State.read | fn | ui/ymui/titan/route/state.zig:65 | fn read(store: *Store, scratch: Allocator, bytes: []const u8) error{BadState}!Read
+titan.route.state.State.write | fn | ui/ymui/titan/route/state.zig:22 | fn write(store: *Store, route: Store.Route, w: *std.Io.Writer) WriteError!void
+titan.route.state.State.read | fn | ui/ymui/titan/route/state.zig:75 | fn read(store: *Store, scratch: Allocator, bytes: []const u8) error{BadState}!Read
 titan.route.store.FRAME_FIRST | const | ui/ymui/titan/route/store.zig:12 | const FRAME_FIRST = 1 | The frame number before the first step. Zero means "never".
 titan.route.store.Empty | union | ui/ymui/titan/route/store.zig:15 | const Empty = union(enum) { none } | A choice with nothing to choose, for a tree with no overlay or a layout with no panel.
 titan.route.store.Status | enum | ui/ymui/titan/route/store.zig:17 | const Status = enum { idle, loading, ready, refreshing, failed }
-titan.route.store.Store | fn | ui/ymui/titan/route/store.zig:19 | fn Store(comptime ServicesType: type, comptime root: route.Node) type
-titan.route.store.Store.Services | alias | ui/ymui/titan/route/store.zig:28 | const Services = ServicesType
-titan.route.store.Store.flat | const | ui/ymui/titan/route/store.zig:29 | const flat = check.flatten(root)
-titan.route.store.Store.NodeId | const | ui/ymui/titan/route/store.zig:33 | const NodeId = blk: { var names: [flat.len][]const u8 = undefined; var values: [flat.len]u16 = undefined; for (flat, 0..) |entry, i| { names[i] = @tagName(en...
-titan.route.store.Store.file | fn | ui/ymui/titan/route/store.zig:43 | fn file(comptime id: NodeId) type
-titan.route.store.Store.kind_of | fn | ui/ymui/titan/route/store.zig:47 | fn kind_of(comptime id: NodeId) Kind
-titan.route.store.Store.id_of | fn | ui/ymui/titan/route/store.zig:51 | fn id_of(comptime File: type) NodeId
-titan.route.store.Store.node_of | fn | ui/ymui/titan/route/store.zig:63 | fn node_of(comptime Set: type, comptime tag: std.meta.Tag(Set)) NodeId | The node of one tag of `Route`, `Overlay` or a `Panel`.
-titan.route.store.Store.chain | fn | ui/ymui/titan/route/store.zig:68 | fn chain(comptime id: NodeId) []const NodeId | The nodes from the root down to `id`.
-titan.route.store.Store.in_chain | fn | ui/ymui/titan/route/store.zig:80 | fn in_chain(comptime id: NodeId, comptime above: NodeId) bool
-titan.route.store.Store.Key | fn | ui/ymui/titan/route/store.zig:85 | fn Key(comptime id: NodeId) type | All the parameters that identify a node: its own and those of the nodes above it.
-titan.route.store.Store.part_key | fn | ui/ymui/titan/route/store.zig:117 | fn part_key(comptime above: NodeId, comptime below: NodeId, key: Key(below)) Key(above) | The key of a node above, from the key of a node below it.
-titan.route.store.Store.Route | const | ui/ymui/titan/route/store.zig:145 | const Route = Choice(.page, null)
-titan.route.store.Store.Overlay | const | ui/ymui/titan/route/store.zig:146 | const Overlay = Choice(.overlay, null)
-titan.route.store.Store.Panel | fn | ui/ymui/titan/route/store.zig:148 | fn Panel(comptime host: NodeId) type
-titan.route.store.Store.DataOf | fn | ui/ymui/titan/route/store.zig:170 | fn DataOf(comptime File: type) type
-titan.route.store.Store.DependsOf | fn | ui/ymui/titan/route/store.zig:174 | fn DependsOf(comptime File: type) type
-titan.route.store.Store.SavedOf | fn | ui/ymui/titan/route/store.zig:180 | fn SavedOf(comptime File: type) type
-titan.route.store.Store.keeps_saved | fn | ui/ymui/titan/route/store.zig:193 | fn keeps_saved(comptime File: type) bool
-titan.route.store.Store.saved_version | fn | ui/ymui/titan/route/store.zig:198 | fn saved_version(comptime File: type) u32
-titan.route.store.Store.save_page | fn | ui/ymui/titan/route/store.zig:202 | fn save_page(comptime File: type, page: *const File) SavedOf(File)
-titan.route.store.Store.Slot | fn | ui/ymui/titan/route/store.zig:220 | fn Slot(comptime id: NodeId) type
-titan.route.store.Store.Slot.has_data | fn | ui/ymui/titan/route/store.zig:244 | fn has_data(slot: *const @This()) bool
-titan.route.store.Store.Slot.in_flight | fn | ui/ymui/titan/route/store.zig:248 | fn in_flight(slot: *const @This()) bool
-titan.route.store.Store.SavedRow | fn | ui/ymui/titan/route/store.zig:258 | fn SavedRow(comptime id: NodeId) type
-titan.route.store.Store.Pools | const | ui/ymui/titan/route/store.zig:273 | const Pools = blk: { var types: [flat.len]type = undefined; for (&types, 0..) |*T, i| T.* = Pool(@fromBackingInt(i)); break :blk @Tuple(&types); }
-titan.route.store.Store.init | fn | ui/ymui/titan/route/store.zig:279 | fn init(gpa: Allocator, services: *Services) Allocator.Error!Self
-titan.route.store.Store.deinit | fn | ui/ymui/titan/route/store.zig:291 | fn deinit(store: *Self) void
-titan.route.store.Store.pool | fn | ui/ymui/titan/route/store.zig:300 | fn pool(store: *Self, comptime id: NodeId) *Pool(id)
-titan.route.store.Store.find | fn | ui/ymui/titan/route/store.zig:304 | fn find(store: *Self, comptime id: NodeId, key: Key(id)) ?u16
-titan.route.store.Store.has_place | fn | ui/ymui/titan/route/store.zig:312 | fn has_place(store: *Self, comptime id: NodeId, key: Key(id)) bool | True when `ensure` can give a slot to `key`. It changes nothing.
-titan.route.store.Store.ensure | fn | ui/ymui/titan/route/store.zig:317 | fn ensure(store: *Self, comptime id: NodeId, key: Key(id)) error{CapacityExceeded}!u16 | The instance of `key`: the live one, or a new one from its saved value.
-titan.route.store.Store.hint | fn | ui/ymui/titan/route/store.zig:333 | fn hint(store: *Self, comptime id: NodeId, key: Key(id)) ?u16 | The instance of `key` for an early load. A hint never evicts a page.
-titan.route.store.Store.keep_all | fn | ui/ymui/titan/route/store.zig:418 | fn keep_all(store: *Self) void | Brings the rows of all live instances up to date.
-titan.route.store.Store.sweep | fn | ui/ymui/titan/route/store.zig:437 | fn sweep(store: *Self) void | Stops the loads that nobody waits for, and drops the oldest data over `loaded`.
-titan.route.store.Store.rekey | fn | ui/ymui/titan/route/store.zig:480 | fn rekey(store: *Self, comptime id: NodeId, old: Key(id), new: Key(id)) route.RekeyError!void | Gives a node and all nodes below it a new identity. The state and the old data stay,
-titan.route.store.Store.rekey_choice | fn | ui/ymui/titan/route/store.zig:513 | fn rekey_choice(comptime id: NodeId, comptime Set: type, choice: *Set, old: Key(id), new: Key(id)) void | The same change in one value of `Route`, `Overlay` or a request.
-titan.route.test_kit.CheckError | error_set | ui/ymui/titan/route/test_kit.zig:7 | const CheckError = Allocator.Error || std.Io.Writer.Error || error{ BadState, CapacityExceeded, TestExpectedEqual, TestUnexpectedResult }
+titan.route.store.EVENTS_KEPT_MAX | const | ui/ymui/titan/route/store.zig:20 | const EVENTS_KEPT_MAX = 32 | The events that one instance keeps while its load runs. With one more, the load runs again.
+titan.route.store.Store | fn | ui/ymui/titan/route/store.zig:22 | fn Store(comptime ServicesType: type, comptime root: route.Node) type
+titan.route.store.Store.Services | alias | ui/ymui/titan/route/store.zig:31 | const Services = ServicesType
+titan.route.store.Store.flat | const | ui/ymui/titan/route/store.zig:32 | const flat = check.flatten(root)
+titan.route.store.Store.NodeId | const | ui/ymui/titan/route/store.zig:36 | const NodeId = blk: { var names: [flat.len][]const u8 = undefined; var values: [flat.len]u16 = undefined; for (flat, 0..) |entry, i| { names[i] = @tagName(en...
+titan.route.store.Store.file | fn | ui/ymui/titan/route/store.zig:46 | fn file(comptime id: NodeId) type
+titan.route.store.Store.kind_of | fn | ui/ymui/titan/route/store.zig:50 | fn kind_of(comptime id: NodeId) Kind
+titan.route.store.Store.id_of | fn | ui/ymui/titan/route/store.zig:54 | fn id_of(comptime File: type) NodeId
+titan.route.store.Store.node_of | fn | ui/ymui/titan/route/store.zig:66 | fn node_of(comptime Set: type, comptime tag: std.meta.Tag(Set)) NodeId | The node of one tag of `Route`, `Overlay` or a `Panel`.
+titan.route.store.Store.chain | fn | ui/ymui/titan/route/store.zig:71 | fn chain(comptime id: NodeId) []const NodeId | The nodes from the root down to `id`.
+titan.route.store.Store.in_chain | fn | ui/ymui/titan/route/store.zig:83 | fn in_chain(comptime id: NodeId, comptime above: NodeId) bool
+titan.route.store.Store.Key | fn | ui/ymui/titan/route/store.zig:88 | fn Key(comptime id: NodeId) type | All the parameters that identify a node: its own and those of the nodes above it.
+titan.route.store.Store.part_key | fn | ui/ymui/titan/route/store.zig:120 | fn part_key(comptime above: NodeId, comptime below: NodeId, key: Key(below)) Key(above) | The key of a node above, from the key of a node below it.
+titan.route.store.Store.Route | const | ui/ymui/titan/route/store.zig:148 | const Route = Choice(.page, null)
+titan.route.store.Store.Overlay | const | ui/ymui/titan/route/store.zig:149 | const Overlay = Choice(.overlay, null)
+titan.route.store.Store.Panel | fn | ui/ymui/titan/route/store.zig:151 | fn Panel(comptime host: NodeId) type
+titan.route.store.Store.DataOf | fn | ui/ymui/titan/route/store.zig:173 | fn DataOf(comptime File: type) type
+titan.route.store.Store.DependsOf | fn | ui/ymui/titan/route/store.zig:177 | fn DependsOf(comptime File: type) type
+titan.route.store.Store.EventOf | fn | ui/ymui/titan/route/store.zig:181 | fn EventOf(comptime File: type) type
+titan.route.store.Store.Receive | fn | ui/ymui/titan/route/store.zig:186 | fn Receive(comptime File: type) type | What `receive` gets: one event, and the data that it can change.
+titan.route.store.Store.Deinit | fn | ui/ymui/titan/route/store.zig:198 | fn Deinit(comptime File: type) type | What `deinit` gets. The services are alive until the router is gone.
+titan.route.store.Store.SavedOf | fn | ui/ymui/titan/route/store.zig:208 | fn SavedOf(comptime File: type) type
+titan.route.store.Store.keeps_saved | fn | ui/ymui/titan/route/store.zig:222 | fn keeps_saved(comptime File: type) bool
+titan.route.store.Store.saved_version | fn | ui/ymui/titan/route/store.zig:227 | fn saved_version(comptime File: type) u32
+titan.route.store.Store.save_page | fn | ui/ymui/titan/route/store.zig:231 | fn save_page(comptime File: type, page: *const File) SavedOf(File)
+titan.route.store.Store.Slot | fn | ui/ymui/titan/route/store.zig:249 | fn Slot(comptime id: NodeId) type
+titan.route.store.Store.Slot.has_data | fn | ui/ymui/titan/route/store.zig:278 | fn has_data(slot: *const @This()) bool
+titan.route.store.Store.Slot.in_flight | fn | ui/ymui/titan/route/store.zig:282 | fn in_flight(slot: *const @This()) bool
+titan.route.store.Store.SavedRow | fn | ui/ymui/titan/route/store.zig:292 | fn SavedRow(comptime id: NodeId) type
+titan.route.store.Store.Pools | const | ui/ymui/titan/route/store.zig:307 | const Pools = blk: { var types: [flat.len]type = undefined; for (&types, 0..) |*T, i| T.* = Pool(@fromBackingInt(i)); break :blk @Tuple(&types); }
+titan.route.store.Store.init | fn | ui/ymui/titan/route/store.zig:313 | fn init(gpa: Allocator, services: *Services) Allocator.Error!Self
+titan.route.store.Store.deinit | fn | ui/ymui/titan/route/store.zig:325 | fn deinit(store: *Self) void
+titan.route.store.Store.pool | fn | ui/ymui/titan/route/store.zig:334 | fn pool(store: *Self, comptime id: NodeId) *Pool(id)
+titan.route.store.Store.find | fn | ui/ymui/titan/route/store.zig:338 | fn find(store: *Self, comptime id: NodeId, key: Key(id)) ?u16
+titan.route.store.Store.has_place | fn | ui/ymui/titan/route/store.zig:346 | fn has_place(store: *Self, comptime id: NodeId, key: Key(id)) bool | True when `ensure` can give a slot to `key`. It changes nothing.
+titan.route.store.Store.ensure | fn | ui/ymui/titan/route/store.zig:351 | fn ensure(store: *Self, comptime id: NodeId, key: Key(id)) error{NoPlace}!u16 | The instance of `key`: the live one, or a new one from its saved value.
+titan.route.store.Store.hint | fn | ui/ymui/titan/route/store.zig:370 | fn hint(store: *Self, comptime id: NodeId, key: Key(id)) ?u16 | The instance of `key` for an early load. A hint never evicts a page.
+titan.route.store.Store.keep_all | fn | ui/ymui/titan/route/store.zig:459 | fn keep_all(store: *Self) void | Brings the rows of all live instances up to date.
+titan.route.store.Store.sweep | fn | ui/ymui/titan/route/store.zig:482 | fn sweep(store: *Self) void | Stops the loads that nobody waits for, and drops the oldest data over `loaded`.
+titan.route.store.Store.deliver | fn | ui/ymui/titan/route/store.zig:524 | fn deliver(store: *Self, comptime id: NodeId, key: Key(id), event: file(id).Event) bool | True when the instance has the event, or gets it with the data that is on its way.
+titan.route.store.Store.give_kept | fn | ui/ymui/titan/route/store.zig:546 | fn give_kept(store: *Self, comptime id: NodeId, slot: *Slot(id)) void | Gives the events of the time of a load to the data that is there, in their order. It
+titan.route.store.Store.rekey | fn | ui/ymui/titan/route/store.zig:577 | fn rekey(store: *Self, comptime id: NodeId, old: Key(id), new: Key(id)) route.RekeyError!void | Gives a node and all nodes below it a new identity. The state and the old data stay,
+titan.route.store.Store.rekey_choice | fn | ui/ymui/titan/route/store.zig:614 | fn rekey_choice(comptime id: NodeId, comptime Set: type, choice: *Set, old: Key(id), new: Key(id)) void | The same change in one value of `Route`, `Overlay` or a request.
+titan.route.test_kit.CheckError | error_set | ui/ymui/titan/route/test_kit.zig:7 | const CheckError = Allocator.Error || std.Io.Writer.Error || error{ BadState, StateTooLarge, NoPlace, TestExpectedEqual, TestUnexpectedResult }
 titan.route.test_kit.change | fn | ui/ymui/titan/route/test_kit.zig:11 | fn change(comptime T: type, value: *T) void | Changes a value to a different value of its type.
 titan.route.test_kit.check_pages | fn | ui/ymui/titan/route/test_kit.zig:54 | fn check_pages(comptime app: type, gpa: Allocator, comptime ready: fn (*app.Services) void) CheckError!u32 | Runs these checks for each layout, page, panel and overlay, and returns their number:
 titan.scope.MAX_OVERRIDE_DEPTH | const | ui/ymui/titan/scope.zig:19 | const MAX_OVERRIDE_DEPTH: u32 = 32

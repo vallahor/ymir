@@ -76,7 +76,10 @@ a source file.
    animation stay in the control (`use_state`).
 5. Host data comes from `load`. Its other inputs are in `Depends`. State keeps ids, not indices
    into `Data`, because `Data` can load again.
+   An event changes that data in `receive`; the router keeps it while a load runs.
 6. Open it with `cx.nav.go`, `cx.nav.open` or, in a layout, `cx.panel`. Never with a bool.
+   At `error.NoPlace` from `cx.panel`, the layout says why.
+7. What the page owns in a service, its `deinit` closes with `d.services` and `d.params`.
 
 ## 4. Levi styles
 
