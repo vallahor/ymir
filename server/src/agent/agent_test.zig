@@ -10804,7 +10804,7 @@ test "pending steer: a user item that cannot be saved stays queued, and a later 
     try testing.expectEqual(0, try rig.shown("steer text"));
     try testing.expect(!rig.runner.wants_step());
     try rig.allow_commit();
-    rig.runner.retry_at_ns = null;
+    rig.h.clock.advance_ns(rig.runner.retry_wait_ns() orelse return error.NoWait);
     try rig.settle();
     try testing.expectEqual(0, rig.runner.queue.len());
     try testing.expectEqual(0, try rig.saved_queue("steer text"));
@@ -10813,7 +10813,8 @@ test "pending steer: a user item that cannot be saved stays queued, and a later 
     try testing.expectEqual(1, rig.requests("steer text"));
 }
 
-test "queued prompt: a submit that fails puts it back and ends the turn; the retry starts it" {
+// OutOfMemory is the one error of a submit, and it ends the runner: the next one starts the prompt.
+test "queued prompt: a submit that fails puts it back; the next runner starts it" {
     const Refuse = struct {
         fn submit(
             _: *anyopaque,
@@ -10827,8 +10828,6 @@ test "queued prompt: a submit that fails puts it back and ends the turn; the ret
     var rig: SteerRig = undefined;
     try rig.open(&.{
         .{ .script = .{ .tool = "ls" } },
-        .{ .script = .{ .text = "done" } },
-        .{ .script = .{ .text = "done" } },
         .{ .script = .{ .text = "done" } },
     }, null);
     defer rig.close();
@@ -10848,13 +10847,20 @@ test "queued prompt: a submit that fails puts it back and ends the turn; the ret
         "WHERE type IN ('turn.started', 'turn.completed') AND ? <> '' " ++
         "ORDER BY seq DESC LIMIT 1) WHERE type = 'turn.started'", "x"));
     rig.runner.agent = agent;
-    try testing.expect(rig.runner.retry_wait_ns() != null);
-    rig.runner.retry_at_ns = null;
-    try rig.settle();
-    try testing.expectEqual(1, try rig.shown("text q1"));
-    try testing.expectEqual(1, try rig.shown("text q2"));
-    try rig.h.finish();
-    const bodies = rig.h.server.bodies.items;
+    const copy = try rig.killed_copy();
+    defer testing.allocator.free(copy);
+    var reopened: SteerRig = undefined;
+    try reopened.open(&.{
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    }, copy);
+    defer reopened.close();
+    reopened.runner.id_epoch += 1;
+    try reopened.settle();
+    try testing.expectEqual(1, try reopened.shown("text q1"));
+    try testing.expectEqual(1, try reopened.shown("text q2"));
+    try reopened.h.finish();
+    const bodies = reopened.h.server.bodies.items;
     try testing.expectEqual(1, std.mem.count(u8, bodies[bodies.len - 1], "text q1"));
 }
 

@@ -1229,6 +1229,7 @@ test "runner: a queued prompt whose turn cannot start keeps its place, and the l
     defer runner.close();
     const db = runner.writer.db;
     try testing.expect(runner.wants_step());
+    var wait_s: u64 = 1;
     // First the start of the turn fails, then the user item, before the agent has the prompt.
     for ([_][:0]const u8{
         "CREATE TEMP TRIGGER refused BEFORE INSERT ON main.event " ++
@@ -1237,16 +1238,17 @@ test "runner: a queued prompt whose turn cannot start keeps its place, and the l
             "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'refused'); END",
     }) |trigger| {
         try db.exec(trigger);
-        var last_wait: u64 = 0;
-        for (0..3) |_| {
+        for (0..8) |_| {
             fixture.out.clearRetainingCapacity();
+            try testing.expect(runner.wants_step());
             try runner.step();
             try testing.expect(!runner.busy());
             try testing.expect(!runner.wants_step());
-            const wait = runner.retry_wait_ns() orelse return error.NoWait;
-            try testing.expect(wait > last_wait);
-            last_wait = wait;
+            try testing.expectEqual(wait_s * std.time.ns_per_s, runner.retry_wait_ns());
+            var text: [64]u8 = undefined;
+            const attempt = try std.mem.print(&text, "new attempt in {d} s\"", .{wait_s});
             try testing.expectEqual(1, count(fixture.out.written(), "the queue waits"));
+            try testing.expectEqual(1, count(fixture.out.written(), attempt));
             try testing.expectEqual(Runner.QUEUE_MAX, runner.queue.len());
             try testing.expectEqualStrings("q_1", runner.queue.entries.items[0].id);
             try testing.expectEqual(Runner.QUEUE_MAX, try queue_rows(db));
@@ -1259,12 +1261,17 @@ test "runner: a queued prompt whose turn cannot start keeps its place, and the l
             defer testing.allocator.free(refused);
             try testing.expectEqual(1, count(refused, "overloaded"));
             try testing.expectEqual(Runner.QUEUE_MAX, try queue_rows(db));
+            fixture.clock.advance_ns(wait_s * std.time.ns_per_s - 1);
+            try testing.expect(!runner.wants_step());
+            fixture.clock.advance_ns(1);
+            wait_s = @min(wait_s * 2, 64);
         }
         try db.exec("DROP TRIGGER refused");
-        runner.retry_count = 0;
     }
+    fixture.out.clearRetainingCapacity();
     try runner.step();
     try testing.expect(runner.busy());
+    try testing.expectEqual(1, count(fixture.out.written(), "a turn started: the queue goes on"));
     try testing.expectEqual(null, runner.retry_wait_ns());
     try testing.expectEqual(Runner.QUEUE_MAX - 1, runner.queue.len());
     try testing.expectEqual(Runner.QUEUE_MAX - 1, try queue_rows(db));
@@ -1274,6 +1281,127 @@ test "runner: a queued prompt whose turn cannot start keeps its place, and the l
     try testing.expectError(error.QueueTooLarge, runner.handle_line(start));
     try testing.expectEqual(Runner.QUEUE_MAX - 1, runner.queue.len());
     try testing.expectEqual(Runner.QUEUE_MAX + 1, try queue_rows(db));
+}
+
+test "runner: the wait of an old failure holds no new turn, and its error goes away" {
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"mode\":\"queue\",\"input\":{\"text\":";
+    const Way = enum { interrupt_then, cancel, cancel_first_of_two, clear };
+    for (std.enums.values(Way)) |way| {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        var runner = try fixture.open();
+        defer runner.close();
+        const db = runner.writer.db;
+        try runner.handle_line(start ++ "\"first\"}}}");
+        try runner.handle_line(start ++ "\"second\"}}}");
+        if (way == .cancel_first_of_two) {
+            try runner.handle_line(start ++ "\"third\"}}}");
+            try runner.handle_line(start ++ "\"fourth\"}}}");
+        }
+        try db.exec("CREATE TEMP TRIGGER refused BEFORE INSERT ON main.event " ++
+            "WHEN NEW.type = 'turn.started' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+        try run_turn(&runner);
+        for (0..5) |_| {
+            fixture.clock.advance_ns(runner.retry_wait_ns() orelse return error.NoWait);
+            try run_turn(&runner);
+        }
+        try testing.expectEqual(32 * std.time.ns_per_s, runner.retry_wait_ns());
+        try db.exec("DROP TRIGGER refused");
+        fixture.out.clearRetainingCapacity();
+        var buffer: [256]u8 = undefined;
+        if (way == .cancel_first_of_two) {
+            // The message that waits is another one: its wait stays.
+            try runner.handle_line(try std.mem.print(
+                &buffer,
+                "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"queue/cancel\"," ++
+                    "\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\"}}}}",
+                .{runner.queue.entries.items[2].id},
+            ));
+            try testing.expectEqual(2, runner.queue.len());
+            try testing.expectEqual(32 * std.time.ns_per_s, runner.retry_wait_ns());
+        }
+        try runner.handle_line(switch (way) {
+            .interrupt_then => "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\"," ++
+                "\"params\":{\"session\":\"s_1\",\"then\":{\"text\":\"now\"}}}",
+            .cancel, .cancel_first_of_two => try std.mem.print(
+                &buffer,
+                "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"queue/cancel\"," ++
+                    "\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\"}}}}",
+                .{runner.queue.entries.items[0].id},
+            ),
+            .clear => "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"queue/clear\"," ++
+                "\"params\":{\"session\":\"s_1\"}}",
+        });
+        const line = switch (way) {
+            .interrupt_then => "a turn started: the queue goes on",
+            .cancel, .cancel_first_of_two, .clear => "the queue changed: it does not wait now",
+        };
+        try testing.expectEqual(1, count(fixture.out.written(), line));
+        try testing.expectEqual(1, count(fixture.out.written(), "\"x-ymir/level\":\"info\""));
+        switch (way) {
+            .interrupt_then => try testing.expect(runner.busy()),
+            .cancel_first_of_two => try testing.expect(!runner.busy()),
+            .cancel, .clear => {
+                try testing.expect(!runner.wants_step());
+                try runner.handle_line(start ++ "\"new\"}}}");
+                try testing.expect(runner.busy());
+            },
+        }
+        // The clock did not move.
+        try testing.expect(runner.wants_step());
+        try run_turn(&runner);
+        try testing.expect(!runner.busy());
+        try testing.expectEqual(0, runner.queue.len());
+        try testing.expectEqual(if (way == .interrupt_then) 3 else 2, runner.turns);
+        // The line shows one time.
+        try testing.expectEqual(1, count(fixture.out.written(), "\"x-ymir/level\":\"info\""));
+    }
+}
+
+test "runner: the wait of a failed step ends when its turn is stopped and a new one starts" {
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":";
+    const stop = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params\":{" ++
+        "\"session\":\"s_1\"";
+    for ([_][]const []const u8{
+        &.{ stop ++ "}}", start ++ "\"new\"}}}" },
+        &.{stop ++ ",\"then\":{\"text\":\"new\"}}}"},
+    }) |lines| {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        var runner = try fixture.open();
+        defer runner.close();
+        const db = runner.writer.db;
+        try runner.handle_line(start ++ "\"first\"}}}");
+        try db.exec("CREATE TEMP TRIGGER refused BEFORE INSERT ON main.event " ++
+            "BEGIN SELECT RAISE(ABORT, 'refused'); END");
+        if (runner.step()) |_| return error.StepWorked else |_| {}
+        try testing.expect(runner.busy());
+        try testing.expect(!runner.wants_step());
+        try db.exec("DROP TRIGGER refused");
+        for (lines) |line| try runner.handle_line(line);
+        try testing.expect(runner.busy());
+        try testing.expect(runner.wants_step());
+        try testing.expectEqual(0, count(fixture.out.written(), "the queue goes on"));
+        try run_turn(&runner);
+        try testing.expect(!runner.busy());
+    }
+}
+
+test "runner: a direct prompt whose user item is refused leaves no row for the next open" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const db = runner.writer.db;
+    try db.exec("CREATE TEMP TRIGGER refused BEFORE INSERT ON main.item " ++
+        "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"first\"}}}";
+    if (runner.handle_line(start)) |_| return error.Started else |_| {}
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, try queue_rows(db));
 }
 
 fn queue_rows(db: session.Db) !i64 {

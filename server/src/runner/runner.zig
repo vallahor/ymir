@@ -308,6 +308,8 @@ turn_said_ids: std.ArrayList(i64) = .empty,
 retry_at_ns: ?u64 = null,
 /// The failed steps since the last good one.
 retry_count: u8 = 0,
+/// The clients show that the queue waits; the end of the wait replaces that line.
+queue_waits: bool = false,
 /// The last completed assistant message id of the running turn (empty: none yet).
 last_answer_id: [ID_BYTES]u8 = undefined,
 last_answer_id_len: usize = 0,
@@ -1881,6 +1883,25 @@ fn step_worked(runner: *Runner) void {
     runner.retry_count = 0;
 }
 
+/// Ends the wait of an old failure. `line` takes the place of the error that the clients show.
+fn end_wait(runner: *Runner, line: []const u8) !void {
+    runner.step_worked();
+    if (!runner.queue_waits) return;
+    runner.queue_waits = false;
+    _ = try runner.publish(
+        .@"status.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.StatusUpdatedData{
+            .busy = runner.busy(),
+            .status_line = line,
+            .@"x-ymir/level" = .info,
+        },
+        null,
+    );
+}
+
 /// The running turn waits for the agent's own thread: the loop waits for its wake.
 pub fn waits_for_agent(runner: *const Runner) bool {
     return runner.busy() and runner.agent_waiting;
@@ -2941,6 +2962,18 @@ fn begin_prompt(
     author: protocol.Author,
     source: PromptSource,
 ) !void {
+    try runner.start_prompt(user_id, input, mode, author, source);
+    try runner.end_wait("a turn started: the queue goes on");
+}
+
+fn start_prompt(
+    runner: *Runner,
+    user_id: []const u8,
+    input: protocol.Input,
+    mode: protocol.TurnMode,
+    author: protocol.Author,
+    source: PromptSource,
+) !void {
     assert(!runner.busy());
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
@@ -3029,11 +3062,7 @@ fn begin_prompt(
         try Queue.save(user, arena, db, position, runner.clock.wall_ms());
     }
     const submitted = runner.agent.submit(user, .prompt, model_prefix) catch |err| {
-        // The sender gets this error: the prompt must not start again at the next open.
-        if (source == .user) {
-            Queue.discard_unread(runner.writer.db, runner.session_id, user.id) catch |failure|
-                std.log.warn("runner: the row of a failed prompt was not deleted: {t}", .{failure});
-        }
+        if (source == .user) runner.discard_failed_prompt(user.id);
         return err;
     };
     if (submitted) |accepted| {
@@ -3048,7 +3077,10 @@ fn begin_prompt(
         if (entry) |*read| read.deinit(runner.gpa);
         return;
     }
-    var entry = try runner.publish_prompt(user);
+    var entry = runner.publish_prompt(user) catch |err| {
+        if (source == .user) runner.discard_failed_prompt(user.id);
+        return err;
+    };
     defer if (entry) |*read| read.deinit(runner.gpa);
     const text = if (model_prefix.len == 0)
         input.text
@@ -3056,6 +3088,12 @@ fn begin_prompt(
         try std.mem.concat(arena, u8, &.{ model_prefix, input.text });
     try runner.agent.prompt(.{ .text = text, .images = input.images });
     runner.prefix_sent();
+}
+
+/// The sender gets the error: the prompt must not start again at the next open.
+fn discard_failed_prompt(runner: *Runner, id: []const u8) void {
+    Queue.discard_unread(runner.writer.db, runner.session_id, id) catch |err|
+        std.log.warn("runner: the row of a failed prompt was not deleted: {t}", .{err});
 }
 
 /// The agent has the restart ledger and the shell lines.
@@ -3182,7 +3220,6 @@ fn begin_queued_turn(runner: *Runner) !void {
             return runner.publish_queue_waits(@errorName(err));
         },
     };
-    runner.step_worked();
 }
 
 /// The first queued prompt did not start: the clients get the queue with it and the reason.
@@ -3190,7 +3227,8 @@ fn publish_queue_waits(runner: *Runner, reason: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const wait_s = (runner.retry_wait_ns() orelse 0) / std.time.ns_per_s + 1;
+    const wait_s = @divCeil(runner.retry_wait_ns() orelse 0, std.time.ns_per_s);
+    runner.queue_waits = true;
     _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
         .busy = false,
         .status_line = try arena.print(
@@ -8986,6 +9024,8 @@ fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 const READ_ALREADY = "The agent already read this message";
 /// The answer to a move past a prompt that the agent read.
 const NEIGHBOR_READ = "The agent already read the message that this one changes places with";
+/// A cancel or a clear removed the message that waits: the next one tries at once.
+const QUEUE_CHANGED = "the queue changed: it does not wait now";
 
 /// Takes the agent's unread copy of `entry` back. False: the agent read it, and its user item
 /// follows in this turn.
@@ -9028,9 +9068,11 @@ fn queue_cancel(
         .base64 = try arena.dupe(u8, image.base64),
         .name = try arena.dupe(u8, image.name),
     };
+    const next = runner.queue.next_prompt() == index;
     const seq = try runner.store_queue(arena, .{ .cancelled = index });
     runner.queue.remove(runner.gpa, index);
     runner.continuation.invalidate(.Queue_Edit);
+    if (next and !runner.busy()) try runner.end_wait(QUEUE_CHANGED);
     try runner.reply(message.id, protocol.QueueCancelResult{ .seq = seq, .images = images });
 }
 
@@ -9097,7 +9139,10 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
     for (withdrawn.items) |entry| {
         runner.queue.remove(runner.gpa, runner.queue.find(entry.id).?);
     }
-    if (withdrawn.items.len > 0) runner.continuation.invalidate(.Queue_Edit);
+    if (withdrawn.items.len > 0) {
+        runner.continuation.invalidate(.Queue_Edit);
+        if (!runner.busy()) try runner.end_wait(QUEUE_CHANGED);
+    }
     try runner.reply(message.id, protocol.QueueClearResult{
         .withdrawn = withdrawn.items,
         .seq = seq,

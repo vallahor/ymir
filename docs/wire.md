@@ -274,7 +274,8 @@ Notes on the served methods:
   `method_not_found`.
 - When a queued message cannot start its turn, it keeps its place in the queue. A `status.updated` with the level
   `error` says that the queue waits and when the runner tries again: after 1 s, then after two times the last wait,
-  at most 64 s.
+  at most 64 s. When a turn starts, or a `queue/cancel` or a `queue/clear` removes that message, the wait
+  ends: a `status.updated` with the level `info` takes the place of the error, and the next message does not wait.
 - `queue/update` changes one queued message. The caller is its author or an admin; another author gets
   `forbidden`. Give one of `mode` and `move`; both or none gets `invalid_params`. `mode` (`steer`, `queue`) keeps the
   message in its place in the queue. A message that becomes a `steer` goes to the running turn; the request itself
