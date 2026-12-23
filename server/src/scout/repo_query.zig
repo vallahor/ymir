@@ -2790,6 +2790,7 @@ const ScanResult = struct {
     files_scanned: usize = 0,
     files_parsed: usize = 0,
     files_skipped_prefilter: usize = 0,
+    /// Files with no known rows: over the byte bound, or after the place where the scan stopped.
     files_unread: usize = 0,
     fallback_files: usize = 0,
     coverage: Coverage = .syntax,
@@ -2799,6 +2800,25 @@ const ScanResult = struct {
     where_filtered: bool = false,
     pre_agg_rows: usize = 0,
     pre_agg_files: usize = 0,
+
+    /// The result of a scan that stops early, with the groups that a streamed aggregate has so far.
+    fn stopped(
+        result: ScanResult,
+        arena: Allocator,
+        gate: *const RowGate,
+        rows: *std.ArrayList(Row),
+    ) Allocator.Error!ScanResult {
+        assert(result.partial != null and result.next_file_index != null);
+        var out = result;
+        if (gate.stream_distinct) |stream| if (!stream.aborted) {
+            try stream.emit_rows(arena, rows);
+            out.pre_aggregated = true;
+            out.pre_agg_rows = stream.matched_rows;
+            out.pre_agg_files = stream.matched_files;
+        };
+        out.rows = rows.items;
+        return out;
+    }
 };
 
 /// Workers that parse files ahead of the scan loop at most.
@@ -4274,6 +4294,8 @@ const LateFiles = struct {
     end: usize = 0,
     /// The bytes that the next batches can read in total.
     bytes_left: u64,
+    /// A file of the walk was gone or refused at the read of its batch.
+    missed: bool = false,
 
     /// All batches of one scan read at most this many times `source_bytes_max`.
     const BATCHES_MAX: u64 = 16;
@@ -4401,6 +4423,7 @@ const LateFiles = struct {
             @intCast(@min(file_max, room)),
         );
         source.source_limit = found.too_big;
+        if (found.missing or found.refused) late.missed = true;
         if (found.data.len > 0) {
             source.data = found.data;
             source.stamp = found.stamp;
@@ -4784,10 +4807,7 @@ fn scan_entity(
                         return .{ .fatal_error = "query: deadline exceeded" };
                     }
                 }
-                const pre_agg = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
-                if (pre_agg) try gate.stream_distinct.?.emit_rows(arena, &rows);
-                return .{
-                    .rows = rows.items,
+                const cut: ScanResult = .{
                     .partial = .deadline,
                     .next_file_index = idx,
                     .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
@@ -4797,18 +4817,13 @@ fn scan_entity(
                     .fallback_files = fallback_files,
                     .coverage = compute_coverage(syntax_files, fallback_files),
                     .fallback_notes = fallback_notes.items,
-                    .pre_aggregated = pre_agg,
-                    .pre_agg_rows = if (pre_agg) gate.stream_distinct.?.matched_rows else 0,
-                    .pre_agg_files = if (pre_agg) gate.stream_distinct.?.matched_files else 0,
                 };
+                return cut.stopped(arena, &gate, &rows);
             },
         };
 
         scout.io.checkCancel() catch {
-            const pre_agg = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
-            if (pre_agg) try gate.stream_distinct.?.emit_rows(arena, &rows);
-            return .{
-                .rows = rows.items,
+            const cut: ScanResult = .{
                 .partial = .deadline,
                 .next_file_index = idx,
                 .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
@@ -4818,10 +4833,8 @@ fn scan_entity(
                 .fallback_files = fallback_files,
                 .coverage = compute_coverage(syntax_files, fallback_files),
                 .fallback_notes = fallback_notes.items,
-                .pre_aggregated = pre_agg,
-                .pre_agg_rows = if (pre_agg) gate.stream_distinct.?.matched_rows else 0,
-                .pre_agg_files = if (pre_agg) gate.stream_distinct.?.matched_files else 0,
             };
+            return cut.stopped(arena, &gate, &rows);
         };
 
         const stream_active = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
@@ -4832,9 +4845,7 @@ fn scan_entity(
             rows.items.len >= scan_rows_max or
                 rows.items.len + gate.dropped >= @max(scan_rows_max * 2, SCAN_ROWS_AGG_MAX);
         if (limit_hit) {
-            if (stream_active) try gate.stream_distinct.?.emit_rows(arena, &rows);
-            return .{
-                .rows = rows.items,
+            const cut: ScanResult = .{
                 .partial = .scan_rows_max,
                 .next_file_index = idx,
                 .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
@@ -4844,10 +4855,8 @@ fn scan_entity(
                 .fallback_files = fallback_files,
                 .coverage = compute_coverage(syntax_files, fallback_files),
                 .fallback_notes = fallback_notes.items,
-                .pre_aggregated = stream_active,
-                .pre_agg_rows = if (stream_active) gate.stream_distinct.?.matched_rows else 0,
-                .pre_agg_files = if (stream_active) gate.stream_distinct.?.matched_files else 0,
             };
+            return cut.stopped(arena, &gate, &rows);
         }
 
         if (glob_pat.len > 0 and !glob_match(glob_pat, src.path)) continue;
@@ -5011,8 +5020,7 @@ fn scan_entity(
 
         // Bounded parse budget check (before counting this unprocessed file as scanned)
         if (files_parsed >= parses_max) {
-            return .{
-                .rows = rows.items,
+            const cut: ScanResult = .{
                 .partial = .parses_max,
                 .next_file_index = idx,
                 .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
@@ -5023,6 +5031,7 @@ fn scan_entity(
                 .coverage = compute_coverage(syntax_files, fallback_files),
                 .fallback_notes = fallback_notes.items,
             };
+            return cut.stopped(arena, &gate, &rows);
         }
 
         files_scanned += 1;
@@ -5270,17 +5279,20 @@ fn scan_entity(
                 const loaded = late.view(sources);
                 prefetch.plan(loaded, plan_filter, task, parses_left);
                 prefetch.run(scout.io, &file_context, loaded) catch |err| switch (err) {
-                    error.Canceled => return .{
-                        .rows = rows.items,
-                        .partial = .deadline,
-                        .next_file_index = idx,
-                        .files_unread = unread.items.len + plan_filter.count_files(sources[idx..]),
-                        .files_scanned = files_scanned,
-                        .files_parsed = files_parsed - 1,
-                        .files_skipped_prefilter = files_skipped_prefilter,
-                        .fallback_files = fallback_files,
-                        .coverage = compute_coverage(syntax_files, fallback_files),
-                        .fallback_notes = fallback_notes.items,
+                    error.Canceled => {
+                        const cut: ScanResult = .{
+                            .partial = .deadline,
+                            .next_file_index = idx,
+                            .files_unread = unread.items.len +
+                                plan_filter.count_files(sources[idx..]),
+                            .files_scanned = files_scanned,
+                            .files_parsed = files_parsed - 1,
+                            .files_skipped_prefilter = files_skipped_prefilter,
+                            .fallback_files = fallback_files,
+                            .coverage = compute_coverage(syntax_files, fallback_files),
+                            .fallback_notes = fallback_notes.items,
+                        };
+                        return cut.stopped(arena, &gate, &rows);
                     },
                 };
                 found = prefetch.take(idx);
@@ -5429,7 +5441,7 @@ fn scan_entity(
             &rows,
         );
     }
-    if (tree_budget.cut) partial = .walk;
+    if (tree_budget.cut or late.missed) partial = .walk;
     if (unread.items.len > 0) {
         partial = .file_bytes_max;
         try issues.append(arena, .{

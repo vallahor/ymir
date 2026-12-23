@@ -4045,6 +4045,92 @@ test "repo_query: a second scan reads no file again, and the total bound names t
     try std.testing.expectEqual(1, left.integer);
 }
 
+test "repo_query: a grouped scan that the parse bound stops keeps the groups it has" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    for ([_][]const u8{ "many/a.zig", "many/b.zig", "many/c.zig" }) |path| {
+        try TestFixture.write_file(fx.tmp.dir, path, "pub fn run() void {\n    go();\n}\n");
+    }
+    fx.scout.bounds.parses_max = 1;
+    const cut = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"many","group":"leaf","agg":{"n":"count"}}
+    , true);
+    errdefer std.debug.print("{s}\n", .{cut.details_json});
+    try std.testing.expect(!cut.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, cut.details_json, .{});
+    const result = parsed.object;
+    const reason = result.get("partial_reason") orelse return error.ReasonNotReported;
+    try std.testing.expectEqualStrings("parses_max", reason.string);
+    const unread = result.get("files_unread") orelse return error.UnreadNotReported;
+    try std.testing.expectEqual(2, unread.integer);
+    const rows = (result.get("rows") orelse return error.RowsNotReported).array.items;
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqual(1, rows[0].object.get("n").?.integer);
+}
+
+/// The tree of a fixture where `GONE` has its size in the walk and cannot be read after it.
+const VanishingTree = struct {
+    disk: tree_module.Tree,
+
+    const GONE = "lib/b.zig";
+    const VTABLE: tree_module.Tree.VTable = .{ .kind = kind, .list = list, .read = read };
+
+    fn kind(context: *anyopaque, path: []const u8) ?tree_module.Kind {
+        const vanishing: *VanishingTree = @ptrCast(@alignCast(context));
+        return vanishing.disk.kind(path);
+    }
+
+    fn list(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        entries_max: u32,
+    ) Allocator.Error!tree_module.Listing {
+        const vanishing: *VanishingTree = @ptrCast(@alignCast(context));
+        return vanishing.disk.list(arena, path, entries_max);
+    }
+
+    fn read(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!tree_module.Read {
+        const vanishing: *VanishingTree = @ptrCast(@alignCast(context));
+        const got = try vanishing.disk.read(arena, path, bytes_max);
+        if (got.too_big or !std.mem.eql(u8, path, GONE)) return got;
+        return .{ .missing = true };
+    }
+};
+
+test "repo_query: a file that is gone at the read of its batch makes the result partial" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const text = "pub fn run() void {\n    go();\n}\n";
+    try TestFixture.write_file(fx.tmp.dir, "lib/a.zig", text);
+    try TestFixture.write_file(fx.tmp.dir, VanishingTree.GONE, text);
+    var vanishing: VanishingTree = .{ .disk = fx.scout.tree };
+    fx.scout.tree.context = &vanishing;
+    fx.scout.tree.vtable = &VanishingTree.VTABLE;
+    // The walk has room for the first file only: a batch of the scan reads the second one.
+    fx.scout.bounds.source_bytes_max = text.len + text.len / 2;
+    const cut = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"lib"}
+    , true);
+    errdefer std.debug.print("{s}\n", .{cut.details_json});
+    try std.testing.expect(!cut.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, cut.details_json, .{});
+    const reason = parsed.object.get("partial_reason") orelse return error.ReasonNotReported;
+    try std.testing.expectEqualStrings("walk", reason.string);
+    try std.testing.expectEqual(1, parsed.object.get("rows").?.array.items.len);
+}
+
 test "repo_query: the text of a def selects an exported TypeScript constant" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
