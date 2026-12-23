@@ -1353,7 +1353,8 @@ test "runner: the wait of an old failure holds no new turn, and its error goes a
         try run_turn(&runner);
         try testing.expect(!runner.busy());
         try testing.expectEqual(0, runner.queue.len());
-        try testing.expectEqual(if (way == .interrupt_then) 3 else 2, runner.turns);
+        const turns: u32 = if (way == .interrupt_then) 3 else 2;
+        try testing.expectEqual(turns, runner.turns);
         // The line shows one time.
         try testing.expectEqual(1, count(fixture.out.written(), "\"x-ymir/level\":\"info\""));
     }
