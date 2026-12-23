@@ -461,6 +461,7 @@ pub fn submit_direct(
 pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!void {
     const session = app.current() orelse return;
     if (app.composer.editing != .none) return error.FinishEdit;
+    if (a.kind == .send) follow_sent(app, session);
     switch (a.source) {
         .local => {
             const q = app.local_queue() orelse return;
@@ -472,7 +473,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
             }
             switch (a.kind) {
                 .remove => q.remove(i, .local),
-                .send => {
+                .send, .start => {
                     const mode: wire.TurnMode = if (app.turn_running()) .steer else .queue;
                     try send(app, client, arena, session, &app.pending, q, i, mode);
                 },
@@ -483,7 +484,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
         .remote => {
             const q = &app.pending;
             const i = q.find(a.key) orelse return;
-            if (a.kind == .send) return;
+            if (a.kind == .send or a.kind == .start) return;
             const body = q.text(i);
             const held = try app.queues.get(app.gpa, session);
             const raw_len = held.steered_raw_len(body) orelse body.len;

@@ -1948,6 +1948,9 @@ const HistoryScript = enum {
     scroll_return_subagent,
     scroll_return_btw,
     scroll_return_panel,
+    scroll_return_refused,
+    scroll_return_own_send,
+    scroll_return_alert,
 };
 
 /// One stored session of a `HistoryScript`. An item text is `prefix`, its number, and the body.
@@ -2012,6 +2015,9 @@ fn history_setup(ctx: *Ctx, job: *Job, index: usize, script: HistoryScript) Fata
         .scroll_return_queued,
         .scroll_return_btw,
         .scroll_return_panel,
+        .scroll_return_refused,
+        .scroll_return_own_send,
+        .scroll_return_alert,
         => &SCROLL_RETURN,
         .scroll_return_subagent => &SCROLL_RETURN_SUBAGENT,
     };
@@ -2032,6 +2038,8 @@ fn history_setup(ctx: *Ctx, job: *Job, index: usize, script: HistoryScript) Fata
     // that still runs at the return writes its answer for about a minute.
     const deltas, const delay = switch (script) {
         .scroll_return_running, .scroll_return_queued => .{ "240", "250" },
+        // The run lasts longer than a visit to another session, or than a prompt in the queue.
+        .scroll_return_own_send, .scroll_return_alert => .{ "1", "4000" },
         else => .{ "1", "700" },
     };
     const fake_argv = &.{

@@ -11,6 +11,7 @@ const timeline_view = @import("../timeline/timeline_view.zig");
 const Icon = titan.command.Icon;
 const subagent_tabs = @import("subagent_tabs.zig");
 const link = @import("../../../services/link.zig");
+const queue_link = @import("../composer/queue_link.zig");
 
 /// The icons drawn inside the box of `tag`, in draw order; at most `out.len`.
 fn icons_in(ctx: *titan.Context, tag: []const u8, out: []Icon) ![]Icon {
@@ -2000,14 +2001,25 @@ const ReturnFrame = struct {
         try T.expect(f.app.view.away);
     }
 
-    /// A frame with no place yet asks for the next older page.
+    /// A frame without the kept row asks for the next older page.
     fn expect_older_asked(f: *ReturnFrame) !void {
         f.app.intent = .none;
         try f.frame();
         if (f.app.intent != .older_items) try f.frame();
-        try T.expectEqualStrings("", try f.top());
         try T.expectEqual(.older_items, std.meta.activeTag(f.app.intent));
         f.app.intent = .none;
+    }
+
+    /// The open session now has `count` items; the last one is a new prompt.
+    fn prompt_comes(f: *ReturnFrame, count: u32) !void {
+        const items = try make_chat_items(f.arena.allocator(), 0, count);
+        items[count - 1].kind = .user_message;
+        f.seq += 1;
+        try f.app.timeline.load(f.arena.allocator(), .{
+            .snapshot_seq = f.seq,
+            .session = .{ .id = "one", .status = .idle, .last_seq = f.seq },
+            .items = items,
+        });
     }
 
     /// The page of `count` items before item `from`, as the reply of `session/items` puts it.
@@ -2221,9 +2233,13 @@ test "session return: messages of the absence move the end, not a place above it
             try T.expect(!f.app.view.away);
             try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 61") != null);
         }
-        // A prompt that comes now goes to the end as before.
+        // A prompt that comes now moves only the view that is at the end.
         const prompt = (try make_chat_items(alloc, 62, 1))[0];
         _ = try f.app.timeline.apply(alloc, try event(alloc, last + 1, prompt));
+        if (scrolled) {
+            try f.expect_kept(kept, anchor);
+            continue;
+        }
         _ = try f.t.settle(f.ctx, &f.app);
         try T.expect(!f.app.view.away);
         try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 62") != null);
@@ -2307,7 +2323,7 @@ test "session return: a queued prompt of the kept session does not move the view
     }
 }
 
-test "session return: a failed read of older pages waits and reads again" {
+test "session return: failed reads show the loaded rows, and the page brings the place" {
     var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
     defer f.deinit();
     try f.show_main("one", 0, 200);
@@ -2318,13 +2334,16 @@ test "session return: a failed read of older pages waits and reads again" {
         try f.show_main("two", 500, 20);
         _ = try f.t.settle(f.ctx, &f.app);
         try f.show_main("one", 150, 50);
-        for (0..failures) |_| {
+        for (0..failures) |n| {
             try f.expect_older_asked();
+            if (n == 0) try T.expectEqualStrings("", try f.top());
             f.app.view.note_older_failed();
-            // No read before the wait ends, and no other place.
-            try f.frame();
-            try T.expectEqualStrings("", try f.top());
-            try T.expect(f.app.intent != .older_items);
+            for (0..3) |_| {
+                try f.frame();
+                try T.expect(std.mem.find(u8, try f.top(), "Main message 150") != null);
+                // No read before the wait ends.
+                try T.expect(f.app.intent != .older_items);
+            }
             f.t.clock_ms += 60_000;
         }
         try f.expect_older_asked();
@@ -2333,27 +2352,113 @@ test "session return: a failed read of older pages waits and reads again" {
     }
 }
 
-test "session return: after the last failed read the nearest row shows, with the reason" {
+const KeptPlace = struct { top: []const u8, anchor: timeline_view.ScrollAnchor };
+
+/// The return to a kept place whose page did not come: the nearest loaded row shows.
+fn show_without_place(f: *ReturnFrame) !KeptPlace {
+    try f.show_main("one", 0, 200);
+    try f.wheel(260);
+    const kept: KeptPlace = .{ .top = try f.top(), .anchor = f.app.view.scroll_anchor };
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.show_main("one", 150, 50);
+    try f.expect_older_asked();
+    f.app.view.note_older_failed();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(std.mem.find(u8, try f.top(), "Main message 150") != null);
+    return kept;
+}
+
+test "session return: a page that comes after the user scrolled does not move the view" {
+    // A wheel down, and a wheel up that the first loaded row stops.
+    for ([_]f32{ -5.3, 5 }) |rows| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        _ = try show_without_place(&f);
+        try f.wheel(rows);
+        const chosen = try f.top();
+        try f.older_page(0, 150);
+        try f.frame();
+        try f.expect_kept(chosen, f.app.view.scroll_anchor);
+    }
+}
+
+test "session return: a switch before the page comes keeps the place, not the row that shows" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    const kept = try show_without_place(&f);
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.show_main("one", 0, 200);
+    try f.expect_kept(kept.top, kept.anchor);
+}
+
+test "session return: a silent host shows the loaded rows early, with one notice" {
     var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
     defer f.deinit();
     try f.show_main("one", 0, 200);
     try f.wheel(260);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
     try f.show_main("two", 500, 20);
     _ = try f.t.settle(f.ctx, &f.app);
     try f.show_main("one", 150, 50);
-    for (0..timeline_view.View.OLDER_RETRY_LIMIT + 1) |_| {
+    try f.frame();
+    try T.expectEqualStrings("", try f.top());
+    try T.expectEqual(0, f.app.toasts.count);
+    f.t.clock_ms += timeline_view.AnchorSeek.SHOW_MS;
+    for (0..3) |_| {
+        try f.frame();
+        try T.expect(std.mem.find(u8, try f.top(), "Main message 150") != null);
+        try T.expectEqual(1, f.app.toasts.count);
+    }
+    try f.older_page(0, 150);
+    try f.expect_kept(kept, anchor);
+}
+
+test "session return: after the last failed read the nearest row stays, with one notice" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    _ = try show_without_place(&f);
+    try T.expectEqual(1, f.app.toasts.count);
+    const toast = f.app.toasts.items()[0].text();
+    try T.expect(std.mem.find(u8, toast, "Your place in this chat did not load") != null);
+    const nearest = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    f.app.toasts.count = 0;
+    for (0..timeline_view.View.OLDER_RETRY_LIMIT) |_| {
         f.t.clock_ms += 60_000;
         try f.expect_older_asked();
         f.app.view.note_older_failed();
-        try f.frame();
+        try f.expect_kept(nearest, anchor);
     }
-    try f.frame();
     try T.expect(f.app.view.seek == null);
-    try T.expect(std.mem.find(u8, try f.top(), "Main message 150") != null);
-    try T.expect(f.app.view.away);
-    try T.expectEqual(1, f.app.toasts.count);
-    const toast = f.app.toasts.items()[0].text();
-    try T.expect(std.mem.find(u8, toast, "Older messages did not load") != null);
+    try T.expectEqual(0, f.app.toasts.count);
+    // A late page goes above the rows that show.
+    try f.older_page(0, 150);
+    try f.frame();
+    try f.expect_kept(nearest, f.app.view.scroll_anchor);
+}
+
+test "own send: only the send of the user moves a scrolled chat to the end" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 90);
+    try f.wheel(21.3);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    // A queued prompt starts, or another client sends one.
+    try f.prompt_comes(91);
+    try f.expect_kept(kept, anchor);
+    // The send of the user goes to the end, and the view follows the next prompt there.
+    try queue_link.enqueue_text(&f.app, "one", "own prompt");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(!f.app.view.away);
+    try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") != null);
+    try f.prompt_comes(92);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(!f.app.view.away);
+    try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 91") != null);
 }
 
 test "session return: a switch from a running session to an idle one is not a finished run" {

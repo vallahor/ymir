@@ -4109,7 +4109,7 @@ pub const App = struct {
             .read_failed => .failure,
             .too_far => .info,
         }, switch (reason) {
-            .read_failed => "Older messages did not load. The view cannot go back to your place.",
+            .read_failed => "Your place in this chat did not load. The nearest messages show.",
             .too_far => "Your place is too far back to load. The oldest loaded messages show.",
         }, now_ms +| toasts_file.ERROR_MS);
     }
@@ -7179,7 +7179,7 @@ pub const App = struct {
                 app.ask(.{ .queue_action = .{
                     .source = .local,
                     .key = q.keys[0],
-                    .kind = .send,
+                    .kind = .start,
                 } });
         }
         if (late) |pts| {
