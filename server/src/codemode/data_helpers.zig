@@ -30,6 +30,7 @@ const os_date = @import("../lua/support/os_date.zig");
 const regex = @import("../regex/regex.zig");
 const pipe = @import("data_helpers_pipe.zig");
 const def_kind = @import("../scout/def_kind.zig");
+const repo_query = @import("../scout/repo_query.zig");
 const TestScope = @import("../scout/test_scope.zig");
 const lazy_collection = @import("lazy_collection.zig");
 const Eval = eval.Eval;
@@ -3269,9 +3270,9 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
 
     var negated = false;
     var body = inner;
-    if (body[0] == '!') {
+    if (repo_query.count_if_negated(body)) |rest| {
         negated = true;
-        body = std.mem.trim(u8, body[1..], " \t");
+        body = rest;
         if (body.len == 0) return null;
         if (is_valid_agg_field(body)) return .{ .field = body, .pred = .falsy };
     }
@@ -6094,12 +6095,13 @@ test "data helpers: count_if negated methods, unquoted enum RHS, :union method, 
         \\  non_zig = "count_if(!p:ends_with('.zig'))",
         \\  no_gui = "count_if(!p:contains('/gui/'))",
         \\  calls = "count_if(role==call)",
+        \\  not_gui = "count_if(not p:contains('/gui/') and not missing)",
         \\}):first()
         \\local merged = ({"a","b"}):union({"b","c"}):join(",")
         \\local set = rows:index_by("p", true)
-        \\print(a.ext, a.non_zig, a.no_gui, a.calls, merged, set["ui/app/b.zig"])
+        \\print(a.ext, a.non_zig, a.no_gui, a.calls, a.not_gui, merged, set["ui/app/b.zig"])
     ,
-        "2 1 2 2 a,b,b,c true\n",
+        "2 1 2 2 2 a,b,b,c true\n",
     );
 }
 test "data helpers: where supports like and not_like on tables and string lists" {

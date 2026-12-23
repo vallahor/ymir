@@ -45,6 +45,24 @@ pub const MAX_BATCH_SIZE: usize = 16;
 const WALK_DEPTH_MAX: u32 = 32;
 pub const LUA_AGG_ROWS_MAX: i64 = 65_536;
 const SEMI_JOIN_PUSHDOWN_KEYS_MAX: usize = 65_536;
+/// A query holds the key list of `one_of`/`not_in`, so its limits are above those of `json.encode`.
+const QUERY_JSON_LIMITS: json.EncodeLimits = .{
+    .nodes_max = 1_048_576,
+    .array_items_max = 262_144,
+};
+comptime {
+    assert(QUERY_JSON_LIMITS.array_items_max >= SEMI_JOIN_PUSHDOWN_KEYS_MAX);
+    assert(QUERY_JSON_LIMITS.nodes_max > QUERY_JSON_LIMITS.array_items_max);
+}
+
+/// The JSON text of the query `fields`, in the arena of `ev`.
+fn encode_query(ev: *Eval, fields: TableId) LuaFailure![]const u8 {
+    const prev_mib = ev.json_text_max_mib;
+    ev.json_text_max_mib = @max(prev_mib, unified_grep.DETAILS_MAX_MIB);
+    defer ev.json_text_max_mib = prev_mib;
+    const text = try json.encode_with_limits(ev, &.{value.table_value(fields)}, QUERY_JSON_LIMITS);
+    return ev.arena.dupe(u8, text);
+}
 
 pub const ExecResult = struct {
     text: []const u8,
@@ -735,7 +753,7 @@ pub const Store = struct {
                 try helpers.normalize_defs_where_kind(ev, fields);
             }
         }
-        const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
+        const encoded = try encode_query(ev, fields);
         if (self.distinct_key_cache.get(encoded)) |hit| {
             if (complete_out) |co| co.* = hit.complete;
             return hit.rows_t;
@@ -1580,7 +1598,7 @@ pub const Store = struct {
                     else => all_refining = false,
                 }
             }
-            const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
+            const encoded = try encode_query(ev, fields);
             const target_tbl: TableId = if (sink != null)
                 .none
             else if (self.get(plan_id)) |p|
@@ -1846,7 +1864,7 @@ pub const Store = struct {
             }
         }
         const offset = value.raw_get_str(&ev.o, fields, "offset");
-        const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(fields)}));
+        const encoded = try encode_query(ev, fields);
         const target_tbl: TableId = if (sink != null)
             .none
         else if (self.get(plan_id)) |p|

@@ -29,6 +29,11 @@ pub const DefKindAlias = enum {
     }
 };
 
+/// Whether `word` names a kind of definition, by its short name or its outline kind.
+pub fn is_kind_name(word: []const u8) bool {
+    return std.meta.stringToEnum(DefKindAlias, word) != null or
+        std.meta.stringToEnum(DefKind, word) != null;
+}
 /// Whether a row of kind `got` is selected by the kind name `want`: `fn` selects a `function`.
 pub fn is_kind_of(got: []const u8, want: []const u8) bool {
     if (std.mem.eql(u8, got, want)) return true;

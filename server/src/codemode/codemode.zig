@@ -17551,6 +17551,11 @@ fn is_reserved_grep_row_key(name: []const u8) bool {
     return std.meta.stringToEnum(Reserved, name) != null;
 }
 
+/// The columns of the groups of a grep pattern by position. After the first they are set only for a
+/// pattern without named groups, whose groups have no other column.
+const GREP_CAP_COLUMNS = [_][]const u8{
+    "cap1", "cap2", "cap3", "cap4", "cap5", "cap6", "cap7", "cap8", "cap9",
+};
 fn grep_rows_to_lua(
     ev: *Eval,
     rows: unified_grep.Rows,
@@ -17584,7 +17589,9 @@ fn grep_rows_to_lua(
                     if (cap_opt) |cap| {
                         const cap_val = try value.str_copy(&ev.o, ev.arena, cap);
                         try set_idx(ev, caps_tbl, ci + 1, cap_val);
-                        if (ci == 0) try value.raw_set_str(&ev.o, ev.arena, rt, "cap1", cap_val);
+                        if (ci == 0 or (!has_named and ci < GREP_CAP_COLUMNS.len)) {
+                            try value.raw_set_str(&ev.o, ev.arena, rt, GREP_CAP_COLUMNS[ci], cap_val);
+                        }
                         if (has_named and ci + 1 < group_names.len) {
                             if (group_names[ci + 1]) |nm| {
                                 try value.raw_set_str(&ev.o, ev.arena, caps_tbl, nm, cap_val);

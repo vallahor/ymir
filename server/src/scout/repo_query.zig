@@ -6488,6 +6488,14 @@ fn is_bare_ident(s: []const u8) bool {
     return true;
 }
 
+/// The rest of a `count_if` term after its negation, `!x` or `not x` as in Lua. Null without one.
+pub fn count_if_negated(term: []const u8) ?[]const u8 {
+    if (term.len > 0 and term[0] == '!') return std.mem.trim(u8, term[1..], " \t");
+    if (term.len > 4 and std.mem.startsWith(u8, term, "not") and (term[3] == ' ' or term[3] == '\t')) {
+        return std.mem.trim(u8, term[4..], " \t");
+    }
+    return null;
+}
 pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
     const inner = std.mem.trim(u8, raw_inner, " \t");
     if (inner.len == 0) return null;
@@ -6495,9 +6503,9 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
 
     var negated = false;
     var body = inner;
-    if (body[0] == '!') {
+    if (count_if_negated(body)) |rest| {
         negated = true;
-        body = std.mem.trim(u8, body[1..], " \t");
+        body = rest;
         if (body.len == 0) return null;
         if (is_valid_agg_field(body)) return .{ .field = body, .pred = .falsy };
     }
