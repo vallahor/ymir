@@ -4733,8 +4733,8 @@ pub fn run(
     app.terminals.available = @import("TerminalRuntime.zig").supported;
     app.set_project_root(project_root);
     app.set_project(std.fs.path.basename(project_root));
+    app.status.disk_free_fixed = SCRIPT_DISK_FREE;
     if (!options.real) {
-        app.status.disk_free_fixed = SCRIPT_DISK_FREE;
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }
     const home = options.environ_map.get("HOME");
