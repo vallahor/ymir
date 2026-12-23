@@ -21,7 +21,8 @@ const div = elements.div;
 const ToastCard = titan.components.ToastCard;
 const CutLabel = titan.components.CutLabel;
 
-/// The toasts that show at once: a new one drops the oldest.
+/// The most toasts in the list: with this many, `Toasts.drop_one` picks the one that a new one
+/// replaces.
 pub const TOAST_MAX: u32 = 4;
 /// An error toast goes this long after it came.
 pub const ERROR_MS: u64 = 8000;
@@ -199,6 +200,8 @@ pub const Toasts = struct {
                 std.mem.eql(u8, last.text(), shown))
             {
                 last.until_ms = @max(last.until_ms, until_ms);
+                // `until_ms` counts from now: the wait before now must not come on top of it.
+                toasts.waiting = @min(toasts.waiting, toasts.count - 1);
                 return;
             }
         }
@@ -380,9 +383,13 @@ pub const Toasts = struct {
         toasts.waiting_ms = now_ms;
     }
 
-    /// Makes room for a new toast: the oldest goes, but an error that waits unseen goes last.
+    /// Makes room for a new toast: the oldest info goes. With no info in the list the oldest toast
+    /// goes, but an error that waits unseen goes last.
     fn drop_one(toasts: *Toasts) void {
         assert(toasts.count > 0);
+        for (toasts.items(), 0..) |*toast, at| {
+            if (toast.kind == .info) return toasts.remove(@intCast(at));
+        }
         var index: u32 = 0;
         while (index < toasts.waiting and toasts.list[index].kind == .failure) index += 1;
         toasts.remove(if (index < toasts.count) index else 0);
@@ -938,6 +945,14 @@ test "toasts: a new toast drops one that was seen before an error that waits uns
     try std.testing.expectEqualStrings("unseen", toasts.items()[0].text());
     try std.testing.expectEqualStrings("seen", toasts.items()[1].text());
     try std.testing.expectEqual(1, toasts.waiting);
+}
+
+test "toasts: an info goes before an error that no frame drew yet" {
+    var toasts: Toasts = .{};
+    toasts.push_error("unseen", 0);
+    for (0..TOAST_MAX) |_| toasts.push(.info, "news", 100);
+    try std.testing.expectEqual(TOAST_MAX, toasts.count);
+    try std.testing.expectEqualStrings("unseen", toasts.items()[0].text());
 }
 
 test "toasts: repeats match the kind and the bytes beyond the visible prefix" {

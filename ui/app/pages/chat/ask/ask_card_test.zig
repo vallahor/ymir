@@ -995,6 +995,31 @@ test "ask card: only the notices that fit above a tall card show, and the older 
     try testing.expectEqual(2, screen.app.toasts.count);
 }
 
+test "ask card: an error that comes again while it waits then shows for its time only" {
+    const ERROR_MS = @import("../../../layouts/shell/toasts.zig").ERROR_MS;
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(THREE);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 500 }, 1);
+    try screen.settle();
+    screen.app.toasts.push_error("The build failed", screen.t.clock_ms);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("toast") == null);
+    screen.t.clock_ms += 60_000;
+    screen.app.toasts.push_error("The build failed", screen.t.clock_ms);
+    try screen.settle();
+    try testing.expectEqual(1, screen.app.toasts.count);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 900 }, 1);
+    try screen.settle();
+    try testing.expect(screen.shows("The build failed"));
+    screen.t.clock_ms += ERROR_MS - 100;
+    try screen.settle();
+    try testing.expect(screen.shows("The build failed"));
+    screen.t.clock_ms += 100;
+    try screen.settle();
+    try testing.expectEqual(0, screen.app.toasts.count);
+}
 test "ask card: the notices above a tall card never cover the tab bar" {
     var screen: Screen = .{};
     try screen.init();
