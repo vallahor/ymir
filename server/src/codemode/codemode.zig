@@ -13690,6 +13690,17 @@ fn set_definition_read_total(
     try set_val(ev, out, "total", value.int_value(total));
 }
 
+/// The start of the notice that the file tool puts after a long line that it cuts.
+const LINE_CUT_MARK = "\u{2026} [line cut: ";
+
+/// The line `number` of the file, when `shown` is its cut form. Else `shown`.
+fn uncut_line(shown: []const u8, number: u32, file_lines: []const []const u8) []const u8 {
+    const at = std.mem.findLast(u8, shown, LINE_CUT_MARK) orelse return shown;
+    if (number == 0 or number > file_lines.len) return shown;
+    const line = file_lines[number - 1];
+    return if (std.mem.startsWith(u8, line, shown[0..at])) line else shown;
+}
+
 fn wrap_delegated_read_text(
     ev: *Eval,
     raw_path: []const u8,
@@ -13738,6 +13749,21 @@ fn wrap_delegated_read_text(
                     }
                     const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
                     var content_buf: std.ArrayList(u8) = .empty;
+                    // The text cuts a long line; `content` and `lines` hold the bytes of the file.
+                    const runner = runner_of(ev);
+                    var scratch: std.heap.ArenaAllocator = .init(runner.gpa orelse runner.arena);
+                    defer scratch.deinit();
+                    const file_lines: []const []const u8 = lines: {
+                        const io = runner.options.io orelse break :lines &.{};
+                        if (std.mem.find(u8, s, LINE_CUT_MARK) == null) break :lines &.{};
+                        const id = try unified_read.load_file_identity(
+                            scratch.allocator(),
+                            io,
+                            runner.options.root,
+                            raw_path,
+                        );
+                        break :lines if (id) |file| file.lines else &.{};
+                    };
                     const body_start_search = at + "lines: ".len + eol;
                     if (std.mem.findPos(u8, s, body_start_search, "\ntext[")) |t_at| {
                         if (std.mem.findPos(u8, s, t_at, ":\n")) |hdr_end| {
@@ -13752,11 +13778,12 @@ fn wrap_delegated_read_text(
                                     raw_num[0..h]
                                 else
                                     raw_num;
-                                _ = std.fmt.parseInt(u32, num_part, 10) catch break;
+                                const number = std.fmt.parseInt(u32, num_part, 10) catch break;
+                                const line = uncut_line(row[tab + 1 ..], number, file_lines);
                                 if (idx > 0) try content_buf.append(ev.arena, '\n');
-                                try content_buf.appendSlice(ev.arena, row[tab + 1 ..]);
+                                try content_buf.appendSlice(ev.arena, line);
                                 idx += 1;
-                                try set_idx_str(ev, ltbl, idx, row[tab + 1 ..]);
+                                try set_idx_str(ev, ltbl, idx, line);
                             }
                         }
                     }
@@ -17783,6 +17810,11 @@ fn is_reserved_grep_row_key(name: []const u8) bool {
     return std.meta.stringToEnum(Reserved, name) != null;
 }
 
+/// The columns of the groups of a grep pattern by position. After the first they are set only for a
+/// pattern without named groups, whose groups have no other column.
+const GREP_CAP_COLUMNS = [_][]const u8{
+    "cap1", "cap2", "cap3", "cap4", "cap5", "cap6", "cap7", "cap8", "cap9",
+};
 fn grep_rows_to_lua(
     ev: *Eval,
     rows: unified_grep.Rows,
@@ -17816,7 +17848,9 @@ fn grep_rows_to_lua(
                     if (cap_opt) |cap| {
                         const cap_val = try value.str_copy(&ev.o, ev.arena, cap);
                         try set_idx(ev, caps_tbl, ci + 1, cap_val);
-                        if (ci == 0) try value.raw_set_str(&ev.o, ev.arena, rt, "cap1", cap_val);
+                        if (ci == 0 or (!has_named and ci < GREP_CAP_COLUMNS.len)) {
+                            try value.raw_set_str(&ev.o, ev.arena, rt, GREP_CAP_COLUMNS[ci], cap_val);
+                        }
                         if (has_named and ci + 1 < group_names.len) {
                             if (group_names[ci + 1]) |nm| {
                                 try value.raw_set_str(&ev.o, ev.arena, caps_tbl, nm, cap_val);

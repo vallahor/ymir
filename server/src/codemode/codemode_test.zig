@@ -8514,6 +8514,45 @@ test "codemode files: a filter by kind is the same as a table, as a callback and
     try expect_has(depth.text, "this row has no `depth`");
 }
 
+test "codemode read: a long line is whole in content and lines at the first and the second read" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const long: [3000]u8 = @splat('a');
+    const data = "[\"" ++ long ++ "\"]\nend\n";
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "long.json", .data = data });
+    const got = try tree.run(
+        \\local a = read{path="long.json"}
+        \\local b = read{path="long.json"}
+        \\return "first " .. #a.content .. " " .. #a.lines[1] .. " " .. #json.decode(a.lines[1])[1]
+        \\  .. " second " .. #b.content .. " " .. #b.lines[1]
+    );
+    errdefer std.debug.print("long line: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "first 3008 3004 3000 second 3008 3004");
+}
+test "codemode symbols: a large key list, `not` in count_if and a definition kind reach the scan" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "const S = struct {};\nfn used() void {}\nfn dead() void {\n    used();\n}\n",
+    });
+    // The list is above the limits of json.encode: 16,384 items and 1 MiB.
+    const got = try tree.run(
+        \\local names = {"used"}
+        \\for i = 2, 20000 do names[i] = ("long_name_"):rep(8) .. i end
+        \\local fns = symbols{kind="fn", path="."}
+        \\local dead = fns:where{name={not_in=names}}:pluck("name"):join(",")
+        \\local live = symbols{path="."}:where{name={one_of=names}}:pluck("name"):join(",")
+        \\local part = fns:agg({n="count_if(not name:starts_with('us'))"}):first().n
+        \\return "fns " .. fns:count() .. " dead " .. dead .. " live " .. live .. " part " .. part
+    );
+    errdefer std.debug.print("large keys: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "fns 2 dead dead live used part 1");
+}
 test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -14219,6 +14258,15 @@ test "codemode unified 2.A: files{}, symbols{}, db{} routing and grep QueryOpts 
     try r.go("symbols{kind='bogus'}", o);
     try testing.expect(r.result.failed);
     try expect_has(r.result.text, "unknown kind 'bogus'");
+    // A definition kind as kind= selects the definitions of that kind.
+    try r.go("return symbols{kind='fn', name='alpha', path='src'}:count()", o);
+    errdefer std.debug.print("kind fn res: {s} args: {s}\n", .{ r.result.text, coord.last_args() });
+    try testing.expect(!r.result.failed);
+    try expect_has(coord.last_args(), "\"from\":\"symbols\"");
+    try expect_has(coord.last_args(), "\"one_of\":[\"function\",\"method\",\"procedure\"]");
+    try r.go("return symbols{kind='struct', path='src'}:select{'name', 'end_line'}:count()", o);
+    try testing.expect(!r.result.failed);
+    try expect_has(coord.last_args(), "\"kind\":\"struct\"");
 
     // 3. db{} routes SQL and declarative/target queries through .db with count+more envelope.
     try r.go("local d = db{sql='SELECT 42 AS n'}; return d.count .. '|' .. d.more .. '|' .. d.rows[1].n", o);
@@ -14894,6 +14942,14 @@ test "codemode grep: named captures, group/agg pushdown, kinds, multiline, and [
     errdefer std.debug.print("triple-bracket err: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "vim.fn.expand") != null);
+    // Groups without names are columns by position.
+    try r.go(
+        \\return grep{pattern=[=[(vim)\.(\w+)\.(\w+)]=], extract=true}:select{"cap2", "cap3"}
+        \\  :map(function(x) return x.cap2 .. "/" .. x.cap3 end):distinct():join(",")
+    , o);
+    errdefer std.debug.print("cap columns: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "fn/expand");
 }
 
 test "codemode grep: upper(col) grouping, uniq(col)/first(col) agg, multi-key order, and multiline=false" {
@@ -16133,6 +16189,22 @@ test "codemode lazy: count_if pushdown, schema_check !method, OptionalField, and
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "n: 20000");
     try expect_has(r.result.text, "last: 20000");
+
+    // 3. A key list above the limits of json.encode (16,384 items, 1 MiB) goes to the query.
+    coord.calls = 0;
+    try r.go(
+        \\local names = {}
+        \\for i = 1, 20000 do names[i] = ("long_name_"):rep(8) .. i end
+        \\local res = symbols{kind="calls", path="ui"}
+        \\  :where{leaf={not_in=names}}
+        \\  :agg("resolved_callee", {calls="count"}, "-calls")
+        \\return { c = res:first().calls }
+    , o);
+    errdefer std.debug.print("big not_in res: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(u32, 1), coord.calls);
+    try expect_has(coord.last_args[0..coord.last_len], "\"not_in\":[\"long_name_");
+    try expect_has(r.result.text, "c: 3");
 }
 test "codemode read: transport cap keeps r.lines and r.content full while r.text stays bounded" {
     var tree: GrepTree = undefined;

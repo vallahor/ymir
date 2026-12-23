@@ -1679,6 +1679,15 @@ fn normalize_files_args(ev: *Eval, t: TableId) LuaFailure!void {
 }
 
 fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
+    // A definition kind, such as `fn` or `struct`, can only mean the definitions of that kind.
+    const def_kind_val = get(ev, t, "kind");
+    if (def_kind_val.kind == .string) {
+        const raw = value.as_str(&ev.o, def_kind_val);
+        if (def_kind.is_kind_name(raw)) {
+            try put_text(ev, t, "kind", "defs");
+            try merge_where_field(ev, t, "kind", def_kind_val);
+        }
+    }
     const kind_val = get(ev, t, "kind");
     const kind: SymbolsKind = if (kind_val.kind == .nil) .defs else blk: {
         if (kind_val.kind != .string) {
@@ -1886,7 +1895,8 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         }
     }
 }
-const DefKindAlias = @import("../scout/def_kind.zig").DefKindAlias;
+const def_kind = @import("../scout/def_kind.zig");
+const DefKindAlias = def_kind.DefKindAlias;
 
 /// Expands shorthand `where={kind=...}` aliases (`"fn"|"func"` -> `{"function", "method"}`,
 /// `"const"` -> `{"constant", "variable"}`, `"var"` -> `{"variable"}`) on `symbols{kind="defs"}`,

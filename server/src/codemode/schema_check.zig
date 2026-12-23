@@ -14,6 +14,7 @@ const NodeId = ast_module.NodeId;
 const data_helpers = @import("data_helpers.zig");
 const name_check = @import("name_check.zig");
 const TestScope = @import("../scout/test_scope.zig");
+const def_kind = @import("../scout/def_kind.zig");
 
 const DEPTH_MAX: u32 = 32;
 const COLS_MAX: usize = 64;
@@ -163,6 +164,14 @@ const GREP_COLS = [_]ColDef{
     .{ .name = "text", .ty = .str },
     .{ .name = "match", .ty = .str },
     .{ .name = "cap1", .ty = .str },
+    .{ .name = "cap2", .ty = .str },
+    .{ .name = "cap3", .ty = .str },
+    .{ .name = "cap4", .ty = .str },
+    .{ .name = "cap5", .ty = .str },
+    .{ .name = "cap6", .ty = .str },
+    .{ .name = "cap7", .ty = .str },
+    .{ .name = "cap8", .ty = .str },
+    .{ .name = "cap9", .ty = .str },
     .{ .name = "captures", .ty = .any },
     .{ .name = "end_line", .ty = .int },
     .{ .name = "enclosing", .ty = .str },
@@ -292,7 +301,7 @@ const Checker = struct {
             if (kind_node == null) {
                 base = .{ .closed = &DEFS_COLS };
             } else if (self.literal_str(kind_node.?)) |ks| {
-                if (std.mem.eql(u8, ks, "defs")) {
+                if (std.mem.eql(u8, ks, "defs") or def_kind.is_kind_name(ks)) {
                     base = .{ .closed = &DEFS_COLS };
                 } else if (std.mem.eql(u8, ks, "calls")) {
                     base = .{ .closed = &CALLS_COLS };
