@@ -825,7 +825,10 @@ test "own send: Send now goes to the end; an automatic start or a row in flight 
     try s.init();
     defer s.deinit();
     try s.enqueue("one");
-    try s.enqueue("two");
+    s.app.composer.set_text("two");
+    s.app.view.follow_requested = false;
+    try queue_link.enqueue(&s.app, "s_1", .queue);
+    try t.expect(s.app.view.follow_requested);
     const q = s.app.local_queue() orelse return error.MissingQueue;
     const first = q.keys[0];
     const second = q.keys[1];
@@ -852,6 +855,25 @@ test "own send: Send now goes to the end; an automatic start or a row in flight 
         try queue_link.act(&s.app, &s.client, s.arena.allocator(), action);
         try t.expectEqual(step.sends, s.client.next_id != before);
         try t.expectEqual(step.follows, s.app.view.follow_requested);
+    }
+}
+
+test "own send: the queue starts its first row as no send of the user" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("one");
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    q.due = true;
+    s.app.timeline.turn_status = null;
+    s.app.intent = .none;
+    try s.frame();
+    switch (s.app.intent) {
+        .queue_action => |action| {
+            try t.expectEqual(.start, action.kind);
+            try t.expectEqual(q.keys[0], action.key);
+        },
+        else => return error.TestUnexpectedResult,
     }
 }
 

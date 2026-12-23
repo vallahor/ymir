@@ -2695,7 +2695,10 @@ test "own send: a jump and a small move up keep the place beside a keyboard curs
         if (way == .jump) f.app.view.goto_row(20);
         _ = try f.t.settle(f.ctx, &f.app);
         switch (way) {
-            .jump => try T.expectEqual(20, f.app.view.cursor),
+            .jump => {
+                try T.expectEqual(20, f.app.view.cursor);
+                try T.expect(f.app.view.away);
+            },
             .small_wheel => try T.expectEqualStrings(kept, try f.top()),
         }
         try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") == null);

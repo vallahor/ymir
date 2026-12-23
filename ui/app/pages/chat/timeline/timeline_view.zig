@@ -6286,8 +6286,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const caught_up = view.caught_up_seq > 0 and timeline.prompt_seq <= view.caught_up_seq;
     // A keyboard cursor holds the view only while the end is not in view.
-    const at_cursor = view.key_cursor() and view.goto_target == null;
-    const placed = if (at_cursor) !view.at_tail else view.away;
+    const placed = if (view.key_cursor()) !view.at_tail else view.away;
     if (!view.restore_top and !caught_up and !placed and rows_now > view.rows_seen) {
         // A prompt came while the user is at the end: the view follows it. A view that the user
         // scrolled up, also with the keys, stays; only the send of the user moves it
