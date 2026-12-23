@@ -15,6 +15,9 @@ const Allocator = std.mem.Allocator;
 const match = @import("match.zig");
 const regex = @import("regex.zig");
 
+/// The next step of a limit error, in the form that the codemode prompt asks for.
+pub const PER_LINE = "s:split():flat_map(function(l) return l:re_find_all(p) end)";
+
 pub const Request = struct {
     op: u8,
     lua: bool = false,
@@ -151,8 +154,8 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
             "invalid capture index",
         error.TooComplex => "pattern too complex",
         error.MissingFrontierBracket => "missing '[' after '%f' in pattern",
-        error.MatchLimit => "match limit: over 10000 matches; match per line (for l in " ++
-            "string.lines(s)) or narrow the pattern",
+        error.MatchLimit => "match limit: over 10000 matches; match per line: " ++ PER_LINE ++
+            ", or narrow the pattern",
         error.UnfinishedCapture => "unfinished capture",
         error.PatternTooLong => "pattern limit (4096 bytes)",
         error.InitPastEnd => "init is past the end of the string",
@@ -165,14 +168,14 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
         error.NestTooDeep => "pattern nests groups too deep (64)",
         error.ProgramTooBig => "pattern too large once compiled (repeat counts multiply it)",
         error.BadRegex => BAD_REGEX_TEXT,
-        error.SubjectTooLarge => "regex subject too large for this pattern: match per line (for " ++
-            "l in string.lines(s)), or simplify the pattern",
-        error.MemoryLimit => "regex memory limit: match per line (for l in string.lines(s)), or " ++
-            "use fewer groups ((?:...) does not capture)",
-        error.WorkLimit => "regex work limit for one call: match per line (for l in " ++
-            "string.lines(s)), or simplify the pattern",
-        error.RegexMatchLimit => "regex match limit: over 10000 matches; match per line (for l " ++
-            "in string.lines(s)) or narrow the pattern",
+        error.SubjectTooLarge => "regex subject too large for this pattern: match per line: " ++
+            PER_LINE ++ ", or simplify the pattern",
+        error.MemoryLimit => "regex memory limit: match per line: " ++ PER_LINE ++
+            ", or use fewer groups ((?:...) does not capture)",
+        error.WorkLimit => "regex work limit for one call: match per line: " ++ PER_LINE ++
+            ", or simplify the pattern",
+        error.RegexMatchLimit => "regex match limit: over 10000 matches; match per line: " ++
+            PER_LINE ++ ", or narrow the pattern",
         error.IntsLimit => "regex match limit (too many matches x groups in one call)",
     };
 }
