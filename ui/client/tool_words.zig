@@ -1,7 +1,6 @@
 //! The words of a tool call, one set for both clients: its label, its verb in the tense of its
 //! state, what a shell command does (`cat f` reads f, `rg x` searches), and one plain line of
 //! terminal output.
-//! reference: src/gui/app_tools.odin:194-443 (tool_label .. tool_as)
 
 const std = @import("std");
 const State = @import("timeline.zig").State;
@@ -32,7 +31,6 @@ const LABELS: std.StaticStringMap([]const u8) = .initComptime(.{
 
 /// A readable label: known tools by what they did, MCP tools without their `mcp__server__`
 /// prefix, snake_case as words with a capital first letter.
-/// reference: src/gui/app_tools.odin:194-247 (tool_label)
 pub fn tool_label(name: []const u8, buffer: *[LABEL_BYTES_MAX]u8) []const u8 {
     if (LABELS.get(name)) |label| return label;
     var rest = name;
@@ -67,7 +65,6 @@ pub fn after_cd(command: []const u8) ?[]const u8 {
 }
 
 /// What a shell command does, read like a tool. Pipes, chains and redirections stay a command.
-/// reference: src/gui/app_tools.odin:329-356 (bash_kind)
 pub fn bash_kind(command: []const u8) Bash {
     const rest = after_cd(command) orelse return .{ .kind = .run };
     const separators = [_][]const u8{ "|", ";", "&&", "||", ">", "<", "$(", "`", "\n" };
@@ -119,7 +116,7 @@ pub fn bash_kind(command: []const u8) Bash {
 }
 
 /// The tool a row reads as: a bash command that reads, searches or lists reads as read, grep
-/// or ls. reference: src/gui/app_tools.odin:422-434 (tool_as)
+/// or ls.
 pub fn tool_as(name: []const u8, command: []const u8) []const u8 {
     if (!std.mem.eql(u8, name, "bash")) return name;
     return switch (bash_kind(command).kind) {
@@ -143,7 +140,7 @@ const LIVE_VERBS: std.StaticStringMap([]const u8) = .initComptime(.{
 });
 
 /// The row's verb in the tense of its state: "Running" while it runs, "Ran" after; a failed
-/// edit, write or read says so. reference: src/gui/app_tools.odin:359-409 (tool_verb)
+/// edit, write or read says so.
 pub fn tool_verb(
     name: []const u8,
     command: []const u8,
@@ -154,7 +151,7 @@ pub fn tool_verb(
 }
 
 /// The row's verb, honoring a server-supplied `tool_verb` for Ymir's own tools while keeping
-/// failed-file and live tense overrides. reference: src/gui/app_tools.odin:359-409 (tool_verb)
+/// failed-file and live tense overrides.
 pub fn tool_verb_with_server(
     name: []const u8,
     command: []const u8,
@@ -190,7 +187,6 @@ pub fn tool_verb_with_server(
 }
 
 /// Strips ANSI escapes and `\r` overwrites from one line into `buffer`.
-/// reference: src/gui/app_tools.odin:636-642 (tool_last_line)
 pub fn strip_ansi_line(raw: []const u8, buffer: []u8) []const u8 {
     var out_len: usize = 0;
     var i: usize = 0;

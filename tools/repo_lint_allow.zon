@@ -241,7 +241,7 @@
     .{ .path = "ui/app/pages/chat/timeline/timeline_selection.zig", .forbidden_word = 13 },
     .{ .path = "ui/app/pages/chat/timeline/timeline_view.zig", .forbidden_word = 117 },
     .{ .path = "ui/app/pages/chat/timeline/timeline_view_test.zig", .forbidden_word = 141 },
-    .{ .path = "ui/app/pages/chat/timeline/tool_row.zig", .forbidden_word = 30 },
+    .{ .path = "ui/app/pages/chat/timeline/tool_row.zig", .forbidden_word = 25 },
     .{ .path = "ui/app/pages/chat/timeline/tool_row_test.zig", .forbidden_word = 9 },
     .{ .path = "ui/app/pages/chat/timeline/turn_card.zig", .forbidden_word = 2 },
     .{ .path = "ui/app/pages/chat/timeline/turn_fold.zig", .forbidden_word = 8 },
