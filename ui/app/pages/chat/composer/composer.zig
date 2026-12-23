@@ -2719,6 +2719,7 @@ test "composer: each session keeps its draft, with its caret" {
     composer.arrive(gpa, "s_a");
     try testing.expectEqualStrings("new", composer.text());
 }
+
 test "composer: a draft over the count or the byte limit is refused; no draft goes" {
     const gpa = testing.allocator;
     var composer: Composer = .{};

@@ -189,7 +189,8 @@ test "state drafts: the total cap keeps the file under its size limit" {
         var s = new_state();
         defer s.deinit(gpa);
         // Past the total cap for every text (not all DRAFTS_MAX).
-        const refused: ?drafts.PutError = for (0..drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES + 2) |i| {
+        const count = drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES + 2;
+        const refused: ?drafts.PutError = for (0..count) |i| {
             var buffer: [128]u8 = undefined;
             const key = key_name(
                 &buffer,
