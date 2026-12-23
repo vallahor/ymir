@@ -7,6 +7,7 @@ const Images = @import("../../../services/Images.zig");
 const ImagePipeline = @import("../../../services/ImagePipeline.zig");
 const ImagePreview = @import("../../../layouts/overlays/ImagePreview.zig");
 const timeline_layout = @import("../timeline/timeline_layout.zig");
+const app_file = @import("../../../app.zig");
 const Allocator = std.mem.Allocator;
 const Piece = titan.text_wrap.Piece;
 const elements = titan.elements;
@@ -31,6 +32,9 @@ pub const Action = struct {
     kind: enum { remove, send, back, edit, cancel_edit },
 };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
+/// Why the rows wait for the user. `row`: the prompt that failed is still a row. `draft`: its
+/// text left the queue, so the next prompt from the draft goes before the rows.
+pub const Pause = enum { none, row, draft };
 /// What the queue needs to draw a queued message's images, for one draw call.
 pub const Thumbs = struct {
     gpa: Allocator,
@@ -107,6 +111,9 @@ pub const Queue = struct {
     needs_snapshot: bool = false,
     next: u32 = 1,
     due: bool = false,
+    /// The rows wait for the user, because the host refused or did not confirm the prompt before
+    /// them. Only the next send of the user ends it; an open of the session does not.
+    paused: Pause = .none,
     floor_seq: i64 = 0,
     all: bool = false,
     width: f32 = -1,
@@ -270,6 +277,7 @@ pub const Queue = struct {
         q.width = -1;
         q.floor_seq = 0;
         q.due = false;
+        q.paused = .none;
         q.awaiting_steer = false;
         q.box_scroll = 0;
         q.box_scroll_rem = 0;
@@ -439,6 +447,31 @@ pub const Queue = struct {
         try q.bytes.ensureUnusedCapacity(gpa, body.len);
     }
 
+    /// The row that goes now without an order of the user, null when none can. `running`: a turn
+    /// of the session runs. A steer goes before the other rows: into that turn, or as the next
+    /// prompt.
+    pub fn next_send(q: *const Queue, running: bool) ?u32 {
+        if (q.waits_for_user() or q.needs_snapshot or q.count == 0) return null;
+        if (!running and !q.due) return null;
+        if (std.mem.findScalar(wire.TurnMode, q.modes[0..q.count], .steer)) |row|
+            return @intCast(row);
+        return if (running) null else 0;
+    }
+
+    /// Holds the rows behind a prompt that failed. With no rows there is nothing to hold.
+    pub fn pause(q: *Queue, cause: Pause) void {
+        std.debug.assert(cause != .none);
+        q.due = false;
+        if (q.count == 0) {
+            q.paused = .none;
+        } else if (q.paused != .draft) q.paused = cause;
+    }
+
+    /// True when no row goes before the user sends a prompt or checks an uncertain one.
+    pub fn waits_for_user(q: *const Queue) bool {
+        return q.paused != .none or q.hold.kind != .none;
+    }
+
     pub fn push(q: *Queue, body: []const u8) Key {
         const i = q.count;
         const key: Key = @fromBackingInt(q.next);
@@ -460,7 +493,16 @@ pub const Queue = struct {
     /// Insert after prior withdrawals and before ordinary follow-ups. Move the byte suffix
     /// and row metadata together, so edits and removals can still use the same spans.
     pub fn push_pulled(q: *Queue, body: []const u8) Key {
-        const at = q.pulled;
+        return q.insert(body, q.pulled);
+    }
+
+    /// Insert before all rows. A later withdrawal goes after it.
+    pub fn push_first(q: *Queue, body: []const u8) Key {
+        return q.insert(body, 0);
+    }
+
+    fn insert(q: *Queue, body: []const u8, at: u32) Key {
+        std.debug.assert(at <= q.pulled);
         const key = q.push(body);
         const last = q.count - 1;
         const size: u32 = @intCast(body.len);
@@ -518,6 +560,7 @@ pub const Queue = struct {
             @memmove(items[i .. q.count - 1], items[i + 1 ..]);
         }
         q.count -= 1;
+        if (q.count == 0) q.paused = .none;
         q.width = -1;
     }
 
@@ -645,7 +688,9 @@ pub const Queue = struct {
                     .h(.{ .fixed = ctx.metrics.line }).w(.grow).gap(.sm).bg(.surface)
                     .overflow_x_hidden());
                 const steer = q.modes[i] == .steer;
-                _ = try titan.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
+                const waits = source == .local and q.waits_for_user();
+                const state = if (waits) WAITS else if (steer) "Steer" else "Queued";
+                _ = try titan.label(ctx, @src(), state, .{
                     .role = .small,
                     .color = .accent_text,
                 });
@@ -672,7 +717,11 @@ pub const Queue = struct {
                     if (try control(ctx, @src(), "Cancel", "queue_cancel_edit"))
                         action = .{ .source = source, .key = key, .kind = .cancel_edit };
                 } else if (steer) {
-                    const tip = "Edit: takes it back from the agent; saving steers it again";
+                    if (waits and try draw_control(ctx, @src(), .none, "Send now", .{
+                        .tag = "queue_send",
+                        .tip = send_tip(q),
+                    })) action = .{ .source = source, .key = key, .kind = .send };
+                    const tip = steer_edit_tip(source);
                     if (try IconButton.button(ctx, @src(), .pencil, .{
                         .tag = "steer_edit",
                         .accessible_label = tip,
@@ -680,8 +729,7 @@ pub const Queue = struct {
                         .tooltip_options = .{ .side = .above },
                         .icon_size = .small,
                     })) action = .{ .source = source, .key = key, .kind = .edit };
-                    const back_tip = "Takes it back from the agent: " ++
-                        "it waits in the queue for the run to end";
+                    const back_tip = steer_back_tip(source, waits);
                     if (try draw_control(ctx, @src(), .none, "Back to queue", .{
                         .tag = "steer_back",
                         .tip = back_tip,
@@ -694,8 +742,10 @@ pub const Queue = struct {
                         .tooltip_options = .{ .side = .above },
                         .icon_size = .small,
                     })) action = .{ .source = source, .key = key, .kind = .edit };
-                    if (try control(ctx, @src(), "Send now", "queue_send"))
-                        action = .{ .source = source, .key = key, .kind = .send };
+                    if (try draw_control(ctx, @src(), .none, "Send now", .{
+                        .tag = "queue_send",
+                        .tip = if (waits) send_tip(q) else null,
+                    })) action = .{ .source = source, .key = key, .kind = .send };
                 }
                 if (range.len > 1 and (q.expanded[i] or count < range.len)) {
                     const title = if (q.expanded[i]) "Show less" else "Show more";
@@ -1208,7 +1258,10 @@ pub const Queue = struct {
             .w(.grow).gap(.sm).items_center().bg(.surface).overflow_x_hidden());
         try titan.spacer(ctx, @src(), .none);
         const steer = q.modes[i] == .steer;
+        const waits = q.waits_for_user();
         const edited = key != .none and key == editing;
+        if (waits and !edited)
+            _ = try titan.label(ctx, @src(), WAITS, .{ .role = .small, .color = .accent_text });
         if (edited) {
             _ = try titan.label(ctx, @src(), "Editing in the composer", .{
                 .role = .small,
@@ -1218,13 +1271,17 @@ pub const Queue = struct {
             if (try control(ctx, @src(), "Cancel", "queue_cancel_edit"))
                 action = .{ .source = .local, .key = key, .kind = .cancel_edit };
         } else if (steer) {
-            const back_tip = "Takes it back from the agent: " ++
-                "it waits in the queue for the run to end";
+            if (waits and try draw_control(ctx, @src(), .none, "Send now", .{
+                .tag = "queue_send",
+                .icon = .arrow_up,
+                .tip = send_tip(q),
+            })) action = .{ .source = .local, .key = key, .kind = .send };
+            const back_tip = steer_back_tip(.local, waits);
             if (try draw_control(ctx, @src(), .none, "Back to queue", .{
                 .tag = "steer_back",
                 .tip = back_tip,
             })) action = .{ .source = .local, .key = key, .kind = .back };
-            const tip = "Edit: takes it back from the agent; saving steers it again";
+            const tip = steer_edit_tip(.local);
             if (try IconButton.button(ctx, @src(), .pencil, .{
                 .tag = "steer_edit",
                 .accessible_label = tip,
@@ -1232,12 +1289,15 @@ pub const Queue = struct {
                 .tooltip_options = .{ .side = .above },
                 .icon_size = .small,
             })) action = .{ .source = .local, .key = key, .kind = .edit };
-            _ = try titan.label(ctx, @src(), "Steer", .{ .role = .small, .color = .accent_text });
+            if (!waits) _ = try titan.label(ctx, @src(), "Steer", .{
+                .role = .small,
+                .color = .accent_text,
+            });
         } else {
             if (try draw_control(ctx, @src(), .none, "Send now", .{
                 .tag = "queue_send",
                 .icon = .arrow_up,
-                .tip = "Send now",
+                .tip = send_tip(q),
             })) action = .{ .source = .local, .key = key, .kind = .send };
             if (try IconButton.button(ctx, @src(), .pencil, .{
                 .tag = "queue_edit",
@@ -1262,6 +1322,33 @@ pub const Queue = struct {
         return action;
     }
 };
+
+const WAITS = "Waits for you";
+
+/// Send now cannot go while an unconfirmed action is not checked.
+fn send_tip(q: *const Queue) []const u8 {
+    if (q.hold.kind != .none) return "Waits for the unconfirmed text below: check that first";
+    if (q.paused != .none) return "A prompt did not go, so the rows wait. Sends this one now";
+    return "Send now";
+}
+
+/// A local steer never went to the agent; a remote one is taken back from it.
+fn steer_edit_tip(source: Source) []const u8 {
+    return switch (source) {
+        .local => "Edit: the agent does not have it yet; saving sends it",
+        .remote => "Edit: takes it back from the agent; saving steers it again",
+    };
+}
+
+fn steer_back_tip(source: Source, waits: bool) []const u8 {
+    return switch (source) {
+        .local => if (waits)
+            "Makes it a queued prompt: it still waits for you"
+        else
+            "The agent does not have it yet: it waits in the queue for the run to end",
+        .remote => "Takes it back from the agent: it waits in the queue for the run to end",
+    };
+}
 
 fn wheel_scroll(
     ctx: *titan.Context,
@@ -1307,23 +1394,63 @@ pub const Sessions = struct {
         pending: Queue = .{},
         watching: bool = false,
         last_seq: i64 = 0,
-        shell: [@import("../../../app.zig").ITEM_ID_BYTES_MAX]u8 = undefined,
+        shell: [app_file.ITEM_ID_BYTES_MAX]u8 = undefined,
         shell_len: u32 = 0,
+        /// The `turn/start` of this session that waits for its reply. One at a time: the rows
+        /// of `queue` go after it.
+        turn_start: ?app_file.PendingTurnStart = null,
 
         pub fn session(slot: *const Slot) []const u8 {
             return slot.id[0..slot.len];
         }
+
+        /// The row that left with the `turn/start` in flight, `.none` when no row did.
+        pub fn in_flight_row(slot: *const Slot) Key {
+            const pts = &(slot.turn_start orelse return .none);
+            return pts.local_key;
+        }
     };
     // The active session always has recovery space in addition to the parked owners.
     const SESSIONS_MAX = 50 + 1;
+    /// How many sessions can wait for the reply of a `turn/start` at one time. The other
+    /// requests of the client keep the rest of its `ASYNC_SLOTS_MAX`.
+    pub const TURN_STARTS_MAX: u32 = 16;
     slots: std.ArrayList(Slot) = .empty,
 
     pub fn deinit(s: *Sessions, gpa: Allocator) void {
         for (s.slots.items) |*slot| {
+            if (slot.turn_start) |*pts| pts.deinit(gpa);
             slot.pending.deinit(gpa);
             slot.queue.deinit(gpa);
         }
         s.slots.deinit(gpa);
+    }
+
+    /// The session whose `turn/start` has the request `id`.
+    pub fn turn_start_slot(s: *const Sessions, id: i64) ?*Slot {
+        for (s.slots.items) |*slot| {
+            const pts = &(slot.turn_start orelse continue);
+            if (pts.request_id == id) return slot;
+        }
+        return null;
+    }
+
+    pub fn turn_starts(s: *const Sessions) u32 {
+        var count: u32 = 0;
+        for (s.slots.items) |*slot| count += @intFromBool(slot.turn_start != null);
+        return count;
+    }
+
+    /// A session with a late `turn/start`: `open` when its own is late, else the first one.
+    pub fn late_slot(s: *const Sessions, open: ?[]const u8) ?*Slot {
+        var other: ?*Slot = null;
+        for (s.slots.items) |*slot| {
+            const pts = &(slot.turn_start orelse continue);
+            if (!pts.late) continue;
+            if (open) |id| if (std.mem.eql(u8, id, slot.session())) return slot;
+            if (other == null) other = slot;
+        }
+        return other;
     }
 
     pub fn slot_for(s: *Sessions, id: []const u8) ?*Slot {
@@ -1360,7 +1487,7 @@ pub const Sessions = struct {
             if (protect) |owner| if (std.mem.eql(u8, owner, slot.session())) continue;
             if (!slot.watching and !slot.queue.awaiting_steer and slot.pending.count == 0 and
                 slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
-                slot.queue.hold.kind == .none)
+                slot.queue.hold.kind == .none and slot.turn_start == null)
             {
                 slot.queue.reset();
                 slot.queue.sent = null;
