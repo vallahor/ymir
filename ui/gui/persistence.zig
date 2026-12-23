@@ -4,7 +4,6 @@ const std = @import("std");
 const paths = @import("state_paths");
 const storage = @import("state_store.zig");
 const draft_images = @import("draft_images.zig");
-const DRAFTS_MAX = @import("ymir_app").composer.DRAFTS_MAX;
 const App = @import("ymir_app").App;
 const subagents = @import("ymir_app").subagents;
 const Io = std.Io;
@@ -160,8 +159,7 @@ pub const Persistence = struct {
         if (store.db) |db| {
             db.begin_immediate() catch return error.StateWriteFailed;
             errdefer db.rollback();
-            const first = p.state.drafts.len -| DRAFTS_MAX;
-            for (p.state.drafts[first..]) |old| {
+            for (p.state.drafts) |old| {
                 draft_images.clear(db, old.key.bytes) catch return error.StateWriteFailed;
             }
             const composer = &app.composer;

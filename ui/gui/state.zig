@@ -286,9 +286,8 @@ fn read_value(comptime T: type, arena: Allocator, v: Value) ReadError!T {
                     return error.InvalidState;
             }
             if (T == Draft) {
-                const end = codepoint_start(out.text, @min(out.text.len, 64 * 1024));
-                out.text = out.text[0..end];
-                const end_i32: i32 = @intCast(end);
+                // The composer cuts a text over its limit, and says so.
+                const end_i32: i32 = @intCast(out.text.len);
                 const caret: usize = @intCast(std.math.clamp(out.caret, 0, end_i32));
                 out.caret = @intCast(codepoint_start(out.text, caret));
             }

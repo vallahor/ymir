@@ -50,50 +50,32 @@ test "state drafts: the caret is clamped to a code point start" {
     try testing.expectEqual(0, drafts.get(&s, "k").?.caret);
 }
 
-test "state drafts: a draft is cut to its size cap on a code point" {
+test "state drafts: a text over the size limit is refused, and the saved draft stays" {
     var s = new_state();
     defer s.deinit(gpa);
-    const big = try repeat(gpa, "ç", drafts.DRAFT_MAX_BYTES);
-    defer gpa.free(big);
-    _ = try drafts.put(gpa, &s, "k", big, @intCast(big.len), 1);
-    var draft = drafts.get(&s, "k").?;
-    try testing.expect(draft.text.len <= drafts.DRAFT_MAX_BYTES);
-    try testing.expect(draft.text.len >= drafts.DRAFT_MAX_BYTES - 3);
-    try testing.expectEqual(draft.text.len, draft.caret);
-    try testing.expectEqual(draft.text.len, try std.unicode.utf8CountCodepoints(draft.text) * 2);
-    const odd = try repeat(gpa, "a", drafts.DRAFT_MAX_BYTES + 5);
-    defer gpa.free(odd);
-    _ = try drafts.put(gpa, &s, "k2", odd, 0, 2);
-    draft = drafts.get(&s, "k2").?;
-    try testing.expectEqual(drafts.DRAFT_MAX_BYTES, draft.text.len);
+    const long = try repeat(gpa, "a", drafts.DRAFT_MAX_BYTES + 1);
+    defer gpa.free(long);
+    _ = try drafts.put(gpa, &s, "k", long[1..], 0, 1);
+    try testing.expectError(error.DraftTooLong, drafts.put(gpa, &s, "k", long, 0, 2));
+    try testing.expectEqual(drafts.DRAFT_MAX_BYTES, drafts.get(&s, "k").?.text.len);
 }
 
-test "state drafts: the least recently edited goes first" {
+test "state drafts: at the count limit a new draft is refused and nothing goes" {
     var s = new_state();
     defer s.deinit(gpa);
     var buffer: [16]u8 = undefined;
+    try testing.expectEqual(200, drafts.DRAFTS_MAX);
     for (0..drafts.DRAFTS_MAX) |i| {
         _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), "x", 0, @intCast(100 + i));
     }
+    try testing.expectError(error.DraftCountFull, drafts.put(gpa, &s, "new", "z", 0, 501));
     try testing.expectEqual(drafts.DRAFTS_MAX, s.drafts.items.len);
-    // k0 is the newest now: k1 is the oldest.
-    _ = try drafts.put(gpa, &s, "k0", "y", 0, 500);
-    _ = try drafts.put(gpa, &s, "new", "z", 0, 501);
+    try testing.expectEqualStrings("x", drafts.get(&s, "k0").?.text);
+    // A saved draft still changes, and a discard makes room.
+    try testing.expect(try drafts.put(gpa, &s, "k0", "longer", 0, 502));
+    try testing.expect(try drafts.put(gpa, &s, "k1", "", 0, 503));
+    try testing.expect(try drafts.put(gpa, &s, "new", "z", 0, 504));
     try testing.expectEqual(drafts.DRAFTS_MAX, s.drafts.items.len);
-    try testing.expect(drafts.get(&s, "k1") == null);
-    try testing.expect(drafts.get(&s, "k0") != null);
-    try testing.expect(drafts.get(&s, "new") != null);
-}
-
-test "state drafts: on equal ages the smaller key goes" {
-    var s = new_state();
-    defer s.deinit(gpa);
-    var buffer: [16]u8 = undefined;
-    for (0..drafts.DRAFTS_MAX + 1) |i| {
-        _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d:0>2}", .{i}), "x", 0, 7);
-    }
-    try testing.expectEqual(drafts.DRAFTS_MAX, s.drafts.items.len);
-    try testing.expect(drafts.get(&s, "k00") == null);
 }
 
 test "state drafts: the key is the session file, else new and the project" {
@@ -157,7 +139,7 @@ test "state drafts: a mistyped entry drops that entry only" {
     }
 }
 
-test "state drafts: a parse keeps the caps" {
+test "state drafts: a parse keeps every draft, also over a limit" {
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
     try text.writer.writeAll("{\"version\":1,\"drafts\":[");
@@ -171,10 +153,9 @@ test "state drafts: a parse keeps the caps" {
     try text.writer.writeAll("]}");
     var s = try state_file.parse(gpa, text.written(), .{});
     defer s.deinit(gpa);
-    try testing.expectEqual(drafts.DRAFTS_MAX, s.drafts.items.len);
-    // The oldest ten are gone.
+    try testing.expectEqual(drafts.DRAFTS_MAX + 10, s.drafts.items.len);
     var buffer: [16]u8 = undefined;
-    try testing.expect(drafts.get(&s, "k0") == null);
+    try testing.expect(drafts.get(&s, "k0") != null);
     try testing.expect(drafts.get(&s, key_name(&buffer, "k{d}", .{drafts.DRAFTS_MAX + 9})) != null);
     // Clamped to the text.
     try testing.expectEqual(1, drafts.get(&s, "k20").?.caret);
@@ -191,13 +172,13 @@ fn repeat(allocator: std.mem.Allocator, unit: []const u8, count: usize) ![]u8 {
 test "state drafts: the total cap keeps the file under its size limit" {
     const max = drafts.DRAFT_MAX_BYTES;
     const units = [_]struct { []const u8, usize }{
-        .{ "a", max },
+        .{ "a", max - 1 },
         // With "z" below: not blank.
         .{ "\n", max - 1 },
         // \u0001: 6 bytes each.
-        .{ "\x01", max },
-        .{ "\"", max },
-        .{ "😀", max / 4 },
+        .{ "\x01", max - 1 },
+        .{ "\"", max - 1 },
+        .{ "😀", max / 4 - 1 },
         .{ "ç\t", max / 3 },
     };
     for (units, 0..) |unit, n| {
@@ -208,59 +189,57 @@ test "state drafts: the total cap keeps the file under its size limit" {
         var s = new_state();
         defer s.deinit(gpa);
         // Past the total cap for every text (not all DRAFTS_MAX).
-        for (0..drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES + 2) |i| {
+        const refused: ?drafts.PutError = for (0..drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES + 2) |i| {
             var buffer: [128]u8 = undefined;
             const key = key_name(
                 &buffer,
                 "/Users/someone/.pi/agent/sessions/--proj--/2026-10-21T10-00-00_{d:0>2}.jsonl",
                 .{i},
             );
-            _ = try drafts.put(gpa, &s, key, text, @intCast(text.len), @intCast(i + 1));
-        }
+            _ = drafts.put(gpa, &s, key, text, @intCast(text.len), @intCast(i + 1)) catch |err|
+                break err;
+        } else null;
         errdefer std.debug.print("text {d}\n", .{n});
+        try testing.expect(refused.? == error.DraftBytesFull);
         try testing.expect(drafts.total_cost(&s) <= drafts.DRAFTS_TOTAL_MAX);
         const data = try state_file.marshal(gpa, &s);
         defer gpa.free(data);
         try testing.expect(data.len < state_file.MAX_BYTES);
         var got = try state_file.parse(gpa, data, .{});
         defer got.deinit(gpa);
-        try testing.expect(got.drafts.items.len > 0);
-        // The newest stays.
+        try testing.expectEqual(s.drafts.items.len, got.drafts.items.len);
         const newest = s.drafts.items[s.drafts.items.len - 1];
         try testing.expectEqualStrings(newest.text, drafts.get(&got, newest.key).?.text);
     }
 }
 
-test "state drafts: the total cap evicts the oldest, a shrink evicts nothing" {
+test "state drafts: at the total size limit a new draft is refused and nothing goes" {
     var s = new_state();
     defer s.deinit(gpa);
     const big = try repeat(gpa, "a", drafts.DRAFT_MAX_BYTES);
     defer gpa.free(big);
     var buffer: [16]u8 = undefined;
-    for (0..12) |i| {
+    const fit = drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES;
+    for (0..fit) |i| {
         _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), big, 0, @intCast(i + 1));
     }
-    // 8 drafts.
-    try testing.expectEqual(drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES, s.drafts.items.len);
-    // The oldest went.
-    try testing.expect(drafts.get(&s, "k3") == null);
-    try testing.expect(drafts.get(&s, "k4") != null);
-    // Shrinking one does not evict.
+    try testing.expectError(error.DraftBytesFull, drafts.put(gpa, &s, "new", "z", 0, 98));
+    try testing.expectEqual(fit, s.drafts.items.len);
+    try testing.expectEqual(big.len, drafts.get(&s, "k0").?.text.len);
+    // A saved draft can become smaller, and that makes room.
     _ = try drafts.put(gpa, &s, "k4", "small", 0, 99);
-    try testing.expectEqual(drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES, s.drafts.items.len);
+    _ = try drafts.put(gpa, &s, "new", "z", 0, 100);
+    try testing.expectEqual(fit + 1, s.drafts.items.len);
 }
 
-// An old clock (an age below the others) must not evict what was just written.
-test "state drafts: a put keeps the new draft" {
+test "state drafts: 200 usual drafts fit in the size limit" {
     var s = new_state();
     defer s.deinit(gpa);
+    const usual = try repeat(gpa, "a", drafts.DRAFT_USUAL_BYTES);
+    defer gpa.free(usual);
     var buffer: [16]u8 = undefined;
-    for (0..drafts.DRAFTS_MAX) |i| {
-        _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), "x", 0, @intCast(1000 + i));
+    for (0..200) |i| {
+        _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), usual, 0, @intCast(i + 1));
     }
-    _ = try drafts.put(gpa, &s, "fresh", "y", 0, 1);
-    try testing.expect(drafts.get(&s, "fresh") != null);
-    try testing.expectEqual(drafts.DRAFTS_MAX, s.drafts.items.len);
-    // The oldest of the others went.
-    try testing.expect(drafts.get(&s, "k0") == null);
+    try testing.expectEqual(200, s.drafts.items.len);
 }
