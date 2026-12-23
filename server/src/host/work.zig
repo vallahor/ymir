@@ -1124,6 +1124,31 @@ fn fork_write_btw(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!v
     try db.commit();
 }
 
+/// `n` is above each row when the history has no hidden input.
+const HiddenInput = struct { n: i64, is_before_item: bool };
+
+/// The first history row with an input that the transcript before `seq` does not show: its item
+/// comes later, or the input is still in the queue. The agent saves an input before its item, so
+/// the times of the two do not give their order.
+fn first_hidden_input(db: sqlite.Db, seq: i64, before_item: []const u8) sqlite.Error!HiddenInput {
+    var find = try db.prepare(
+        "SELECT min(n), id = ?2 FROM (SELECT n, CASE WHEN instr(data, '\"ymirUserItem\":') > 0 " ++
+            "AND json_valid(data) THEN json_extract(data, '$.ymirUserItem.id') END AS id " ++
+            "FROM agent_message) AS input WHERE id IS NOT NULL AND CASE WHEN EXISTS " ++
+            "(SELECT 1 FROM item WHERE item.id = input.id) THEN EXISTS " ++
+            "(SELECT 1 FROM item WHERE item.id = input.id AND item.seq >= ?1) " ++
+            "ELSE EXISTS (SELECT 1 FROM queue WHERE CASE WHEN json_valid(author) " ++
+            "THEN json_extract(author, '$.item') END = input.id) END",
+    );
+    defer find.finalize();
+    try find.bind_int(1, seq);
+    try find.bind_text(2, before_item);
+    const none: HiddenInput = .{ .n = std.math.maxInt(i64), .is_before_item = false };
+    if (!try find.step()) return none;
+    const n = find.column_int(0);
+    return if (n > 0) .{ .n = n, .is_before_item = find.column_int(1) != 0 } else none;
+}
+
 fn fork_write_before_item(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!void {
     var source = try sqlite.Db.open(job.from, .read_only);
     defer source.close();
@@ -1210,16 +1235,16 @@ fn fork_write_before_item(job: *ForkJob, interrupt: *const sqlite.Interrupt) For
             insert.reset();
         }
     }
-    // Copy agent_message rows before cutoff_at (or all when cutoff_at == 0).
+    // Copy the agent_message rows before the input of the cutoff item, else before cutoff_at.
     if (source_has_messages) {
-        var select = if (cutoff_at > 0)
-            try source.prepare(
-                "SELECT n, at, data, ctx_window FROM agent_message WHERE at < ? ORDER BY n",
-            )
-        else
-            try source.prepare("SELECT n, at, data, ctx_window FROM agent_message ORDER BY n");
+        const hidden = try first_hidden_input(source, seq, job.before_item);
+        const all = hidden.is_before_item or cutoff_at == 0;
+        var select = try source.prepare(
+            "SELECT n, at, data, ctx_window FROM agent_message WHERE n < ? AND at < ? ORDER BY n",
+        );
         defer select.finalize();
-        if (cutoff_at > 0) try select.bind_int(1, cutoff_at);
+        try select.bind_int(1, hidden.n);
+        try select.bind_int(2, if (all) std.math.maxInt(i64) else cutoff_at);
         var insert = try db.prepare(
             "INSERT INTO agent_message (n, at, data, ctx_window) VALUES (?, ?, ?, ?)",
         );
@@ -1321,6 +1346,13 @@ fn fork_write_full(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!
         try update.bind_text(2, job.parent);
         try update.bind_int(3, job.now_ms);
         _ = try update.step();
+    }
+    if (try has_table(db, "agent_message")) {
+        const hidden = try first_hidden_input(db, std.math.maxInt(i64), "");
+        var delete = try db.prepare("DELETE FROM agent_message WHERE n >= ?");
+        defer delete.finalize();
+        try delete.bind_int(1, hidden.n);
+        _ = try delete.step();
     }
     try db.exec("DELETE FROM queue; DELETE FROM inbox; DELETE FROM peer;");
     try db.commit();
@@ -1939,6 +1971,88 @@ test "fork btw: excludes x-ymir/state and runtime settings while main is busy" {
         @as(i64, 2),
         try test_count(db, "SELECT count(*) FROM agent_message"),
     );
+}
+
+// A fork does not take the queue, but it copies the queue.updated events of the running turn. The
+// agent saves an input in its history before the runner writes the user item, with an earlier time.
+test "fork: a fork of a running parent has no queue row and no input that the transcript lacks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const parent_path = try session_module.db_path(gpa, root, "s_parent");
+    defer gpa.free(parent_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(parent_path).?);
+    var refusal: store.Refusal = .{};
+    {
+        var db = try store.open(.session, parent_path, .read_write, &refusal);
+        defer db.close();
+        try store.ensure(db, schema.in_place.agent_message, &refusal);
+        try db.exec(
+            "INSERT INTO meta (k, id, created, title) VALUES (0, 's_parent', 1, 'main');" ++
+                "INSERT INTO event (seq, type, item, at, data) VALUES " ++
+                "(1, 'turn.started', '', 10, '{\"data\":{\"id\":\"t_1\"}}'), " ++
+                "(2, 'item.completed', 'i1', 10, '{}'), " ++
+                "(3, 'queue.updated', '', 20, '{\"data\":[{\"id\":\"q_1\"}]}'), " ++
+                "(4, 'item.completed', 'i2', 30, '{}');" ++
+                "INSERT INTO item (id, seq, kind, data) VALUES " ++
+                "('i1', 2, 'user_message', '{}'), ('i2', 4, 'user_message', '{}');" ++
+                "INSERT INTO queue (pos, author, text, at) VALUES (1, " ++
+                "'{\"item\":\"q_1\",\"author\":" ++
+                "{\"id\":\"u\",\"name\":\"\",\"via\":\"local\"}}', " ++
+                "'queued', 20);" ++
+                "INSERT INTO agent_message (at, data) VALUES " ++
+                "(9, '{\"ymirUserItem\":{\"session\":\"s_old\",\"id\":\"i1\"}}'), (29, '{}'), " ++
+                "(29, '{\"ymirUserItem\":{\"session\":\"s_parent\",\"id\":\"i2\"}}'), " ++
+                "(40, '{}'), " ++
+                "(41, '{\"ymirUserItem\":{\"session\":\"s_parent\",\"id\":\"q_1\"}}'), " ++
+                "(42, '{}');",
+        );
+    }
+    const forks = [_]struct { id: []const u8, before_item: []const u8, last_row: i64 }{
+        .{ .id = "s_full", .before_item = "", .last_row = 4 },
+        .{ .id = "s_cut", .before_item = "i2", .last_row = 2 },
+    };
+    for (forks) |fork_case| {
+        const path = try session_module.db_path(gpa, root, fork_case.id);
+        defer gpa.free(path);
+        var job: ForkJob = .{
+            .gpa = gpa,
+            .io = io,
+            .parent = "s_parent",
+            .session = fork_case.id,
+            .before_item = fork_case.before_item,
+            .dir = std.fs.path.dirname(path).?,
+            .from = parent_path,
+            .to = path,
+            .now_ms = 50,
+        };
+        fork_run(&job);
+        try testing.expect(job.outcome.? == .written);
+        {
+            var db = try store.open(.session, path, .read_only, &refusal);
+            defer db.close();
+            try testing.expectEqual(1, try test_count(
+                db,
+                "SELECT count(*) FROM event WHERE type = 'queue.updated'",
+            ));
+            const last_row = "SELECT max(n) FROM agent_message";
+            try testing.expectEqual(fork_case.last_row, try test_count(db, last_row));
+        }
+        for ([_]bool{ false, true }) |runner_ready| {
+            var read = try session_module.read_subscribe(gpa, .{
+                .db_path = path,
+                .session = fork_case.id,
+                .project_id = "",
+                .runner_ready = runner_ready,
+            });
+            defer read.deinit(gpa);
+            try testing.expectEqual(session_module.Failure.none, read.failure);
+            try testing.expect(std.mem.find(u8, read.snapshot, "\"queue\"") == null);
+        }
+    }
 }
 
 test "fork before_item: selective copy truncates history and recomputes usage" {

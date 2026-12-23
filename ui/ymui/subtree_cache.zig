@@ -773,6 +773,8 @@ pub const Store = struct {
         h.update(std.mem.sliceAsBytes(ctx.tabs.path[0..ctx.tabs.depth]));
         h.update(std.mem.sliceAsBytes(ctx.tabs.traps[0..ctx.tabs.depth]));
         h.update(std.mem.sliceAsBytes(ctx.scope.items));
+        const seed = ctx.id_seed();
+        h.update(std.mem.asBytes(&seed));
         return h.final();
     }
 

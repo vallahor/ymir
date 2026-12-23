@@ -158,9 +158,11 @@ pub fn submit(
         .run = run_job,
         .context = job,
         .token = host.token(.vcs_op, slot, next_gen, 0),
-        // A slow git must not hold the threads of the other requests.
+        // A slow git must not hold the threads of the other requests, and a read does not wait
+        // for a checkout or the delete of a tree.
         .class = switch (kind) {
-            .vcs_status, .vcs_diff, .git_panel, .git_action => .background,
+            .vcs_status, .vcs_diff, .git_panel => .git_read,
+            .git_action => .background,
             .fs_exists, .grammars_status, .session_list, .session_find => .request,
         },
     }) catch {

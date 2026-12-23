@@ -444,6 +444,8 @@ pub const ScrollListOptions = struct {
         last_px: f32 = 0,
         /// The reveal goes to the end of the list, not only to its row.
         reveal_end: bool = false,
+        /// The pixels of row `reveal_first` above the view, when the reveal puts it at the top.
+        reveal_px: f32 = 0,
     } = null,
     /// The row heights of a measured list: the wheel then moves it by pixels, not by rows.
     heights: ?RowHeights = null,
@@ -615,7 +617,12 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
                 scroll.offset = bounds.last_first;
                 scroll.top_px = tail_px;
             } else if (scroll.offset != before or options.force_reveal or row == scroll.offset) {
-                scroll.top_px = 0;
+                scroll.top_px = if (scroll.offset != bounds.reveal_first)
+                    0
+                else if (scroll.offset == bounds.last_first)
+                    @min(bounds.reveal_px, tail_px)
+                else
+                    bounds.reveal_px;
             }
         }
     } else scroll.offset = clamp_offset(moved, count, options.rows, reveal);

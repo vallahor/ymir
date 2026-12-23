@@ -430,7 +430,7 @@ pub fn restore_usage(
     return usage;
 }
 
-fn has_table(db: sqlite.Db) sqlite.Error!bool {
+pub fn has_table(db: sqlite.Db) sqlite.Error!bool {
     return has_named_table(db, "agent_message");
 }
 

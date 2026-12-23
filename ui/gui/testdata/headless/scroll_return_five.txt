@@ -1,0 +1,37 @@
+# Two chats at two places: five switches in sequence keep both.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+wheel "ONE699" 60
+wait 300
+place-watch "ONE"
+click "Return two"
+wait-session sr_two 10000
+wait "TWO089" 10000
+wait 300
+wheel "TWO089" 25
+wait 300
+place-watch "TWO"
+click "Return one"
+wait-session sr_one 10000
+wait 400
+click "Return two"
+wait-session sr_two 10000
+wait 400
+click "Return one"
+wait-session sr_one 10000
+wait 400
+click "Return two"
+wait-session sr_two 10000
+wait 400
+click "Return one"
+wait-session sr_one 10000
+wait 400
+click "Return two"
+wait-session sr_two 10000
+wait 400
+place-end "TWO"
+click "Return one"
+wait-session sr_one 10000
+wait 400
+place-end "ONE"

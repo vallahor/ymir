@@ -8,6 +8,7 @@ const App = @import("../../app.zig").App;
 const Client = @import("ymir_client").Client;
 const FakeHost = @import("../../services/link_test.zig").FakeHost;
 const read_ready = @import("../../services/link_test.zig").read_ready;
+const take_request = @import("../../services/link_test.zig").take_request;
 const link = @import("../../services/link.zig");
 const project: link.Project = .{ .id = "project" };
 const reply = "{\"id\":1,\"result\":{\"diff\":\"\",\"files\":[" ++
@@ -176,4 +177,91 @@ test "diff pending: agent file edit and turn end re-ask vcs/diff while showing G
     );
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = turn_done }));
     try testing.expect(app.diff_pending);
+}
+
+const FAILED_READS_MAX = 3;
+
+/// Performs the due read, lets it pass its deadline and draws the frame after it.
+fn fail_read(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    ctx: *titan.Context,
+    frames: *titan.testing.Testing,
+) !void {
+    try link.perform(app, client, arena, project);
+    for (0..200) |_| {
+        if (app.diff.request == null) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+        _ = try link.read_connected(app, client, arena, project);
+    }
+    try testing.expect(app.diff.request == null);
+    _ = try frames.settle(ctx, app);
+}
+
+test "diff pending: a failed refresh keeps the last diff, and Retry in the page reads again" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "failed-diff", .timeout_ms = 40 });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(io);
+    defer peer.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.composer.notice_policy = .debug;
+    try app.set_current("root");
+    app.panel_show();
+    try app.diff.load(&.{.{ .path = "prior.txt" }}, "main", "main");
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var frames: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer frames.deinit();
+    app.intent = .none;
+    app.diff_pending = true;
+    try fail_read(&app, &client, arena.allocator(), ctx, &frames);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqualStrings("prior.txt", app.diff.path(0));
+    try testing.expect(std.mem.find(u8, frames.recorded(), "prior.txt") != null);
+    try testing.expect(std.mem.find(u8, frames.recorded(), "Old diff.") != null);
+    try testing.expectEqualStrings("request timed out", app.diff.error_text());
+    // An event asks again after each failure: the reads stop at the limit.
+    for (1..FAILED_READS_MAX + 3) |_| {
+        app.intent = .none;
+        app.diff_pending = true;
+        try fail_read(&app, &client, arena.allocator(), ctx, &frames);
+    }
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    for (1..FAILED_READS_MAX + 1) |id| {
+        const line = try take_request(&reader);
+        const request = try std.json.parseFromSliceLeaky(
+            struct { id: usize, method: []const u8 },
+            arena.allocator(),
+            line,
+            .{ .ignore_unknown_fields = true },
+        );
+        try testing.expectEqual(id, request.id);
+        try testing.expectEqualStrings("vcs/diff", request.method);
+    }
+    client.config.timeout_ms = 5000;
+    app.intent = .none;
+    try frames.click_tag(ctx, "diff_retry");
+    _ = try titan.renderer.run_frame(ctx, &frames, &app);
+    try link.perform(&app, &client, arena.allocator(), project);
+    const line = try take_request(&reader);
+    try testing.expect(std.mem.find(u8, line, "\"id\":4,") != null);
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll("{\"id\":4" ++ reply["{\"id\":1".len..]);
+    try testing.expect(try read_ready(&app, &client, arena.allocator(), project));
+    _ = try frames.settle(ctx, &app);
+    try testing.expectEqualStrings("late.txt", app.diff.path(0));
+    try testing.expect(ctx.find_tag("diff_retry") == null);
 }

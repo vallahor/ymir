@@ -423,7 +423,7 @@ test "session: a cancelled read stops a full snapshot before its statements" {
     try testing.expectEqual(session.Failure.none, full.failure);
 }
 
-test "session: snapshot shape, cut, turn and queue only when running, read while a writer holds the file" {
+test "session: snapshot shape, cut, turn only when running, read while a writer holds the file" {
     var dir = try TestDir.init();
     defer dir.deinit();
     const path = try dir.db("s_1");
@@ -459,7 +459,9 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
         event.item = id;
         _ = try writer.append(T0, event, item);
     }
-    _ = try writer.append(T0, raw_event(.@"queue.updated", "t_1", "[{\"id\":\"q_1\"}]"), null);
+    // The queue comes from its table, not from the last queue.updated.
+    _ = try writer.append(T0, raw_event(.@"queue.updated", "t_1", "[{\"id\":\"q_0\"}]"), null);
+    try insert_queued(writer.db, "q_1");
 
     var running = try session.read_subscribe(
         testing.allocator,
@@ -472,8 +474,13 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     try testing.expect(std.mem.startsWith(u8, snapshot,
         \\{"snapshot_seq":203,"session":{"id":"s_1","project":"p_1","title":"","created_at":"2026-01-02T03:05:00.000Z","status":"running","settings_rev":0,"last_seq":203},"turn":{"id":"t_1"},"items":[{"id":"it_2",
     ));
-    try testing.expect(std.mem.endsWith(u8, snapshot,
-        \\{"id":"it_201","kind":"agent_message","status":"completed","at":"A","data":{}}],"queue":[{"id":"q_1"}],"history_cursor":"3"}
+    try testing.expect(std.mem.endsWith(
+        u8,
+        snapshot,
+        "{\"id\":\"it_201\",\"kind\":\"agent_message\",\"status\":\"completed\",\"at\":\"A\"," ++
+            "\"data\":{}}],\"queue\":[{\"id\":\"q_1\",\"author\":{\"id\":\"u\",\"name\":\"U\"," ++
+            "\"via\":\"local\"},\"text\":\"wait\",\"mode\":\"steer\"," ++
+            "\"at\":\"2026-01-02T03:05:00.000Z\",\"image_count\":1}],\"history_cursor\":\"3\"}",
     ));
     try testing.expectEqual(
         @as(usize, 200),
@@ -489,7 +496,8 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     });
     defer idle.deinit(testing.allocator);
     try testing.expect(std.mem.find(u8, idle.snapshot, "\"status\":\"idle\"") != null);
-    try testing.expect(std.mem.find(u8, idle.snapshot, "\"queue\"") == null);
+    // Prompts can wait with no turn: while a user command runs, or after the runner ended.
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"queue\":[{\"id\":\"q_1\",") != null);
     try testing.expect(std.mem.find(u8, idle.snapshot, "\"turn\"") == null);
     try testing.expect(std.mem.find(u8, idle.snapshot, "history_cursor") == null);
     try testing.expectEqual(
@@ -512,6 +520,58 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     try testing.expectEqual(session.Failure.none, at.failure);
     try testing.expectEqual(@as(usize, 0), at.events.len);
     try testing.expect(!at.more);
+}
+
+fn insert_queued(db: session.Db, id: []const u8) !void {
+    var statement = try db.prepare("INSERT INTO queue (pos, mode, author, text, images, at) " ++
+        "VALUES (1, 'steer', json_object('item', ?, 'author', json_object('id', 'u', " ++
+        "'name', 'U', 'via', 'local')), 'wait', '[{}]', ?)");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_int(2, T0);
+    _ = try statement.step();
+}
+
+test "session: the snapshot queue leaves out the prompt of the running turn and a shown prompt" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    for ([_][]const u8{ "q_1", "q_2", "q_3" }) |id| try insert_queued(writer.db, id);
+    // Rows that no runner wrote do not fail the snapshot.
+    try writer.db.exec("INSERT INTO queue (pos, mode, author, text, images, at) VALUES " ++
+        "(0, 'steer', '', 'bad', '[]', 1), (0, 'steer', '{\"item\":\"q_4\"}', 'bad', '[]', 1), " ++
+        "(0, 'steer', '{', 'bad', '[]', 1)");
+    // The runner deletes a row only after its user item is saved.
+    const started = "{\"id\":\"t_1\",\"input_item\":\"q_1\"}";
+    _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", started), null);
+    var event = raw_event(.@"item.completed", "t_1", "{}");
+    event.item = "q_2";
+    _ = try writer.append(T0, event, protocol.Item{
+        .id = "q_2",
+        .kind = .user_message,
+        .status = .completed,
+        .at = "A",
+        .data = .{ .json = "{}" },
+    });
+    // With no runner the turn ended: a new runner restores the prompt that has no item.
+    for ([_]bool{ true, false }) |runner_ready| {
+        var read = try session.read_subscribe(testing.allocator, .{
+            .db_path = path,
+            .session = "s_1",
+            .project_id = "p_1",
+            .runner_ready = runner_ready,
+        });
+        defer read.deinit(testing.allocator);
+        try testing.expectEqual(session.Failure.none, read.failure);
+        const queue = read.snapshot[std.mem.find(u8, read.snapshot, "\"queue\":").?..];
+        try testing.expectEqual(!runner_ready, std.mem.find(u8, queue, "\"q_1\"") != null);
+        try testing.expect(std.mem.find(u8, queue, "\"q_2\"") == null);
+        try testing.expect(std.mem.find(u8, queue, "\"q_3\"") != null);
+        try testing.expect(std.mem.find(u8, queue, "\"bad\"") == null);
+    }
 }
 
 test "session: the snapshot has a turn only when its turn.started is at most the snapshot seq; a later one comes as an event" {
