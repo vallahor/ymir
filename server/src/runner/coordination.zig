@@ -13718,6 +13718,7 @@ fn native_workflow(
 
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 const workflow_journal = @import("../workflow/journal.zig");
+const workflow_context = @import("../subagent/workflow_context.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const project_workflows = @import("../workflow/project_workflows.zig");
 const workflow_contract = @import("../workflow/contract.zig");
@@ -14211,6 +14212,18 @@ fn workflow_call_inner(
                     .failed = true,
                 };
             } else .latest;
+            const context_json: []const u8 = if (obj.get("context")) |cv| blk: {
+                const unreadable: catalog_module.Result = .{
+                    .text = try arena.print("{s}: context is not readable", .{fn_name}),
+                    .failed = true,
+                };
+                if (cv != .string) return unreadable;
+                _ = workflow_context.decode(arena, cv.string) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidContext => return unreadable,
+                };
+                break :blk cv.string;
+            } else "";
             const code_opt = obj.get("code");
             const path_opt = obj.get("path");
             const name_opt = obj.get("name");
@@ -14603,6 +14616,7 @@ fn workflow_call_inner(
                 .workflow_path = wf_path,
                 .workflow_name = wf_alias,
                 .workflow_args = wf_args_json,
+                .workflow_context = context_json,
                 .exec_mode = exec_mode,
             };
             const enqueued_commit: []const u8 = if (workspace.len > 0)

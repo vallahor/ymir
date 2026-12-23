@@ -1151,6 +1151,9 @@ pub const Run = struct {
     workflow_name: []const u8 = "",
     /// Durable workflow arguments as JSON (empty: none).
     workflow_args: []const u8 = "",
+    /// The `context` items of workflow.start as JSON (workflow_context.zig; empty: none). Each
+    /// agent of the workflow reads them from this row at its start.
+    workflow_context: []const u8 = "",
     /// Nesting depth of a workflow run (0 = top-level).
     workflow_depth: u32 = 0,
     /// Execution mode for a workflow run (`role == .workflow`).

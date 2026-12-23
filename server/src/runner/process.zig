@@ -88,6 +88,8 @@ const prices = @import("../spend/prices.zig");
 const usage_ledger = @import("../spend/usage_ledger.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const start_scout = @import("../subagent/start_scout.zig");
+const workflow_context = @import("../subagent/workflow_context.zig");
+const handoff_bytes_max = @import("../subagent/handoff.zig").active_handoff_bytes_max;
 const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
 const codemode_run = @import("../codemode/codemode.zig");
@@ -625,6 +627,19 @@ fn step_anchor(
     const accept = try arena.alloc([]const u8, step.criteria.len);
     for (accept, step.criteria) |*text, criterion| text.* = criterion.text;
     return .{ .plan = run_row.plan, .step = run_row.step, .title = step.title, .accept = accept };
+}
+
+/// The `context` of the workflow above this agent. A failure is a line: the agent still starts.
+fn workflow_context_notice(
+    arena: std.mem.Allocator,
+    db: @import("../store/sqlite.zig").Db,
+    run_row: SubagentRun,
+    tool: *AgentTool,
+) std.mem.Allocator.Error![]const u8 {
+    const data = workflow_context.of_run(arena, db, run_row) catch |err|
+        return arena.print("workflow context: not available ({t})", .{err});
+    const stop: std.atomic.Value(bool) = .init(false);
+    return workflow_context.packet(arena, tool, data, handoff_bytes_max(), &stop);
 }
 
 fn join_subagent_notice(arena: std.mem.Allocator, sections: []const []const u8) ![]const u8 {
@@ -2101,7 +2116,16 @@ pub fn run(
                 },
                 head,
             );
-            if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
+            const workflow_notice = if (coordinated) try workflow_context_notice(
+                arena,
+                coordination.db,
+                run_row,
+                &session_catalog.codemode,
+            ) else "";
+            const start_text = try join_subagent_notice(arena, &.{ notice, workflow_notice });
+            if (start_text.len > 0) {
+                try runner.agent.send_notice(.{ .text = start_text, .literal = true });
+            }
         }
         const drift = if (note_sources.focus) |*focus| &focus.drift else null;
         const waits = if (coordinated) &coordination else null;

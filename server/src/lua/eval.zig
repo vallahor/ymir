@@ -2073,6 +2073,12 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]cons
                     regs_of(ev)[a] = callee;
                 }
             },
+            .item_enter => {
+                try tick(ev, lines[src]);
+                const v = try try_region(ev, f, a, pc, b, chunk);
+                regs_of(ev)[a] = v;
+                pc = b + 1; // past the `try_leave`
+            },
             .try_leave => if (pc - 1 == stop) return null,
             .pipe => try run_pipe(ev, &f, a, b, c, lines, datas),
         }
