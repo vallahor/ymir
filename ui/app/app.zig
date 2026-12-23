@@ -49,6 +49,7 @@ const profiler_view = @import("pages/profiler/profiler_view.zig");
 const toasts_file = @import("layouts/shell/toasts.zig");
 const dialogs_file = @import("layouts/overlays/dialogs.zig");
 const EndSession = @import("layouts/overlays/EndSession.zig");
+const HeldMail = @import("layouts/overlays/HeldMail.zig");
 const QuitDialog = @import("layouts/overlays/QuitDialog.zig");
 const LayoutDialog = @import("layouts/shell/LayoutDialog.zig");
 const ProviderUsage = @import("ymir_client").ProviderUsage;
@@ -151,6 +152,8 @@ pub const Intent = union(enum) {
     compress,
     /// Send `/ymir-continue` silently to start a turn with held mail.
     held_continue,
+    /// Open the messages that wait for the user in the open session: `inbox/list`.
+    held_open,
     /// Send `/continue_at <op>` silently without modifying the composer draft.
     continue_command: Continuation.Operation,
     /// Resend the user prompt at this row index for a failed turn without modifying the draft.
@@ -255,6 +258,8 @@ pub const SessionEntry = struct {
     lock_holder_pid: ?u32 = null,
     /// Written since the user last opened it.
     unread: bool = false,
+    /// The mail that waits for the user in it, from the host's list and `inbox.updated`.
+    held_mail: u32 = 0,
     failed: bool = false,
     fail_bytes: [160]u8 = undefined,
     fail_len: u8 = 0,
@@ -804,6 +809,7 @@ pub const App = struct {
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
+    held_mail: HeldMail = .{},
     /// Pending session ID requested by "Export as Markdown" in the sidebar context menu.
     session_export_pending: ?session_views.Id = null,
     /// Optional `before_item` id carried by `Intent.fork_session` for per-message Fork here.
@@ -923,6 +929,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
+        app.held_mail.deinit();
         if (app.snapshot_job) |*job| job.deinit();
         app.warm_sessions.deinit();
         for (app.views.items) |*view| view.deinit(app.gpa);
@@ -2028,6 +2035,13 @@ pub const App = struct {
         return null;
     }
 
+    /// The mail that waits in session `id`; false when the list does not have it.
+    pub fn set_held_mail(app: *App, id: []const u8, count: i64) bool {
+        const index = app.find_session(id) orelse return false;
+        app.sessions.items[index].held_mail = std.math.lossyCast(u32, count);
+        return true;
+    }
+
     /// Replaces the list with one page of `project/sessions`; the cursor stays on the open
     /// session when the page has it.
     pub fn set_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
@@ -2170,6 +2184,7 @@ pub const App = struct {
             const active_s = sidebar.epoch_seconds(summary.last_active) orelse 0;
             if (mode == .append) if (app.find_session(summary.id)) |index| {
                 const entry = &app.sessions.items[index];
+                entry.held_mail = summary.held_mail;
                 if (active_s < entry.active_s) continue;
                 entry.active_s = active_s;
                 entry.status = summary.status;
@@ -2185,6 +2200,7 @@ pub const App = struct {
                 .status = summary.status,
                 .active_s = active_s,
                 .project = project,
+                .held_mail = summary.held_mail,
             });
         }
         // The kept rows are older than the page, or of another group.
@@ -4484,7 +4500,8 @@ pub const App = struct {
             }
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
-            app.end_session.open or app.layout_dialog.open or app.profiler.open;
+            app.end_session.open or app.held_mail.open or app.layout_dialog.open or
+            app.profiler.open;
         var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]titan.metrics.Rect = undefined;
         const splitter_skips = if (!app.panel_maxed)
             frame_layout.splitter_rects(
@@ -4822,6 +4839,7 @@ pub const App = struct {
             app.end_taken = taken;
             app.ask(.end_session);
         }
+        try app.draw_held_mail(ctx);
         try app.layout_dialog.draw(ctx, &app.ui_state.docks);
         if (app.layout_dialog.take_saved()) |name| {
             app.dock_save_named(name);
@@ -4960,7 +4978,7 @@ pub const App = struct {
             .subscription => app.open_subscription_settings(ctx),
             .profiler => app.open_profiler(ctx),
             .none => {},
-            .opened, .compact, .compress, .held_continue => unreachable,
+            .opened, .compact, .compress, .held_continue, .held_open => unreachable,
         }
     }
 
@@ -7262,6 +7280,9 @@ pub const App = struct {
         app.status.compact_blocked = app.command_running() or
             app.timeline.running_compactions > 0 or app.switching;
         app.status.held_suppressed = app.agent_exited or app.switching;
+        if (app.current()) |id| if (app.find_session(id)) |index| {
+            app.status.held_count = app.sessions.items[index].held_mail;
+        };
         const action = try app.status.draw_format(
             ctx,
             app.turn_running(),
@@ -7288,14 +7309,36 @@ pub const App = struct {
                 );
                 app.ask(.compress);
             },
-            .held_continue => {
-                app.status.held_count = 0;
-                app.ask(.held_continue);
+            .held_continue => app.continue_held(ctx),
+            .held_open => if (app.current()) |id| {
+                if (app.held_mail.start(id)) app.ask(.held_open);
                 ctx.refresh(@src());
             },
         }
         if (availability) |more| {
             try app.draw_more(ctx, action, more, if (button) |b| b.loaded else 0);
+        }
+    }
+
+    /// Gives the held mail to the open session; the notice hides until the host's next count.
+    fn continue_held(app: *App, ctx: *Context) void {
+        app.held_mail.sent = @intCast(app.status.held_count);
+        app.status.held_count = 0;
+        if (app.current()) |id| _ = app.set_held_mail(id, 0);
+        app.ask(.held_continue);
+        ctx.refresh(@src());
+    }
+
+    /// The dialog belongs to the open session: a switch closes it.
+    fn draw_held_mail(app: *App, ctx: *Context) Error!void {
+        const id = app.current() orelse "";
+        if (app.held_mail.open and !std.mem.eql(u8, id, app.held_mail.session())) {
+            app.held_mail.close();
+        }
+        const name = if (app.find_session(id)) |index| app.session_title(index) else id;
+        switch (try app.held_mail.draw(ctx, name)) {
+            .none => {},
+            .resume_session => app.continue_held(ctx),
         }
     }
 
@@ -7377,8 +7420,8 @@ pub const App = struct {
     fn dialog_open(app: *const App) bool {
         return app.settings_window.shown or app.usage_page.shown or app.profiler.open or
             app.layout_dialog.open or app.quit_dialog.open or app.cleanup.open or
-            app.end_session.open or app.quick_switcher.shown or app.files.finder_shown or
-            app.status.more.card != .none;
+            app.end_session.open or app.held_mail.open or app.quick_switcher.shown or
+            app.files.finder_shown or app.status.more.card != .none;
     }
 
     /// Whether the open session draws its timeline where the user can read it.

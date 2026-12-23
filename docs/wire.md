@@ -174,7 +174,7 @@ later `initialize` replies.
 | `subagents/discard` | admin | host | `session` | `{}` |
 | `subagents/set_model` | admin | host | `session`, `model`, `thinking` | `{}` |
 | `plan/read` | view | host | `project`, `plan` | `{plans}` |
-| `inbox/list` | view | unsupported | `session` | `{items}` |
+| `inbox/list` | view | host | `session` | `{count, items}`: the mail that waits for the user, oldest first (at most 50 messages, 512 KiB of text); nothing is marked read |
 | `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
 | `mail/send` | mail | unsupported | `session`, `to`, `text`, `refs` | `{id}` |
 | `mail/call` | mail | unsupported | `session`, `to`, `text`, `timeout_ms` | `{reply, timeout}` |

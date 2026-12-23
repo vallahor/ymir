@@ -1835,7 +1835,9 @@ pub const SessionSummary = struct {
     lock: ?SessionLockState = null,
     size_bytes: ?u64 = null,
     events: ?i64 = null,
-    pub const omit_empty = .{ "held", "held_outside" };
+    /// Mail that waits for the user in this session (`inbox/list` reads it).
+    held_mail: u32 = 0,
+    pub const omit_empty = .{ "held", "held_outside", "held_mail" };
 };
 
 pub const ProjectSessionsResult = struct {
@@ -2042,6 +2044,8 @@ pub const PlanReadResult = struct {
 };
 
 pub const InboxResult = struct {
+    /// All the messages that wait; `items` can hold fewer.
+    count: i64 = 0,
     items: []const MailEntry = &.{},
     pub const omit_empty = .{"items"};
 };

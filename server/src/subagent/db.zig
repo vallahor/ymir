@@ -1510,15 +1510,15 @@ pub fn mail_unread(db: Db, recipient: []const u8) Error!u32 {
     return @intCast(statement.column_int(0));
 }
 
-/// The oldest unread rows of `recipient`, at most `limit`, with their sender, text and call
-/// mark only: the app's list of held mail. Nothing is marked read.
+/// The oldest unread rows of `recipient`, at most `limit`, with their id, time, sender, text and
+/// call mark only: the app's list of held mail. Nothing is marked read.
 pub fn mail_unread_heads(
     db: Db,
     arena: std.mem.Allocator,
     recipient: []const u8,
     limit: u32,
 ) Error![]Mail {
-    var statement = try db.prepare("SELECT sender, text, call FROM mail " ++
+    var statement = try db.prepare("SELECT sender, text, call, id, at FROM mail " ++
         "WHERE recipient = ?1 AND read = 0 ORDER BY id LIMIT ?2");
     defer statement.finalize();
     try statement.bind_text(1, recipient);
@@ -1531,6 +1531,8 @@ pub fn mail_unread_heads(
             .sender = try arena.dupe(u8, statement.column_text(0)),
             .text = try arena.dupe(u8, statement.column_text(1)),
             .call = statement.column_int(2) != 0,
+            .id = statement.column_int(3),
+            .at = statement.column_int(4),
         });
     }
     return rows.items;

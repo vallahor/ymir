@@ -3931,6 +3931,7 @@ fn draw_session(
         hasher.update(std.mem.asBytes(&pinned));
         hasher.update(std.mem.asBytes(&collapsed));
         hasher.update(std.mem.asBytes(&count));
+        hasher.update(std.mem.asBytes(&app.sessions.items[index].held_mail));
         hasher.update(std.mem.asBytes(&session.jump_n));
         hasher.update(std.mem.asBytes(&session.show_project));
         hasher.update(std.mem.asBytes(&session.tree_children));
@@ -4143,6 +4144,15 @@ fn draw_session_body(
     else
         "";
     if (count > 0) room -= ctx.text_size(.small, fold_text).width + gap;
+    const held_mail = app.sessions.items[index].held_mail;
+    var held_buf: [TAG_BYTES_MAX]u8 = undefined;
+    const held_text = if (held_mail == 1)
+        "1 message waits"
+    else if (held_mail > 1)
+        std.mem.print(&held_buf, "{d} messages wait", .{held_mail}) catch unreachable
+    else
+        "";
+    if (held_mail > 0) room -= sizes.icon_tile + gap;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
     if (session.show_project) {
@@ -4224,6 +4234,15 @@ fn draw_session_body(
             "session_assoc";
         try inner.lower(ctx, assoc_chip_box(ctx, assoc_chip_hit, assoc_tag, assoc_chip));
     }
+    if (held_mail > 0) {
+        var held_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const held_tag = std.mem.print(&held_tag_buf, "session_mail_{d}", .{index}) catch
+            unreachable;
+        const tile: titan.element.Sizing = .{ .fixed = sizes.icon_tile };
+        try inner.lower(ctx, div().at(@src()).tag(held_tag).semantic(.status)
+            .accessible_label(held_text).w(tile).justify_center().items_center()
+            .child(kit.Icon.new(.message_square).text_color(.focus)));
+    }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
         const fold_name = std.mem.print(&fold_tag, "subagent_fold_{d}", .{index}) catch unreachable;
@@ -4278,7 +4297,7 @@ fn draw_session_body(
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
         const why = if (status == .idle)
-            ""
+            held_text
         else if (reason.len > 0)
             reason
         else if (status == .unread)

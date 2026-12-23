@@ -42,6 +42,8 @@ pub const AsyncKind = enum(u8) {
     subagents_list,
     queue_list,
     plan_read,
+    /// `inbox/list` for the dialog of held mail.
+    inbox_list,
     commands_list,
     host_summary,
     project_sessions,

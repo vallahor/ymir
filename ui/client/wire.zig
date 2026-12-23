@@ -156,6 +156,7 @@ pub const Method = enum {
     @"subagents/discard",
     @"subagents/set_model",
     @"plan/read",
+    @"inbox/list",
     @"x-ymir/continuation",
     @"x-ymir/payload",
     @"x-ymir/session/trash",
@@ -393,6 +394,8 @@ pub const SessionSummary = struct {
     lock: ?SessionLockState = null,
     size_bytes: ?u64 = null,
     events: ?i64 = null,
+    /// Mail that waits for the user in this session.
+    held_mail: u32 = 0,
 };
 
 pub const ProjectSessionsResult = struct {
@@ -1950,6 +1953,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/models" => ProviderModelsParams,
         .@"x-ymir/providers/pool" => PoolParams,
         .@"plan/read" => PlanReadParams,
+        .@"inbox/list" => SessionParams,
         .@"x-ymir/backlog/list" => XBacklogListParams,
         .@"x-ymir/session/trash" => XSessionTrashParams,
         .@"x-ymir/session/untrash" => XSessionUntrashParams,
@@ -1992,6 +1996,7 @@ pub fn Result(comptime method: Method) type {
         => Empty,
         .@"subagents/list" => SubagentsListResult,
         .@"plan/read" => PlanReadResult,
+        .@"inbox/list" => InboxResult,
         .@"x-ymir/backlog/list" => XBacklogListResult,
         .@"session/stats" => SessionStats,
         .@"session/read" => SessionReadResult,
@@ -2142,6 +2147,12 @@ pub const MailEntry = struct {
     from: []const u8 = "",
     text: []const u8 = "",
     at: []const u8 = "",
+};
+
+/// `inbox/list`: the mail that waits for the user, oldest first; `items` can hold fewer.
+pub const InboxResult = struct {
+    count: i64 = 0,
+    items: []const MailEntry = &.{},
 };
 
 pub const InboxUpdatedData = struct {
