@@ -30,10 +30,11 @@ text 3,5 6x1 role=ui color=tool "Listed"
 text 10,5 6x1 role=mono color=text "ls -la"
 text 1,6 1x1 role=ui color=muted "ϟ" icon=zap
 text 3,6 6x1 role=ui color=tool "Script"
-scissor_start 10,6 60x1
+scissor_start 10,6 58x1
 text 10,6 11x1 role=mono color=text "local a = 1"
 scissor_end 0,0 0x0
-text 71,6 8x1 role=small color=faint_text "+1 lines"
+text 69,6 8x1 role=small color=faint_text "+1 lines"
+text 78,6 1x1 role=ui color=muted "›" icon=chevron_right
 scissor_end 0,0 0x0
 scissor_start 1,19 78x4
 rectangle 1,19 78x4 color=background radius=pill tag=prompt_card
