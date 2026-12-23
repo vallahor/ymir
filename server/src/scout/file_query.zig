@@ -9,6 +9,7 @@ const Io = std.Io;
 const JsonValue = std.json.Value;
 const confine = @import("../search/confine.zig");
 const Ignore = @import("../search/ignore.zig");
+const tree_module = @import("tree.zig");
 const model_text = @import("../harness/model_text.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const db_read = @import("../runner/db_read.zig");
@@ -792,7 +793,7 @@ fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]cons
 }
 
 /// The rules of the root and of each folder between it and the named folder `scope`, without
-/// `scope` itself.
+/// `scope` itself. An absolute `scope` outside the root takes none of them.
 fn above_ignores(
     io: Io,
     arena: Allocator,
@@ -800,12 +801,17 @@ fn above_ignores(
     root_dir: Io.Dir,
     scope: []const u8,
 ) Allocator.Error!Ignore.Folder {
+    const root = try real_path(io, arena, root_dir) orelse "";
+    const absolute = std.fs.path.isAbsolute(scope);
+    const outside = absolute and (root.len == 0 or tree_module.relative(root, scope) == null);
     var here: Ignore.Folder = .{};
-    if (try real_path(io, arena, root_dir)) |root| {
-        here.git = try Ignore.in_repository(arena, io, root);
-    }
-    here = try enter_ignores(io, arena, ignore, root_dir, "", here);
-    var from: usize = 0;
+    const top = if (outside) scope else root;
+    if (top.len > 0) here.git = try Ignore.in_repository(arena, io, top);
+    if (outside) return here;
+    // The rules match the paths of the walk, which start as `scope` does.
+    const base = if (absolute) std.mem.trimEnd(u8, root, "/") else "";
+    here = try enter_ignores(io, arena, ignore, root_dir, base, here);
+    var from: usize = if (base.len == 0) 0 else base.len + 1;
     while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| : (from = slash + 1) {
         const folder = scope[0..slash];
         here.levels = ignore.levels_for(here.levels, folder, .folder);
@@ -813,7 +819,7 @@ fn above_ignores(
         defer dir.close(io);
         here = try enter_ignores(io, arena, ignore, dir, folder, here);
     }
-    if (scope.len > 0) here.levels = ignore.levels_for(here.levels, scope, .folder);
+    if (scope.len > base.len) here.levels = ignore.levels_for(here.levels, scope, .folder);
     return here;
 }
 

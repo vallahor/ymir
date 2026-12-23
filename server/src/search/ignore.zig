@@ -379,6 +379,8 @@ pub const Named = enum { folder, file };
 
 /// The rules of the parents of the named folder `folder`, or none when they ignore it.
 pub fn levels_for(ignore: *const Ignore, levels: Levels, folder: []const u8, named: Named) Levels {
+    // The empty part of `a//b` names no folder: the rules have no path to match.
+    if (folder.len == 0 or folder[folder.len - 1] == '/') return levels;
     if (named == .folder and ignore.decision(levels, folder, true) == true) return LEVELS_NONE;
     return levels;
 }

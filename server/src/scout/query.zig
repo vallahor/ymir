@@ -795,13 +795,16 @@ const Rules = struct {
         named: Ignore.Named,
     ) Allocator.Error!Scope {
         var levels: Scope = .{};
-        // A checkout below the folder of its repository is inside that repository too.
+        const outside = std.fs.path.isAbsolute(root);
+        const top = if (outside) root else scan.tree.checkout;
+        // A top folder below the folder of its repository is inside that repository too.
         if (scan.tree.disk_copy()) |disk| {
-            if (std.fs.path.dirname(scan.tree.checkout)) |parent| {
+            if (std.fs.path.dirname(top)) |parent| {
                 levels.git = try Ignore.in_repository(scan.arena, disk.io, parent);
             }
         }
-        if (std.mem.eql(u8, root, ".")) return levels;
+        // The rules of the project do not apply outside it.
+        if (outside or std.mem.eql(u8, root, ".")) return levels;
         levels = try rules.enter(scan, ".", levels);
         var from: usize = 0;
         while (std.mem.findScalarPos(u8, root, from, '/')) |slash| {

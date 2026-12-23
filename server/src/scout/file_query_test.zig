@@ -14,6 +14,61 @@ fn parse_json(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
 }
 
+test "file_query: a folder outside the project takes its own ignore rules, not the project's" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try write_file(io, tmp.dir, ".ignore", "drop.json\n");
+    try write_file(io, tmp.dir, "cfg/.ignore", "/sub/skip.json\n");
+    try write_file(io, outside.dir, "cfg/.ignore", "skip.json\n");
+    for ([_][]const u8{ "drop", "keep", "skip" }) |name| {
+        const inner = try testing.allocator.print("cfg/sub/{s}.json", .{name});
+        defer testing.allocator.free(inner);
+        try write_file(io, tmp.dir, inner, "{\"a\": 1}");
+        const outer = try testing.allocator.print("cfg/{s}.json", .{name});
+        defer testing.allocator.free(outer);
+        try write_file(io, outside.dir, outer, "{\"a\": 1}");
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct { path: []const u8, names: []const []const u8 };
+    for ([_]Case{
+        // Only the rules of the outside folder apply.
+        .{
+            .path = try outside.dir.realPathFileAlloc(io, "cfg", arena),
+            .names = &.{ "drop.json", "keep.json" },
+        },
+        // An absolute path in the project keeps the rules of the project.
+        .{
+            .path = try tmp.dir.realPathFileAlloc(io, "cfg/sub", arena),
+            .names = &.{"keep.json"},
+        },
+        // An empty part of a path names no folder.
+        .{ .path = "cfg//sub", .names = &.{"keep.json"} },
+    }) |case| {
+        const found = try file_query.discover_files(
+            io,
+            arena,
+            tmp.dir,
+            case.path,
+            &.{},
+            .json,
+            "",
+            .{},
+        );
+        try testing.expectEqualStrings("", found.error_text);
+        try testing.expectEqual(case.names.len, found.files.len);
+        for (case.names, found.files) |name, file| {
+            try testing.expectEqualStrings(name, std.fs.path.basename(file.path));
+        }
+    }
+}
+
 test "file_query: json flattening, where operators, ordering, and malformed input" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

@@ -1054,6 +1054,51 @@ test "repo_query: walk skips symlinks pointing outside root" {
     }
 }
 
+test "repo_query: a folder outside the project takes its own ignore rules, not the project's" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, ".ignore", "*.txt\n");
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    try TestFixture.write_file(outside.dir, "shots/.ignore", "drop.md\n");
+    for ([_][]const u8{ "shots/a.txt", "shots/drop.md", "shots/keep.md" }) |path| {
+        try TestFixture.write_file(outside.dir, path, "text\n");
+    }
+    const folder = try outside.dir.realPathFileAlloc(std.testing.io, "shots", arena);
+
+    const Case = struct { path: []const u8, glob: []const u8, names: []const []const u8 };
+    for ([_]Case{
+        .{ .path = folder, .glob = "*", .names = &.{ "a.txt", "keep.md" } },
+        .{ .path = folder, .glob = "*.txt", .names = &.{"a.txt"} },
+        // A file outside the project is not under the project's rules too.
+        .{
+            .path = try std.fs.path.join(arena, &.{ folder, "a.txt" }),
+            .glob = "*",
+            .names = &.{"a.txt"},
+        },
+    }) |case| {
+        const request = try std.json.Stringify.valueAlloc(arena, .{
+            .from = "files",
+            .path = case.path,
+            .glob = case.glob,
+            .order = "path",
+        }, .{});
+        const r = try run_repo_query(&fx.scout, arena, request, true);
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const rows = (parsed.object.get("rows") orelse return error.MissingRows).array.items;
+        try std.testing.expectEqual(case.names.len, rows.len);
+        for (case.names, rows) |name, row| {
+            const path = row.object.get("path") orelse return error.MissingPath;
+            try std.testing.expectEqualStrings(name, std.fs.path.basename(path.string));
+        }
+    }
+}
+
 test "repo_query: from=files target names a link's target only when it is asked for" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
