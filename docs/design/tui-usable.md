@@ -46,7 +46,7 @@ Every baseline capability shipped by the reference app, with `ymir-tui`'s curren
 | Settings dialog (`/settings` with search, all keys, scopes) | **Partial** — 3 keys only, session scope only (`ui/tui/app.zig:110-115,797`) | Ready (`settings/schema`, `settings/read`, `settings/write`) | **U5** |
 | Login / auth flow (`/login`, `/logout`, API key + OAuth) | **Missing** — no TUI auth UI | Ready (`x-ymir/providers/list`, `key`, `signin`) | **U5** |
 | Permission / approval & dialog prompts (`request/approval`, `request/dialog`) | **Missing** — `ui/tui/app.zig:370` silently drops `.request` and `.host_closing` | Ready (`request/approval`, `request/dialog`, `request/respond`) | **U6** |
-| Interrupt and queue / steer (`Esc`, `Enter` steer, `Alt+Enter` queue, `Alt+Up` dequeue) | **Partial** — `Esc` interrupts (`app.zig:564`), but `app.zig:471` hardcodes `.mode = .queue` with no queue strip or dequeue | Ready (`turn/start` `.steer`/`.queue`, `queue/list`, `queue/clear`) | **U6** |
+| Interrupt and queue / steer (`Esc`, `Enter` queue, `Alt+Enter` steer, `Alt+Up` dequeue) | **Partial** — `Esc` interrupts (`app.zig:564`), but `app.zig:471` hardcodes `.mode = .queue` with no queue strip or dequeue | Ready (`turn/start` `.steer`/`.queue`, `queue/list`, `queue/clear`) | **U6** |
 | History (`Up`/`Down`) and multi-line framed editor (`Ctrl+W/U/K/A/E`, `Ctrl+G`, `Ctrl+C`/`D`) | **Partial** — basic insert/backspace/arrows/history (`ui/tui/app.zig:117-200,495-522`), bare `>`, no kill/yank/undo/`Ctrl+G`, `main.zig:253` hard-exits on `Ctrl+C` | Local TUI | **U2** (frame) & **U7** (ergonomics) |
 | `@file` and `@folder` completion | **Missing** — no `@` trigger in `ui/tui/app.zig` | Ready (`x-ymir/files/find`, `x-ymir/symbols/find`) | **U7** |
 | Paste of long text and images | **Partial** — bracketed text paste inserts raw bytes (`app.zig:530`), no long-paste collapse, no image paste | Ready (`turn/start` `images`, `ClientCapabilities.images`) | **U7** |
@@ -189,12 +189,12 @@ Fixes the two remaining live-agent interaction blockers: dropped approval reques
   - Maintain a FIFO queue of open server requests (seeded from `snapshot.requests`, kept in sync via `request.opened` and `request.resolved`).
   - Render framed cards for all 7 `wire.RequestKind` variants: approvals (`tool`, `command`, `file_change` — showing only server `available_decisions`, mapped to `y` once / `s` session / `p` project / `n` deny / `Esc` cancel) and dialogs (`select`, `confirm`, `input`, `editor`), replying via `request/respond`. Dismiss automatically if another client resolves the request. Exit cleanly on `.host_closing`.
 - **Steer vs. follow-up queue (`ui/tui/app.zig:471`, `ui/tui/screen.zig`):**
-  - Fix hardcoded `.mode = .queue`: while `app.busy`, `Enter` sends `.mode = .steer` and `Alt+Enter` sends `.mode = .queue`.
+  - Fix hardcoded `.mode = .queue`: while `app.busy`, `Enter` sends `.mode = .queue` and `Alt+Enter` sends `.mode = .steer`.
   - Seed `App.queue` via `queue/list` on open and update live on `queue.updated`. Render a compact `[steer]` / `[follow-up]` queue strip above the composer. `Alt+Up` calls `queue/clear` (or `queue/cancel` for tail) and restores text into the editor.
 - **Wire methods:** `request/approval`, `request/dialog`, `request/respond`, `turn/start`, `queue/list`, `queue/cancel`, `queue/clear`.
 - **Files:** `ui/tui/app.zig`, `ui/tui/screen.zig`, `ui/tui/app_screen_test.zig`.
 - **Tests (red first):**
-  - `app_screen_test.zig` (`80x24`): incoming `request/approval` renders card with server decisions and `y` sends `request/respond` (`once`); remote `request.resolved` dismisses card; while busy, `Enter` sends `.mode = .steer`, `Alt+Enter` sends `.mode = .queue`, queue strip renders both, and `Alt+Up` calls `queue/clear` and restores text to composer.
+  - `app_screen_test.zig` (`80x24`): incoming `request/approval` renders card with server decisions and `y` sends `request/respond` (`once`); remote `request.resolved` dismisses card; while busy, `Enter` sends `.mode = .queue`, `Alt+Enter` sends `.mode = .steer`, queue strip renders both, and `Alt+Up` calls `queue/clear` and restores text to composer.
 - **Done check:** `zig build check && zig build ui_test -Dfilter="tui u6"`
 
 ### Slice U7 — Framed Multi-Line Editor, `@file`/`@folder` Completion, Paste Collapse & Images, and Copy
