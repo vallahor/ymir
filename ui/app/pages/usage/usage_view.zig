@@ -414,7 +414,7 @@ fn luminance(c: Rgba) f64 {
     return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
 }
 
-fn contrast(a: Rgba, b: Rgba) f64 {
+pub fn contrast(a: Rgba, b: Rgba) f64 {
     const x = luminance(a);
     const y = luminance(b);
     return (@max(x, y) + 0.05) / (@min(x, y) + 0.05);

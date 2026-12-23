@@ -2815,6 +2815,63 @@ test "composer chips: file chip click and focused Enter open file in Files view"
     try testing.expectEqualStrings("open @src/main.txt ", screen.app.composer.text());
 }
 
+/// The contrast of `label` with the chip fill, blended with the opaque fill below the chip.
+fn chip_contrast(screen: *Screen, tag: []const u8, label: []const u8) !f64 {
+    const chip_id = screen.ctx.find_tag(tag) orelse return error.MissingChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+    var fill = screen.ctx.options.theme.rgba(.background);
+    var ink: ?titan.command.Rgba = null;
+    for (screen.ctx.commands.items) |cmd| {
+        if (!cmd.box.contains(chip.center())) continue;
+        switch (cmd.kind) {
+            .rectangle => |rect| fill = .{
+                .r = blend(rect.color.r, rect.color.a, fill.r),
+                .g = blend(rect.color.g, rect.color.a, fill.g),
+                .b = blend(rect.color.b, rect.color.a, fill.b),
+                .a = 255,
+            },
+            .text => |text| {
+                const drawn = screen.ctx.text.items[text.text.start..][0..text.text.len];
+                if (std.mem.eql(u8, drawn, label)) ink = text.color;
+            },
+            else => {},
+        }
+    }
+    const usage_view = @import("../../usage/usage_view.zig");
+    return usage_view.contrast(ink orelse return error.MissingText, fill);
+}
+
+fn blend(over: u8, alpha: u8, below: u8) u8 {
+    const sum = @as(u32, over) * alpha + @as(u32, below) * (255 - alpha);
+    return @intCast(@divFloor(sum + 127, 255));
+}
+
+test "composer chips: the name is readable at rest, under the pointer and pressed" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    try screen.t.write_text("open @src/main.txt ");
+    try screen.settle();
+    const chip_id = screen.ctx.find_tag("file_mention_chip") orelse return error.MissingChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+    const rest = try chip_contrast(&screen, "file_mention_chip", "src/main.txt");
+    try testing.expect(rest >= 4.5);
+    try screen.t.push(.{ .motion = .{ .position = chip.center() } });
+    try screen.settle();
+    const hovered = try chip_contrast(&screen, "file_mention_chip", "src/main.txt");
+    try testing.expect(hovered >= 4.5);
+    try screen.t.push(.{ .mouse = .{
+        .action = .press,
+        .button = .left,
+        .position = chip.center(),
+    } });
+    try screen.settle();
+    const pressed = try chip_contrast(&screen, "file_mention_chip", "src/main.txt");
+    try testing.expect(pressed >= 4.5);
+    // The three states have three fills, so their ratios differ.
+    try testing.expect(rest != hovered and hovered != pressed);
+}
+
 test "composer chips: symbol chip click and focused Enter open file at symbol line" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));

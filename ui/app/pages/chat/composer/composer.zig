@@ -97,6 +97,11 @@ pub const ChipTarget = struct {
     hovered: bool = false,
     pressed: bool = false,
     ring: bool = false,
+
+    /// The accent text is too low on the stronger accent tint under the pointer.
+    fn ink(chip: ChipTarget) titan.command.ColorToken {
+        return if (chip.hovered or chip.pressed) .strong else .accent_text;
+    }
 };
 
 pub const ActivatedChip = struct {
@@ -1202,7 +1207,7 @@ pub const Composer = struct {
             try Images.draw_chip(ctx, id, wf_name, .{
                 .pitch = pitch,
                 .advance = inline_chip_advance(ctx, kind.role, wf_name),
-                .ink = .accent_text,
+                .ink = st.ink(),
                 .tag = "workflow_mention_chip",
                 .icon = .layers_2,
                 .file_icon = null,
@@ -1222,7 +1227,7 @@ pub const Composer = struct {
                 try Images.draw_chip(ctx, id, entry.title(), .{
                     .pitch = pitch,
                     .advance = inline_chip_advance(ctx, kind.role, entry.title()),
-                    .ink = .accent_text,
+                    .ink = st.ink(),
                     .tag = "subagent_mention_chip",
                     .icon = entry.role_icon,
                     .file_icon = null,
@@ -1248,7 +1253,7 @@ pub const Composer = struct {
             try Images.draw_chip(ctx, id, label, .{
                 .pitch = pitch,
                 .advance = inline_chip_advance(ctx, kind.role, label),
-                .ink = .accent_text,
+                .ink = st.ink(),
                 .tag = "symbol_mention_chip",
                 .icon = .at_sign,
                 .file_icon = null,
@@ -1267,7 +1272,7 @@ pub const Composer = struct {
             try Images.draw_chip(ctx, id, path, .{
                 .pitch = pitch,
                 .advance = inline_chip_advance(ctx, kind.role, path),
-                .ink = .accent_text,
+                .ink = st.ink(),
                 .tag = "file_mention_chip",
                 .file_icon = .from_path(path),
                 .hovered = st.hovered,
