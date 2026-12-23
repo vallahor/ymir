@@ -4332,7 +4332,7 @@ const QUEUED_STEER =
 const QUEUED_FOLLOW_UP =
     "{\"id\":\"q_2\",\"text\":\"later\",\"mode\":\"queue\",\"at\":\"2026-12-11T08:00:01.000Z\"}";
 
-test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back" {
+test "tui queue: 80x24 Enter starts, then queues; Alt+Enter steers; Alt+Up takes back" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var rig: RequestRig = undefined;
@@ -4355,13 +4355,13 @@ test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back
     });
     try rig.wait_for("Asks");
     const master = rig.pty.master;
-    // Enter starts the turn; while it runs, Enter steers and Alt+Enter queues a follow-up.
+    // Enter starts the turn; while it runs, Alt+Enter steers and Enter queues a follow-up.
     try write_all(master, "start\r");
     try rig.expect_turn("start", "steer");
     try rig.wait_for("Working");
-    try write_all(master, "nudge\r");
+    try write_all(master, "nudge\x1b\r");
     try rig.expect_turn("nudge", "steer");
-    try write_all(master, "later\x1b\r");
+    try write_all(master, "later\r");
     try rig.expect_turn("later", "queue");
     try send_queue(&rig, 2, QUEUED_STEER ++ "," ++ QUEUED_FOLLOW_UP);
     try rig.wait_for("[follow-up] later");
@@ -4423,12 +4423,12 @@ test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter se
     try write_all(master, "one\rtwo");
     try settle(&rig, 100);
     try write_all(master, "\r");
-    try rig.expect_turn("one\ntwo", "steer");
+    try rig.expect_turn("one\ntwo", "queue");
     try expect_prompt(&rig, "");
     try rig.quit();
 }
 /// The busy rule with its spinner frame and elapsed time masked: they change with the clock.
-const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt";
+const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt · Enter queues · Alt+Enter steers";
 
 /// `rows` with each busy rule shown as `ACTIVITY_RULE`.
 fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
@@ -4439,7 +4439,8 @@ fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
         if (!first) try out.writer.writeByte('\n');
         first = false;
         const working = std.mem.find(u8, line, " Working ") != null;
-        const interrupt = std.mem.find(u8, line, " · Esc to interrupt ─") != null;
+        const keys = " · Esc to interrupt · Enter queues · Alt+Enter steers ─";
+        const interrupt = std.mem.find(u8, line, keys) != null;
         if (working and interrupt and std.mem.startsWith(u8, line, "── ")) {
             try out.writer.writeAll(ACTIVITY_RULE);
         } else {
@@ -4451,6 +4452,24 @@ fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
 
 /// The row of the busy rule over the framed editor.
 const ACTIVITY_ROW = 18;
+test "tui composer hint: 80 and 40 columns name both send keys while a turn runs" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    for ([_]u16{ 80, 40 }, [_][]const u8{
+        " Working 0s · Esc to interrupt · Enter queues · Alt+Enter steers ─",
+        " Enter queue · Alt+Enter steer ─",
+    }) |cols, hint| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .cols = cols });
+        defer rig.deinit();
+        const idle = try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW);
+        try testing.expect(std.mem.find(u8, idle, "Enter") == null);
+        try write_all(rig.pty.master, "start\r");
+        try rig.expect_turn("start", "steer");
+        try rig.wait_for(hint);
+        try rig.quit();
+    }
+}
 
 test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.completed" {
     // skip: missing test_options.ymir_tui build artifact.
@@ -4463,10 +4482,11 @@ test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.c
     try rig.wait_for("Esc to interrupt");
     const first = try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW);
     try testing.expect(std.mem.startsWith(u8, first, "── "));
-    try testing.expect(std.mem.find(u8, first, " Working 0s · Esc to interrupt ─") != null);
+    const keys = " · Esc to interrupt · Enter queues · Alt+Enter steers ─";
+    try testing.expect(std.mem.find(u8, first, " Working 0s" ++ keys) != null);
     // No key and no event comes: only the tick of the turn draws the next frame.
     try rig.wait_gone(first[0 .. first.len - 1]);
-    try rig.wait_for(" Working 1s · Esc to interrupt ─");
+    try rig.wait_for(" Working 1s" ++ keys);
     rig.seq += 1;
     var buffer: [256]u8 = undefined;
     try send(rig.peer, try std.mem.print(
@@ -4877,7 +4897,7 @@ test "tui cli: 80x24 --model and --thinking open TUI with applied settings in fo
     try rig.quit();
 }
 
-test "tui autocomplete: Alt+Enter applies @ mention completion before queueing" {
+test "tui autocomplete: the send keys apply the completion and keep their mode" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var rig: RequestRig = undefined;
@@ -4885,17 +4905,23 @@ test "tui autocomplete: Alt+Enter applies @ mention completion before queueing" 
     defer rig.deinit();
     const master = rig.pty.master;
 
-    // Start a turn so the session is busy and Alt+Enter queues follow-ups.
+    // Start a turn: while it runs, Alt+Enter steers and Enter queues.
     try write_all(master, "working\r");
     try rig.expect_turn("working", "steer");
 
     // Type an @ mention while busy, wait for the completion popup, then press Alt+Enter:
-    // the highlighted completion applies first before queueing the prompt.
+    // the highlighted completion applies first before the prompt goes as a steer.
     try write_all(master, "check @main");
     _ = try answer_find(&rig, .@"x-ymir/files/find", "main", MENTION_FILES);
     try rig.wait_for("ui/tui/main.zig");
     try write_all(master, "\x1b\r");
-    try rig.expect_turn("check @ui/tui/main.zig ", "queue");
+    try rig.expect_turn("check @ui/tui/main.zig ", "steer");
+    try expect_prompt(&rig, "");
+    // Enter on a command of the popup queues it, like a typed prompt.
+    try write_all(master, "/extra-o");
+    try rig.wait_for("first extra server command");
+    try write_all(master, "\r");
+    try rig.expect_turn("/extra-one", "queue");
     try expect_prompt(&rig, "");
 
     // Shift+Backspace and Shift+Delete work in the prompt editor (Kitty CSI-u and modifyOtherKeys).
@@ -5459,7 +5485,7 @@ test "tui images: a failed send, the queue and Alt+Up keep the image with its te
     const path = try std.fs.path.join(arena, &.{ rig.h.project_path(), "a b.png" });
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = image });
 
-    // Alt+Enter queues only while a turn runs.
+    // Enter queues only while a turn runs.
     try write_all(master, "start\r");
     try rig.expect_turn("start", "steer");
     try rig.wait_for("Working");
@@ -5467,14 +5493,14 @@ test "tui images: a failed send, the queue and Alt+Up keep the image with its te
     // The host refuses the first send: the text and the image stay in the composer.
     try paste_text(master, try arena.print("{s}/a\\ b.png", .{rig.h.project_path()}));
     try rig.wait_for("[Image #1] a b.png · PNG · 16×16 · 1 KB");
-    try write_all(master, "later\x1b\r");
+    try write_all(master, "later\r");
     const refused = try expect_image_turn(&rig, "later", "a b.png", base64);
     try respond_error(rig.peer, refused, "busy", "try again");
     try rig.wait_for("try again");
     try rig.wait_for("[Image #1] a b.png");
     try expect_prompt(&rig, "later");
 
-    try write_all(master, "\x1b\r");
+    try write_all(master, "\r");
     const queued = try expect_image_turn(&rig, "later", "a b.png", base64);
     try respond(rig.peer, queued, "{\"item\":\"u_3\",\"queued\":true,\"seq\":3}");
     try send_queue(&rig, 3, "{\"id\":\"q_2\",\"text\":\"later\",\"mode\":\"queue\"," ++

@@ -3693,6 +3693,48 @@ fn line_one(text: []const u8) []const u8 {
 /// The clock of a running turn, on the awake clock: the rule shows its activity.
 const Running = struct { started_ms: i64, now_ms: i64, retry: ?timeline.Retry };
 
+/// What the rule shows for a running turn: its activity, then the keys.
+const BusyHint = struct {
+    /// Without the activity, only its spinner frame stands before the keys.
+    activity: bool = true,
+    keys: []const u8,
+};
+
+/// The forms of the busy hint, from the longest to the shortest: the rule takes the first
+/// that fits.
+const BUSY_HINTS = [_]BusyHint{
+    .{ .keys = " · Esc to interrupt · Enter queues · Alt+Enter steers" },
+    .{ .keys = " · Esc stop · Enter queue · Alt+Enter steer" },
+    .{ .keys = " · Enter queue · Alt+Enter steer" },
+    .{ .activity = false, .keys = " Enter queue · Alt+Enter steer" },
+    .{ .keys = "" },
+};
+/// The same while a card or the command list takes Enter first.
+const BUSY_HINTS_UNFOCUSED = [_]BusyHint{
+    .{ .keys = " · Esc to interrupt" },
+    .{ .keys = "" },
+};
+
+/// Writes the longest busy hint that fits in `columns`; the shortest when none fits.
+fn write_busy_hint(
+    lines: *const Lines,
+    writer: *Writer,
+    label: []const u8,
+    focused: bool,
+    columns: u16,
+) void {
+    const hints: []const BusyHint = if (focused) &BUSY_HINTS else &BUSY_HINTS_UNFOCUSED;
+    const frame = label[0 .. std.mem.findScalar(u8, label, ' ') orelse label.len];
+    for (hints, 1..) |hint, count| {
+        const head = if (hint.activity) label else frame;
+        const fits = lines.measure(head) +| lines.measure(hint.keys) <= columns;
+        if (fits or count == hints.len) {
+            buf_write(writer, head);
+            buf_write(writer, hint.keys);
+            return;
+        }
+    }
+}
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
@@ -3704,27 +3746,23 @@ fn layout_editor_rule(
 ) !void {
     const border_color = if (focused) lines.palette.border_focus else lines.palette.border;
     const rule_style: Style = .{ .fg = border_color };
-    var label_buf: [activity.LABEL_BYTES_MAX + 48]u8 = undefined;
+    var tail_buf: [96]u8 = undefined;
+    var tw: Writer = .fixed(&tail_buf);
+    if (overflow_lines > 0) buf_print(&tw, " · ↑ {d} more", .{overflow_lines});
+    if (scroll_offset > 0) buf_print(&tw, " · ↑ {d} lines · End", .{scroll_offset});
+    const tail = tw.buffered();
+    var label_buf: [activity.LABEL_BYTES_MAX + 176]u8 = undefined;
     var lw: Writer = .fixed(&label_buf);
     if (link_try > 0) {
         buf_print(&lw, "Disconnected, try {d}", .{link_try});
     } else if (running) |turn| {
         var act_buf: [activity.LABEL_BYTES_MAX]u8 = undefined;
-        buf_write(&lw, activity.label(
-            &act_buf,
-            turn.started_ms,
-            turn.now_ms,
-            turn.retry,
-        ));
+        const act = activity.label(&act_buf, turn.started_ms, turn.now_ms, turn.retry);
+        // `put_rule` puts two rule cells and a space before the label, and a space after it.
+        const columns = lines.width -| 4 -| lines.measure(tail);
+        write_busy_hint(lines, &lw, act, focused, columns);
     }
-    if (overflow_lines > 0) {
-        if (lw.end > 0) buf_write(&lw, " · ");
-        buf_print(&lw, "↑ {d} more", .{overflow_lines});
-    }
-    if (scroll_offset > 0) {
-        if (lw.end > 0) buf_write(&lw, " · ");
-        buf_print(&lw, "↑ {d} lines · End", .{scroll_offset});
-    }
+    buf_write(&lw, if (lw.end > 0) tail else std.mem.cutPrefix(u8, tail, " · ") orelse tail);
     const label = lw.buffered();
     const label_style: Style = if (link_try > 0)
         .{ .fg = lines.palette.warning, .mods = .{ .bold = true } }
@@ -3735,6 +3773,78 @@ fn layout_editor_rule(
     else
         .{ .fg = lines.palette.muted, .mods = .{ .dim = true } };
     try lines.put_rule(label, label_style, rule_style, .default);
+}
+
+test "tui composer hint: each width shows whole keys, and the short form when narrow" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app = App.init(testing.allocator, .{ .root = "/p", .cwd = "/p" }, "/p", "/home/u");
+    defer app.deinit();
+    const pal = theme.palette(app.theme_preset);
+    const working: Running = .{ .started_ms = 0, .now_ms = 0, .retry = null };
+    const long: Running = .{ .started_ms = 0, .now_ms = 3_599_000, .retry = null };
+    const retry: Running = .{
+        .started_ms = 0,
+        .now_ms = 0,
+        .retry = .{ .attempt = 2, .max = 10, .delay_ms = 500 },
+    };
+    const Case = struct {
+        width: u16,
+        turn: Running = working,
+        focused: bool = true,
+        scroll: u32 = 0,
+        label: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .width = 80,
+            .label = "⠋ Working 0s · Esc to interrupt" ++ " · Enter queues · Alt+Enter steers",
+        },
+        .{
+            .width = 80,
+            .turn = long,
+            .label = "⠋ Working 59m 59s · Esc to interrupt · Enter queues · Alt+Enter steers",
+        },
+        .{
+            .width = 80,
+            .turn = retry,
+            .label = "⠋ Retrying (attempt 2 of 10) 0s" ++
+                " · Esc stop · Enter queue · Alt+Enter steer",
+        },
+        .{
+            .width = 80,
+            .scroll = 5,
+            .label = "⠋ Working 0s · Esc stop · Enter queue · Alt+Enter steer" ++
+                " · ↑ 5 lines · End",
+        },
+        .{ .width = 60, .label = "⠋ Working 0s · Esc stop · Enter queue · Alt+Enter steer" },
+        .{ .width = 50, .label = "⠋ Working 0s · Enter queue · Alt+Enter steer" },
+        .{ .width = 40, .label = "⠋ Enter queue · Alt+Enter steer" },
+        .{ .width = 30, .label = "⠋ Working 0s" },
+        // An open card or the command list takes Enter first: the rule leaves out the send keys.
+        .{ .width = 80, .focused = false, .label = "⠋ Working 0s · Esc to interrupt" },
+    };
+    for (cases) |case| {
+        var rule = Lines.init(arena, case.width, .grapheme_cluster, .truecolor, pal);
+        try layout_editor_rule(&rule, case.focused, case.turn, 0, 0, case.scroll);
+        const start = try arena.print("── {s} ", .{case.label});
+        const row = try test_strip_ansi(arena, rule.row_text(0));
+        try testing.expectEqualStrings(start, row[0..@min(start.len, row.len)]);
+        // The rest of the row is only the rule.
+        try testing.expectEqualStrings("", std.mem.trim(u8, row[start.len..], "─"));
+    }
+    // From 35 columns up, no width loses or cuts a key.
+    for (35..121) |width| {
+        for ([_]Running{ working, long, retry }) |turn| {
+            var rule = Lines.init(arena, @intCast(width), .grapheme_cluster, .truecolor, pal);
+            try layout_editor_rule(&rule, true, turn, 0, 0, 0);
+            const row = try test_strip_ansi(arena, rule.row_text(0));
+            try testing.expect(std.mem.find(u8, row, " Enter queue") != null);
+            try testing.expect(std.mem.find(u8, row, " · Alt+Enter steer") != null);
+        }
+    }
 }
 
 /// The queued prompts the strip shows at most; a count stands for the older ones.

@@ -1658,12 +1658,12 @@ pub const HelpOverlay = struct {
         .{
             .group = .editor,
             .keys = "Enter",
-            .description = "Send prompt or command; while busy, steer the turn",
+            .description = "Send prompt or command; while busy, queue it",
         },
         .{
             .group = .editor,
             .keys = "Shift+Enter / Alt+Enter",
-            .description = "Newline (Alt+Enter while busy: queue a follow-up)",
+            .description = "Newline (Alt+Enter while busy: steer the turn)",
         },
         .{ .group = .editor, .keys = "Alt+Up", .description = "Edit the last queued prompt" },
         .{ .group = .editor, .keys = "Left / Right", .description = "Move cursor" },
