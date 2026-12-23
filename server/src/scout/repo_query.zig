@@ -2386,23 +2386,16 @@ fn execute_single(
             );
             var scope: TestScope = .{};
             for (walked.sources) |source| scope.add(source.path);
-            if (test_use == .filters and scope.is_path_only()) return .{
-                .entity_name = from_name,
-                .request = request,
-                .roots = roots,
-                .issues = issues.items,
-                .failed = true,
-                .error_text = try arena.print("Error: {s}", .{try scope.refusal(arena)}),
-            };
             test_note = try scope.note(arena) orelse "";
-        }
-        if (test_use != .none and fallback_files > 0) {
-            test_note = try arena.print("{s}{s}{s} for {d} files that no syntax tree describes", .{
-                test_note,
-                if (test_note.len > 0) "; " else "",
-                TestScope.NOT_KNOWN,
-                fallback_files,
-            });
+            if (scope.has_form and fallback_files > 0) test_note = try arena.print(
+                "{s}{s}{s} for up to {d} files that no syntax tree describes",
+                .{
+                    test_note,
+                    if (test_note.len > 0) "; " else "",
+                    TestScope.NOT_KNOWN,
+                    fallback_files,
+                },
+            );
         }
     } else switch (try load_handle_rows(scout, arena, from_name)) {
         .rows => |stored_rows| raw_rows = stored_rows,

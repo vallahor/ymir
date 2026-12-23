@@ -117,7 +117,7 @@ pub const Callbacks = struct {
     on_soft_error: ?SoftErrorFn = null,
     /// Adds a footer note on what the rows do not say.
     note: ?*const fn (ev: *Eval, text: []const u8) LuaFailure!void = null,
-    /// The script has the word `test_block`, so a function of it can read the column.
+    /// The script has the word `test_block`, so a function of it can read the column of a symbol.
     names_test_block: bool = false,
 };
 
@@ -262,6 +262,14 @@ const CompiledTarget = struct {
     offset: i64 = 0,
 };
 
+/// The answer of `test_block` for the rows of one grep{} result.
+pub const GrepTests = struct {
+    /// The number of rows by the path of their file.
+    files: std.array_hash_map.String(u32),
+    /// Null until a script reads `test_block` of a row.
+    blocks: ?unified_grep.BlockMap = null,
+};
+
 pub const Store = struct {
     const CachedDistinct = struct {
         rows_t: TableId,
@@ -283,6 +291,8 @@ pub const Store = struct {
     grep_source_cache: std.hash_map.Auto(u32, CachedGrep) = .empty,
     sql_result_cache: std.hash_map.String(CachedExec) = .empty,
     partial_plans: std.hash_map.Auto(TableId, u32) = .empty,
+    /// One entry for each grep{} result with rows; the metatable of its rows has the index.
+    grep_tests: std.ArrayList(GrepTests) = .empty,
     failed_roots: std.hash_map.Auto(u32, []const u8) = .empty,
     callbacks: ?Callbacks = null,
     pub fn can_add(self: *const Store) bool {
@@ -1069,7 +1079,7 @@ pub const Store = struct {
                 if (self.grep_source_cache.get(target.root_id)) |cached| {
                     if (cached.agg_scan or !target.grep_agg_scan) {
                         const copy = try clone_decoded_result(ev, cached.val);
-                        try self.finish_grep_target(ev, cbs, target, copy);
+                        try self.finish_grep_target(ev, target, copy);
                         return;
                     }
                 }
@@ -1122,7 +1132,7 @@ pub const Store = struct {
                     .agg_scan = target.grep_agg_scan,
                 });
             }
-            try self.finish_grep_target(ev, cbs, target, grep_val);
+            try self.finish_grep_target(ev, target, grep_val);
             return;
         }
         const is_db = target.source.is_sql or target.source.helper == .db;
@@ -1267,7 +1277,6 @@ pub const Store = struct {
     fn finish_grep_target(
         self: *Store,
         ev: *Eval,
-        cbs: Callbacks,
         target: *CompiledTarget,
         grep_val: Value,
     ) LuaFailure!void {
@@ -1276,7 +1285,6 @@ pub const Store = struct {
         errdefer self.set_state(target, .pending);
         if (grep_val.kind == .table) {
             try refuse_cut_input(ev, target, grep_val.u.t);
-            try check_test_scope(ev, cbs, target, grep_val.u.t);
         }
         var cur: Value = grep_val;
         const orig_totals: Value = if (grep_val.kind == .table)

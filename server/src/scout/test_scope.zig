@@ -175,21 +175,6 @@ pub fn add(scope: *TestScope, path: []const u8) void {
     scope.by_path.insert(language);
 }
 
-/// True when no file of the set can hold a test block, and one of them is source code.
-pub fn is_path_only(scope: TestScope) bool {
-    return !scope.has_form and scope.by_path.count() > 0;
-}
-
-/// The refusal of a `test_block` filter on files that never hold one. Asserts `is_path_only`.
-pub fn refusal(scope: TestScope, arena: Allocator) Allocator.Error![]const u8 {
-    std.debug.assert(scope.is_path_only());
-    return arena.print(
-        "test_block: {s} has no test form inside a source file, so test_block selects nothing " ++
-            "here. Next step: select by path, {s}",
-        .{ try scope.names(arena), try scope.glob_forms(arena) },
-    );
-}
-
 /// The footer for a set where some files cannot hold a test block; null when a file can hold one
 /// and no other file is source code.
 pub fn note(scope: TestScope, arena: Allocator) Allocator.Error!?[]const u8 {
@@ -262,22 +247,13 @@ test "a set of files names the glob of each language without a test block" {
     const arena = arena_state.allocator();
     var scope: TestScope = .{};
     scope.add("README.md");
-    try std.testing.expect(!scope.is_path_only());
     try std.testing.expectEqualStrings(
         "test_block is false for each row: no file here has a test form in a syntax tree",
         (try scope.note(arena)).?,
     );
     scope.add("cmd/main.go");
-    try std.testing.expect(scope.is_path_only());
-    try std.testing.expectEqualStrings(
-        "test_block: Go has no test form inside a source file, so test_block selects nothing " ++
-            "here. Next step: select by path, glob=\"*_test.go\" (only tests) or " ++
-            "glob=\"!*_test.go\" (without tests)",
-        try scope.refusal(arena),
-    );
     scope.add("src/lib.rs");
     scope.add("django/db/models.py");
-    try std.testing.expect(!scope.is_path_only());
     try std.testing.expectEqualStrings(
         "test_block is false for each Go, Python row, also in a test file: select those by " ++
             "path, glob=\"*_test.go,**/tests/**,test_*.py,*_test.py\" (only tests) or " ++

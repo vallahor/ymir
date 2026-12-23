@@ -4188,7 +4188,7 @@ test "repo_query: agg supports count_if (including negated methods and unquoted 
     try std.testing.expectEqual(@as(i64, 3), rows[0].object.get("is_div").?.integer);
     try std.testing.expect(rows[0].object.get("sample_path").?.string.len > 0);
 }
-test "repo_query: test_block selects by the syntax tree and refuses where it cannot answer" {
+test "repo_query: test_block selects by the syntax tree and notes where no file has a test form" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4215,17 +4215,18 @@ test "repo_query: test_block selects by the syntax tree and refuses where it can
     const note = "test_block is false for each Go row, also in a test file";
     try std.testing.expect(std.mem.find(u8, inside.text, note) != null);
 
-    const refused = try run_repo_query(
+    const only_go = try run_repo_query(
         &fx.scout,
         arena,
         \\{"from":"calls","path":"mix","glob":"*.go","where":{"test_block":false}}
     ,
         true,
     );
-    errdefer std.debug.print("refused: {s}\n", .{refused.text});
-    try std.testing.expect(refused.failed);
-    const refusal = "test_block: Go has no test form inside a source file";
-    try std.testing.expect(std.mem.find(u8, refused.text, refusal) != null);
+    errdefer std.debug.print("only_go: {s}\n", .{only_go.text});
+    try std.testing.expect(!only_go.failed);
+    const go = try std.json.parseFromSliceLeaky(JsonValue, arena, only_go.details_json, .{});
+    try std.testing.expectEqual(1, go.object.get("rows").?.array.items.len);
+    try std.testing.expect(std.mem.find(u8, only_go.text, note) != null);
 
     const removed = try run_repo_query(
         &fx.scout,
