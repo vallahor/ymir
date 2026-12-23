@@ -2815,6 +2815,36 @@ const RequestRig = struct {
         try send(rig.peer, line);
     }
 
+    /// Sends the next event of the session.
+    fn event(rig: *RequestRig, kind: []const u8, data: []const u8) !void {
+        rig.seq += 1;
+        try send(rig.peer, try rig.arena_state.allocator().print(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+                REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"{s}\",\"data\":{s}}}}}\n",
+            .{ rig.seq, kind, data },
+        ));
+    }
+
+    /// The host goes away: its socket is not in the folder any more, and the link ends.
+    fn host_away(rig: *RequestRig) !void {
+        const arena = rig.arena_state.allocator();
+        const cwd = std.Io.Dir.cwd();
+        const folder = try arena.print("{s}/run/host", .{rig.h.state_path()});
+        const away = try arena.print("{s}/run/away", .{rig.h.state_path()});
+        try cwd.rename(folder, cwd, away, testing.io);
+        try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
+    }
+
+    /// The link ends and the host is there: the client links again at once.
+    fn link_again(rig: *RequestRig) !void {
+        try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
+        try readable(rig.h.listener.socket.handle);
+        const peer = try rig.h.listener.accept(testing.io);
+        rig.peer.close(testing.io);
+        rig.peer = peer;
+        try rig.initialize();
+    }
+
     /// Reads the `request/respond` call for `id`, checks its answer and replies.
     fn expect_respond(rig: *RequestRig, id: []const u8, answer: Answer) !void {
         const arena = rig.arena_state.allocator();
@@ -3747,7 +3777,7 @@ test "tui start: 80x24 the first frame shows before the host answers the session
     try rig.quit();
 }
 
-const RECONNECT_LOST_LINE = "Host link lost; reconnecting (try 1 of 5)";
+const RECONNECT_LOST_LINE = "── Disconnected, try 1 ─";
 const RECONNECT_BACK_LINE = "Reconnected to the host";
 /// Rows 0 to 21 after the link is back and the replay sent the next event.
 const RECONNECT_GRID =
@@ -3756,10 +3786,10 @@ const RECONNECT_GRID =
     "  " ++ RECONNECT_BACK_LINE ++ "\n" ++
     START_BLANK_ROWS[2..] ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    " > Ask anything… (/ for commands)\n" ++
+    " > half a prompt\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     " " ++ U1_HINT_LINE ++ "\n";
-test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows a notice" {
+test "tui reconnect: 80x24 a lost link links again, replays after its seq, keeps the prompt" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var rig: RequestRig = undefined;
@@ -3768,6 +3798,8 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     const io = testing.io;
     const arena = rig.arena_state.allocator();
 
+    try write_all(rig.pty.master, "half a prompt");
+    try expect_prompt(&rig, "half a prompt");
     // The link ends; `deinit` still closes the old socket when the new one does not come.
     try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
     try readable(rig.h.listener.socket.handle);
@@ -3792,8 +3824,369 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     );
     try rig.wait_for("Built after the reconnect.");
     try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
     try rig.quit();
 }
+
+test "tui reconnect: a host that stays away keeps the client; the quit line resumes" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for(" Working ");
+    try rig.host_away();
+    // Five tries failed; the turn clock does not show while the link is down.
+    try rig.wait_for("── Disconnected, try 6 ─");
+    try rig.wait_gone(" Working ");
+    try rig.wait_gone("ask  running");
+    try write_all(rig.pty.master, "more\r");
+    try rig.wait_for("Not connected to the host: this action did not run");
+    try expect_prompt(&rig, "more");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try write_all(rig.pty.master, "\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, rig.tui.term());
+    const gpa = testing.allocator;
+    const shown = try rig.screen.terminal.screens.active.dumpStringAlloc(gpa, .{ .screen = .{} });
+    defer gpa.free(shown);
+    const line = "ymir: the host is not connected; continue with: ymir --session " ++
+        REQUEST_SESSION;
+    try testing.expectEqual(1, std.mem.count(u8, shown, line));
+}
+
+test "tui reconnect: a client whose host is away sleeps between its tries" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const before_ms = children_cpu_ms();
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .methods = ",\"x-ymir/usage\"" });
+    defer rig.deinit();
+    // The refused read is due again after 1 s, while the host is away.
+    const usage = try request(rig.peer, rig.arena_state.allocator(), .@"x-ymir/usage");
+    try respond_error(rig.peer, usage.id, "unavailable", "no usage");
+    try rig.event("item.completed", "{\"id\":\"m1\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"Usage was refused.\"}}");
+    try rig.wait_for("Usage was refused.");
+    try rig.host_away();
+    // The tries to this one take about 4 s.
+    try rig.wait_for("── Disconnected, try 6 ─");
+    try write_all(rig.pty.master, "\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    const used_ms = children_cpu_ms() - before_ms;
+    errdefer std.debug.print("processor time of the client: {d} ms\n", .{used_ms});
+    try testing.expect(used_ms < AWAY_CPU_MS_MAX);
+}
+/// The processor time of a client from its start to the sixth try. A loop with no sleep
+/// uses about 3 s.
+const AWAY_CPU_MS_MAX = 1000;
+
+/// The processor time of the child processes that ended.
+fn children_cpu_ms() i64 {
+    const usage = posix.getrusage(posix.rusage.CHILDREN);
+    const seconds: i64 = usage.utime.sec + usage.stime.sec;
+    const micros: i64 = usage.utime.usec + usage.stime.usec;
+    return seconds * std.time.ms_per_s + @divFloor(micros, std.time.us_per_ms);
+}
+
+test "tui reconnect: a prompt with no reply does not say that it did not run" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "more\r");
+    _ = try request(rig.peer, rig.arena_state.allocator(), .@"turn/start");
+    try rig.host_away();
+    try rig.wait_for("No reply from the host: this action may have run");
+    try expect_prompt(&rig, "more");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try write_all(rig.pty.master, "\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+}
+
+test "tui reconnect: a quick return still says that the action may have run" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    try write_all(rig.pty.master, "more\r");
+    _ = try request(rig.peer, arena, .@"turn/start");
+    try rig.link_again();
+    try exchange(rig.peer, arena, .@"session/subscribe", "{\"last_seq\":1}");
+    try rig.wait_for("Reconnected to the host: the action with no reply may have run");
+    // The next return has no such action.
+    try rig.link_again();
+    try exchange(rig.peer, arena, .@"session/subscribe", "{\"last_seq\":1}");
+    try rig.wait_gone("may have run");
+    try rig.wait_for(RECONNECT_BACK_LINE);
+    try expect_prompt(&rig, "more");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+test "tui reconnect: a session that was loading loads on the new link" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    try rig.wait_for(START_LOADING_LINE);
+    try write_all(rig.pty.master, "half a prompt");
+    try expect_prompt(&rig, "half a prompt");
+    try rig.link_again();
+    const subscribe = try request(rig.peer, arena, .@"session/subscribe");
+    try testing.expectEqualStrings("full", subscribe.params.object.get("snapshot").?.string);
+    try rig.wait_for(RECONNECT_BACK_LINE);
+    try rig.wait_for(START_LOADING_LINE);
+    try respond(rig.peer, subscribe.id, try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"));
+    const read = try empty_read_json(arena, REQUEST_SESSION, "Asks");
+    try exchange(rig.peer, arena, .@"session/read", read);
+    try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+    try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+    try rig.wait_for("Asks");
+    try rig.wait_gone(START_LOADING_LINE);
+    try expect_prompt(&rig, "half a prompt");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+test "tui retry: the rule counts the attempts; the end is one sentence and a key" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for(" Working ");
+    try rig.event("item.completed", RETRY_PROMPT);
+    try rig.event("status.updated", RETRY_STATUS);
+    try rig.wait_for(" Retrying (attempt 2 of 10) ");
+    try rig.event("item.started", RETRY_STARTED);
+    try rig.wait_for(" Working ");
+    try rig.event("status.updated", RETRY_STATUS);
+    try rig.wait_for(" Retrying (attempt 2 of 10) ");
+    try rig.event("item.completed", RETRY_NOTICE);
+    try rig.event("item.completed", RETRY_FAILED);
+    // A frame draws between the failed answer and the end of the turn.
+    try rig.wait_for(RETRY_ERROR);
+    try rig.event("turn.completed", "{\"status\":\"failed\"}");
+    try exchange(rig.peer, rig.arena_state.allocator(), .@"session/stats", STATS);
+    try rig.wait_gone("Esc to interrupt");
+    const shown = try rig.card_rows(0, 21);
+    try testing.expectEqual(1, std.mem.count(u8, shown, RETRY_ERROR));
+    try testing.expectEqual(0, std.mem.count(u8, shown, "retry_exhausted"));
+    try testing.expectEqual(0, std.mem.count(u8, shown, "retries exhausted"));
+    const key = "\n  Up: edit the last prompt and send it again\n";
+    try testing.expectEqual(1, std.mem.count(u8, shown, key));
+    try write_all(rig.pty.master, "\x1b[A");
+    try expect_prompt(&rig, "start");
+    try write_all(rig.pty.master, "\x03");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+const RETRY_ERROR = "The provider did not answer";
+const RETRY_PROMPT = "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"start\"}}";
+const RETRY_STATUS = "{\"busy\":true,\"retry\":{\"attempt\":2,\"max\":10,\"delay_ms\":500," ++
+    "\"x-ymir/error\":\"" ++ RETRY_ERROR ++ "\",\"x-ymir/cause\":\"transient\"}}";
+const RETRY_STARTED = "{\"id\":\"m1\",\"kind\":\"agent_message\",\"status\":\"running\"," ++
+    "\"data\":{\"text\":\"\"}}";
+const RETRY_NOTICE = "{\"id\":\"n1\",\"kind\":\"notice\",\"status\":\"completed\",\"data\":{" ++
+    "\"level\":\"error\",\"code\":\"retry_exhausted\"," ++
+    "\"text\":\"retries exhausted (transient): " ++ RETRY_ERROR ++ "\"}}";
+const RETRY_FAILED = "{\"id\":\"m1\",\"kind\":\"agent_message\",\"status\":\"failed\"," ++
+    "\"data\":{\"text\":\"\",\"x-ymir/error\":\"" ++ RETRY_ERROR ++ "\"}}";
+
+/// A command of about 1500 bytes: it starts with FIRST and ends with LAST.
+const LONG_COMMAND = "FIRST " ++ LONG_WORDS ++ LONG_WORDS ++ LONG_WORDS ++ LONG_WORDS ++ " LAST";
+const LONG_WORDS = LONG_PART ++ LONG_PART ++ LONG_PART ++ LONG_PART ++ LONG_PART ++ LONG_PART;
+const LONG_PART = "zig build test -Dfilter=name -Dui=both && git status --short; ";
+
+test "tui request approval: a long command keeps the buttons and the keys, and scrolls" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    for ([_]u16{ 24, 15 }) |rows| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .rows = rows });
+        defer rig.deinit();
+        try rig.ask("request/approval", "r1", "\"kind\":\"command\"," ++
+            "\"title\":\"Run a command\",\"reason\":\"" ++ LONG_COMMAND ++ "\"," ++
+            "\"available_decisions\":[\"once\",\"deny\",\"cancel\"]");
+        const buttons = "▸ [y] Allow once    [n] Deny    [Esc] Cancel";
+        const keys = "Enter: choose  Left/Right: move  Esc: cancel";
+        try rig.wait_for(keys);
+        try rig.wait_for(buttons);
+        try rig.wait_for("FIRST zig build");
+        try rig.wait_for("Approve command");
+        try rig.wait_for("… rows 1-");
+        try rig.wait_for("Up/Down, PgUp/PgDn: read the rest");
+        try write_all(rig.pty.master, "\x1b[B");
+        try rig.wait_for("… rows 2-");
+        try write_all(rig.pty.master, "\x1b[A");
+        try rig.wait_for("… rows 1-");
+        for (0..8) |_| try write_all(rig.pty.master, "\x1b[6~");
+        try rig.wait_for(" LAST");
+        try rig.wait_for(buttons);
+        try rig.wait_for(keys);
+        // The offset stops at the end: one page up moves the text at once.
+        try write_all(rig.pty.master, "\x1b[5~");
+        try rig.wait_gone(" LAST");
+        try write_all(rig.pty.master, "y");
+        try rig.expect_respond("r1", .{ .decision = "once" });
+        try rig.wait_gone("Allow once");
+        try rig.quit();
+    }
+}
+
+/// Rows 0 to 9 of the 80x15 screen: the card fills them, and the hint counts the options.
+const REQUEST_OPTIONS_GRID =
+    "── Choose ─────────" ++ "─" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "  Pick one\n" ++
+    "▸ o1\n  o2\n  o3\n  o4\n  o5\n  o6\n  o7\n" ++
+    "  Up/Down: move  Enter: choose  Esc: cancel  1/8\n";
+
+test "tui request dialog select: 80x15 the hint counts the options that do not fit" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .rows = 15 });
+    defer rig.deinit();
+    try rig.ask("request/dialog", "r1", "\"kind\":\"select\",\"title\":\"Pick one\"," ++
+        "\"options\":[\"o1\",\"o2\",\"o3\",\"o4\",\"o5\",\"o6\",\"o7\",\"o8\"]");
+    try rig.wait_for("Up/Down: move  Enter: choose");
+    try testing.expectEqualStrings(REQUEST_OPTIONS_GRID, try rig.card_rows(0, 9));
+    for (0..7) |_| try write_all(rig.pty.master, "\x1b[B");
+    try rig.wait_for("▸ o8");
+    try rig.wait_for("Esc: cancel  8/8");
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("r1", .{ .text = "o8" });
+    // All the options show: no count.
+    try rig.ask("request/dialog", "r2", "\"kind\":\"select\",\"title\":\"Pick two\"," ++
+        "\"options\":[\"o1\",\"o2\"]");
+    try rig.wait_for("Pick two");
+    try rig.wait_for("Up/Down: move  Enter: choose");
+    try testing.expectEqualStrings(
+        "▸ o1\n  o2\n  Up/Down: move  Enter: choose  Esc: cancel",
+        std.mem.trimEnd(u8, try rig.card_rows(5, 7), "\n"),
+    );
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("r2", .{ .text = "o1" });
+    try rig.wait_gone("Pick two");
+    try rig.quit();
+}
+
+test "tui request: a large draft and a workflow row give way to an open card" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const policy = "\"kind\":\"select\",\"title\":\"Allow bash?\\n\\n" ++ LONG_COMMAND ++
+        "\\n\\nrule: ask\",\"options\":[\"Allow once\",\"Allow for this session\"," ++
+        "\"Always in this project\",\"Deny\"]";
+    const once = "\"kind\":\"command\",\"title\":\"Run a command\",\"reason\":\"" ++
+        LONG_COMMAND ++ "\",\"available_decisions\":[\"once\",\"deny\",\"cancel\"]";
+    const Case = struct {
+        method: []const u8,
+        fields: []const u8,
+        choices: []const []const u8,
+        keys: []const u8,
+        /// The last text of the card.
+        last: []const u8,
+        deny: []const u8,
+        answer: Answer,
+    };
+    const cases = [_]Case{
+        .{
+            .method = "request/dialog",
+            .fields = policy,
+            .choices = &.{
+                "▸ Allow once",
+                "  Allow for this session",
+                "  Always in this project",
+                "  Deny",
+            },
+            .keys = "Up/Down: move  Enter: choose  Esc: cancel",
+            .last = "rule: ask",
+            .deny = "\x1b[B\x1b[B\x1b[B\r",
+            .answer = .{ .text = "Deny" },
+        },
+        .{
+            .method = "request/approval",
+            .fields = once,
+            .choices = &.{"▸ [y] Allow once    [n] Deny    [Esc] Cancel"},
+            .keys = "Enter: choose  Left/Right: move  Esc: cancel",
+            .last = " LAST",
+            .deny = "n",
+            .answer = .{ .decision = "deny" },
+        },
+    };
+    const words: [700]u8 = @splat('d');
+    for ([_]u16{ 24, 15 }) |rows| {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{ .rows = rows });
+        defer rig.deinit();
+        try rig.event("subagent.updated", WORKFLOW_ROW);
+        try rig.wait_for("Workflow deploy step 4 check");
+        try write_all(rig.pty.master, words ++ " END");
+        try rig.wait_for("d END");
+        for (cases, 0..) |case, index| {
+            const id: []const u8 = if (index == 0) "r1" else "r2";
+            try rig.ask(case.method, id, case.fields);
+            try rig.wait_for("Allow once");
+            try rig.wait_for(case.keys);
+            for (case.choices) |choice| try rig.wait_for(choice);
+            try rig.wait_for("PgUp/PgDn: read the rest");
+            for (0..30) |_| try write_all(rig.pty.master, "\x1b[6~");
+            try rig.wait_for(case.last);
+            try rig.wait_for(case.keys);
+            for (case.choices) |choice| try rig.wait_for(choice);
+            for (0..30) |_| try write_all(rig.pty.master, "\x1b[5~");
+            try rig.wait_for(if (index == 0) "Allow bash?" else "Run a command");
+            try write_all(rig.pty.master, case.deny);
+            try rig.expect_respond(id, case.answer);
+            try rig.wait_gone("Allow once");
+            try rig.wait_for("d END");
+        }
+        // More options than rows: the chosen one and the keys stay.
+        try rig.ask("request/dialog", "r3", "\"kind\":\"select\",\"title\":\"Pick one\"," ++
+            "\"options\":[\"o1\",\"o2\",\"o3\",\"o4\",\"o5\",\"o6\",\"o7\",\"o8\"]");
+        try rig.wait_for("▸ o1");
+        try rig.wait_for("Up/Down: move  Enter: choose");
+        for (0..7) |_| try write_all(rig.pty.master, "\x1b[B");
+        try rig.wait_for("▸ o8");
+        try rig.wait_for("Pick one");
+        try rig.wait_for("Up/Down: move  Enter: choose");
+        try write_all(rig.pty.master, "\r");
+        try rig.expect_respond("r3", .{ .text = "o8" });
+        try rig.wait_gone("Pick one");
+        try ask_long(&rig, "Which store?", "");
+        try rig.wait_for("SQLite");
+        for ([_][]const u8{ "Which store?", "Postgres", "Memory", "You decide" }) |text| {
+            try rig.wait_for(text);
+        }
+        try rig.wait_for("Esc: cancel");
+        try write_all(rig.pty.master, "\x1b");
+        try rig.expect_respond("q1", .cancelled);
+        try rig.wait_for("d END");
+        try write_all(rig.pty.master, "\x03");
+        try rig.wait_for("Ask anything");
+        try rig.quit();
+    }
+}
+const WORKFLOW_ROW = "{\"session\":\"yw_wf\",\"state\":\"running\",\"agent\":\"workflow\"," ++
+    "\"role\":\"workflow\",\"workflow\":{\"name\":\"deploy\",\"step\":4,\"verb\":\"check\"," ++
+    "\"state\":\"running\"}}";
+
 /// Rows 18 to 21 after Ctrl+G: the editor appended to the prompt file.
 const EDITOR_GRID =
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++

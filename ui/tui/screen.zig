@@ -44,6 +44,8 @@ const KEY_HINT_TINY = "/ cmds · ? help";
 const PROMPT_PLACEHOLDER = "Ask anything… (/ for commands)";
 /// The chat line while the snapshot of the session has not come.
 const LOADING_LINE = "Loading session…";
+/// The line below a turn that failed: the key that takes its prompt back.
+const SEND_AGAIN_LINE = "Up: edit the last prompt and send it again";
 
 fn hint_line_for_width(usable: u16) []const u8 {
     if (usable >= 79) return KEY_HINT_LINE;
@@ -237,6 +239,26 @@ pub const Lines = struct {
     fn row_text(lines: *const Lines, index: usize) []const u8 {
         const start = if (index > 0) lines.lines.items[index - 1].end else 0;
         return lines.output.writer.buffer[start..lines.lines.items[index].end];
+    }
+
+    /// Copies the rows `first` to `end` of another layout of the same width.
+    fn put_rows(lines: *Lines, from: *const Lines, first: usize, end: usize) !void {
+        assert(lines.column == 0);
+        assert(lines.width == from.width);
+        const arena = lines.output.allocator;
+        for (first..end) |index| {
+            try lines.output.writer.writeAll(from.row_text(index));
+            const cells_first = if (index > 0) from.lines.items[index - 1].cells_end else 0;
+            const row_cells = from.cells.items[cells_first..from.lines.items[index].cells_end];
+            for (row_cells) |cell| {
+                var copy = cell;
+                copy.text_start = @intCast(lines.cell_text.items.len);
+                const text = from.cell_text.items[cell.text_start..][0..cell.text_len];
+                try lines.cell_text.appendSlice(arena, text);
+                try lines.cells.append(arena, copy);
+            }
+            try lines.newline();
+        }
     }
 
     fn apply_style(lines: *Lines, style: Style) !void {
@@ -1058,6 +1080,7 @@ const ChatCacheKey = struct {
     subagent_session_hash: u64 = 0,
     subagent_session_len: u8 = 0,
     loading_session: bool = false,
+    turn_running: bool = false,
     notice_hash: u64 = 0,
     notice_len: usize = 0,
     request_hash: u64 = 0,
@@ -1534,6 +1557,14 @@ fn layout_chat(
             prev_parts = @intCast(emitted);
         }
     }
+    const failed_last = prev_kind == .agent_message and source.row(prev_item).state == .failed;
+    const own_chat = source == &app.timeline;
+    if (failed_last and own_chat and source.turn_status != .running) {
+        lines.key = .{ .item = count, .part = 0 };
+        if (lines.width > 4) try lines.put_spaces(2, .{});
+        try lines.put(SEND_AGAIN_LINE, lines.s_dim(), false);
+        try lines.newline();
+    }
     if (app.loading_session()) {
         if (lines.lines.items.len > 0) {
             lines.key = .{ .item = prev_item, .part = prev_parts };
@@ -1600,6 +1631,8 @@ fn draw_row(
                 const head = app.open_request();
                 if (head != null and std.mem.eql(u8, head.?.id, row.id)) return;
             }
+            // The failed answer below this notice says the same error.
+            if (std.meta.stringToEnum(wire.NoticeCode, row.title) == .retry_exhausted) return;
             try draw_notice_card(lines, row, body);
         },
         else => return,
@@ -3024,10 +3057,11 @@ fn layout_prompt(
     return cursor;
 }
 
-/// The rows of a request's title, reason or message text that a card shows.
-const REQUEST_TEXT_ROWS_MAX = 6;
 /// The options of a select card shown at one time.
 const REQUEST_OPTION_ROWS_MAX = 8;
+
+/// The rows that the text of a card keeps in a small window: one of the text, and its mark.
+const REQUEST_TEXT_ROWS_MIN = 2;
 
 /// The rows of the reason of a question.
 const REQUEST_WHY_ROWS_MAX = 3;
@@ -3045,12 +3079,108 @@ fn approval_label(decision: wire.ApprovalDecision) []const u8 {
 fn put_request_text(lines: *Lines, text: []const u8, style: Style) !void {
     const bg = lines.palette.surface;
     var parts = std.mem.splitScalar(u8, text, '\n');
-    for (0..REQUEST_TEXT_ROWS_MAX) |_| {
-        const part = parts.next() orelse return;
+    while (parts.next()) |part| {
         try lines.put_spaces(2, .{ .bg = bg });
         try put_card_run(lines, part, style);
         try lines.fill_row(bg);
     }
+}
+
+/// The rows that the buttons of an approval fill: `layout_request` wraps them the same way.
+fn approval_rows(lines: *const Lines, head: *const App.OpenRequest) u32 {
+    const lead: u32 = if (lines.width > 4) 2 else 0;
+    var rows: u32 = 1;
+    var column: u32 = 0;
+    var decisions = head.decisions.iterator();
+    while (decisions.next()) |decision| {
+        const chip = lead + lines.measure(approval_label(decision));
+        const gap: u32 = if (column > 0) 2 else 0;
+        if (column > 0 and column + gap + chip > lines.width) {
+            rows += 1;
+            column = chip;
+        } else column += gap + chip;
+    }
+    return rows;
+}
+
+/// The options of a select card that show in a card of `rows_max` rows: its rule, the least
+/// part of its `text_rows`, the count of hidden lines and the hint stay beside them.
+fn select_rows(head: *const App.OpenRequest, text_rows: u32, rows_max: u32) u32 {
+    const count_rows: u32 = @intFromBool(head.content.len > 0);
+    const fixed_rows = 1 + @min(text_rows, REQUEST_TEXT_ROWS_MIN) + count_rows + 1;
+    return @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX, @max(1, rows_max -| fixed_rows));
+}
+
+/// The rows that an open card needs to show a part of its text, all its choices and its hint.
+fn request_rows_min(lines: *const Lines, app: *const App, head: *const App.OpenRequest) u32 {
+    if (head.form() == .questions) {
+        const answers = App.ask_row_count(head.questions[app.request_question]);
+        // The rule, one row of text and the hint.
+        return 3 + @min(answers, REQUEST_OPTION_ROWS_MAX);
+    }
+    const rows_max = std.math.maxInt(u32);
+    const below = request_rows_below(lines, app, head, REQUEST_TEXT_ROWS_MIN, rows_max);
+    return 1 + REQUEST_TEXT_ROWS_MIN + below;
+}
+
+/// The rows of a card under its text: the choices, and the hint. A call that writes a file also
+/// has the row that counts its hidden lines.
+fn request_rows_below(
+    lines: *const Lines,
+    app: *const App,
+    head: *const App.OpenRequest,
+    text_rows: u32,
+    rows_max: u32,
+) u32 {
+    const hint_rows = 1;
+    const count_rows: u32 = @intFromBool(head.content.len > 0);
+    return hint_rows + switch (head.form()) {
+        .approval => approval_rows(lines, head) + count_rows,
+        .select => select_rows(head, text_rows, rows_max) + count_rows,
+        .confirm => 1,
+        .input, .editor => @as(u32, @intCast(
+            std.mem.countScalar(u8, app.request_editor.text(), '\n'),
+        )) + 1,
+        .questions => unreachable,
+    };
+}
+
+/// The text of a card in at most `rows_max` rows. A longer text shows a part, and its last row
+/// says which part and the keys that move it, so that the user can read all of it.
+fn put_request_window(
+    lines: *Lines,
+    text: *const Lines,
+    app: *App,
+    form: App.RequestForm,
+    rows_max: u32,
+) !void {
+    assert(rows_max > 0);
+    const count: u32 = @intCast(text.lines.items.len);
+    app.request_text_rows = 0;
+    if (count <= rows_max) return lines.put_rows(text, 0, count);
+    const shown = rows_max - 1;
+    var buffer: [96]u8 = undefined;
+    const mark = if (shown == 0)
+        std.mem.print(&buffer, "… {d} rows do not fit: use a taller window", .{count}) catch
+            unreachable
+    else mark: {
+        app.request_scroll = @min(app.request_scroll, count - shown);
+        app.request_text_rows = shown;
+        const first = app.request_scroll;
+        try lines.put_rows(text, first, first + shown);
+        const keys: []const u8 = switch (form) {
+            .approval, .confirm => "Up/Down, PgUp/PgDn",
+            .select, .input, .editor, .questions => "PgUp/PgDn",
+        };
+        break :mark std.mem.print(&buffer, "… rows {d}-{d} of {d} · {s}: read the rest", .{
+            first + 1, first + shown, count, keys,
+        }) catch unreachable;
+    };
+    const bg = lines.palette.surface;
+    const bold: cells.Mods = .{ .bold = true };
+    try lines.put_spaces(2, .{ .bg = bg });
+    try put_ellipsized(lines, mark, .{ .fg = lines.palette.warning, .bg = bg, .mods = bold });
+    try lines.fill_row(bg);
 }
 
 /// Text on a card row: a wrapped row starts at column 2, on the card surface.
@@ -3060,7 +3190,12 @@ fn put_card_run(lines: *Lines, bytes: []const u8, style: Style) !void {
 }
 
 /// The first lines that a waiting call writes, in the rows that the choices leave free.
-fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u16) !void {
+fn put_request_content(
+    lines: *Lines,
+    head: *const App.OpenRequest,
+    text_rows: u32,
+    rows_max: u16,
+) !void {
     if (head.content.len == 0) return;
     const bg = lines.palette.surface;
     const code_style: Style = .{ .fg = lines.palette.text, .bg = bg };
@@ -3068,7 +3203,7 @@ fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u1
     const choices: u32 = switch (head.form()) {
         // Two rows of buttons on a narrow screen.
         .approval => 2,
-        .select => @min(head.choice_count(), REQUEST_OPTION_ROWS_MAX),
+        .select => select_rows(head, text_rows, rows_max),
         .questions, .confirm, .input, .editor => return,
     };
     // The row that counts the other lines, and the hint.
@@ -3093,7 +3228,7 @@ fn put_request_content(lines: *Lines, head: *const App.OpenRequest, rows_max: u1
 /// The card of the oldest open request, above the editor. Returns the cursor of an input.
 fn layout_request(
     lines: *Lines,
-    app: *const App,
+    app: *App,
     head: *const App.OpenRequest,
     hits: ?*hit.HitMap,
     rows_max: u16,
@@ -3120,15 +3255,23 @@ fn layout_request(
     const bold: cells.Mods = .{ .bold = true };
     const label_style: Style = .{ .fg = lines.palette.warning, .bg = bg, .mods = bold };
     try lines.put_rule(label, label_style, .{ .fg = lines.palette.border_focus, .bg = bg }, bg);
+    const arena = lines.output.allocator;
+    var text = Lines.init(arena, lines.width, lines.method, lines.depth, lines.palette);
     if (head.title.len > 0) {
         const title_style: Style = .{ .fg = lines.palette.strong, .bg = bg, .mods = bold };
-        try put_request_text(lines, head.title, title_style);
+        try put_request_text(&text, head.title, title_style);
     }
     if (head.reason.len > 0 and !std.mem.eql(u8, head.reason, head.message)) {
-        try put_request_text(lines, head.reason, text_style);
+        try put_request_text(&text, head.reason, text_style);
     }
-    if (head.message.len > 0) try put_request_text(lines, head.message, text_style);
-    try put_request_content(lines, head, rows_max);
+    if (head.message.len > 0) try put_request_text(&text, head.message, text_style);
+    const used: u32 = @intCast(lines.lines.items.len);
+    // A text with no row still has its mark: the user must not allow what the card hides.
+    const text_rows: u32 = @intCast(text.lines.items.len);
+    const below = request_rows_below(lines, app, head, text_rows, rows_max);
+    const text_rows_max = @max(1, rows_max -| used -| below);
+    try put_request_window(lines, &text, app, form, text_rows_max);
+    try put_request_content(lines, head, text_rows, rows_max);
     var cursor: ?Position = null;
     const chosen_style: Style = .{
         .fg = lines.palette.strong,
@@ -3186,8 +3329,9 @@ fn layout_request(
         },
         .select => {
             const count = head.choice_count();
-            const first = app.request_choice -| (REQUEST_OPTION_ROWS_MAX - 1);
-            for (first..@min(count, first + REQUEST_OPTION_ROWS_MAX)) |index| {
+            const shown = select_rows(head, text_rows, rows_max);
+            const first = app.request_choice -| (shown -| 1);
+            for (first..@min(count, first + shown)) |index| {
                 const idx_u32: u32 = @intCast(index);
                 const row_y: u16 = @intCast(lines.lines.items.len);
                 const chosen = index == app.request_choice;
@@ -3267,6 +3411,12 @@ fn layout_request(
     };
     try lines.put_spaces(2, .{ .bg = bg });
     try lines.put(hint, dim_style, false);
+    const count = head.choice_count();
+    if (form == .select and select_rows(head, text_rows, rows_max) < count) {
+        var place_buffer: [32]u8 = undefined;
+        const place = std.mem.print(&place_buffer, "  {d}/{d}", .{ app.request_choice + 1, count });
+        try lines.put(place catch unreachable, dim_style, false);
+    }
     try lines.fill_row(bg);
     return cursor;
 }
@@ -3518,12 +3668,14 @@ fn line_one(text: []const u8) []const u8 {
 }
 
 /// The clock of a running turn, on the awake clock: the rule shows its activity.
-const Running = struct { started_ms: i64, now_ms: i64 };
+const Running = struct { started_ms: i64, now_ms: i64, retry: ?timeline.Retry };
 
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
     running: ?Running,
+    /// The next try to reach a lost host; 0 while the link is up.
+    link_try: u32,
     overflow_lines: usize,
     scroll_offset: u32,
 ) !void {
@@ -3531,10 +3683,19 @@ fn layout_editor_rule(
     const rule_style: Style = .{ .fg = border_color };
     var label_buf: [activity.LABEL_BYTES_MAX + 48]u8 = undefined;
     var lw: Writer = .fixed(&label_buf);
-    if (running) |turn| {
+    if (link_try > 0) {
+        buf_print(&lw, "Disconnected, try {d}", .{link_try});
+    } else if (running) |turn| {
         var act_buf: [activity.LABEL_BYTES_MAX]u8 = undefined;
-        buf_write(&lw, activity.label(&act_buf, turn.started_ms, turn.now_ms, overflow_lines));
-    } else if (overflow_lines > 0) {
+        buf_write(&lw, activity.label(
+            &act_buf,
+            turn.started_ms,
+            turn.now_ms,
+            turn.retry,
+        ));
+    }
+    if (overflow_lines > 0) {
+        if (lw.end > 0) buf_write(&lw, " · ");
         buf_print(&lw, "↑ {d} more", .{overflow_lines});
     }
     if (scroll_offset > 0) {
@@ -3542,7 +3703,9 @@ fn layout_editor_rule(
         buf_print(&lw, "↑ {d} lines · End", .{scroll_offset});
     }
     const label = lw.buffered();
-    const label_style: Style = if (running != null)
+    const label_style: Style = if (link_try > 0)
+        .{ .fg = lines.palette.warning, .mods = .{ .bold = true } }
+    else if (running != null)
         .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
     else if (scroll_offset > 0)
         .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }
@@ -5365,7 +5528,7 @@ fn footer_two_line(lines: *Lines, app: *const App, hits: ?*hit.HitMap) !void {
     if (tools_all) buf_write(&cw, "[tools:all]  ");
     if (sub_badge.len > 0) buf_print(&cw, "{s}  ", .{sub_badge});
     buf_write(&cw, mode_text);
-    if (app.busy) buf_write(&cw, "  running");
+    if (app.busy and app.link_try == 0) buf_write(&cw, "  running");
     const chips_width = lines.measure(cw.buffered());
     const show_chips = inner_right > margin + chips_width + 4;
     const left_cap: u16 = if (show_chips) inner_right - chips_width - 2 else inner_right;
@@ -5705,24 +5868,38 @@ pub fn draw(
     const wanted_status: u16 = 2 + @as(u16, @intFromBool(workflow_available));
     const status_rows: u16 = if (height > wanted_status) wanted_status else 1;
     const text_rows = height - status_rows;
-    const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
+    var cmd_lines = Lines.init(arena, width, method, depth, pal);
+    const overlay_open = app.has_open_overlay();
+    const card = if (overlay_open) null else app.open_request();
+    // An open card has the keys: the draft, then the gap and the hint of the composer, give
+    // their rows to it.
+    const card_rows_min: u16 = if (card) |head|
+        @intCast(@min(request_rows_min(&cmd_lines, app, head), text_rows))
+    else
+        0;
+    // The two rules, the hint and the gap.
+    const composer_rows = 4;
+    const prompt_rows_max: u16 = if (card == null)
+        PROMPT_ROWS_MAX
+    else
+        @min(PROMPT_ROWS_MAX, @max(1, text_rows -| card_rows_min -| composer_rows));
+    const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, prompt_rows_max, text_rows));
     const prompt_start = if (prompt_rows > 0)
         @min(cursor.y -| (prompt_rows -| 1), prompt.lines.items.len - prompt_rows)
     else
         0;
-    const hint_rows: u16 = @intFromBool(text_rows > prompt_rows);
+    const hint_fits = card == null or text_rows >= card_rows_min + prompt_rows + 3;
+    const hint_rows: u16 = @intFromBool(text_rows > prompt_rows and hint_fits);
     const frame_rows: u16 = if (text_rows >= prompt_rows + hint_rows + 2) 2 else 0;
     const top_rule_rows: u16 = frame_rows / 2;
     const raw_above_prompt = text_rows - prompt_rows - hint_rows - frame_rows;
     // Leave 1 blank breathing row above the composer top rule when room permits.
-    const composer_gap: u16 = if (frame_rows == 2 and raw_above_prompt >= 2) 1 else 0;
+    const gap_fits = raw_above_prompt >= @max(2, card_rows_min + 1);
+    const composer_gap: u16 = @intFromBool(frame_rows == 2 and gap_fits);
     const area_above_prompt = raw_above_prompt - composer_gap;
-    var cmd_lines = Lines.init(arena, width, method, depth, pal);
     var popup_hits: hit.HitMap = .{};
     popup_hits.reset(width, area_above_prompt, method);
     var popup_rows: u16 = 0;
-    const overlay_open = app.has_open_overlay();
-    const card = if (overlay_open) null else app.open_request();
     var card_cursor: ?Position = null;
     if (card) |head| {
         if (area_above_prompt > 0) {
@@ -5853,6 +6030,7 @@ pub fn draw(
             .subagent_session_hash = sub_key.hash,
             .subagent_session_len = sub_key.len,
             .loading_session = app.loading_session(),
+            .turn_running = source.turn_status == .running,
             .notice_hash = std.hash.Wyhash.hash(0, notice_text),
             .notice_len = notice_text.len,
             .request_hash = if (app.open_request()) |head| std.hash.Wyhash.hash(0, head.id) else 0,
@@ -5920,13 +6098,20 @@ pub fn draw(
             const overflow = prompt.lines.items.len -| prompt_rows;
             var top_rule = Lines.init(arena, width, method, depth, pal);
             const running: ?Running = if (app.turn_started_ms) |started_ms|
-                .{ .started_ms = started_ms, .now_ms = awake_ms }
+                .{ .started_ms = started_ms, .now_ms = awake_ms, .retry = app.retry }
             else
                 null;
-            try layout_editor_rule(&top_rule, focused, running, overflow, app.page_offset);
+            try layout_editor_rule(
+                &top_rule,
+                focused,
+                running,
+                app.link_try,
+                overflow,
+                app.page_offset,
+            );
             paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&bottom_rule, focused, null, 0, 0);
+            try layout_editor_rule(&bottom_rule, focused, null, 0, 0, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
         if (prompt_rows > 0) {
