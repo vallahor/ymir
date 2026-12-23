@@ -368,7 +368,7 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\rectangle 272,176.5 58x17.5 color=text radius=chip
     \\text 277,177.25 48x16 role=mono color=text "inline"
     \\text 330,174.5 40x16 role=ui color=text ", and"
-    \\text 378,174.5 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 378,174.5 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
     \\text 410,174.5 8x16 role=ui color=text "."
     \\text 12,208.75 8x16 role=ui color=muted "•"
     \\text 32,206 88x16 role=ui color=text "bullet item"
@@ -454,7 +454,7 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\rectangle 280,353 68x35 color=text radius=chip
     \\text 290,362.5 48x16 role=mono color=text "inline"
     \\text 348,349 40x16 role=ui color=text ", and"
-    \\text 396,349 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 396,349 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
     \\text 428,349 8x16 role=ui color=text "."
     \\text 24,425.5 8x16 role=ui color=muted "•"
     \\text 64,412 88x16 role=ui color=text "bullet item"

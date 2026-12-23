@@ -51,6 +51,36 @@ test "ymui wave7 gallery: the fixture renders all new pages in cells and pixels"
     }
 }
 
+// A label is text with a letter or a digit: a terminal draws bars and marks with other glyphs.
+test "ymui gallery: no page writes a label in the accent fill color" {
+    var labels: u32 = 0;
+    for ([_]Metrics{ .cells(110, 40), .pixels(.{ .width = 1280, .height = 800 }, 1) }) |metrics| {
+        for (std.enums.values(GalleryKit.Page)) |page| {
+            const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+            defer ctx.destroy(gpa);
+            var recording: Testing = .init(gpa, metrics);
+            defer recording.deinit();
+            var gallery: Gallery = .{ .kit = .{ .page = page } };
+            _ = try recording.settle(ctx, &gallery);
+            var lines = std.mem.tokenizeScalar(u8, recording.recorded(), '\n');
+            while (lines.next()) |line| {
+                const key = " color=accent \"";
+                const start = std.mem.find(u8, line, key) orelse continue;
+                if (std.mem.find(u8, line, " icon=") != null) continue;
+                const tail = line[start + key.len ..];
+                const end = std.mem.findScalar(u8, tail, '"') orelse return error.BadRecord;
+                for (tail[0..end]) |byte| {
+                    if (!std.ascii.isAlphanumeric(byte)) continue;
+                    std.debug.print("page {t}: {s}\n", .{ page, line });
+                    labels += 1;
+                    break;
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(0, labels);
+}
+
 test "ymui wave8 arrangement: card insets, slide centering and disabled action paint" {
     for ([_]f32{ 1, 2 }) |density| {
         const metrics: Metrics = .pixels(.{ .width = 1280, .height = 800 }, density);

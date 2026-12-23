@@ -116,6 +116,10 @@ const StatusMeasure = struct {
     }
 };
 
+test {
+    _ = @import("ask_card_ink_test.zig");
+}
+
 test "status ink: the timeline ends one painted cap gap above the status" {
     const size: ymui.metrics.Size = .{ .width = 490, .height = 601 };
     var m: StatusMeasure = .{ .fonts = try .init(), .scale = .{ .logical = size, .density = 1 } };

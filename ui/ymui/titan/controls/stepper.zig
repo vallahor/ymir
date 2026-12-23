@@ -122,7 +122,7 @@ fn draw_step(
         defer ctx.close();
         _ = try element.label(ctx, @src(), mark, .{
             .icon = icon,
-            .color = if (off) .faint else if (status == .pending) .muted else .accent,
+            .color = if (off) .faint else if (status == .pending) .muted else .accent_text,
             .wrap = .none,
         });
     }

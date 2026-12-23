@@ -203,6 +203,27 @@ pub fn danger_text(muted: Rgba, danger: Rgba) Rgba {
     return mix(muted, danger, DANGER_TEXT_PERCENT);
 }
 
+/// The accent roles that a palette can name, and the role each one repeats in a palette that
+/// names none.
+const ACCENT_ROLES = [_]struct { role: ColorToken, source: ColorToken }{
+    .{ .role = .accent_text, .source = .accent },
+    .{ .role = .accent_ink, .source = .strong },
+    .{ .role = .accent_active, .source = .focus },
+};
+
+/// The palette names no accent roles: a change of their source colors must reach them.
+pub fn follows_accent(colors: *const Colors) bool {
+    for (ACCENT_ROLES) |pair| {
+        if (!std.meta.eql(colors.get(pair.role), colors.get(pair.source))) return false;
+    }
+    return true;
+}
+
+/// Give the palette the accent roles of its own accent, strong and focus colors.
+pub fn follow_accent(colors: *Colors) void {
+    for (ACCENT_ROLES) |pair| colors.set(pair.role, colors.get(pair.source));
+}
+
 /// The theme of a preset, with the default styles.
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
@@ -220,6 +241,7 @@ pub fn theme(id: ThemeId) Theme {
     }
     if (chosen.source == .rgb) {
         colors.set(.danger_text, danger_text(colors.get(.muted), colors.get(.danger)));
+        if (colors.get(.accent_text).a == 0) follow_accent(&colors);
     }
     return .{
         .colors = colors,
@@ -245,6 +267,7 @@ pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
     if (result.source == .terminal or percent == 100) return result;
     const pct = std.math.clamp(percent, 50, 200);
     const surface = result.rgba(.surface);
+    const follows = follows_accent(&result.colors);
     for ([_]ColorToken{
         .text,           .strong,      .muted, .faint_text, .faint,    .border,
         .border_focus,   .focus,       .tool,  .off,        .splitter, .pane_border,
@@ -259,6 +282,7 @@ pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
             @field(color, name) = @intCast(std.math.clamp(value, 0, 255));
         }
     }
+    if (follows) follow_accent(&result.colors);
     return result;
 }
 
@@ -392,6 +416,9 @@ const BaseColors = struct {
     tab_active: ?Rgba = null,
     border_variant: ?Rgba = null,
     tab_outline: ?Rgba = null,
+    accent_text: ?Rgba = null,
+    accent_ink: ?Rgba = null,
+    accent_active: ?Rgba = null,
 };
 
 /// Fill the chrome roles from each family's palette once, not for each drawn element.
@@ -425,6 +452,9 @@ fn semantic_colors(base: BaseColors) Colors {
             .line_active_bg => base.line_active_bg orelse base.selection,
             // A terminal color is an ANSI index, which a mix has not; `theme` mixes the others.
             .danger_text => base.danger,
+            .accent_text => base.accent_text orelse base.accent,
+            .accent_ink => base.accent_ink orelse base.strong,
+            .accent_active => base.accent_active orelse base.focus,
             else => @field(base, @tagName(token)),
         };
         colors.set(token, color);
@@ -614,6 +644,11 @@ const TARGINO: Preset = .{
         .text = hex("#a98d92"), // zed text
         .muted = hex("#8d817e"), // user 12-22: 5.0:1 on the canvas (zed text.muted is 3.97:1)
         .accent = hex("#995464"), // zed text.accent
+        // User 12-22 (docs/lessons/decisions/targino-readable-ink-option-a.md): 5.5:1 on the
+        // canvas; white is 5.5:1 on the accent fill and 7.5:1 on the pressed fill.
+        .accent_text = hex("#c07585"),
+        .accent_ink = hex("#ffffff"),
+        .accent_active = hex("#7d4351"),
         .tool = hex("#c58d5d"), // nvim @function warm amber (6.59:1 on canvas)
         .focus = hex("#a98d92"), // zed text: a focus ring (border.focused is too faint)
         .danger = hex("#d98592"),

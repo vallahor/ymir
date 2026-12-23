@@ -1234,7 +1234,7 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     const hover_anchor = try element.label(ctx, @src(), "Hover for a card", .{
         .tag = "overlay_hover_anchor",
-        .color = .accent,
+        .color = .accent_text,
         .wrap = .none,
     });
     const hover_open = &kit.overlay_hover_open;
@@ -1249,7 +1249,7 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
     const tooltip = @import("../overlays/tooltip.zig");
     const shortcut_anchor = try element.label(ctx, @src(), "Hover for a shortcut", .{
         .tag = "overlay_shortcut_anchor",
-        .color = .accent,
+        .color = .accent_text,
         .wrap = .none,
     });
     const apple = @import("builtin").os.tag == .macos;
@@ -1285,7 +1285,7 @@ fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
     if (dropdown.fired) kit.overlay_notice("Primary action fired.", .info);
     const target = try element.label(ctx, @src(), "Right-click for a menu", .{
         .tag = "overlay_context_target",
-        .color = .accent,
+        .color = .accent_text,
         .wrap = .none,
     });
     const result = try ContextMenu.new().tag("overlay_context")

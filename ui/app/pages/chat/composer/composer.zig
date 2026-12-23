@@ -109,6 +109,11 @@ pub const ChipTarget = struct {
     hovered: bool = false,
     pressed: bool = false,
     ring: bool = false,
+
+    /// The accent text is too low on the stronger accent tint under the pointer.
+    fn ink(chip: ChipTarget) titan.command.ColorToken {
+        return if (chip.hovered or chip.pressed) .strong else .accent_text;
+    }
 };
 
 pub const ActivatedChip = struct {
@@ -1054,7 +1059,7 @@ pub const Composer = struct {
             .remove = remove,
             .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
             .advance = ctx.text_size(kind.role, chip).width,
-            .ink = .accent,
+            .ink = .accent_text,
         });
         return true;
     }
@@ -1171,40 +1176,40 @@ pub const Composer = struct {
                 .quote, .subagent => .{
                     .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent,
+                    .ink = .accent_text,
                     .icon = .message_square,
                     .file_icon = null,
                 },
                 .workflow => .{
                     .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent,
+                    .ink = .accent_text,
                     .icon = .layers_2,
                     .file_icon = null,
                 },
                 .symbol => .{
                     .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent,
+                    .ink = .accent_text,
                     .icon = .at_sign,
                     .file_icon = null,
                 },
                 .diff, .file => .{
                     .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent,
+                    .ink = .accent_text,
                     .file_icon = if (info.path.len > 0) .from_path(info.path) else .default,
                 },
                 .image => .{
                     .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent,
+                    .ink = .accent_text,
                     .file_icon = .image,
                 },
                 .paste, .text => .{
                     .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent,
+                    .ink = .accent_text,
                     .icon = .file,
                     .file_icon = null,
                 },
@@ -1230,7 +1235,7 @@ pub const Composer = struct {
             try Images.draw_chip(ctx, id, wf_name, .{
                 .pitch = pitch,
                 .advance = inline_chip_advance(ctx, kind.role, wf_name),
-                .ink = .accent,
+                .ink = st.ink(),
                 .tag = "workflow_mention_chip",
                 .icon = .layers_2,
                 .file_icon = null,
@@ -1250,7 +1255,7 @@ pub const Composer = struct {
                 try Images.draw_chip(ctx, id, entry.title(), .{
                     .pitch = pitch,
                     .advance = inline_chip_advance(ctx, kind.role, entry.title()),
-                    .ink = .accent,
+                    .ink = st.ink(),
                     .tag = "subagent_mention_chip",
                     .icon = entry.role_icon,
                     .file_icon = null,
@@ -1276,7 +1281,7 @@ pub const Composer = struct {
             try Images.draw_chip(ctx, id, label, .{
                 .pitch = pitch,
                 .advance = inline_chip_advance(ctx, kind.role, label),
-                .ink = .accent,
+                .ink = st.ink(),
                 .tag = "symbol_mention_chip",
                 .icon = .at_sign,
                 .file_icon = null,
@@ -1295,7 +1300,7 @@ pub const Composer = struct {
             try Images.draw_chip(ctx, id, path, .{
                 .pitch = pitch,
                 .advance = inline_chip_advance(ctx, kind.role, path),
-                .ink = .accent,
+                .ink = st.ink(),
                 .tag = "file_mention_chip",
                 .file_icon = .from_path(path),
                 .hovered = st.hovered,

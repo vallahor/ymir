@@ -1913,7 +1913,6 @@ fn run_command(
         .theme => try app.set_theme(client, arena, argument),
         .@"export" => try app.export_session(client, arena),
         .copy => return app.copy_reply(),
-        .undo => try app.undo_files(client, arena),
         .login => try app.sign_in(client, arena, .sign_in),
         .logout => try app.sign_in(client, arena, .sign_out),
     }
@@ -2129,18 +2128,6 @@ fn export_session(app: *App, client: *Client, arena: Allocator) Error!void {
     var note: [NOTICE_BYTES_MAX]u8 = undefined;
     app.set_notice(std.mem.print(&note, "Exported to {s}", .{written.path orelse "?"}) catch
         "Exported the session");
-}
-
-fn undo_files(app: *App, client: *Client, arena: Allocator) Error!void {
-    if (app.session_len == 0) {
-        app.set_notice("No session to undo");
-        return;
-    }
-    const undone = try client.call(arena, .@"files/undo", .{ .session = app.session() });
-    if (undone.text.len > 0) return app.set_notice(undone.text);
-    var note: [NOTICE_BYTES_MAX]u8 = undefined;
-    app.set_notice(std.mem.print(&note, "Restored {d} files", .{undone.restored.len}) catch
-        "Restored the files");
 }
 
 fn sign_in(app: *App, client: *Client, arena: Allocator, action: wire.SigninAction) Error!void {

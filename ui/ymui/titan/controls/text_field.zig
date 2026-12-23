@@ -1934,7 +1934,7 @@ fn draw_code_part(
             .key = .{ .number = at },
             .role = options.role,
             .type_style = options.type_style,
-            .color = if (marked) .accent else tint,
+            .color = if (marked) .accent_text else tint,
             .code = if (marked or decorated) .none else span_role,
             .mods = .{ .underline = marked or decorated },
             .text_width = .advance,
@@ -1984,7 +1984,7 @@ fn draw_part(
         } else false;
         if (!drawn) {
             var accent_label = look_base;
-            accent_label.color = .accent;
+            accent_label.color = .accent_text;
             try part_tree.lower(ctx, elements.div()
                 .with_id(chip_id)
                 .tag("chip")

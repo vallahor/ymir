@@ -277,7 +277,7 @@ fn state_color(state: gh.State) titan.command.ColorToken {
     return switch (state) {
         .open => .success,
         .closed => .danger,
-        .merged => .accent,
+        .merged => .accent_text,
     };
 }
 

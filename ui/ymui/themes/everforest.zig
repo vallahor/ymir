@@ -58,6 +58,9 @@ pub const EVERFOREST_LIGHT: themes.Preset = .{
         .line_number_active = hex("#e69875"),
         .line_active_bg = hex("#e6e9d4"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#5f6d75"), // embedded slate-blue
     }),
     .code = themes.code_colors(.{

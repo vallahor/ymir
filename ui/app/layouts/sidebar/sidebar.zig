@@ -3830,7 +3830,7 @@ fn assoc_chip_box(
     const chip = div().with_id(hit.id).tag(tag).semantic(.button).items_center()
         .px(if (pixels) .md else .none).py(if (pixels) .xs else .none)
         .bg(if (hit.hovered) .hover else .raised).rounded(if (pixels) .round else .none)
-        .child(elements.fmt_text("{s}", .{text}).text_role(.small).text_color(.accent)
+        .child(elements.fmt_text("{s}", .{text}).text_role(.small).text_color(.accent_text)
         .whitespace_nowrap());
     return if (pixels) chip.border_1().border_color(.border) else chip;
 }
@@ -4272,7 +4272,7 @@ fn draw_session_body(
                 .interaction = pin_hit,
             });
         } else if (ungrouped) {
-            try detail.lower(ctx, kit.SideRow.meta(status_text, status_color(status)));
+            try detail.lower(ctx, kit.SideRow.meta(status_text, status_color(status).text_ink()));
         } else if (app.side.now_s > 0 and active_s > 0) {
             var age_buffer: [TAG_BYTES_MAX]u8 = undefined;
             const age = age_short(app.side.now_s - active_s, &age_buffer);

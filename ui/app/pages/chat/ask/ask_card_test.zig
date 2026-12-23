@@ -919,6 +919,130 @@ test "ask card: a small window shows all three options above the buttons" {
     }
 }
 
+// User decision 2026-12-22 (#2638): with a question open the notice goes above the card.
+test "ask card: a notice stays above the card, and each button of the card takes its click" {
+    for ([_]Metrics{
+        pixels,
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+    }) |metrics| for ([_][]const u8{ "ask_cancel", "ask_decide", "ask_next" }) |button| {
+        var screen: Screen = .{};
+        try screen.init();
+        defer screen.deinit();
+        screen.t.frame_metrics = metrics;
+        // The card then goes to the right edge, under the toasts.
+        screen.app.panels.hidden.set(.right, true);
+        screen.app.toasts.observe_disk(15 << 30);
+        try screen.apply(TWO);
+        try screen.t.type_char('1');
+        try screen.settle();
+        const card = try rect_of(&screen, "card");
+        const toast = try rect_of(&screen, "toast");
+        try testing.expectEqual(card.y - 8, toast.y + toast.height);
+        try testing.expectEqual(metrics.size.width - 24, toast.x + toast.width);
+        try testing.expect(toast.y >= 24);
+
+        try testing.expectEqual(0, screen.app.card.ask.cur);
+        try screen.t.click_tag(screen.ctx, button);
+        try screen.settle();
+        if (std.mem.eql(u8, button, "ask_cancel")) {
+            try testing.expect(screen.app.take_intent() == .respond);
+        } else {
+            try testing.expectEqual(1, screen.app.card.ask.cur);
+        }
+        try testing.expectEqual(1, screen.app.toasts.count);
+    };
+}
+
+test "ask card: only the notices that fit above a tall card show, and the older ones wait" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(THREE);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 500 }, 1);
+    try screen.settle();
+    screen.app.toasts.push(.info, "The parser is ready", screen.t.clock_ms + 4000);
+    screen.app.toasts.push(.info, "The build is ready", std.math.maxInt(u32));
+    screen.app.toasts.observe_disk(15 << 30);
+    try screen.settle();
+    // There is no room between the tab bar and the card: all wait.
+    try testing.expect(screen.ctx.find_tag("toast") == null);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 640 }, 1);
+    try screen.settle();
+    const tall = try rect_of(&screen, "card");
+    const above = try rect_of(&screen, "toast");
+    const tabs = try rect_of(&screen, "center_tabs");
+    try testing.expectEqual(tall.y - 8, above.y + 2 * above.height + 8);
+    try testing.expect(above.y >= tabs.y + tabs.height);
+    try testing.expect(screen.shows("The build is ready"));
+    try testing.expect(!screen.shows("The parser is ready"));
+    // ⌘Z takes back only what the user can see.
+    screen.app.toasts.list[0].undo_kind = .restore_layout;
+    try testing.expectEqual(.none, screen.app.toasts.undo_key(true));
+    screen.app.toasts.list[0].undo_kind = .info;
+    // The time of a notice does not run while it waits, so it then shows for all of its 4000 ms.
+    screen.t.clock_ms += 60_000;
+    try screen.settle();
+    try testing.expectEqual(3, screen.app.toasts.count);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 900 }, 1);
+    try screen.settle();
+    try testing.expect(screen.shows("The parser is ready"));
+    screen.t.clock_ms += 2000;
+    try screen.settle();
+    try testing.expect(screen.shows("The parser is ready"));
+    screen.t.clock_ms += 2000;
+    try screen.settle();
+    try testing.expect(!screen.shows("The parser is ready"));
+    try testing.expectEqual(2, screen.app.toasts.count);
+}
+
+test "ask card: an error that comes again while it waits then shows for its time only" {
+    const ERROR_MS = @import("../../../layouts/shell/toasts.zig").ERROR_MS;
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(THREE);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 500 }, 1);
+    try screen.settle();
+    screen.app.toasts.push_error("The build failed", screen.t.clock_ms);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("toast") == null);
+    screen.t.clock_ms += 60_000;
+    screen.app.toasts.push_error("The build failed", screen.t.clock_ms);
+    try screen.settle();
+    try testing.expectEqual(1, screen.app.toasts.count);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 900 }, 1);
+    try screen.settle();
+    try testing.expect(screen.shows("The build failed"));
+    screen.t.clock_ms += ERROR_MS - 100;
+    try screen.settle();
+    try testing.expect(screen.shows("The build failed"));
+    screen.t.clock_ms += 100;
+    try screen.settle();
+    try testing.expectEqual(0, screen.app.toasts.count);
+}
+test "ask card: the notices above a tall card never cover the tab bar" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(THREE);
+    screen.app.toasts.push(.info, "The parser is ready", std.math.maxInt(u32));
+    const LONG: [360]u8 = @splat('w');
+    screen.app.toasts.push(.failure, &LONG, std.math.maxInt(u32));
+    var shown: u32 = 0;
+    var height: f32 = 260;
+    while (height <= 900) : (height += 20) {
+        screen.t.frame_metrics = .pixels(.{ .width = 900, .height = height }, 1);
+        try screen.settle();
+        const strip = try rect_of(&screen, "center_tabs");
+        const id = screen.ctx.find_tag("toast") orelse continue;
+        const toast = screen.ctx.box_of(id) orelse return error.TagNotFound;
+        shown += 1;
+        try testing.expect(toast.y >= strip.y + strip.height);
+        try testing.expect(toast.y + toast.height <= (try rect_of(&screen, "card")).y);
+    }
+    try testing.expect(shown > 0);
+}
+
 test "ask card: the note keeps globs, dunder names and code; only paired bold marks go" {
     const GLOBS = "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
         "\"request\":\"r_globs\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++

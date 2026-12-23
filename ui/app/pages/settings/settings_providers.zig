@@ -1009,7 +1009,7 @@ fn native_accounts_section(ctx: *titan.Context, providers: *Providers) Error!voi
     if (pool.unsupported) return;
     pool.request_list();
 
-    _ = try titan.label(ctx, @src(), "Accounts", .{ .role = .small, .color = .accent });
+    _ = try titan.label(ctx, @src(), "Accounts", .{ .role = .small, .color = .accent_text });
     const now_ms: i64 = @intCast(ctx.now_ms);
     var shown: u32 = 0;
     for (pool.slots[0..pool.slot_count], 0..) |*slot, idx| {

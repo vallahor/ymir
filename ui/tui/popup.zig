@@ -791,7 +791,6 @@ pub const Command = enum {
     theme,
     @"export",
     copy,
-    undo,
     login,
     logout,
     hotkeys,
@@ -908,11 +907,6 @@ pub const Command = enum {
             .method = .@"session/export",
         },
         .copy = .{ .name = "/copy", .description = "Copy the last reply to the clipboard" },
-        .undo = .{
-            .name = "/undo",
-            .description = "Undo the file changes of the last turn",
-            .method = .@"files/undo",
-        },
         .login = .{
             .name = "/login",
             .description = "Sign in to the provider of the model",

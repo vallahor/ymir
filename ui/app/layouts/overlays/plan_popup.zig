@@ -1066,7 +1066,7 @@ pub fn subagent_plan_popup(
             .overflow_x_hidden()
             .child(elements.text(si.icon.glyph()).icon(si.icon).text_color(si.color)
                 .whitespace_nowrap())
-            .child(elements.text(row.title).text_color(if (row.assigned) .accent else .text)
+            .child(elements.text(row.title).text_color(if (row.assigned) .accent_text else .text)
             .whitespace_nowrap()));
         if (row.meta.len > 0) {
             try titan.Tooltip.new(row_id).text(row.meta).side(.above).show(ctx);

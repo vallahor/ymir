@@ -1118,6 +1118,13 @@ test "model picker receiver: anchor, bands, and live choices" {
     const search = try picker_box(&screen, "model_search");
     const list = try picker_box(&screen, "model_list");
     const heading = try picker_box(&screen, "palette_provider_band");
+    var heading_ink: ?titan.command.ColorToken = null;
+    for (screen.ctx.commands.items) |command| {
+        if (command.kind != .text or command.data == .none) continue;
+        if (!heading.contains(command.box.center())) continue;
+        heading_ink = screen.ctx.data.items[@backingInt(command.data)].color;
+    }
+    try testing.expectEqual(.accent_text, heading_ink);
     const row = try picker_box(&screen, "palette_selected");
     const band = try picker_box(&screen, "model_thinking");
     // The thinking column beside the list makes the card wider than its baseline.

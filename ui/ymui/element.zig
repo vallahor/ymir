@@ -545,8 +545,11 @@ pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, s
     }
     const theme = &ctx.options.theme;
     if (theme.source == .terminal) {
-        // ANSI has no alpha. Keep the ink, not an opaque fill of the same color.
-        if (look.fill_opacity != 255) look.fill = .clear;
+        // ANSI has no alpha. The ink takes the color of the tint, not an opaque fill.
+        if (look.fill_opacity != 255) {
+            if (!states.disabled) look.text = look.fill;
+            look.fill = .clear;
+        }
         look.fill_opacity = 255;
         look.text_opacity = 255;
     }

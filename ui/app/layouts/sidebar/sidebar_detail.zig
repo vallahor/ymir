@@ -454,8 +454,8 @@ const Line = struct {
     }
 
     fn stat(bytes: []const u8, color: ColorToken) elements.Element {
-        return elements.text(bytes).text_role(.mono).type_style(.stat).text_color(color)
-            .whitespace_nowrap();
+        return elements.text(bytes).text_role(.mono).type_style(.stat)
+            .text_color(color.text_ink()).whitespace_nowrap();
     }
 };
 

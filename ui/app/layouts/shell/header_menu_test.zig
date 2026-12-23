@@ -174,6 +174,9 @@ test "header: project crumb menu lists Open, Recent (capped at 8), and New sessi
     try testing.expect(std.mem.find(u8, t.recorded(), "\"Open\"") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "\"Recent\"") != null);
     try testing.expect(ctx.find_tag("crumb_project_new") != null);
+    // The check of the open session keeps its contrast on the selected row.
+    const check_ink = "color=accent_text \"✓\" icon=check";
+    try testing.expect(std.mem.find(u8, t.recorded(), check_ink) != null);
 
     try t.click_tag(ctx, "crumb_project_new");
     _ = try t.settle(ctx, &app);
