@@ -373,6 +373,15 @@ pub fn enter_folder(
     return here;
 }
 
+/// What a search names. The rules of the parents do not apply inside a folder that they ignore
+/// when the request names that folder or one below it; a file keeps its rules.
+pub const Named = enum { folder, file };
+
+/// The rules of the parents of the named folder `folder`, or none when they ignore it.
+pub fn levels_for(ignore: *const Ignore, levels: Levels, folder: []const u8, named: Named) Levels {
+    if (named == .folder and ignore.decision(levels, folder, true) == true) return LEVELS_NONE;
+    return levels;
+}
 /// The rules of the folder `scope` (from `top`, `/` separators; "": the top itself) before
 /// its own files: the files of the folders from the top down to the one above `scope`, and
 /// whether a `.git` above `scope` makes it a repository.
@@ -382,6 +391,7 @@ pub fn above_levels(
     io: Io,
     top: []const u8,
     scope: []const u8,
+    named: Named,
 ) Allocator.Error!Folder {
     var rules: Folder = .{};
     if (std.fs.path.dirname(top)) |parent| rules.git = try in_repository(arena, io, parent);
@@ -391,6 +401,7 @@ pub fn above_levels(
     var from: usize = 0;
     while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| {
         const base = scope[0..slash];
+        rules.levels = ignore.levels_for(rules.levels, base, named);
         const full = try std.fs.path.join(arena, &.{ top, base });
         rules = try ignore.enter_folder(arena, io, full, base, rules, all, try has_git(
             arena,
@@ -399,6 +410,7 @@ pub fn above_levels(
         ));
         from = slash + 1;
     }
+    rules.levels = ignore.levels_for(rules.levels, scope, named);
     return rules;
 }
 
@@ -775,10 +787,10 @@ test "ignore: the kinds decide in rg's order; in one kind the deeper file wins" 
     try testing.expect(levels_empty(LEVELS_NONE));
     try testing.expectEqual(Kind.dot, kind_of_name(".ignore").?);
     try testing.expectEqual(null, kind_of_name(".gitattributes"));
-    const root = (try ignore.above_levels(arena, testing.io, top, "")).levels;
+    const root = (try ignore.above_levels(arena, testing.io, top, "", .folder)).levels;
     try testing.expect(levels_empty(root));
     // A folder below the top gets every kind's file of the top.
-    const sub = (try ignore.above_levels(arena, testing.io, top, "sub")).levels;
+    const sub = (try ignore.above_levels(arena, testing.io, top, "sub", .folder)).levels;
     try testing.expect(!levels_empty(sub));
     // .ignore's negation decides before .gitignore's rule.
     try testing.expect(!ignore.ignored_by(sub, "sub/keep.log", false));
@@ -787,7 +799,7 @@ test "ignore: the kinds decide in rg's order; in one kind the deeper file wins" 
     // Negative: a path no rule names stays.
     try testing.expect(!ignore.ignored_by(sub, "sub/main.zig", false));
     // In one kind the deeper file wins: sub/.ignore hides what the top .ignore keeps.
-    const deep = (try ignore.above_levels(arena, testing.io, top, "sub/deep")).levels;
+    const deep = (try ignore.above_levels(arena, testing.io, top, "sub/deep", .folder)).levels;
     try testing.expect(ignore.ignored_by(deep, "sub/deep/keep.log", false));
     // .rgignore decides before .ignore.
     try testing.expect(!ignore.ignored_by(deep, "sub/deep/drop.txt", false));

@@ -8259,7 +8259,8 @@ const GLOB_TREE = [_][]const u8{
     "src/tests/deep.zig", "lib/x.ts",         "target/t.zig",   "src/build/b.ts",
     "node_modules/n.ts",  ".hidden/h.zig",    "src/.dot/d.ts",  "src/.d.ts",
     "ignored/i.zig",      "src/ignored/i.ts", "lib/ignored.ts", "src/a/skip.ts",
-    ".shown/s.ts",        "zig-out/z.zig",    "vendor/v.zig",
+    ".shown/s.ts",        "zig-out/z.zig",    "vendor/v.zig",   "sealed/in/s.ts",
+    "sealed/in/sub/u.ts",
 };
 
 /// The files of GLOB_TREE that a walk from the root gives with no glob.
@@ -8328,6 +8329,10 @@ const GLOB_CASES = [_]struct { []const u8, []const u8, []const u8 }{
         "*.ts,!**/tests/**",
         "lib/x.ts src/a/one.ts src/build/b.ts src/two.ts",
     },
+    // The rule `*` in `sealed/.gitignore` ignores the folder `in` and all files in it.
+    .{ "\".\"", "sealed/**", "" },
+    .{ "\"sealed/in\"", "*.ts", "sealed/in/s.ts sealed/in/sub/u.ts" },
+    .{ "\"sealed/in/sub\"", "*.ts", "sealed/in/sub/u.ts" },
 };
 
 /// A session with the file tools and the repository queries on one folder.
@@ -8434,6 +8439,8 @@ test "codemode glob: files, grep, symbols, edit and read select the same files" 
     });
     try dir.createDirPath(io, "src");
     try dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "/a/skip.ts\n" });
+    try dir.createDirPath(io, "sealed");
+    try dir.writeFile(io, .{ .sub_path = "sealed/.gitignore", .data = "*\n" });
     for (GLOB_TREE) |path| {
         if (std.fs.path.dirname(path)) |folder| try dir.createDirPath(io, folder);
         const is_zig = std.mem.endsWith(u8, path, ".zig");

@@ -2744,7 +2744,7 @@ fn walk_until_with(
         try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
     var ignore = ignore_for(access);
     const outer: Ignore.Folder = if (library == null)
-        try ignore.above_levels(arena, io, ignore_top, scope)
+        try ignore.above_levels(arena, io, ignore_top, scope, .folder)
     else
         .{};
     var result: Walk = .{};
@@ -5779,7 +5779,7 @@ fn skipped_folders(
     var queue: std.ArrayList(Pending) = .empty;
     try queue.append(arena, .{
         .relative = "",
-        .rules = try ignore.above_levels(arena, io, ignore_top, scope),
+        .rules = try ignore.above_levels(arena, io, ignore_top, scope, .folder),
     });
     var names: std.ArrayList([]const u8) = .empty;
     var more: u32 = 0;

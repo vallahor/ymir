@@ -791,7 +791,8 @@ fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]cons
     return arena.dupe(u8, clean);
 }
 
-/// The rules of the root and of each folder between it and `scope`, without `scope` itself.
+/// The rules of the root and of each folder between it and the named folder `scope`, without
+/// `scope` itself.
 fn above_ignores(
     io: Io,
     arena: Allocator,
@@ -807,10 +808,12 @@ fn above_ignores(
     var from: usize = 0;
     while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| : (from = slash + 1) {
         const folder = scope[0..slash];
+        here.levels = ignore.levels_for(here.levels, folder, .folder);
         var dir = root_dir.openDir(io, folder, .{}) catch return here;
         defer dir.close(io);
         here = try enter_ignores(io, arena, ignore, dir, folder, here);
     }
+    if (scope.len > 0) here.levels = ignore.levels_for(here.levels, scope, .folder);
     return here;
 }
 
