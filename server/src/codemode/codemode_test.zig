@@ -18231,6 +18231,20 @@ test "codemode collections: a callback reads the derived columns; a missing path
     errdefer std.debug.print("defined: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "1/2");
+    // `enclosing` is "" for a hit outside every definition; a slice of rows is rows.
+    try r.go(
+        \\local named = symbols{path="src", name={"", "b.zig"}}:count()
+        \\local rows = ({{id="a"}, {id="b"}, {id="c"}}):slice(2, 3)
+        \\return named .. " " .. #rows .. rows[1].id .. rows[2].id .. " " .. ({"x", "y", "z"}):slice(2, 3):replace("\n", "+")
+    , o);
+    errdefer std.debug.print("names and slice: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, " 2bc y+z");
+    try r.go(
+        \\return symbols{path="src", name={"", ""}}:count()
+    , o);
+    errdefer std.debug.print("empty names: {s}\n", .{r.result.text});
+    try expect_has(r.result.text, "names must be a non-empty list");
 
     try r.go(
         \\return files{path="src/nope"}:where(function(r) return r.ext == "c" end):count()

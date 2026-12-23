@@ -3078,7 +3078,8 @@ fn lib_top(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return lib_count_by(ev, args, f);
 }
 
-/// slice(read|list|str, first, last?): 1-based inclusive line slice joined by "\n".
+/// slice(read|list|str, first, last?): 1-based inclusive line slice joined by "\n"; a list of rows
+/// gives the list of these rows.
 /// Respects read{}.first when given a read{} result table; clamps to valid bounds; disjoint -> "".
 fn lib_slice(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
@@ -3110,6 +3111,17 @@ fn lib_slice(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const lo = @max(@as(i64, 1), first_line -| base_first +| 1);
     const hi = @min(list.n, last_line -| base_first +| 1);
     if (hi < lo) return lib.ret1(ev, value.str_value(.empty));
+    // Rows have no text to join: a text result would drop them.
+    if ((try table_meta.tget(ev, list.t, lo)).kind == .table) {
+        const rows = try value.new_table(&ev.o, ev.arena, 0, .array);
+        var row: i64 = lo;
+        while (row <= hi) : (row += 1) {
+            try eval.tick(ev, 0);
+            const item = try table_meta.tget(ev, list.t, row);
+            try value.raw_set(&ev.o, ev.arena, rows, value.int_value(row - lo + 1), item);
+        }
+        return lib.ret1(ev, value.table_value(rows));
+    }
     var buf: std.ArrayList(u8) = .empty;
     var i: i64 = lo;
     while (i <= hi) : (i += 1) {
