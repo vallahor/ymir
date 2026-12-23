@@ -295,6 +295,7 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     const home = home_from_env(init.environ_map) orelse "";
     var app = App.init(gpa, project, cwd, home);
     defer app.deinit();
+    app.clipboard = .system;
     const outcome = app.start(&client, arena_state.allocator(), launch) catch |err| {
         const message = if (err == error.Remote) client.last_error.message() else @errorName(err);
         return fail_start(err_out, message);
@@ -431,6 +432,9 @@ fn draw_frame(
     app: *App,
     clock: ymir_client.ProviderUsage.Clock,
 ) !void {
+    screen.images.io = renderer.io;
+    screen.images.protocol = renderer.image_protocol;
+    screen.images.cell = renderer.cell_pixels;
     screen.draw(
         arena,
         &renderer.terminal.?,
@@ -622,6 +626,7 @@ fn app_loop(
 ) !LoopEnd {
     var screen: tui.Screen = .{};
     defer screen.deinit(app.gpa);
+    screen.images.start_run(renderer.io);
     const terminal = &renderer.terminal.?;
     var link: Link = .up;
     // The activity frame drawn last: a new tick of the running turn draws again.
@@ -847,6 +852,8 @@ fn write_reply(w: *std.Io.Writer, reply: tui.input.Reply) std.Io.Writer.Error!vo
     switch (reply) {
         .primary_attributes => try w.writeAll("reply primary_attributes"),
         .mode_report => |report| try w.print("reply mode {d} state {d}", .{ report.mode, report.state }),
+        .kitty_graphics => |supported| try w.print("reply kitty_graphics {}", .{supported}),
+        .terminal => |terminal| try w.print("reply terminal {t}", .{terminal}),
         .kitty_keyboard => |flags| try w.print("reply kitty_keyboard flags {d}", .{flags}),
         .cursor_position => |position| try w.print("reply cursor_position {d},{d}", .{ position.row, position.column }),
     }

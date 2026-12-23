@@ -3,7 +3,8 @@ const Images = @This();
 const std = @import("std");
 const titan = @import("titan");
 const wire = @import("ymir_client").wire;
-const stb = @import("stb_png");
+const prompt_image = @import("ymir_client").prompt_image;
+const image_shrink = @import("image_shrink");
 const mention = @import("../pages/chat/composer/mention.zig");
 const markdown = titan.markdown;
 const Allocator = std.mem.Allocator;
@@ -17,29 +18,25 @@ pasted: u32 = 0,
 full_resolution: bool = false,
 
 pub const empty: Images = .{};
-pub const COUNT_MAX = 8;
-/// Allow base64 expansion and leave room for the prompt and the JSON envelope.
-pub const PROMPT_BYTES_MAX = 2 * 1024 * 1024;
-/// Maximum file size probed on attach (reference: `src/attach/attach.odin:14`, 8 * 5 MiB).
-pub const READ_BYTES_MAX: u32 = 40 * 1024 * 1024;
-/// Images over this byte size or long edge shrink on insert so several screenshots fit together.
-const SHRINK_TARGET_BYTES: u32 = 512 * 1024;
-const SHRINK_MAX_SIDE: c_int = 1568;
-const SHRINK_FALLBACK_SIDES = [_]c_int{ 1280, 1024 };
-/// Maximum decoded pixel count (64 MP -> 256 MiB RGBA) enforced across all resolution modes.
-pub const DECODE_PIXELS_MAX: u64 = 64 * 1024 * 1024;
-pub const DECODE_BYTES_MAX: u64 = DECODE_PIXELS_MAX * RGBA_BYTES;
-const RGBA_BYTES: c_int = 4;
-const RGB_BYTES: c_int = 3;
-const JPEG_QUALITY_HIGH: c_int = 85;
-const JPEG_QUALITY_LOW: c_int = 72;
-const JPEG_QUALITY_FALLBACK: c_int = 75;
-const EXIF_SEGMENTS_MAX: usize = 64;
-const EXIF_FILL_MAX: usize = 64;
-const EXIF_ENTRIES_MAX: usize = 256;
+pub const COUNT_MAX = prompt_image.COUNT_MAX;
+pub const PROMPT_BYTES_MAX = prompt_image.PROMPT_BYTES_MAX;
+pub const READ_BYTES_MAX = prompt_image.READ_BYTES_MAX;
+pub const Error = prompt_image.Error;
+const Mime = prompt_image.Mime;
+pub const path_is_image = prompt_image.path_is_image;
+pub const open_regular_file = prompt_image.open_regular_file;
+pub const read_file = prompt_image.read_file;
+pub const clipboard_file_path = prompt_image.clipboard_file_path;
+pub const parse_file_path = prompt_image.parse_file_path;
+pub const drop_path = prompt_image.drop_path;
+pub const format_error = prompt_image.format_error;
+pub const describe = prompt_image.describe;
+pub const DECODE_PIXELS_MAX = image_shrink.DECODE_PIXELS_MAX;
+pub const DECODE_BYTES_MAX = image_shrink.DECODE_BYTES_MAX;
+pub const check_decode_caps = image_shrink.check_decode_caps;
+const shrink_for_prompt = image_shrink.shrink_for_prompt;
 const STORAGE_BYTES_MAX = 64 * 1024 * 1024;
 pub const STORAGE_COUNT_MAX = 512;
-const PATH_BYTES_MAX = 4096;
 const SELECTOR = "\u{fe00}";
 const ID_BYTES = 3 * SELECTOR.len;
 pub const ImageId = enum(u16) { _ };
@@ -91,77 +88,13 @@ comptime {
     assert(base64_bytes + 64 * 1024 < wire.MESSAGE_BYTES_MAX);
 }
 
-const Mime = enum {
-    png,
-    jpeg,
-    gif,
-    webp,
-
-    fn sniff(data: []const u8) ?Mime {
-        if (std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return .png;
-        if (std.mem.startsWith(u8, data, "\xff\xd8\xff")) return .jpeg;
-        if (std.mem.startsWith(u8, data, "GIF8")) return .gif;
-        if (data.len >= 12) {
-            if (std.mem.startsWith(u8, data, "RIFF")) {
-                if (std.mem.eql(u8, data[8..12], "WEBP")) return .webp;
-            }
-        }
-        return null;
-    }
-
-    fn name(mime: Mime) []const u8 {
-        return switch (mime) {
-            .png => "image/png",
-            .jpeg => "image/jpeg",
-            .gif => "image/gif",
-            .webp => "image/webp",
-        };
-    }
-};
-
-pub const Error = Allocator.Error || error{
-    NotImage,
-    TooLarge,
-    TooMany,
-    TooMuch,
-    StorageFull,
-    NoRoom,
-    Unreadable,
-};
-
 pub const ResolutionMode = enum(u8) {
     downscale,
     full_resolution,
 };
 
-pub const DecodeCapStatus = enum(u8) {
-    ok,
-    exceeds_memory_cap,
-    unprobed,
-};
-
 pub fn resolution_mode(images: *const Images) ResolutionMode {
     return if (images.full_resolution) .full_resolution else .downscale;
-}
-
-/// Header-only probe enforcing the safe decoded pixel/memory cap without allocating pixels.
-pub fn check_decode_caps(data: []const u8) DecodeCapStatus {
-    if (data.len == 0 or data.len > std.math.maxInt(c_int)) return .unprobed;
-    var w: c_int = 0;
-    var h: c_int = 0;
-    var comp: c_int = 0;
-    if (stb.stbi_info_from_memory(data.ptr, @intCast(data.len), &w, &h, &comp) == 0) {
-        return .unprobed;
-    }
-    if (w <= 0 or h <= 0) return .unprobed;
-    const pixel_count = std.math.mul(u64, @intCast(w), @intCast(h)) catch
-        return .exceeds_memory_cap;
-    const rgba_bytes = std.math.mul(u64, pixel_count, @as(u64, RGBA_BYTES)) catch
-        return .exceeds_memory_cap;
-    if (pixel_count > DECODE_PIXELS_MAX or rgba_bytes > DECODE_BYTES_MAX) {
-        return .exceeds_memory_cap;
-    }
-    return .ok;
 }
 
 pub fn deinit(images: *Images, gpa: Allocator) void {
@@ -169,61 +102,6 @@ pub fn deinit(images: *Images, gpa: Allocator) void {
     images.bytes.deinit(gpa);
     images.* = undefined;
 }
-pub fn path_is_image(path: []const u8) bool {
-    const ext = std.fs.path.extension(std.fs.path.basenameWindows(path));
-    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp" }) |candidate| {
-        if (std.ascii.eqlIgnoreCase(ext, candidate)) return true;
-    }
-    return false;
-}
-
-/// The opened file must be regular. Nonblocking open on POSIX also closes the stat/open race
-/// if a regular file is replaced with a FIFO.
-fn open_file(io: std.Io, path: [:0]const u8) error{Unreadable}!std.Io.File {
-    if (@import("builtin").os.tag == .windows) {
-        return std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false }) catch
-            return error.Unreadable;
-    }
-    const flags: std.c.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true };
-    const fd = std.c.open(path.ptr, flags);
-    if (fd < 0) return error.Unreadable;
-    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
-}
-
-pub fn open_regular_file(io: std.Io, path: []const u8) error{Unreadable}!std.Io.File {
-    if (path.len == 0 or path.len > PATH_BYTES_MAX) return error.Unreadable;
-    if (std.mem.findScalar(u8, path, 0) != null) return error.Unreadable;
-    var terminated: [PATH_BYTES_MAX + 1]u8 = undefined;
-    @memcpy(terminated[0..path.len], path);
-    terminated[path.len] = 0;
-    return open_file(io, terminated[0..path.len :0]);
-}
-
-pub fn read_file(io: std.Io, gpa: Allocator, path: []const u8) Error![]u8 {
-    const file = try open_regular_file(io, path);
-    defer file.close(io);
-    const stat = file.stat(io) catch return error.Unreadable;
-    if (stat.kind != .file or stat.size == 0) return error.Unreadable;
-    if (stat.size > READ_BYTES_MAX) return error.TooLarge;
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const data = reader.interface.allocRemaining(gpa, .limited(READ_BYTES_MAX + 1)) catch |err|
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.ReadFailed => error.Unreadable,
-            error.StreamTooLong => error.TooLarge,
-        };
-    if (data.len == 0) {
-        gpa.free(data);
-        return error.Unreadable;
-    }
-    if (data.len > READ_BYTES_MAX) {
-        gpa.free(data);
-        return error.TooLarge;
-    }
-    return data;
-}
-
 const Chip = struct {
     source: ?[]const u8,
     data: []const u8,
@@ -303,303 +181,6 @@ pub fn insert(
     images.bytes.appendSliceAssumeCapacity(stored_data);
     if (chip.source == null) images.pasted += 1;
     return value;
-}
-
-const ShrinkResult = union(enum) {
-    keep,
-    shrunk: struct { bytes: []u8, mime: Mime },
-    too_much,
-};
-
-const EncodeOutput = struct {
-    arena: Allocator,
-    bytes: std.ArrayList(u8) = .empty,
-    out_of_memory: bool = false,
-};
-
-fn stb_write_cb(context: ?*anyopaque, data: ?*anyopaque, size: c_int) callconv(.c) void {
-    const output: *EncodeOutput = @ptrCast(@alignCast(context.?));
-    if (output.out_of_memory or size <= 0) return;
-    const bytes: [*]const u8 = @ptrCast(data.?);
-    output.bytes.appendSlice(output.arena, bytes[0..@intCast(size)]) catch |err| switch (err) {
-        error.OutOfMemory => output.out_of_memory = true,
-    };
-}
-
-/// Shrinks oversized PNG or unrotated JPEG images to fit `remaining_budget` (targeting
-/// `SHRINK_TARGET_BYTES` so multiple Retina screenshots fit in one prompt). Small images
-/// (`<= SHRINK_TARGET_BYTES`, `<= remaining_budget`, and long edge `<= SHRINK_MAX_SIDE`) stay
-/// byte-identical.
-fn shrink_for_prompt(
-    gpa: Allocator,
-    data: []const u8,
-    mime: Mime,
-    remaining_budget: usize,
-) Allocator.Error!ShrinkResult {
-    switch (mime) {
-        .png => {},
-        .jpeg => if (jpeg_has_exif_transform(data)) return .keep,
-        .gif, .webp => return .keep,
-    }
-    if (data.len > std.math.maxInt(c_int)) return .keep;
-    const length: c_int = @intCast(data.len);
-    var w: c_int = 0;
-    var h: c_int = 0;
-    var comp: c_int = 0;
-    if (stb.stbi_info_from_memory(data.ptr, length, &w, &h, &comp) == 0) return .keep;
-    if (w <= 0 or h <= 0) return .keep;
-    const long_edge = @max(w, h);
-    const over_size = data.len > SHRINK_TARGET_BYTES or data.len > remaining_budget;
-    if (!over_size and long_edge <= SHRINK_MAX_SIDE) return .keep;
-    const pixel_count = @as(u64, @intCast(w)) * @as(u64, @intCast(h));
-    if (pixel_count > DECODE_PIXELS_MAX) return .keep;
-
-    const pixels = stb.stbi_load_from_memory(data.ptr, length, &w, &h, &comp, RGBA_BYTES);
-    if (pixels == null) return .keep;
-    defer stb.stbi_image_free(pixels);
-    if (w <= 0 or h <= 0) return .keep;
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-
-    const target = @min(@as(usize, SHRINK_TARGET_BYTES), remaining_budget);
-    const base_dims = scaled_dims(w, h, SHRINK_MAX_SIDE);
-    const orig_len = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * RGBA_BYTES;
-    const base_rgba: []const u8 = if (base_dims.w == w and base_dims.h == h)
-        pixels[0..orig_len]
-    else
-        (try resize_rgba(arena, pixels, w, h, base_dims.w, base_dims.h)) orelse return .keep;
-
-    var best_bytes: []const u8 = &.{};
-    var best_mime: Mime = mime;
-
-    // 1. PNG at primary dimensions (<= 1568 px) preserves crisp UI text when it fits.
-    if (mime == .png) {
-        if (try encode_png(arena, base_rgba, base_dims.w, base_dims.h)) |png_bytes| {
-            consider_candidate(&best_bytes, &best_mime, png_bytes, .png);
-            if (best_bytes.len <= target) {
-                return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
-            }
-        }
-    }
-
-    // 2. JPEG quality 85 -> 72 at primary dimensions (alpha composited over white).
-    const base_rgb = try composite_rgb_over_white(arena, base_rgba, base_dims.w, base_dims.h);
-    for ([_]c_int{ JPEG_QUALITY_HIGH, JPEG_QUALITY_LOW }) |quality| {
-        if (try encode_jpeg(arena, base_rgb, base_dims.w, base_dims.h, quality)) |jpg_bytes| {
-            consider_candidate(&best_bytes, &best_mime, jpg_bytes, .jpeg);
-            if (best_bytes.len <= target) {
-                return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
-            }
-        }
-    }
-
-    // 3. Downscale further (1280 -> 1024 px, JPEG quality 75) if still above target.
-    for (SHRINK_FALLBACK_SIDES) |max_side| {
-        if (@max(w, h) <= max_side) continue;
-        const dims = scaled_dims(w, h, max_side);
-        const fb_rgba = (try resize_rgba(arena, pixels, w, h, dims.w, dims.h)) orelse continue;
-        const fb_rgb = try composite_rgb_over_white(arena, fb_rgba, dims.w, dims.h);
-        if (try encode_jpeg(arena, fb_rgb, dims.w, dims.h, JPEG_QUALITY_FALLBACK)) |jpg_bytes| {
-            consider_candidate(&best_bytes, &best_mime, jpg_bytes, .jpeg);
-            if (best_bytes.len <= target) {
-                return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
-            }
-        }
-    }
-
-    return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
-}
-
-fn consider_candidate(
-    best_bytes: *[]const u8,
-    best_mime: *Mime,
-    candidate: []const u8,
-    candidate_mime: Mime,
-) void {
-    if (candidate.len == 0) return;
-    if (best_bytes.len == 0 or candidate.len < best_bytes.len) {
-        best_bytes.* = candidate;
-        best_mime.* = candidate_mime;
-    }
-}
-
-fn finish_shrink(
-    gpa: Allocator,
-    original: []const u8,
-    remaining_budget: usize,
-    target: usize,
-    best_bytes: []const u8,
-    best_mime: Mime,
-) Allocator.Error!ShrinkResult {
-    if (best_bytes.len == 0 or best_bytes.len > PROMPT_BYTES_MAX) return .keep;
-    if (best_bytes.len > remaining_budget) return .too_much;
-    if (original.len <= target and best_bytes.len >= original.len) return .keep;
-    if (original.len <= remaining_budget and best_bytes.len >= original.len) return .keep;
-    return .{ .shrunk = .{
-        .bytes = try gpa.dupe(u8, best_bytes),
-        .mime = best_mime,
-    } };
-}
-
-fn scaled_dims(w: c_int, h: c_int, max_side: c_int) struct { w: c_int, h: c_int } {
-    const long_edge = @max(w, h);
-    if (long_edge <= max_side) return .{ .w = w, .h = h };
-    const factor = @as(f64, @floatFromInt(max_side)) / @as(f64, @floatFromInt(long_edge));
-    return .{ .w = scaled_side(w, factor), .h = scaled_side(h, factor) };
-}
-
-fn scaled_side(side: c_int, factor: f64) c_int {
-    const value: c_int = @intFromFloat(@as(f64, @floatFromInt(side)) * factor + 0.5);
-    return @max(value, 1);
-}
-
-fn resize_rgba(
-    arena: Allocator,
-    src: [*]const u8,
-    src_w: c_int,
-    src_h: c_int,
-    dst_w: c_int,
-    dst_h: c_int,
-) Allocator.Error!?[]u8 {
-    const dst_len = @as(usize, @intCast(dst_w)) * @as(usize, @intCast(dst_h)) * RGBA_BYTES;
-    const dst = try arena.alloc(u8, dst_len);
-    const resized = stb.stbir_resize_uint8_srgb(
-        src,
-        src_w,
-        src_h,
-        0,
-        dst.ptr,
-        dst_w,
-        dst_h,
-        0,
-        stb.STBIR_RGBA,
-    );
-    if (resized == null) return null;
-    return dst;
-}
-
-fn composite_rgb_over_white(
-    arena: Allocator,
-    rgba: []const u8,
-    w: c_int,
-    h: c_int,
-) Allocator.Error![]u8 {
-    const count = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
-    const rgb = try arena.alloc(u8, count * RGB_BYTES);
-    for (0..count) |i| {
-        const src = rgba[i * 4 ..][0..4];
-        const dst = rgb[i * 3 ..][0..3];
-        const a: u16 = src[3];
-        if (a == 255) {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-        } else {
-            const bg: u16 = 255 * (255 - a);
-            dst[0] = @intCast((@as(u16, src[0]) * a + bg + 127) / 255);
-            dst[1] = @intCast((@as(u16, src[1]) * a + bg + 127) / 255);
-            dst[2] = @intCast((@as(u16, src[2]) * a + bg + 127) / 255);
-        }
-    }
-    return rgb;
-}
-
-fn encode_png(
-    arena: Allocator,
-    rgba: []const u8,
-    w: c_int,
-    h: c_int,
-) Allocator.Error!?[]const u8 {
-    var output: EncodeOutput = .{ .arena = arena };
-    const written = stb.stbi_write_png_to_func(
-        stb_write_cb,
-        &output,
-        w,
-        h,
-        RGBA_BYTES,
-        rgba.ptr,
-        w * RGBA_BYTES,
-    );
-    if (output.out_of_memory) return error.OutOfMemory;
-    if (written == 0 or output.bytes.items.len == 0) return null;
-    return output.bytes.items;
-}
-
-fn encode_jpeg(
-    arena: Allocator,
-    rgb: []const u8,
-    w: c_int,
-    h: c_int,
-    quality: c_int,
-) Allocator.Error!?[]const u8 {
-    var output: EncodeOutput = .{ .arena = arena };
-    const written = stb.stbi_write_jpg_to_func(
-        stb_write_cb,
-        &output,
-        w,
-        h,
-        RGB_BYTES,
-        rgb.ptr,
-        quality,
-    );
-    if (output.out_of_memory) return error.OutOfMemory;
-    if (written == 0 or output.bytes.items.len == 0) return null;
-    return output.bytes.items;
-}
-
-/// Returns true when a JPEG carries an EXIF Orientation tag other than 1 (normal), so we avoid
-/// re-encoding and stripping orientation metadata from rotated camera photos.
-fn jpeg_has_exif_transform(data: []const u8) bool {
-    if (data.len < 4 or data[0] != 0xff or data[1] != 0xd8) return false;
-    var pos: usize = 2;
-    for (0..EXIF_SEGMENTS_MAX) |_| {
-        if (pos >= data.len or data[pos] != 0xff) return false;
-        for (0..EXIF_FILL_MAX) |_| {
-            if (pos >= data.len or data[pos] != 0xff) break;
-            pos += 1;
-        }
-        if (pos >= data.len or data[pos] == 0xff) return false;
-        const marker = data[pos];
-        pos += 1;
-        if (marker == 0xda or marker == 0xd9 or marker == 0x00) return false;
-        if ((marker >= 0xd0 and marker <= 0xd8) or marker == 0x01) continue;
-        if (data.len - pos < 2) return false;
-        const seg_len: usize = std.mem.readInt(u16, data[pos..][0..2], .big);
-        if (seg_len < 2 or seg_len > data.len - pos) return false;
-        const body = data[pos + 2 .. pos + seg_len];
-        if (marker == 0xe1 and std.mem.startsWith(u8, body, "Exif\x00\x00")) {
-            if (exif_orientation_rotated(body[6..])) return true;
-        }
-        pos += seg_len;
-    }
-    return false;
-}
-
-fn exif_orientation_rotated(tiff: []const u8) bool {
-    if (tiff.len < 8) return false;
-    const endian: std.lang.Endian = if (tiff[0] == 'I' and tiff[1] == 'I')
-        .little
-    else if (tiff[0] == 'M' and tiff[1] == 'M')
-        .big
-    else
-        return false;
-    if (std.mem.readInt(u16, tiff[2..4], endian) != 42) return false;
-    const ifd_offset: usize = std.mem.readInt(u32, tiff[4..8], endian);
-    if (ifd_offset > tiff.len or tiff.len - ifd_offset < 2) return false;
-    const raw_count: usize = std.mem.readInt(u16, tiff[ifd_offset..][0..2], endian);
-    const count = @min(raw_count, EXIF_ENTRIES_MAX);
-    const table_start = ifd_offset + 2;
-    for (0..count) |i| {
-        const off = table_start + i * 12;
-        if (off > tiff.len or tiff.len - off < 12) break;
-        const tag = std.mem.readInt(u16, tiff[off..][0..2], endian);
-        if (tag == 0x0112) {
-            const orient = std.mem.readInt(u16, tiff[off + 8 ..][0..2], endian);
-            return orient != 1;
-        }
-    }
-    return false;
 }
 
 fn sanitize(buffer: []u8, name: []const u8) []const u8 {
@@ -1110,71 +691,6 @@ pub fn restore_markers(
     return out.toOwnedSlice(arena);
 }
 
-/// A Finder paste contains the URL representation, not a display name or a POSIX path.
-pub fn clipboard_file_path(buf: []u8, url: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, url, "file://")) return null;
-    const path = parse_file_path(buf, url) orelse return null;
-    if (std.mem.startsWith(u8, path, "//") or !std.unicode.utf8ValidateSlice(path)) return null;
-    return path;
-}
-
-/// Parse a dropped or pasted local path (`file://` URI or absolute `/` path).
-/// reference: src/attach/attach.odin:142 (`file_path`)
-pub fn parse_file_path(buf: []u8, text: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (std.mem.startsWith(u8, trimmed, "file://")) {
-        var rest = trimmed["file://".len..];
-        if (std.mem.startsWith(u8, rest, "localhost/")) {
-            rest = rest["localhost".len..];
-        }
-        if (!std.mem.startsWith(u8, rest, "/")) return null;
-        var out_len: usize = 0;
-        var i: usize = 0;
-        while (i < rest.len) {
-            if (out_len >= buf.len) return null;
-            if (rest[i] == '%') {
-                if (i + 2 >= rest.len) return null;
-                const hi = hex_digit(rest[i + 1]) orelse return null;
-                const lo = hex_digit(rest[i + 2]) orelse return null;
-                const byte = (@as(u8, hi) << 4) | lo;
-                if (byte == 0 or byte == '\n') return null;
-                buf[out_len] = byte;
-                out_len += 1;
-                i += 3;
-            } else {
-                if (rest[i] == 0 or rest[i] == '\n') return null;
-                buf[out_len] = rest[i];
-                out_len += 1;
-                i += 1;
-            }
-        }
-        return buf[0..out_len];
-    }
-    if (!std.mem.startsWith(u8, trimmed, "/")) return null;
-    if (trimmed.len > buf.len) return null;
-    if (std.mem.findAny(u8, trimmed, "\n\x00") != null) return null;
-    @memcpy(buf[0..trimmed.len], trimmed);
-    return buf[0..trimmed.len];
-}
-
-fn hex_digit(byte: u8) ?u4 {
-    return switch (byte) {
-        '0'...'9' => @intCast(byte - '0'),
-        'a'...'f' => @intCast(byte - 'a' + 10),
-        'A'...'F' => @intCast(byte - 'A' + 10),
-        else => null,
-    };
-}
-
-/// Recognize an existing local path dropped or pasted as text.
-/// reference: src/gui/app_attach.odin:169 (`attach_drop_path`)
-pub fn drop_path(io: std.Io, buf: []u8, text: []const u8) ?[]const u8 {
-    const parsed = parse_file_path(buf, text) orelse return null;
-    if (std.mem.findAny(u8, parsed, "\n\x00") != null) return null;
-    _ = std.Io.Dir.cwd().statFile(io, parsed, .{}) catch return null;
-    return parsed;
-}
-
 /// Format an `@path ` mention relative to `root` when inside it, appending `/` for folders
 /// and quoting paths with whitespace, `:` or backticks.
 /// reference: src/attach/attach.odin:131 (`mention`)
@@ -1261,42 +777,18 @@ pub fn replace_entry(
     return arena.print("{s}{s}{s}", .{ restored[0..at], with, restored[after..] });
 }
 
-/// Format an attachment error using the reference message wording.
-/// reference: src/gui/app_attach.odin:175 (`attach_error`), src/i18n/i18n.odin:1796-1799
-pub fn format_error(buf: []u8, err: Error, name: []const u8) []const u8 {
-    const label = if (name.len > 0) name else "image";
-    const limit_mib: u32 = PROMPT_BYTES_MAX >> 20;
-    return switch (err) {
-        error.TooLarge => std.mem.print(buf, "{s} is over {d} MiB", .{ label, limit_mib }) catch
-            describe(err),
-        error.TooMany => std.mem.print(buf, "at most {d} images per message", .{COUNT_MAX}) catch
-            describe(err),
-        error.TooMuch => std.mem.print(
-            buf,
-            "images of one message are over {d} MiB together",
-            .{limit_mib},
-        ) catch describe(err),
-        error.Unreadable => std.mem.print(buf, "cannot read {s}", .{label}) catch describe(err),
-        else => describe(err),
-    };
-}
-
-pub fn describe(err: Error) []const u8 {
-    return switch (err) {
-        error.NotImage => "The file is not a supported image",
-        error.TooLarge => "Images in one prompt must fit in 2 MiB",
-        error.TooMany => "A prompt can have at most 8 images",
-        error.TooMuch => "images of one message are over 2 MiB together",
-        error.StorageFull => "The image history is full",
-        error.NoRoom => "There is no room for the image chip",
-        error.Unreadable => "Could not read the image",
-        error.OutOfMemory => "Not enough memory for the image",
-    };
-}
-
 const testing = std.testing;
 const PNG_TEST = "\x89PNG\r\n\x1a\n";
 const JPEG_TEST = "\xff\xd8\xff";
+const RGB_BYTES = image_shrink.RGB_BYTES;
+const RGBA_BYTES = image_shrink.RGBA_BYTES;
+const SHRINK_MAX_SIDE = image_shrink.SHRINK_MAX_SIDE;
+const SHRINK_TARGET_BYTES = image_shrink.SHRINK_TARGET_BYTES;
+const DecodeCapStatus = image_shrink.DecodeCapStatus;
+const encode_png = image_shrink.encode_png;
+const encode_jpeg = image_shrink.encode_jpeg;
+const jpeg_has_exif_transform = image_shrink.jpeg_has_exif_transform;
+const stb = @import("stb_png");
 
 fn test_chip(images: *Images, scratch: []u8, data: []const u8) Error![]const u8 {
     return images.insert(testing.allocator, scratch, .{

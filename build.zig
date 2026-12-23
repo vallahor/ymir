@@ -1233,6 +1233,9 @@ const SharedUi = struct {
     client_test: *std.Build.Module,
     oneshot: *std.Build.Module,
     vt: *std.Build.Module,
+    stb_png: StbPng,
+    image_shrink: *std.Build.Module,
+    image_shrink_test: *std.Build.Module,
 };
 
 const SERVER_LINT_PATHS = [_][]const u8{
@@ -1324,12 +1327,15 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     client.addOptions("build_options", client_build_options);
 
     // Print mode needs the wire client and its start_at preference, but no terminal renderer.
+    const stb_png = link_app_stb_png(b, opt.target, opt.optimize);
+    const image_shrink = add_image_shrink(b, opt, client, stb_png);
     const oneshot = b.addModule("oneshot", .{
         .root_source_file = b.path("ui/tui/oneshot.zig"),
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
             .{ .name = "ymir_client", .module = client },
+            .{ .name = "image_shrink", .module = image_shrink },
             .{ .name = "state_db", .module = opt.state_db },
             .{ .name = "state_paths", .module = opt.state_paths },
         },
@@ -1373,6 +1379,9 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .client_test = client_test,
         .oneshot = oneshot,
         .vt = vt,
+        .stb_png = stb_png,
+        .image_shrink = image_shrink,
+        .image_shrink_test = add_image_shrink(b, opt, client_test, stb_png),
     };
     const tui_step = add_tui(b, opt, shared_ui, ui_test);
     const gui_step = add_gui(b, opt, shared_ui);
@@ -1412,6 +1421,7 @@ fn add_tui(
         .imports = &.{
             .{ .name = "vt", .module = shared_ui.vt },
             .{ .name = "ymir_client", .module = shared_ui.client },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink },
         },
     });
     const tui_test = b.createModule(.{
@@ -1422,6 +1432,7 @@ fn add_tui(
         .imports = &.{
             .{ .name = "vt", .module = shared_ui.vt },
             .{ .name = "ymir_client", .module = shared_ui.client_test },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink_test },
         },
     });
     // The restore tests start this program in a pseudo terminal and end it on each exit path.
@@ -1603,7 +1614,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = opt.optimize,
     });
 
-    const stb_png = link_app_stb_png(b, opt.target, opt.optimize);
+    const stb_png = shared_ui.stb_png;
     const app = b.addModule("ymir_app", .{
         .root_source_file = b.path("ui/app/root.zig"),
         .target = opt.target,
@@ -1613,6 +1624,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink },
         },
     });
     app.linkLibrary(stb_png.library);
@@ -1625,6 +1637,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .{ .name = "ymir_client", .module = shared_ui.client_test },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
+            .{ .name = "image_shrink", .module = shared_ui.image_shrink_test },
         },
     });
     app_test.linkLibrary(stb_png.library);
@@ -2437,6 +2450,26 @@ fn settings_store(
             .{ .name = "ymir_app", .module = app },
         },
     });
+}
+
+/// The image scaler of a client: its tests need the client of the test build.
+fn add_image_shrink(
+    b: *std.Build,
+    opt: UiOptions,
+    client: *std.Build.Module,
+    stb_png: StbPng,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("ui/client/image_shrink.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "ymir_client", .module = client },
+            .{ .name = "stb_png", .module = stb_png.module },
+        },
+    });
+    module.linkLibrary(stb_png.library);
+    return module;
 }
 
 fn link_app_stb_png(

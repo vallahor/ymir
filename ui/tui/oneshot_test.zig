@@ -1368,6 +1368,22 @@ test "oneshot: cli real host prompt, stdin, @file, @image, --model, --list-model
         try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, missing.term);
         try testing.expect(std.mem.find(u8, missing.stderr, "no_such.txt") != null);
 
+        // A file with an image name and no image in it fails the same way.
+        try cwd.writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ project, "bad.png" }),
+            .data = "not an image",
+        });
+        const bad_image = try spawn_ymir_binary(
+            arena,
+            io,
+            &fixture,
+            real_bin,
+            &.{ "@bad.png", "hi" },
+            null,
+        );
+        try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, bad_image.term);
+        try testing.expect(std.mem.find(u8, bad_image.stderr, "bad.png") != null);
+
         // Unknown model fails fast with exit 2.
         const bad_mod = try spawn_ymir_binary(
             arena,

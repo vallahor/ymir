@@ -11,6 +11,10 @@ const popup = @import("popup.zig");
 const renderer = @import("renderer.zig");
 const Subagents = @import("subagents.zig");
 const Pastes = @import("pastes.zig");
+const Attachments = @import("attachments.zig");
+const clipboard_image = @import("clipboard_image.zig");
+const graphics = @import("graphics.zig");
+const prompt_image = client_file.prompt_image;
 const cli = @import("cli.zig");
 const model_match = @import("model_match.zig");
 const theme = @import("theme.zig");
@@ -309,6 +313,11 @@ draft: Editor = .{},
 kill_ring: Editor.KillRing = .{},
 /// The text of the large pastes that the prompt shows as tokens.
 pastes: Pastes = .{},
+/// The images of the prompt and of its draft.
+attachments: Attachments = .{},
+draft_attachments: Attachments = .{},
+/// Where Ctrl+V reads an image; `main` gives the clipboard of the system.
+clipboard: clipboard_image.Source = .none,
 recall_index: ?u32 = null,
 resume_picker: popup.ResumePicker,
 model_picker: popup.ModelPicker = .{},
@@ -400,6 +409,8 @@ pub fn deinit(app: *App) void {
     app.settings_overlay.deinit();
     app.models_arena.deinit();
     app.pastes.deinit(app.gpa);
+    app.attachments.clear(app.gpa);
+    app.draft_attachments.clear(app.gpa);
     app.timeline.deinit();
     app.* = undefined;
 }
@@ -835,6 +846,8 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.workflow_session_len = 0;
         app.editor = .{};
         app.draft = .{};
+        app.attachments.clear(app.gpa);
+        app.draft_attachments.clear(app.gpa);
         app.resume_picker.close();
         app.model_picker.close();
         app.fork_picker.close();
@@ -1055,9 +1068,18 @@ fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
         return;
     }
     const newest = app.queue[app.queue.len - 1];
+    if (newest.image_count > 0 and !client.cancel_returns_images) {
+        app.set_notice("This older host cannot return images; the prompt stays queued");
+        return;
+    }
+    if (app.attachments.count + newest.image_count > prompt_image.COUNT_MAX) {
+        app.set_notice("The images of the queued prompt do not fit; remove images first");
+        return;
+    }
     // A `queue.updated` during the call replaces the copies.
     const text = try arena.dupe(u8, newest.text);
-    _ = client.call(arena, .@"queue/cancel", .{
+    const image_count = newest.image_count;
+    const cancelled = client.call(arena, .@"queue/cancel", .{
         .session = app.session(),
         .id = newest.id,
     }) catch |err| switch (err) {
@@ -1067,7 +1089,17 @@ fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
     app.queue = app.queue[0 .. app.queue.len - 1];
     app.editor.move_to(app.editor.len);
     app.insert(text, .block);
+    for (cancelled.images) |image| try app.restore_image(image.name, image.base64);
+    // The runner of the session can be older than the host that spoke for it.
+    if (cancelled.images.len < image_count) {
+        const lost = image_count - cancelled.images.len;
+        var note: [NOTICE_BYTES_MAX]u8 = undefined;
+        const text_format = "The host did not return {d} image{s} of this prompt";
+        const plural = if (lost == 1) "" else "s";
+        app.set_notice(std.mem.print(&note, text_format, .{ lost, plural }) catch unreachable);
+    }
 }
+
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
     const created = try client.call(arena, .@"session/create", app.project);
     try app.open(client, created.session.id);
@@ -1782,12 +1814,14 @@ fn shell_command(prompt: []const u8) ?ShellCommand {
 
 /// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
 fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!InputOutcome {
-    const prompt = try app.pastes.expand(arena, app.editor.text());
+    var prompt = try app.pastes.expand(arena, app.editor.text());
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
-    if (trimmed.len == 0) return .stay;
+    if (trimmed.len == 0 and app.attachments.count == 0) return .stay;
     if (!app.host_closing) app.set_notice("");
     var outcome: InputOutcome = .stay;
-    if (trimmed[0] == '/') {
+    // A command that takes no images leaves them in the composer.
+    var images_sent = false;
+    if (std.mem.startsWith(u8, trimmed, "/")) {
         const parts = split_slash(trimmed);
         if (Command.parse(parts.name)) |command| {
             if (parts.argument.len > 0 and command.info().argument == .none) {
@@ -1827,9 +1861,13 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
             if (app.session_len == 0) try app.create(client, arena);
             const started = try client.call(arena, .@"turn/start", .{
                 .session = app.session(),
-                .input = .{ .text = prompt },
+                .input = .{
+                    .text = prompt,
+                    .images = try app.attachments.wire_images(arena),
+                },
                 .mode = mode,
             });
+            images_sent = true;
             if (started.item.len > 0 or started.queued) app.busy = true;
         } else {
             var note: [NOTICE_BYTES_MAX]u8 = undefined;
@@ -1852,16 +1890,21 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
             app.command_item_len = @intCast(started.item.len);
         }
     } else {
+        if (!try app.attach_mentions(client, arena)) return .stay;
+        prompt = try app.pastes.expand(arena, app.editor.text());
         if (app.session_len == 0) try app.create(client, arena);
         const started = try client.call(arena, .@"turn/start", .{
             .session = app.session(),
-            .input = .{ .text = prompt },
+            .input = .{ .text = prompt, .images = try app.attachments.wire_images(arena) },
             .mode = mode,
         });
+        images_sent = true;
         if (started.item.len > 0 or started.queued) app.busy = true;
     }
     app.editor = .{};
     app.pastes.clear(app.gpa);
+    if (images_sent) app.attachments.clear(app.gpa);
+    app.draft_attachments.clear(app.gpa);
     app.recall_index = null;
     app.page_offset = 0;
     try app.command_popup.sync_editor("");
@@ -2327,6 +2370,7 @@ fn apply_fork_action(
         .fork => |entry| {
             const item_id = try arena.dupe(u8, entry.item_id);
             const saved_text = try arena.dupe(u8, entry.text);
+            const saved_images = try app.message_images(arena, item_id);
             const forked = client.call(arena, .@"session/fork", .{
                 .session = app.session(),
                 .before_item = item_id,
@@ -2340,6 +2384,7 @@ fn apply_fork_action(
                 try app.command_popup.sync_editor(app.editor.text());
             }
             app.set_notice("Forked session");
+            try app.restore_images(saved_images.names, saved_images.list);
         },
     }
 }
@@ -2482,7 +2527,7 @@ fn cycle_thinking(app: *App, client: *Client, arena: Allocator) Error!void {
 }
 
 /// The draft stays available when the user goes down past the newest recalled prompt.
-fn recall(app: *App, direction: enum { older, newer }) void {
+fn recall(app: *App, direction: enum { older, newer }) Error!void {
     const count = app.timeline.row_count();
     const current = app.recall_index orelse count;
     if (direction == .newer and current == count) return;
@@ -2493,25 +2538,171 @@ fn recall(app: *App, direction: enum { older, newer }) void {
             .newer => current + distance,
         };
         if (index == count) {
-            app.editor = app.draft;
-            app.recall_index = null;
+            app.take_draft();
             return;
         }
         const row = app.timeline.row(index);
         if (row.kind != .user_message or row.body.len > PROMPT_BYTES_MAX) continue;
-        if (app.recall_index == null) app.draft = app.editor;
+        if (app.recall_index == null) {
+            app.draft = app.editor;
+            app.draft_attachments.clear(app.gpa);
+            app.draft_attachments = app.attachments;
+            app.attachments = .{};
+        }
         if (!app.editor.prefill(row.body)) unreachable;
         app.recall_index = index;
+        try app.restore_images(row.image_names, row.images);
         return;
     }
-    if (direction == .newer) {
-        app.editor = app.draft;
-        app.recall_index = null;
+    if (direction == .newer) app.take_draft();
+}
+
+fn take_draft(app: *App) void {
+    app.editor = app.draft;
+    app.attachments.clear(app.gpa);
+    app.attachments = app.draft_attachments;
+    app.draft_attachments = .{};
+    app.recall_index = null;
+}
+
+/// The images of a sent message replace those of the composer; both texts have a line for each.
+fn restore_images(app: *App, image_names: []const u8, list: []const u8) Allocator.Error!void {
+    app.attachments.clear(app.gpa);
+    if (list.len == 0) return;
+    var names = std.mem.splitScalar(u8, image_names, '\n');
+    var images = std.mem.splitScalar(u8, list, '\n');
+    while (images.next()) |base64| try app.restore_image(names.next() orelse "", base64);
+}
+
+fn restore_image(app: *App, name: []const u8, base64: []const u8) Allocator.Error!void {
+    app.attachments.restore(app.gpa, name, base64) catch |err| try app.report_image(err, name);
+}
+
+const MessageImages = struct { names: []const u8 = "", list: []const u8 = "" };
+
+/// The images of the user message `item`, copied: a change of the session frees its rows.
+fn message_images(app: *const App, arena: Allocator, item: []const u8) Error!MessageImages {
+    for (0..app.timeline.row_count()) |index| {
+        const row = app.timeline.row(@intCast(index));
+        if (row.kind != .user_message or !std.mem.eql(u8, row.id, item)) continue;
+        return .{
+            .names = try arena.dupe(u8, row.image_names),
+            .list = try arena.dupe(u8, row.images),
+        };
+    }
+    return .{};
+}
+
+/// The notice for an image that the prompt does not take.
+fn report_image(app: *App, err: prompt_image.Error, name: []const u8) Allocator.Error!void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    var name_buffer: [Attachments.NAME_BYTES_MAX]u8 = undefined;
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    const label = graphics.safe_name(&name_buffer, name);
+    app.set_notice(prompt_image.format_error(&note, err, label));
+}
+
+fn attach_file(app: *App, client: *Client, path: []const u8) prompt_image.Error!void {
+    const data = try prompt_image.read_file(client.io, app.gpa, path);
+    defer app.gpa.free(data);
+    try app.attachments.add(app.gpa, std.fs.path.basename(path), data);
+}
+
+/// Attaches the images that a paste or a drop names. False: the paste is text, also when no
+/// file is at the path; the notice says that then.
+fn attach_paths(app: *App, client: *Client, arena: Allocator, text: []const u8) Error!bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len > prompt_image.PASTED_PATHS_MAX * prompt_image.PATH_BYTES_MAX) return false;
+    const paths = try prompt_image.pasted_paths(arena, trimmed, app.home) orelse one: {
+        // A path that was copied as text has its spaces with no escape.
+        if (!prompt_image.path_is_image(trimmed)) return false;
+        const buffer = try arena.alloc(u8, prompt_image.PATH_BYTES_MAX);
+        const path = prompt_image.drop_path(client.io, buffer, trimmed) orelse return false;
+        break :one try arena.dupe([]const u8, &.{path});
+    };
+    var is_text = true;
+    var failed = false;
+    if (!app.host_closing) app.set_notice("");
+    for (paths) |path| {
+        app.attach_file(client, path) catch |err| {
+            if (err != error.Unreadable) is_text = false;
+            // The first failure explains the others.
+            if (!failed) try app.report_image(err, std.fs.path.basename(path));
+            failed = true;
+            continue;
+        };
+        is_text = false;
+    }
+    return !is_text;
+}
+
+/// Ctrl+V, or the empty paste that a terminal sends when the clipboard has no text.
+fn paste_clipboard(app: *App, client: *Client, arena: Allocator) Error!void {
+    const NAME = "clipboard image";
+    const result = app.clipboard.read(client.io, arena) catch |err|
+        return app.report_image(err, NAME);
+    switch (result) {
+        .image => |data| {
+            if (!app.host_closing) app.set_notice("");
+            app.attachments.add(app.gpa, NAME, data) catch |err|
+                return app.report_image(err, NAME);
+        },
+        .file => |path| {
+            if (!app.host_closing) app.set_notice("");
+            app.attach_file(client, path) catch |err|
+                return app.report_image(err, std.fs.path.basename(path));
+        },
+        .empty => app.set_notice("The clipboard has no image"),
+        .unavailable => |message| app.set_notice(message),
     }
 }
 
+/// Attaches each `@image` of the prompt; its name stays in the text without the `@`, so that
+/// the server does not look for a text file. False: an image did not attach, the notice says
+/// why and the prompt stays in the composer.
+fn attach_mentions(app: *App, client: *Client, arena: Allocator) Error!bool {
+    const text = app.editor.text();
+    var kept: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var at: usize = 0;
+    var attached = true;
+    while (std.mem.findScalarPos(u8, text, at, '@')) |sigil| {
+        at = sigil + 1;
+        if (sigil > 0 and !std.ascii.isWhitespace(text[sigil - 1])) continue;
+        const quoted = at < text.len and text[at] == '"';
+        const first = if (quoted) at + 1 else at;
+        const last = std.mem.findAnyPos(u8, text, first, if (quoted) "\"" else " \t\r\n") orelse
+            text.len;
+        const word = text[first..last];
+        const path = if (quoted) word else std.mem.trimEnd(u8, word, ".,;:!?)");
+        if (!prompt_image.path_is_image(path)) continue;
+        const resolved = if (std.mem.startsWith(u8, path, "~/"))
+            try std.fs.path.resolve(arena, &.{ app.home, path[2..] })
+        else
+            try std.fs.path.resolve(arena, &.{ app.cwd, path });
+        app.attach_file(client, resolved) catch |err| {
+            try app.report_image(err, std.fs.path.basename(path));
+            attached = false;
+            break;
+        };
+        try kept.appendSlice(arena, text[copied..sigil]);
+        try kept.appendSlice(arena, path);
+        copied = first + path.len + @intFromBool(quoted and last < text.len);
+        at = copied;
+    }
+    if (copied > 0) {
+        try kept.appendSlice(arena, text[copied..]);
+        // The text only becomes shorter.
+        if (!app.editor.replace(kept.items)) unreachable;
+        app.editor.move_to(app.editor.len);
+    }
+    return attached;
+}
+
 /// A large paste goes into the prompt as a token; a small one as its text.
-fn insert_paste(app: *App, text: []const u8) Error!void {
+fn insert_paste(app: *App, client: *Client, arena: Allocator, text: []const u8) Error!void {
+    if (text.len == 0) return app.paste_clipboard(client, arena);
+    if (try app.attach_paths(client, arena, text)) return;
     if (!Pastes.is_large(text)) return app.insert(text, .block);
     const token = try app.pastes.add(app.gpa, text) orelse {
         app.set_notice("Too many large pastes in the prompt");
@@ -2649,7 +2840,7 @@ pub fn input(
                     .approval, .select, .confirm => {},
                 }
             } else {
-                try app.insert_paste(pasted);
+                try app.insert_paste(client, arena, pasted);
                 try app.command_popup.sync_editor(app.editor.text());
                 try app.find_mentions(client);
             }
@@ -2664,9 +2855,10 @@ pub fn input(
             app.close_overlays();
             return .stay;
         }
-        if (app.editor.len > 0) {
+        if (app.editor.len > 0 or app.attachments.count > 0) {
             app.editor.discard();
             app.pastes.clear(app.gpa);
+            app.attachments.clear(app.gpa);
             app.recall_index = null;
             try app.command_popup.sync_editor("");
             return .stay;
@@ -2856,12 +3048,16 @@ pub fn input(
         return .stay;
     }
     if (is_ctrl(key, 'd')) {
-        if (editor.len == 0) return .quit;
+        if (editor.len == 0 and app.attachments.count == 0) return .quit;
         app.edit_prompt(.delete_forward);
     } else if (is_ctrl(key, 'g')) {
         return .edit_externally;
+    } else if (is_ctrl(key, 'v')) {
+        try app.paste_clipboard(client, arena);
     } else if (Editor.Action.of(key)) |action| {
-        app.edit_prompt(action);
+        if (action == .delete_back and editor.cursor == 0) {
+            app.attachments.remove_last(app.gpa);
+        } else app.edit_prompt(action);
     } else switch (key.code) {
         // Enter steers the running turn; Alt+Enter queues a follow-up for after it.
         // Keys that follow in the same read are a paste: its line breaks do not send.
@@ -2873,8 +3069,8 @@ pub fn input(
         .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),
         .up => if (key.mods.alt) {
             try app.dequeue(client, arena);
-        } else if (!editor.move_line(.up)) app.recall(.older),
-        .down => if (!editor.move_line(.down)) app.recall(.newer),
+        } else if (!editor.move_line(.up)) try app.recall(.older),
+        .down => if (!editor.move_line(.down)) try app.recall(.newer),
         .page_up => app.page_offset +|= app.page_rows,
         .page_down => app.page_offset -|= app.page_rows,
         else => {},

@@ -5840,6 +5840,17 @@ fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     );
 }
 
+/// Valid UTF-8 with no C0 or C1 control character and no DEL.
+fn plain_text(text: []const u8) bool {
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var points = view.iterator();
+    while (points.nextCodepoint()) |point| switch (point) {
+        0...0x1f, 0x7f...0x9f => return false,
+        else => {},
+    };
+    return true;
+}
+
 fn input_problem(arena: std.mem.Allocator, input: protocol.Input) !?[]const u8 {
     if (input.images.len == 0) return if (input.text.len == 0) "input.text: empty" else null;
     if (input.images.len > protocol.INPUT_IMAGES_MAX) return "input.images: at most 8 images";
@@ -5854,6 +5865,10 @@ fn input_problem(arena: std.mem.Allocator, input: protocol.Input) !?[]const u8 {
         if (size == 0) return "input.images: empty image";
         if (size > left) return "input.images: more than 2 MiB of image data";
         left -= size;
+        if (image.name.len > protocol.INPUT_IMAGE_NAME_BYTES_MAX)
+            return "input.images: a name is longer than 255 bytes";
+        if (!plain_text(image.name))
+            return "input.images: a name has a control character or broken UTF-8";
         const bytes = try arena.alloc(u8, size);
         decoder.decode(bytes, image.base64) catch return "input.images: invalid base64";
     }
@@ -5901,6 +5916,34 @@ test "image input: enforce the count and decoded byte limits" {
         "input.images: more than 2 MiB of image data",
         (try input_problem(arena, .{ .text = "", .images = &.{ large, small } })).?,
     );
+}
+
+test "image input: a name has a length limit and no control character" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = "input.images: a name is longer than 255 bytes";
+    const control = "input.images: a name has a control character or broken UTF-8";
+    const Case = struct { name: []const u8, why: ?[]const u8 };
+    for ([_]Case{
+        .{ .name = "", .why = null },
+        .{ .name = "my é 😀.png", .why = null },
+        .{ .name = &@as([255]u8, @splat('a')), .why = null },
+        .{ .name = &@as([256]u8, @splat('a')), .why = long },
+        .{ .name = "a\nb.png", .why = control },
+        .{ .name = "\x1b[31m.png", .why = control },
+        .{ .name = "a\x7f.png", .why = control },
+        .{ .name = "a\xc2\x9b.png", .why = control },
+        .{ .name = "a\xff.png", .why = control },
+    }) |case| {
+        const why = try input_problem(arena, .{ .text = "", .images = &.{
+            .{ .mime_type = "image/png", .base64 = "YWJj", .name = case.name },
+        } });
+        if (case.why) |expected| {
+            try testing.expectEqualStrings(expected, why orelse return error.NoProblem);
+        } else try testing.expectEqual(null, why);
+    }
 }
 
 fn turn_start(
@@ -8691,11 +8734,18 @@ fn queue_cancel(
         const view = try cancel_view(arena, entries, index, back);
         _ = try runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, view, null);
     }
+    // The entry frees its input: the answer needs a copy.
+    const images = try arena.alloc(protocol.Image, entry.prompt.input.images.len);
+    for (images, entry.prompt.input.images) |*out, image| out.* = .{
+        .mime_type = try arena.dupe(u8, image.mime_type),
+        .base64 = try arena.dupe(u8, image.base64),
+        .name = try arena.dupe(u8, image.name),
+    };
     try Queue.discard(runner.writer.db, entry.id);
     runner.queue.remove(runner.gpa, index);
     runner.continuation.invalidate(.Queue_Edit);
     const seq = try runner.publish_queue(arena);
-    try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+    try runner.reply(message.id, protocol.QueueCancelResult{ .seq = seq, .images = images });
 }
 
 /// The queue while a cancel puts the other entries back: the first `back` entries other than

@@ -10,7 +10,10 @@
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
+const image_shrink = @import("image_shrink");
+const Attachments = @import("attachments.zig");
 const cli = @import("cli.zig");
+const graphics = @import("graphics.zig");
 const model_match = @import("model_match.zig");
 const renderer = @import("renderer.zig");
 
@@ -18,6 +21,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Client = ymir_client.Client;
 const discover = ymir_client.discover;
+const prompt_image = ymir_client.prompt_image;
 const wire = ymir_client.wire;
 
 pub const USAGE = cli.USAGE;
@@ -30,8 +34,6 @@ pub const COST_MAX = cli.COST_MAX;
 pub const Exit = enum(u8) { done = 0, failed = 1, usage = 2, capped = 3 };
 
 pub const PROMPT_BYTES_MAX: u32 = 1024 * 1024;
-pub const IMAGE_BYTES_MAX: u32 = 20 * 1024 * 1024;
-pub const INPUT_IMAGES_MAX: usize = 8;
 /// Idle with no live subagent this long: the turn chain ended (a subagent's answer can start a
 /// turn after an idle moment).
 pub const SETTLE_MS: i64 = 1000;
@@ -76,31 +78,18 @@ pub const Options = struct {
     session: cli.SessionTarget = .new,
 };
 
-const ImageKind = enum {
-    png,
-    jpg,
-    jpeg,
-    webp,
-    gif,
-
-    fn mime_type(kind: ImageKind) []const u8 {
-        return switch (kind) {
-            .png => "image/png",
-            .jpg, .jpeg => "image/jpeg",
-            .webp => "image/webp",
-            .gif => "image/gif",
-        };
-    }
-
-    fn from_path(path: []const u8) ?ImageKind {
-        const ext = std.fs.path.extension(path);
-        if (ext.len < 2 or ext.len > 6) return null;
-        var lower: [8]u8 = undefined;
-        const body = ext[1..];
-        for (body, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
-        return std.meta.stringToEnum(ImageKind, lower[0..body.len]);
-    }
-};
+/// The file at `path`, made small enough for a prompt that has `count` images already.
+fn read_image(
+    io: std.Io,
+    arena: Allocator,
+    path: []const u8,
+    count: usize,
+    used: usize,
+) prompt_image.Error!image_shrink.Fitted {
+    if (count == prompt_image.COUNT_MAX) return error.TooMany;
+    const data = try prompt_image.read_file(io, arena, path);
+    return image_shrink.fit_prompt(arena, data, @as(usize, prompt_image.PROMPT_BYTES_MAX) -| used);
+}
 
 /// Returns true when `args` (without program name) asks for `-p` / `--print` before `--`.
 /// Used by `ymir-server` to delegate `-p` runs.
@@ -248,6 +237,7 @@ pub fn main_run_print(init: std.process.Init, parsed: cli.PrintOptions) MainErro
     // Resolve `@file` / `@image` attachments relative to `dir` before starting a host or turn.
     var text_blocks: std.ArrayList(u8) = .empty;
     var images: std.ArrayList(wire.Image) = .empty;
+    var images_bytes: usize = 0;
     if (parsed.attachment_count > 0) {
         var work_dir = std.Io.Dir.cwd().openDir(io, dir, .{}) catch |err| {
             try err_out.print("ymir: cannot open folder {s}: {t}\n", .{ dir, err });
@@ -257,25 +247,32 @@ pub fn main_run_print(init: std.process.Init, parsed: cli.PrintOptions) MainErro
         defer work_dir.close(io);
 
         for (parsed.attachment_slice()) |att_path| {
-            if (ImageKind.from_path(att_path)) |kind| {
-                if (images.items.len >= INPUT_IMAGES_MAX) {
-                    try err_out.print(
-                        "ymir: at most {d} @image arguments are supported\n",
-                        .{INPUT_IMAGES_MAX},
-                    );
-                    try err_out.flush();
-                    return @backingInt(Exit.usage);
-                }
-                const img_lim: std.Io.Limit = .limited(IMAGE_BYTES_MAX);
-                const bytes = work_dir.readFileAlloc(io, att_path, arena, img_lim) catch |err| {
-                    try err_out.print("ymir: cannot read @{s}: {t}\n", .{ att_path, err });
+            if (prompt_image.path_is_image(att_path)) {
+                const path = try std.fs.path.resolve(arena, &.{ dir, att_path });
+                const count = images.items.len;
+                const fitted = read_image(io, arena, path, count, images_bytes) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    var buffer: [NOTE_BYTES_MAX]u8 = undefined;
+                    const text = prompt_image.format_error(&buffer, err, att_path);
+                    // Some texts name the file already.
+                    if (std.mem.find(u8, text, att_path) != null) {
+                        try err_out.print("ymir: {s}\n", .{text});
+                    } else {
+                        try err_out.print("ymir: {s}: {s}\n", .{ att_path, text });
+                    }
                     try err_out.flush();
                     return @backingInt(Exit.usage);
                 };
-                const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
-                const encoded = try arena.alloc(u8, enc_len);
-                _ = std.base64.standard.Encoder.encode(encoded, bytes);
-                try images.append(arena, .{ .mime_type = kind.mime_type(), .base64 = encoded });
+                images_bytes += fitted.bytes.len;
+                const encoder = std.base64.standard.Encoder;
+                const encoded = try arena.alloc(u8, encoder.calcSize(fitted.bytes.len));
+                _ = encoder.encode(encoded, fitted.bytes);
+                const name = try arena.alloc(u8, Attachments.NAME_BYTES_MAX);
+                try images.append(arena, .{
+                    .mime_type = fitted.mime.name(),
+                    .base64 = encoded,
+                    .name = graphics.safe_name(name, std.fs.path.basename(att_path)),
+                });
             } else {
                 const txt_lim: std.Io.Limit = .limited(PROMPT_BYTES_MAX);
                 const bytes = work_dir.readFileAlloc(io, att_path, arena, txt_lim) catch |err| {

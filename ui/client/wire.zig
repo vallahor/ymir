@@ -355,6 +355,8 @@ pub const HostInfo = struct {
 pub const ServerCapabilities = struct {
     /// The methods the host answers. A client does not call another one.
     methods: []const []const u8 = &.{},
+    /// `queue/cancel` returns the images of the prompt; false: the host is older.
+    queue_cancel_images: bool = false,
 };
 
 pub const InitializeResult = struct {
@@ -690,6 +692,8 @@ pub const SessionStats = struct {
 pub const Image = struct {
     mime_type: []const u8,
     base64: []const u8,
+    /// The file name for a person; empty: the client gave none.
+    name: []const u8 = "",
 };
 
 pub const Input = struct {
@@ -718,6 +722,11 @@ pub const TurnInterruptParams = struct {
     client_request_id: ?[]const u8 = null,
 };
 
+/// `images` are those of the cancelled prompt.
+pub const QueueCancelResult = struct {
+    seq: i64,
+    images: []const Image = &.{},
+};
 pub const SeqResult = struct {
     seq: i64,
 };
@@ -2008,7 +2017,7 @@ pub fn Result(comptime method: Method) type {
         .@"turn/interrupt", .@"command/interrupt", .@"request/respond" => SeqResult,
         .@"skills/set" => SeqResult,
         .@"queue/list" => QueueResult,
-        .@"queue/cancel" => SeqResult,
+        .@"queue/cancel" => QueueCancelResult,
         .@"queue/clear" => QueueClearResult,
         .@"command/exec", .@"context/compact" => ItemResult,
         .@"commands/list" => CommandsListResult,
