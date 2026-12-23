@@ -3331,6 +3331,20 @@ fn running_script_frame(f: *MarkdownFrame) ![]const u8 {
     return f.record();
 }
 
+/// Sends `text` as the next delta of the output of the script `a`; `all` is that output.
+fn add_output(
+    f: *MarkdownFrame,
+    arena: std.mem.Allocator,
+    all: *std.ArrayList(u8),
+    text: []const u8,
+) !void {
+    try apply(&f.timeline, arena, try arena.print(
+        "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
+            "\"field\":\"output\",\"offset\":{d},\"text\":{f}}}}}",
+        .{ all.items.len, std.json.fmt(text, .{}) },
+    ));
+    try all.appendSlice(arena, text);
+}
 test "script card: a running script after deltas, scroll and resize draws as in a new view" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -3357,13 +3371,7 @@ test "script card: a running script after deltas, scroll and resize draws as in 
     f.view.calls_open.set(60);
     for (0..3) |_| _ = try f.record();
     for (0..12) |round| {
-        const more = try arena.print("\n{d} {s}", .{ round, line });
-        try apply(&f.timeline, arena, try arena.print(
-            "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
-                "\"field\":\"output\",\"offset\":{d},\"text\":{f}}}}}",
-            .{ all.items.len, std.json.fmt(more, .{}) },
-        ));
-        try all.appendSlice(arena, more);
+        try add_output(&f, arena, &all, try arena.print("\n{d} {s}", .{ round, line }));
         // The script leaves the window with a delta to come, and shows again.
         if (round % 3 == 1) f.view.goto_row(0) else f.view.key(&f.timeline, .follow);
         f.view.calls_open.setValue(60, round % 2 == 1);
@@ -3374,26 +3382,30 @@ test "script card: a running script after deltas, scroll and resize draws as in 
         f.view.output_wrap_set.set(60);
         if (round % 2 == 0) f.view.output_wrap.unset(60) else f.view.output_wrap.set(60);
         _ = try f.record();
-    }
-    const warm = try arena.dupe(u8, try running_script_frame(&f));
-    errdefer std.debug.print("{s}\n", .{warm});
-    _ = try text_at(warm, "11 a long output");
+        if (round != 1 and round != 11) continue;
+        // One more delta in the final window, with nothing else that changes the layout.
+        _ = try running_script_frame(&f);
+        try add_output(&f, arena, &all, try arena.print("\nlast {d}", .{round}));
+        const warm = try arena.dupe(u8, try running_script_frame(&f));
+        errdefer std.debug.print("round {d}\n{s}\n", .{ round, warm });
+        _ = try text_at(warm, try arena.print("last {d}", .{round}));
 
-    const output = try arena.print("{f}", .{std.json.fmt(all.items, .{})});
-    var g = try script_chat(&.{
-        head,
-        try script_item(arena, "a", "running", try std.mem.concat(arena, u8, &.{
-            code, output[1..],
-        })),
-        call,
-    });
-    defer g.deinit();
-    g.view.groups_open.set(60);
-    g.view.set_open(60, true);
-    g.view.calls_open.set(60);
-    g.view.output_wrap_set.set(60);
-    g.view.output_wrap.set(60);
-    try testing.expectEqualStrings(try running_script_frame(&g), warm);
+        const output = try arena.print("{f}", .{std.json.fmt(all.items, .{})});
+        var g = try script_chat(&.{
+            head,
+            try script_item(arena, "a", "running", try std.mem.concat(arena, u8, &.{
+                code, output[1..],
+            })),
+            call,
+        });
+        defer g.deinit();
+        g.view.groups_open.set(60);
+        g.view.set_open(60, true);
+        g.view.calls_open.set(60);
+        g.view.output_wrap_set.set(60);
+        g.view.output_wrap.set(60);
+        try testing.expectEqualStrings(try running_script_frame(&g), warm);
+    }
 }
 test "script card: after a repair both views show, mark and copy the code of that view" {
     const raw = "local s = \"a\nb\"\nfail(s)\nc()";
