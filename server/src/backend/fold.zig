@@ -11,6 +11,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const agent_fold = @import("../agent/fold.zig");
+const texts = @import("../prompts/texts.zig");
 const descriptor = @import("descriptor.zig");
 const wire = @import("wire.zig");
 const Session = @import("session.zig");
@@ -36,8 +37,7 @@ pub const SUMMARY_HEAD = agent_fold.NOTE_PREFIX;
 
 /// Suffix appended to Ymir's summary prompt so the model replies only with plain markdown
 /// without calling tools (spec 3.6 rule 3).
-pub const COMPACT_NO_TOOLS =
-    "\n\nReply ONLY with the handoff note in plain markdown. Do not call any tools.";
+pub const COMPACT_NO_TOOLS = texts.embedded(.system, .compact_no_tools);
 
 /// Safe byte cap for a fold handoff payload across all external backends (shared with
 /// `agent/fold.NOTE_MAX_BYTES`).
@@ -65,7 +65,7 @@ pub const Config = struct {
     at_tokens: u64 = 0,
     /// Verbatim tail budget in tokens (4 bytes per token); 0 defaults to `DEFAULT_KEEP_TOKENS`.
     keep_tokens: u64 = DEFAULT_KEEP_TOKENS,
-    /// Optional override for Ymir's summary prompt (empty uses `agent/fold.SUMMARY_PROMPT`).
+    /// Optional override for Ymir's summary prompt (empty uses the text `system.summary_prompt`).
     summary_prompt: []const u8 = "",
     /// Optional host-written open user requests ledger block appended to fold handoffs.
     ledger: ?LedgerSource = null,
@@ -139,8 +139,11 @@ pub fn overhead_budget(wire_kind: descriptor.Wire) u64 {
 
 /// Builds the full summary prompt sent during a fold turn (spec 3.6 rule 3).
 pub fn build_summary_prompt(arena: Allocator, base_override: []const u8) Allocator.Error![]u8 {
-    const base = if (base_override.len > 0) base_override else agent_fold.SUMMARY_PROMPT;
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ base, COMPACT_NO_TOOLS });
+    const base = if (base_override.len > 0)
+        base_override
+    else
+        texts.get(.system, .summary_prompt);
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ base, texts.get(.system, .compact_no_tools) });
 }
 
 /// Returns the hard byte cap for fold handoffs on `wire_kind`.
@@ -191,7 +194,8 @@ pub fn build_handoff_capped(
     const trimmed = std.mem.trim(u8, cleaned, " \t\r\n");
 
     const ledger_total: usize = if (ledger.len > 0) 2 + ledger.len else 0;
-    const base_len = SUMMARY_HEAD.len + trimmed.len + ledger_total;
+    const summary_head = agent_fold.note_prefix();
+    const base_len = summary_head.len + trimmed.len + ledger_total;
     if (base_len <= cap) {
         const rem_cap = cap - base_len;
         const recent_overhead = 2 + RECENT_HEAD.len;
@@ -221,10 +225,10 @@ pub fn build_handoff_capped(
 
     // Summary + ledger alone exceed `cap`: drop verbatim entries and clip summary safely
     // (never empty when `trimmed` is non-empty and `cap` allows).
-    const head = if (cap < SUMMARY_HEAD.len)
-        SUMMARY_HEAD[0..agent_fold.utf8_floor(SUMMARY_HEAD, cap)]
+    const head = if (cap < summary_head.len)
+        summary_head[0..agent_fold.utf8_floor(summary_head, cap)]
     else
-        SUMMARY_HEAD;
+        summary_head;
     const after_head = cap - head.len;
 
     if (ledger.len == 0) {
@@ -346,7 +350,7 @@ fn format_handoff_with_touched(
     recent_entries: []const []const u8,
 ) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, SUMMARY_HEAD);
+    try out.appendSlice(arena, agent_fold.note_prefix());
     try out.appendSlice(arena, trimmed_summary);
     if (ledger.len > 0) {
         try out.appendSlice(arena, "\n\n");

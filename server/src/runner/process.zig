@@ -81,6 +81,8 @@ const policy_layers = @import("../policy/layers.zig");
 const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
+const prompt_files = @import("../prompts/overrides.zig");
+const prompt_texts = @import("../prompts/texts.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const prices = @import("../spend/prices.zig");
 const usage_ledger = @import("../spend/usage_ledger.zig");
@@ -150,6 +152,66 @@ const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
 /// session.db settings row of Claude Code's session id, a JSON string: the next claude child
 /// resumes it.
 const CLAUDE_SESSION_KEY = "x-ymir/claude-session";
+
+/// The prompt overrides that a session started with, kept in its session.db: a restart gives the
+/// same texts, so the provider's cache stays valid.
+const PromptPin = union(enum) {
+    const KEY = "x-ymir/prompts";
+
+    kept: []const prompt_texts.Override,
+    none,
+    /// The db did not open or read: `store` finds out whether it holds a pin.
+    unread,
+
+    fn read(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{OutOfMemory}!PromptPin {
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| {
+            return if (err == error.FileNotFound) .none else .unread;
+        };
+        var refusal: store.Refusal = .{};
+        var db = store.open(
+            .session,
+            try arena.dupeSentinel(u8, path, 0),
+            .read_only,
+            &refusal,
+        ) catch return .unread;
+        defer db.close();
+        const value = row(arena, db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .unread,
+        };
+        const overrides = try prompt_files.decode(arena, value orelse return .none);
+        return if (overrides) |kept| .{ .kept = kept } else .none;
+    }
+
+    fn row(arena: std.mem.Allocator, db: sqlite.Db) !?[]const u8 {
+        var statement = try db.prepare("SELECT value FROM setting WHERE key = ?");
+        defer statement.finalize();
+        try statement.bind_text(1, KEY);
+        if (!try statement.step()) return null;
+        return try arena.dupe(u8, statement.column_text(0));
+    }
+
+    /// False: the db holds a pin that `read` did not get; this process has other texts.
+    fn store_new(
+        arena: std.mem.Allocator,
+        db: sqlite.Db,
+        overrides: []const prompt_texts.Override,
+        now_ms: i64,
+    ) !bool {
+        if (try row(arena, db)) |value| {
+            if (try prompt_files.decode(arena, value) != null) return false;
+        }
+        var statement = try db.prepare(
+            "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, KEY);
+        try statement.bind_text(2, try prompt_files.encode(arena, overrides));
+        try statement.bind_int(3, now_ms);
+        _ = try statement.step();
+        return true;
+    }
+};
 /// The grammar store's folder in the global state root (13-state-layout).
 const GRAMMARS_FOLDER = "grammars";
 /// The installed fff versions under the state folder (search/fff.zig `Places.installed`).
@@ -856,6 +918,24 @@ pub fn run(
         current,
     ) catch return fail.send(out, session_id, "the session runner did not open: no state folder");
     defer layout.deinit(gpa);
+    // The prompt texts of this session, before the first part that reads one.
+    const kept_prompts = try PromptPin.read(
+        arena,
+        io,
+        session_db orelse try session.db_path(arena, root, session_id),
+    );
+    const prompts: prompt_files.Loaded = switch (kept_prompts) {
+        .kept => |overrides| .{ .overrides = overrides },
+        .none, .unread => switch (try prompt_files.load(arena, io, .{
+            .root = root,
+            .home = folders.home,
+            .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
+        })) {
+            .ok => |fresh| fresh,
+            .refused => |why| return fail.send(out, session_id, why),
+        },
+    };
+    try prompt_texts.install(arena, prompts.overrides);
     const session_folder = if (session_db) |path|
         std.fs.path.dirname(path) orelse root
     else
@@ -1846,6 +1926,23 @@ pub fn run(
             &.{ &claude_driver, &antigravity_driver, &codex_driver },
             runner.backlog_project(),
         );
+    }
+    if (kept_prompts != .kept) {
+        const stored = PromptPin.store_new(
+            arena,
+            runner.writer.db,
+            prompts.overrides,
+            system_clock.clock().wall_ms(),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        };
+        if (!stored) return fail.send(
+            out,
+            session_id,
+            "the session runner did not open: its prompt texts did not read; start it again",
+        );
+        if (subagent_run == null) runner.start_notice = prompts.notice;
     }
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
@@ -14770,7 +14867,7 @@ fn expect_model_request(
             .model = "m",
             .session = if (subagent) REQUEST_SUBAGENT else "s_request",
             .head = if (subagent)
-                prompt.head_of(.subagent, outcome_pieces.DEFAULT)
+                try prompt.head_of(arena, .subagent, outcome_pieces.DEFAULT)
             else
                 prompt.HEAD_MAIN,
             .parts = .{

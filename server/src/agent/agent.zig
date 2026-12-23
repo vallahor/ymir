@@ -62,6 +62,7 @@ const PolicyGate = @import("../policy/gate.zig");
 const PluginHost = @import("../plugin/host.zig");
 const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
+const prompt_texts = @import("../prompts/texts.zig");
 const mention = @import("mention.zig");
 const tools_module = @import("tools.zig");
 const RetainedPatches = @import("../codemode/RetainedPatches.zig");
@@ -3546,7 +3547,7 @@ fn run_keeper(
     const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
     const sent: types.Request = .{
         .model = native.config.model,
-        .system = .{ .head = keeper.SYSTEM_PROMPT },
+        .system = .{ .head = prompt_texts.get(.system, .keeper) },
         .messages = &one,
         .thinking = .off,
         .max_output = keeper.MAX_OUTPUT_TOKENS,
@@ -3849,7 +3850,7 @@ fn fold_run(
     const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
     const sent: types.Request = .{
         .model = native.config.model,
-        .system = .{ .head = fold.SUMMARY_SYSTEM },
+        .system = .{ .head = prompt_texts.get(.system, .summary_system) },
         .messages = &one,
         .thinking = .off,
     };
@@ -4492,7 +4493,7 @@ fn prepare_finished_batch(
         .revert = offers_revert(guide_schemas),
         .results = texts,
         .route = route,
-        .can_edit = !std.mem.startsWith(u8, native.config.head, prompt.PROMPT_HEAD_READ),
+        .can_edit = !prompt.reads_only(native.config.head),
     };
     // A result with the explore block holds the next script: the guide adds no hint.
     const explored = for (texts) |text| {

@@ -4,6 +4,7 @@
 //! Both forms decode through one shared function into `run.Role` and `run.TaskKind`.
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const Allocator = std.mem.Allocator;
 const run_module = @import("run.zig");
 const result_module = @import("result.zig");
@@ -123,8 +124,7 @@ pub const SINGLE_SCHEMA =
 
 pub const SUBAGENT_TOOL: Tool = .{
     .name = "subagent",
-    .description = "Start a subagent run (in codemode use subagent.code{}, .fix{}, " ++
-        ".review{of=...}, .status{}, .list{}; never subagent{}).",
+    .description = prompt_texts.embedded(.tools, .subagent),
     .schema_json = SINGLE_SCHEMA,
     .effect = .agents,
     .fields = &SUBAGENT_FIELDS,
@@ -163,9 +163,7 @@ pub const AGENT_SCHEMA =
     "\"leftovers\":{\"type\":\"boolean\"}," ++
     "\"offset\":{\"type\":\"integer\"}}}";
 
-pub const AGENT_DESCRIPTION =
-    "Top-level agent operations (action: status). " ++
-    "status: read-only list of your subagents, starts nothing.";
+pub const AGENT_DESCRIPTION = prompt_texts.embedded(.tools, .agent);
 pub const AGENT_TOOL: Tool = .{
     .name = "agent",
     .listed = false,

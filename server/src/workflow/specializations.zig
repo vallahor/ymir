@@ -17,6 +17,8 @@ const Io = std.Io;
 const provider_types = @import("../providers/types.zig");
 const run_module = @import("../subagent/run.zig");
 const TaskKind = run_module.TaskKind;
+const texts = @import("../prompts/texts.zig");
+const confined_file = @import("../prompts/confined_file.zig");
 
 pub const SPECIALIZATIONS_REL_DIR = ".ymir/specializations";
 pub const NAME_LEN_MAX: usize = 64;
@@ -54,6 +56,8 @@ pub const StageOverride = struct {
     prompt_mode: PromptMode = .append,
     commands: []const []const u8 = &.{},
     skills: []const []const u8 = &.{},
+    /// Prompt overrides in force for the new run (prompts/overrides.zig).
+    texts: []const texts.Override = &.{},
 };
 
 pub const ResolveResult = union(enum) {
@@ -69,40 +73,16 @@ pub const Resolved = struct {
     effort: ?provider_types.Effort = null,
 };
 
-/// Built-in default specialization instructions per `TaskKind`.
-pub fn default_prompt(kind: TaskKind) []const u8 {
-    return switch (kind) {
-        .code => "Implement the scoped change with minimal, surgical edits. " ++
-            "Read callers, invariants, and existing tests before modifying code. " ++
-            "Run the project check and affected tests before finishing; leave no stubs, " ++
-            "dead code, or unverified claims. Report file paths and check results in done{}.",
-        .fix => "Follow strict red-green debugging: reproduce the failure with a failing test " ++
-            "or targeted check first, isolate the root cause rather than masking symptoms, " ++
-            "apply the smallest safe fix, guard edge cases, and prove the fix passes at HEAD.",
-        .review => "Perform an independent, adversarial diff review. Do not rubber-stamp. " ++
-            "Audit correctness, invariants, fail-closed error handling, security/confinement " ++
-            "boundaries, resource leaks, concurrency/sync races, and test adequacy. " ++
-            "Cite path:line evidence for blockers and emit verdict=\"approve\" or \"changes\".",
-        .eval => "Act as an independent judge and scorer. Derive verification checks directly " ++
-            "from acceptance criteria and re-run commands yourself instead of trusting claims. " ++
-            "Catch happy-path stubs, silent fallbacks, weakened assertions, and zero-match " ++
-            "test filters. Emit one verdict per criterion with command or path:line evidence, " ++
-            "rework hints for every failure, and verdict=\"pass\" or \"fail\".",
-        .investigate => "Perform read-only root-cause investigation without modifying files. " ++
-            "Trace execution paths end to end, actively test and falsify hypotheses against " ++
-            "code and runtime logs, cite exact path:line evidence, and list open questions.",
-        .design => "Produce a concrete, implementation-ready design. Define data layout, " ++
-            "ownership, invariants, failure modes, concurrency bounds, rejected alternatives, " ++
-            "and verifiable vertical slices with explicit acceptance criteria.",
-        .docs => "Verify every file path, command, flag, symbol name, and behavior against " ++
-            "the actual codebase before writing. Keep docs crisp, accurate, and synchronized " ++
-            "with generated indexes or doc checks.",
-        .integrate => "Integrate branches carefully while preserving each slice's invariants " ++
-            "and tests. Resolve conflicts without dropping assertions or error checks, " ++
-            "and run full verification, formatting, and lint checks before delivering.",
-        .summarize => "Condense the provided facts strictly and accurately without editing " ++
-            "or speculating. Cite exact item IDs or run IDs for every claim.",
+/// The default instructions of `kind`: the last override of its key, else the embedded text. The
+/// host resolves runs of more than one project, so the texts installed in the process do not
+/// count here.
+pub fn default_prompt(kind: TaskKind, overrides: []const texts.Override) []const u8 {
+    const id = texts.find(.specializations, @tagName(kind)).?;
+    var text = texts.raw(id);
+    for (overrides) |override| if (override.id == id) {
+        text = override.text;
     };
+    return text;
 }
 
 /// Validates a specialization identifier (safe relative filename stem).
@@ -208,64 +188,17 @@ fn load_from_root(
     root: []const u8,
     name: []const u8,
 ) Allocator.Error!LoadedTier {
-    if (root.len == 0) return .not_found;
-    const base_dir_path = try std.fs.path.join(arena, &.{ root, SPECIALIZATIONS_REL_DIR });
-    var base_dir = std.Io.Dir.cwd().openDir(io, base_dir_path, .{}) catch return .not_found;
-    defer base_dir.close(io);
-
-    const file_name = try std.fmt.allocPrint(arena, "{s}.zon", .{name});
-    var base_real_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const base_real_len = base_dir.realPath(io, &base_real_buf) catch return .not_found;
-    const base_real = base_real_buf[0..base_real_len];
-
-    var target_real_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const target_real_len = base_dir.realPathFile(
-        io,
-        file_name,
-        &target_real_buf,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return .not_found,
-        else => return .{ .refused = try std.fmt.allocPrint(
-            arena,
-            "specialization \"{s}\": cannot resolve path ({t})",
-            .{ name, err },
-        ) },
+    return switch (try confined_file.read(arena, io, .{
+        .root = root,
+        .rel_dir = SPECIALIZATIONS_REL_DIR,
+        .file_name = try arena.print("{s}.zon", .{name}),
+        .label = try arena.print("specialization \"{s}\"", .{name}),
+        .bytes_max = FILE_BYTES_MAX,
+    })) {
+        .ok => |bytes| try parse_spec_zon(arena, bytes, name),
+        .not_found => .not_found,
+        .refused => |why| .{ .refused = why },
     };
-    const target_real = target_real_buf[0..target_real_len];
-    if (!is_confined_under(target_real, base_real)) {
-        return .{ .refused = try std.fmt.allocPrint(
-            arena,
-            "specialization \"{s}\": symlink escapes {s}",
-            .{ name, SPECIALIZATIONS_REL_DIR },
-        ) };
-    }
-
-    const bytes = base_dir.readFileAlloc(
-        io,
-        file_name,
-        arena,
-        .limited(FILE_BYTES_MAX + 1),
-    ) catch |err| switch (err) {
-        error.FileNotFound => return .not_found,
-        error.StreamTooLong => return .{ .refused = try std.fmt.allocPrint(
-            arena,
-            "specialization \"{s}\" exceeds {d} byte limit",
-            .{ name, FILE_BYTES_MAX },
-        ) },
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .refused = try std.fmt.allocPrint(
-            arena,
-            "specialization \"{s}\": read failed ({t})",
-            .{ name, err },
-        ) },
-    };
-    return parse_spec_zon(arena, bytes, name);
-}
-
-fn is_confined_under(candidate: []const u8, root: []const u8) bool {
-    if (candidate.len <= root.len) return false;
-    if (!std.mem.startsWith(u8, candidate, root)) return false;
-    return candidate[root.len] == '/' or candidate[root.len] == '\\';
 }
 
 /// Resolves specialization instructions, commands, skills, and model/effort defaults across:
@@ -324,7 +257,7 @@ pub fn resolve(
         kind;
 
     var prompt_parts: std.ArrayList([]const u8) = .empty;
-    const base_prompt = default_prompt(base_kind);
+    const base_prompt = default_prompt(base_kind, override.texts);
 
     const stage_replaces_all = override.prompt_mode == .replace and
         std.mem.trim(u8, override.instructions, " \t\r\n").len > 0;
@@ -422,7 +355,7 @@ const testing = std.testing;
 
 test "specialization: built-in defaults exist for every TaskKind" {
     for (std.enums.values(TaskKind)) |tk| {
-        const text = default_prompt(tk);
+        const text = default_prompt(tk, &.{});
         try testing.expect(text.len > 40);
     }
 }

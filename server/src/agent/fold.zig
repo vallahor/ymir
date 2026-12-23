@@ -9,6 +9,7 @@ const types = @import("../providers/types.zig");
 const files = @import("../harness/files.zig");
 const CODEMODE_NAME = @import("../codemode/tool_names.zig").CODEMODE_NAME;
 const prompts = @import("../prompts/system.zig");
+const texts = @import("../prompts/texts.zig");
 const Allocator = std.mem.Allocator;
 
 const Message = types.Message;
@@ -23,9 +24,13 @@ pub const SUMMARY_RESULT_MAX: usize = 2_000;
 /// Shared byte cap for rendered compaction notes and backend handoffs.
 pub const NOTE_MAX_BYTES: usize = 96 * 1024;
 const TRUNC_MARKER = "\n[... truncated ...]\n";
-pub const SUMMARY_SYSTEM = prompts.SUMMARY_SYSTEM;
+/// The embedded note prefix; `note_prefix` gives the one of this session.
 pub const NOTE_PREFIX = prompts.NOTE_PREFIX;
-pub const SUMMARY_PROMPT = prompts.SUMMARY_PROMPT;
+
+/// The first bytes of a fold's note.
+pub fn note_prefix() []const u8 {
+    return texts.get(.system, .summary_note);
+}
 
 const KEEP_TOKENS = 15_000;
 const RESERVE_TOKENS_MIN = 16_000;
@@ -159,7 +164,9 @@ pub fn notice_line(
     if (current <= notice_at or current > threshold) return "";
     const remaining = threshold - current;
     const rounded = @max(@divFloor(remaining + 500, 1000), 1) * 1000;
-    return arena.print(prompts.FOLD_NOTICE_FMT, .{rounded});
+    return texts.render_alloc(arena, texts.get(.system, .fold_notice), &.{
+        .{ .name = "tokens", .text = try arena.print("{d}", .{rounded}) },
+    });
 }
 
 const RATIO_ESTIMATE_MIN = 20_000;
@@ -745,7 +752,8 @@ fn write_request(
     }
     try w.writeAll("<conversation>\n");
     try render(w, span, .summary);
-    try w.writeAll("</conversation>\n\n" ++ SUMMARY_PROMPT);
+    try w.writeAll("</conversation>\n\n");
+    try w.writeAll(texts.get(.system, .summary_prompt));
     if (before.len > 0) try w.print("\n\n{s}", .{before});
     if (instructions.len > 0) {
         try w.print("\n\nAdditional focus instructions:\n{s}", .{instructions});
@@ -997,8 +1005,8 @@ pub fn session_goal_from_messages(
             if (block != .text) continue;
             const raw = std.mem.trim(u8, block.text, SPACE);
             if (raw.len == 0) continue;
-            if (std.mem.startsWith(u8, raw, NOTE_PREFIX)) {
-                const after_prefix = raw[NOTE_PREFIX.len..];
+            if (std.mem.startsWith(u8, raw, note_prefix())) {
+                const after_prefix = raw[note_prefix().len..];
                 if (std.mem.startsWith(u8, after_prefix, ANCHOR_LINE)) {
                     const carried = extract_carried_anchor(after_prefix[ANCHOR_LINE.len..]);
                     if (carried.len > 0) return clip_text_to_cap(arena, carried, SESSION_GOAL_MAX);
@@ -1127,9 +1135,12 @@ fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
         try body.appendSlice(arena, "\n\n");
         try body.appendSlice(arena, section);
     }
-    if (note.anchor.len == 0) return std.mem.concat(arena, u8, &.{ NOTE_PREFIX, body.items });
+    if (note.anchor.len == 0) {
+        return std.mem.concat(arena, u8, &.{ note_prefix(), body.items });
+    }
     var output: std.ArrayList(u8) = .empty;
-    try output.appendSlice(arena, NOTE_PREFIX ++ ANCHOR_LINE);
+    try output.appendSlice(arena, note_prefix());
+    try output.appendSlice(arena, ANCHOR_LINE);
     try output.appendSlice(arena, note.anchor);
     if (body.items.len > 0) {
         var wrote_sep = false;
@@ -1650,10 +1661,10 @@ test "fold rule summary uses the reference text for tools, edits, and failures" 
 }
 
 test "fold request uses the reference summary prompt and system text" {
-    try testing.expectEqualStrings(@embedFile("testdata/fold_prompt.txt"), SUMMARY_PROMPT);
+    try testing.expectEqualStrings(@embedFile("testdata/fold_prompt.txt"), prompts.SUMMARY_PROMPT);
     try testing.expectEqualStrings(
         "You summarize a coding agent's conversation for the agent that continues it.",
-        SUMMARY_SYSTEM,
+        prompts.SUMMARY_SYSTEM,
     );
 }
 
@@ -1991,7 +2002,7 @@ test "fold: should_prefold and warm-cache idle_compact_due boundaries" {
     try testing.expect(!idle_compact_due(120_000, last_req, five_min, win.end_ms));
 }
 test "fold note and summary prompt preserve user language and warn that pre-fold tags are stale" {
-    try testing.expect(std.mem.find(u8, SUMMARY_PROMPT, "User language:") != null);
+    try testing.expect(std.mem.find(u8, prompts.SUMMARY_PROMPT, "User language:") != null);
     try testing.expect(std.mem.find(u8, NOTE_PREFIX, "user's language") != null);
     try testing.expect(
         std.mem.find(u8, NOTE_PREFIX, "Pre-fold line numbers and #tags are stale") != null,

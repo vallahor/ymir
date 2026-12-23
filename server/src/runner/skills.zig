@@ -7,6 +7,7 @@
 //! true`). The catalog is read again on each call; it lists skills and loads none.
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const protocol = @import("../wire/protocol.zig");
 pub const DEPTH_MAX = 4;
 /// Folders walked up from the working folder.
@@ -287,10 +288,6 @@ pub fn load_text(
     );
 }
 
-const PROMPT_HEAD =
-    "\n\n<skills>\nInstalled skill catalog (not auto-loaded). Call bare skill{load=\"name\"} " ++
-    "only when asked (auto-outputs status & injects text; returns string).\n" ++
-    "<available_skills>\n";
 const DESCRIPTION_BYTES_MAX = 150;
 
 fn description_head(description: []const u8) []const u8 {
@@ -309,7 +306,7 @@ fn description_head(description: []const u8) []const u8 {
 
 pub fn prompt(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMemory}![]const u8 {
     std.debug.assert(entries.len <= ENTRIES_MAX);
-    const head = PROMPT_HEAD;
+    const head = prompt_texts.get(.system, .skills_head);
     var out: std.ArrayList(u8) = .empty;
     for (entries) |entry| {
         if (entry.hidden or entry.sub) continue;
@@ -492,8 +489,8 @@ test "skills prompt: compact 2-line skills header" {
         .sub = false,
     }};
     const text = try prompt(arena, &entries);
-    try testing.expect(PROMPT_HEAD.len <= 200);
-    try testing.expect(std.mem.startsWith(u8, text, PROMPT_HEAD));
+    try testing.expect(prompt_texts.embedded(.system, .skills_head).len <= 200);
+    try testing.expect(std.mem.startsWith(u8, text, prompt_texts.embedded(.system, .skills_head)));
     try testing.expect(std.mem.find(u8, text, "skill{load=\"name\"}") != null);
     try testing.expect(std.mem.find(u8, text, "<name>zig-lang</name>") != null);
 }

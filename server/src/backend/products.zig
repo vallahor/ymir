@@ -7,6 +7,7 @@
 //! folder.
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const Allocator = std.mem.Allocator;
 const descriptor = @import("descriptor.zig");
 const Descriptor = descriptor.Descriptor;
@@ -57,10 +58,7 @@ pub const CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES: u32 = 4_096;
 
 /// Compact MCP `tools/list` description used when a product's MCP tool-description cap moves the
 /// full codemode contract into `system.md`.
-pub const MCP_SYSTEM_POINTER_DESCRIPTION =
-    "Run a Lua 5.4 script in Ymir's native codemode VM. Follow the full codemode API contract, " ++
-    "data helpers, recipes, tool signatures, query scope rules, and delegation rules in " ++
-    "`<codemode_contract>` inside the system prompt.";
+pub const MCP_SYSTEM_POINTER_DESCRIPTION = prompt_texts.embedded(.tools, .codemode_pointer);
 
 comptime {
     std.debug.assert(MCP_SYSTEM_POINTER_DESCRIPTION.len <= CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES);
@@ -462,9 +460,10 @@ pub fn embeds_codemode_in_system(desc: *const Descriptor, full_description: []co
 pub fn effective_mcp_description(desc: *const Descriptor, full_description: []const u8) []const u8 {
     if (embeds_codemode_in_system(desc, full_description)) {
         std.debug.assert(
-            MCP_SYSTEM_POINTER_DESCRIPTION.len <= desc.mcp_max_tool_description_bytes,
+            prompt_texts.get(.tools, .codemode_pointer).len <=
+                desc.mcp_max_tool_description_bytes,
         );
-        return MCP_SYSTEM_POINTER_DESCRIPTION;
+        return prompt_texts.get(.tools, .codemode_pointer);
     }
     return full_description;
 }

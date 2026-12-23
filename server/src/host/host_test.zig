@@ -941,6 +941,185 @@ test "host context/compact saves a completed fold before the reply" {
     try testing.expectEqual(1, std.mem.count(u8, next, "OLD-CONTEXT"));
 }
 
+/// One project and home folder for hosts with the real runner binary.
+const PromptFixture = struct {
+    arena: std.mem.Allocator,
+    root: []const u8,
+    listen_dir: []const u8,
+    id: *const [32]u8,
+    starter: *@import("runners.zig").ProcessStarter,
+
+    /// Starts a host, gives `turns` turns to the session and stops the host. After the first
+    /// turn `between` replaces the user's text. `notice`: the session
+    /// shows the approval notice, once.
+    fn turns(
+        fixture: *const PromptFixture,
+        session: []const u8,
+        between: ?[]const u8,
+        notice: bool,
+    ) !void {
+        const arena = fixture.arena;
+        const io = testing.io;
+        const db_path = try session_module.db_path(arena, fixture.root, session);
+        std.Io.Dir.cwd().access(io, db_path, .{}) catch {
+            var writer = try session_module.Writer.open(testing.allocator, io, db_path, session, 1);
+            writer.close();
+        };
+        var ready: Ready = .{};
+        var clock: SystemClock = .init(io);
+        var code: u8 = 99;
+        var joined = false;
+        const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+            .listen_dir = fixture.listen_dir,
+            .projects = &.{.{ .id = fixture.id, .root = fixture.root }},
+            .starter = fixture.starter.starter(),
+            .clock = clock.clock(),
+            .build = "test",
+            .ready = Ready.on_ready,
+            .ready_context = &ready,
+            .pool_threads = 1,
+        }, &code });
+        defer if (!joined) {
+            host.request_stop();
+            thread.join();
+        };
+        try ready.wait(io);
+        const socket = try arena.print("{s}/{s}", .{ fixture.listen_dir, host.SOCKET_FILE });
+        var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+        defer host.fd_module.close(client.fd);
+        var buffer: [1024]u8 = undefined;
+        const hello = "{\"protocol_version\":1}";
+        _ = try result_of(try send_request(&client, &buffer, 1, "initialize", hello));
+        try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+        const watch = try arena.print("{{\"session\":\"{s}\",\"snapshot\":\"none\"}}", .{session});
+        _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", watch));
+        const start = try arena.print(
+            "{{\"session\":\"{s}\",\"input\":{{\"text\":\"GO\"}}}}",
+            .{session},
+        );
+        _ = try result_of(try send_request(&client, &buffer, 3, "turn/start", start));
+        _ = try client.expect("\"type\":\"turn.completed\"");
+        if (between) |data| {
+            try fixture.put("h", data);
+            _ = try result_of(try send_request(&client, &buffer, 4, "turn/start", start));
+            _ = try client.expect("\"type\":\"turn.completed\"");
+        }
+        host.request_stop();
+        thread.join();
+        joined = true;
+        try testing.expectEqual(0, code);
+        var db = try @import("../store/sqlite.zig").Db.open(db_path, .read_only);
+        defer db.close();
+        var item = try db.prepare("SELECT count(*) FROM item WHERE kind = 'notice' " ++
+            "AND instr(data, 'ymir-server prompts trust --root') > 0");
+        defer item.finalize();
+        try testing.expect(try item.step());
+        try testing.expectEqual(@intFromBool(notice), item.column_int(0));
+    }
+
+    /// Writes the role text of the user (`h`) or the project (`.`).
+    fn put(fixture: *const PromptFixture, folder: []const u8, role: []const u8) !void {
+        const io = testing.io;
+        const dir = try fixture.arena.print("{s}/{s}/.ymir/prompts", .{ fixture.root, folder });
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try fixture.arena.print("{s}/system.zon", .{dir}),
+            .data = try fixture.arena.print(".{{ .role_main = \"{s}\" }}", .{role}),
+        });
+    }
+};
+
+test "host prompts: a session keeps its texts over a restart; project files need approval" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("prompts test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp,
+    } });
+    for ([_][]const u8{ home, state, temp }) |path| try cwd.createDirPath(io, path);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    const fake = @import("../providers/fake.zig");
+    const replies: [7]fake.Reply = @splat(.{ .script = .{ .text = "done" } });
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    const runner_exe = try cwd.realPathFileAlloc(io, exe, arena);
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = runner_exe,
+        .log_dir = root,
+        .state = state,
+        .env = &.{
+            try arena.print("HOME={s}", .{home}),
+            try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
+            try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+            "YMIR_PROVIDER_FAKE_MODELS=m",
+            "YMIR_MODEL=fake/m",
+            "YMIR_KEEPWARM=0",
+            "PATH=/usr/bin:/bin",
+        },
+    };
+    const fixture: PromptFixture = .{
+        .arena = arena,
+        .root = root,
+        .listen_dir = listen_dir,
+        .id = &resolved.id,
+        .starter = &starter,
+    };
+    try fixture.put("h", "USER-ONE");
+    try fixture.turns("s_1", "USER-TWO", false);
+    try fixture.turns("s_1", null, false);
+    try fixture.turns("s_2", null, false);
+
+    try fixture.put(".", "PROJECT-ONE");
+    try fixture.turns("s_3", null, true);
+    const trusted = try safe_root.run_isolated(gpa, io, .{
+        .root = root,
+        .home = home,
+        .tmp = temp,
+        .state_dir = state,
+    }, .{
+        .argv = &.{ runner_exe, "prompts", "trust", "--root", root, "--state", state },
+    });
+    defer gpa.free(trusted.stdout);
+    defer gpa.free(trusted.stderr);
+    try testing.expect(trusted.term.eql(.success));
+    try fixture.turns("s_4", null, false);
+    try fixture.put(".", "PROJECT-TWO");
+    try fixture.turns("s_5", null, true);
+    try serving.await(io);
+
+    const wanted = [_][]const u8{
+        "USER-ONE", "USER-ONE", "USER-ONE", "USER-TWO", "USER-TWO", "PROJECT-ONE", "USER-TWO",
+    };
+    try testing.expectEqual(wanted.len, provider.bodies.items.len);
+    const all = [_][]const u8{ "USER-ONE", "USER-TWO", "PROJECT-ONE", "PROJECT-TWO" };
+    for (wanted, provider.bodies.items) |text, body| for (all) |other| {
+        const found = std.mem.find(u8, body, other) != null;
+        try testing.expectEqual(std.mem.eql(u8, text, other), found);
+    };
+}
+
 test "host codemode approval: streamed write runs once and denial suppresses later cards" {
     try codemode_approval(null, .deny);
 }

@@ -44,7 +44,7 @@
             .id = "prompts",
             .group = .server_core,
             .name = "Model-facing prompt, guide, and hint prose",
-            .summary = "Pure-data system prompts, role texts, codemode, guide, and hint prose.",
+            .summary = "System prompts, role texts, codemode, guide, and hint prose, and their overrides.",
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "prompt",

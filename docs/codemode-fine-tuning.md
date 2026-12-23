@@ -358,8 +358,8 @@ Never design coverage from memory. Query and inspect the real definitions:
 1. **All helper & tool signatures:** `server/src/codemode/help.zig` (signatures, `ARGUMENTS`,
    topics), `server/src/codemode/surface.zig`, `server/src/codemode/static_check.zig`, and
    `server/src/codemode/description.zig`.
-2. **All prompt layers:** `server/src/prompts/{codemode,system,topics,hints,coordination,guides}.zig`
-   and role prompts under `server/src/prompts/roles/`.
+2. **All prompt layers:** the texts in `server/src/prompts/*.zon` ([prompts.md](prompts.md)) and
+   `server/src/prompts/{hints,coordination}.zig`.
 3. **All execution VMs:** both main codemode (`server/src/codemode/codemode.zig`) and the journaled
    workflow VM (`server/src/workflow/runtime.zig:setup_env`), checking which globals are registered
    or stripped in each environment.

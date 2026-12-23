@@ -1,6 +1,7 @@
 //! Internal scout engine backing `query{}` and subagent handoff cloning/orientation.
 //! A readable result starts with its evidence line: its recall id, kept for this session.
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const secret_mask = @import("../agent/secret_mask.zig");
@@ -29,10 +30,7 @@ pub const NAME = "scout";
 /// The fields a recall takes.
 const RecallField = enum { recall, json };
 
-pub const DESCRIPTION =
-    "Named id/op queries. Nothing known yet: path=\".\" first. run saves an " ++
-    "investigation_id; expand={result_id,targets,op}; recall=\"s3-ab\" reprints a result. " ++
-    "IDs are session-local; structured=true gives data. signature('scout'): ops, recipes.";
+pub const DESCRIPTION = prompt_texts.embedded(.tools, .scout);
 
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":" ++

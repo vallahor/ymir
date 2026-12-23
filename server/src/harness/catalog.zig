@@ -4,6 +4,7 @@
 //! call writes one audit row.
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const tool_names = @import("../codemode/tool_names.zig");
@@ -211,22 +212,10 @@ pub fn schemas_for(version: ?PowerShellVersion) *const [KIND_COUNT]types.ToolSch
 /// The result text of a call that a cancel stopped (01 section 6.9).
 pub const INTERRUPTED = tool_names.INTERRUPTED;
 
-/// Bash help shown to a Lua script. The provider has its own description.
-pub const SCRIPT_BASH_DESCRIPTION = "Run bash -c in the project; capped output, " ++
-    "timeout in seconds (default 120). background=true returns a job id at once; job=ID gives " ++
-    "its state and output tail (status_only=true requires job and omits output reads/fields; " ++
-    "kill=true still cancels), wait=N waits up to N s for its end, kill=true ends it. " ++
-    "Jobs end with the session or a stop.";
-
 pub const TOOLS = [KIND_COUNT]Tool{
     .{
         .name = "read",
-        .description = "Read numbered lines (page with offset/limit). " ++
-            "symbol= one definition (part of a name lists matches); symbols=[...] several; " ++
-            "outline=true lists definitions (a folder: per file); kinds filters, " ++
-            "body=true reads bodies. With symbol=: skeleton=true elides child bodies; " ++
-            "callees/callers=true list what it calls and what calls it. On a file over 32 KB, " ++
-            "full=true reads lines, not its outline.",
+        .description = prompt_texts.embedded(.tools, .script_read),
         .schema_json = "{\"type\":\"object\"," ++
             "\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"file or folder\"}," ++
             "\"offset\":{\"type\":\"integer\",\"description\":\"1-based\"}," ++
@@ -252,7 +241,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "write",
-        .description = "Write a whole file, or append at EOF with append= (folders are made).",
+        .description = prompt_texts.embedded(.tools, .script_write),
         .schema_json = "{\"type\":\"object\",\"properties\":{" ++
             "\"path\":{\"type\":\"string\"}," ++
             "\"content\":{\"type\":\"string\"}," ++
@@ -263,10 +252,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "edit",
-        .description = "Replace text in a file. old must match exactly once. edits: several " ++
-            "replacements, in order, written once. near=LINE picks the match closest to that " ++
-            "line. An edits item written against the original file applies there when it " ++
-            "overlaps no earlier item.",
+        .description = prompt_texts.embedded(.tools, .script_edit),
         .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
             "\"near\":{\"type\":\"integer\",\"description\":\"line of the wanted match when " ++
             "old repeats\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}," ++
@@ -279,10 +265,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "bash",
-        .description = "Run a bash command in the working folder (sandboxed). timeout: seconds " ++
-            "(default 120). background=true: returns a job id; job=ID with wait=seconds or " ++
-            "kill=true: its state, exit and output tail; status_only=true requires job, reads " ++
-            "its state and keeps it (kill=true still ends it).",
+        .description = prompt_texts.embedded(.tools, .script_bash),
         .schema_json = "{\"type\":\"object\",\"properties\":{" ++
             "\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"}," ++
             "\"background\":{\"type\":\"boolean\"},\"job\":{\"type\":\"string\"}," ++
@@ -293,9 +276,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "grep",
-        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file " ++
-            "or folder; glob: file filter; limit: matches shown; context: lines around each " ++
-            "match; expand=\"definition\": each match's enclosing definition; body=true reads it.",
+        .description = prompt_texts.embedded(.tools, .script_grep),
         .schema_json = "{\"type\":\"object\"," ++
             "\"properties\":{\"pattern\":{\"type\":\"string\"}," ++
             "\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"}," ++
@@ -326,8 +307,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "find",
-        .description = "Find files by glob (* in a name, ** across folders). " ++
-            "path: the folder; limit: paths shown.",
+        .description = prompt_texts.embedded(.tools, .script_find),
         .schema_json = "{\"type\":\"object\"," ++
             "\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
             "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295," ++
@@ -338,7 +318,7 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "ls",
-        .description = "List a folder: its folders and files.",
+        .description = prompt_texts.embedded(.tools, .script_ls),
         .schema_json =
         \\{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}
         ,
@@ -365,11 +345,10 @@ fn with_powershell(comptime version: PowerShellVersion) [KIND_COUNT]Tool {
     var out = TOOLS;
     const shell = &out[@backingInt(Kind.bash)];
     shell.name = @tagName(Kind.powershell);
-    shell.description = "Run commands in " ++ version.label() ++
-        " in the working folder; capped output, timeout in seconds (default 120). " ++
-        "background=true returns a job id; job=ID gives its state and output tail. " ++
-        "wait=N waits up to N s, kill=true ends the job; status_only=true omits output. " ++
-        "Jobs end with the session or a stop.";
+    shell.description = switch (version) {
+        .v5_1 => prompt_texts.embedded(.tools, .powershell_5),
+        .v7 => prompt_texts.embedded(.tools, .powershell_7),
+    };
     return out;
 }
 

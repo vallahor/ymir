@@ -159,6 +159,8 @@ queue: Queue = .{},
 /// The running turn's id; empty when idle.
 turn: std.ArrayList(u8) = .empty,
 turns: i64 = 0,
+/// A warning for the person, shown once in the next turn; its storage outlives the runner.
+start_notice: []const u8 = "",
 /// Only the answers saved before this runner opened. Live call counters start at zero.
 saved_usage: MessageLog.SavedUsage = .{},
 /// The session's agent backend, settled at open.
@@ -2809,6 +2811,10 @@ fn begin_prompt(
     runner.turn_from = runner.agent.stats();
     try runner.publish_busy();
     _ = try runner.publish_queue(arena_state.allocator());
+    if (runner.start_notice.len > 0) {
+        try runner.publish_warning_item(runner.start_notice);
+        runner.start_notice = "";
+    }
     switch (source) {
         .user => {},
         .continuation, .mail => {

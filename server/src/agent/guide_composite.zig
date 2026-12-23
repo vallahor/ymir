@@ -182,7 +182,7 @@ fn c1(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
 }
 
 fn write_c1(w: *Writer, state: *const State, fill: Fill) Writer.Error!void {
-    try w.print("{s}\nlocal p = ", .{TEXT.get(.c1)});
+    try w.print("{s}\nlocal p = ", .{prompts.composite_text(.c1)});
     try quote(w, fill.path);
     try w.print("\nlocal m = mark{{}}\nedit{{path=p, {s}}}\nlocal c = {s}\nif not " ++
         "c.ok then text(c); text(read{{path=p, lines={s}}}); revert(m) " ++
@@ -234,7 +234,7 @@ fn write_c2(
     code: []const u8,
     symbol: []const u8,
 ) Writer.Error!void {
-    try w.print("{s}\ntext(read{{path=", .{TEXT.get(.c2)});
+    try w.print("{s}\ntext(read{{path=", .{prompts.composite_text(.c2)});
     try quote(w, path);
     try w.print(", lines={{{d}, {d}}}}})\ntext(read{{path=", .{ start, start + 10 });
     try quote(w, code);
@@ -259,7 +259,7 @@ fn c4(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
 }
 
 fn write_c4(w: *Writer, path: []const u8, verify_call: []const u8) Writer.Error!void {
-    try w.print("{s}\nlocal p, span = ", .{TEXT.get(.c4)});
+    try w.print("{s}\nlocal p, span = ", .{prompts.composite_text(.c4)});
     try quote(w, path);
     try w.print(", {{<first>, <last>}}\nfor i, fix in ipairs{{[=[<fix A>]=], [=[<fix " ++
         "B>]=]}} do\n  local m = mark{{}}\n  edit{{path=p, lines=span, replace=fix}}\n " ++
@@ -288,7 +288,9 @@ fn c7(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
         if (covered) wide = "";
     }
     if (wide.len > 0) wide = try arena.print("\nif r.ok then text({s}) end", .{wide});
-    return arena.print("{s}\nlocal r = {s}\ntext(r){s}", .{ TEXT.get(.c7), tests, wide });
+    return arena.print("{s}\nlocal r = {s}\ntext(r){s}", .{
+        prompts.composite_text(.c7), tests, wide,
+    });
 }
 
 /// No edit is pending when the check passed: the done check passed, the batch only verified
@@ -318,7 +320,9 @@ fn c9(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
     const key = try std.mem.join(arena, " ", state.changed.items);
     if (!try once(state, try arena.print("C9 {s}", .{key}))) return "";
     return arena.print("{s}\n{s}\nedit{{path=\"<the file with the bug>\", lines={{<first>, " ++
-        "<last>}}, replace=[=[<the fix>]=]}}\ntext({s})", .{ TEXT.get(.c9), red, green });
+        "<last>}}, replace=[=[<the fix>]=]}}\ntext({s})", .{
+        prompts.composite_text(.c9), red, green,
+    });
 }
 
 /// tests{packages={<the changed files' folders>}<rest>}.

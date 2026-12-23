@@ -9,6 +9,7 @@
 //! harness: the policy checks each command and the sandbox runs it. The compiler writes into
 //! the temporary folder (a sandbox write root), and the library is then copied into the store.
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -582,7 +583,8 @@ pub const SessionCatalog = struct {
         session: *const SessionCatalog,
         arena: Allocator,
     ) Allocator.Error![]const u8 {
-        var options = session.agent_tools.options orelse return AgentTool.DESCRIPTION;
+        var options = session.agent_tools.options orelse
+            return prompt_texts.get(.tools, .codemode);
         options.tools_only = true;
         return description.build(arena, options);
     }
@@ -913,19 +915,26 @@ const AgentTools = struct {
                 else => model_tools.harness(kind),
             });
         }
+        for (out.items) |*schema| {
+            schema.description = try prompt_texts.tool_text(arena, schema.description);
+        }
         if (agent_tools.bash_preferred) for (out.items) |*schema| {
             if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try arena.print(
                 "{s} {s}",
-                .{ schema.description, description.BASH_PREFERENCE },
+                .{ schema.description, prompt_texts.get(.tools, .bash_preference) },
             );
         };
         assert(last.len == 1);
         var codemode_schema = last[0];
         if (agent_tools.codemode_text.len > 0) {
             codemode_schema.description = agent_tools.codemode_text;
+        } else {
+            codemode_schema.description = prompt_texts.get(.tools, .codemode);
         }
         out.appendAssumeCapacity(codemode_schema);
-        out.appendAssumeCapacity(model_tools.extra(.check));
+        var check_schema = model_tools.extra(.check);
+        check_schema.description = prompt_texts.get(.tools, .check);
+        out.appendAssumeCapacity(check_schema);
         var plugin_tools: usize = 0;
         for (entries) |entry| {
             if (entry.descriptor != .tool) continue;

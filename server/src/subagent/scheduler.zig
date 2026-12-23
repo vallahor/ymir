@@ -43,6 +43,8 @@ const workflow_runtime = @import("../workflow/runtime.zig");
 const workflow_cleanup = @import("../workflow/cleanup.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const workflow_specializations = @import("../workflow/specializations.zig");
+const prompt_files = @import("../prompts/overrides.zig");
+const plugin_consent = @import("../plugin/consent.zig");
 const handoff_module = @import("handoff.zig");
 const Coordinator = @import("tools.zig");
 const requests_module = @import("requests.zig");
@@ -3514,6 +3516,24 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
 
         const MapError = Error || branch_ledger.Error || handoff_module.CollectError;
 
+        /// The prompt overrides of a new run: this process serves more than one project, so it
+        /// reads them for each start.
+        fn prompt_overrides(
+            self: *const @This(),
+            arena: std.mem.Allocator,
+            io: std.Io,
+        ) workflow_runtime.CallbackError!prompt_files.Outcome(prompt_files.Loaded) {
+            const options = &self.scheduler.options;
+            if (options.state_root.len == 0) return .{ .ok = .{ .overrides = &.{} } };
+            return prompt_files.load(arena, io, .{
+                .root = if (options.project_root.len > 0) options.project_root else self.cwd,
+                .home = self.home,
+                .store_path = try std.fs.path.join(
+                    arena,
+                    &.{ options.state_root, plugin_consent.STORE_FILE },
+                ),
+            });
+        }
         fn map_err(err: MapError) workflow_runtime.CallbackError {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
         }
@@ -3720,6 +3740,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     effective_spec.instructions.len > 0 or
                     effective_spec.commands.len > 0 or
                     effective_spec.skills.len > 0;
+                const prompts = switch (try self.prompt_overrides(arena, io)) {
+                    .ok => |loaded| loaded.overrides,
+                    .refused => |why| return .{ .refused = why },
+                };
                 const spec_res = workflow_specializations.resolve(
                     arena,
                     io,
@@ -3732,6 +3756,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                         .prompt_mode = effective_spec.prompt_mode,
                         .commands = effective_spec.commands,
                         .skills = effective_spec.skills,
+                        .texts = prompts,
                     },
                 ) catch |err| return map_err(err);
                 switch (spec_res) {
