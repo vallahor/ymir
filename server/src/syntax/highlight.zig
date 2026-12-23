@@ -16,6 +16,8 @@ const Io = std.Io;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const lua_prepare = @import("lua_prepare.zig");
+const lua_file_texts = @import("lua_file_texts.zig");
+const lua_display_wire = @import("lua_display_wire.zig");
 const Store = @import("installer.zig");
 const protocol = @import("../wire/protocol.zig");
 const NestedStatus = @import("../codemode/tool_names.zig").NestedStatus;
@@ -196,7 +198,6 @@ const SpanCache = struct {
         source_len: u32,
         span_start: u32,
         span_len: u32,
-        span_limit: u32,
         lua_mode: lua_prepare.Mode = .standard,
     };
 
@@ -511,7 +512,6 @@ pub const Highlighter = struct {
             .source_start = 0,
             .span_start = 0,
             .span_len = 0,
-            .span_limit = budget.spans,
             .lua_mode = lua_mode,
         };
         const cache = &highlighter.cache;
@@ -520,7 +520,7 @@ pub const Highlighter = struct {
             defer highlighter.mutex.unlock(highlighter.io);
             for (cache.entries[0..cache.count]) |entry| {
                 if (entry.query != key.query or entry.hash != key.hash or
-                    entry.span_limit != budget.spans or entry.source_len != read.len or
+                    entry.span_len > budget.spans or entry.source_len != read.len or
                     entry.lua_mode != key.lua_mode) continue;
                 const stored = cache.source.items[entry.source_start..][0..entry.source_len];
                 if (!std.mem.eql(u8, read, stored)) continue;
@@ -619,7 +619,7 @@ pub const Highlighter = struct {
         var md_budget: Budget = .{};
         const base = try highlighter.spans(arena, grammar, source, &md_budget);
         if (ranges.items.len == 0) return base;
-        return merge_markdown_spans(arena, base, fences, ranges.items);
+        return merge_ranges(arena, base, fences, ranges.items);
     }
 
     const ByteRange = struct { start: u32, end: u32 };
@@ -686,7 +686,44 @@ pub const Highlighter = struct {
         return out.items;
     }
 
-    fn merge_markdown_spans(
+    /// The spans `base` of script `code`, with the text of each edit and write call in the
+    /// colors of its file. A text that `budget` has no room for keeps the color of a string.
+    fn script_text_spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        code: []const u8,
+        base: []const Span,
+        budget: *Budget,
+    ) Allocator.Error![]const Span {
+        var ranges: std.ArrayList(ByteRange) = .empty;
+        var inner: std.ArrayList(Span) = .empty;
+        for (try lua_file_texts.find(arena, code)) |text| {
+            if (budget.spans <= 1 or budget.bytes == 0) break;
+            const grammar = highlighter.grammar_of_path(text.path) orelse continue;
+            // The merge can cut the span of the string in two.
+            budget.spans -= 1;
+            budget.cut = false;
+            const source = code[text.start..text.end];
+            const found = try highlighter.cached_spans(arena, grammar, source, budget);
+            if (found.len == 0) continue;
+            const last = found[found.len - 1];
+            try ranges.append(arena, .{
+                .start = text.start,
+                .end = if (budget.cut) text.start + last.start + last.len else text.end,
+            });
+            try inner.ensureUnusedCapacity(arena, found.len);
+            for (found) |span| inner.appendAssumeCapacity(.{
+                .start = text.start + span.start,
+                .len = span.len,
+                .role = span.role,
+            });
+        }
+        if (ranges.items.len == 0) return base;
+        return merge_ranges(arena, base, inner.items, ranges.items);
+    }
+
+    /// The spans `base` outside `ranges` and the spans `fences` inside them, in byte order.
+    fn merge_ranges(
         arena: Allocator,
         base: []const Span,
         fences: []const Span,
@@ -1072,19 +1109,12 @@ fn present_fields(
     var budget: Budget = .{};
     var out: std.ArrayList(protocol.Highlight) = .empty;
     const tool = std.meta.stringToEnum(HighlightTool, name);
-    if (tool == .codemode) {
-        if (string_of(args, "code")) |code| {
-            if (highlighter) |h| if (h.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-                const found = try h.cached_spans_with_mode(
-                    arena,
-                    grammar,
-                    code,
-                    &budget,
-                    .codemode,
-                );
-                try add_highlight(arena, &out, .@"args.code", 0, found);
-            };
-        }
+    const code = if (tool == .codemode) string_of(args, "code") orelse "" else "";
+    var script: []const Span = &.{};
+    if (code.len > 0) {
+        if (highlighter) |h| if (h.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
+            script = try h.cached_spans_with_mode(arena, grammar, code, &budget, .codemode);
+        };
     }
     // Only a cut in the output field affects its presentation.
     budget.cut = false;
@@ -1099,7 +1129,18 @@ fn present_fields(
         &budget,
         &out,
     );
-    if (highlighter) |h| if (details) |d| try nested_highlights(h, arena, d, &budget, &out);
+    if (highlighter) |h| {
+        if (details) |d| try nested_highlights(h, arena, d, &budget, &out);
+        // The texts of the script take what the output and the patches leave of the budget.
+        if (script.len > 0) {
+            script = try h.script_text_spans(arena, code, script, &budget);
+            try out.insert(arena, 0, .{
+                .field = .@"args.code",
+                .index = 0,
+                .spans = try wire_spans(arena, script),
+            });
+        }
+    }
     return .{ .presentation = kind, .highlights = out.items };
 }
 
@@ -1180,7 +1221,7 @@ fn nested_highlights(
 }
 
 /// The wire spans of script text `text` (a script's display); none when the server has no
-/// script grammar.
+/// script grammar. The texts of its edits do not take the display over its limit of colors.
 pub fn script_spans(
     highlighter: *Highlighter,
     arena: Allocator,
@@ -1188,9 +1229,13 @@ pub fn script_spans(
 ) Allocator.Error![]const protocol.HighlightSpan {
     var budget: Budget = .{};
     const grammar = highlighter.grammar_of_language(SCRIPT_LANGUAGE) orelse return &.{};
+    const base =
+        try highlighter.cached_spans_with_mode(arena, grammar, text, &budget, .codemode);
+    const colors_left = lua_display_wire.COLORS_MAX -| @as(u32, @intCast(base.len));
+    budget.spans = @min(budget.spans, colors_left);
     return wire_spans(
         arena,
-        try highlighter.cached_spans_with_mode(arena, grammar, text, &budget, .codemode),
+        try highlighter.script_text_spans(arena, text, base, &budget),
     );
 }
 

@@ -3,6 +3,7 @@ const metric = @import("../metric.zig");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const highlight = @import("highlight.zig");
+const lua_display_wire = @import("lua_display_wire.zig");
 const grammars = @import("grammars.zig");
 const ts = @import("ts.zig");
 
@@ -812,6 +813,136 @@ test "highlight patches: each side of an edit is read apart, for the edit and in
         try testing.expectEqual(Role.keyword, wire_role_of(spans, added + "+pub ".len));
         try testing.expectEqual(Role.constant, wire_role_of(spans, added + "+pub const ".len));
     }
+}
+
+/// The role that the item of script `code` gives the first `needle`; its spans are checked too.
+fn script_role(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    code: []const u8,
+    needle: []const u8,
+) !Role {
+    const found = try highlight.tool_highlights(highlighter, arena, .{
+        .tool = "codemode",
+        .args = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{}),
+    });
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqual(.@"args.code", found[0].field);
+    try expect_wire_sorted(found[0].spans, code.len);
+    if (std.mem.find(u8, code, needle) == null) return error.NoNeedle;
+    return wire_role_at(found[0].spans, code, needle);
+}
+
+test "highlight script text: the text of an edit or a write has the colors of its file" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const one = "edit{path=\"a.zig\", line=1, replace=[=e[const a = 1;]=e]}";
+    const plain = "edit{path=\"a.zig\", line=1}";
+    const two = one ++ "\nwrite{path='b.lua', content=[[local b = 2]]}";
+    // The path of the call comes after its list of edits.
+    const list = "edit({edits={{line=1, before=[[const a = 1;]]}, " ++
+        "{line=\"4#ab\", after=[[var b = 2;]]}}, path=[[a.zig]]})";
+    const escapes = "edit{path=\"a.zig\", replace=[=e[const s = \"\\\"\\n\"; var b = 2;]=e]}";
+    const crlf = "edit{path=\"a.zig\",\r\n replace=[=e[\r\nconst a = 1;\r\nvar b = 2;\r\n]=e]}\r\n";
+    const utf8 = "local note = \"\u{e9}\u{20ac}\u{1f642}\" -- \u{96ea}\n" ++ one;
+    const edit_role = try script_role(&highlighter, arena, plain, "edit");
+    const cases = [_]struct { []const u8, []const u8, Role }{
+        .{ one, "const", .keyword },
+        // The call and the marks of the string keep their roles.
+        .{ one, "edit", edit_role },
+        .{ one, "[=e[", .string },
+        .{ one, "]=e]", .string },
+        .{ two, "const", .keyword },
+        .{ two, "local b", .keyword },
+        .{ list, "const", .keyword },
+        .{ list, "var", .keyword },
+        .{ escapes, "var", .keyword },
+        .{ crlf, "const", .keyword },
+        .{ crlf, "var", .keyword },
+        .{ utf8, "const", .keyword },
+        // A script that streams: a complete string has colors before its call is complete.
+        .{ "edit{path=\"a.zig\", replace=[=e[const a = 1;]=e]", "const", .keyword },
+        .{ "edit{path=\"a.zig\", replace=[=e[const a = 1;", "const", .string },
+        .{ "edit{path=\"a.zig\", replace=[=e[const a = 1;]=e", "const", .string },
+        .{ "edit{replace=[=e[const a = 1;]=e], path=\"a.zig\"", "const", .string },
+    };
+    for (cases) |case| {
+        const code, const needle, const role = case;
+        errdefer std.debug.print("script: {s}\n", .{code});
+        try testing.expectEqual(role, try script_role(&highlighter, arena, code, needle));
+    }
+}
+
+test "highlight script text: a text with no known file keeps the color of a string" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const text = "replace=[=e[const a = 1;]=e]";
+    const scripts = [_][]const u8{
+        "edit{path=name, " ++ text ++ "}",
+        "edit{path=\"a\" .. \".zig\", " ++ text ++ "}",
+        "edit{path=file(\"a.zig\"), " ++ text ++ "}",
+        "edit{path=\"a\\.zig\", " ++ text ++ "}",
+        "edit{path=\"a.unknown\", " ++ text ++ "}",
+        "edit{" ++ text ++ "}",
+        "edit{path=\"a.zig\", edits={{path=name, " ++ text ++ "}}}",
+        "edit{path=\"a.zig\", find=[=e[const a = 1;]=e]}",
+        "edit{path=\"a.zig\", replace=\"const a = 1;\"}",
+        "edit{path=\"a.zig\", " ++ text ++ " .. tail}",
+        "edit{path=\"a.zig\", line=pick{" ++ text ++ "}}",
+        "other{path=\"a.zig\", " ++ text ++ "}",
+        "rows:edit{path=\"a.zig\", " ++ text ++ "}",
+        "-- edit{path=\"a.zig\",\nlocal t = {" ++ text ++ "}",
+    };
+    for (scripts) |code| {
+        errdefer std.debug.print("script: {s}\n", .{code});
+        try testing.expectEqual(
+            Role.string,
+            try script_role(&highlighter, arena, code, "const"),
+        );
+    }
+}
+
+test "highlight script text: a script over a limit has fewer colors and keeps its display" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    var code: std.ArrayList(u8) = .empty;
+    try code.appendSlice(arena, "write{path=\"a.zig\", content=[=e[\n");
+    for (0..5000) |_| try code.appendSlice(arena, "const a = 1;\n");
+    try code.appendSlice(arena, "var last = 2;\n]=e]}");
+    const first = try script_role(&highlighter, arena, code.items, "const");
+    try testing.expectEqual(Role.keyword, first);
+    const last = try script_role(&highlighter, arena, code.items, "var last");
+    try testing.expectEqual(Role.string, last);
+    // A display has a lower limit of colors: over it the script has no display at all.
+    code.clearRetainingCapacity();
+    try code.appendSlice(arena, "write{path=\"a.zig\", content=[=e[\nconst a = 1");
+    for (0..7000) |_| try code.appendSlice(arena, "+1");
+    try code.appendSlice(arena, ";\n]=e]}");
+    const all = try highlight.tool_highlights(&highlighter, arena, .{
+        .tool = "codemode",
+        .args = try std.json.Stringify.valueAlloc(arena, .{ .code = code.items }, .{}),
+    });
+    try testing.expect(all[0].spans.len > lua_display_wire.COLORS_MAX);
+    const display = try lua_display_wire.encode(arena, &highlighter, code.items);
+    try testing.expect(display != null);
+
+    // Tables that nest too deep end the search for texts, not the highlight.
+    code.clearRetainingCapacity();
+    try code.appendSlice(arena, "edit{path=\"a.zig\", edits=");
+    for (0..200) |_| try code.append(arena, '{');
+    try code.appendSlice(arena, "replace=[[const a = 1;]]");
+    const deep = try script_role(&highlighter, arena, code.items, "const");
+    try testing.expectEqual(Role.string, deep);
 }
 
 test "highlight throttle: a streaming script is highlighted at most every 100 ms" {
