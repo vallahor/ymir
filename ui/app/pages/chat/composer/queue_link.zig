@@ -32,6 +32,50 @@ fn refused(client: *const Client, err: client_file.client.Error) bool {
     };
 }
 
+/// True when a `turn/start` that could not begin left nothing to check: no byte went to the
+/// host, or the host proved that it did nothing.
+fn not_taken(client: *const Client, err: client_file.client.Error) bool {
+    return switch (err) {
+        error.Backlog, error.LineTooLong, error.NotConnected, error.OutOfMemory => true,
+        else => refused(client, err),
+    };
+}
+
+fn is_open(app: *const App, session: []const u8) bool {
+    return std.mem.eql(u8, app.current() orelse return false, session);
+}
+
+/// Puts a prompt that did not go back where the user types: after the draft when its session is
+/// open, else in the recovery of its session, which goes to the draft when that session opens.
+fn give_back(
+    app: *App,
+    q: *queue.Queue,
+    session: []const u8,
+    body: []const u8,
+) Allocator.Error!void {
+    try q.recovered.ensureUnusedCapacity(app.gpa, RECOVERED_GAP.len + body.len);
+    append_recovered(q, body);
+    if (is_open(app, session) and app.composer.editing == .none)
+        app.composer.restore(app.gpa, &q.recovered, &q.continuation);
+}
+
+/// Keeps the text of an action that failed before it became a prompt: in the draft of the open
+/// session, or in the start draft. An uncertain send already has its text in the hold.
+pub fn keep_text(app: *App, body: []const u8) void {
+    if (body.len == 0) return;
+    if (app.current()) |session| {
+        if (app.queues.get(app.gpa, session)) |q| {
+            if (q.hold.kind == .send and std.mem.eql(u8, q.hold.bytes.items, body)) return;
+            return give_back(app, q, session, body) catch |err|
+                std.log.err("link: no memory to keep a prompt: {t}", .{err});
+        } else |err| std.log.debug("link: a kept prompt has no queue: {t}", .{err});
+    }
+    app.direct_prompt.appendSlice(app.gpa, body) catch |err|
+        return std.log.err("link: no memory to keep a prompt: {t}", .{err});
+    var more = false;
+    app.composer.restore(app.gpa, &app.direct_prompt, &more);
+}
+
 pub fn enqueue(app: *App, session: []const u8) Error!void {
     try enqueue_text(app, session, app.composer.text());
     app.composer.sent();
@@ -119,7 +163,8 @@ fn begin_turn_start(
     from_composer: bool,
     local_key: queue.Key,
 ) Error!void {
-    if (app.pending_turn_start != null) return error.Backlog;
+    if (app.turn_start_blocked(session)) return error.Backlog;
+    const slot = app.queues.slot_for(session) orelse return error.InvalidQueue;
     try q.hold.begin(client.io, app.gpa, body.len);
     keep_request(app, q, session, input);
 
@@ -144,7 +189,7 @@ fn begin_turn_start(
         },
         .{ .tag = session },
     ) catch |err| {
-        if (!refused(client, err)) {
+        if (!not_taken(client, err)) {
             q.hold.kind = .send;
             q.hold.bytes.appendSliceAssumeCapacity(body);
             if (local_key != .none) {
@@ -154,7 +199,7 @@ fn begin_turn_start(
         return err;
     };
     pts.request_id = req_id;
-    app.pending_turn_start = pts;
+    slot.turn_start = pts;
     if (app.current()) |cur| {
         if (std.mem.eql(u8, cur, session)) {
             app.prompt_wait = true;
@@ -179,91 +224,57 @@ pub fn finish_turn_start(
     arena: Allocator,
     view: client_file.client.AsyncSlotView,
 ) Error!bool {
-    var pts = app.pending_turn_start orelse {
+    const slot = app.queues.turn_start_slot(view.id) orelse {
         client.cancel_async_id(view.id);
         return false;
     };
-    if (pts.request_id != view.id) {
-        client.cancel_async_id(view.id);
-        return false;
-    }
-    app.pending_turn_start = null;
+    var pts = slot.turn_start.?;
+    slot.turn_start = null;
     defer pts.deinit(app.gpa);
 
     const session = pts.session.text();
-    const is_current = if (app.current()) |cur| std.mem.eql(u8, cur, session) else false;
+    const is_current = is_open(app, session);
     if (is_current) app.prompt_wait = false;
 
-    const slot = app.queues.slot_for(session);
-    const q: ?*queue.Queue = if (slot) |s| &s.queue else null;
-    const pending: ?*queue.Queue = if (is_current)
-        &app.pending
-    else if (slot) |s|
-        &s.pending
-    else
-        null;
+    const q = &slot.queue;
+    const pending = if (is_current) &app.pending else &slot.pending;
     const started = client.take_async(arena, view.id, .@"turn/start") catch |err| {
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
-        const body = pts.raw_text.items;
         if (refused(client, err)) {
-            if (is_current) app.composer.refused(&client.last_error);
-            if (pts.from_composer) {
-                if (is_current and app.composer.text().len == 0) {
-                    if (q) |local_q| {
-                        if (pts.local_key != .none) {
-                            if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
-                        }
-                    }
-                    app.composer.set_text(body);
-                }
+            // The rows behind this prompt wait for the user: they must not go before it.
+            q.due = false;
+            // The text of a queued row is still in its row.
+            if (pts.local_key == .none or q.find(pts.local_key) == null) {
+                give_back(app, q, session, pts.raw_text.items) catch |oom| switch (oom) {
+                    error.OutOfMemory => hold_prompt(app, q, &pts),
+                };
             }
+            if (is_current) {
+                app.composer.set_notice(
+                    .failure,
+                    "The server refused the prompt. Your text is kept. Reason: {s}",
+                    .{client.last_error.message()},
+                );
+            } else tell_left(app, session);
             return true;
         }
-        if (q) |local_q| {
-            local_q.hold.kind = .send;
-            local_q.hold.bytes.clearRetainingCapacity();
-            local_q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch |oom| switch (oom) {
-                error.OutOfMemory => {},
-            };
-            if (local_q.hold.bytes.capacity >= body.len) {
-                local_q.hold.bytes.appendSliceAssumeCapacity(body);
-            }
-            if (pts.local_key != .none) {
-                if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
-            }
-        }
-        return err;
+        hold_prompt(app, q, &pts);
+        if (is_current or err == error.Closed or err == error.NotConnected) return err;
+        std.log.warn("link: turn/start is not confirmed ({s}): {t}", .{ session, err });
+        tell_left(app, session);
+        return true;
     };
 
-    if (q) |local_q| local_q.sent = null;
+    q.sent = null;
     const body = pts.raw_text.items;
     if (pts.mode == .queue and started.queued) {
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
-        if (q) |local_q| {
-            const idx: u32 = if (pts.local_key != .none)
-                local_q.find(pts.local_key) orelse blk: {
-                    try local_q.reserve_prompt(app.gpa, body);
-                    const key = local_q.push_pulled(body);
-                    break :blk local_q.find(key).?;
-                }
-            else blk: {
-                try local_q.reserve_prompt(app.gpa, body);
-                const key = local_q.push_pulled(body);
-                break :blk local_q.find(key).?;
-            };
-            if (pending) |pend| {
-                try take_raced_prompt(
-                    app,
-                    client,
-                    arena,
-                    session,
-                    pend,
-                    local_q,
-                    idx,
-                    started.item,
-                );
-            }
-        }
+        const row = if (pts.local_key != .none) q.find(pts.local_key) else null;
+        const idx: u32 = row orelse blk: {
+            try q.reserve_prompt(app.gpa, body);
+            break :blk q.find(q.push_pulled(body)).?;
+        };
+        try take_raced_prompt(app, client, arena, session, pending, q, idx, started.item);
         return true;
     }
     if (is_current and pts.mode == .queue and pts.local_key == .none) {
@@ -276,25 +287,73 @@ pub fn finish_turn_start(
     if (is_current and pts.late and pts.mode == .steer and pts.local_key == .none)
         app.timeline.remove_pending_user();
     if (pts.mode == .steer and started.queued) {
-        if (q) |local_q| try record_steer(app, local_q, pts.wire_text.items, body);
+        try record_steer(app, q, pts.wire_text.items, body);
     }
-    if (q) |local_q| {
-        if (pts.local_key != .none) {
-            if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
-        }
+    if (pts.local_key != .none) {
+        if (q.find(pts.local_key)) |idx| q.remove(idx, .local);
     }
     if (pts.from_composer) app.btw.mark_asked(session, pts.wire_text.items);
     return true;
 }
 
-/// The reply of the `turn/start` in flight is past its deadline. The prompt text stays in the
+/// Moves the text of a prompt whose delivery is uncertain to the hold of its session. A hold
+/// that already has the text of another action keeps it, first.
+fn hold_prompt(app: *App, q: *queue.Queue, pts: *app_file.PendingTurnStart) void {
+    if (q.hold.kind == .none) {
+        q.hold.bytes.clearRetainingCapacity();
+        std.mem.swap(std.ArrayList(u8), &q.hold.bytes, &pts.raw_text);
+        q.hold.continuing = false;
+        q.hold.kind = .send;
+    } else {
+        const body = pts.raw_text.items;
+        if (q.hold.bytes.ensureUnusedCapacity(app.gpa, RECOVERED_GAP.len + body.len)) {
+            if (q.hold.bytes.items.len > 0) q.hold.bytes.appendSliceAssumeCapacity(RECOVERED_GAP);
+            q.hold.bytes.appendSliceAssumeCapacity(body);
+        } else |err| std.log.err("link: no memory to keep a prompt: {t}", .{err});
+    }
+    if (pts.local_key != .none) {
+        if (q.find(pts.local_key)) |idx| q.remove(idx, .local);
+    }
+}
+
+/// Tells the user about a prompt of a session that is not open. Its text is in that session.
+fn tell_left(app: *App, session: []const u8) void {
+    const title = if (app.find_session(session)) |index| app.session_title(index) else "";
+    var buf: [NOTICE_BYTES_MAX]u8 = undefined;
+    const text = std.mem.print(
+        &buf,
+        "The server did not take a prompt in \"{s}\". Open that session: its text is there.",
+        .{title},
+    ) catch "The server did not take a prompt in another session. Its text is in that session.";
+    app.toasts.push_error(text, app.toasts.live_ms orelse 0);
+}
+
+const NOTICE_BYTES_MAX = 512;
+
+/// The session that opens shows its own prompt in flight, and no prompt that ended meanwhile.
+pub fn show_turn_start(app: *App, arena: Allocator) void {
+    app.timeline.remove_pending_user();
+    const session = app.current() orelse return;
+    const slot = app.queues.slot_for(session) orelse return;
+    const pts = &(slot.turn_start orelse return);
+    app.prompt_wait = !pts.late;
+    if (pts.local_key != .none or (pts.mode == .steer and !pts.late)) return;
+    const since = if (slot.queue.sent) |sent| sent.row else 0;
+    // The host can have the prompt while its reply is late.
+    if (last_prompt(app, session, since, pts.wire_text.items).shown) return;
+    app.timeline.set_pending_user(arena, pts.wire_text.items, &.{}) catch |err| {
+        std.log.debug("timeline: pending user skipped: {t}", .{err});
+    };
+}
+
+/// The reply of the `turn/start` `id` is past its deadline. The prompt text stays in the
 /// timeline, the session is not blocked, and the user can stop the wait.
-pub fn mark_late(app: *App, arena: Allocator) void {
-    const pts = &(app.pending_turn_start orelse return);
+pub fn mark_late(app: *App, arena: Allocator, id: i64) void {
+    const slot = app.queues.turn_start_slot(id) orelse return;
+    const pts = &slot.turn_start.?;
     if (pts.late) return;
     pts.late = true;
-    const current = app.current() orelse return;
-    if (!std.mem.eql(u8, current, pts.session.text())) return;
+    if (!is_open(app, pts.session.text())) return;
     app.prompt_wait = false;
     // A steer has no row before the host accepts it.
     if (pts.mode != .steer or pts.local_key != .none) return;
@@ -307,15 +366,14 @@ pub fn mark_late(app: *App, arena: Allocator) void {
 /// prompt: the text goes to the hold, and the session sends nothing before a new snapshot
 /// shows its history. Gives the session of the prompt, null when no late prompt waits.
 pub fn leave_late_prompt(app: *App, client: *Client, arena: Allocator) Error!?[]const u8 {
-    const pts = &(app.pending_turn_start orelse return null);
-    if (!pts.late) return null;
+    const slot = app.queues.late_slot(app.current()) orelse return null;
+    const pts = &slot.turn_start.?;
     const session = try arena.dupe(u8, pts.session.text());
-    const q = try app.queues.get(app.gpa, session);
-    try q.hold.bytes.ensureTotalCapacity(app.gpa, pts.raw_text.items.len);
+    const q = &slot.queue;
     client.cancel_async_id(pts.request_id);
     q.needs_snapshot = true;
     q.due = false;
-    freeze_pending_turn_start(app);
+    freeze_turn_start(app, slot);
     const current = app.current() orelse return session;
     if (std.mem.eql(u8, current, session) and app.composer.editing == .none) {
         app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
@@ -324,30 +382,20 @@ pub fn leave_late_prompt(app: *App, client: *Client, arena: Allocator) Error!?[]
     return session;
 }
 
-/// Converts an in-flight async `turn/start` into an uncertain delivery hold when the link drops.
-pub fn freeze_pending_turn_start(app: *App) void {
-    var pts = app.pending_turn_start orelse return;
-    app.pending_turn_start = null;
+/// Converts each in-flight `turn/start` into an uncertain delivery hold when the link drops.
+pub fn freeze_turn_starts(app: *App) void {
+    for (app.queues.slots.items) |*slot| freeze_turn_start(app, slot);
+}
+
+fn freeze_turn_start(app: *App, slot: *queue.Sessions.Slot) void {
+    var pts = slot.turn_start orelse return;
+    slot.turn_start = null;
     defer pts.deinit(app.gpa);
-    app.prompt_wait = false;
-    const session = pts.session.text();
-    const is_current = if (app.current()) |cur| std.mem.eql(u8, cur, session) else false;
-    if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
-    if (app.queues.slot_for(session)) |slot| {
-        const q = &slot.queue;
-        const body = pts.raw_text.items;
-        q.hold.kind = .send;
-        q.hold.bytes.clearRetainingCapacity();
-        q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch |oom| switch (oom) {
-            error.OutOfMemory => {},
-        };
-        if (q.hold.bytes.capacity >= body.len) {
-            q.hold.bytes.appendSliceAssumeCapacity(body);
-        }
-        if (pts.local_key != .none) {
-            if (q.find(pts.local_key)) |idx| q.remove(idx, .local);
-        }
+    if (is_open(app, pts.session.text())) {
+        app.prompt_wait = false;
+        if (pts.local_key == .none) app.timeline.remove_pending_user();
     }
+    hold_prompt(app, &slot.queue, &pts);
 }
 
 fn send(
@@ -361,10 +409,11 @@ fn send(
     mode: wire.TurnMode,
 ) Error!void {
     _ = pending;
+    // The row stays due: it goes when the prompt in flight ends.
+    if (!q.needs_snapshot and app.turn_start_blocked(session)) return;
     // A refusal must not start an automatic retry loop.
     q.due = false;
     if (q.needs_snapshot) return error.CheckDelivery;
-    if (app.pending_turn_start != null) return;
     const body = q.text(i);
     const key = q.keys[i];
     const input = try app.composer.input_for(arena, body);
@@ -456,10 +505,8 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
         .local => {
             const q = app.local_queue() orelse return;
             const i = q.find(a.key) orelse return;
-            if (app.pending_turn_start) |*pts| {
-                if (pts.local_key == a.key and std.mem.eql(u8, pts.session.text(), session)) {
-                    return;
-                }
+            if (app.queues.slot_for(session)) |slot| {
+                if (slot.in_flight_row() == a.key) return;
             }
             switch (a.kind) {
                 .remove => q.remove(i, .local),
@@ -528,10 +575,14 @@ pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
     for (app.queues.slots.items) |*slot| {
         if (!slot.watching or slot.queue.needs_snapshot) continue;
         const q = &slot.queue;
-        if (q.count > 0 and q.due and q.hold.kind == .none and app.pending_turn_start == null) {
+        if (q.count > 0 and q.due and q.hold.kind == .none and
+            !app.turn_start_blocked(slot.session()))
+        {
             try send(app, client, arena, slot.session(), &slot.pending, q, 0, .queue);
         }
-        if (q.count == 0 and !q.awaiting_steer and slot.pending.count == 0) {
+        if (q.count == 0 and !q.awaiting_steer and slot.pending.count == 0 and
+            slot.turn_start == null)
+        {
             if (!app.side.background.has_live(slot.session())) {
                 _ = try client.unsubscribe(slot.session());
             }
@@ -540,13 +591,15 @@ pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
     }
 }
 
-pub fn recover_parked(gpa: Allocator, q: *queue.Queue, pending: *queue.Queue) Error!void {
+pub fn recover_parked(gpa: Allocator, slot: *queue.Sessions.Slot) Error!void {
+    const q = &slot.queue;
+    const pending = &slot.pending;
     q.due = false;
     const need = q.bytes.items.len + pending.bytes.items.len + 4 * queue.ROWS_MAX;
     if (q.recovered.items.len + need > 3 * wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
     try q.recovered.ensureUnusedCapacity(gpa, need);
     for (0..pending.count) |i| append_recovered(q, pending.text(@intCast(i)));
-    for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
+    append_rows(q, slot.in_flight_row());
     pending.reset();
     q.reset();
 }
@@ -565,9 +618,18 @@ pub fn prepare_edit(app: *App, body: []const u8) Error!void {
     try app.composer.stash.ensureTotalCapacity(app.gpa, composer.TEXT_BYTES_MAX);
 }
 
+/// The row `in_flight` stays with its request: the draft would send it a second time.
+fn append_rows(q: *queue.Queue, in_flight: queue.Key) void {
+    for (0..q.count) |i| {
+        if (q.keys[i] != in_flight) append_recovered(q, q.text(@intCast(i)));
+    }
+}
+
+const RECOVERED_GAP = "\n\n";
+
 fn append_recovered(q: *queue.Queue, body: []const u8) void {
     if (body.len == 0) return;
-    if (q.recovered.items.len > 0) q.recovered.appendSliceAssumeCapacity("\n\n");
+    if (q.recovered.items.len > 0) q.recovered.appendSliceAssumeCapacity(RECOVERED_GAP);
     q.recovered.appendSliceAssumeCapacity(body);
 }
 
@@ -580,7 +642,8 @@ fn reserve_recovery(app: *App, remote_bytes: usize) Error!*queue.Queue {
 }
 
 fn recover_local(app: *App, q: *queue.Queue) void {
-    for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
+    const slot = app.queues.slot_for(app.current() orelse "");
+    append_rows(q, if (slot) |own| own.in_flight_row() else .none);
     q.reset();
     app.composer.restore(app.gpa, &q.recovered, &q.continuation);
 }

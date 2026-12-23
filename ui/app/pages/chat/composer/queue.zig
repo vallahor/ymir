@@ -7,6 +7,7 @@ const Images = @import("../../../services/Images.zig");
 const ImagePipeline = @import("../../../services/ImagePipeline.zig");
 const ImagePreview = @import("../../../layouts/overlays/ImagePreview.zig");
 const timeline_layout = @import("../timeline/timeline_layout.zig");
+const app_file = @import("../../../app.zig");
 const Allocator = std.mem.Allocator;
 const Piece = titan.text_wrap.Piece;
 const elements = titan.elements;
@@ -1307,23 +1308,63 @@ pub const Sessions = struct {
         pending: Queue = .{},
         watching: bool = false,
         last_seq: i64 = 0,
-        shell: [@import("../../../app.zig").ITEM_ID_BYTES_MAX]u8 = undefined,
+        shell: [app_file.ITEM_ID_BYTES_MAX]u8 = undefined,
         shell_len: u32 = 0,
+        /// The `turn/start` of this session that waits for its reply. One at a time: the rows
+        /// of `queue` go after it.
+        turn_start: ?app_file.PendingTurnStart = null,
 
         pub fn session(slot: *const Slot) []const u8 {
             return slot.id[0..slot.len];
         }
+
+        /// The row that left with the `turn/start` in flight, `.none` when no row did.
+        pub fn in_flight_row(slot: *const Slot) Key {
+            const pts = &(slot.turn_start orelse return .none);
+            return pts.local_key;
+        }
     };
     // The active session always has recovery space in addition to the parked owners.
     const SESSIONS_MAX = 50 + 1;
+    /// How many sessions can wait for the reply of a `turn/start` at one time. The other
+    /// requests of the client keep the rest of its `ASYNC_SLOTS_MAX`.
+    pub const TURN_STARTS_MAX: u32 = 16;
     slots: std.ArrayList(Slot) = .empty,
 
     pub fn deinit(s: *Sessions, gpa: Allocator) void {
         for (s.slots.items) |*slot| {
+            if (slot.turn_start) |*pts| pts.deinit(gpa);
             slot.pending.deinit(gpa);
             slot.queue.deinit(gpa);
         }
         s.slots.deinit(gpa);
+    }
+
+    /// The session whose `turn/start` has the request `id`.
+    pub fn turn_start_slot(s: *const Sessions, id: i64) ?*Slot {
+        for (s.slots.items) |*slot| {
+            const pts = &(slot.turn_start orelse continue);
+            if (pts.request_id == id) return slot;
+        }
+        return null;
+    }
+
+    pub fn turn_starts(s: *const Sessions) u32 {
+        var count: u32 = 0;
+        for (s.slots.items) |*slot| count += @intFromBool(slot.turn_start != null);
+        return count;
+    }
+
+    /// A session with a late `turn/start`: `open` when its own is late, else the first one.
+    pub fn late_slot(s: *const Sessions, open: ?[]const u8) ?*Slot {
+        var other: ?*Slot = null;
+        for (s.slots.items) |*slot| {
+            const pts = &(slot.turn_start orelse continue);
+            if (!pts.late) continue;
+            if (open) |id| if (std.mem.eql(u8, id, slot.session())) return slot;
+            if (other == null) other = slot;
+        }
+        return other;
     }
 
     pub fn slot_for(s: *Sessions, id: []const u8) ?*Slot {
@@ -1360,7 +1401,7 @@ pub const Sessions = struct {
             if (protect) |owner| if (std.mem.eql(u8, owner, slot.session())) continue;
             if (!slot.watching and !slot.queue.awaiting_steer and slot.pending.count == 0 and
                 slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
-                slot.queue.hold.kind == .none)
+                slot.queue.hold.kind == .none and slot.turn_start == null)
             {
                 slot.queue.reset();
                 slot.queue.sent = null;

@@ -713,7 +713,7 @@ test "reconnect receiver: the user leaves the wait for a prompt and the text is 
     // The host can still accept the first send: the same prompt keeps its request id.
     try testing.expectEqualStrings(&request, &q.hold.request);
     // The history shows the prompt: the same text is then a second prompt.
-    s.app.pending_turn_start.?.late = true;
+    s.app.queues.slot_for("root").?.turn_start.?.late = true;
     _ = try s.view.settle(s.ctx, &s.app);
     try s.view.click_tag(s.ctx, "prompt_leave_wait");
     _ = try s.view.settle(s.ctx, &s.app);
@@ -731,6 +731,16 @@ test "reconnect receiver: the user leaves the wait for a prompt and the text is 
     try link.perform(&s.app, &s.client, arena, PROJECT);
     try testing.expect(s.app.has_pending_turn_start("root"));
     try testing.expect(!std.mem.eql(u8, &request, &q.hold.request));
+
+    // A refusal gives the text back with its image.
+    const refused = s.client.next_id - 1;
+    var writer = s.peer.?.writer(io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32602," ++
+        "\"message\":\"bad input\",\"data\":{{\"kind\":\"invalid_params\"}}}}}}\n", .{refused});
+    try testing.expect(try read_host_ready(&s.app, &s.client, arena, PROJECT));
+    try testing.expect(!s.app.has_pending_turn_start("root"));
+    _ = try s.view.settle(s.ctx, &s.app);
+    try s.expect_draft(draft_bytes);
 }
 
 test "reconnect receiver: a small window keeps the control that leaves a late prompt" {
@@ -743,7 +753,8 @@ test "reconnect receiver: a small window keeps the control that leaves a late pr
     try s.app.timeline.set_pending_user(arena, "a late prompt", &.{});
     s.app.composer.set_text("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12");
     s.app.composer.set_notice(.failure, link.HOST_SILENT, .{});
-    s.app.pending_turn_start = .{
+    _ = try s.app.queues.get(gpa, "root");
+    s.app.queues.slot_for("root").?.turn_start = .{
         .session = .of("root"),
         .mode = .queue,
         .from_composer = true,
