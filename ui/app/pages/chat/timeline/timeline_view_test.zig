@@ -342,6 +342,7 @@ fn expect_fresh_equal(
     defer fresh.deinit(gpa);
     var open_it = incremental.open.iterator(.{});
     while (open_it.next()) |open_row| fresh.set_open(@intCast(open_row), true);
+    fresh.calls_open = incremental.calls_open;
     try fresh.build(gpa, timeline, layout);
     try testing.expectEqual(fresh.line_count(), incremental.line_count());
     for (0..timeline.row_count()) |row_usize| {
@@ -601,9 +602,11 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
     var t: Testing = .init(gpa, .cells(80, 24));
     defer t.deinit();
     const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 9, .user_mark = 2 };
+    // The nested edit shows its own diff in the open list: its parent has no patch yet.
+    view.set_open(1, true);
+    view.calls_open.set(1);
     try view.build(gpa, &timeline, layout);
     try expect_fresh_equal(&view, &timeline, layout);
-    // The nested edit shows its own diff: its parent has no patch yet.
     try testing.expect(count_kind(&view, 2, .diff_add) > 0);
 
     // A streamed delta of the last row: it wraps again in its own place.
@@ -2582,9 +2585,23 @@ fn expect_tool_selection(
 }
 
 /// Scripts wrap their output from the start; this draws its lines uncut, as `w` does.
-fn unwrap_output(f: *MarkdownFrame) void {
-    f.view.output_wrap_set.set(0);
-    f.view.output_wrap.unset(0);
+fn unwrap_output(f: *MarkdownFrame, row: u32) void {
+    f.view.output_wrap_set.set(row);
+    f.view.output_wrap.unset(row);
+}
+
+/// Scrolls the chat down, with the pointer at `margin`, until the whole box of the output shows.
+fn scroll_to_output(f: *MarkdownFrame, margin: titan.metrics.Point) !void {
+    const list = try tag_box(f, "timeline");
+    for (0..80) |_| {
+        if (f.ctx.find_tag("tool_output") != null) {
+            const box = try tag_box(f, "tool_output");
+            if (box.y + box.height < list.y + list.height - 1) return;
+        }
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 1 } } });
+        for (0..2) |_| _ = try f.frame();
+    }
+    return error.OutputNotShown;
 }
 
 /// Puts the pointer on the title of the code of an open script, which shows its actions.
@@ -3522,7 +3539,7 @@ test "script card: a sideways wheel over a wide output moves it without the curs
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
-    unwrap_output(&f);
+    unwrap_output(&f, 0);
     const before = try f.record();
     _ = try text_at(before, "BEGIN");
     try f.renderer.move_to(f.ctx, "tool_output");
@@ -3546,7 +3563,7 @@ fn wide_output_frame(wide: *[168]u8) !MarkdownFrame {
     errdefer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
-    unwrap_output(&f);
+    unwrap_output(&f, 0);
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.record();
@@ -3610,7 +3627,7 @@ test "script card: a wide output only scrolls vertically when it hides lines" {
         defer f.deinit();
         try open_group(&f);
         f.view.set_open(0, true);
-        unwrap_output(&f);
+        unwrap_output(&f, 0);
         _ = try f.record();
         try f.renderer.move_to(f.ctx, "tool_output");
         _ = try f.record();
@@ -7520,6 +7537,9 @@ test "tool row marker: nested tool call draws Icon.dot, not circle_dot" {
         "{\"id\":\"r1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{\"tool\":" ++
         "\"read\",\"args\":{\"path\":\"/tmp/m-full122.log\"},\"parent\":\"t\"}}]}");
     _ = try f.frame();
+    f.view.set_open(0, true);
+    f.view.calls_open.set(0);
+    _ = try f.frame();
     var saw_dot = false;
     var saw_circle_dot = false;
     for (f.ctx.commands.items) |cmd| {
@@ -7635,19 +7655,10 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         _ = try f.frame();
         try open_group(&f);
         f.view.set_open(2, true);
+        unwrap_output(&f, 2);
         _ = try f.frame();
         _ = try f.frame();
-        var down_step: usize = 0;
-        while (down_step < 40) : (down_step += 1) {
-            if (f.ctx.find_tag("tool_output") != null and
-                f.ctx.find_tag("output_wrap") != null) break;
-            try f.renderer.push(.{ .wheel = .{
-                .position = list_margin,
-                .delta = .{ .x = 0, .y = 2 },
-            } });
-            _ = try f.frame();
-            _ = try f.frame();
-        }
+        try scroll_to_output(&f, list_margin);
         _ = try f.frame();
         _ = try f.frame();
         try f.renderer.move_to(f.ctx, "tool_output");
@@ -7665,13 +7676,13 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         // 1. Output scrollbar and timeline scrollbar never share x.
         try testing.expect(out_box.x + out_box.width <= vbar_grab_left);
         try testing.expect(out_vbar.x + out_vbar.width < vbar_grab_left);
-        // 2. Footer controls stay clear of the timeline scrollbar and below output_vbar.
+        // 2. The actions of the title stay clear of the timeline scrollbar and above output_vbar.
         try testing.expect(wrap_box.x + wrap_box.width <= vbar_grab_left);
         try testing.expect(all_box.x + all_box.width <= vbar_grab_left);
         try testing.expect(copy_box.x + copy_box.width <= vbar_grab_left);
         try testing.expect(out_vbar.y >= out_box.y);
         try testing.expect(out_vbar.y + out_vbar.height <= out_box.y + out_box.height);
-        try testing.expect(out_vbar.y + out_vbar.height <= wrap_box.y);
+        try testing.expect(wrap_box.y + wrap_box.height <= out_vbar.y);
 
         // 3. Unwrapped output text is clipped to the left of output_vbar.
         var clip_stack: [16]f32 = undefined;
@@ -7720,7 +7731,8 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         }
         try testing.expect(saw_wrapped);
 
-        // 5. Partial tool output (1 visible line above footer): output_vbar stays inside card.
+        // 5. Partial tool output (its last line shows): output_vbar stays inside the card, and
+        // the title above it is out of the view.
         var step: usize = 0;
         while (step < 40) : (step += 1) {
             const cur = try tag_box(&f, "tool_output");
@@ -7739,10 +7751,9 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         _ = try f.frame();
         if (f.ctx.find_tag("output_vbar")) |id| {
             const short_vbar = f.ctx.box_of(id) orelse return error.BoxNotFound;
-            const short_wrap = try tag_box(&f, "output_wrap");
             try testing.expect(short_vbar.y >= short_out.y);
             try testing.expect(short_vbar.y + short_vbar.height <= short_out.y + short_out.height);
-            try testing.expect(short_vbar.y + short_vbar.height <= short_wrap.y);
+            try testing.expect(f.ctx.find_tag("output_wrap") == null);
         }
     }
 }
@@ -7818,14 +7829,7 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
     f.view.set_open(12, true);
     _ = try f.frame();
     _ = try f.frame();
-    step = 0;
-    while (step < 40) : (step += 1) {
-        if (f.ctx.find_tag("tool_output") != null and
-            f.ctx.find_tag("output_wrap") != null) break;
-        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 2 } } });
-        _ = try f.frame();
-        _ = try f.frame();
-    }
+    try scroll_to_output(&f, margin);
     try testing.expect(f.view.last_first > 0);
     const out_pt = (try tag_box(&f, "tool_output")).center();
 
@@ -8503,16 +8507,10 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
     _ = try f.frame();
     try open_group(&f);
     f.view.set_open(0, true);
+    unwrap_output(&f, 0);
     _ = try f.frame();
     _ = try f.frame();
-    var seek: usize = 0;
-    while (seek < 40) : (seek += 1) {
-        if (f.ctx.find_tag("tool_output") != null and
-            f.ctx.find_tag("output_wrap") != null) break;
-        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 2 } } });
-        _ = try f.frame();
-        _ = try f.frame();
-    }
+    try scroll_to_output(&f, margin);
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.frame();
 
@@ -8623,18 +8621,11 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
 
     // 3. Partial top clip: wheeling past the bottom of tool_output chains to the timeline
     // while keeping the pointer over the card; output_vbar stays visible on that very frame,
-    // fits inside the shrunken card height, and clears both the footer and chat vbar.
+    // fits inside the shrunken card height, and clears the chat vbar; the title is out of view.
     try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -500 } } });
     _ = try f.frame();
     _ = try f.frame();
-    var step: usize = 0;
-    while (step < 40) : (step += 1) {
-        if (f.ctx.find_tag("tool_output") != null and
-            f.ctx.find_tag("output_wrap") != null) break;
-        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 1 } } });
-        _ = try f.frame();
-        _ = try f.frame();
-    }
+    try scroll_to_output(&f, margin);
     const full_out = try tag_box(&f, "tool_output");
     // Near the top edge: the card moves up under the pointer, which stays over the output.
     const over_out: titan.Point = .{ .x = full_out.center().x, .y = full_out.y + 4 };
@@ -8658,11 +8649,10 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
     try testing.expect(clipped_out.height < full_out.height);
     const clipped_out_vbar = try tag_box(&f, "output_vbar");
     const clipped_vbar = try tag_box(&f, "vbar_thumb");
-    const clipped_wrap = try tag_box(&f, "output_wrap");
     try testing.expect(clipped_out_vbar.y >= clipped_out.y);
     try testing.expect(clipped_out_vbar.y + clipped_out_vbar.height <=
         clipped_out.y + clipped_out.height);
-    try testing.expect(clipped_out_vbar.y + clipped_out_vbar.height <= clipped_wrap.y);
+    try testing.expect(f.ctx.find_tag("output_wrap") == null);
     try testing.expect(clipped_out_vbar.x + clipped_out_vbar.width < clipped_vbar.x - 3);
 }
 
