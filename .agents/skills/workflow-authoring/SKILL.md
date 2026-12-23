@@ -61,7 +61,8 @@ Unknown fields are rejected at load time.
    - Required: `id`, `kind = .workflow`, `workflow = "<name>"`
    - Optional: `args` (Lua expression returning args table, e.g. `"{ task = ctx.item }"`), `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
 3. **`.check`** — deterministic host `check{}` -> `{ok, status, summary, exit?}`:
-   - `status` is `"passed"` (`on_ok`), `"failed"` (`on_fail`) or `"skipped"` (no check command: `ok` is false, the stage takes `on_ok`). `workflow.status` and the end mail show the reason of a failed or skipped check.   - A callback gets this result, and a skipped check has `ok=false` and `status="skipped"`. Thus `.validate = "result.ok"` makes a skipped check a failure. Omit `.validate` to keep the default, or test `status`:
+   - `status` is `"passed"` (`on_ok`), `"failed"` (`on_fail`) or `"skipped"` (no check command: `ok` is false, the stage takes `on_ok`). `workflow.status` and the end mail show the reason of a failed or skipped check.
+   - A callback gets this result, and a skipped check has `ok=false` and `status="skipped"`. Thus `.validate = "result.ok"` makes a skipped check a failure. Omit `.validate` to keep the default, or test `status`:
      - go on when the check passed or was skipped: `.validate = "result.ok or result.status == 'skipped'"`
      - go on only when a check ran and passed: `.validate = "result.status == 'passed'"`
    - Optional: `of` (stage id), `before`, `validate`, `next`, `on_ok`, `on_fail`
