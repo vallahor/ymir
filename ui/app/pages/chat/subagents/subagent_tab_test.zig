@@ -2453,14 +2453,21 @@ test "session return: a resync keeps the rows that show, with no second notice" 
         try T.expectEqual(1, f.app.toasts.count);
         f.app.toasts.count = 0;
         const first = try f.arena.allocator().print("Main message {d}", .{from});
+        // The first page came, without the kept row.
+        f.t.clock_ms += 60_000;
+        try f.expect_older_asked();
+        try f.older_page(145, 5);
+        try f.frame();
         for (0..2) |_| {
+            // The resync drops the page in flight: the view asks for it again at once.
+            f.t.clock_ms += 60_000;
+            try f.expect_older_asked();
             try f.resync(from, 200 - from);
+            try f.expect_older_asked();
             for (0..3) |_| {
                 try f.frame();
                 try T.expect(std.mem.find(u8, try f.top(), first) != null);
             }
-            f.t.clock_ms += 60_000;
-            try f.expect_older_asked();
             f.app.view.note_older_failed();
             try f.frame();
             try T.expectEqual(0, f.app.toasts.count);
@@ -2475,6 +2482,39 @@ test "session return: a resync keeps the rows that show, with no second notice" 
         }
         try f.older_page(0, 145);
         try f.expect_kept(kept.top, kept.anchor);
+    }
+}
+
+test "session return: a resync after the last failed read hides no row and shows no notice" {
+    // The host sends the snapshot in a resync, or after a new connection.
+    for (std.enums.values(enum { resync, reconnect })) |way| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        _ = try show_without_place(&f);
+        f.app.toasts.count = 0;
+        for (0..2) |_| {
+            while (f.app.view.seek != null) {
+                f.t.clock_ms += 60_000;
+                try f.expect_older_asked();
+                f.app.view.note_older_failed();
+                try f.frame();
+            }
+            // A late page above the rows that show: the kept line is not the first one.
+            try f.older_page(145, 5);
+            for (0..2) |_| try f.frame();
+            switch (way) {
+                .resync => try f.resync(170, 30),
+                .reconnect => {
+                    try f.show_main("one", 170, 30);
+                    f.app.view.restore_scroll_anchor();
+                },
+            }
+            for (0..3) |_| {
+                try f.frame();
+                try T.expect(std.mem.find(u8, try f.top(), "Main message 170") != null);
+                try T.expectEqual(0, f.app.toasts.count);
+            }
+        }
     }
 }
 
@@ -2587,6 +2627,42 @@ test "own send: a chat that the keys scrolled stays for the prompt of another cl
     _ = try f.t.settle(f.ctx, &f.app);
     try T.expectEqual(null, f.app.view.cursor);
     try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") != null);
+}
+
+test "own send: a keyboard cursor does not stop the follow of a view at the end" {
+    for (std.enums.values(enum { keys_then_wheel, one_key, jump_then_wheel })) |way| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        try f.show_main("one", 0, 90);
+        _ = try f.t.settle(f.ctx, &f.app);
+        f.app.focus = .timeline;
+        if (way == .jump_then_wheel) f.app.view.goto_row(20);
+        const presses: u32 = switch (way) {
+            .keys_then_wheel => 40,
+            .one_key => 1,
+            .jump_then_wheel => 0,
+        };
+        for (0..presses) |_| {
+            try f.t.press_key(.up, .{});
+            _ = try f.t.settle(f.ctx, &f.app);
+        }
+        _ = try f.t.settle(f.ctx, &f.app);
+        if (way != .one_key) {
+            try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 89") == null);
+            try f.t.push(.{ .wheel = .{
+                .position = .{ .x = 600, .y = 200 },
+                .delta = .{ .x = 0, .y = 1000 },
+            } });
+            _ = try f.t.settle(f.ctx, &f.app);
+        }
+        try T.expect(f.app.view.cursor != null);
+        try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 89") != null);
+        try f.prompt_comes(91);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") != null);
+        try T.expectEqual(null, f.app.view.cursor);
+        try T.expect(!f.app.view.away);
+    }
 }
 
 test "session return: a switch from a running session to an idle one is not a finished run" {

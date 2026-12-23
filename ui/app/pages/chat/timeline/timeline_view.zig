@@ -944,6 +944,9 @@ pub const View = struct {
     seek: ?AnchorSeek = null,
     /// Set when `seek` ended without the kept row; the app shows it and clears it.
     lost_place: ?AnchorSeek.LostPlace = null,
+    /// The item id of the nearest row that a `seek` left at the top, with its notice; 0: none.
+    /// While that row is at the top, a new snapshot shows no second notice.
+    lost_row: u64 = 0,
     /// Next frame ignores stale wheel state left in the shared list scroll slot by another tab.
     scroll_reset: bool = false,
     /// Rows `prepend_rows` put before the first row since the last frame: the next frame
@@ -967,6 +970,8 @@ pub const View = struct {
     away: bool = false,
     /// The user scrolled up from the end: the view stays put, also less than `FOLLOW_NEAR` away.
     released: bool = false,
+    /// The last frame showed the end of the list, also with the keyboard cursor on a row.
+    at_tail: bool = false,
     /// The rows of the last frame: a new user message follows the end.
     rows_seen: u32 = 0,
     last_list: titan.Id = .none,
@@ -1620,17 +1625,17 @@ pub const View = struct {
     pub fn reset_content(view: *View) void {
         const seek = view.seek;
         const shown = view.scroll_anchor;
+        const lost_row = view.lost_row;
         var choices: Choices = .{};
         choices.exchange(view);
         view.reset();
         choices.exchange(view);
         // The nearest rows show for a place that did not load: they stay, with no new notice.
-        if (seek) |early| if (early.kept != null) {
+        if (seek) |early| if (early.kept) |kept| {
             view.go_to_anchor(shown);
-            view.seek = early;
-            view.seek.?.pages = 0;
-            view.seek.?.ask_at_ms = 0;
+            view.seek = .{ .since_ms = early.since_ms, .kept = kept };
         };
+        view.lost_row = lost_row;
         view.restore_scroll_anchor();
     }
 
@@ -1641,6 +1646,9 @@ pub const View = struct {
         view.restore_anchor = keep_pos and view.scroll_anchor.item_id != 0;
         if (view.seek) |seek| {
             if (seek.kept == null) view.seek = null;
+        } else if (view.restore_anchor and view.scroll_anchor.item_id == view.lost_row) {
+            // The notice came already for this row: the rows show while its pages load.
+            view.seek = .{ .since_ms = 0, .kept = view.scroll_anchor };
         }
         view.scroll_reset = true;
         if (!keep_pos and (view.cursor == null or view.cursor_pointed)) {
@@ -1665,6 +1673,7 @@ pub const View = struct {
         view.caught_up_seq = 0;
         view.seek = null;
         view.lost_place = null;
+        view.lost_row = 0;
         view.fence_wrap.clearRetainingCapacity();
         view.mermaid_source.clearRetainingCapacity();
         view.mermaid_heights.clearRetainingCapacity();
@@ -1710,6 +1719,7 @@ pub const View = struct {
         view.follow_requested = false;
         view.scroll_reset = true;
         view.away = false;
+        view.at_tail = false;
         view.at_top = false;
         view.older_wanted = false;
         view.clear_older_retry();
@@ -2005,6 +2015,10 @@ pub const View = struct {
             view.seek = null;
             return false;
         }
+        // A new snapshot can start after the row that shows meanwhile.
+        if (early != null and view.restore_anchor and view.anchored_row(timeline) == null) {
+            view.go_to_anchor(anchor_at(timeline, 0));
+        }
         if (view.seek == null) view.seek = .{ .since_ms = ctx.now_ms };
         const seek = &view.seek.?;
         const older = timeline.history_cursor() != null;
@@ -2036,6 +2050,7 @@ pub const View = struct {
         }
         // The nearest row shows already, with its reason: no second move.
         if (older and early != null) {
+            view.lost_row = view.scroll_anchor.item_id;
             view.seek = null;
             return false;
         }
@@ -2050,6 +2065,7 @@ pub const View = struct {
             break :nearest count - 1;
         };
         view.go_to_anchor(anchor_at(timeline, nearest));
+        if (older) view.lost_row = view.scroll_anchor.item_id;
         view.seek = null;
         return false;
     }
@@ -6269,7 +6285,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (sid.len > 0) try view.track_session_unseen(gpa, timeline, sid, rows_now);
     }
     const caught_up = view.caught_up_seq > 0 and timeline.prompt_seq <= view.caught_up_seq;
-    const placed = view.away or view.key_cursor();
+    // A keyboard cursor holds the view only while the end is not in view.
+    const at_cursor = view.key_cursor() and view.goto_target == null;
+    const placed = if (at_cursor) !view.at_tail else view.away;
     if (!view.restore_top and !caught_up and !placed and rows_now > view.rows_seen) {
         // A prompt came while the user is at the end: the view follows it. A view that the user
         // scrolled up, also with the keys, stays; only the send of the user moves it
@@ -6951,6 +6969,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // Scrolled to near the end, the view follows the end again; farther up it stays.
     const at_tail = !(window.end < count and
         (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx)));
+    if (!vbar_changed) view.at_tail = at_tail and !view.released;
     if (!vbar_changed and (view.cursor == null or view.cursor_pointed) and
         !(view.restore_top and rows_now == 0))
     {
