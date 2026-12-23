@@ -19,6 +19,8 @@ entries: std.ArrayList(Entry) = .empty,
 
 /// The most queued prompts of one session; over it `turn/start` answers `overloaded`.
 pub const QUEUE_MAX: u32 = protocol.QUEUE_MAX;
+/// The most saved rows: a full queue, and the prompt of the turn that starts.
+const ROWS_MAX = QUEUE_MAX + 1;
 
 /// Who holds the text of an entry. `waiting`: only this queue. `offered`: the agent holds an
 /// unread copy, which `Agent.withdraw` takes back. Not saved: after a restart each entry waits.
@@ -90,7 +92,7 @@ pub fn push(
     mode: protocol.TurnMode,
     at: []const u8,
 ) error{OutOfMemory}!void {
-    assert(!queue.full());
+    assert(queue.entries.items.len < ROWS_MAX);
     try queue.entries.ensureUnusedCapacity(gpa, 1);
     var prompt: OwnedInput = try .init(gpa, input);
     errdefer prompt.deinit(gpa);
@@ -162,25 +164,26 @@ pub const SaveError = sqlite.Error || codec.EncodeError;
 pub const LoadError = sqlite.Error || codec.DecodeError || std.mem.Allocator.Error ||
     error{ InvalidQueue, QueueTooLarge };
 
+/// Saves the row of `user`. It stays until the user item is in the transcript.
 pub fn save(
-    entry: *const Entry,
+    user: agent_module.UserItem,
     arena: std.mem.Allocator,
     db: session.Db,
     position: i64,
     at_ms: i64,
 ) SaveError!void {
     var encoded: std.Io.Writer.Allocating = .init(arena);
-    try codec.encode(&encoded.writer, SavedAuthor{ .item = entry.id, .author = entry.author });
+    try codec.encode(&encoded.writer, SavedAuthor{ .item = user.id, .author = user.author });
     var images: std.Io.Writer.Allocating = .init(arena);
-    try codec.encode(&images.writer, entry.prompt.input.images);
+    try codec.encode(&images.writer, user.input.images);
     var statement = try db.prepare(
         "INSERT INTO queue (pos, mode, author, text, images, at) VALUES (?, ?, ?, ?, ?, ?)",
     );
     defer statement.finalize();
     try statement.bind_int(1, position);
-    try statement.bind_text(2, @tagName(entry.mode));
+    try statement.bind_text(2, @tagName(user.mode));
     try statement.bind_text(3, encoded.written());
-    try statement.bind_text(4, entry.prompt.input.text);
+    try statement.bind_text(4, user.input.text);
     try statement.bind_text(5, images.written());
     try statement.bind_int(6, at_ms);
     _ = try statement.step();
@@ -217,7 +220,7 @@ pub fn read_by_agent(
         "ORDER BY pos, id LIMIT ?");
     defer statement.finalize();
     try statement.bind_text(1, session_id);
-    try statement.bind_int(2, QUEUE_MAX);
+    try statement.bind_int(2, ROWS_MAX);
     var ids: std.ArrayList([]const u8) = .empty;
     while (try statement.step()) {
         try ids.append(arena, try arena.dupe(u8, statement.column_text(0)));
@@ -233,12 +236,12 @@ pub fn restore(queue: *Queue, gpa: std.mem.Allocator, db: session.Db) LoadError!
     var statement = try db.prepare("SELECT mode, author, text, images, at FROM queue " ++
         "ORDER BY pos, id LIMIT ?");
     defer statement.finalize();
-    try statement.bind_int(1, QUEUE_MAX + 1);
+    try statement.bind_int(1, ROWS_MAX + 1);
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
-    for (0..QUEUE_MAX + 1) |_| {
+    for (0..ROWS_MAX + 1) |_| {
         if (!try statement.step()) return;
-        if (queue.full()) return error.QueueTooLarge;
+        if (queue.entries.items.len == ROWS_MAX) return error.QueueTooLarge;
         const mode = std.meta.stringToEnum(protocol.TurnMode, statement.column_text(0)) orelse
             return error.InvalidQueue;
         const author_json = statement.column_text(1);

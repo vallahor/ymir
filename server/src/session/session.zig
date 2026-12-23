@@ -770,16 +770,16 @@ fn snapshot(
         }
     }
     // The rows that a runner has, or restores when it opens. The last queue.updated is not the
-    // queue: a fork copies the event and not the rows.
+    // queue: a fork copies the event and not the rows. A row that no runner can read is left out.
     var queue: std.ArrayList(protocol.QueueEntry) = .empty;
     if (request.stopped()) return .read;
     {
         var statement = try db.prepare("SELECT author, text, mode, at, " ++
-            "json_array_length(images), length(CAST(author AS BLOB)) + " ++
-            "length(CAST(text AS BLOB)) FROM queue " ++
-            "WHERE json_extract(author, '$.item') <> ? AND NOT EXISTS " ++
-            "(SELECT 1 FROM item WHERE id = json_extract(queue.author, '$.item')) " ++
-            "ORDER BY pos, id LIMIT ?");
+            "CASE WHEN json_valid(images) THEN json_array_length(images) ELSE 0 END, " ++
+            "length(CAST(author AS BLOB)) + length(CAST(text AS BLOB)) FROM " ++
+            "(SELECT *, CASE WHEN json_valid(author) THEN json_extract(author, '$.item') END " ++
+            "AS item_id FROM queue) AS saved WHERE item_id <> ? AND NOT EXISTS " ++
+            "(SELECT 1 FROM item WHERE item.id = saved.item_id) ORDER BY pos, id LIMIT ?");
         defer statement.finalize();
         try statement.bind_text(1, turn_input);
         try statement.bind_int(2, protocol.QUEUE_MAX);
@@ -788,14 +788,18 @@ fn snapshot(
             size += statement.column_int(5);
             if (size > SNAPSHOT_BYTES) return .limit;
             const author = try arena.dupe(u8, statement.column_text(0));
-            const saved = try codec.decode(QueueAuthor, arena, author, null);
+            const saved = codec.decode(QueueAuthor, arena, author, null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            const mode = std.meta.stringToEnum(protocol.TurnMode, statement.column_text(2)) orelse
+                continue;
             var time_buffer: [24]u8 = undefined;
             try queue.append(arena, .{
                 .id = saved.item,
                 .author = saved.author,
                 .text = try arena.dupe(u8, statement.column_text(1)),
-                .mode = std.meta.stringToEnum(protocol.TurnMode, statement.column_text(2)) orelse
-                    return .read,
+                .mode = mode,
                 .at = try arena.dupe(u8, rfc3339_ms(&time_buffer, statement.column_int(3))),
                 .image_count = std.math.cast(u8, statement.column_int(4)) orelse return .read,
             });

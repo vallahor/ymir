@@ -540,6 +540,10 @@ test "session: the snapshot queue leaves out the prompt of the running turn and 
     var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
     defer writer.close();
     for ([_][]const u8{ "q_1", "q_2", "q_3" }) |id| try insert_queued(writer.db, id);
+    // Rows that no runner wrote do not fail the snapshot.
+    try writer.db.exec("INSERT INTO queue (pos, mode, author, text, images, at) VALUES " ++
+        "(0, 'steer', '', 'bad', '[]', 1), (0, 'steer', '{\"item\":\"q_4\"}', 'bad', '[]', 1), " ++
+        "(0, 'steer', '{', 'bad', '[]', 1)");
     // The runner deletes a row only after its user item is saved.
     const started = "{\"id\":\"t_1\",\"input_item\":\"q_1\"}";
     _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", started), null);
@@ -566,6 +570,7 @@ test "session: the snapshot queue leaves out the prompt of the running turn and 
         try testing.expectEqual(!runner_ready, std.mem.find(u8, queue, "\"q_1\"") != null);
         try testing.expect(std.mem.find(u8, queue, "\"q_2\"") == null);
         try testing.expect(std.mem.find(u8, queue, "\"q_3\"") != null);
+        try testing.expect(std.mem.find(u8, queue, "\"bad\"") == null);
     }
 }
 

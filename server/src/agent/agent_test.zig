@@ -10329,6 +10329,8 @@ fn expect_sent_once(rig: *SteerRig, copy: []const u8, text: []const u8) !void {
     var second: SteerRig = undefined;
     try second.open(&.{.{ .script = .{ .text = "received" } }}, again);
     defer second.close();
+    // Ids have the open time; the test clock starts each open at the same one.
+    second.runner.id_epoch += 1;
     try second.settle();
     try testing.expectEqual(0, try second.saved_queue(text));
     try testing.expectEqual(rig.runner.turns, second.runner.turns);
@@ -10380,6 +10382,24 @@ test "queued prompt: a kill between the history save and the user item sends it 
     defer testing.allocator.free(copy);
     try db.exec("DROP TRIGGER killed");
     try expect_sent_once(&rig, copy, "later text");
+}
+
+test "direct prompt: a kill between the history save and the user item sends it once" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{.{ .script = .{ .text = "done" } }}, null);
+    defer rig.close();
+    // The runner dies at the write of the user item.
+    const db = rig.runner.writer.db;
+    try db.exec("CREATE TEMP TRIGGER killed BEFORE INSERT ON main.item " ++
+        "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'killed'); END");
+    if (rig.runner.handle_line(SteerRig.START ++ "\"idle text\"}}}")) |_|
+        return error.ItemWritten
+    else |_| {}
+    try rig.wait_read("idle text");
+    const copy = try rig.killed_copy();
+    defer testing.allocator.free(copy);
+    try db.exec("DROP TRIGGER killed");
+    try expect_sent_once(&rig, copy, "idle text");
 }
 
 // A fork has the history rows of its parent, and an old session has rows with no user item.
