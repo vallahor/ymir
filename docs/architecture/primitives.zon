@@ -110,7 +110,7 @@
             .id = "shared_core",
             .group = .server_core,
             .name = "Shared Zig runtime primitives",
-            .summary = "SQLite, store schema, safe root guards, PTY, versions, and state paths.",
+            .summary = "SQLite, store schema, safe root guards, PTY, versions, fences, and state paths.",
             .review = .policy,
             .skill = .zig_lang,
             .test_filter = "store",

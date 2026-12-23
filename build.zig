@@ -218,7 +218,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "state_paths", .module = state_paths }},
     });
+    const markdown_fence = b.addModule("markdown_fence", .{
+        .root_source_file = b.path("shared/markdown_fence.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     for (modules) |module| {
+        module.addImport("markdown_fence", markdown_fence);
         module.addImport("state_paths", state_paths);
         module.addImport("safe_root", safe_root);
     }
@@ -591,6 +597,7 @@ pub fn build(b: *std.Build) void {
     query_db_bench_mod.addImport("ymir_version", version_module);
     query_db_bench_mod.addImport("state_paths", state_paths);
     query_db_bench_mod.addImport("safe_root", safe_root);
+    query_db_bench_mod.addImport("markdown_fence", markdown_fence);
     query_db_bench_mod.addImport("state_db", state_db);
     link_tree_sitter(b, &.{query_db_bench_mod}, target);
     const query_db_bench = b.addExecutable(.{
@@ -737,6 +744,7 @@ pub fn build(b: *std.Build) void {
         .sqlite = sqlite,
         .state_paths = state_paths,
         .safe_root = safe_root,
+        .markdown_fence = markdown_fence,
         .pty = pty,
         .levi = levi,
         .levi_test_run = &levi_test_run.step,
@@ -843,6 +851,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("ymir_version", version_module);
         mod.addImport("state_paths", state_paths);
         mod.addImport("safe_root", safe_root);
+        mod.addImport("markdown_fence", markdown_fence);
         mod.addImport("state_db", state_db);
         mod.addImport("sqlite", sqlite);
         if (leaf.needs_pty) mod.addImport("pty", pty);
@@ -1201,6 +1210,7 @@ const UiOptions = struct {
     sqlite: *std.Build.Module,
     state_paths: *std.Build.Module,
     safe_root: *std.Build.Module,
+    markdown_fence: *std.Build.Module,
     pty: *std.Build.Module,
     levi: *std.Build.Module,
     levi_test_run: *std.Build.Step,
@@ -1299,6 +1309,7 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .optimize = opt.optimize,
     });
     client.addImport("safe_root", opt.safe_root);
+    client.addImport("markdown_fence", opt.markdown_fence);
     client.addImport("state_paths", opt.state_paths);
     client.addImport("sqlite", opt.sqlite);
     const client_no_fixture_options = b.addOptions();
@@ -1340,6 +1351,7 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .optimize = opt.optimize,
     });
     client_test.addImport("safe_root", opt.safe_root);
+    client_test.addImport("markdown_fence", opt.markdown_fence);
     client_test.addImport("state_paths", opt.state_paths);
     client_test.addImport("sqlite", opt.sqlite);
     const client_fixture_options = b.addOptions();

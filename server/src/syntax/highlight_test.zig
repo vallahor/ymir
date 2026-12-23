@@ -469,6 +469,26 @@ test "highlight pieces: spans map back to each piece and none crosses a piece's 
     );
 }
 
+test "highlight markdown: a fence closes with its own mark and count, and with no text after it" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    for ([_][]const u8{
+        "````zig\n```\nconst a = 1;\n````\nvar b = 2;",
+        "```zig\n```zig\nconst a = 1;\n``` \nvar b = 2;",
+        "```zig\n``` x\nconst a = 1;\n```\nvar b = 2;",
+        "```zig\n``` {x}\nconst a = 1;\n```\nvar b = 2;",
+        "~~~ zig\n```\nconst a = 1;\n~~~~\nvar b = 2;",
+    }) |text| {
+        errdefer std.debug.print("text: {s}\n", .{text});
+        var budget: highlight.Budget = .{};
+        const found = try highlighter.markdown_spans(state.allocator(), text, &budget);
+        try testing.expectEqual(Role.keyword, role_at(found, text, "const"));
+        try testing.expectEqual(Role.plain, role_at(found, text, "var"));
+    }
+}
+
 test "highlight markdown: a fenced block with a known language gets spans; the prose and other blocks do not" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

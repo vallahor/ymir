@@ -13,6 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Fence = @import("markdown_fence").Fence;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const lua_prepare = @import("lua_prepare.zig");
@@ -41,7 +42,7 @@ const REGEX_BYTES_MAX: usize = 64 << 10;
 const PATTERN_BYTES_MAX: u32 = 512;
 /// Name parts dropped at most to find a capture's role.
 const NAME_PARTS_MAX: u32 = 4;
-/// Fence lines of one message read at most.
+/// Lines of one message read at most in the search for its fences.
 const FENCE_LINES_MAX: u32 = 1 << 16;
 
 pub const Span = struct { start: u32, len: u32, role: Role };
@@ -633,6 +634,7 @@ pub const Highlighter = struct {
     ) Allocator.Error![]const Span {
         var out: std.ArrayList(Span) = .empty;
         var fence: ?Fence = null;
+        var language: []const u8 = "";
         var block_start: u32 = 0;
         var position: usize = 0;
         var lines: u32 = 0;
@@ -641,12 +643,10 @@ pub const Highlighter = struct {
             const line = text[position..end];
             const next = if (end < text.len) end + 1 else end;
             defer position = next;
-            const found = fence_of(line) orelse continue;
             if (fence) |open| {
-                const closes = found.mark == open.mark and found.count >= open.count;
-                if (!closes or found.info.len > 0) continue;
+                if (!open.closed_by(line)) continue;
                 fence = null;
-                const grammar = highlighter.grammar_of_language(open.info) orelse continue;
+                const grammar = highlighter.grammar_of_language(language) orelse continue;
                 const block_end: u32 = @intCast(position);
                 if (ranges) |list| try list.append(arena, .{
                     .start = block_start,
@@ -662,14 +662,15 @@ pub const Highlighter = struct {
                         .role = span.role,
                     });
                 }
-            } else {
-                fence = found;
+            } else if (Fence.of(line)) |open| {
+                fence = open;
+                const info = open.info(line);
+                language = info[0 .. std.mem.findAny(u8, info, " \t{") orelse info.len];
                 block_start = @intCast(next);
             }
         }
-        const open = fence orelse return out.items;
-        if (position < text.len) return out.items;
-        const grammar = highlighter.grammar_of_language(open.info) orelse return out.items;
+        if (fence == null or position < text.len) return out.items;
+        const grammar = highlighter.grammar_of_language(language) orelse return out.items;
         if (ranges) |list| try list.append(arena, .{
             .start = block_start,
             .end = @intCast(text.len),
@@ -830,23 +831,6 @@ fn prefix_of(source: []const u8, bytes_max: u32) []const u8 {
     if (source.len <= bytes_max) return source;
     const cut = std.mem.findScalarLast(u8, source[0..bytes_max], '\n') orelse return "";
     return source[0 .. cut + 1];
-}
-
-/// A fence line: up to three spaces, three or more backticks or tildes, then the info string.
-const Fence = struct { mark: u8, count: u32, info: []const u8 };
-
-fn fence_of(line: []const u8) ?Fence {
-    var at: usize = 0;
-    while (at < line.len and at < 3 and line[at] == ' ') at += 1;
-    if (at == line.len) return null;
-    const mark = line[at];
-    if (mark != '`' and mark != '~') return null;
-    var count: u32 = 0;
-    while (at < line.len and line[at] == mark) : (at += 1) count += 1;
-    if (count < 3) return null;
-    const info = std.mem.trim(u8, line[at..], " \t\r");
-    const word = info[0 .. std.mem.findAny(u8, info, " \t{") orelse info.len];
-    return .{ .mark = mark, .count = count, .info = word };
 }
 
 /// Compiles the regex of each match predicate of `pattern` once per string id.
