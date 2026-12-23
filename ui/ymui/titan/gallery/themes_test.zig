@@ -18,7 +18,7 @@ const CodeRole = command.CodeRole;
 
 /// The least contrast of the text on the canvas (WCAG AA for body text).
 const TEXT_CONTRAST_MIN = 4.5;
-/// The least contrast of the dim text (`muted`) on the canvas.
+/// The least contrast of an icon and of the dim text (`muted`) on the canvas.
 const DIM_CONTRAST_MIN = 3.0;
 /// The least difference of one channel between the selection fill and the focus or hover fill.
 const FILL_CHANNEL_DIFFERENCE_MIN = 8;
@@ -104,8 +104,10 @@ test "themes: each enabled style state of Targino has readable ink on its compos
         .{},
         .{ .hover = true },
         .{ .hover = true, .active = true },
+        .{ .active = true },
         .{ .focus = true },
         .{ .on = true },
+        .{ .on = true, .hover = true, .active = true },
         .{ .invalid = true },
     };
     for (std.enums.values(style.StyleId)) |id| {
@@ -113,10 +115,6 @@ test "themes: each enabled style state of Targino has readable ink on its compos
         for (states) |state| {
             const look = theme.style_of(id).resolve(state);
             if (look.text == .none) continue;
-            // Below the minimum before the accent roles too: the danger tints of the reference
-            // (4.1 under the pointer or on, 3.3 pressed) and a pressed segment (4.3).
-            if (id == .danger and (state.hover or state.on)) continue;
-            if (id == .segment and state.active) continue;
             for ([_]ColorToken{ .background, .surface, .raised }) |canvas| {
                 errdefer std.debug.print("{t} {any} on {t}\n", .{ id, state, canvas });
                 const below = theme.rgba(canvas);
@@ -130,8 +128,56 @@ test "themes: each enabled style state of Targino has readable ink on its compos
     }
 }
 
+test "themes: a danger button and a segment of Targino have distinct rest, hover and press fills" {
+    const theme = themes.theme(.targino);
+    const states = [_]style.States{ .{}, .{ .hover = true }, .{ .hover = true, .active = true } };
+    // A segment stands on the input fill of its group.
+    const rows = [_]struct { style.StyleId, ColorToken }{
+        .{ .danger, .background }, .{ .danger, .raised }, .{ .segment, .input },
+    };
+    for (rows) |row| {
+        const id, const canvas = row;
+        errdefer std.debug.print("{t} on {t}\n", .{ id, canvas });
+        const below = theme.rgba(canvas);
+        var fills: [states.len]Rgba = undefined;
+        for (&fills, states) |*fill, state| {
+            const look = theme.style_of(id).resolve(state);
+            fill.* = if (look.fill == .none)
+                below
+            else
+                composite(theme.rgba(look.fill), look.fill_opacity, below);
+        }
+        for ([_][2]usize{ .{ 0, 1 }, .{ 1, 2 }, .{ 0, 2 } }) |pair| {
+            const difference = channel_difference(fills[pair[0]], fills[pair[1]]);
+            try testing.expect(difference >= FILL_CHANNEL_DIFFERENCE_MIN);
+        }
+    }
+}
+
+test "themes: accent text and icons of Targino are readable on the fills of a row" {
+    const theme = themes.theme(.targino);
+    for ([_]ColorToken{ .background, .surface, .raised, .hover, .selection }) |fill| {
+        errdefer std.debug.print("{t}\n", .{fill});
+        const below = theme.rgba(fill);
+        try testing.expect(contrast(theme.rgba(.accent_text), below) >= TEXT_CONTRAST_MIN);
+        // A selected row takes the accent text color for its icons also.
+        if (fill == .selection) continue;
+        try testing.expect(contrast(theme.rgba(.accent), below) >= DIM_CONTRAST_MIN);
+    }
+}
+
 fn composite(over: Rgba, opacity: u8, below: Rgba) Rgba {
-    return themes.mix(below, over, @intCast(@as(u32, opacity) * 100 / 255));
+    return .{
+        .r = blend(over.r, opacity, below.r),
+        .g = blend(over.g, opacity, below.g),
+        .b = blend(over.b, opacity, below.b),
+        .a = 255,
+    };
+}
+
+fn blend(over: u8, opacity: u8, below: u8) u8 {
+    const sum = @as(u32, over) * opacity + @as(u32, below) * (255 - opacity);
+    return @intCast(@divFloor(sum + 127, 255));
 }
 
 test "themes: each preset has a tool ink distinct from muted" {

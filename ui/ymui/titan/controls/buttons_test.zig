@@ -226,7 +226,7 @@ test "ymui buttons: disabled and loading take no click and no tab stop" {
     }
 }
 
-test "ymui buttons: danger ink and tints follow the reference" {
+test "ymui buttons: danger tints take the strong ink under the pointer and pressed" {
     var probe: Probe(Pair) = try .init(pixels, .{});
     defer probe.deinit();
     var fired: u32 = 0;
@@ -241,11 +241,11 @@ test "ymui buttons: danger ink and tints follow the reference" {
 
     const position = try Testing.center_of(probe.ctx, "first");
     try probe.t.move_to(probe.ctx, "first");
-    try expect_danger(try probe.frame_at(0, screen), 77, .danger, 255);
+    try expect_danger(try probe.frame_at(0, screen), 70, .strong, 255);
     try probe.t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = position } });
-    try expect_danger(try probe.frame_at(0, screen), 102, .danger, 255);
+    try expect_danger(try probe.frame_at(0, screen), 90, .strong, 255);
     try probe.t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = position } });
-    try expect_danger(try probe.frame_at(0, screen), 77, .danger, 255);
+    try expect_danger(try probe.frame_at(0, screen), 70, .strong, 255);
     try std.testing.expectEqual(1, fired);
 
     screen.options.disabled = true;
@@ -292,6 +292,19 @@ fn expect_danger(
     };
     try std.testing.expect(saw_fill);
     try std.testing.expect(saw_ink);
+}
+
+test "ymui buttons: a terminal has no tint, so a danger button keeps the danger ink" {
+    const theme = @import("ymui").themes.theme(.terminal);
+    var probe: Probe(Pair) = try .init(cells, .{ .theme = theme });
+    defer probe.deinit();
+    for ([_]@import("ymui").style.States{ .{}, .{ .hover = true }, .{ .on = true } }) |states| {
+        const resolved = element.resolve(probe.ctx, .danger, .none, states);
+        try std.testing.expectEqual(command.ColorToken.danger, resolved.text());
+        try std.testing.expectEqual(command.ColorToken.clear, resolved.look.fill);
+    }
+    const off = element.resolve(probe.ctx, .danger, .none, .{ .disabled = true });
+    try std.testing.expectEqual(command.ColorToken.muted, off.text());
 }
 
 test "ymui buttons: a link underlines its text while hovered" {

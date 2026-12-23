@@ -234,7 +234,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         .looks = looks(.{
             .normal = .{ .text = .muted },
             .hover = .{ .fill = .hover, .text = .strong },
-            .active = .{ .fill = .selection },
+            .active = .{ .fill = .selection, .text = .strong },
             .on = .{ .fill = .selection, .text = .strong },
             .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
@@ -275,7 +275,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         .looks = looks(.{
             .normal = .{ .text = .muted },
             .hover = .{ .fill = .hover },
-            .active = .{ .fill = .selection },
+            .active = .{ .fill = .selection, .text = .text },
             .on = .{ .fill = .selection, .text = .strong },
             .disabled = .{ .text = .faint },
         }),
@@ -294,11 +294,12 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     },
     .danger = .{
         .looks = looks(.{
-            // The reference uses 20%, 30% and 40% danger tints with danger ink.
+            // Danger ink on a danger tint is below 4.5:1 above 23%. The hover (27%) and the
+            // pressed tint (35%) take the strong ink; above 35% that ink is too low also.
             .normal = .{ .fill = .danger, .text = .danger, .fill_opacity = 51 },
-            .hover = .{ .fill = .danger, .fill_opacity = 77 },
-            .active = .{ .fill = .danger, .fill_opacity = 102 },
-            .on = .{ .fill = .danger, .fill_opacity = 102 },
+            .hover = .{ .fill = .danger, .text = .strong, .fill_opacity = 70 },
+            .active = .{ .fill = .danger, .text = .strong, .fill_opacity = 90 },
+            .on = .{ .fill = .danger, .text = .strong, .fill_opacity = 90 },
             .focus = .{ .border = .focus },
             // The disabled fill uses 15% of the normal tint; muted ink keeps readable contrast.
             .disabled = .{
@@ -345,7 +346,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         .looks = looks(.{
             .normal = .{ .text = .muted },
             .hover = .{ .fill = .hover, .text = .text },
-            .active = .{ .fill = .selection },
+            .active = .{ .fill = .selection, .text = .text },
             .on = .{ .text = .strong, .border = .accent },
             .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
