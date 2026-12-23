@@ -24,6 +24,17 @@ const NO_OUTPUT = "(no output)";
 /// The start of the output when the server changed the script before it ran.
 const REPAIRED_HEAD = "(repaired the ";
 
+/// The lines of the code and of the output, and the calls, that an open card shows at first.
+pub const CODE_LINES_SHOWN: u32 = 16;
+pub const OUTPUT_LINES_SHOWN: u32 = 16;
+pub const CALLS_SHOWN: u32 = 8;
+/// The lines of the failed statement under a closed card.
+pub const PREVIEW_LINES_MAX: u32 = 3;
+/// The lines above the failed statement in a cut code section.
+const LINES_BEFORE_FAILED: u32 = 2;
+
+pub const TIME_BYTES_MAX = 32;
+
 /// How far a script is, and how it ended.
 pub const Phase = enum {
     running,
@@ -358,4 +369,67 @@ pub fn is_repaired(script: RowView) bool {
 
 test {
     _ = @import("script_card_test.zig");
+}
+
+/// The time of a closed line, whole seconds while the script runs; "": under one second.
+pub fn time_text(buffer: *[TIME_BYTES_MAX]u8, ms: i64, phase: Phase) []const u8 {
+    if (ms < 1000) return "";
+    const tenths: u64 = @intCast(@divTrunc(ms, 100));
+    const seconds = tenths / 10;
+    // The longest text has 19 digits and two units.
+    return if (seconds < 10 and phase != .running)
+        std.mem.print(buffer, "{d}.{d}s", .{ seconds, tenths % 10 }) catch unreachable
+    else if (seconds < 60)
+        std.mem.print(buffer, "{d}s", .{seconds}) catch unreachable
+    else if (seconds < 3600)
+        std.mem.print(buffer, "{d}m {d}s", .{ seconds / 60, seconds % 60 }) catch unreachable
+    else
+        std.mem.print(
+            buffer,
+            "{d}h {d}m",
+            .{ seconds / 3600, (seconds / 60) % 60 },
+        ) catch unreachable;
+}
+
+/// The first line of a code section that shows `shown` of `total` lines: the lines of the failed
+/// statement, which starts at `failed_line`, are in it.
+pub fn first_code_line(total: u32, shown: u32, failed_line: ?u32) u32 {
+    assert(shown <= total);
+    const line = failed_line orelse return 0;
+    if (line < shown) return 0;
+    return @min(line -| LINES_BEFORE_FAILED, total - shown);
+}
+
+pub fn code_title(
+    shown: u32,
+    total: u32,
+    repaired: bool,
+    buffer: *[LINE_BYTES_MAX]u8,
+) []const u8 {
+    assert(shown <= total);
+    const end: []const u8 = if (repaired) " · repaired before the run" else "";
+    if (shown == total) return std.mem.print(buffer, "Code{s}", .{end}) catch unreachable;
+    return std.mem.print(
+        buffer,
+        "Code · {d} of {d} lines{s}",
+        .{ shown, total, end },
+    ) catch unreachable;
+}
+
+pub fn output_title(shown: u32, total: u32, buffer: *[LINE_BYTES_MAX]u8) []const u8 {
+    assert(shown <= total);
+    if (shown == total) return "Output";
+    return std.mem.print(
+        buffer,
+        "Output · last {d} of {d} lines",
+        .{ shown, total },
+    ) catch unreachable;
+}
+
+pub fn calls_title(total: u32, failed: u32, buffer: *[LINE_BYTES_MAX]u8) []const u8 {
+    return if (failed > 0)
+        std.mem.print(buffer, "Executed calls ({d}, {d} failed)", .{ total, failed }) catch
+            unreachable
+    else
+        std.mem.print(buffer, "Executed calls ({d})", .{total}) catch unreachable;
 }

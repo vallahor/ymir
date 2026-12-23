@@ -148,3 +148,30 @@ test "script card: a long line is cut on a whole character" {
     try testing.expect(shown.len <= LINE_BYTES_MAX);
     try testing.expect(std.unicode.utf8ValidateSlice(shown));
 }
+
+test "script card: the time shows from one second, and in whole seconds while the script runs" {
+    var buffer: [script_card.TIME_BYTES_MAX]u8 = undefined;
+    const cases = [_]struct { ms: i64, phase: script_card.Phase, text: []const u8 }{
+        .{ .ms = -5, .phase = .passed, .text = "" },
+        .{ .ms = 999, .phase = .passed, .text = "" },
+        .{ .ms = 1200, .phase = .failed, .text = "1.2s" },
+        .{ .ms = 3900, .phase = .running, .text = "3s" },
+        .{ .ms = 9999, .phase = .passed, .text = "9.9s" },
+        .{ .ms = 41_800, .phase = .passed, .text = "41s" },
+        .{ .ms = 65_000, .phase = .passed, .text = "1m 5s" },
+        .{ .ms = 7_260_000, .phase = .passed, .text = "2h 1m" },
+        .{ .ms = std.math.maxInt(i64), .phase = .passed, .text = "2562047788015h 12m" },
+    };
+    for (cases) |case| {
+        const text = script_card.time_text(&buffer, case.ms, case.phase);
+        try testing.expectEqualStrings(case.text, text);
+    }
+}
+
+test "script card: a cut code section has the failed statement in it" {
+    try testing.expectEqual(0, script_card.first_code_line(60, 16, null));
+    try testing.expectEqual(0, script_card.first_code_line(60, 16, 15));
+    try testing.expectEqual(37, script_card.first_code_line(60, 16, 39));
+    try testing.expectEqual(44, script_card.first_code_line(60, 16, 59));
+    try testing.expectEqual(0, script_card.first_code_line(3, 3, 2));
+}
