@@ -2129,6 +2129,7 @@ fn perform_intent(
         .held_continue => if (app.current()) |id| {
             silent_command(client, arena, id, "/ymir-continue") catch |err| {
                 // The mail still waits: its notice comes back.
+                app.status.held_count = @intCast(app.held_mail.sent);
                 _ = app.set_held_mail(id, app.held_mail.sent);
                 return err;
             };

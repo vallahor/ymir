@@ -373,6 +373,23 @@ test "held mail: after a restart each owner shows only its own, and its row a na
     try testing.expectEqual(null, ctx.find_tag("session_mail_1"));
     try testing.expect(std.mem.find(u8, t.recorded(), "Continue · 1 waiting") != null);
     try expect_status_named(ctx, &t, &app, "2 messages wait", false);
+
+    // A prompt released the mail of the open session; mail came for one that is not open (no seq).
+    for ([_][]const u8{
+        \\{"session":"s_one","seq":9,"type":"inbox.updated","data":{"count":0}}
+        ,
+        \\{"session":"s_none","type":"inbox.updated","data":{"count":1}}
+        ,
+    }) |line| {
+        const next = try std.json.parseFromSliceLeaky(wire.Event, arena, line, .{});
+        try testing.expectEqual(.applied, try link.apply(&app, arena, .{ .event = next }));
+    }
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(null, ctx.find_tag("status_held_open"));
+    try testing.expectEqual(null, ctx.find_tag("status_held_continue"));
+    try testing.expectEqual(null, ctx.find_tag("session_mail_0"));
+    try testing.expectEqual(null, ctx.find_tag("session_mail_1"));
+    try testing.expect(ctx.find_tag("session_mail_2") != null);
 }
 
 fn expect_status_named(
@@ -462,4 +479,38 @@ test "held mail: Open mail shows the message and sends nothing; a refused Contin
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("session_mail_0") != null);
     try testing.expect(ctx.find_tag("status_held_open") != null);
+}
+
+test "held mail: a refused Continue brings the notice back in a session with no row" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_old");
+    app.status.set_held(2, &.{});
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "status_held_continue");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(null, ctx.find_tag("status_held_continue"));
+
+    const io = std.testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "held-refused", .timeout_ms = 10_000 });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    var writer = peer.writer(io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000," ++
+        "\"message\":\"busy\"}}}}\n", .{client.next_id});
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try link.perform(&app, &client, arena_state.allocator(), .{ .id = "p_1" });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Continue · 2 waiting") != null);
 }

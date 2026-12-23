@@ -4304,15 +4304,22 @@ fn draw_session_body(
     try row.lower(ctx, kit.Gap.w(sizes.row_right - pin_overhang));
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
-        const why = if (status == .idle)
-            held_text
+        const state = if (status == .idle)
+            ""
         else if (reason.len > 0)
             reason
         else if (status == .unread)
             "Done"
         else
             status_label(status);
-        var tip_buf: [2 * TEXT_BYTES_MAX + 2]u8 = undefined;
+        var why_buf: [TEXT_BYTES_MAX + TAG_BYTES_MAX + 1]u8 = undefined;
+        const why = if (state.len == 0)
+            held_text
+        else if (held_text.len == 0)
+            state
+        else
+            std.mem.print(&why_buf, "{s}\n{s}", .{ state, held_text }) catch held_text;
+        var tip_buf: [2 * TEXT_BYTES_MAX + TAG_BYTES_MAX + 2]u8 = undefined;
         const tip = if (cut and why.len > 0)
             std.mem.print(&tip_buf, "{s}\n{s}", .{ title_or_id, why }) catch title_or_id
         else if (cut)

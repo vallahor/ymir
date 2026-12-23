@@ -3472,3 +3472,22 @@ test "sidebar: pins that did not load have a line that asks for them again" {
     try s.frame();
     try T.expect(s.ctx.find_tag("retry_pins") == null);
 }
+
+test "held mail: the row tooltip names the waiting mail beside the status of the session" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root", .status = .idle },
+        .{ .id = "busy", .title = "Busy", .status = .running, .held_mail = 2 },
+    });
+    try s.app.set_current("root");
+    try s.frame();
+    try s.t.move_to(s.ctx, "session_1");
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+    const tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
+    const text = s.ctx.event_text(tip.text);
+    try T.expect(std.mem.endsWith(u8, text, "\n2 messages wait"));
+    try T.expect(text.len > "\n2 messages wait".len);
+}
