@@ -304,6 +304,8 @@ pub const TextBuffer = struct {
     undo_kept: bool = false,
     /// Monotonic counter incremented on every buffer mutation to avoid redundant chip syncs.
     version: u64 = 0,
+    /// An insert had more bytes than the space that was left: its end was cut.
+    cut: bool = false,
 
     pub fn init(bytes: []u8) TextBuffer {
         assert(bytes.len <= std.math.maxInt(u32));
@@ -342,6 +344,7 @@ pub const TextBuffer = struct {
         assert(end <= buffer.len);
         const room = buffer.bytes.len - (buffer.len - (end - start));
         const fit = fit_codepoints(src_bytes, room);
+        if (fit < src_bytes.len) buffer.cut = true;
         const tail_len = buffer.len - end;
         const new_end = start + fit;
         @memmove(buffer.bytes[new_end..][0..tail_len], buffer.bytes[end..][0..tail_len]);

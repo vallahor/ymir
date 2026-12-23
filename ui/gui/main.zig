@@ -521,6 +521,8 @@ fn read_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
 /// A fixture file: what a host would send, for a capture with no host.
 const Fixture = struct {
     draft: []const u8 = "",
+    /// The saved drafts of other sessions, oldest first; `at` is in ms since the epoch.
+    drafts: []const struct { key: []const u8, text: []const u8, at: i64 } = &.{},
     /// One clipboard image, encoded as base64, at the end of the draft.
     draft_image: ?[]const u8 = null,
     settings: []const wire.SettingValue = &.{},
@@ -561,6 +563,10 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
         try app.timeline.load(arena, snapshot);
         // The snapshot's roster, as `session/subscribe` gives it: the sidebar's subagent rows.
         _ = app.load_subagents(snapshot.subagents);
+    }
+    for (fixture.drafts) |draft| {
+        app.composer.wall_ms = draft.at;
+        try app.composer.put_draft(app.gpa, draft.key, draft.text, 0);
     }
     app.composer.set_text(fixture.draft);
     if (fixture.draft_image) |encoded| try load_draft_image(app, arena, encoded);

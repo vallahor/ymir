@@ -119,6 +119,7 @@ test {
     _ = @import("layouts/shell/toasts.zig");
     _ = @import("state/spend_watch.zig");
     _ = @import("layouts/overlays/end_session_test.zig");
+    _ = @import("layouts/overlays/drafts_dialog_test.zig");
     _ = @import("state/state_test.zig");
     _ = @import("state/drafts_test.zig");
     _ = @import("pages/chat/composer/recall_test.zig");

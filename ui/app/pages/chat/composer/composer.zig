@@ -32,12 +32,21 @@ pub const HISTORY_BYTES_MAX: u32 = 256 * 1024;
 /// The most lines the box shows; a longer text scrolls in the box.
 pub const LINES_MAX: u16 = 8;
 pub const NOTICE_BYTES_MAX: u32 = 256;
+const REVIEW_DRAFTS = "Review drafts";
+pub const TEXT_CUT = std.fmt.comptimePrint("This draft is at its limit of {d} KiB: " ++
+    "text past the limit is cut.", .{TEXT_BYTES_MAX / 1024});
 pub const SUGGESTION_BYTES_MAX: usize = 512;
-/// The drafts of the sessions the box left, and their bytes; the least recently left go first.
-pub const DRAFTS_MAX: u32 = 50;
-pub const DRAFTS_BYTES_MAX: u32 = 512 * 1024;
+/// The drafts of the sessions the box left, and their size in state.json. A draft over a limit
+/// is refused (`draft_full`); no draft goes unless the user discards it.
+pub const DRAFTS_MAX: u32 = drafts_file.DRAFTS_MAX;
+pub const DRAFTS_BYTES_MAX: u32 = drafts_file.DRAFTS_TOTAL_MAX;
+comptime {
+    assert(TEXT_BYTES_MAX == drafts_file.DRAFT_MAX_BYTES);
+}
 
 pub const NoticeLevel = enum(u8) { info, failure };
+/// What the button of the notice does.
+pub const NoticeAction = enum(u8) { none, review_drafts };
 
 /// Controls whether background RPC failures surface in the composer notice and
 /// whether user-action notices show raw RPC methods or user-facing labels.
@@ -62,9 +71,12 @@ pub const Draft = struct {
     key: Span,
     text: Span,
     caret: u32,
+    /// When the box left it, in ms since the epoch; 0: not known.
+    at_ms: i64 = 0,
     undo: titan.Editor.Undo.Saved = .{},
 };
 const footer = @import("prompt_footer.zig");
+const drafts_file = @import("../../../state/drafts.zig");
 
 pub const DrawOptions = struct {
     can_find_files: bool,
@@ -128,9 +140,12 @@ const PasteChip = struct {
     now_ms: u64 = 0,
     bytes: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined,
     failed: ?Allocator.Error = null,
+    /// This frame got a paste.
+    pasted: bool = false,
 
     fn hook(context: *anyopaque, pasted: []const u8) ?[]const u8 {
         const paste_chip: *PasteChip = @ptrCast(@alignCast(context));
+        paste_chip.pasted = true;
         if (!mention_file.big_paste(pasted)) return null;
         if (paste_chip.composer.paste_dir_len > 0 and paste_chip.composer.image_io != null) {
             const mention_path = paste_chip.composer.paste_to_file(
@@ -292,11 +307,22 @@ pub const Composer = struct {
     /// The drafts of the sessions the box left, the least recently left first.
     drafts: std.ArrayList(Draft) = .empty,
     draft_bytes: std.ArrayList(u8) = .empty,
+    /// Goes up when `drafts` changes: a list of them on screen is then old.
+    drafts_revision: u32 = 0,
+    /// The time of the frame, for the age of a draft.
+    wall_ms: i64 = 0,
+    /// The user was told that the text in the box is at its limit.
+    text_full_told: bool = false,
+    /// The button of the notice asked for the list of the drafts; the app reads it once.
+    review_drafts: bool = false,
     /// The undo steps of the text in the box; a text set from outside clears them.
     undo: titan.Editor.Undo = .{},
     notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
     notice_len: u32 = 0,
     notice_level: NoticeLevel = .info,
+    notice_action: NoticeAction = .none,
+    /// The button of the notice, as last drawn.
+    notice_stop: titan.Id = .none,
     /// The notice says that the host does not answer; its answer clears the notice.
     notice_host_silent: bool = false,
     notice_policy: NoticePolicy = .default,
@@ -583,7 +609,8 @@ pub const Composer = struct {
         return composer.bytes[0..composer.len];
     }
 
-    /// Puts `value` in the box with the caret at its end; a longer text keeps its start.
+    /// Puts `value` in the box with the caret at its end; a longer text keeps its start, and
+    /// the notice says so.
     pub fn set_text(composer: *Composer, value: []const u8) void {
         composer.field_menu.edit.close();
         const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX);
@@ -593,6 +620,7 @@ pub const Composer = struct {
         composer.anchor_to = null;
         composer.undo_kept = false;
         composer.chip_target_count = 0;
+        if (kept.len < value.len) composer.set_notice(.info, TEXT_CUT, .{});
     }
 
     /// Restores any validated context block in `value` back to composer chips before setting the
@@ -1368,11 +1396,13 @@ pub const Composer = struct {
         };
         composer.notice_len = @intCast(markdown.clip_utf8(w.buffered(), NOTICE_BYTES_MAX).len);
         composer.notice_level = level;
+        composer.notice_action = .none;
         composer.notice_host_silent = false;
     }
 
     pub fn clear_notice(composer: *Composer) void {
         composer.notice_len = 0;
+        composer.notice_action = .none;
         composer.notice_host_silent = false;
     }
 
@@ -1635,19 +1665,82 @@ pub const Composer = struct {
         composer.drop_draft(gpa, index);
     }
 
+    /// The limit that refuses the user's text as the draft of `key` when the box goes on to
+    /// `to`: the draft of `to` then comes back in the box and makes room. Null: it fits.
+    pub fn draft_full(
+        composer: *const Composer,
+        key: []const u8,
+        to: ?[]const u8,
+    ) ?drafts_file.Full {
+        // An edit of a queued message goes back to the queue: the stash is the user's text.
+        const own = if (composer.editing != .none)
+            composer.stash.items
+        else if (composer.history_cursor != null)
+            composer.draft.items
+        else
+            composer.text();
+        if (std.mem.trim(u8, own, " \t\r\n").len == 0) return null;
+        var count: u32 = 0;
+        var bytes: u64 = 0;
+        for (composer.drafts.items) |found| {
+            const found_key = composer.draft_key(found);
+            if (std.mem.eql(u8, found_key, key)) continue;
+            if (to) |next| if (std.mem.eql(u8, found_key, next)) continue;
+            count += 1;
+            bytes += drafts_file.cost(found_key) + drafts_file.cost(composer.draft_text(found));
+        }
+        return drafts_file.full(count, bytes, drafts_file.cost(key) + drafts_file.cost(own));
+    }
+
+    /// Tells the user that the text stays in the box, and offers the list of the drafts.
+    pub fn refuse_draft(composer: *Composer, limit: drafts_file.Full) void {
+        switch (limit) {
+            .count => composer.set_notice(.info, "Draft limit ({d}) reached. " ++
+                "Your text stays here.", .{DRAFTS_MAX}),
+            .bytes => composer.set_notice(.info, "Draft size limit ({d} KiB) reached. " ++
+                "Your text stays here.", .{
+                DRAFTS_BYTES_MAX / 1024,
+            }),
+        }
+        composer.notice_action = .review_drafts;
+    }
+
+    /// What the saved drafts take of DRAFTS_BYTES_MAX.
+    pub fn drafts_cost(composer: *const Composer) u64 {
+        var bytes: u64 = 0;
+        for (composer.drafts.items) |found| {
+            bytes += drafts_file.cost(composer.draft_key(found));
+            bytes += drafts_file.cost(composer.draft_text(found));
+        }
+        return bytes;
+    }
+
+    pub fn draft_key(composer: *const Composer, draft: Draft) []const u8 {
+        return composer.draft_bytes.items[draft.key.start..][0..draft.key.len];
+    }
+
+    pub fn draft_text(composer: *const Composer, draft: Draft) []const u8 {
+        return composer.draft_bytes.items[draft.text.start..][0..draft.text.len];
+    }
+
+    /// The user discards the draft at `index`.
+    pub fn discard_draft(composer: *Composer, gpa: Allocator, index: u32) void {
+        composer.drop_draft(gpa, index);
+    }
+
     pub fn draft_count(composer: *const Composer) u32 {
         return @intCast(composer.drafts.items.len);
     }
 
     fn find_draft(composer: *const Composer, key: []const u8) ?u32 {
-        assert(composer.drafts.items.len <= DRAFTS_MAX);
         for (composer.drafts.items, 0..) |found, index| {
             const found_key = composer.draft_bytes.items[found.key.start..][0..found.key.len];
             if (std.mem.eql(u8, found_key, key)) return @intCast(index);
         }
         return null;
     }
-    /// Adds the draft of `key` as the newest; at a limit the least recently left go.
+    /// Adds the draft of `key` as the newest. It drops no draft, also over a limit: the app asks
+    /// `draft_full` before the user leaves a session, and a restart keeps what the file has.
     pub fn put_draft(
         composer: *Composer,
         gpa: Allocator,
@@ -1667,16 +1760,8 @@ pub const Composer = struct {
         saved_undo: titan.Editor.Undo.Saved,
     ) Allocator.Error!void {
         const need = key.len + value.len;
-        assert(need <= DRAFTS_BYTES_MAX);
         try composer.drafts.ensureUnusedCapacity(gpa, 1);
         try composer.draft_bytes.ensureUnusedCapacity(gpa, need);
-        // Each pass drops one draft: at most all of them.
-        for (0..DRAFTS_MAX + 1) |_| {
-            const full_count = composer.drafts.items.len >= DRAFTS_MAX;
-            const full_bytes = composer.draft_bytes.items.len + need > DRAFTS_BYTES_MAX;
-            if (!full_count and !full_bytes) break;
-            composer.drop_draft(gpa, 0);
-        }
         const start: u32 = @intCast(composer.draft_bytes.items.len);
         composer.draft_bytes.appendSliceAssumeCapacity(key);
         composer.draft_bytes.appendSliceAssumeCapacity(value);
@@ -1684,12 +1769,15 @@ pub const Composer = struct {
             .key = .{ .start = start, .len = @intCast(key.len) },
             .text = .{ .start = start + @as(u32, @intCast(key.len)), .len = @intCast(value.len) },
             .caret = caret,
+            .at_ms = composer.wall_ms,
             .undo = saved_undo,
         });
+        composer.drafts_revision +%= 1;
     }
     fn drop_draft(composer: *Composer, gpa: Allocator, index: u32) void {
         assert(index < composer.drafts.items.len);
         var dropped = composer.drafts.orderedRemove(index);
+        composer.drafts_revision +%= 1;
         dropped.undo.deinit(gpa);
         const start = dropped.key.start;
         const len = dropped.key.len + dropped.text.len;
@@ -2041,8 +2129,33 @@ pub const Composer = struct {
         return @intFromFloat(@ceil((box + notice_height) / frame_metrics.line));
     }
 
+    /// The box takes no text past TEXT_BYTES_MAX: a longer paste keeps its start. The notice
+    /// comes once when the box becomes full, and again for each paste while it is full.
+    fn tell_text_full(composer: *Composer, pasted: bool) void {
+        // A cut goes to the start of a code point, at most 3 bytes before the limit.
+        const is_full = composer.len > TEXT_BYTES_MAX - 4;
+        if (is_full and (pasted or !composer.text_full_told)) {
+            composer.set_notice(.info, TEXT_CUT, .{});
+        }
+        composer.text_full_told = is_full;
+    }
+
     fn notice_lines(composer: *const Composer) f32 {
         return @floatFromInt(@intFromBool(composer.notice_len > 0));
+    }
+
+    fn draw_notice_action(composer: *Composer, ctx: *Context) titan.context.Error!void {
+        switch (composer.notice_action) {
+            .none => {},
+            .review_drafts => if (try titan.Button.draw(ctx, @src(), REVIEW_DRAFTS, .{
+                .tag = "notice_review_drafts",
+                .size = .compact,
+            })) {
+                composer.review_drafts = true;
+                ctx.refresh(@src());
+            },
+        }
+        composer.notice_stop = ctx.find_tag("notice_review_drafts") orelse .none;
     }
 
     /// The notice and its close at the right, one line high. The terminal draws it on top of
@@ -2071,6 +2184,7 @@ pub const Composer = struct {
         });
         if (!pixels) {
             try row.lower(ctx, notice_text);
+            try composer.draw_notice_action(ctx);
             return false;
         }
         const text_slot = try ctx.make_id(@src(), .none);
@@ -2082,10 +2196,15 @@ pub const Composer = struct {
         }
         try row.lower(ctx, div().with_id(text_slot).tag("notice_body").w(.grow)
             .overflow_x_hidden().child(notice_text));
-        const available = width - ctx.metrics.line - ctx.metrics.gap(.toolbar_pad);
+        const button = switch (composer.notice_action) {
+            .none => 0,
+            .review_drafts => ctx.text_size(.ui, REVIEW_DRAFTS).width + 2 * ctx.metrics.line,
+        };
+        const available = width - button - ctx.metrics.line - ctx.metrics.gap(.toolbar_pad);
         if (ctx.text_size(.ui, composer.notice()).width > available) {
             try titan.Tooltip.new(text_slot).text(composer.notice()).side(.above).show(ctx);
         }
+        try composer.draw_notice_action(ctx);
         const id = try ctx.make_id(@src(), .none);
         const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
         try titan.element.box_open(ctx, id, .{
@@ -2115,9 +2234,15 @@ pub const Composer = struct {
     }
 
     pub fn chip_focused(composer: *const Composer, ctx: *const Context) bool {
+        if (composer.notice_focused(ctx.focus)) return ctx.tabs.visible;
         const index = composer.stop_index(ctx.focus) orelse return false;
         // A click also focuses a footer control, but the keys stay with the prompt.
         return index < composer.footer_first or ctx.tabs.visible;
+    }
+
+    /// The button of the notice has the focus: the first Tab stop after the prompt.
+    fn notice_focused(composer: *const Composer, focus: titan.Id) bool {
+        return composer.notice_action != .none and focus != .none and focus == composer.notice_stop;
     }
 
     fn stop_index(composer: *const Composer, focus: titan.Id) ?usize {
@@ -2128,8 +2253,12 @@ pub const Composer = struct {
         return null;
     }
 
-    /// The next inline chip or footer control on Tab from `current`; null after the last one.
+    /// The next control on Tab from `current`: the button of the notice, the inline chips, then
+    /// the footer controls; null after the last one.
     pub fn next_chip_focus(composer: *const Composer, current: titan.Id) ?titan.Id {
+        if (composer.notice_action != .none and composer.notice_stop != .none and
+            !composer.attach_open and !composer.notice_focused(current) and
+            composer.stop_index(current) == null) return composer.notice_stop;
         const next = if (composer.stop_index(current)) |index|
             index + 1
         else if (composer.attach_open)
@@ -2150,7 +2279,7 @@ pub const Composer = struct {
             const back = key.code == .tab and key.mods.eql(.{ .shift = true });
             if (!back and !(key.code == .escape and key.mods.is_none())) continue;
             ctx.handle(event, @src());
-            const index = composer.stop_index(ctx.focus).?;
+            const index = composer.stop_index(ctx.focus) orelse 0;
             if (back and index > 0) {
                 ctx.focus_from_keyboard(composer.chip_targets[index - 1].id, @src());
             } else {
@@ -2334,6 +2463,7 @@ pub const Composer = struct {
             },
         );
         const input = menu_result.field;
+        composer.tell_text_full(paste_chip.pasted);
         if (composer.len > 0 and ghost.len > 0) {
             var ghost_tree = elements.open(ctx);
             defer ghost_tree.close();
@@ -2594,31 +2724,55 @@ test "composer: each session keeps its draft, with its caret" {
     composer.arrive(gpa, "s_a");
     try testing.expectEqualStrings("new", composer.text());
 }
-test "composer: the drafts keep their count and byte limits; the oldest go" {
+
+test "composer: a draft over the count or the byte limit is refused; no draft goes" {
     const gpa = testing.allocator;
     var composer: Composer = .{};
     defer composer.deinit(gpa);
-    for (0..DRAFTS_MAX + 2) |index| {
-        var buffer: [16]u8 = undefined;
+    var buffer: [16]u8 = undefined;
+    for (0..200) |index| {
         const key = try std.mem.print(&buffer, "s_{d}", .{index});
         composer.set_text("text");
+        try testing.expectEqual(null, composer.draft_full(key, null));
         try composer.leave(gpa, key);
     }
-    try testing.expectEqual(DRAFTS_MAX, composer.draft_count());
+    try testing.expectEqual(200, composer.draft_count());
+    // An empty box has no draft to refuse.
+    try testing.expectEqual(null, composer.draft_full("s_more", null));
+    composer.set_text("one more");
+    try testing.expectEqual(.count, composer.draft_full("s_more", null));
+    // The draft of the next session comes back in the box: it makes room.
+    try testing.expectEqual(null, composer.draft_full("s_more", "s_7"));
+    composer.discard_draft(gpa, 3);
+    try testing.expectEqual(null, composer.draft_full("s_more", null));
+    try composer.leave(gpa, "s_more");
     composer.arrive(gpa, "s_0");
-    try testing.expectEqualStrings("", composer.text());
-    composer.arrive(gpa, "s_2");
     try testing.expectEqualStrings("text", composer.text());
 
+    var large: Composer = .{};
+    defer large.deinit(gpa);
     const long: [TEXT_BYTES_MAX]u8 = @splat('x');
-    for (0..DRAFTS_BYTES_MAX / TEXT_BYTES_MAX + 1) |index| {
-        var buffer: [16]u8 = undefined;
-        composer.set_text(&long);
-        try composer.leave(gpa, try std.mem.print(&buffer, "l_{d}", .{index}));
-    }
-    try testing.expect(composer.draft_bytes.items.len <= DRAFTS_BYTES_MAX);
-    composer.arrive(gpa, "l_8");
+    const refused = for (0..DRAFTS_BYTES_MAX / TEXT_BYTES_MAX + 1) |index| {
+        const key = try std.mem.print(&buffer, "l_{d}", .{index});
+        large.set_text(&long);
+        if (large.draft_full(key, null)) |limit| break limit;
+        try large.leave(gpa, key);
+    } else null;
+    try testing.expectEqual(.bytes, refused);
+    // The keys take a part of the limit: 7 texts of 64 KiB fit, not 8.
+    try testing.expectEqual(7, large.draft_count());
+    try testing.expect(large.drafts_cost() <= DRAFTS_BYTES_MAX);
+}
+
+test "composer: a text over the size limit keeps its start and says so" {
+    var composer: Composer = .{};
+    defer composer.deinit(testing.allocator);
+    const long: [TEXT_BYTES_MAX + 1]u8 = @splat('x');
+    composer.set_text(long[1..]);
+    try testing.expectEqualStrings("", composer.notice());
+    composer.set_text(&long);
     try testing.expectEqual(TEXT_BYTES_MAX, composer.len);
+    try testing.expectEqualStrings(TEXT_CUT, composer.notice());
 }
 
 // reference: src/gui/main.odin:908-910 (a busy Queue send adds a queue row and empties the
