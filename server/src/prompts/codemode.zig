@@ -553,8 +553,7 @@ const CORE_QUERY =
     "#ref:Collection (AST+fallback, skips comments/strings; name=\"fn\"|{\"fn\",\"Type\"}; " ++
     "match=\"a|b\"; " ++
     "body=true adds N#tag .text + raw d.body; context=0..10).\n" ++
-    "  All kinds have {path,dir,line,test_block} plus (test_block: the row is in a Zig test or " ++
-    "a Rust #[test]; in other languages only a glob selects tests):\n" ++
+    "  All kinds have {path,dir,line,test_block(Zig, Rust tests; else glob)} plus:\n" ++
     "  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|" ++
     "constant|variable|module|test|section(Rust mod, impl); kind=\"fn\" = function+method)," ++
     "enclosing(parent type; top=\"\")\n" ++
@@ -684,9 +683,9 @@ pub const DIRECT_QUERY =
 const RECIPE_QUERY =
     "- Most used functions of module kit, by files that import it (Zig, Go; for named imports, " ++
     "as in Python, JS or TS, count the import lists as below: an importer can have its own " ++
-    "function of that name): local api = symbols{path=\"src/kit\", glob=\"!*_test.*\"}" ++
-    ":where{kind=\"fn\"}; local users = symbols{kind=\"imports\", path=\"src\", " ++
-    "glob=\"!*_test.*\"}:where{target={contains=\"kit\"}}; return { top = " ++
+    "function of that name): local api = symbols{path=\"src/kit\"}:where{kind=\"fn\"}; " ++
+    "local users = symbols{kind=\"imports\", path=\"src\"}" ++
+    ":where{target={contains=\"kit\"}}; return { top = " ++
     "symbols{kind=\"calls\", path=\"src\", glob=\"!*_test.*\"}:where{is_external=false, " ++
     "leaf={one_of=api:pluck(\"name\")}, path={one_of=users:pluck(\"path\")}}:agg({\"receiver\"," ++
     "\"leaf\"}, {calls=\"count\", files=\"count_distinct(path)\"}, \"-calls\"):limit(15) }\n" ++

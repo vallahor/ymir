@@ -8251,6 +8251,231 @@ test "codemode: grep rejects removed legacy fields and supports collection-first
     try testing.expect(!r_take.is_error);
     try testing.expectEqualStrings("1", r_take.text);
 }
+
+/// One small tree for the glob contract. Each source file defines, calls and imports `mark`.
+const GLOB_TREE = [_][]const u8{
+    "top.zig",            "top_test.zig",     "tests/root.zig", "src/main.zig",
+    "src/main_test.zig",  "src/two.ts",       "src/a/one.ts",   "src/a/tests/t.ts",
+    "src/tests/deep.zig", "lib/x.ts",         "target/t.zig",   "src/build/b.ts",
+    "node_modules/n.ts",  ".hidden/h.zig",    "src/.dot/d.ts",  "src/.d.ts",
+    "ignored/i.zig",      "src/ignored/i.ts", "lib/ignored.ts", "src/a/skip.ts",
+    ".shown/s.ts",        "zig-out/z.zig",    "vendor/v.zig",
+};
+
+/// The files of GLOB_TREE that a walk from the root gives with no glob.
+const GLOB_ALL = ".shown/s.ts lib/x.ts src/a/one.ts src/a/tests/t.ts src/build/b.ts src/main.zig " ++
+    "src/main_test.zig src/tests/deep.zig src/two.ts target/t.zig tests/root.zig top.zig " ++
+    "top_test.zig zig-out/z.zig";
+
+/// `path` (as Lua), `glob`, and the files that each tool must give.
+const GLOB_CASES = [_]struct { []const u8, []const u8, []const u8 }{
+    .{
+        "\".\"", "*.zig",
+        "src/main.zig src/main_test.zig src/tests/deep.zig target/t.zig tests/root.zig " ++
+            "top.zig top_test.zig zig-out/z.zig",
+    },
+    .{
+        "\".\"", "!*_test.zig",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/a/tests/t.ts src/build/b.ts src/main.zig " ++
+            "src/tests/deep.zig src/two.ts target/t.zig tests/root.zig top.zig zig-out/z.zig",
+    },
+    .{
+        "\".\"", "!**/tests/**",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/build/b.ts src/main.zig src/main_test.zig " ++
+            "src/two.ts target/t.zig top.zig top_test.zig zig-out/z.zig",
+    },
+    .{ "\".\"", "tests/**", "tests/root.zig" },
+    .{ "\".\"", "tests/", "tests/root.zig" },
+    .{
+        "\".\"",                                                   "src/**/*.ts",
+        "src/a/one.ts src/a/tests/t.ts src/build/b.ts src/two.ts",
+    },
+    .{ "\".\"", "src/*.ts", "src/two.ts" },
+    .{ "\".\"", "./src/*.ts", "src/two.ts" },
+    .{ "\".\"", "/src/*.ts", "src/two.ts" },
+    .{ "\".\"", "/top.zig", "top.zig" },
+    .{
+        "\".\"", "*.zig,*.ts,!*_test.zig,!**/tests/**",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/build/b.ts src/main.zig src/two.ts " ++
+            "target/t.zig top.zig zig-out/z.zig",
+    },
+    .{
+        "\".\"",                                                       "!*.zig,!**/tests/**",
+        ".shown/s.ts lib/x.ts src/a/one.ts src/build/b.ts src/two.ts",
+    },
+    .{ "\".\"", "*.{zig,ts}", GLOB_ALL },
+    .{ "\".\"", "{src,lib}/*.ts", "lib/x.ts src/two.ts" },
+    .{ "\".\"", "**/target/**", "target/t.zig" },
+    // Hidden, ignored and dependency folders: a glob does not open them, `path` does.
+    .{ "\".\"", ".hidden/*", "" },
+    .{ "\".\"", ".shown/**", ".shown/s.ts" },
+    .{ "\".\"", "ignored/**", "" },
+    .{ "\".\"", "lib/*", "lib/x.ts" },
+    .{ "\".\"", "src/a/*", "src/a/one.ts" },
+    .{ "\".\"", "node_modules/**", "" },
+    .{ "\"vendor\"", "*.zig", "vendor/v.zig" },
+    .{ "\"src\"", "*.zig", "src/main.zig src/main_test.zig src/tests/deep.zig" },
+    .{
+        "\"src\"",                                                               "!**/tests/**",
+        "src/a/one.ts src/build/b.ts src/main.zig src/main_test.zig src/two.ts",
+    },
+    .{ "\"src\"", "tests/**", "src/tests/deep.zig" },
+    .{ "\"src/\"", "a/**", "src/a/one.ts src/a/tests/t.ts" },
+    .{ "\"./src\"", "a/*.ts", "src/a/one.ts" },
+    .{ "\"src/a\"", "skip.ts", "" },
+    .{ "{\"src\",\"lib\"}", "*.ts,!**/tests/**", "lib/x.ts src/a/one.ts src/build/b.ts src/two.ts" },
+};
+
+/// A session with the file tools and the repository queries on one folder.
+const GlobTree = struct {
+    tmp: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: SystemClock,
+    harness: FileHarness,
+    mcp_set: McpSet,
+    session: SessionCatalog,
+    coordination: Coordination,
+    disk: tree_module.DiskTree,
+    trees: TreeFinder,
+    store: ScoutStore,
+    scout: Scout,
+    stop: std.atomic.Value(bool),
+
+    const Coordination = @import("../runner/coordination.zig");
+    const tree_module = @import("../scout/tree.zig");
+    const TreeFinder = @import("../syntax/tree_finder.zig");
+    const ScoutStore = @import("../scout/store.zig");
+    const Scout = @import("../scout/tool.zig").Scout;
+
+    fn init(tree: *GlobTree) !void {
+        const io = testing.io;
+        tree.tmp = testing.tmpDir(.{});
+        errdefer tree.tmp.cleanup();
+        tree.memory = .init(testing.allocator);
+        errdefer tree.memory.deinit();
+        const arena = tree.memory.allocator();
+        const root = try tree.tmp.dir.realPathFileAlloc(io, ".", arena);
+        tree.clock = .init(io);
+        tree.stop = .init(false);
+        const session_folder = ".ymir/local/sessions/s_glob";
+        try tree.tmp.dir.createDirPath(io, session_folder);
+        try tree.coordination.open(testing.allocator, io, tree.clock.clock(), .{
+            .project_db = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0),
+            .planner_db = try arena.printSentinel("{s}/.ymir/local/planner.db", .{root}, 0),
+            .caller = .{ .id = "sup:s_glob", .session = "s_glob", .cwd = root, .role = .main },
+            .root = root,
+            .session_db = try arena.print("{s}/{s}/session.db", .{ root, session_folder }),
+        });
+        errdefer tree.coordination.deinit();
+        tree.disk = .{ .io = io, .root = tree.tmp.dir };
+        tree.trees = .{ .io = io };
+        errdefer tree.trees.deinit();
+        tree.store = .init(testing.allocator, "gl".*);
+        tree.store.root = root;
+        errdefer tree.store.deinit();
+        var scout_tree = tree.disk.tree();
+        scout_tree.checkout = root;
+        tree.scout = .{
+            .io = io,
+            .tree = scout_tree,
+            .finder = tree.trees.finder(),
+            .store = &tree.store,
+            .session = "s_glob",
+        };
+        tree.coordination.scout = &tree.scout;
+        try file_catalog(
+            &tree.harness,
+            &tree.session,
+            &tree.mcp_set,
+            arena,
+            root,
+            &tree.clock,
+            null,
+        );
+        const queries = &tree.coordination.query_state;
+        tree.session.codemode.coordination = tree.coordination.helpers();
+        tree.session.codemode.virtual_handles = &queries.virtual_handles;
+    }
+
+    fn deinit(tree: *GlobTree) void {
+        tree.session.deinit();
+        tree.harness.deinit();
+        tree.coordination.deinit();
+        tree.store.deinit();
+        tree.trees.deinit();
+        tree.memory.deinit();
+        tree.tmp.cleanup();
+    }
+
+    fn run(tree: *GlobTree, code: []const u8) !agent_tools.Result {
+        return run_session_cm(
+            tree.memory.allocator(),
+            tree.session.tools(),
+            &tree.stop,
+            code,
+        );
+    }
+};
+
+test "codemode glob: files, grep, symbols, edit and read select the same files" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const dir = tree.tmp.dir;
+    try dir.createDirPath(io, ".git");
+    try dir.writeFile(io, .{
+        .sub_path = ".gitignore",
+        .data = "ignored/\nlib/ignored.ts\n!.shown/\n",
+    });
+    try dir.createDirPath(io, "src");
+    try dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "/a/skip.ts\n" });
+    for (GLOB_TREE) |path| {
+        if (std.fs.path.dirname(path)) |folder| try dir.createDirPath(io, folder);
+        const is_zig = std.mem.endsWith(u8, path, ".zig");
+        try dir.writeFile(io, .{ .sub_path = path, .data = if (is_zig)
+            "const m = @import(\"m.zig\");\nfn mark() void {\n    mark();\n}\n"
+        else
+            "import { m } from \"./m\";\nfunction mark() {\n  mark();\n}\n" });
+    }
+    var failed: u32 = 0;
+    for (GLOB_CASES) |case| {
+        const path, const glob, const want = case;
+        const code = try tree.memory.allocator().print(
+            \\local p, g, want = {s}, "{s}", "{s}"
+            \\local sets = {{
+            \\  files = files{{path=p, glob=g}}:where{{kind="file"}}:all().rows,
+            \\  read = files{{path=p, glob=g}}:where{{kind="file"}}:read().items,
+            \\  grep = grep{{pattern="mark", path=p, glob=g}}:all().rows,
+            \\  edit = edit{{path=p, glob=g, find="mark", with="mork", dry=true}}.changed_paths,
+            \\  defs = symbols{{path=p, glob=g, name="mark"}}:all().rows,
+            \\  refs = symbols{{kind="refs", path=p, glob=g, name="mark"}}:all().rows,
+            \\  calls = symbols{{kind="calls", path=p, glob=g}}:all().rows,
+            \\  callers = symbols{{kind="callers", name="mark", path=p, glob=g}}:all().rows,
+            \\  imports = symbols{{kind="imports", path=p, glob=g}}:all().rows,
+            \\}}
+            \\local out = {{}}
+            \\for tool, rows in pairs(sets) do
+            \\  local seen, list = {{}}, {{}}
+            \\  for _, r in ipairs(rows) do
+            \\    local x = type(r) == "string" and r or r.path
+            \\    if not seen[x] then seen[x] = true; list[#list + 1] = x end
+            \\  end
+            \\  table.sort(list)
+            \\  local got = table.concat(list, " ")
+            \\  if got ~= want then out[#out + 1] = tool .. ": " .. got end
+            \\end
+            \\table.sort(out)
+            \\return #out == 0 and "same" or table.concat(out, "\n")
+        , .{ path, glob, want });
+        const got = try tree.run(code);
+        if (std.mem.startsWith(u8, got.text, "same")) continue;
+        std.debug.print("path={s} glob={s}\nwant: {s}\n{s}\n", .{ path, glob, want, got.text });
+        failed += 1;
+    }
+    try testing.expectEqual(0, failed);
+}
+
 test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
     var tree: GrepTree = undefined;
     try tree.init();

@@ -769,19 +769,20 @@ fn discover_path(
     // A glob on a file filters it; it does not name files below it.
     const has_files = req.files.len > 0 or
         (req.glob.len > 0 and is_regular_file(io, root_dir, path_spec));
-    const walk_path = try combine_path_and_glob(arena, path_spec, req.glob, has_files);
+    const has_own_glob = std.mem.findAny(u8, path_spec, "*?[") != null;
+    const names_files = has_files or has_own_glob;
     var found = try file_query.discover_files(
         io,
         arena,
         root_dir,
-        walk_path,
+        path_spec,
         req.files,
         null,
+        if (names_files) "" else try repo_query.scope_glob(arena, &.{path_spec}, req.glob),
         bounds,
     );
     if (found.error_text.len > 0) return found;
-    const has_own_glob = std.mem.findAny(u8, path_spec, "*?[") != null;
-    const glob_pat = if (has_files or has_own_glob) req.glob else "";
+    const glob_pat = if (names_files) req.glob else "";
     found.files = try filter_discovered_files(arena, found.files, glob_pat, req.lang);
     return found;
 }
@@ -814,32 +815,6 @@ fn discover_roots(
         }
     }
     return .{ .files = files.items, .truncated = truncated };
-}
-/// The files of `glob_pat` below `path_spec`, as one glob over whole paths.
-fn combine_path_and_glob(
-    arena: Allocator,
-    path_spec: []const u8,
-    glob_pat: []const u8,
-    has_explicit_files: bool,
-) Allocator.Error![]const u8 {
-    if (has_explicit_files or std.mem.findAny(u8, path_spec, "*?[") != null) return path_spec;
-    var scoped: std.ArrayList([]const u8) = .empty;
-    var has_positive = false;
-    var patterns: repo_query.GlobPatterns = .{ .rest = std.mem.trimStart(u8, glob_pat, "/") };
-    while (patterns.next()) |pattern| {
-        const excludes = pattern[0] == '!';
-        if (!excludes) has_positive = true;
-        const deep = if (excludes or std.mem.findScalar(u8, pattern, '/') != null)
-            pattern
-        else
-            try std.fmt.allocPrint(arena, "**/{s}", .{pattern});
-        try scoped.append(arena, try repo_query.glob_pattern_in(arena, path_spec, deep));
-    }
-    if (scoped.items.len == 0) return path_spec;
-    if (!has_positive) {
-        try scoped.append(arena, try repo_query.glob_pattern_in(arena, path_spec, "**/*"));
-    }
-    return std.mem.join(arena, ",", scoped.items);
 }
 
 fn matches_lang_filter(path: []const u8, lang_filter: []const u8) bool {

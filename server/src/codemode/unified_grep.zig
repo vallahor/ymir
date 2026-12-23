@@ -19,6 +19,7 @@ const regex = @import("../regex/regex.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const repo_query = @import("../scout/repo_query.zig");
+const file_query = @import("../scout/file_query.zig");
 const harness_files = @import("../harness/files.zig");
 const missing_path = @import("../harness/missing.zig");
 const read_defs = @import("../harness/read_defs.zig");
@@ -478,6 +479,7 @@ pub const GrepResult = struct {
     has_named_groups: bool = false,
     /// The files with no search: they may hold matches.
     skipped: SkipCounts = .{},
+    unentered: Unentered = .{},
     /// Registers `unique_paths` and summary text into `VirtualHandleStore` as `qid`.
     pub fn register_handle(
         self: *const GrepResult,
@@ -1214,10 +1216,18 @@ pub fn execute(
             else => return err,
         };
     }
+    var unentered: Unentered = .{};
     const candidates = try filter_readable(arena, ctx, if (effective_req.paths.len > 0)
-        try collect_candidates_multi(arena, ctx, root_dir, effective_req)
+        try collect_candidates_multi(arena, ctx, root_dir, effective_req, &unentered)
     else
-        try collect_candidates_single(arena, ctx, root_dir, effective_req.path, effective_req));
+        try collect_candidates_single(
+            arena,
+            ctx,
+            root_dir,
+            effective_req.path,
+            effective_req,
+            &unentered,
+        ));
     var result: GrepResult = if (effective_req.patterns.len > 0)
         try run_multi_pattern(
             arena,
@@ -1324,6 +1334,7 @@ pub fn execute(
             },
         };
     };
+    result.unentered = unentered;
     // A literal `a|b` that matches nothing: the caller meant the names, not the bar.
     if (mode == .content and result.total == 0 and !effective_req.regex and !regex_fallback and
         effective_req.patterns.len == 0)
@@ -1346,6 +1357,7 @@ pub fn execute(
                 out_budget,
             );
             if (alt_result.total > 0) {
+                alt_result.unentered = unentered;
                 alt_result.text = try std.mem.concat(
                     arena,
                     u8,
@@ -1417,6 +1429,7 @@ fn collect_candidates_single(
     root_dir: Io.Dir,
     raw_path: []const u8,
     req: GrepRequest,
+    unentered: *Unentered,
 ) GrepError![]const CandidateFile {
     if (std.mem.findScalar(u8, raw_path, 0) != null) return error.MissingPath;
     const norm_base = normalize_base_path(raw_path);
@@ -1451,7 +1464,7 @@ fn collect_candidates_single(
             if (req.glob) |glob| {
                 scoped.glob = try repo_query.scope_glob(arena, &.{norm_base}, glob);
             }
-            break :blk try discover_files(arena, ctx, root_dir, norm_base, scoped);
+            break :blk try discover_files(arena, ctx, root_dir, norm_base, scoped, unentered);
         },
     };
 }
@@ -1461,12 +1474,20 @@ fn collect_candidates_multi(
     ctx: *const GrepContext,
     root_dir: Io.Dir,
     req: GrepRequest,
+    unentered: *Unentered,
 ) GrepError![]const CandidateFile {
     var out: std.ArrayList(CandidateFile) = .empty;
     var seen: std.hash_map.String(void) = .empty;
     for (req.paths) |raw_path| {
         try check_limits(ctx);
-        const batch = try collect_candidates_single(arena, ctx, root_dir, raw_path, req);
+        const batch = try collect_candidates_single(
+            arena,
+            ctx,
+            root_dir,
+            raw_path,
+            req,
+            unentered,
+        );
         for (batch) |cand| {
             const gop = try seen.getOrPut(arena, cand.rel_path);
             if (!gop.found_existing) try out.append(arena, cand);
@@ -1883,14 +1904,89 @@ fn discover_files(
     root_dir: Io.Dir,
     norm_base: []const u8,
     req: GrepRequest,
+    unentered: *Unentered,
 ) GrepError![]const CandidateFile {
     if (ctx.searcher) |searcher| {
-        if (try try_fff_discover(arena, ctx, searcher, norm_base, req)) |found| {
+        if (try try_fff_discover(arena, ctx, searcher, norm_base, req, unentered)) |found| {
             return found;
         }
     }
-    return walk_dir(arena, ctx, root_dir, norm_base, req);
+    return walk_dir(arena, ctx, root_dir, norm_base, req, unentered);
 }
+
+/// The dependency folders that a search did not enter.
+pub const Unentered = struct {
+    shown: std.ArrayList([]const u8) = .empty,
+    total: u32 = 0,
+
+    const SHOWN_MAX: u32 = 3;
+
+    fn add(unentered: *Unentered, arena: Allocator, folder: []const u8) Allocator.Error!void {
+        for (unentered.shown.items) |known| if (std.mem.eql(u8, known, folder)) return;
+        unentered.total += 1;
+        if (unentered.shown.items.len == SHOWN_MAX) return;
+        try unentered.shown.append(arena, try arena.dupe(u8, folder));
+    }
+
+    /// The note for the caller; null: the search entered each folder that it could.
+    pub fn note(unentered: Unentered, arena: Allocator) Allocator.Error!?[]const u8 {
+        if (unentered.total == 0) return null;
+        const names = try std.mem.join(arena, ", ", unentered.shown.items);
+        const rest = unentered.total - unentered.shown.items.len;
+        const more = if (rest > 0) try arena.print(" and {d} more", .{rest}) else "";
+        return try arena.print(
+            "note: did not enter dependency folders ({s}{s}); name one in path= to include it",
+            .{ names, more },
+        );
+    }
+};
+
+/// What the common rule (`Ignore.leaves_out`) says of an fff hit. fff applies the ignore files
+/// and lists hidden names, so only the names of the folders and the file are left to decide.
+const HitRule = struct {
+    ctx: *const GrepContext,
+    ignore: Ignore = .{},
+    /// Each hidden path that was decided: does the walk show it?
+    hidden: std.hash_map.String(bool) = .empty,
+
+    fn keeps(
+        rule: *HitRule,
+        arena: Allocator,
+        base: []const u8,
+        path: []const u8,
+        unentered: *Unentered,
+    ) Allocator.Error!bool {
+        var from: usize = if (base.len == 0) 0 else base.len + 1;
+        while (from < path.len) {
+            const end = std.mem.findScalarPos(u8, path, from, '/') orelse path.len;
+            const folder = end < path.len;
+            const name = path[from..end];
+            if (folder and Ignore.is_dependency(name)) {
+                try unentered.add(arena, path[0..end]);
+                return false;
+            }
+            if (std.mem.startsWith(u8, name, ".") and
+                !try rule.shows(arena, path[0..end], folder)) return false;
+            from = end + 1;
+        }
+        return true;
+    }
+
+    fn shows(
+        rule: *HitRule,
+        arena: Allocator,
+        path: []const u8,
+        folder: bool,
+    ) Allocator.Error!bool {
+        const known = try rule.hidden.getOrPut(arena, path);
+        if (known.found_existing) return known.value_ptr.*;
+        known.value_ptr.* = false;
+        const above = try rule.ignore.above_levels(arena, rule.ctx.io, rule.ctx.root_path, path);
+        const shown = rule.ignore.leaves_out(above.levels, path, folder) == null;
+        known.value_ptr.* = shown;
+        return shown;
+    }
+};
 
 /// Fast path over in-process `libfff_c` (`Searcher.search_files`). Zero subprocesses.
 fn try_fff_discover(
@@ -1899,6 +1995,7 @@ fn try_fff_discover(
     searcher: *Searcher,
     norm_base: []const u8,
     req: GrepRequest,
+    unentered: *Unentered,
 ) GrepError!?[]const CandidateFile {
     if (!is_workspace_relative(norm_base)) return null;
     const start_abs = if (norm_base.len == 0)
@@ -1922,12 +2019,14 @@ fn try_fff_discover(
     if (found.files.len == 0 or found.files.len >= FFF_FILES_FETCH_MAX) return null;
 
     var out: std.ArrayList(CandidateFile) = .empty;
+    var rule: HitRule = .{ .ctx = ctx };
     for (found.files) |hit| {
         const rel = try join_rel(arena, norm_base, hit.relative_path);
         if (req.depth) |max_depth| {
             if (relative_depth(norm_base, rel) > max_depth) continue;
         }
         if (!matches_filters(rel, req.glob, req.ext, req.exclude)) continue;
+        if (!try rule.keeps(arena, norm_base, rel, unentered)) continue;
         try out.append(arena, .{ .rel_path = rel, .size = hit.size });
     }
     std.mem.sortUnstable(CandidateFile, out.items, {}, candidate_less);
@@ -2106,17 +2205,13 @@ const WalkFrame = struct {
     folder: Ignore.Folder,
 };
 
-fn is_skipped_dir_name(name: []const u8) bool {
-    const Skipped = enum { @".git" };
-    return std.meta.stringToEnum(Skipped, name) != null;
-}
-
 fn walk_dir(
     arena: Allocator,
     ctx: *const GrepContext,
     root_dir: Io.Dir,
     norm_base: []const u8,
     req: GrepRequest,
+    unentered: *Unentered,
 ) GrepError![]const CandidateFile {
     var ignore: Ignore = .{};
 
@@ -2155,8 +2250,14 @@ fn walk_dir(
         var dir = root_dir.openDir(ctx.io, target_dir, .{ .iterate = true }) catch continue;
         defer dir.close(ctx.io);
 
-        var folder = frame.folder;
-        try load_folder_ignores(arena, ctx.io, dir, frame.rel_dir, &ignore, &folder);
+        const folder = try file_query.enter_ignores(
+            ctx.io,
+            arena,
+            &ignore,
+            dir,
+            frame.rel_dir,
+            frame.folder,
+        );
 
         var child_dirs: std.ArrayList([]const u8) = .empty;
         var child_files: std.ArrayList(CandidateFile) = .empty;
@@ -2164,14 +2265,13 @@ fn walk_dir(
         var iter = dir.iterate();
         while (iter.next(ctx.io) catch null) |entry| {
             if (entry.kind == .sym_link) continue;
-            if (entry.name.len > 0 and entry.name[0] == '.') continue;
             const child_rel = try join_rel(arena, frame.rel_dir, entry.name);
             const is_dir = entry.kind == .directory;
 
-            if (is_dir and is_skipped_dir_name(entry.name)) continue;
-
-            const decision = ignore.decision(folder.levels, child_rel, is_dir);
-            if (decision == true) continue;
+            if (ignore.leaves_out(folder.levels, child_rel, is_dir)) |why| {
+                if (why == .dependency) try unentered.add(arena, child_rel);
+                continue;
+            }
 
             if (is_dir) {
                 if (req.depth) |max_depth| {
@@ -2206,37 +2306,6 @@ fn walk_dir(
 
     std.mem.sortUnstable(CandidateFile, out.items, {}, candidate_less);
     return out.items;
-}
-
-fn load_folder_ignores(
-    arena: Allocator,
-    io: Io,
-    dir: Io.Dir,
-    rel_dir: []const u8,
-    ignore: *Ignore,
-    folder: *Ignore.Folder,
-) Allocator.Error!void {
-    const kinds = [_]Ignore.Kind{ .rg, .dot, .git };
-    for (kinds) |kind| {
-        if (kind == .git and !folder.git) continue;
-        if (!ignore.reserve()) continue;
-        const name = Ignore.FILE_NAMES.get(kind);
-        const bytes = dir.readFileAlloc(io, name, arena, .limited(64 * 1024)) catch {
-            ignore.release();
-            continue;
-        };
-        const level = (ignore.enter_text(
-            arena,
-            bytes,
-            rel_dir,
-            folder.levels.get(kind),
-            null,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.Timeout => unreachable,
-        }) orelse continue;
-        folder.levels.set(kind, level);
-    }
 }
 
 fn candidate_less(_: void, a: CandidateFile, b: CandidateFile) bool {
@@ -7040,7 +7109,15 @@ test "unified_grep: an absent fff index keeps every candidate and the full scan'
     var root_dir = try Io.Dir.openDirAbsolute(testing.io, fixture.root_path, .{});
     defer root_dir.close(testing.io);
     const request = try parse_request_json(arena, PREFILTER_REQUESTS[0]);
-    const candidates = try collect_candidates_single(arena, &with_fff, root_dir, "", request);
+    var unentered: Unentered = .{};
+    const candidates = try collect_candidates_single(
+        arena,
+        &with_fff,
+        root_dir,
+        "",
+        request,
+        &unentered,
+    );
     try testing.expect(candidates.len >= PARALLEL_FILES_MIN);
     const kept = try fff_prefilter(
         arena,
@@ -7102,6 +7179,7 @@ test "unified_grep: fff prefilter equals the full scan and keeps the read gate (
     with_fff.searcher = &searcher;
 
     // The first search opens fff's index and waits for its scan.
+    var warm_unentered: Unentered = .{};
     const warm_request = try parse_request_json(arena, PREFILTER_REQUESTS[0]);
     _ = try execute(arena, &with_fff, warm_request);
     try testing.expect(searcher.fff_ready());
@@ -7121,7 +7199,14 @@ test "unified_grep: fff prefilter equals the full scan and keeps the read gate (
     const candidates = try filter_readable(
         arena,
         &with_fff,
-        try collect_candidates_single(arena, &with_fff, root_dir, "", warm_request),
+        try collect_candidates_single(
+            arena,
+            &with_fff,
+            root_dir,
+            "",
+            warm_request,
+            &warm_unentered,
+        ),
     );
     try testing.expectEqual(@as(usize, 40), candidates.len);
     const kept = try fff_prefilter(

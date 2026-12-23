@@ -2834,6 +2834,21 @@ test "repo_query: parallel scan output equals the serial scan for each parsed en
         std.mem.count(u8, some.details_json, "helper_"),
     );
 }
+test "repo_query: a scan that the parse time cuts says so with a test_block filter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    const cut = try run_repo_query_with_options(&fx.scout, arena,
+        \\{"from":"calls","path":"src","where":{"test_block":false},"group":"path"}
+    , true, .{ .parse_ms_max = 0 });
+    try std.testing.expect(!cut.failed);
+    const said = "partial=true, partial_reason=deadline";
+    try std.testing.expect(std.mem.find(u8, cut.text, said) != null);
+}
+
 test "repo_query: where one_of prefilters files so multi-name symbols/refs scan past parses_max" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);

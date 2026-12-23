@@ -277,6 +277,9 @@ pub const RunOptions = struct {
     /// Scan workers; null: one per core up to `SCAN_THREADS_MAX`. Tests set 1 for the serial
     /// reference.
     scan_workers: ?u32 = null,
+    /// The time for the parses of one scan; null: PARSE_DEADLINE_MS or PARSE_DEADLINE_AGG_MS.
+    /// Tests that compare whole results set it: one worker in Debug needs near 25 s.
+    parse_ms_max: ?u64 = null,
     /// The rows go to a step of the script, so the scan takes the bounds of a grouped query.
     reads_all: bool = false,
 };
@@ -344,6 +347,7 @@ fn effective_scan_rows_max(obj: std.json.ObjectMap, opts: RunOptions) usize {
     return if (is_full or is_agg or opts.reads_all) SCAN_ROWS_AGG_MAX else SCAN_ROWS_MAX;
 }
 fn effective_parse_deadline_ms(obj: std.json.ObjectMap, opts: RunOptions) u64 {
+    if (opts.parse_ms_max) |parse_ms_max| return parse_ms_max;
     const is_full = if (obj.get("full")) |v| (v == .bool and v.bool) else false;
     const is_agg = obj.get("group") != null or obj.get("agg") != null;
     return if (is_full or is_agg or opts.reads_all) PARSE_DEADLINE_AGG_MS else PARSE_DEADLINE_MS;
@@ -1485,11 +1489,12 @@ fn run_batch_parallel(
         };
         std.mem.sort(u32, order_idx, LptCtx{ .items = tasks.items }, LptCtx.less);
 
+        const parse_ms_max = opts.parse_ms_max orelse PARSE_DEADLINE_AGG_MS;
         const parse_stop: Stop = blk: {
             const limit_ms = opts.deadline_ms orelse break :blk Stop.after_ms(
                 scout.io,
                 opts.stop,
-                PARSE_DEADLINE_AGG_MS,
+                parse_ms_max,
             );
             const now_ms = std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
             const rem = limit_ms -| now_ms;
@@ -1497,7 +1502,7 @@ fn run_batch_parallel(
             break :blk Stop.after_ms(
                 scout.io,
                 opts.stop,
-                @min(PARSE_DEADLINE_AGG_MS, @as(u64, @intCast(rem))),
+                @min(parse_ms_max, @as(u64, @intCast(rem))),
             );
         };
 
@@ -2261,14 +2266,22 @@ fn execute_single(
                 walk_filter_ctx.as_filter()
             else
                 null;
+            const pruned: PrunedWalk = .{
+                .roots = roots,
+                .max_depth = max_depth,
+                .glob_pat = if (prune_glob) glob_pat else "",
+            };
             const collected = if (use_pruned)
-                try collect_pruned_files_sources(
-                    scout,
+                try scout_query.collect_sources_filtered(
+                    scout.io,
                     arena,
+                    scout.access_tree(),
+                    scout.finder,
+                    scout.effective_bounds(),
                     roots,
+                    false,
                     path_prefix,
-                    max_depth,
-                    if (prune_glob) glob_pat else "",
+                    pruned.as_filter(),
                 )
             else
                 try cache.ensure(
@@ -6357,6 +6370,8 @@ fn has_prunable_glob(glob_pat: []const u8) bool {
     if (std.mem.find(u8, glob_pat, "**") != null) return false;
     // Alternatives and comma-separated excludes are matched on the whole path.
     if (std.mem.findAny(u8, glob_pat, "{,!") != null) return false;
+    // `x/` names files at every depth below `x`.
+    if (std.mem.endsWith(u8, glob_pat, "/")) return false;
     return std.mem.findScalar(u8, glob_pat, '/') != null;
 }
 
@@ -6385,146 +6400,37 @@ fn glob_dir_can_match(glob_pat: []const u8, dir_path: []const u8) bool {
     return pat_it.next() != null;
 }
 
-const PRUNED_UNENTERED = [_][]const u8{
-    ".git",
-    "node_modules",
-    "zig-cache",
-    ".zig-cache",
-    "zig-out",
-    "target",
-    "dist",
-    "build",
-    "__pycache__",
-    ".venv",
-    "venv",
+/// The bound of a `files` walk by depth and glob: a folder that can hold no row is not listed,
+/// so the entry bound stays for the branches that can.
+const PrunedWalk = struct {
+    roots: []const []const u8,
+    max_depth: ?u32,
+    /// "": no bound by glob.
+    glob_pat: []const u8,
+
+    fn as_filter(pruned: *const PrunedWalk) scout_query.PathFilter {
+        return .{
+            .ctx = pruned,
+            .enter_dir = enter_dir,
+            .allow_dir = scout_query.PathFilter.enter_all,
+            .allow_file = scout_query.PathFilter.enter_all,
+        };
+    }
+
+    fn enter_dir(raw: *const anyopaque, path: []const u8) bool {
+        const pruned: *const PrunedWalk = @ptrCast(@alignCast(raw));
+        if (pruned.glob_pat.len > 0 and !glob_dir_can_match(pruned.glob_pat, path)) return false;
+        const max_depth = pruned.max_depth orelse return true;
+        for (pruned.roots) |root| {
+            if (std.mem.eql(u8, root, path)) return max_depth > 0;
+            const inside = std.mem.eql(u8, root, ".") or
+                (std.mem.startsWith(u8, path, root) and path[root.len] == '/');
+            if (inside and path_depth(root, path) < max_depth) return true;
+        }
+        return false;
+    }
 };
 
-fn is_pruned_unentered(name: []const u8) bool {
-    for (PRUNED_UNENTERED) |u| {
-        if (std.mem.eql(u8, name, u)) return true;
-    }
-    return false;
-}
-
-/// Bounded, pruned directory walk for `from="files"` when `max_depth` or a prunable `glob`
-/// is active. Avoids descending into subtrees that cannot match `depth` or `glob`, keeping
-/// walk entry budget available for matching branches.
-fn collect_pruned_files_sources(
-    scout: *Scout,
-    arena: Allocator,
-    roots: []const []const u8,
-    path_prefix: []const u8,
-    max_depth: ?u32,
-    glob_pat: []const u8,
-) Allocator.Error!scout_query.Collected {
-    const tree = scout.access_tree();
-    const bounds = scout.effective_bounds();
-    var entries_left: u32 = bounds.entries_max;
-    var partial = false;
-    var entries_out = false;
-    var blocked = false;
-    var sources: std.ArrayList(scout_query.Source) = .empty;
-    var seen: std.hash_map.String(void) = .empty;
-
-    const Pending = struct {
-        path: []const u8,
-        kind: @FieldType(scout_query.Source, "kind"),
-        depth: u32,
-    };
-    for (roots) |root| {
-        if ((try tree.denied(arena, root)).len > 0) {
-            blocked = true;
-            continue;
-        }
-        const kind = tree.kind(root) orelse {
-            partial = true;
-            continue;
-        };
-        if (kind == .file) {
-            if (!scout_query.path_can_match_prefix(root, false, path_prefix)) continue;
-            if (seen.contains(root)) continue;
-            try seen.put(arena, root, {});
-            try sources.append(arena, .{
-                .path = root,
-                .kind = .file,
-                .language = null,
-                .root = root,
-                .alone = true,
-            });
-            continue;
-        }
-        if (!scout_query.path_can_match_prefix(root, true, path_prefix)) continue;
-
-        var stack: std.ArrayList(Pending) = .empty;
-        try stack.append(arena, .{ .path = root, .kind = .directory, .depth = 0 });
-        while (stack.pop()) |pending| {
-            if (!seen.contains(pending.path)) {
-                try seen.put(arena, pending.path, {});
-                try sources.append(arena, .{
-                    .path = pending.path,
-                    .kind = pending.kind,
-                    .language = null,
-                    .root = root,
-                    .alone = false,
-                });
-            }
-            if (pending.kind != .directory) continue;
-            if (max_depth) |md| {
-                if (pending.depth >= md) continue;
-            }
-            if (glob_pat.len > 0 and !glob_dir_can_match(glob_pat, pending.path)) continue;
-            if (entries_left == 0) {
-                partial = true;
-                entries_out = true;
-                break;
-            }
-            const listing = try tree.list(arena, pending.path, entries_left);
-            assert(listing.examined <= entries_left);
-            entries_left -= listing.examined;
-            if (listing.cut) {
-                partial = true;
-                entries_out = true;
-            }
-            const Entry = @TypeOf(listing.entries[0]);
-            const sorted = try arena.dupe(Entry, listing.entries);
-            std.mem.sort(Entry, sorted, {}, struct {
-                fn less(_: void, a: Entry, b: Entry) bool {
-                    return std.mem.order(u8, a.name, b.name) == .lt;
-                }
-            }.less);
-            const start = stack.items.len;
-            const child_depth = pending.depth + 1;
-            for (sorted) |entry| {
-                const is_dir = entry.kind == .directory;
-                if (std.mem.startsWith(u8, entry.name, ".")) continue;
-                if (is_dir and is_pruned_unentered(entry.name)) continue;
-                const path = try child_path(arena, pending.path, entry.name);
-                if (!scout_query.path_can_match_prefix(path, is_dir, path_prefix)) continue;
-                if ((try tree.denied(arena, path)).len > 0) {
-                    blocked = true;
-                    continue;
-                }
-                if (max_depth) |md| {
-                    if (child_depth > md) continue;
-                }
-                try stack.append(arena, .{
-                    .path = path,
-                    .kind = entry.kind,
-                    .depth = child_depth,
-                });
-            }
-            std.mem.reverse(Pending, stack.items[start..]);
-        }
-    }
-
-    return .{
-        .sources = sources.items,
-        .partial = partial,
-        .non_source_partial = partial,
-        .entries_out = entries_out,
-        .blocked = blocked,
-    };
-}
 // Grouping & Aggregation (`group` + `agg`)
 // ---------------------------------------------------------------------------
 
@@ -9576,12 +9482,24 @@ fn glob_match_single(pattern: []const u8, path: []const u8) bool {
     return false;
 }
 
+/// `./x` and `/x` name `x` at the root, and `x/` names every file below the folder `x`.
 fn glob_match_plain(pattern: []const u8, path: []const u8) bool {
     if (std.mem.findScalar(u8, pattern, '/') == null) {
         const base = if (std.mem.findScalarLast(u8, path, '/')) |i| path[i + 1 ..] else path;
-        if (glob_match_raw(pattern, base)) return true;
+        return glob_match_raw(pattern, base) or glob_match_raw(pattern, path);
     }
-    return glob_match_raw(pattern, path);
+    var rooted = pattern;
+    while (std.mem.startsWith(u8, rooted, "./")) rooted = rooted[2..];
+    rooted = std.mem.trimStart(u8, rooted, "/");
+    const folder = std.mem.trimEnd(u8, rooted, "/");
+    // The paths below an absolute `path=` are absolute too.
+    const below = std.mem.trimStart(u8, path, "/");
+    if (folder.len == rooted.len) return glob_match_raw(rooted, below);
+    var from: usize = 0;
+    while (std.mem.findScalarPos(u8, below, from, '/')) |slash| : (from = slash + 1) {
+        if (glob_match_raw(folder, below[0..slash])) return true;
+    }
+    return false;
 }
 
 fn is_globstar_slash(pat: []const u8, pi: usize) bool {

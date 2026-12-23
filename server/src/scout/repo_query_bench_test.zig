@@ -1169,16 +1169,21 @@ test "repo_query bench: 6-query ymui batch profile" {
     ;
     const batch_req = "{\"queries\":[" ++ q1 ++ "," ++ q2 ++ "," ++ q3 ++ "," ++ q4 ++ "," ++ q5 ++ "," ++ q6 ++ "]}";
 
+    // One worker in Debug needs 20 s and more for this tree. At the default bound of 25 s a busy
+    // machine cuts the serial scan, and a cut scan has fewer groups than the whole one.
+    const parse_ms_max = 10 * std.time.ms_per_min;
+    const whole: repo_query.RunOptions = .{ .parse_ms_max = parse_ms_max };
+
     // Cold batch (empty AstCache)
     const t_cold = std.Io.Timestamp.now(std.testing.io, .awake);
-    const r_cold = try run_repo_query(&repo.scout, arena, batch_req, true);
+    const r_cold = try run_repo_query_with_options(&repo.scout, arena, batch_req, true, whole);
     const cold_ms = elapsed_ms(t_cold);
     if (r_cold.failed) std.debug.print("\nCOLD FAILED ({d:.1}ms):\n{s}\n", .{ cold_ms, r_cold.text });
     try std.testing.expect(!r_cold.failed);
 
     // Warm batch (AstCache populated)
     const t_warm = std.Io.Timestamp.now(std.testing.io, .awake);
-    const r_warm = try run_repo_query(&repo.scout, arena, batch_req, true);
+    const r_warm = try run_repo_query_with_options(&repo.scout, arena, batch_req, true, whole);
     const warm_ms = elapsed_ms(t_warm);
     try std.testing.expect(!r_warm.failed);
 
@@ -1194,7 +1199,7 @@ test "repo_query bench: 6-query ymui batch profile" {
         arena,
         batch_req,
         true,
-        .{ .scan_workers = 1 },
+        .{ .scan_workers = 1, .parse_ms_max = parse_ms_max },
     );
     const serial_ms = elapsed_ms(t_serial);
     try std.testing.expect(!r_serial.failed);

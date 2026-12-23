@@ -7562,6 +7562,7 @@ const Link = struct {
                 };
             },
         };
+        if (try found.unentered.note(runner.arena)) |note| try add_data_note(runner, note);
         return .{ .paths = found.unique_paths, .truncated = found.rows_truncated };
     }
 
@@ -17328,6 +17329,7 @@ fn execute_unified_grep(
         try record_native_read_call(runner, ev, gate_tool, err_path, false);
         if (unified_grep.case_note(req, res)) |note|
             try add_data_note(runner, note);
+        if (try res.unentered.note(runner.arena)) |note| try add_data_note(runner, note);
         if (req.pattern != null) {
             try explore_first(runner, .{ .builtin = .grep }, encoded);
             const summary = try runner.arena.print(
