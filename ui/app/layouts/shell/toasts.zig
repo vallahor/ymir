@@ -185,7 +185,7 @@ pub const Toasts = struct {
         return toasts.history[0..toasts.history_count];
     }
 
-    /// Adds a toast at the bottom; with `TOAST_MAX` shown, the oldest goes.
+    /// Adds a toast at the bottom; with `TOAST_MAX` in the list, `drop_one` makes room.
     pub fn push(toasts: *Toasts, kind: Kind, text: []const u8, until_ms: u64) void {
         if (kind == .success) assert(text.len <= PATH_BYTES_MAX);
         const shown = if (kind == .success) text else clip_utf8(text, TEXT_BYTES_MAX);
