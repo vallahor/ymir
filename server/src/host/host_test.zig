@@ -200,7 +200,7 @@ fn wait_bell(bell: *@import("../subagent/bell.zig")) !void {
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)
 test "wire: the session/export schema id" {
-    try testing.expectEqualStrings("b61a159b8a8aae12", &host.wire_id());
+    try testing.expectEqualStrings("9e14dcdc246d6980", &host.wire_id());
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
@@ -8251,4 +8251,269 @@ test "host: the sessions of a project that is not open are read once, a new sear
         const is_locked = std.mem.eql(u8, row.id, "s_0000000000000001");
         try testing.expectEqual(is_locked, row.held_outside);
     }
+}
+
+test "host held mail: after a restart the list and inbox/list give each owner its own mail" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const db_module = @import("../subagent/db.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try @import("safe_root").create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
+        std.log.warn("cannot remove held mail test folder: {t}", .{err});
+    };
+    const root = try paths.real_path(arena, io, base);
+    const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
+    try std.Io.Dir.cwd().createDirPath(io, records_dir);
+    const resolved = try project.resolve(arena, io, root, true);
+    for ([_][]const u8{ "s_1", "s_2", "s_3" }) |session| {
+        const s_db = try session_module.db_path(arena, root, session);
+        var writer = try session_module.Writer.open(gpa, io, s_db, session, 1);
+        writer.close();
+    }
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
+    var refusal: store.Refusal = undefined;
+    const db_z = try arena.dupeSentinel(u8, db_path, 0);
+    var db = try store.open(.project, db_z, .read_write, &refusal);
+    defer db.close();
+    // The workflow of s_1 ended before the host stopped; s_2 has two messages, s_3 none.
+    for ([_][2][]const u8{
+        .{ "sup:s_1", "workflow report one" },
+        .{ "sup:s_2", "second first" },
+        .{ "sup:s_2", "second last" },
+    }) |mail| _ = try db_module.mail_send(db, .{
+        .event_kind = .notice,
+        .sender = "yw_ended",
+        .recipient = mail[0],
+        .text = mail[1],
+    }, 1_000);
+
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 2_000 };
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var code: u8 = 99;
+    const thread = try start_subagent_host(
+        root,
+        &resolved,
+        listen_dir,
+        records_dir,
+        "/usr/bin/true",
+        &clock,
+        &stub,
+        &ready,
+        &code,
+    );
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [512]u8 = undefined;
+    const hello = "{\"protocol_version\":1}";
+    _ = try result_of(try send_request(&client, &line, 1, "initialize", hello));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // No session is open: the list alone names the owners.
+    const Row = struct { id: []const u8, held_mail: u32 = 0 };
+    const List = struct { sessions: []const Row };
+    const Inbox = struct {
+        count: u32 = 0,
+        items: []const struct { from: []const u8, text: []const u8 } = &.{},
+    };
+    const list_params = try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id});
+    const listed = try std.json.parseFromSliceLeaky(List, arena, try arena.dupe(
+        u8,
+        try result_of(try send_request(&client, &line, 2, "project/sessions", list_params)),
+    ), .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(3, listed.sessions.len);
+    for (listed.sessions) |row| {
+        const expected: u32 = if (std.mem.eql(u8, row.id, "s_1"))
+            1
+        else if (std.mem.eql(u8, row.id, "s_2")) 2 else 0;
+        try testing.expectEqual(expected, row.held_mail);
+    }
+    // A read shows the messages and takes none: the second read gives the same.
+    for (0..2) |round| {
+        const one = try std.json.parseFromSliceLeaky(Inbox, arena, try arena.dupe(
+            u8,
+            try result_of(try send_request(
+                &client,
+                &line,
+                @intCast(3 + 2 * round),
+                "inbox/list",
+                "{\"session\":\"s_1\"}",
+            )),
+        ), .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(1, one.count);
+        try testing.expectEqual(1, one.items.len);
+        try testing.expectEqualStrings("workflow report one", one.items[0].text);
+        const two = try std.json.parseFromSliceLeaky(Inbox, arena, try arena.dupe(
+            u8,
+            try result_of(try send_request(
+                &client,
+                &line,
+                @intCast(4 + 2 * round),
+                "inbox/list",
+                "{\"session\":\"s_2\"}",
+            )),
+        ), .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(2, two.count);
+        try testing.expectEqualStrings("second first", two.items[0].text);
+        try testing.expectEqualStrings("second last", two.items[1].text);
+    }
+    try testing.expectEqual(1, try db_module.mail_unread(db, "sup:s_1"));
+    try testing.expectEqual(2, try db_module.mail_unread(db, "sup:s_2"));
+}
+
+test "host held mail: a client that listed the project hears of mail in a session not open" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const db_module = @import("../subagent/db.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try @import("safe_root").create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
+        std.log.warn("cannot remove held mail test folder: {t}", .{err});
+    };
+    const root = try paths.real_path(arena, io, base);
+    const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
+    try std.Io.Dir.cwd().createDirPath(io, records_dir);
+    const resolved = try project.resolve(arena, io, root, true);
+    for ([_][]const u8{ "s_1", "s_2" }) |session| {
+        const s_db = try session_module.db_path(arena, root, session);
+        var writer = try session_module.Writer.open(gpa, io, s_db, session, 1);
+        writer.close();
+    }
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(
+        .project,
+        try arena.dupeSentinel(u8, db_path, 0),
+        .read_write,
+        &refusal,
+    );
+    defer db.close();
+    const mail: db_module.Mail = .{
+        .event_kind = .notice,
+        .sender = "yw_ended",
+        .recipient = "sup:s_1",
+        .text = "workflow report",
+    };
+    _ = try db_module.mail_send(db, mail, 1_000);
+
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 2_000 };
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var code: u8 = 99;
+    const thread = try start_subagent_host(
+        root,
+        &resolved,
+        listen_dir,
+        records_dir,
+        "/usr/bin/true",
+        &clock,
+        &stub,
+        &ready,
+        &code,
+    );
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    // `app` has the list and no session open; `other` works in s_1 and never asked for the list.
+    var app: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(app.fd);
+    var other: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(other.fd);
+    var line: [512]u8 = undefined;
+    for ([_]*LineIn{ &app, &other }) |client| {
+        const hello = "{\"protocol_version\":1}";
+        _ = try result_of(try send_request(client, &line, 1, "initialize", hello));
+        try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    }
+    const list_params = try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id});
+    const page = try send_request(&app, &line, 2, "project/sessions", list_params);
+    try testing.expectEqual(1, std.mem.count(u8, page, "\"held_mail\":1"));
+
+    // s_2 has no runner. Its mail comes, and then another process takes it.
+    var to_two = mail;
+    to_two.recipient = "sup:s_2";
+    _ = try db_module.mail_send(db, to_two, 3_000);
+    try ring_host(db);
+    try expect_held(&app, "s_2", 1);
+    const taken = try db_module.mail_take_idle(db, gpa, "sup:s_2", 8);
+    db_module.Mail.free_all(gpa, taken);
+    try ring_host(db);
+    try expect_held(&app, "s_2", 0);
+
+    // `other` starts the runner of s_1. New mail that a runner does not call held is no mark; the
+    // mail that the list named is gone when the runner takes it, though the runner says nothing.
+    const turn = "{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}";
+    try write_request(&other, &line, 2, "turn/start", turn);
+    const runner_fd = try stub.wait_runner_fd(io);
+    defer host.fd_module.close(runner_fd);
+    _ = try db_module.mail_send(db, mail, 4_000);
+    try ring_host(db);
+    const both = try db_module.mail_take_idle(db, gpa, "sup:s_1", 8);
+    defer db_module.Mail.free_all(gpa, both);
+    try testing.expectEqual(2, both.len);
+    try ring_host(db);
+    try expect_held(&app, "s_1", 0);
+
+    // The runner's own count reaches a client that has only the list, with no seq.
+    var runner: LineIn = .{ .fd = runner_fd };
+    try runner.send(host.EVENT_PREFIX ++ "{\"session\":\"s_1\",\"seq\":1," ++
+        "\"type\":\"inbox.updated\",\"at\":\"2026-01-02T03:04:05.000Z\"," ++
+        "\"data\":{\"count\":2,\"items\":[]}}}\n");
+    try expect_held(&app, "s_1", 2);
+
+    // `other` has no list and no subscription: it heard nothing.
+    try write_request(&other, &line, 3, "project/sessions", "{\"project\":\"none\"}");
+    for (0..LINES_MAX) |_| {
+        const text = try other.next();
+        try testing.expectEqual(null, std.mem.find(u8, text, "inbox.updated"));
+        if (std.mem.find(u8, text, "\"id\":3,") != null) break;
+    } else return error.NotFound;
+}
+
+/// The rows changed: the fixed clock of the test fires no slice, so the host needs a ring.
+fn ring_host(db: @import("../store/store.zig").Db) !void {
+    var ports_buffer: [4]u16 = undefined;
+    const ports = try @import("../subagent/db.zig").bell_ports(
+        db,
+        @import("../subagent/requests.zig").SCHEDULER_BELL,
+        &ports_buffer,
+    );
+    try testing.expectEqual(1, ports.len);
+    var bell = try @import("../subagent/bell.zig").open(testing.io);
+    defer bell.close(testing.io);
+    bell.ring(testing.io, ports[0]);
+}
+
+/// The next inbox.updated of `client` names `session` and `count`, and has no seq.
+fn expect_held(client: *LineIn, session: []const u8, count: u32) !void {
+    const text = try client.expect("\"type\":\"inbox.updated\"");
+    var buffer: [64]u8 = undefined;
+    const owner = try std.mem.print(&buffer, "\"session\":\"{s}\"", .{session});
+    try testing.expect(std.mem.find(u8, text, owner) != null);
+    var data_buffer: [64]u8 = undefined;
+    const data = try std.mem.print(&data_buffer, "\"data\":{{\"count\":{d}}}", .{count});
+    try testing.expect(std.mem.find(u8, text, data) != null);
+    try testing.expectEqual(null, std.mem.find(u8, text, "\"seq\""));
 }

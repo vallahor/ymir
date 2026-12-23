@@ -43,6 +43,7 @@ pub const work = @import("work.zig");
 pub const records = @import("records.zig");
 pub const subagents = @import("subagents.zig");
 pub const session_index = @import("session_index.zig");
+const inbox = @import("inbox.zig");
 const plans = @import("plans.zig");
 const project_settings = @import("project_settings.zig");
 const session_read = @import("session_read.zig");
@@ -303,6 +304,8 @@ pub const Client = struct {
     since: [24]u8 = undefined,
     since_len: u8 = 0,
     subs: std.ArrayList(Sub) = .empty,
+    /// The projects whose sessions it listed: it hears of held mail in each of their sessions.
+    listed: std.bit_set.Static(PROJECTS_MAX) = .empty,
 };
 
 pub const Transport = enum { local };
@@ -1593,6 +1596,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"session/fork" => return work.fork(h, ref, id, session, params, known),
         .@"subagents/start" => return start_subagent(h, ref, id, session, params),
         .@"subagents/list" => return subagents.serve_list(h, ref, id, session),
+        .@"inbox/list" => return inbox.serve(h, ref, id, session),
         .@"subagents/cancel" => return subagents.serve_action(h, ref, id, session, .cancel),
         .@"subagents/pause" => return subagents.serve_action(h, ref, id, session, .pause),
         .@"subagents/resume" => return subagents.serve_action(h, ref, id, session, .@"resume"),

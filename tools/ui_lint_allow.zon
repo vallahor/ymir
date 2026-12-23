@@ -13,7 +13,7 @@
     .{ .path = "app/layouts/sidebar/sidebar_card.zig", .count = 2 },
     .{ .path = "app/layouts/status/status.zig", .count = 2, .raw_scale = 5 },
     .{ .path = "app/layouts/status/status_cost_test.zig", .count = 4 },
-    .{ .path = "app/layouts/status/status_more.zig", .count = 6, .raw_scale = 8 },
+    .{ .path = "app/layouts/status/status_more.zig", .count = 6, .raw_scale = 7 },
     .{ .path = "app/pages/chat/Continuation.zig", .raw_scale = 4 },
     .{ .path = "app/pages/chat/ask/ask_card.zig", .count = 4, .raw_scale = 5 },
     .{ .path = "app/pages/chat/composer/composer.zig", .count = 1 },

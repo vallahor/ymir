@@ -1510,15 +1510,43 @@ pub fn mail_unread(db: Db, recipient: []const u8) Error!u32 {
     return @intCast(statement.column_int(0));
 }
 
-/// The oldest unread rows of `recipient`, at most `limit`, with their sender, text and call
-/// mark only: the app's list of held mail. Nothing is marked read.
+pub const Unread = struct { recipient: []const u8, count: u32 };
+
+/// The recipients with `prefix` that have unread rows. It goes from one recipient to the next in
+/// the `mail_to` index and counts unread rows only: rows already read cost nothing.
+pub fn mail_unread_counts(db: Db, arena: std.mem.Allocator, prefix: []const u8) Error![]Unread {
+    var statement = try db.prepare(
+        \\WITH RECURSIVE who(name) AS (
+        \\ SELECT min(recipient) FROM mail WHERE recipient >= ?1
+        \\ UNION ALL
+        \\ SELECT (SELECT min(recipient) FROM mail WHERE recipient > name) FROM who
+        \\ WHERE substr(name, 1, length(?1)) = ?1)
+        \\SELECT name, (SELECT count(*) FROM mail WHERE recipient = name AND read = 0) FROM who
+        \\ WHERE substr(name, 1, length(?1)) = ?1
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, prefix);
+    var rows: std.ArrayList(Unread) = .empty;
+    while (try statement.step()) {
+        const count: u32 = @intCast(statement.column_int(1));
+        if (count == 0) continue;
+        try rows.append(arena, .{
+            .recipient = try arena.dupe(u8, statement.column_text(0)),
+            .count = count,
+        });
+    }
+    return rows.items;
+}
+
+/// The oldest unread rows of `recipient`, at most `limit`, with their id, time, sender, text and
+/// call mark only: the app's list of held mail. Nothing is marked read.
 pub fn mail_unread_heads(
     db: Db,
     arena: std.mem.Allocator,
     recipient: []const u8,
     limit: u32,
 ) Error![]Mail {
-    var statement = try db.prepare("SELECT sender, text, call FROM mail " ++
+    var statement = try db.prepare("SELECT sender, text, call, id, at FROM mail " ++
         "WHERE recipient = ?1 AND read = 0 ORDER BY id LIMIT ?2");
     defer statement.finalize();
     try statement.bind_text(1, recipient);
@@ -1531,6 +1559,8 @@ pub fn mail_unread_heads(
             .sender = try arena.dupe(u8, statement.column_text(0)),
             .text = try arena.dupe(u8, statement.column_text(1)),
             .call = statement.column_int(2) != 0,
+            .id = statement.column_int(3),
+            .at = statement.column_int(4),
         });
     }
     return rows.items;
