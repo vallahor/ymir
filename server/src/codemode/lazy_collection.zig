@@ -2810,12 +2810,10 @@ fn wrap_rows_as_collection(
     }
     if (orig_skipped.kind == .table) {
         try value.raw_set_str(&ev.o, ev.arena, out, "skipped", orig_skipped);
-        var skipped: unified_grep.SkipCounts = .{};
-        inline for (comptime std.enums.values(unified_grep.SkipReason)) |reason| {
-            const count = value.raw_get_str(&ev.o, orig_skipped.u.t, @tagName(reason));
-            if (count.kind == .int) @field(skipped, @tagName(reason)) = @intCast(count.u.i);
+        const note = value.raw_get_str(&ev.o, orig_skipped.u.t, "text");
+        if (note.kind == .string) {
+            w.print("{s}\n", .{value.as_str(&ev.o, note)}) catch return error.OutOfMemory;
         }
-        w.writeAll(try unified_grep.skip_note(ev.arena, skipped)) catch return error.OutOfMemory;
     }
     try value.raw_set_str(&ev.o, ev.arena, out, "text", try value.str_copy(&ev.o, ev.arena, txt.written()));
     ev.o.tables.items(.meta)[@backingInt(out)] = .text;

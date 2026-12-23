@@ -27,15 +27,7 @@ pub const STATEMENT_LINES: u32 = 200;
 /// takes up to the raw read limit.
 pub const READ_WHOLE_MAX: usize = 1 << 20;
 
-/// The refusal of a file over READ_WHOLE_MAX.
-pub fn over_whole(arena: Allocator, path: []const u8, size: usize) Allocator.Error![]const u8 {
-    return arena.print(
-        "{s} is {d} bytes: over the {d} limit of a whole read; page it with " ++
-            "read{{path=..., lines={{a, b}}}}",
-        .{ path, size, READ_WHOLE_MAX },
-    );
-}
-
+const huge_edit = @import("huge_edit.zig");
 pub const unified_edit = @import("unified_edit.zig");
 pub const edit = unified_edit.edit;
 pub const edit_structured = unified_edit.edit_structured;
@@ -54,7 +46,22 @@ pub const Read = struct {
     binary: bool = false,
     image: bool = false,
     folder: bool = false,
+    /// The size of a file that is too large for `content` (huge_file.zig); `err` is set too.
+    huge_bytes: u64 = 0,
     err: []const u8 = "",
+};
+/// The matches of edit{} in a huge file, with the write that they need.
+pub const HugeScan = struct {
+    binary: bool = false,
+    /// Why there is no count; else `report` and `request` are set.
+    err: []const u8 = "",
+    report: huge_edit.Report = undefined,
+    request: huge_edit.Request = undefined,
+};
+/// The new content of one file: its text, or the steps that make it from the huge file.
+pub const NewContent = union(enum) {
+    text: []const u8,
+    huge: huge_edit.Request,
 };
 /// The files of one glob, or why the find failed.
 pub const Found = struct {
@@ -86,6 +93,31 @@ pub const Files = struct {
             globs: []const u8,
             limit: u32,
         ) Failure!Found,
+        /// The files of `list` that hold `text`, a literal of one line; null: not supported.
+        list_with: ?*const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            folders: []const []const u8,
+            globs: []const u8,
+            text: []const u8,
+            limit: u32,
+        ) Failure!Found = null,
+        /// Count the matches of `steps` in a huge file that `read` admitted. Set with `rewrite`
+        /// when `read` can give `huge_bytes`.
+        scan_huge: ?*const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+            steps: []const huge_edit.Step,
+            crlf_steps: bool,
+        ) Failure!HugeScan = null,
+        /// Write a huge file through the counted steps. "": written; else why not.
+        rewrite: ?*const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+            request: huge_edit.Request,
+        ) Failure![]const u8 = null,
         /// Claim the batch before the first write; "": granted.
         claim: ?*const fn (
             context: *anyopaque,
@@ -349,7 +381,7 @@ fn group_text(s: []const u8, ints: []const i64, base: usize, g: usize, groups: u
 }
 
 /// s with each match of `ints` replaced: raw, or with %0-%9 and %%.
-fn substitute(
+pub fn substitute(
     arena: Allocator,
     s: []const u8,
     repl: []const u8,
@@ -635,11 +667,14 @@ pub fn write_all(
     files: Files,
     name: []const u8,
     paths: []const []const u8,
-    contents: []const []const u8,
+    contents: []const NewContent,
 ) Failure!?Outcome {
     assert(paths.len == contents.len);
     for (paths, contents, 0..) |path, content, done| {
-        const err = try files.write(arena, path, content);
+        const err = switch (content) {
+            .text => |text| try files.write(arena, path, text),
+            .huge => |request| try files.vtable.rewrite.?(files.context, arena, path, request),
+        };
         if (err.len == 0) continue;
         if (done == 0) return try fail(arena, "{s}: {s}\nNo file was written.", .{ name, err });
         const written = try std.mem.join(arena, ", ", paths[0..done]);

@@ -22,6 +22,9 @@ const hit_role = @import("hit_role.zig");
 const edit_match = @import("edit_match.zig");
 const outcome_pieces = @import("outcome_pieces.zig");
 const line_diff = @import("line_diff.zig");
+const build_gate = @import("build_gate.zig");
+const huge_edit = @import("../codemode/huge_edit.zig");
+const huge_file = @import("../codemode/huge_file.zig");
 const Searcher = @import("../search/backends.zig");
 const Ignore = @import("../search/ignore.zig");
 const fff = @import("../search/fff.zig");
@@ -53,6 +56,9 @@ pub const RAW_BYTES_MAX: usize = 8 << 20;
 pub const RAW_PAGE_LINES_MAX: u32 = 1_000_000;
 /// A page fits the 1 MiB of a script's whole read, with 64 bytes of room for its fields.
 pub const RAW_PAGE_BYTES_MAX: usize = (1 << 20) - 64;
+/// The write buffer of a huge file's edit, and the disk space that it leaves free.
+const REWRITE_BUFFER_BYTES: usize = 256 << 10;
+const REWRITE_DISK_RESERVE_BYTES: u64 = 64 << 20;
 /// The read buffer of a raw page.
 const RAW_PAGE_BUFFER_BYTES: usize = 64 << 10;
 /// Bytes at the start of a file that decide whether it is binary.
@@ -67,7 +73,7 @@ pub const SEARCH_MS_MAX: u64 = 120_000;
 /// The most folders one walk opens.
 const WALK_FOLDERS_MAX: u32 = 20_000;
 /// The largest file grep searches; a larger one is skipped.
-pub const GREP_FILE_BYTES_MAX: usize = 4 << 20;
+pub const GREP_FILE_BYTES_MAX: usize = huge_file.NORMAL_BYTES_MAX;
 /// The hits, paths and entries shown by default and at most.
 pub const GREP_SHOWN_DEFAULT: u32 = 100;
 /// expand: match lines outside every definition listed after the rows at most.
@@ -108,6 +114,8 @@ pub const Search = struct {
 pub const WriteObserver = struct {
     context: *anyopaque,
     record_fn: *const fn (context: *anyopaque, full_path: []const u8, content: []const u8) void,
+    /// The write of a huge file, whose content is only on the disk; null: unobserved.
+    record_file_fn: ?*const fn (context: *anyopaque, full_path: []const u8) void = null,
 
     pub fn record(observer: WriteObserver, full_path: []const u8, content: []const u8) void {
         observer.record_fn(observer.context, full_path, content);
@@ -311,9 +319,15 @@ fn oversized_read(
     shown_path: []const u8,
     size: u64,
 ) error{OutOfMemory}!Result {
-    return fail(arena, "{s} is {d} bytes, over the {d} of read{{whole=true}}, nothing read: " ++
-        "stream it with for l, n in lines(path) do ... end (any size), or page it with " ++
-        "read{{path=..., lines={{a, b}}}}", .{ shown_path, size, RAW_BYTES_MAX });
+    return .{
+        .text = try arena.print(
+            "{s} is {d} bytes, over the {d} of read{{whole=true}}, nothing read: " ++
+                "read a part of it with read{{path=..., lines={{a, b}}}}",
+            .{ shown_path, size, RAW_BYTES_MAX },
+        ),
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{ .oversized = size }, .{}),
+        .failed = true,
+    };
 }
 
 /// A page starts at a line, or at the byte given by the page before it.
@@ -1266,6 +1280,112 @@ pub fn check_worktree_write(
     );
 }
 
+/// The `write` of an edit{} on a huge file: `rewrite` has the counted steps, and the file goes
+/// through them into the temp file of an atomic write. The old file stays until the end.
+pub fn rewrite(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    args: Args,
+    given: std.json.Value,
+    stop: *const std.atomic.Value(bool),
+) error{OutOfMemory}!Result {
+    const path = args.string("path") orelse return fail(arena, "path must be a string", .{});
+    if (std.mem.findScalar(u8, path, 0) != null)
+        return fail(arena, "path must not contain NUL bytes", .{});
+    const request = std.json.parseFromValueLeaky(
+        huge_edit.Request,
+        arena,
+        given,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail(arena, "invalid write arguments: rewrite: {t}", .{err}),
+    };
+    if (request.steps.len == 0 or request.steps.len > huge_edit.STEPS_MAX or
+        request.counts.len != request.steps.len)
+        return fail(arena, "invalid write arguments: rewrite: steps", .{});
+    for (request.steps) |step| if (step.find.len == 0 and step.delete.len == 0)
+        return fail(arena, "invalid write arguments: rewrite: an empty step", .{});
+    const io = context.io;
+    const full = try resolve(arena, context, path);
+    const shown_path = display(context, full);
+    var active = ActiveTarget.acquire(arena, context, full) catch |err|
+        return file_error(arena, shown_path, err);
+    defer active.deinit(io);
+    if (context.worktree_guard) |guard| {
+        if (try check_worktree_write(arena, io, guard, active.target.real_path)) |why|
+            return .{ .text = why, .failed = true };
+    }
+    var parent = active.target.prepare_write(io) catch |err|
+        return file_error(arena, shown_path, err);
+    defer parent.deinit(io);
+    const opened = write_target.open_read_nofollow_in(
+        io,
+        parent.dir,
+        active.target.leaf,
+    ) catch |err| return file_error(arena, shown_path, err);
+    defer opened.file.close(io);
+    const changed_text = "\"{s}\" changed after its matches were counted, nothing written: " ++
+        "make the same call again";
+    if (!huge_edit.Source.of(opened.stat).eql(request.source))
+        return fail(arena, changed_text, .{shown_path});
+
+    // The old file and the new one are both on the disk until the end.
+    const folder = std.fs.path.dirname(active.target.real_path) orelse "/";
+    if (build_gate.free_bytes(folder)) |free| {
+        const needed = request.out_bytes +| REWRITE_DISK_RESERVE_BYTES;
+        if (free < needed) return fail(
+            arena,
+            "{s}: the edit needs {d} MiB free on the disk for the new file, {d} MiB are free; " ++
+                "nothing written",
+            .{ shown_path, needed >> 20, free >> 20 },
+        );
+    }
+    var pending = write_target.PendingWrite.init(io, parent.dir, active.target.leaf) catch |err|
+        return file_error(arena, shown_path, err);
+    defer pending.deinit(io);
+    if (!write_target.keep_owner(opened.file, pending.file)) return fail(
+        arena,
+        "{s}: the new file cannot keep the owner of the old one, nothing written",
+        .{shown_path},
+    );
+    const buffer = try arena.alloc(u8, REWRITE_BUFFER_BYTES);
+    var writer = pending.file.writer(io, buffer);
+    var diagnostics: huge_edit.Diagnostics = .{};
+    const report = huge_edit.run(
+        std.heap.smp_allocator,
+        arena,
+        io,
+        opened.file,
+        request.source.size,
+        request.steps,
+        request.crlf,
+        .{ .stop = stop },
+        &writer.interface,
+        &diagnostics,
+    ) catch |err| return fail(arena, "{s}, nothing written", .{
+        try huge_edit.error_text(arena, shown_path, err, diagnostics),
+    });
+    writer.interface.flush() catch return fail(arena, "{s}, nothing written", .{
+        try huge_edit.error_text(arena, shown_path, error.WriteFailed, diagnostics),
+    });
+    // The path must still name the file that was read, with the bytes that were read.
+    const after = (write_target.stat_leaf_nofollow(
+        io,
+        parent.dir,
+        active.target.leaf,
+    ) catch |err| return file_error(arena, shown_path, err)) orelse
+        return fail(arena, changed_text, .{shown_path});
+    if (!huge_edit.Source.of(after).eql(request.source) or
+        !std.mem.eql(u32, report.counts, request.counts))
+        return fail(arena, changed_text, .{shown_path});
+    pending.commit(io) catch |err| return file_error(arena, shown_path, err);
+    if (context.write_observer) |observer| {
+        if (observer.record_file_fn) |record_file| record_file(observer.context, full);
+    }
+    return .{ .text = try arena.print("Wrote {s}", .{shown_path}) };
+}
+
 pub fn write(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -1894,10 +2014,10 @@ fn edit_batch(
     if (context.write_observer) |observer| observer.record(full, content);
     const count = replacements.items.len;
     var text: std.ArrayList(u8) = .empty;
-    try text.print(arena, "Edited {s} ({d} {s})", .{ shown_path, count, if (count == 1)
+    try text.print(arena, "Edited {s} ({d} {s}{s})", .{ shown_path, count, if (count == 1)
         "change"
     else
-        "changes" });
+        "changes", try huge_size(arena, content.len) });
     for (mapped.items) |number| {
         if (number == 2) {
             try text.appendSlice(arena, "; edit 2 matched the original text; applied after edit 1");
@@ -1924,6 +2044,12 @@ fn edit_batch(
         }),
     };
     return .{ .text = text.items, .details_json = details };
+}
+
+/// `, huge file: 11.8 MiB` for the receipt of an edit; "" for a normal file.
+fn huge_size(arena: std.mem.Allocator, bytes: usize) error{OutOfMemory}![]const u8 {
+    if (bytes <= huge_file.NORMAL_BYTES_MAX) return "";
+    return arena.print(", huge file: {s}", .{try huge_file.size_text(arena, bytes)});
 }
 
 const LineBound = struct {
@@ -2203,10 +2329,11 @@ fn apply_position_edits(
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     const count = splices.items.len;
-    w.print("Edited {s} ({d} {s})", .{
+    w.print("Edited {s} ({d} {s}{s})", .{
         shown_path,
         count,
         if (count == 1) "change" else "changes",
+        try huge_size(arena, content.len),
     }) catch return error.OutOfMemory;
 
     var delta: i64 = 0;
@@ -3823,7 +3950,8 @@ const NativeScanShared = struct {
                     );
                 };
                 const data = loaded catch |err| switch (err) {
-                    error.WrongObject, error.FileNotFound, error.StreamTooLong => continue,
+                    error.WrongObject, error.FileNotFound => continue,
+                    error.StreamTooLong, error.FileTooBig => continue,
                     error.OutOfMemory => {
                         shared.oom.store(true, .release);
                         return;
@@ -5239,6 +5367,7 @@ pub fn grep(
             error.StreamTooLong => if (records != null) "" else continue,
             else => |cause| if (records != null) "" else {
                 if (context.library_root != null or is_link(context.io, file_full)) continue;
+                if (cause == error.FileTooBig and kind == .directory) continue;
                 return fail(arena, "cannot read {s}: {s}", .{
                     file_full,
                     missing_path.word(cause),

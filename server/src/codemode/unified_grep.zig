@@ -31,7 +31,9 @@ const universal = @import("../syntax/universal.zig");
 const ts = @import("../syntax/ts.zig");
 const context_budget = @import("context_budget.zig");
 const surface = @import("surface.zig");
+const GREP_FIELDS_TEXT = @import("tool_fields.zig").GREP_FIELDS_TEXT;
 const file_helpers = @import("file_helpers.zig");
+const huge_file = @import("huge_file.zig");
 const unified_edit = @import("unified_edit.zig");
 const SyntaxKind = file_helpers.Kind;
 const TreeClassifier = unified_edit.TreeClassifier;
@@ -59,9 +61,18 @@ pub const CONTEXT_MAX: u32 = 20;
 /// Maximum patterns in a single `grep{patterns={...}}` call.
 pub const PATTERNS_MAX: usize = 256;
 /// Maximum paths in a single `grep{paths={...}}` call.
-pub const PATHS_MAX: usize = 512;
-/// Maximum file size scanned during content grep (4 MiB).
-pub const FILE_BYTES_MAX: usize = 4 << 20;
+pub const PATHS_MAX: usize = 16_384;
+/// Maximum file size that a content grep takes whole; `HugeScan` searches a larger one.
+pub const FILE_BYTES_MAX: usize = huge_file.NORMAL_BYTES_MAX;
+/// A file over this size never leaves a search on the word of the fff index alone: the library
+/// leaves large files out of its own grep.
+const FFF_FILE_BYTES_MAX: usize = 4 << 20;
+/// A longer line is not kept in a row: the row holds an excerpt around the match.
+const ROW_LINE_BYTES_MAX: usize = 64 << 10;
+/// Most text that the rows of the huge files of one search hold together.
+const HUGE_ROW_BYTES_MAX: usize = 8 << 20;
+/// Most bytes read before and after a match in a huge file for its context lines.
+const HUGE_CONTEXT_BYTES: usize = 64 << 10;
 /// Maximum bytes probed for binary NUL detection.
 pub const BINARY_PROBE_BYTES: usize = 8192;
 /// Bytes a search of a binary or large file holds at a time.
@@ -84,9 +95,9 @@ comptime {
 /// Most bytes of one match in a binary or large file that a row holds.
 const BINARY_MATCH_BYTES_MAX: usize = 4096;
 /// Maximum directories visited during a single walk.
-pub const WALK_DIRS_MAX: u32 = 16_384;
+pub const WALK_DIRS_MAX: u32 = 131_072;
 /// Maximum candidate files visited during a single walk.
-pub const WALK_FILES_MAX: u32 = 50_000;
+pub const WALK_FILES_MAX: u32 = 500_000;
 /// Default rendered text byte budget when no `ContextBudget` is active.
 pub const DEFAULT_OUTPUT_BYTES: usize = 16 * 1024;
 /// Maximum snippet bytes rendered per matching line.
@@ -96,9 +107,9 @@ const FFF_FILES_FETCH_MAX: u32 = 4096;
 /// Default deadline for in-process `libfff_c` queries (ms).
 const FFF_DEADLINE_MS: u64 = 5_000;
 /// Most files of fff's index listed for one content prefilter: a larger index narrows nothing.
-const FFF_PREFILTER_INDEX_MAX: u32 = WALK_FILES_MAX;
+const FFF_PREFILTER_INDEX_MAX: u32 = 50_000;
 /// Most matched files (one hit a file) of one fff content prefilter: more narrows nothing.
-const FFF_PREFILTER_HITS_MAX: u32 = WALK_FILES_MAX;
+const FFF_PREFILTER_HITS_MAX: u32 = 50_000;
 /// Shortest required literal worth an fff prefilter: shorter ones are in nearly every file.
 const FFF_PREFILTER_LITERAL_MIN: usize = 2;
 /// Seconds a file's mtime must lie in the past before fff's content of it may drop it: a write
@@ -162,6 +173,7 @@ const RequestField = enum {
     multiline,
     kinds,
     binary,
+    huge,
     exclude,
     expect,
     always,
@@ -204,7 +216,7 @@ pub const GrepError = Allocator.Error || error{
     Canceled,
     Timeout,
     IoError,
-    /// The path is a file that the search leaves out: binary, or over FILE_BYTES_MAX.
+    /// The path is a binary file, which the search leaves out.
     SkippedFile,
     /// The pattern needs too much work even on the smallest part of a long run of text.
     RegexTooLarge,
@@ -233,8 +245,10 @@ pub const GrepRequest = struct {
     extract: bool = false,
     multiline: ?bool = null,
     kinds: KindMask = .{},
-    /// Also search binary files and files over FILE_BYTES_MAX, one excerpt for each match.
+    /// Also search binary files, one excerpt for each match.
     binary: bool = false,
+    /// Also search text files over FILE_BYTES_MAX, a window at a time.
+    huge: bool = false,
     exclude: []const []const u8 = &.{},
     /// Optional internal cap override (used by `group`/`agg`/Lua working set to scan past `MAX_RESULTS_CAP`).
     scan_max: ?u32 = null,
@@ -265,6 +279,8 @@ pub const GrepContext = struct {
     allows_read: ?ReadGate = null,
     /// Set by `execute` for its own scans.
     skips: ?*SkipLog = null,
+    walk_dirs_max: u32 = WALK_DIRS_MAX,
+    walk_files_max: u32 = WALK_FILES_MAX,
 };
 
 /// The read check of one absolute candidate path; false skips the file.
@@ -285,12 +301,15 @@ pub const ReadGate = struct {
 pub const SkipReason = enum {
     binary,
     too_large,
+    /// The file could not be read to its end.
+    unreadable,
 
     pub fn label(reason: SkipReason) []const u8 {
-        comptime assert(FILE_BYTES_MAX == 4 << 20);
+        comptime assert(FILE_BYTES_MAX == 8 << 20);
         return switch (reason) {
             .binary => "binary",
-            .too_large => "over 4 MiB",
+            .too_large => "over 8 MiB",
+            .unreadable => "unreadable",
         };
     }
 };
@@ -299,9 +318,17 @@ pub const SkipReason = enum {
 pub const SkipCounts = struct {
     binary: u32 = 0,
     too_large: u32 = 0,
+    unreadable: u32 = 0,
+    /// The largest of the `too_large` files, the largest first.
+    largest: []const LargeFile = &.{},
+    /// The huge files that the call did search, the largest first.
+    searched: []const LargeFile = &.{},
+
+    pub const LargeFile = struct { path: []const u8, bytes: u64 };
+    const LARGEST_MAX: usize = 3;
 
     pub fn total(counts: SkipCounts) u32 {
-        return counts.binary + counts.too_large;
+        return counts.binary + counts.too_large + counts.unreadable;
     }
 };
 
@@ -310,10 +337,12 @@ pub const SkipCounts = struct {
 const SkipLog = struct {
     gpa: Allocator,
     mutex: Io.Mutex = .init,
-    files: std.hash_map.String(SkipReason) = .empty,
+    files: std.hash_map.String(LeftOut) = .empty,
     /// The files with a text that needs more regex work than a run may do: their matches are not
     /// known, so the call fails and names them.
     over_limit: std.hash_map.String(void) = .empty,
+
+    const LeftOut = struct { reason: SkipReason, bytes: u64 };
 
     fn deinit(log: *SkipLog) void {
         log.over_limit.deinit(log.gpa);
@@ -321,10 +350,10 @@ const SkipLog = struct {
     }
 
     /// `path` must live as long as the log.
-    fn add(log: *SkipLog, io: Io, path: []const u8, reason: SkipReason) Allocator.Error!void {
+    fn add(log: *SkipLog, io: Io, path: []const u8, file: LeftOut) Allocator.Error!void {
         log.mutex.lockUncancelable(io);
         defer log.mutex.unlock(io);
-        try log.files.put(log.gpa, path, reason);
+        try log.files.put(log.gpa, path, file);
     }
 
     fn add_over_limit(log: *SkipLog, io: Io, path: []const u8) Allocator.Error!void {
@@ -345,28 +374,80 @@ const SkipLog = struct {
         return try arena.print("{s} and {d} more files", .{ first, others });
     }
 
-    fn counts(log: *const SkipLog) SkipCounts {
+    /// The files that stay without a search after `add_left_out`.
+    fn counts(log: *const SkipLog, arena: Allocator, req: GrepRequest) Allocator.Error!SkipCounts {
         var out: SkipCounts = .{};
-        var reasons = log.files.valueIterator();
-        while (reasons.next()) |reason| switch (reason.*) {
-            .binary => out.binary += 1,
-            .too_large => out.too_large += 1,
-        };
+        var large: std.ArrayList(SkipCounts.LargeFile) = .empty;
+        var searched: std.ArrayList(SkipCounts.LargeFile) = .empty;
+        var files = log.files.iterator();
+        while (files.next()) |entry| {
+            const file = entry.value_ptr.*;
+            if (searches_left_out(req, entry.key_ptr.*, file.reason)) {
+                if (file.reason == .too_large) {
+                    try searched.append(arena, .{ .path = entry.key_ptr.*, .bytes = file.bytes });
+                }
+                continue;
+            }
+            switch (file.reason) {
+                .binary => out.binary += 1,
+                .too_large => {
+                    out.too_large += 1;
+                    try large.append(arena, .{ .path = entry.key_ptr.*, .bytes = file.bytes });
+                },
+                .unreadable => out.unreadable += 1,
+            }
+        }
+        std.mem.sortUnstable(SkipCounts.LargeFile, large.items, {}, larger);
+        out.largest = large.items[0..@min(large.items.len, SkipCounts.LARGEST_MAX)];
+        std.mem.sortUnstable(SkipCounts.LargeFile, searched.items, {}, larger);
+        out.searched = searched.items;
         return out;
     }
 
-    fn sorted_paths(log: *const SkipLog, arena: Allocator) Allocator.Error![]const []const u8 {
-        const out = try arena.alloc([]const u8, log.files.count());
-        var paths = log.files.keyIterator();
-        for (out) |*path| path.* = paths.next().?.*;
-        std.mem.sortUnstable([]const u8, out, {}, path_less);
-        return out;
+    fn larger(_: void, a: SkipCounts.LargeFile, b: SkipCounts.LargeFile) bool {
+        if (a.bytes != b.bytes) return a.bytes > b.bytes;
+        return path_less({}, a.path, b.path);
+    }
+
+    /// The left out files that `req` asks for, in path order.
+    fn wanted_paths(
+        log: *const SkipLog,
+        arena: Allocator,
+        req: GrepRequest,
+    ) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        var files = log.files.iterator();
+        while (files.next()) |entry| {
+            const path = entry.key_ptr.*;
+            if (!searches_left_out(req, path, entry.value_ptr.reason)) continue;
+            try out.append(arena, path);
+        }
+        std.mem.sortUnstable([]const u8, out.items, {}, path_less);
+        return out.items;
     }
 
     fn path_less(_: void, a: []const u8, b: []const u8) bool {
         return std.mem.order(u8, a, b) == .lt;
     }
 };
+
+/// Whether `req` asks for the search of a file that the text scan left out: `binary` and `huge`
+/// ask for each file of their kind, and a huge file that the caller names needs no flag.
+fn searches_left_out(req: GrepRequest, path: []const u8, reason: SkipReason) bool {
+    return switch (reason) {
+        .binary => req.binary,
+        .too_large => req.huge or is_named(req, path),
+        .unreadable => false,
+    };
+}
+
+fn is_named(req: GrepRequest, path: []const u8) bool {
+    if (std.mem.eql(u8, normalize_base_path(req.path), path)) return true;
+    for (req.paths) |named| {
+        if (std.mem.eql(u8, normalize_base_path(named), path)) return true;
+    }
+    return false;
+}
 
 /// The candidates `ctx.allows_read` admits; all of them when it is null.
 fn filter_readable(
@@ -404,6 +485,8 @@ pub const ContentRow = struct {
     captures: []const ?[]const u8 = &.{},
     symbol: ?[]const u8 = null,
     kind: ?[]const u8 = null,
+    /// The tag of the whole line when `text` is an excerpt of it.
+    tag: ?[2]u8 = null,
     /// How the match uses the pattern's word: a definition, a call, a use, and so on.
     role: hit_role.Role,
     before: []const ContextLine = &.{},
@@ -534,6 +617,8 @@ const InvalidRequestDetail = union(enum) {
     mutually_exclusive: struct { a: RequestField, b: RequestField },
     count_without_pattern,
     invalid_lines,
+    /// The field needs the whole text of a file that is searched a window at a time.
+    needs_whole_file: struct { field: RequestField, path: []const u8 },
     fn format(self: InvalidRequestDetail, buf: []u8) []const u8 {
         return switch (self) {
             .invalid_json => "malformed JSON",
@@ -580,6 +665,24 @@ const InvalidRequestDetail = union(enum) {
             ) catch "mutually exclusive fields",
             .count_without_pattern => "count=true requires pattern or patterns",
             .invalid_lines => "lines must be {first, last} with 1 <= first <= last",
+            .needs_whole_file => |nw| switch (nw.field) {
+                .multiline => std.fmt.bufPrint(
+                    buf,
+                    "a match over several lines does not work in a file {s} ({s}); search " ++
+                        "for one line of it, then read{{path=, lines={{a,b}}}}",
+                    .{ SkipReason.too_large.label(), nw.path },
+                ),
+                else => std.fmt.bufPrint(
+                    buf,
+                    "{s} does not work in a file {s} ({s}); remove {s}",
+                    .{
+                        @tagName(nw.field),
+                        SkipReason.too_large.label(),
+                        nw.path,
+                        @tagName(nw.field),
+                    },
+                ),
+            } catch "multiline and kinds do not work in a file over 8 MiB",
         };
     }
 };
@@ -761,6 +864,10 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
             .binary => {
                 if (v != .bool) return fail_type(.binary, .boolean);
                 req.binary = v.bool;
+            },
+            .huge => {
+                if (v != .bool) return fail_type(.huge, .boolean);
+                req.huge = v.bool;
             },
             .kinds => {
                 var mask: KindMask = .{ .code = false, .comment = false, .string = false };
@@ -1011,16 +1118,14 @@ pub fn format_error(
                 break :blk std.fmt.allocPrint(
                     arena,
                     "Error: invalid grep request arguments. {s}.\n" ++
-                        "Next step: pass pattern?, patterns?, path?, paths?, glob?, ext?, " ++
-                        "regex?, case?, count?, depth?, limit?/max?, context?, lines?.",
+                        "Next step: pass only " ++ GREP_FIELDS_TEXT ++ ".",
                     .{msg},
                 );
             }
             break :blk std.fmt.allocPrint(
                 arena,
                 "Error: invalid grep request arguments.\n" ++
-                    "Next step: pass pattern?, patterns?, path?, paths?, glob?, ext?, regex?, " ++
-                    "case?, count?, depth?, limit?/max?, context?, lines?.",
+                    "Next step: pass only " ++ GREP_FIELDS_TEXT ++ ".",
                 .{},
             );
         },
@@ -1088,25 +1193,41 @@ fn direct_file(req: GrepRequest, candidates: []const CandidateFile) ?[]const u8 
     return if (std.mem.eql(u8, path, normalize_base_path(raw_path))) path else null;
 }
 
+/// `a.log 412 MiB, b.log 9.1 MiB`.
+fn large_names(arena: Allocator, files: []const SkipCounts.LargeFile) Allocator.Error![]const u8 {
+    var names: std.ArrayList(u8) = .empty;
+    for (files, 0..) |file, index| try names.print(
+        arena,
+        "{s}{s} {s}",
+        .{ if (index > 0) ", " else "", file.path, try huge_file.size_text(arena, file.bytes) },
+    );
+    return names.items;
+}
+
 /// The line that counts the files a search left out.
 pub fn skip_note(arena: Allocator, skipped: SkipCounts) Allocator.Error![]const u8 {
     assert(skipped.total() > 0);
-    const comma = if (skipped.binary > 0 and skipped.too_large > 0) ", " else "";
-    const binary = if (skipped.binary > 0)
-        try arena.print("{d} {s}", .{ skipped.binary, SkipReason.binary.label() })
-    else
-        "";
-    const too_large = if (skipped.too_large > 0)
-        try arena.print("{d} {s}", .{ skipped.too_large, SkipReason.too_large.label() })
-    else
-        "";
-    return std.mem.concat(arena, u8, &.{
-        "skipped: ",
-        binary,
-        comma,
-        too_large,
-        " (binary=true searches them)\n",
-    });
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (skipped.binary > 0) try parts.append(arena, try arena.print(
+        "{d} {s} (binary=true searches them)",
+        .{ skipped.binary, SkipReason.binary.label() },
+    ));
+    if (skipped.too_large > 0) {
+        try parts.append(arena, try arena.print(
+            "{d} {s}: {s}{s} (huge=true searches them)",
+            .{
+                skipped.too_large,
+                SkipReason.too_large.label(),
+                try large_names(arena, skipped.largest),
+                if (skipped.too_large > skipped.largest.len) ", ..." else "",
+            },
+        ));
+    }
+    if (skipped.unreadable > 0) try parts.append(arena, try arena.print(
+        "{d} {s}",
+        .{ skipped.unreadable, SkipReason.unreadable.label() },
+    ));
+    return arena.print("skipped: {s}\n", .{try std.mem.join(arena, ", ", parts.items)});
 }
 
 /// Executes a unified `grep{}` request over `ctx` using in-process search (zero subprocesses).
@@ -1271,11 +1392,12 @@ pub fn execute(
                     text_max_rows,
                     out_budget,
                 );
-                if (effective_req.binary) try add_binary_matches(
+                try add_left_out(
                     arena,
                     scratch_gpa,
                     ctx,
                     root_dir,
+                    effective_req,
                     pattern,
                     matcher,
                     ignore_case,
@@ -1316,11 +1438,12 @@ pub fn execute(
                     text_max_rows,
                     out_budget,
                 );
-                if (effective_req.binary) try add_binary_matches(
+                try add_left_out(
                     arena,
                     scratch_gpa,
                     ctx,
                     root_dir,
+                    effective_req,
                     pattern,
                     matcher,
                     ignore_case,
@@ -1363,7 +1486,7 @@ pub fn execute(
                     u8,
                     &.{ LITERAL_ALTERNATIVES_NOTE, alt_result.text },
                 );
-                return alt_result;
+                result = alt_result;
             }
         }
     }
@@ -1384,14 +1507,34 @@ pub fn execute(
         last_error_detail.set(error.RegexTooLarge, "", files);
         return error.RegexTooLarge;
     }
-    const skipped = skips.counts();
-    if (skipped.total() > 0 and !effective_req.binary) {
+    if (try unentered.partial_note(arena)) |note| {
+        result.text = try std.mem.concat(arena, u8, &.{
+            std.mem.trimEnd(u8, result.text, "\n"), "\n", note, "\n",
+        });
+    }
+    const skipped = try skips.counts(arena, effective_req);
+    if (skipped.searched.len > 0) result.text = try arena.print("{s}\nhuge file: {s}{s}\n", .{
+        std.mem.trimEnd(u8, result.text, "\n"),
+        try large_names(arena, skipped.searched[0..@min(
+            skipped.searched.len,
+            SkipCounts.LARGEST_MAX,
+        )]),
+        if (skipped.searched.len > SkipCounts.LARGEST_MAX) ", ..." else "",
+    });
+    if (skipped.total() > 0) {
         if (direct_file(effective_req, candidates)) |path| {
-            const reason: SkipReason = if (skipped.binary > 0) .binary else .too_large;
-            last_error_detail.set(error.SkippedFile, path, reason.label());
+            if (skipped.unreadable > 0) return error.IoError;
+            last_error_detail.set(error.SkippedFile, path, SkipReason.binary.label());
             return error.SkippedFile;
         }
         result.skipped = skipped;
+        if (result.total == 0 and skipped.too_large > 0) result.text = try std.mem.replaceOwned(
+            u8,
+            arena,
+            result.text,
+            "No matches.",
+            "No matches in the files searched.",
+        );
         result.text = try std.mem.concat(arena, u8, &.{
             std.mem.trimEnd(u8, result.text, "\n"),
             "\n",
@@ -1559,11 +1702,12 @@ fn run_multi_pattern(
             ),
             .files => unreachable,
         };
-        if (req.binary) try add_binary_matches(
+        try add_left_out(
             arena,
             scratch_gpa,
             ctx,
             root_dir,
+            sub_req,
             pat,
             matcher,
             ic,
@@ -1914,12 +2058,81 @@ fn discover_files(
     return walk_dir(arena, ctx, root_dir, norm_base, req, unentered);
 }
 
-/// The dependency folders that a search did not enter.
+/// The folders that a search did not enter: dependencies, and what is over a walk limit.
 pub const Unentered = struct {
     shown: std.ArrayList([]const u8) = .empty,
     total: u32 = 0,
+    /// The folders that the walk did not reach before its limit, in path order: a search with
+    /// them as `path` goes on where this one stopped.
+    cut: []const []const u8 = &.{},
+    /// The files found before the walk stopped at its limit.
+    cut_files: usize = 0,
+    /// The folders that did not open.
+    unreadable: u32 = 0,
 
     const SHOWN_MAX: u32 = 3;
+
+    fn cut_at(
+        unentered: *Unentered,
+        arena: Allocator,
+        frames: []const WalkFrame,
+        files: usize,
+    ) Allocator.Error!void {
+        assert(frames.len > 0);
+        const folders = try arena.alloc([]const u8, unentered.cut.len + frames.len);
+        @memcpy(folders[0..unentered.cut.len], unentered.cut);
+        for (folders[unentered.cut.len..], 0..) |*folder, index| {
+            const path = frames[frames.len - 1 - index].rel_dir;
+            folder.* = if (path.len == 0) "." else path;
+        }
+        unentered.cut = folders;
+        unentered.cut_files += files;
+    }
+
+    /// The note of a search that did not see each file; null: it saw them all.
+    pub fn partial_note(unentered: Unentered, arena: Allocator) Allocator.Error!?[]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        if (unentered.cut.len > 0) {
+            const shown = unentered.cut[0..@min(unentered.cut.len, SHOWN_MAX)];
+            try out.print(
+                arena,
+                "partial: stopped after {d} files; {d} folders not searched ({s}{s}): {s}",
+                .{
+                    unentered.cut_files,
+                    unentered.cut.len,
+                    try std.mem.join(arena, ", ", shown),
+                    if (shown.len < unentered.cut.len) ", ..." else "",
+                    if (unentered.cut.len <= PATHS_MAX)
+                        "search them with path=r.not_searched (r is this result)"
+                    else
+                        "search one folder at a time with path=",
+                },
+            );
+        }
+        if (unentered.unreadable > 0) {
+            if (out.items.len > 0) try out.append(arena, '\n');
+            try out.print(arena, "partial: {d} unreadable folders not searched", .{
+                unentered.unreadable,
+            });
+        }
+        return if (out.items.len > 0) out.items else null;
+    }
+
+    /// `partial_note` in a few words, for a caller that has a note of its own.
+    pub fn partial_reason(unentered: Unentered, arena: Allocator) Allocator.Error![]const u8 {
+        assert(unentered.is_partial());
+        if (unentered.cut.len == 0) return arena.print("{d} unreadable folders", .{
+            unentered.unreadable,
+        });
+        return arena.print("the walk stopped after {d} files, {d} folders not searched", .{
+            unentered.cut_files,
+            unentered.cut.len,
+        });
+    }
+
+    pub fn is_partial(unentered: Unentered) bool {
+        return unentered.cut.len > 0 or unentered.unreadable > 0;
+    }
 
     fn add(unentered: *Unentered, arena: Allocator, folder: []const u8) Allocator.Error!void {
         for (unentered.shown.items) |known| if (std.mem.eql(u8, known, folder)) return;
@@ -2160,7 +2373,7 @@ fn narrow_candidates(
     var text_files: std.hash_map.String(FffCopy) = .empty;
     try text_files.ensureTotalCapacity(arena, @intCast(indexed.len));
     for (indexed) |file| {
-        if (!file.is_binary and file.size <= FILE_BYTES_MAX) text_files.putAssumeCapacity(
+        if (!file.is_binary and file.size <= FFF_FILE_BYTES_MAX) text_files.putAssumeCapacity(
             file.relative_path,
             .{ .size = file.size, .modified_s = file.modified },
         );
@@ -2248,12 +2461,25 @@ fn walk_dir(
 
     while (stack.items.len > 0) {
         try check_limits(ctx);
-        if (dirs_visited >= WALK_DIRS_MAX or out.items.len >= WALK_FILES_MAX) break;
+        // A folder is walked whole or not at all, so the folders left on the stack are exactly
+        // what the walk did not reach.
+        if (dirs_visited >= ctx.walk_dirs_max or out.items.len >= ctx.walk_files_max) {
+            try unentered.cut_at(arena, stack.items, out.items.len);
+            break;
+        }
         dirs_visited += 1;
 
         const frame = stack.pop().?;
         const target_dir = if (frame.rel_dir.len == 0) "." else frame.rel_dir;
-        var dir = root_dir.openDir(ctx.io, target_dir, .{ .iterate = true }) catch continue;
+        var dir = root_dir.openDir(ctx.io, target_dir, .{ .iterate = true }) catch |err|
+            switch (err) {
+                error.Canceled => return error.Canceled,
+                error.FileNotFound => continue,
+                else => {
+                    unentered.unreadable += 1;
+                    continue;
+                },
+            };
         defer dir.close(ctx.io);
 
         const folder = try file_query.enter_ignores(
@@ -2269,7 +2495,13 @@ fn walk_dir(
         var child_files: std.ArrayList(CandidateFile) = .empty;
 
         var iter = dir.iterate();
-        while (iter.next(ctx.io) catch null) |entry| {
+        while (iter.next(ctx.io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => failed: {
+                unentered.unreadable += 1;
+                break :failed null;
+            },
+        }) |entry| {
             if (entry.kind == .sym_link) continue;
             const child_rel = try join_rel(arena, frame.rel_dir, entry.name);
             const is_dir = entry.kind == .directory;
@@ -2295,10 +2527,7 @@ fn walk_dir(
         }
 
         std.mem.sortUnstable(CandidateFile, child_files.items, {}, candidate_less);
-        for (child_files.items) |cf| {
-            if (out.items.len >= WALK_FILES_MAX) break;
-            try out.append(arena, cf);
-        }
+        try out.appendSlice(arena, child_files.items);
 
         std.mem.sortUnstable([]const u8, child_dirs.items, {}, path_desc);
         for (child_dirs.items) |sub_dir| {
@@ -2372,6 +2601,7 @@ const RawContentHit = struct {
     col: u32,
     text: []const u8,
     match: []const u8,
+    tag: ?[2]u8,
     before: []const ContextLine,
     after: []const ContextLine,
 };
@@ -2510,14 +2740,13 @@ fn scan_content_shard_inner(
                     )
                 else
                     &[_]ContextLine{};
-                const m_start = @min(hit.line_text.len, @as(usize, hit.col - 1));
-                const m_end = @min(hit.line_text.len, m_start + hit.match_len);
-                const dup_text = try keep.dupe(u8, hit.line_text);
+                const kept: KeptLine = try .of(keep, hit.line_text, hit.col - 1, hit.match_len);
                 try file_raw.append(keep, .{
                     .line = line_num,
                     .col = hit.col,
-                    .text = dup_text,
-                    .match = dup_text[m_start..m_end],
+                    .text = kept.text,
+                    .match = kept.match,
+                    .tag = kept.tag,
                     .before = before,
                     .after = after,
                 });
@@ -2559,14 +2788,13 @@ fn scan_content_shard_inner(
                     try collect_context(keep, lines, idx, ctx_lines, false)
                 else
                     &[_]ContextLine{};
-                const dup_text = try keep.dupe(u8, line_text);
-                const m_start = @min(dup_text.len, @as(usize, lm.col - 1));
-                const m_end = @min(dup_text.len, m_start + lm.match.len);
+                const kept: KeptLine = try .of(keep, line_text, lm.col - 1, lm.match.len);
                 try file_raw.append(keep, .{
                     .line = @intCast(idx + 1),
                     .col = lm.col,
-                    .text = dup_text,
-                    .match = dup_text[m_start..m_end],
+                    .text = kept.text,
+                    .match = kept.match,
+                    .tag = kept.tag,
                     .before = before,
                     .after = after,
                 });
@@ -2710,13 +2938,13 @@ fn run_content_mode_parallel(
                 const role = hit_role.of(
                     fm.rel_path,
                     h.text,
-                    h.col - 1,
+                    match_offset(h.text, h.match) orelse (h.col - 1),
                     entries,
                     sym_name orelse "",
                     h.line,
                 );
                 const dup_text = try arena.dupe(u8, h.text);
-                const m_start = @min(dup_text.len, @as(usize, h.col - 1));
+                const m_start = match_offset(h.text, h.match) orelse dup_text.len;
                 const m_end = @min(dup_text.len, m_start + h.match.len);
                 try rows.append(arena, .{
                     .path = fm.rel_path,
@@ -2724,6 +2952,7 @@ fn run_content_mode_parallel(
                     .col = h.col,
                     .text = dup_text,
                     .match = dup_text[m_start..m_end],
+                    .tag = h.tag,
                     .symbol = sym_name,
                     .kind = sym_kind,
                     .role = role,
@@ -2899,15 +3128,14 @@ fn run_content_mode(
                     )
                 else
                     &[_]ContextLine{};
-                const dup_text = try arena.dupe(u8, hit.line_text);
-                const m_start = @min(dup_text.len, @as(usize, hit.col - 1));
-                const m_end = @min(dup_text.len, m_start + hit.match_len);
+                const kept: KeptLine = try .of(arena, hit.line_text, hit.col - 1, hit.match_len);
                 try rows.append(arena, .{
                     .path = cand.rel_path,
                     .line = line_num,
                     .col = hit.col,
-                    .text = dup_text,
-                    .match = dup_text[m_start..m_end],
+                    .text = kept.text,
+                    .match = kept.match,
+                    .tag = kept.tag,
                     .symbol = sym_name,
                     .kind = sym_kind,
                     .role = role,
@@ -3001,16 +3229,15 @@ fn run_content_mode(
                     try collect_context(arena, lines, idx, ctx_lines, false)
                 else
                     &[_]ContextLine{};
-                const dup_text = try arena.dupe(u8, line_text);
-                const m_start = @min(dup_text.len, @as(usize, lm.col - 1));
-                const m_end = @min(dup_text.len, m_start + lm.match.len);
+                const kept: KeptLine = try .of(arena, line_text, lm.col - 1, lm.match.len);
                 const dup_caps = try dupe_captures(arena, lm.captures);
                 try rows.append(arena, .{
                     .path = cand.rel_path,
                     .line = line_num,
                     .col = lm.col,
-                    .text = dup_text,
-                    .match = dup_text[m_start..m_end],
+                    .text = kept.text,
+                    .match = kept.match,
+                    .tag = kept.tag,
                     .captures = dup_caps,
                     .symbol = sym_name,
                     .kind = sym_kind,
@@ -3414,6 +3641,10 @@ fn open_allowed(
 ) (Allocator.Error || error{Canceled})!?Io.File {
     const file = confine.open_regular_path(ctx.io, root_dir, rel_path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
+        error.Refused => {
+            _ = try skip_file(ctx, rel_path, .unreadable, 0);
+            return null;
+        },
         else => return null,
     };
     var allowed = false;
@@ -3454,18 +3685,31 @@ fn read_text(
     defer file.close(io);
 
     const st = file.stat(io) catch return null;
-    if (st.size > FILE_BYTES_MAX) return skip_file(ctx, rel_path, .too_large);
+    if (st.size > FILE_BYTES_MAX) {
+        var probe: [BINARY_PROBE_BYTES]u8 = undefined;
+        const got = file.readPositionalAll(io, &probe, 0) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return skip_file(ctx, rel_path, .unreadable, st.size),
+        };
+        const binary = std.mem.findScalar(u8, probe[0..got], 0) != null;
+        return skip_file(ctx, rel_path, if (binary) .binary else .too_large, st.size);
+    }
 
     var reader_buf: [8192]u8 = undefined;
     var reader = file.reader(io, &reader_buf);
     const bytes = reader.interface.allocRemaining(arena, .limited(FILE_BYTES_MAX)) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return skip_file(ctx, rel_path, .too_large),
-            else => return null,
+            error.StreamTooLong => return skip_file(ctx, rel_path, .too_large, st.size),
+            error.ReadFailed => {
+                if (reader.err) |cause| if (cause == error.Canceled) return error.Canceled;
+                return skip_file(ctx, rel_path, .unreadable, st.size);
+            },
         };
     const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
-    if (std.mem.findScalar(u8, probe, 0) != null) return skip_file(ctx, rel_path, .binary);
+    if (std.mem.findScalar(u8, probe, 0) != null) {
+        return skip_file(ctx, rel_path, .binary, st.size);
+    }
     return bytes;
 }
 
@@ -3589,18 +3833,21 @@ fn skip_file(
     ctx: *const GrepContext,
     path: []const u8,
     reason: SkipReason,
+    bytes: u64,
 ) Allocator.Error!?[]const u8 {
-    if (ctx.skips) |skips| try skips.add(ctx.io, path, reason);
+    if (ctx.skips) |skips| try skips.add(ctx.io, path, .{ .reason = reason, .bytes = bytes });
     return null;
 }
 
-/// Adds to `result` the matches in the files the text scan left out, one row for each match,
-/// and renders the text again.
-fn add_binary_matches(
+/// Adds to `result` the matches in the files that the text scan left out and `req` asks for, and
+/// renders the text again. A binary file gives one row for each match, a huge text file one for
+/// each line as a small one.
+fn add_left_out(
     arena: Allocator,
     scratch_gpa: Allocator,
     ctx: *const GrepContext,
     root_dir: Io.Dir,
+    req: GrepRequest,
     pattern: []const u8,
     matcher: Matcher,
     ignore_case: bool,
@@ -3610,8 +3857,20 @@ fn add_binary_matches(
     out_budget: usize,
     result: *GrepResult,
 ) GrepError!void {
-    const files = try ctx.skips.?.sorted_paths(arena);
+    const skips = ctx.skips.?;
+    const files = try skips.wanted_paths(arena, req);
     if (files.len == 0) return;
+    for (files) |path| {
+        if (skips.files.get(path).?.reason != .too_large) continue;
+        const field: RequestField = if (resolve_multiline(req, pattern))
+            .multiline
+        else if (!req.kinds.is_all())
+            .kinds
+        else
+            break;
+        return fail_invalid(.{ .needs_whole_file = .{ .field = field, .path = path } });
+    }
+    var row_bytes: usize = HUGE_ROW_BYTES_MAX;
     const window = try scratch_gpa.alloc(u8, BINARY_WINDOW_BYTES);
     defer scratch_gpa.free(window);
     var match_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
@@ -3638,7 +3897,19 @@ fn add_binary_matches(
             .rows = if (result.mode == .content) &content else null,
             .max_rows = max_rows,
         };
-        try scan.run(ctx, root_dir, window);
+        if (skips.files.get(path).?.reason == .too_large) {
+            var huge: HugeScan = .{
+                .runs = scan,
+                .extract = req.extract and result.mode == .content,
+                .lines = req.lines,
+                .context = if (result.mode == .content) req.context else 0,
+                .row_bytes = &row_bytes,
+            };
+            try huge.run(ctx, root_dir, window);
+            scan.hits = huge.runs.hits;
+        } else {
+            try scan.run(ctx, root_dir, window);
+        }
         if (scan.hits == 0) continue;
         result.total +|= scan.hits;
         try unique.append(arena, path);
@@ -3660,7 +3931,7 @@ fn add_binary_matches(
                 content.items[0..@min(content.items.len, @as(usize, text_max_rows))],
                 result.total,
                 unique.items.len,
-                0,
+                req.context,
                 out_budget,
                 &result.truncated,
             );
@@ -3699,6 +3970,10 @@ const BinaryScan = struct {
     /// The line of window byte `line_at`: one more than the newlines before it.
     line: u32 = 1,
     line_at: usize = 0,
+    /// `HugeScan` searches a part of one line: its bytes before the window. The rows then give
+    /// the column in the line, and `once` ends the run after its first match.
+    col_base: ?u64 = null,
+    once: bool = false,
     /// Most bytes of a run that one pass of the matcher reads. A pattern too large for a pass
     /// halves it.
     part_max: usize = BINARY_WINDOW_BYTES,
@@ -3832,9 +4107,12 @@ const BinaryScan = struct {
                 // More text can change a match near the end of a part: the next part finds it.
                 if (!last and start > from and end + BINARY_CONTEXT_BYTES > part_end) break start;
                 next = end;
-                if (found.match.len == 0) continue;
+                if (found.match.len == 0 and !scan.once) continue;
                 if (!last and end == part_end) scan.filled = true;
-                if (!(goes_on and start == from)) try scan.add(bytes, text_run, start, found);
+                if (!(goes_on and start == from)) {
+                    try scan.add(bytes, text_run, start, found);
+                    if (scan.once) return text_run.end;
+                }
             } else null;
             if (unsettled) |start| {
                 next = start;
@@ -3890,7 +4168,10 @@ const BinaryScan = struct {
         try rows.append(scan.arena, .{
             .path = scan.path,
             .line = scan.line,
-            .col = @intCast(at + 1),
+            .col = if (scan.col_base) |base|
+                @intCast(@min(base + start + 1, std.math.maxInt(u32)))
+            else
+                @intCast(at + 1),
             .text = text,
             .match = text[at..][0..match.len],
             .captures = captures,
@@ -3902,6 +4183,361 @@ const BinaryScan = struct {
         if (to <= scan.line_at) return;
         scan.line +|= @intCast(std.mem.countScalar(u8, bytes[scan.line_at..to], '\n'));
         scan.line_at = to;
+    }
+};
+
+/// The search of one text file over FILE_BYTES_MAX, a window at a time. The rows are those of a
+/// file in memory: one for each line that matches, or one for each match with `extract`.
+const HugeScan = struct {
+    /// Searches the lines that are too long for a row, and holds the rows and the counts.
+    runs: BinaryScan,
+    extract: bool,
+    lines: ?LineRange,
+    context: u32,
+    /// What HUGE_ROW_BYTES_MAX leaves for more rows.
+    row_bytes: *usize,
+    /// The file offset of the first window byte.
+    offset: u64 = 0,
+    /// The line that is longer than the window, while the scan is in it.
+    long: ?LongLine = null,
+    /// For each row of this file with context lines: where its line starts and the next starts.
+    places: std.ArrayList(Place) = .empty,
+
+    const LongLine = struct {
+        /// The window byte where the search goes on.
+        from: usize = 0,
+        /// Bytes of the line before the window.
+        dropped: u64 = 0,
+        found: bool = false,
+    };
+
+    const Place = struct { start: u64, next: u64 };
+
+    fn run(
+        scan: *HugeScan,
+        ctx: *const GrepContext,
+        root_dir: Io.Dir,
+        window: []u8,
+    ) GrepError!void {
+        assert(window.len > 2 * BINARY_CARRY_BYTES);
+        const runs = &scan.runs;
+        runs.once = !scan.extract;
+        // The lines are counted here, not by `runs`.
+        runs.line_at = std.math.maxInt(usize);
+        const first_row = if (runs.rows) |rows| rows.items.len else 0;
+        var file = try open_allowed(
+            runs.match_arena.allocator(),
+            ctx,
+            root_dir,
+            runs.path,
+        ) orelse return error.IoError;
+        defer file.close(ctx.io);
+        var reader_buf: [8192]u8 = undefined;
+        var reader = file.reader(ctx.io, &reader_buf);
+        var held: usize = 0;
+        while (!scan.is_past_lines()) {
+            try check_limits(ctx);
+            const got = reader.interface.readSliceShort(window[held..]) catch {
+                if (reader.err) |err| if (err == error.Canceled) return error.Canceled;
+                return error.IoError;
+            };
+            const bytes = window[0 .. held + got];
+            const at_end = bytes.len < window.len;
+            const keep = try scan.scan_window(ctx, bytes, at_end);
+            if (at_end) break;
+            assert(keep > 0 or scan.long.?.from > 0);
+            held = bytes.len - keep;
+            std.mem.copyForwards(u8, window[0..held], bytes[keep..]);
+            scan.offset += keep;
+        }
+        if (scan.context > 0) try scan.add_context(ctx, file, window, first_row);
+    }
+
+    fn is_past_lines(scan: *const HugeScan) bool {
+        const range = scan.lines orelse return false;
+        return scan.runs.line > range.last;
+    }
+
+    fn in_lines(scan: *const HugeScan) bool {
+        const range = scan.lines orelse return true;
+        return scan.runs.line >= range.first and scan.runs.line <= range.last;
+    }
+
+    /// Searches the lines that end in the window, and a line longer than the window in parts.
+    /// Gives the first byte that the next window needs.
+    fn scan_window(
+        scan: *HugeScan,
+        ctx: *const GrepContext,
+        bytes: []const u8,
+        at_end: bool,
+    ) GrepError!usize {
+        var start: usize = 0;
+        if (scan.long != null) {
+            start = try scan.scan_long(ctx, bytes, at_end);
+            if (scan.long != null) return start;
+        }
+        const stop = if (at_end)
+            bytes.len
+        else if (std.mem.findScalarLast(u8, bytes[start..], '\n')) |newline|
+            start + newline + 1
+        else
+            start;
+        if (stop > start) try scan.scan_lines(ctx, bytes, start, stop);
+        if (stop > 0 or at_end) return stop;
+        scan.long = .{};
+        return scan.scan_long(ctx, bytes, false);
+    }
+
+    /// Searches the part of the long line in the window. `long` is null after the line's end.
+    fn scan_long(
+        scan: *HugeScan,
+        ctx: *const GrepContext,
+        bytes: []const u8,
+        at_end: bool,
+    ) GrepError!usize {
+        const runs = &scan.runs;
+        const long = &scan.long.?;
+        const newline = std.mem.findScalar(u8, bytes, '\n');
+        const cut = newline == null and !at_end;
+        const end = newline orelse bytes.len;
+        const text = if (newline == null) bytes[0..end] else trim_return(bytes[0..end]);
+        var next = end;
+        if (scan.in_lines() and (scan.extract or !long.found) and long.from < text.len) {
+            if (runs.matcher.may_match(text, runs.ignore_case)) {
+                const hits = runs.hits;
+                runs.col_base = long.dropped;
+                const text_run: TextRun = .{ .start = 0, .end = text.len };
+                next = try runs.scan_run(ctx, text, text_run, long.from, cut);
+                try scan.place_rows(scan.offset -| long.dropped, null);
+                if (runs.hits != hits) long.found = true;
+            } else {
+                runs.filled = false;
+                if (cut) next = @max(long.from, align_start(text, end - BINARY_CARRY_BYTES, end));
+            }
+        }
+        if (!cut) {
+            const line_end = @min(end + 1, bytes.len);
+            for (scan.places.items) |*place| {
+                if (place.next == std.math.maxInt(u64)) place.next = scan.offset + line_end;
+            }
+            scan.long = null;
+            runs.filled = false;
+            runs.line +|= 1;
+            return line_end;
+        }
+        if (long.found and !scan.extract) next = end;
+        const keep = align_start(bytes, next -| BINARY_CONTEXT_BYTES, next);
+        long.from = next - keep;
+        long.dropped += keep;
+        return keep;
+    }
+
+    /// Searches the whole lines in `bytes[start..stop]`.
+    fn scan_lines(
+        scan: *HugeScan,
+        ctx: *const GrepContext,
+        bytes: []const u8,
+        start: usize,
+        stop: usize,
+    ) GrepError!void {
+        const runs = &scan.runs;
+        const block = bytes[start..stop];
+        const base = scan.offset + start;
+        if (!runs.matcher.may_match(block, runs.ignore_case)) {
+            runs.line +|= count_newlines(block);
+            return;
+        }
+        if (!scan.extract and runs.matcher.can_scan_file()) {
+            var scanner: FileLiteralScanner = .init(block, runs.matcher, runs.ignore_case);
+            var counted: usize = 0;
+            while (scanner.next()) |hit| {
+                runs.line +|= count_newlines(block[counted..hit.line_start]);
+                counted = hit.line_start;
+                if (scan.is_past_lines()) return;
+                if (!scan.in_lines()) continue;
+                const at = @min(hit.line_text.len, hit.col - 1);
+                const len = @min(hit.match_len, hit.line_text.len - at);
+                const match = hit.line_text[at..][0..len];
+                try scan.add_line(
+                    base + hit.line_start,
+                    hit.line_text,
+                    .{ .col = hit.col, .match = match },
+                );
+            }
+            runs.line +|= count_newlines(block[counted..]);
+            return;
+        }
+        var at: usize = 0;
+        while (at < block.len and !scan.is_past_lines()) {
+            const end = std.mem.findScalarPos(u8, block, at, '\n') orelse block.len;
+            if (scan.in_lines()) try scan.search_line(ctx, base + at, trim_return(block[at..end]));
+            runs.line +|= 1;
+            at = end + 1;
+        }
+    }
+
+    fn search_line(
+        scan: *HugeScan,
+        ctx: *const GrepContext,
+        start: u64,
+        text: []const u8,
+    ) GrepError!void {
+        const runs = &scan.runs;
+        if (text.len > ROW_LINE_BYTES_MAX) {
+            runs.col_base = 0;
+            runs.filled = false;
+            _ = try runs.scan_run(ctx, text, .{ .start = 0, .end = text.len }, 0, false);
+            return scan.place_rows(start, start + text.len);
+        }
+        defer _ = runs.match_arena.reset(.retain_capacity);
+        const match_arena = runs.match_arena.allocator();
+        var found: std.ArrayList(LineMatch) = .empty;
+        match_line_rich(
+            match_arena,
+            text,
+            runs.matcher,
+            runs.ignore_case,
+            runs.regex_cache,
+            scan.extract,
+            &found,
+        ) catch |err| switch (err) {
+            error.RegexTooLarge => return add_over_limit(ctx, runs.path),
+            else => |other| return other,
+        };
+        for (found.items) |match| try scan.add_line(start, text, match);
+    }
+
+    fn add_line(scan: *HugeScan, start: u64, text: []const u8, found: LineMatch) GrepError!void {
+        const runs = &scan.runs;
+        runs.hits +|= 1;
+        const rows = runs.rows orelse return;
+        if (rows.items.len >= runs.max_rows or scan.row_bytes.* == 0) return;
+        const kept: KeptLine = try .of(runs.arena, text, found.col - 1, found.match.len);
+        try rows.append(runs.arena, .{
+            .path = runs.path,
+            .line = runs.line,
+            .col = found.col,
+            .text = kept.text,
+            .match = kept.match,
+            .tag = kept.tag,
+            .captures = try dupe_captures(runs.arena, found.captures),
+            .role = hit_role.of(runs.path, text, found.col - 1, &.{}, "", runs.line),
+        });
+        scan.row_bytes.* -|= kept.text.len;
+        try scan.place_rows(start, start + text.len);
+    }
+
+    /// Records the line of the rows that have no place yet. `end` is null when the line goes on
+    /// after the window.
+    fn place_rows(scan: *HugeScan, start: u64, end: ?u64) Allocator.Error!void {
+        if (scan.context == 0) return;
+        const next = if (end) |known| known + 1 else std.math.maxInt(u64);
+        const rows = scan.runs.rows orelse return;
+        while (scan.places.items.len < rows.items.len and
+            rows.items[rows.items.len - 1 - scan.places.items.len].path.ptr ==
+                scan.runs.path.ptr)
+        {
+            try scan.places.append(scan.runs.arena, .{ .start = start, .next = next });
+        }
+    }
+
+    /// Reads the context lines of the rows from `first_row` on.
+    fn add_context(
+        scan: *HugeScan,
+        ctx: *const GrepContext,
+        file: Io.File,
+        buffer: []u8,
+        first_row: usize,
+    ) GrepError!void {
+        const rows = scan.runs.rows orelse return;
+        const own = rows.items[first_row..];
+        assert(own.len == scan.places.items.len);
+        const block = buffer[0..HUGE_CONTEXT_BYTES];
+        for (own, scan.places.items, 0..) |*row, place, index| {
+            try check_limits(ctx);
+            if (scan.row_bytes.* == 0) {
+                rows.shrinkRetainingCapacity(first_row + index);
+                return;
+            }
+            const from = place.start -| block.len;
+            const before = try read_at(ctx, file, block[0..@intCast(place.start - from)], from);
+            row.before = try scan.lines_before(before, row.line);
+            row.after = try scan.lines_after(
+                try read_at(ctx, file, block, place.next),
+                row.line,
+            );
+        }
+    }
+
+    fn read_at(
+        ctx: *const GrepContext,
+        file: Io.File,
+        buffer: []u8,
+        offset: u64,
+    ) GrepError![]const u8 {
+        if (buffer.len == 0 or offset > std.math.maxInt(i64)) return "";
+        const got = file.readPositionalAll(ctx.io, buffer, offset) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.IoError,
+        };
+        return buffer[0..got];
+    }
+
+    fn lines_before(
+        scan: *HugeScan,
+        text: []const u8,
+        line: u32,
+    ) Allocator.Error![]const ContextLine {
+        const count = @min(scan.context, line - 1);
+        var out: std.ArrayList(ContextLine) = .empty;
+        var end = text.len;
+        while (end > 0 and out.items.len < count) {
+            const start = if (std.mem.findScalarLast(u8, text[0 .. end - 1], '\n')) |newline|
+                newline + 1
+            else
+                0;
+            const number = line - 1 - @as(u32, @intCast(out.items.len));
+            try scan.add_context_line(&out, number, text[start .. end - 1]);
+            end = start;
+        }
+        std.mem.reverse(ContextLine, out.items);
+        return out.items;
+    }
+
+    fn lines_after(
+        scan: *HugeScan,
+        text: []const u8,
+        line: u32,
+    ) Allocator.Error![]const ContextLine {
+        var out: std.ArrayList(ContextLine) = .empty;
+        var start: usize = 0;
+        while (start < text.len and out.items.len < scan.context) {
+            const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+            const number = line +| 1 +| @as(u32, @intCast(out.items.len));
+            try scan.add_context_line(&out, number, text[start..end]);
+            start = end + 1;
+        }
+        return out.items;
+    }
+
+    fn add_context_line(
+        scan: *HugeScan,
+        out: *std.ArrayList(ContextLine),
+        number: u32,
+        text: []const u8,
+    ) Allocator.Error!void {
+        const arena = scan.runs.arena;
+        const kept = try arena.dupe(u8, clip_match(trim_return(text)));
+        scan.row_bytes.* -|= kept.len;
+        try out.append(arena, .{ .line = number, .text = kept });
+    }
+
+    fn trim_return(line: []const u8) []const u8 {
+        return std.mem.trimEnd(u8, line, "\r");
+    }
+
+    fn count_newlines(text: []const u8) u32 {
+        return @intCast(std.mem.countScalar(u8, text, '\n'));
     }
 };
 
@@ -4133,7 +4769,7 @@ fn find_word(haystack: []const u8, start: usize, lit: []const u8, ignore_case: b
 
 /// Longest contiguous required ASCII literal substring of a top-level regex pattern, or "".
 /// Soundness invariant: every line matching `pattern` MUST contain the returned slice.
-fn required_literal_of(pattern: []const u8) []const u8 {
+pub fn required_literal_of(pattern: []const u8) []const u8 {
     if (std.mem.find(u8, pattern, "(?") != null) return "";
     var best: []const u8 = "";
     var run_start: usize = 0;
@@ -5206,6 +5842,58 @@ fn collect_context_around(
     return try arena.dupe(ContextLine, tmp[0..count]);
 }
 
+/// The line text of a row: the whole line, or for a very long line an excerpt around the match.
+const KeptLine = struct {
+    text: []const u8,
+    match: []const u8,
+    /// The tag of the whole line when `text` is an excerpt.
+    tag: ?[2]u8 = null,
+
+    fn of(arena: Allocator, line: []const u8, at: usize, len: usize) Allocator.Error!KeptLine {
+        const start = @min(line.len, at);
+        const end = @min(line.len, start + len);
+        if (line.len <= ROW_LINE_BYTES_MAX) {
+            const text = try arena.dupe(u8, line);
+            return .{ .text = text, .match = text[start..end] };
+        }
+        const match = clip_match(line[start..end]);
+        const left, const right = excerpt_range(line, start, match.len);
+        const text = try arena.dupe(u8, line[left..right]);
+        return .{
+            .text = text,
+            .match = text[start - left ..][0..match.len],
+            .tag = model_text.line_tag(line),
+        };
+    }
+};
+
+/// The part of `line` that a preview shows for the match at `start`.
+fn excerpt_range(line: []const u8, start: usize, match_len: usize) struct { usize, usize } {
+    const spare = LINE_PREVIEW_BYTES_MAX -| match_len;
+    const match_end = start + match_len;
+    const left = align_start(line, start -| spare / 2, start);
+    const right = align_end(line, @min(line.len, match_end + spare / 2), match_end);
+    return .{ left, right };
+}
+
+/// Where `match` starts in `text`, when it is a part of the same bytes.
+fn match_offset(text: []const u8, match: []const u8) ?usize {
+    const text_at = @intFromPtr(text.ptr);
+    const match_at = @intFromPtr(match.ptr);
+    if (match_at < text_at or match_at + match.len > text_at + text.len) return null;
+    return match_at - text_at;
+}
+
+/// The shown part of a row's line: its start, or the part around a match that is further on.
+fn preview_of(row: ContentRow) []const u8 {
+    const head = clip_preview(row.text);
+    if (head.len == row.text.len) return head;
+    const start = match_offset(row.text, row.match) orelse return head;
+    if (start + row.match.len <= head.len or start == 0) return head;
+    const left, const right = excerpt_range(row.text, start, row.match.len);
+    return clip_preview(row.text[left..right]);
+}
+
 fn clip_preview(text: []const u8) []const u8 {
     if (text.len <= LINE_PREVIEW_BYTES_MAX) return text;
     var cut = LINE_PREVIEW_BYTES_MAX;
@@ -5265,7 +5953,7 @@ fn format_content_text(
     var shown: usize = 0;
     var bytes: usize = 0;
     for (rows, 0..) |row, index| {
-        const preview = clip_preview(row.text);
+        const preview = preview_of(row);
         const enclosing = row.field_text(.enclosing) orelse "";
         // The line number, the role and the commas; a new path also writes its header.
         var cost = preview.len + enclosing.len + 16;
@@ -5281,7 +5969,7 @@ fn format_content_text(
             .role = row.role,
             .enclosing = enclosing,
             // The tag hashes the whole line, not the clipped preview.
-            .tag = model_text.line_tag(row.text),
+            .tag = row.tag orelse model_text.line_tag(row.text),
         };
         shown += 1;
     }
@@ -5325,8 +6013,8 @@ fn format_context_text(
             last_line = ctx.line;
         }
         if (row.line > last_line) {
-            const tag = model_text.line_tag(row.text);
-            try hunk.print(arena, "  {d}#{s}:{s}\n", .{ row.line, &tag, clip_preview(row.text) });
+            const tag = row.tag orelse model_text.line_tag(row.text);
+            try hunk.print(arena, "  {d}#{s}:{s}\n", .{ row.line, &tag, preview_of(row) });
             last_line = row.line;
         }
         for (row.after) |ctx| {
@@ -6125,7 +6813,6 @@ test "unified_grep: a skipped file is an error by itself and a count in a folder
     const Direct = struct { path: []const u8, reason: []const u8 };
     for ([_]Direct{
         .{ .path = "src/app.bin", .reason = "binary" },
-        .{ .path = "src/large.txt", .reason = "over 4 MiB" },
     }) |case| {
         const request: GrepRequest = .{ .pattern = "needle", .path = case.path };
         try testing.expectError(error.SkippedFile, execute(arena, &ctx, request));
@@ -6148,14 +6835,47 @@ test "unified_grep: a skipped file is an error by itself and a count in a folder
         try testing.expect(std.mem.endsWith(
             u8,
             found.text,
-            "\nskipped: 1 binary, 1 over 4 MiB (binary=true searches them)\n",
+            "\nskipped: 1 binary (binary=true searches them), " ++
+                "1 over 8 MiB: src/large.txt 8.0 MiB (huge=true searches them)\n",
         ));
     }
     const text_only = try execute(arena, &ctx, .{ .pattern = "needle", .path = "src/a.txt" });
     try testing.expect(std.mem.find(u8, text_only.text, "skipped") == null);
 }
 
-test "unified_grep: binary=true gives an excerpt for each match of binary and large files" {
+test "unified_grep: a walk that stops at its limit says so and names what is left" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const names = [_][]const u8{
+        "top.txt",    "a/one.txt", "b/two.txt", "b/in/three.txt",
+        "c/four.txt",
+    };
+    for (names) |path| try fixture.write(path, "needle\n");
+    var ctx = fixture.ctx();
+    ctx.walk_files_max = 2;
+
+    // Each search goes on at the folders that the one before it named.
+    var paths: []const []const u8 = &.{"."};
+    var found: u32 = 0;
+    var rounds: u32 = 0;
+    while (paths.len > 0) : (rounds += 1) {
+        try testing.expect(rounds < 8);
+        const part = try execute(arena, &ctx, .{ .pattern = "needle", .paths = paths });
+        found += part.total;
+        paths = part.unentered.cut;
+        const is_partial = std.mem.find(u8, part.text, "partial: stopped after") != null;
+        try testing.expectEqual(paths.len > 0, is_partial);
+        try testing.expectEqual(is_partial, part.unentered.is_partial());
+    }
+    try testing.expectEqual(5, found);
+    try testing.expect(rounds > 1);
+}
+
+test "unified_grep: binary=true gives an excerpt for each match of binary files" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

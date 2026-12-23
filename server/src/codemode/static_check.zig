@@ -812,6 +812,7 @@ pub const BareReadField = enum {
     match,
     match_regex,
     max_bytes,
+    huge,
 };
 pub const BareEditField = enum {
     mode,
@@ -836,6 +837,7 @@ pub const BareEditField = enum {
     max_files,
     expect,
     dry,
+    huge,
 };
 pub const BareGrepField = enum {
     pattern,
@@ -849,10 +851,11 @@ pub const BareGrepField = enum {
     context,
     body,
     binary,
+    huge,
 };
 const GREP_FIELD_NAMES = [_][]const u8{
     "pattern", "path", "glob", "regex", "icase", "extract", "multiline", "kinds", "context", "body",
-    "binary",
+    "binary",  "huge",
 };
 
 /// Returns the legacy required field satisfied by a bare unified target field, if any.
@@ -1407,7 +1410,7 @@ test "codemode static check: bare globals validate required fields, types, and o
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: edit: path is required; fields: path, lines, line, last, " ++
             "replace, before, after, edits, seen, glob, paths, qid, find, with, regex, kinds, " ++
-            "steps, max_files, expect, dry",
+            "steps, max_files, expect, dry, huge",
         (try check_bare_source(arena, &parser, "edit{lines={1, 2}, replace='b'}")).?,
     );
     try testing.expectEqual(

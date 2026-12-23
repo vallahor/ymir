@@ -106,6 +106,7 @@ pub const ReadField = enum {
     match,
     match_regex,
     max_bytes,
+    huge,
     full,
 
     pub fn class(field: ReadField) FieldClass {
@@ -113,7 +114,7 @@ pub const ReadField = enum {
             .full => .alias,
             .path, .paths, .qid, .offset, .limit, .whole => .advertised,
             .lines, .json, .jsonl, .outline, .symbol, .symbols => .advertised,
-            .region, .tail, .match, .match_regex, .max_bytes => .advertised,
+            .region, .tail, .match, .match_regex, .max_bytes, .huge => .advertised,
         };
     }
 
@@ -147,6 +148,7 @@ pub const GrepField = enum {
     multiline,
     kinds,
     binary,
+    huge,
     exclude,
     expand,
     body,
@@ -166,7 +168,7 @@ pub const GrepField = enum {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => .advertised,
             .case, .icase, .count, .depth, .max, .limit, .context, .lines => .advertised,
-            .extract, .multiline, .kinds, .binary, .exclude => .advertised,
+            .extract, .multiline, .kinds, .binary, .huge, .exclude => .advertised,
             .expand, .body, .where, .select, .order, .group, .agg => .advertised,
             .literal => .alias,
             .ignoreCase, .in, .list => .legacy,
@@ -181,7 +183,7 @@ pub const GrepField = enum {
             .expand, .ignoreCase, .in, .list => true,
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => false,
             .case, .icase, .count, .depth, .max, .limit, .context, .lines => false,
-            .extract, .multiline, .kinds, .binary, .exclude => false,
+            .extract, .multiline, .kinds, .binary, .huge, .exclude => false,
             .body, .where, .select, .order, .group, .agg, .literal, .expect, .always => false,
         };
     }
@@ -191,7 +193,7 @@ pub const GrepField = enum {
         return switch (field) {
             .pattern, .patterns, .path, .paths, .glob, .ext, .regex => true,
             .case, .icase, .count, .depth, .max, .limit, .context, .lines => true,
-            .extract, .multiline, .kinds, .binary, .exclude => true,
+            .extract, .multiline, .kinds, .binary, .huge, .exclude => true,
             .expand, .body, .where, .select, .order, .group, .agg => false,
             .literal, .ignoreCase, .in, .list, .expect, .always => false,
         };
@@ -226,6 +228,7 @@ pub const EditField = enum {
     steps,
     expect,
     max_files,
+    huge,
     dry,
 
     pub fn class(field: EditField) FieldClass {
@@ -234,7 +237,7 @@ pub const EditField = enum {
             .expect => .option,
             .mode, .path, .lines, .line, .last, .replace, .before, .after => .advertised,
             .edits, .seen, .force, .glob, .paths, .qid, .find, .with => .advertised,
-            .regex, .kinds, .steps, .max_files, .dry => .advertised,
+            .regex, .kinds, .steps, .max_files, .huge, .dry => .advertised,
         };
     }
 };
@@ -750,17 +753,17 @@ test "codemode surface: the derived field lists keep the order that the field er
     const read_fields = [_][]const u8{
         "path",   "paths", "qid",   "offset",      "limit",     "whole",
         "lines",  "json",  "jsonl", "outline",     "symbol",    "symbols",
-        "region", "tail",  "match", "match_regex", "max_bytes",
+        "region", "tail",  "match", "match_regex", "max_bytes", "huge",
     };
     try expect_names(&read_fields, &READ_REQUEST_FIELDS);
     try expect_names(&.{"full"}, &READ_ALIASES);
     try expect_names(&(read_fields ++ [_][]const u8{"full"}), &READ_ACCEPTED);
 
     const grep_request = [_][]const u8{
-        "pattern", "patterns", "path",  "paths",   "glob",      "ext",
-        "regex",   "case",     "icase", "count",   "depth",     "max",
-        "limit",   "context",  "lines", "extract", "multiline", "kinds",
-        "binary",  "exclude",
+        "pattern", "patterns", "path",    "paths",   "glob",      "ext",
+        "regex",   "case",     "icase",   "count",   "depth",     "max",
+        "limit",   "context",  "lines",   "extract", "multiline", "kinds",
+        "binary",  "huge",     "exclude",
     };
     const grep_fields = grep_request ++ [_][]const u8{
         "expand", "body", "where", "select", "order", "group", "agg",
@@ -774,7 +777,7 @@ test "codemode surface: the derived field lists keep the order that the field er
     try expect_names(&.{
         "mode",   "path",      "file", "lines", "line", "last", "replace", "before", "after", "edits",
         "seen",   "force",     "glob", "paths", "qid",  "find", "with",    "regex",  "kinds", "steps",
-        "expect", "max_files", "dry",
+        "expect", "max_files", "huge", "dry",
     }, &EDIT_REQUEST_FIELDS);
     try expect_names(&.{
         "method",      "url",       "headers",    "query",

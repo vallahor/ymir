@@ -53,6 +53,9 @@ pub const STOP_EVERY: u64 = 1000;
 /// A frame's index in its coroutine's `CallStack.frames`.
 pub const FrameIndex = enum(u32) { none = std.math.maxInt(u32), _ };
 
+/// A constant key of the table constructor of `table` whose value was nil.
+pub const NilField = struct { table: TableId, key: Value };
+
 /// One call. `slots[base..][0..nslots]` are the locals (a captured local's slot holds its
 /// cell), the `nvarargs` slots after them the varargs. `line` is the line of a frame that called
 /// another; the running frame's line is `CallStack.line`.
@@ -301,6 +304,9 @@ pub const Eval = struct {
     in_method_lookup: bool = false,
     cs: CallStack = .{},
     ret: []const Value = &.{},
+    /// The constant keys that a table constructor gave a nil value ({path=p} with no p): the
+    /// table does not hold them. One entry costs less than the table that it is of.
+    nil_fields: std.ArrayList(NilField) = .empty,
     /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).
     open: []const Value = &.{},
     depth: u32 = 0,
@@ -1895,13 +1901,17 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool, stop: u32) Error!?[]cons
                 const t = try value.new_table(&ev.o, ev.arena, b, .none);
                 regs_of(ev)[a] = value.table_value(t);
             },
-            .init_field => try value.raw_set_key(
-                &ev.o,
-                ev.arena,
-                r[a].u.t,
-                eval_ast.str_key(ev.cur(), b),
-                r[c],
-            ),
+            .init_field => {
+                const key = eval_ast.str_key(ev.cur(), b);
+                if (r[c].kind == .nil) {
+                    @branchHint(.unlikely);
+                    try ev.nil_fields.append(ev.arena, .{
+                        .table = r[a].u.t,
+                        .key = value.str_value(key.s),
+                    });
+                }
+                try value.raw_set_key(&ev.o, ev.arena, r[a].u.t, key, r[c]);
+            },
             .init_index => {
                 const k = r[b];
                 if (k.kind == .nil) return rt_error(ev, lines[src], "table index is nil");

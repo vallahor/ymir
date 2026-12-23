@@ -29,11 +29,10 @@ h,content,text,lines,total,first,last} (<=800L/48KiB else lines=/symbols{body=tr
 xt,total} (NO top-level .lines)\n  path={\"a\",\"b\"} or r:read(opts?) -> {items={{path,content,
 text,total,first,last}},paths,text} (<=400L/file)\n  json=true -> {path,data,json,content,text} 
 | jsonl=true -> {rows,items,content,text}\n- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, re
-gex?=true, icase?, extract?, multiline?, kinds?={\"code\"|\"comment\"|\"string\"}, context?, bod
-y?, binary?} -> #ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,test_bl
+gex?=true, icase?, extract?, multiline?, kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1?,captures?,end_line?,test_bl
 ock?,<named>?} (+ .paths). (?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (matc
 h+<k>); multiline auto on (?s)/\\n; body=true: enclosing defs with N#tag (no extract/lookaround/
-named); skips binary and >4 MiB files; binary=true searches them (1 excerpt/match).\n- files{pat
+named); skips binary files (binary=true: 1 excerpt/match) and, in a folder, files >8 MiB (huge=true takes them, also in edit).\n- files{pat
 h?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),k
 ind,depth} (depth= adds dirs; test files: glob=\"*_test.go\" only, \"!*_test.go\" without).\n- s
 ymbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", path?, glob?, name?, match?, b

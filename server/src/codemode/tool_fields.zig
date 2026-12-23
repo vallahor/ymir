@@ -70,7 +70,7 @@ const Refuses = enum { plan, read, edit };
 
 /// The field names shown on a `grep{}` field refusal.
 pub const GREP_FIELDS_TEXT =
-    "pattern, path, glob, regex, extract, multiline, kinds, context, body, binary";
+    "pattern, path, glob, regex, extract, multiline, kinds, context, body, binary, huge";
 /// The field names shown on a `read{}` field refusal (unified + catalog fields, primary first).
 pub const READ_FIELDS_TEXT =
     "path, lines, paths, qid, json, jsonl, tail, outline, symbol, symbols";
@@ -78,7 +78,7 @@ pub const READ_FIELDS_TEXT =
 /// The field names shown on an `edit{}` field refusal (positional + multi-file fields).
 pub const EDIT_FIELDS_TEXT =
     "path, lines, line, last, replace, before, after, edits, seen, glob, paths, qid, find, " ++
-    "with, regex, kinds, steps, max_files, expect, dry";
+    "with, regex, kinds, steps, max_files, expect, dry, huge";
 const DisplayTool = enum { read, edit };
 
 /// The displayed field list for bare tools whose codemode surface extends their catalog schema.

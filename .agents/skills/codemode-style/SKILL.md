@@ -282,7 +282,7 @@ edit{
 - **`expect?` is optional and top-level only (never inside `steps`):** omit `expect` unless you need
   an exact-count guard from a known count (never guess a number — use `dry=true` to preview exact
   counts without writing).
-- **Large files (`>1 MiB`):** a bulk edit of a folder, glob or query skips files over 1 MiB; name the file in `path=` (up to 8 MiB) or use positional `edit{path, edits={...}}`
+- **Large files (`>8 MiB`):** a search or a bulk edit of a folder, glob or query leaves out files over 8 MiB and says so; `huge=true` takes them, or use positional `edit{path, edits={...}}`
   (at most 64 edits per call).
 
 ```lua

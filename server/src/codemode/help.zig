@@ -753,22 +753,24 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "before|after|replace:string, seen?:boolean|\"lint\"}, ...}, seen?:boolean|\"lint\", " ++
         "force?:boolean, dry?:boolean} | edit{path|paths|glob|qid, find:string, with:string, " ++
         "mode?:\"replace\"|\"steps\", regex?:boolean, kinds?:string[], max_files?:integer, " ++
-        "expect?:integer, force?:boolean, dry?:boolean} | edit{path|paths|glob|qid, " ++
+        "expect?:integer, force?:boolean, dry?:boolean, huge?:boolean} | " ++
+        "edit{path|paths|glob|qid, " ++
         "steps:{{find,with,regex?,kinds?}|{insert,before|after,last?,unless?}|{delete,...}}, " ++
         "mode?:\"replace\"|\"steps\", max_files?:integer, expect?:integer, force?:boolean, " ++
-        "dry?:boolean} -> {ok, mode, files_changed, edits_applied, changed_paths, by_file, " ++
-        "written, text}. Atomic per call; " ++
+        "dry?:boolean, huge?:boolean} -> {ok, mode, files_changed, edits_applied, " ++
+        "changed_paths, by_file, written, text}. Atomic per call; " ++
         "positional edits use inclusive lines from read{} (<=64/call); bulk replaces every match " ++
         "(single find/with needs no steps; expect? is optional & top-level only -- omit or preview " ++
-        "with dry=true; skips files >1 MiB); force=true accepts syntax-guard refusals." },
+        "with dry=true; a file >8 MiB needs huge=true); force=true accepts syntax-guard " ++
+        "refusals." },
     .{ "grep", "grep{pattern:string|string[], path?:string|string[], glob?:string, " ++
         "regex?:boolean, icase?:boolean, extract?:boolean, multiline?:boolean, kinds?:{\"code\"|\"comment\"|\"string\"}, " ++
-        "context?:integer, body?:boolean, binary?:boolean} -> " ++
+        "context?:integer, body?:boolean, binary?:boolean, huge?:boolean} -> " ++
         "Collection ({rows, count, total, totals, more, qid, paths, skipped?, text}): " ++
         "text/regex search with match/captures/named fields, multiline, kinds, and enclosing body=true. " ++
-        "Skips binary and >4 MiB files: a folder counts them in skipped, a direct path " ++
-        "is an error; binary=true searches them, 1 row/match with a short excerpt " ++
-        "(no context/body/kinds/multiline). " ++
+        "Skips binary files, and files >8 MiB in a folder; skipped counts them. binary=true " ++
+        "searches binary files, 1 row/match with a short excerpt (no context/body/kinds/" ++
+        "multiline); huge=true searches the files >8 MiB (no body/kinds/multiline). " ++
         "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...), :read(), :edit{} on the returned Collection." },
     .{ "http", "http{url:string, " ++
         "method?:\"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|\"HEAD\", " ++
@@ -1023,7 +1025,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{
                 "pattern", "path",    "glob", "regex",  "extract", "multiline",
-                "kinds",   "context", "body", "binary",
+                "kinds",   "context", "body", "binary", "huge",
             },
             .required = &.{"pattern"},
         },

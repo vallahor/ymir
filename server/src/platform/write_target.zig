@@ -348,68 +348,123 @@ pub fn write_atomic_in(
     leaf: []const u8,
     data: []const u8,
 ) WriteError!void {
-    assert(leaf.len > 0);
-    if (!valid_leaf(leaf)) return error.BadPathName;
-    const before = stat_leaf_nofollow(io, parent_dir, leaf) catch |err|
-        return map_read_to_write(err);
-    const existing_perms: ?Io.File.Permissions = if (before) |st| st.permissions else null;
-    const create_perms: Io.File.Permissions = if (builtin.os.tag != .windows and
-        existing_perms != null)
-        .fromMode(0o600)
-    else
-        .default_file;
+    var pending = try PendingWrite.init(io, parent_dir, leaf);
+    defer pending.deinit(io);
+    pending.file.writeStreamingAll(io, data) catch |err| return map_stream_write_err(err);
+    return pending.commit(io);
+}
 
-    var name_buf: [32]u8 = undefined;
-    var tmp_name: []const u8 = "";
-    var tmp_file: ?Io.File = null;
-    for (0..TEMP_ATTEMPTS_MAX) |_| {
-        var rand_bytes: [8]u8 = undefined;
-        io.random(&rand_bytes);
-        const token = std.mem.readInt(u64, &rand_bytes, .little);
-        const candidate = std.fmt.bufPrint(&name_buf, ".ymir-tmp-{x:0>16}", .{token}) catch
-            unreachable;
-        const created = parent_dir.createFile(io, candidate, .{
-            .exclusive = true,
-            .truncate = true,
-            .permissions = create_perms,
-        }) catch |err| switch (err) {
-            error.PathAlreadyExists => continue,
-            else => |other| return map_create_err(other),
-        };
-        tmp_name = candidate;
-        tmp_file = created;
-        break;
+/// Gives `to` the owner and the group of `from`. False: the system refuses it.
+pub fn keep_owner(from: Io.File, to: Io.File) bool {
+    if (builtin.os.tag == .windows) return true;
+    const old = owner_of(from) orelse return false;
+    const new = owner_of(to) orelse return false;
+    if (std.meta.eql(old, new)) return true;
+    return std.c.fchown(to.handle, old.uid, old.gid) == 0;
+}
+
+const Owner = struct { uid: std.c.uid_t, gid: std.c.gid_t };
+
+fn owner_of(file: Io.File) ?Owner {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .UID = true, .GID = true };
+        if (std.c.statx(file.handle, "", linux.AT.EMPTY_PATH, mask, &st) != 0) return null;
+        return .{ .uid = st.uid, .gid = st.gid };
     }
-    const opened = tmp_file orelse return error.TempFileFailed;
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(file.handle, &st) != 0) return null;
+    return .{ .uid = st.uid, .gid = st.gid };
+}
 
-    var tmp_live = true;
-    defer if (tmp_live) {
-        parent_dir.deleteFile(io, tmp_name) catch |err| {
-            std.log.warn("write_target: temp file cleanup failed: {t}", .{err});
-        };
-    };
+/// An atomic write whose bytes the caller puts in `file`: a temp file beside the leaf, which
+/// `commit` renames over it. `deinit` removes the temp file of a write with no commit.
+pub const PendingWrite = struct {
+    parent_dir: Io.Dir,
+    leaf: []const u8,
+    file: Io.File,
+    /// The mode of the file that the write replaces.
+    permissions: ?Io.File.Permissions,
+    token: u64,
+    is_open: bool = true,
+    is_live: bool = true,
 
-    {
-        var open_now = true;
-        defer if (open_now) opened.close(io);
-        opened.writeStreamingAll(io, data) catch |err| return map_stream_write_err(err);
+    const NAME_BYTES = ".ymir-tmp-".len + 16;
+
+    fn name(token: u64, buffer: *[NAME_BYTES]u8) []const u8 {
+        return std.fmt.bufPrint(buffer, ".ymir-tmp-{x:0>16}", .{token}) catch unreachable;
+    }
+
+    pub fn init(io: Io, parent_dir: Io.Dir, leaf: []const u8) WriteError!PendingWrite {
+        assert(leaf.len > 0);
+        if (!valid_leaf(leaf)) return error.BadPathName;
+        const before = stat_leaf_nofollow(io, parent_dir, leaf) catch |err|
+            return map_read_to_write(err);
+        const existing_perms: ?Io.File.Permissions = if (before) |st| st.permissions else null;
+        const create_perms: Io.File.Permissions = if (builtin.os.tag != .windows and
+            existing_perms != null)
+            .fromMode(0o600)
+        else
+            .default_file;
+        for (0..TEMP_ATTEMPTS_MAX) |_| {
+            var rand_bytes: [8]u8 = undefined;
+            io.random(&rand_bytes);
+            const token = std.mem.readInt(u64, &rand_bytes, .little);
+            var buffer: [NAME_BYTES]u8 = undefined;
+            const file = parent_dir.createFile(io, name(token, &buffer), .{
+                .exclusive = true,
+                .truncate = true,
+                .permissions = create_perms,
+            }) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => |other| return map_create_err(other),
+            };
+            return .{
+                .parent_dir = parent_dir,
+                .leaf = leaf,
+                .file = file,
+                .permissions = existing_perms,
+                .token = token,
+            };
+        }
+        return error.TempFileFailed;
+    }
+
+    pub fn deinit(pending: *PendingWrite, io: Io) void {
+        if (pending.is_open) pending.file.close(io);
+        if (pending.is_live) {
+            var buffer: [NAME_BYTES]u8 = undefined;
+            pending.parent_dir.deleteFile(io, name(pending.token, &buffer)) catch |err| {
+                std.log.warn("write_target: temp file cleanup failed: {t}", .{err});
+            };
+        }
+        pending.* = undefined;
+    }
+
+    pub fn commit(pending: *PendingWrite, io: Io) WriteError!void {
+        assert(pending.is_open and pending.is_live);
         if (builtin.os.tag != .windows) {
-            if (existing_perms) |perms| {
+            if (pending.permissions) |perms| {
                 // Apply the prior file's exact mode on the temp fd so umask does not strip bits.
-                opened.setPermissions(io, perms) catch |err| return map_perms_err(err);
+                pending.file.setPermissions(io, perms) catch |err| return map_perms_err(err);
             }
         }
-        opened.close(io);
-        open_now = false;
+        pending.file.close(io);
+        pending.is_open = false;
+
+        // Re-check right before rename so a link placed during the write is refused untouched.
+        _ = stat_leaf_nofollow(io, pending.parent_dir, pending.leaf) catch |err|
+            return map_read_to_write(err);
+
+        var buffer: [NAME_BYTES]u8 = undefined;
+        const tmp_name = name(pending.token, &buffer);
+        pending.parent_dir.rename(tmp_name, pending.parent_dir, pending.leaf, io) catch |err|
+            return map_rename_err(err);
+        errdefer comptime unreachable;
+        pending.is_live = false;
     }
-
-    // Re-check right before rename so a link placed during the write is refused untouched.
-    _ = stat_leaf_nofollow(io, parent_dir, leaf) catch |err| return map_read_to_write(err);
-
-    parent_dir.rename(tmp_name, parent_dir, leaf, io) catch |err| return map_rename_err(err);
-    errdefer comptime unreachable;
-    tmp_live = false;
-}
+};
 
 // --- Path parsing and step-by-step directory walking --------------------------------------------
 

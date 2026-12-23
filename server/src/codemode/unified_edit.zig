@@ -10,6 +10,8 @@ const languages = @import("../settings/languages.zig");
 const grammars = @import("../syntax/grammars.zig");
 const ts = @import("../syntax/ts.zig");
 const file_helpers = @import("file_helpers.zig");
+const huge_edit = @import("huge_edit.zig");
+const huge_file = @import("huge_file.zig");
 const surface = @import("surface.zig");
 const edit_match = @import("../harness/edit_match.zig");
 const model_text = @import("../harness/model_text.zig");
@@ -93,6 +95,7 @@ pub const ReplacePlan = struct {
     expect: ?u32 = null,
     max_files: ?u32 = null,
     dry: bool = false,
+    huge: bool = false,
 };
 
 pub const StepsPlan = struct {
@@ -101,6 +104,7 @@ pub const StepsPlan = struct {
     expect: ?u32 = null,
     max_files: ?u32 = null,
     dry: bool = false,
+    huge: bool = false,
 };
 
 /// Typed dispatch union covering multi-file bulk forms of `edit{}`.
@@ -135,12 +139,16 @@ pub const WrittenFile = struct {
 pub const EditOutcome = struct {
     outcome: Outcome,
     written_files: []const WrittenFile = &.{},
+    /// What the edit left out, for a script that does not show the text; empty: nothing.
+    note: []const u8 = "",
 };
 
 const ExecResult = struct {
     result: UnifiedEditResult,
     read_error: bool = false,
     written_files: []const WrittenFile = &.{},
+    /// The huge files that the edit did not look into; empty: none.
+    note: []const u8 = "",
 };
 const ParseResult = union(enum) {
     ok: EditPlan,
@@ -477,6 +485,7 @@ const TopField = enum {
     expect,
     max_files,
     dry,
+    huge,
 };
 
 comptime {
@@ -936,11 +945,11 @@ fn check_mode_fields(
         const allowed = switch (mode) {
             .replace => switch (tf) {
                 .mode, .path, .glob, .paths, .qid, .find => true,
-                .with, .regex, .kinds, .expect, .max_files, .dry => true,
+                .with, .regex, .kinds, .expect, .max_files, .dry, .huge => true,
                 else => false,
             },
             .steps => switch (tf) {
-                .mode, .path, .glob, .paths, .qid, .steps, .expect, .max_files, .dry => true,
+                .mode, .path, .glob, .paths, .qid, .steps, .expect, .max_files, .dry, .huge => true,
                 else => false,
             },
         };
@@ -1005,6 +1014,7 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
 
     if (try check_mode_fields(arena, o, mode)) |msg| return .{ .err = msg };
     const dry = truthy(get(o, "dry"));
+    const huge = truthy(get(o, "huge"));
 
     switch (mode) {
         .replace => {
@@ -1059,6 +1069,7 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .expect = expect,
                 .max_files = max_files,
                 .dry = dry,
+                .huge = huge,
             } } };
         },
         .steps => {
@@ -1090,6 +1101,7 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 .expect = expect,
                 .max_files = max_files,
                 .dry = dry,
+                .huge = huge,
             } } };
         },
     }
@@ -1109,8 +1121,35 @@ fn normalize_path_key(path: []const u8) []const u8 {
 }
 
 /// The files a folder target stands for: those that grep{path=folder} searches.
-fn folder_targets(arena: Allocator, files: Files, folder: []const u8) Failure!ResolvedTargets {
-    const found = try files.list(arena, &.{folder}, "", file_helpers.FILES_MAX);
+/// The files of a scope. A scope of more files than the limit gives those that hold `literal`,
+/// when each match needs it (empty: no such text).
+fn list_scope(
+    arena: Allocator,
+    files: Files,
+    folders: []const []const u8,
+    globs: []const u8,
+    literal: []const u8,
+) Failure!file_helpers.Found {
+    const limit = file_helpers.FILES_MAX;
+    const found = try files.list(arena, folders, globs, limit);
+    if (!found.truncated or literal.len == 0) return found;
+    const list_with = files.vtable.list_with orelse return found;
+    return list_with(files.context, arena, folders, globs, literal, limit);
+}
+
+/// `find` as a literal that one line of each changed file holds, else "".
+fn scope_literal(find: []const u8, is_regex: bool) []const u8 {
+    if (is_regex or std.mem.findAny(u8, find, "\r\n\x00") != null) return "";
+    return find;
+}
+
+fn folder_targets(
+    arena: Allocator,
+    files: Files,
+    folder: []const u8,
+    literal: []const u8,
+) Failure!ResolvedTargets {
+    const found = try list_scope(arena, files, &.{folder}, "", literal);
     if (found.err.len > 0) {
         return .{ .err = try arena.print(
             "Error: edit{{}}: cannot list \"{s}\": {s}. No file was written.\n" ++
@@ -1120,9 +1159,9 @@ fn folder_targets(arena: Allocator, files: Files, folder: []const u8) Failure!Re
     }
     if (found.truncated) {
         return .{ .err = try arena.print(
-            "Error: edit{{}}: folder \"{s}\" has over {d} files. No file was written.\n" ++
+            "Error: edit{{}}: folder \"{s}\" has over {d} files{s}. No file was written.\n" ++
                 "Next step: pass a narrower folder or explicit paths={{...}}.",
-            .{ folder, file_helpers.FILES_MAX },
+            .{ folder, file_helpers.FILES_MAX, if (literal.len > 0) " with find=" else "" },
         ) };
     }
     return .{ .ok = found.paths };
@@ -1132,6 +1171,7 @@ fn resolve_targets(
     arena: Allocator,
     files: Files,
     spec: TargetSpec,
+    literal: []const u8,
 ) Failure!ResolvedTargets {
     var raw: std.ArrayList([]const u8) = .empty;
     switch (spec) {
@@ -1157,7 +1197,7 @@ fn resolve_targets(
                 }
             };
             const globs = try std.mem.join(arena, ",", scope.patterns);
-            const found = try files.list(arena, scope.folders, globs, file_helpers.FILES_MAX);
+            const found = try list_scope(arena, files, scope.folders, globs, literal);
             if (found.err.len > 0) {
                 return .{ .err = try arena.print(
                     "Error: edit{{}}: cannot list glob \"{s}\": {s}. No file was written.\n" ++
@@ -1167,10 +1207,14 @@ fn resolve_targets(
             }
             if (found.truncated) {
                 return .{ .err = try arena.print(
-                    "Error: edit{{}}: glob \"{s}\" matches over {d} files. " ++
+                    "Error: edit{{}}: glob \"{s}\" matches over {d} files{s}. " ++
                         "No file was written.\n" ++
                         "Next step: narrow the glob pattern or pass explicit paths={{...}}.",
-                    .{ globs, file_helpers.FILES_MAX },
+                    .{
+                        globs,
+                        file_helpers.FILES_MAX,
+                        if (literal.len > 0) " with find=" else "",
+                    },
                 ) };
             }
             try raw.appendSlice(arena, found.paths);
@@ -1618,6 +1662,16 @@ fn format_miss_context(
 }
 
 /// Why a file that the call names cannot be edited; null for a file that a query found.
+const LINE_BY_LINE = "a regex sees one line at a time in the {d} huge files";
+
+fn binary_refusal(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    return arena.print(
+        "Error: edit{{}}: \"{s}\" is a binary file. No file was written.\n" ++
+            "Next step: remove it from the target.",
+        .{path},
+    );
+}
+
 fn refused_named(
     arena: Allocator,
     files: Files,
@@ -1625,11 +1679,7 @@ fn refused_named(
     read: file_helpers.Read,
 ) Allocator.Error!?[]const u8 {
     if (files.searched) return null;
-    if (read.binary) return try arena.print(
-        "Error: edit{{}}: \"{s}\" is a binary file. No file was written.\n" ++
-            "Next step: remove it from the target.",
-        .{path},
-    );
+    if (read.binary) return try binary_refusal(arena, path);
     if (read.content.len > file_helpers.EDIT_BYTES_MAX) return try arena.print(
         "Error: edit{{}}: \"{s}\" is {d} bytes, over the {d} MiB of an edit. No file was " ++
             "written.\nNext step: remove it from the target.",
@@ -1646,9 +1696,85 @@ fn file_names(arena: Allocator, paths: []const []const u8) Allocator.Error![]con
     return arena.print("{s} and {d} more", .{ names, paths.len - shown.len });
 }
 
+const LeftOut = struct { path: []const u8, bytes: u64 };
+
+const HugeTarget = union(enum) {
+    /// Not named and no huge=true: it is in the note of the result.
+    left_out,
+    binary,
+    /// The whole refusal.
+    err: []const u8,
+    scan: file_helpers.HugeScan,
+};
+
+/// The matches of a huge file, or why there are none. A file that the call names is refused
+/// without huge=true, with the count; one that a folder, a glob or a qid finds is left out.
+fn scan_huge(
+    arena: Allocator,
+    files: Files,
+    path: []const u8,
+    bytes: u64,
+    is_named: bool,
+    allowed: bool,
+    steps: []const huge_edit.Step,
+    crlf_steps: bool,
+) Failure!HugeTarget {
+    if (!is_named and !allowed) return .left_out;
+    const size = try huge_file.size_text(arena, bytes);
+    for (steps) |step| {
+        const pattern = if (step.delete.len > 0) step.delete else if (step.regex) step.find else "";
+        if (huge_edit.regex_names_line_break(pattern)) return .{ .err = try arena.print(
+            "Error: edit{{}}: \"{s}\" is {s}: a regex sees one line of a huge file at a time, " ++
+                "and \"{s}\" names a line break. No file was written.\n" ++
+                "Next step: use a literal find (no regex=true): it can span lines.",
+            .{ path, size, pattern },
+        ) };
+    }
+    const scan = try files.vtable.scan_huge.?(files.context, arena, path, steps, crlf_steps);
+    if (scan.binary) return .binary;
+    if (scan.err.len > 0) return .{ .err = try arena.print(
+        "Error: edit{{}}: {s}. No file was written.",
+        .{scan.err},
+    ) };
+    if (allowed) return .{ .scan = scan };
+    var total: u64 = 0;
+    for (scan.report.counts) |count| total += count;
+    return .{ .err = try arena.print(
+        "Error: edit{{}}: \"{s}\" is {s}, over the {d} MiB of a normal edit; it has {d} " ++
+            "matches. No file was written.\n" ++
+            "Next step: make the same call with huge=true.",
+        .{ path, size, huge_file.NORMAL_BYTES_MAX >> 20, total },
+    ) };
+}
+
+/// The line of a result that names the huge files with no edit; "": none.
+fn left_out_note(arena: Allocator, left_out: []LeftOut) Allocator.Error![]const u8 {
+    if (left_out.len == 0) return "";
+    std.mem.sort(LeftOut, left_out, {}, struct {
+        fn larger(_: void, a: LeftOut, b: LeftOut) bool {
+            return a.bytes > b.bytes;
+        }
+    }.larger);
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "not searched, not edited: {d} huge files (", .{left_out.len});
+    const shown = left_out[0..@min(left_out.len, 3)];
+    for (shown, 0..) |file, i| {
+        const size = try huge_file.size_text(arena, file.bytes);
+        try out.print(arena, "{s}{s} {s}", .{ if (i > 0) ", " else "", file.path, size });
+    }
+    if (left_out.len > shown.len) {
+        try out.print(arena, " and {d} more", .{left_out.len - shown.len});
+    }
+    try out.appendSlice(arena, "); huge=true edits them too");
+    return out.items;
+}
+
 fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecResult {
     var targets: std.ArrayList([]const u8) = .empty;
-    switch (try resolve_targets(arena, files, plan.target)) {
+    const literal = scope_literal(plan.find, plan.is_regex);
+    var left_out: std.ArrayList(LeftOut) = .empty;
+    var huge_count: u32 = 0;
+    switch (try resolve_targets(arena, files, plan.target, literal)) {
         .ok => |paths| try targets.appendSlice(arena, paths),
         .err => |msg| return .{ .result = .{ .ok = false, .mode = .replace, .text = msg } },
     }
@@ -1660,7 +1786,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     var unmatched: std.ArrayList([]const u8) = .empty;
     const table = try languages.merge(arena, &.{});
     var changed: std.ArrayList(ReplaceFile) = .empty;
-    var contents: std.ArrayList([]const u8) = .empty;
+    var contents: std.ArrayList(file_helpers.NewContent) = .empty;
     var skipped: [3]u32 = .{ 0, 0, 0 };
     var total: u32 = 0;
     var first_disk_path: []const u8 = "";
@@ -1677,13 +1803,76 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         }
         if (read.binary or (read.image and index >= named_count)) continue;
         if (read.folder) {
-            switch (try folder_targets(arena, files, path)) {
+            switch (try folder_targets(arena, files, path, literal)) {
                 .ok => |paths| for (paths) |file| {
                     const entry = try known.getOrPut(arena, normalize_path_key(file));
                     if (!entry.found_existing) try targets.append(arena, file);
                 },
                 .err => |msg| return .{ .result = .{ .ok = false, .mode = .replace, .text = msg } },
             }
+            continue;
+        }
+        if (read.huge_bytes > 0) {
+            const is_named = index < named_count;
+            if (plan.keep != null and (is_named or plan.huge)) {
+                return .{ .result = .{ .ok = false, .mode = .replace, .text = try arena.print(
+                    "Error: edit{{}}: kinds= needs the whole syntax, and \"{s}\" is too large " ++
+                        "for it. No file was written.\nNext step: make the call without kinds=.",
+                    .{path},
+                ) } };
+            }
+            const steps = try arena.dupe(huge_edit.Step, &.{
+                .{ .find = plan.find, .with = plan.repl, .regex = plan.is_regex },
+            });
+            const bytes = read.huge_bytes;
+            const scan = switch (try scan_huge(
+                arena,
+                files,
+                path,
+                bytes,
+                is_named,
+                plan.huge,
+                steps,
+                false,
+            )) {
+                .left_out => {
+                    try left_out.append(arena, .{ .path = path, .bytes = bytes });
+                    continue;
+                },
+                .binary => if (is_named and !files.searched) return .{ .result = .{
+                    .ok = false,
+                    .mode = .replace,
+                    .text = try binary_refusal(arena, path),
+                } } else continue,
+                .err => |msg| return .{ .result = .{ .ok = false, .mode = .replace, .text = msg } },
+                .scan => |scan| scan,
+            };
+            const count = scan.report.counts[0];
+            if (count == 0) {
+                if (!is_named or files.searched) continue;
+                const has_new = literal.len > 0 and plan.repl.len > 0 and blk: {
+                    const again = try files.vtable.scan_huge.?(
+                        files.context,
+                        arena,
+                        path,
+                        &.{.{ .find = plan.repl, .with = plan.repl }},
+                        false,
+                    );
+                    break :blk again.err.len == 0 and again.report.counts[0] > 0;
+                };
+                if (!has_new) try unmatched.append(arena, path);
+                continue;
+            }
+            huge_count += 1;
+            try changed.append(arena, .{
+                .path = path,
+                .count = count,
+                .line = scan.report.line,
+                .preview = scan.report.preview,
+                .disk_content = "",
+            });
+            if (!plan.dry) try contents.append(arena, .{ .huge = scan.request });
+            total +|= count;
             continue;
         }
         if (read.err.len > 0) {
@@ -1744,17 +1933,6 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
             }
             continue;
         }
-        if (index >= named_count and read.content.len > file_helpers.READ_WHOLE_MAX) {
-            return .{ .result = .{
-                .ok = false,
-                .mode = .replace,
-                .text = try arena.print(
-                    "Error: edit{{}}: {s}. No file was written.\n" ++
-                        "Next step: exclude large files from the target scope.",
-                    .{try file_helpers.over_whole(arena, path, read.content.len)},
-                ),
-            } };
-        }
         const shown = file_helpers.preview_of(read.content, res.first);
         try changed.append(arena, .{
             .path = path,
@@ -1763,7 +1941,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
             .preview = shown.text,
             .disk_content = if (!plan.dry or changed.items.len == 0) read.content else "",
         });
-        if (!plan.dry) try contents.append(arena, res.out);
+        if (!plan.dry) try contents.append(arena, .{ .text = res.out });
         total += res.count;
     }
 
@@ -1773,6 +1951,12 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     for (changed.items[0..@min(changed.items.len, file_helpers.SHOWN)]) |f| {
         try w.print(arena, "\n{s}: {d} (line {d}: {s})", .{ f.path, f.count, f.line, f.preview });
     }
+
+    if (huge_count > 0 and plan.is_regex) {
+        try w.print(arena, "\n" ++ LINE_BY_LINE, .{huge_count});
+    }
+    const note = try left_out_note(arena, left_out.items);
+    if (note.len > 0) try w.print(arena, "\n{s}", .{note});
 
     if (plan.max_files) |limit_files| {
         if (changed.items.len > limit_files) {
@@ -1790,7 +1974,10 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     }
     if (plan.expect) |want| {
         if (want != total) {
-            const ctx_text: []const u8 = if (changed.items.len > 0)
+            const ctx_text: []const u8 = if (changed.items.len > 0 and
+                changed.items[0].disk_content.len == 0)
+                ""
+            else if (changed.items.len > 0)
                 (try format_disk_context(
                     arena,
                     changed.items[0].path,
@@ -1892,8 +2079,9 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         else
             std.mem.count(u8, plan.find, "\n") != std.mem.count(u8, plan.repl, "\n");
         written_files = try arena.alloc(WrittenFile, changed.items.len);
-        for (changed.items, contents.items, written_files) |f, after_bytes, *wf| {
-            const shifted = pattern_shifts or
+        for (changed.items, contents.items, written_files) |f, content, *wf| {
+            const after_bytes = if (content == .text) content.text else "";
+            const shifted = pattern_shifts or content == .huge or
                 std.mem.count(u8, f.disk_content, "\n") != std.mem.count(u8, after_bytes, "\n");
             wf.* = .{
                 .path = f.path,
@@ -1922,6 +2110,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
             .text = text,
         },
         .written_files = written_files,
+        .note = note,
     };
 }
 
@@ -1950,7 +2139,12 @@ fn regex_can_shift_lines(find: []const u8, repl: []const u8) bool {
 }
 
 fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResult {
-    const targets = switch (try resolve_targets(arena, files, plan.target)) {
+    // Only one find step makes its text a must for each changed file.
+    const literal = if (plan.steps.len == 1 and plan.steps[0].find.len > 0)
+        scope_literal(plan.steps[0].find, plan.steps[0].is_regex)
+    else
+        "";
+    const targets = switch (try resolve_targets(arena, files, plan.target, literal)) {
         .ok => |paths| paths,
         .err => |msg| return .{ .result = .{ .ok = false, .mode = .steps, .text = msg } },
     };
@@ -1972,11 +2166,26 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
     var unmatched: std.ArrayList([]const u8) = .empty;
 
     var changed: std.ArrayList(StepFile) = .empty;
-    var contents: std.ArrayList([]const u8) = .empty;
+    var contents: std.ArrayList(file_helpers.NewContent) = .empty;
     var writes: std.ArrayList(bool) = .empty;
     var missing: std.ArrayList([]const u8) = .empty;
     var present: std.ArrayList([]const u8) = .empty;
-    var big: std.ArrayList([]const u8) = .empty;
+    var left_out: std.ArrayList(LeftOut) = .empty;
+    var huge_count: u32 = 0;
+    const huge_steps = try arena.alloc(huge_edit.Step, plan.steps.len);
+    var has_regex = false;
+    // The first step that a huge file cannot take.
+    var whole_step: ?usize = null;
+    for (plan.steps, huge_steps, 0..) |step, *huge_step, i| {
+        huge_step.* = .{
+            .find = step.find,
+            .with = step.repl,
+            .regex = step.is_regex,
+            .delete = step.delete,
+        };
+        if (step.is_regex or step.delete.len > 0) has_regex = true;
+        if (whole_step == null and (step.insert.len > 0 or step.keep != null)) whole_step = i;
+    }
     var skipped: [3]u32 = .{ 0, 0, 0 };
     var total_replaced: u32 = 0;
     var read_count: u32 = 0;
@@ -1992,6 +2201,78 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             }
         }
         if (read.binary or (read.image and plan.target != .paths)) continue;
+        if (read.huge_bytes > 0) {
+            const is_named = plan.target == .paths;
+            const bytes = read.huge_bytes;
+            if (whole_step) |i| if (is_named or plan.huge) {
+                const is_insert = plan.steps[i].insert.len > 0;
+                return .{ .result = .{ .ok = false, .mode = .steps, .text = try arena.print(
+                    "Error: edit{{}}: step {d}: {s} needs the whole text, and \"{s}\" is too " ++
+                        "large for it. No file was written.\nNext step: {s}",
+                    .{
+                        i + 1,
+                        if (is_insert) "insert=" else "kinds=",
+                        path,
+                        if (is_insert)
+                            "use find= with the anchor text, and with= with that text and the " ++
+                                "new lines."
+                        else
+                            "make the call without kinds=.",
+                    },
+                ) } };
+            };
+            const scan = switch (try scan_huge(
+                arena,
+                files,
+                path,
+                bytes,
+                is_named,
+                plan.huge,
+                huge_steps,
+                true,
+            )) {
+                .left_out => {
+                    try left_out.append(arena, .{ .path = path, .bytes = bytes });
+                    continue;
+                },
+                .binary => if (is_named and !files.searched) return .{ .result = .{
+                    .ok = false,
+                    .mode = .steps,
+                    .text = try binary_refusal(arena, path),
+                } } else continue,
+                .err => |msg| return .{ .result = .{ .ok = false, .mode = .steps, .text = msg } },
+                .scan => |scan| scan,
+            };
+            read_count += 1;
+            var replaced: u32 = 0;
+            var deleted: u32 = 0;
+            for (scan.report.counts, plan.steps, counts, met) |n, step, *count, *step_met| {
+                count.* +|= n;
+                if (n > 0) step_met.* = true;
+                if (step.delete.len > 0) deleted +|= n else replaced +|= n;
+            }
+            if (replaced == 0 and deleted == 0) {
+                try unmatched.append(arena, path);
+                continue;
+            }
+            huge_count += 1;
+            try changed.append(arena, .{
+                .path = path,
+                .replaced = replaced,
+                .inserted = 0,
+                .deleted = deleted,
+                .line = scan.report.line,
+                .preview = scan.report.preview,
+                .disk_content = "",
+                .line_shifted = true,
+            });
+            if (!plan.dry) {
+                try contents.append(arena, .{ .huge = scan.request });
+                try writes.append(arena, true);
+            }
+            total_replaced +|= replaced;
+            continue;
+        }
         if (read.err.len > 0) {
             return .{
                 .read_error = true,
@@ -2005,10 +2286,6 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
                     ),
                 },
             };
-        }
-        if (plan.target != .paths and read.content.len > file_helpers.READ_WHOLE_MAX) {
-            try big.append(arena, path);
-            continue;
         }
         read_count += 1;
         const original = read.content;
@@ -2206,7 +2483,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             .line_shifted = file_shifted,
         });
         if (!plan.dry) {
-            try contents.append(arena, s);
+            try contents.append(arena, .{ .text = s });
             try writes.append(arena, !std.mem.eql(u8, s, original));
         }
         total_replaced += replaced;
@@ -2247,7 +2524,9 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         try file_helpers.skipped_line(&w, arena, skipped);
     }
     try file_helpers.paths_line(&w, arena, "no anchor (file not changed)", missing.items);
-    try file_helpers.paths_line(&w, arena, "over 1 MiB (file not changed)", big.items);
+    if (huge_count > 0 and has_regex) try w.print(arena, "\n" ++ LINE_BY_LINE, .{huge_count});
+    const note = try left_out_note(arena, left_out.items);
+    if (note.len > 0) try w.print(arena, "\n{s}", .{note});
     try file_helpers.paths_line(&w, arena, "insert already there", present.items);
     for (changed.items[0..@min(changed.items.len, file_helpers.SHOWN)]) |f| {
         try w.print(
@@ -2284,6 +2563,8 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         if (want != actual) {
             const ctx_text: []const u8 = if (first_missing_disk.len > 0)
                 (try format_disk_context(arena, first_missing_path, first_missing_disk, 1, 1)).text
+            else if (changed.items.len > 0 and changed.items[0].disk_content.len == 0)
+                ""
             else if (changed.items.len > 0) blk: {
                 const disk_ctx = try format_disk_context(
                     arena,
@@ -2377,7 +2658,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
     }
 
     var write_names: std.ArrayList([]const u8) = .empty;
-    var write_texts: std.ArrayList([]const u8) = .empty;
+    var write_texts: std.ArrayList(file_helpers.NewContent) = .empty;
     if (!plan.dry) {
         for (changed.items, contents.items, writes.items) |f, content, do_write| {
             if (!do_write) continue;
@@ -2425,7 +2706,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             try wf_list.append(arena, .{
                 .path = f.path,
                 .before_bytes = f.disk_content,
-                .after_bytes = content,
+                .after_bytes = if (content == .text) content.text else "",
                 .line_shifted = f.line_shifted,
             });
         }
@@ -2455,6 +2736,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             .text = text,
         },
         .written_files = written_files,
+        .note = note,
     };
 }
 
@@ -2498,6 +2780,7 @@ pub fn edit_with_writes(arena: Allocator, files: Files, args: JsonValue) Failure
             .details_json = details,
         },
         .written_files = exec.written_files,
+        .note = exec.note,
     };
 }
 

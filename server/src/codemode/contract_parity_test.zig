@@ -505,7 +505,7 @@ test "contract parity 5: static_check matches unified read, edit, and grep REQUE
     // 5c. static_check.BareGrepField <-> public Collection-first grep fields.
     const grep_public = [_][]const u8{
         "pattern", "path", "glob", "regex", "icase", "extract", "multiline", "kinds", "context", "body",
-        "binary",
+        "binary",  "huge",
     };
     inline for (@typeInfo(static_check.BareGrepField).@"enum".field_names) |name| {
         try testing.expect(has_field(&grep_public, name));

@@ -66,11 +66,11 @@ tries={{first,last,content,lines,text}},text,total} (NO top-level .lines)\n  pat
 or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text} (<=400L/file)\n  j
 son=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}\n- grep{patt
 ern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={\"cod
-e\"|\"comment\"|\"string\"}, context?, body?, binary?} -> #ref:Collection {path,dir,line,col?,te
+e\"|\"comment\"|\"string\"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,te
 xt,match,cap1?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=fals
 e literal; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\\n; body=true: enclosi
-ng defs with N#tag (no extract/lookaround/named); skips binary and >4 MiB files; binary=true sea
-rches them (1 excerpt/match).\n- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,e
+ng defs with N#tag (no extract/lookaround/named); skips binary files (binary=true: 1 excerpt/match) and, in a folder,
+ files >8 MiB (huge=true takes them, also in edit).\n- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,e
 xt(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; test files: glob=\"*_tes
 t.go\" only, \"!*_test.go\" without).\n- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"
 |\"calls\", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallbac

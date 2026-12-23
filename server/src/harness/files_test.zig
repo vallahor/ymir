@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const files_mod = @import("files.zig");
+const huge_edit = @import("../codemode/huge_edit.zig");
 const catalog = @import("catalog.zig");
 const cap = @import("cap.zig");
 const rules = @import("../policy/rules.zig");
@@ -520,8 +521,8 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     const over = try fixture.call(read, "{\"path\":\"big.txt\",\"raw\":true}", true);
     try testing.expect(over.failed);
     try testing.expectEqualStrings("big.txt is 8388609 bytes, over the 8388608 of " ++
-        "read{whole=true}, nothing read: stream it with for l, n in lines(path) do ... end " ++
-        "(any size), or page it with read{path=..., lines={a, b}}", over.text);
+        "read{whole=true}, nothing read: read a part of it with " ++
+        "read{path=..., lines={a, b}}", over.text);
     const gone = try fixture.call(read, "{\"path\":\"qqqq.txt\"}", false);
     try testing.expect(gone.failed);
     try testing.expectEqualStrings("cannot read qqqq.txt: Not_Exist\nNearest folder that " ++
@@ -2104,8 +2105,7 @@ test "harness files: internal byte reads return bounded pieces and the file size
     , false);
     try testing.expect(refused.failed);
     try testing.expectEqualStrings("large.bin is 8388609 bytes, over the 8388608 of read{whole=true}, " ++
-        "nothing read: stream it with for l, n in lines(path) do ... end (any size), " ++
-        "or page it with read{path=..., lines={a, b}}", refused.text);
+        "nothing read: read a part of it with read{path=..., lines={a, b}}", refused.text);
     fixture.context.library_root = fixture.context.root;
     fixture.context.library_name = "lib";
     fixture.context.library_scope = .{ .context = &fixture, .check = struct {
@@ -4448,4 +4448,57 @@ test "bound write: a required bound mode refuses a write and an edit with no bou
     );
     try testing.expect(!edit_allowed.failed);
     try testing.expectEqualStrings("new\n", try tmp.dir.readFile(io, "kept.txt", &buf));
+}
+
+test "harness files: a rewrite is refused when the file changed after its count" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("log", "one\ntwo\n");
+    const counted: huge_edit.Source = .of(try fixture.tmp.dir.statFile(testing.io, "log", .{}));
+    const stop: std.atomic.Value(bool) = .init(false);
+    const args = Args.parse(arena, "{\"path\":\"log\"}");
+    const request: huge_edit.Request = .{
+        .steps = &.{.{ .find = "one", .with = "1" }},
+        .source = counted,
+        .counts = &.{1},
+        .out_bytes = 6,
+    };
+    var stale = request;
+    stale.source.mtime_ns -= 1;
+    var miscounted = request;
+    miscounted.counts = &.{2};
+    for ([_]huge_edit.Request{ stale, miscounted }) |refused| {
+        const result = try files_mod.rewrite(
+            arena,
+            &fixture.context,
+            args,
+            try json_value(arena, refused),
+            &stop,
+        );
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(
+            "\"log\" changed after its matches were counted, nothing written: " ++
+                "make the same call again",
+            result.text,
+        );
+        const kept = try fixture.tmp.dir.readFileAlloc(testing.io, "log", arena, .limited(64));
+        try testing.expectEqualStrings("one\ntwo\n", kept);
+    }
+    const result = try files_mod.rewrite(
+        arena,
+        &fixture.context,
+        args,
+        try json_value(arena, request),
+        &stop,
+    );
+    try testing.expect(!result.failed);
+    const written = try fixture.tmp.dir.readFileAlloc(testing.io, "log", arena, .limited(64));
+    try testing.expectEqualStrings("1\ntwo\n", written);
+}
+
+fn json_value(arena: std.mem.Allocator, request: huge_edit.Request) !std.json.Value {
+    const text = try std.json.Stringify.valueAlloc(arena, request, .{});
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
 }

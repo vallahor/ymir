@@ -52,8 +52,10 @@ const failure_lines = @import("../harness/failure_lines.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const unified_edit = @import("unified_edit.zig");
+const huge_file = @import("huge_file.zig");
 const unified_grep = @import("unified_grep.zig");
 const unified_read = @import("unified_read.zig");
+const huge_edit = @import("huge_edit.zig");
 const run_dispatch = @import("run_dispatch.zig");
 const capability_search = @import("capability_search.zig");
 const http_egress = @import("http_egress.zig");
@@ -7397,6 +7399,9 @@ const Link = struct {
     const UNIFIED_VTABLE: file_helpers.Files.VTable = .{
         .read = read,
         .list = list,
+        .list_with = list_with,
+        .scan_huge = scan_huge,
+        .rewrite = rewrite,
         .write = write,
         .claim = claim,
         .auto_claim = claim,
@@ -7452,6 +7457,7 @@ const Link = struct {
                 .err = result.text,
                 .folder = std.mem.find(u8, result.text, "is a folder, not a file") != null,
                 .image = is_image_refusal(result.details_json),
+                .huge_bytes = oversized_bytes(arena, result.details_json),
             };
         }
         const Details = struct { content: []const u8 };
@@ -7472,6 +7478,79 @@ const Link = struct {
     /// The details of a read that failed because the file is an image name its type.
     fn is_image_refusal(details_json: []const u8) bool {
         return std.mem.startsWith(u8, details_json, "{\"image\":");
+    }
+
+    /// The size of a file that is over the limit of a raw read; 0: the read failed otherwise.
+    fn oversized_bytes(arena: Allocator, details_json: []const u8) u64 {
+        const Details = struct { oversized: u64 = 0 };
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const details = std.json.parseFromSliceLeaky(Details, arena, details_json, options) catch
+            return 0;
+        return details.oversized;
+    }
+
+    /// A read in windows of the file that `read` admitted.
+    fn scan_huge(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        steps: []const huge_edit.Step,
+        crlf_steps: bool,
+    ) LuaFailure!file_helpers.HugeScan {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const runner = link.runner;
+        const io = runner.options.io orelse return .{ .err = "no workspace to read" };
+        const root = runner.options.root;
+        if (root.len == 0) return .{ .err = "no workspace to read" };
+        const unreadable: file_helpers.HugeScan = .{
+            .err = try arena.print("{s}: the file cannot be read", .{path}),
+        };
+        var root_dir = std.Io.Dir.openDirAbsolute(io, root, .{}) catch return unreadable;
+        defer root_dir.close(io);
+        const file = unified_read.open_file(arena, io, root, root_dir, path) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return unreadable;
+        };
+        defer file.close(io);
+        const source = huge_edit.Source.of(file.stat(io) catch return unreadable);
+        var probe: [unified_grep.BINARY_PROBE_BYTES]u8 = undefined;
+        const got = file.readPositionalAll(io, &probe, 0) catch return unreadable;
+        if (std.mem.findScalar(u8, probe[0..got], 0) != null) return .{ .binary = true };
+        var counted: std.Io.Writer.Discarding = .init(&.{});
+        var diagnostics: huge_edit.Diagnostics = .{};
+        const counts = huge_edit.run(
+            runner.gpa orelse std.heap.smp_allocator,
+            arena,
+            io,
+            file,
+            source.size,
+            steps,
+            crlf_steps,
+            .{ .stop = runner.options.stop, .deadline_ms = scan_deadline_ms(runner) },
+            &counted.writer,
+            &diagnostics,
+        ) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // The script's own stop ends the run here, as at any point.
+            if (err == error.Canceled or err == error.Timeout) try eval.check_stop(link.ev, 0);
+            return .{ .err = try huge_edit.error_text(arena, path, err, diagnostics) };
+        };
+        return .{ .report = counts, .request = .{
+            .steps = steps,
+            .crlf = crlf_steps,
+            .source = source,
+            .counts = counts.counts,
+            .out_bytes = counted.fullCount(),
+        } };
+    }
+
+    fn rewrite(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        request: huge_edit.Request,
+    ) LuaFailure![]const u8 {
+        return write_args(context, arena, .{ .path = path, .rewrite = request });
     }
 
     fn claim(context: *anyopaque, arena: Allocator, paths: []const []const u8) LuaFailure![]const u8 {
@@ -7547,6 +7626,30 @@ const Link = struct {
         globs: []const u8,
         limit: u32,
     ) LuaFailure!file_helpers.Found {
+        return find_files(context, arena, folders, globs, "", limit);
+    }
+
+    /// `list`, for a scope of more files than one edit reads: only the files that hold `text`.
+    fn list_with(
+        context: *anyopaque,
+        arena: Allocator,
+        folders: []const []const u8,
+        globs: []const u8,
+        text: []const u8,
+        limit: u32,
+    ) LuaFailure!file_helpers.Found {
+        assert(text.len > 0);
+        return find_files(context, arena, folders, globs, text, limit);
+    }
+
+    fn find_files(
+        context: *anyopaque,
+        arena: Allocator,
+        folders: []const []const u8,
+        globs: []const u8,
+        text: []const u8,
+        limit: u32,
+    ) LuaFailure!file_helpers.Found {
         const link: *Link = @ptrCast(@alignCast(context));
         const runner = link.runner;
         const io = runner.options.io orelse return .{ .err = "no workspace to list" };
@@ -7568,6 +7671,11 @@ const Link = struct {
         const found = unified_grep.execute(arena, &ctx, .{
             .paths = folders,
             .glob = if (globs.len > 0) globs else null,
+            .pattern = if (text.len > 0) text else null,
+            .regex = false,
+            .case = .sensitive,
+            .count = text.len > 0,
+            .huge = text.len > 0,
             .scan_max = limit,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -7581,6 +7689,17 @@ const Link = struct {
             },
         };
         if (try found.unentered.note(runner.arena)) |note| try add_data_note(runner, note);
+        if (try found.unentered.partial_note(runner.arena)) |note| {
+            // An edit of the files up to the walk limit would look like an edit of them all.
+            if (text.len > 0 and found.unentered.cut.len > 0) return .{
+                .err = try found.unentered.partial_reason(arena),
+            };
+            try add_data_note(runner, note);
+        }
+        if (text.len > 0 and found.skipped.unreadable > 0) return .{ .err = try arena.print(
+            "{d} files in the scope cannot be read",
+            .{found.skipped.unreadable},
+        ) };
         return .{ .paths = found.unique_paths, .truncated = found.rows_truncated };
     }
 
@@ -7590,15 +7709,27 @@ const Link = struct {
         path: []const u8,
         content: []const u8,
     ) LuaFailure![]const u8 {
+        return write_args(context, arena, .{ .path = path, .content = content });
+    }
+
+    const WriteFields = struct {
+        path: []const u8,
+        content: ?[]const u8 = null,
+        rewrite: ?huge_edit.Request = null,
+    };
+
+    fn write_args(
+        context: *anyopaque,
+        arena: Allocator,
+        fields: WriteFields,
+    ) LuaFailure![]const u8 {
         const link: *Link = @ptrCast(@alignCast(context));
         const previous_internal = link.runner.internal_write;
         link.runner.internal_write = true;
         defer link.runner.internal_write = previous_internal;
-        const args = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .path = path, .content = content },
-            .{},
-        );
+        const args = try std.json.Stringify.valueAlloc(arena, fields, .{
+            .emit_null_optional_fields = false,
+        });
         const result = try nested_call(
             link.ev,
             link.runner,
@@ -11861,9 +11992,14 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     {
         try part(&w, arena, "", runner.last_call_text);
     }
-    if (runner.data_notes.items.len > 0) {
-        try part(&w, arena, "", try std.mem.join(arena, "\n", runner.data_notes.items));
+    var data_notes: std.ArrayList([]const u8) = .empty;
+    for (runner.data_notes.items) |note| {
+        // The text of a result can hold its own note.
+        if (std.mem.find(u8, texts, note) != null) continue;
+        if (std.mem.find(u8, runner.returned, note) != null) continue;
+        try data_notes.append(arena, note);
     }
+    try part(&w, arena, "", try std.mem.join(arena, "\n", data_notes.items));
     if (runner.soft_concat_notes.items.len > 0) {
         var footer: std.ArrayList(u8) = .empty;
         for (runner.soft_concat_notes.items, 0..) |note, i| {
@@ -14001,6 +14137,7 @@ fn execute_unified_read(
     if (lua_exact_int(max_b_v)) |n| if (n > 0) {
         req.max_bytes = @intCast(n);
     };
+    req.huge = value.truthy(value.raw_get_str(&ev.o, tbl, "huge"));
     // Enforce PolicyGate on every target path (including qid-resolved paths) before reading.
     var gate_paths: std.ArrayList([]const u8) = .empty;
     if (req.path) |p| try gate_paths.append(ev.arena, p);
@@ -16463,6 +16600,7 @@ fn lua_unified_edit(ev: *Eval, given_args: []const Value, _: FuncId) LuaFailure!
     if (has_mixed_edit_fields(ev, fields.u.t)) {
         return eval.throw_at_caller(ev, MIXED_EDIT_MODE_ERR);
     }
+    if (try nil_target_refusal(ev, fields.u.t)) |why| return eval.throw_at_caller(ev, why);
     var form: CallForm = .{};
     const enabled = runner.options.outcome.contains(.expect);
     const given = if (enabled) try entry_expect(ev, "edit", null, args, &form) else args;
@@ -16481,6 +16619,24 @@ fn lua_unified_edit(ev: *Eval, given_args: []const Value, _: FuncId) LuaFailure!
     if (enabled and form.expect != .ok) return expect_success(ev, out);
     return out;
 }
+
+/// The refusal of a bulk edit whose script names a target key with a nil value: without the key
+/// the edit would reach each file of its glob, or of the project. null: no such key.
+fn nil_target_refusal(ev: *Eval, tbl: TableId) Allocator.Error!?[]const u8 {
+    for (ev.nil_fields.items) |field| {
+        if (field.table != tbl) continue;
+        const key = value.as_str(&ev.o, field.key);
+        const target = std.meta.stringToEnum(enum { path, paths, qid }, key) orelse continue;
+        if (value.raw_get_str(&ev.o, tbl, key).kind != .nil) continue;
+        return try ev.arena.print(
+            "Error: edit{{}}: {t}= is nil, so the edit has no target. No file was written.\n" ++
+                "Next step: give {t}= a value; to edit the whole project, pass path=\".\".",
+            .{ target, target },
+        );
+    }
+    return null;
+}
+
 fn execute_unified_edit(
     ev: *Eval,
     runner: *Runner,
@@ -16510,6 +16666,7 @@ fn execute_unified_edit(
         invalidate_all_reads(runner);
         return eval.throw_at_caller(ev, try ev.arena.dupe(u8, outcome.text));
     }
+    if (edit_out.note.len > 0) try add_data_note(runner, try runner.arena.dupe(u8, edit_out.note));
     if (edit_out.written_files.len > 0) {
         if (runner.options.io) |io| runner.file_lease.clear(io);
     }
@@ -17148,6 +17305,7 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
         context,
         body,
         binary,
+        huge,
         expect,
         always,
     };
@@ -17166,10 +17324,35 @@ fn validate_grep_public_fields(ev: *Eval, tbl: TableId) LuaFailure!void {
         }
         return eval.throw_at_caller(ev, try ev.arena.print(
             "grep{{}}: unknown field '{s}' (valid: pattern, path?, glob?, " ++
-                "regex?, extract?, multiline?, kinds?, context?, body?, binary?)",
+                "regex?, extract?, multiline?, kinds?, context?, body?, binary?, huge?)",
             .{ks},
         ));
     }
+}
+
+/// The refusal of body=true on a huge file; the call without body works.
+const GREP_BODY_HUGE = "body=true reads no file over 8 MiB. Remove body.";
+
+/// `big.log 8.5 MiB` for the first huge file that `path` or `paths` names; null without one.
+fn named_huge_file(ev: *Eval, runner: *Runner, fields: TableId) LuaFailure!?[]const u8 {
+    const io = runner.options.io orelse return null;
+    const one = value.raw_get_str(&ev.o, fields, "path");
+    const list = value.raw_get_str(&ev.o, fields, "paths");
+    const list_len = if (list.kind == .table) value.raw_len(&ev.o, list.u.t) else 0;
+    for (0..@intCast(list_len + 1)) |index| {
+        const given = if (index == 0)
+            one
+        else
+            value.raw_get(&ev.o, list.u.t, value.int_value(@intCast(index)));
+        if (given.kind != .string) continue;
+        const path = value.as_str(&ev.o, given);
+        const full = try std.fs.path.resolve(ev.arena, &.{ runner.options.root, path });
+        const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+        if (stat.kind != .file or stat.size <= huge_file.NORMAL_BYTES_MAX) continue;
+        const size = try huge_file.size_text(ev.arena, stat.size);
+        return try ev.arena.print("{s} {s}", .{ path, size });
+    }
+    return null;
 }
 
 fn exec_grep_normalized(
@@ -17192,7 +17375,19 @@ fn exec_grep_normalized(
         ev,
         "grep: binary=true gives a short excerpt for each match and takes no body. Remove body.",
     );
-    if (!is_binary and (args.len > 1 or has_native_grep_options(ev, fields_val.u.t))) {
+    const huge_asked = value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "huge"));
+    const huge_named = try named_huge_file(ev, runner, fields_val.u.t);
+    if (value.truthy(body_v)) if (huge_named) |name| return eval.throw_at_caller(
+        ev,
+        try ev.arena.print("grep: {s}, and " ++ GREP_BODY_HUGE, .{name}),
+    );
+    // The native search reads whole files: a huge one goes through the other route.
+    const reads_huge = !value.truthy(body_v) and (huge_asked or huge_named != null);
+    if (!is_binary and !reads_huge and
+        (args.len > 1 or has_native_grep_options(ev, fields_val.u.t)))
+    {
+        if (huge_asked) fields_val =
+            value.table_value(try copy_table_without(ev, fields_val.u.t, "huge"));
         const grep_fn = if (runner.helper_tools) |ht|
             value.raw_get_str(&ev.o, ht, "grep")
         else
@@ -17209,6 +17404,12 @@ fn exec_grep_normalized(
     }
     if (native_text) |shown| {
         const tbl_val = try native_grep_table(ev, fields_val.u.t, shown, func);
+        if (huge_asked and tbl_val.kind == .table) {
+            const skipped = value.raw_get_str(&ev.o, tbl_val.u.t, "skipped");
+            if (skipped.kind == .table and
+                value.raw_get_str(&ev.o, skipped.u.t, "too_large").u.i > 0)
+                return eval.throw_at_caller(ev, "grep: " ++ GREP_BODY_HUGE);
+        }
         return lib.ret1(ev, tbl_val);
     }
     if (body_v.kind != .nil) {
@@ -17382,6 +17583,19 @@ fn execute_unified_grep(
         if (unified_grep.case_note(req, res)) |note|
             try add_data_note(runner, note);
         if (try res.unentered.note(runner.arena)) |note| try add_data_note(runner, note);
+        // A number or a list made from the rows does not show what the search left out.
+        if (try res.unentered.partial_note(runner.arena)) |note| try add_data_note(runner, note);
+        if (agg_scan and res.rows_truncated and res.rows.len() >= unified_grep.AGG_SCAN_CAP) {
+            try add_truncated_note(runner, try runner.arena.print(
+                "note: truncated input: grep gave {d} of {d} rows to the steps after it -- " ++
+                    "narrow path/glob or the pattern",
+                .{ res.rows.len(), res.total },
+            ));
+        }
+        if (res.skipped.too_large + res.skipped.unreadable > 0) {
+            const note = try unified_grep.skip_note(runner.arena, res.skipped);
+            try add_data_note(runner, std.mem.trimEnd(u8, note, "\n"));
+        }
         if (req.pattern != null) {
             try explore_first(runner, .{ .builtin = .grep }, encoded);
             const summary = try runner.arena.print(
@@ -17466,7 +17680,16 @@ fn grep_result_to_lua(
             const name = @tagName(reason);
             try set_val(ev, skipped, name, value.int_value(@field(res.skipped, name)));
         }
+        const note = try unified_grep.skip_note(ev.arena, res.skipped);
+        try set_str(ev, skipped, "text", std.mem.trimEnd(u8, note, "\n"));
         try set_val(ev, out, "skipped", value.table_value(skipped));
+    }
+    if (res.unentered.is_partial()) {
+        try set_val(ev, out, "partial", value.bool_value(true));
+        try set_str(ev, out, "partial_reason", try res.unentered.partial_reason(ev.arena));
+        const folders = try value.new_table(&ev.o, ev.arena, 0, .array);
+        for (res.unentered.cut, 0..) |folder, idx| try set_idx_str(ev, folders, idx + 1, folder);
+        try set_val(ev, out, "not_searched", value.table_value(folders));
     }
     try set_str(ev, out, "text", res.text);
     const totals_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);

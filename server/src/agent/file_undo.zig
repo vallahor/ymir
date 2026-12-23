@@ -117,20 +117,33 @@ pub fn hooks(undo: *Undo) tools.Hooks {
 }
 
 pub fn write_observer(undo: *Undo) harness_files.WriteObserver {
-    return .{ .context = undo, .record_fn = observe_write };
+    return .{ .context = undo, .record_fn = observe_write, .record_file_fn = observe_file };
 }
 
 /// Records the content hash of a file ymir itself wrote, scoped to the active checkpoint.
 /// No-op when snapshots are off, no checkpoint is active, or `full_path` is outside the store
 /// root. Computes SHA-256 in memory with no git work.
 pub fn record_write(undo: *Undo, full_path: []const u8, content: []const u8) void {
+    undo.record(full_path, content);
+}
+
+/// `content` null: the file on the disk has it. A file over the hash limit has no entry, so a
+/// rewind without force leaves it.
+fn record(undo: *Undo, full_path: []const u8, content: ?[]const u8) void {
     if (undo.store == null) return;
     undo.mutex.lockUncancelable(undo.io);
     defer undo.mutex.unlock(undo.io);
     if (undo.checkpoint_tree == null) return;
     const store = &undo.store.?;
     const rel = (relative_to_root(undo.gpa, store.root, full_path) catch return) orelse return;
-    const digest = hash_bytes(content);
+    const digest = if (content) |bytes| hash_bytes(bytes) else blk: {
+        const on_disk = hash_disk_file(undo.io, undo.gpa, store.root, rel) catch null;
+        break :blk on_disk orelse {
+            undo.remove_written(rel);
+            undo.gpa.free(rel);
+            return;
+        };
+    };
     const entry = undo.written.getOrPut(undo.gpa, rel) catch {
         undo.gpa.free(rel);
         return;
@@ -163,6 +176,10 @@ fn from(context: *anyopaque) *Undo {
 
 fn observe_write(context: *anyopaque, full_path: []const u8, content: []const u8) void {
     from(context).record_write(full_path, content);
+}
+
+fn observe_file(context: *anyopaque, full_path: []const u8) void {
+    from(context).record(full_path, null);
 }
 
 fn no_calls(_: *anyopaque, _: []const tools.Call) void {}
@@ -347,6 +364,7 @@ fn hash_disk_file(
     rel_path: []const u8,
 ) error{OutOfMemory}!?ContentHash {
     const full = try std.fs.path.join(arena, &.{ root, rel_path });
+    defer arena.free(full);
     const file = std.Io.Dir.cwd().openFile(io, full, .{
         .mode = .read_only,
         .follow_symlinks = false,
@@ -835,6 +853,44 @@ test "file undo: outside edit after checkpoint is refused unless force=true" {
     const forced = rewind_now(&undo, f.arena(), true);
     try testing.expectEqualStrings("Files restored (1): a.txt", forced);
     try testing.expectEqualStrings("before\n", try f.get("a.txt"));
+}
+
+test "file undo: a rewrite of a huge file goes back at a rewind" {
+    const huge_edit = @import("../codemode/huge_edit.zig");
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    const ctx: harness_files.Context = .{
+        .io = testing.io,
+        .root = f.root,
+        .write_observer = undo.write_observer(),
+    };
+    try f.put("big.log", "one\ntwo\n");
+    checkpoint_now(&undo);
+    const request: huge_edit.Request = .{
+        .steps = &.{.{ .find = "one", .with = "1" }},
+        .source = .of(try f.tmp.dir.statFile(testing.io, "big.log", .{})),
+        .counts = &.{1},
+        .out_bytes = 6,
+    };
+    const text = try std.json.Stringify.valueAlloc(f.arena(), request, .{});
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try harness_files.rewrite(
+        f.arena(),
+        &ctx,
+        harness_files.Args.parse(f.arena(), "{\"path\":\"big.log\"}"),
+        try std.json.parseFromSliceLeaky(std.json.Value, f.arena(), text, .{}),
+        &stop,
+    );
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings("1\ntwo\n", try f.get("big.log"));
+    try testing.expectEqualStrings(
+        "Files restored (1): big.log",
+        rewind_now(&undo, f.arena(), false),
+    );
+    try testing.expectEqualStrings("one\ntwo\n", try f.get("big.log"));
 }
 
 test "file undo: force=false restores ymir edits while refusing outside edits and post-ymir edits" {

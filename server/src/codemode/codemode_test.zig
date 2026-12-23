@@ -303,7 +303,7 @@ test "codemode parity replay: read all large files" {
         \\    e:find('s:sub(1048577, 2097152), ... (4 parts)',1,true), e)
         \\local ok,e=pcall(read,{path='huge.txt', whole=true}); assert(not ok and
         \\    e:find('8388609 bytes, over the 8388608',1,true) and
-        \\    e:find('lines(path)',1,true), e)
+        \\    e:find('read{path=..., lines={a, b}}',1,true), e)
         \\local n,last=0,nil; for l,k in lines('big.txt') do n=k; last=l end;
         \\assert(n==1000001 and last=='END', n)
         \\assert(#s:upper()==4000004 and s:upper():sub(-3)=='END' and s:reverse():sub(1,4)=='DNE\n')
@@ -7956,7 +7956,7 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
             .text = "[script error]\n[string \"codemode\"]:1:6: grep: unknown field pth (did " ++
                 "you mean path?); unknown field zz; fields: pattern, path, glob, regex, " ++
-                "extract, multiline, kinds, context, body, binary\n" ++
+                "extract, multiline, kinds, context, body, binary, huge\n" ++
                 "no code ran: the argument check before the run found 1 problem",
         },
         .{
@@ -9776,7 +9776,8 @@ test "codemode edit: a glob selects the files that grep searches, never an ignor
         \\  {path={"src", "other"}, glob="*.txt"},
         \\} do
         \\  local want = grep{pattern="old_name", path=t.path, glob=t.glob}.paths
-        \\  local got = edit{path=t.path, glob=t.glob, find="old_name", with="new_name", dry=true}
+        \\  t.find, t.with, t.dry = "old_name", "new_name", true
+        \\  local got = edit(t)
         \\  table.sort(want)
         \\  table.sort(got.changed_paths)
         \\  local a, b = table.concat(want, " "), table.concat(got.changed_paths, " ")
@@ -18132,6 +18133,305 @@ test "codemode edit: tag mismatch red-team regressions refuse without silent wri
     const after3 = try tree.tmp.dir.readFileAlloc(io, "rt_ws_dup.zig", arena, .limited(4096));
     try testing.expectEqualStrings(ws_dup_disk, after3);
 }
+/// A text of `count` lines of 64 bytes: line N starts with N in 7 digits. Lines 16384 and 16385
+/// are on the two sides of a 1 MiB window; "needle" is on line 70000 and on the last line.
+fn write_huge_text(dir: std.Io.Dir, path: []const u8, count: usize) !void {
+    const text = try testing.allocator.alloc(u8, count * 64);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    for (0..count) |i| {
+        const line = text[i * 64 ..][0..64];
+        _ = try std.mem.print(line, "{d:0>7} ", .{i + 1});
+        if (i + 1 == 70_000 or i + 1 == count) @memcpy(line[8..16], " needle ");
+        line[63] = '\n';
+    }
+    try dir.writeFile(testing.io, .{ .sub_path = path, .data = text });
+}
+
+const HUGE_LINES = 140_000;
+
+/// Runs each call and compares: an error or not, and the parts that the text must hold.
+const HugeCase = struct {
+    code: []const u8,
+    is_error: bool = false,
+    has: []const []const u8,
+
+    fn check(case: HugeCase, tree: *GrepTree) !void {
+        const result = try tree.run(case.code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ case.code, result.text });
+        try testing.expectEqual(case.is_error, result.is_error);
+        for (case.has) |part| try expect_has(result.text, part);
+    }
+};
+
+test "codemode huge file: grep and read find the lines, and a search names what it left out" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try write_huge_text(tree.tmp.dir, "big.log", HUGE_LINES);
+    // One line over the size of a normal file, with one match in its middle.
+    const line = try testing.allocator.alloc(u8, 9 << 20);
+    defer testing.allocator.free(line);
+    @memset(line, 'j');
+    @memcpy(line[5_000_000..][0..6], "pinpin");
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "min.json", .data = line });
+
+    const left_out = "skipped: 2 over 8 MiB: min.json 9.0 MiB, big.log 8.5 MiB " ++
+        "(huge=true searches them)";
+    for ([_]HugeCase{
+        .{
+            .code = "return grep{path=\"big.log\", pattern=\"needle\"}",
+            .has = &.{ "summary: 2 occ", "  70000#", "  140000#", "huge file: big.log 8.5 MiB" },
+        },
+        .{
+            .code = "return grep{pattern=\"needle\"}",
+            .has = &.{ "No matches in the files searched.", left_out },
+        },
+        // A count alone does not hide the files that were left out.
+        .{ .code = "return grep{pattern=\"needle\"}:count()", .has = &.{ "0", left_out } },
+        // More matches than the rows that a count reads.
+        .{
+            .code = "return grep{path=\"big.log\", pattern=\"xx\"}:count()",
+            .has = &.{"truncated input: grep gave 50000 of 140000 rows"},
+        },
+        .{
+            .code = "return grep{pattern=\"needle\", huge=true}:count()",
+            .has = &.{"2"},
+        },
+        .{
+            .code = "return grep{pattern=\"needle\", glob=\"*.log\", huge=true, context=1}",
+            .has = &.{ "0069999 ", "0070001 ", "0139999 ", "huge file: big.log 8.5 MiB" },
+        },
+        .{
+            .code = "return grep{path=\"big.log\", pattern=\"^01399(?<n>99) \", extract=true}" ++
+                ":map(function(r) return r.line .. \":\" .. r.n end)",
+            .has = &.{"139999:99"},
+        },
+        .{
+            .code = "local r = grep{path=\"min.json\", pattern=\"pin+pin\"}.rows[1]\n" ++
+                "return r.line .. \":\" .. r.col .. \":\" .. r.match .. \":\" .. " ++
+                "(#r.text < 1000 and \"short\" or \"long\")",
+            .has = &.{":5000001:pinpin:short"},
+        },
+        .{
+            .code = "return grep{pattern=\"alpha deep\", path=\"deep\", huge=true}:count()",
+            .has = &.{"1"},
+        },
+        .{
+            .code = "return read{path=\"big.log\", lines={16384,16385}}",
+            .has = &.{ "0016384 ", "0016385 ", "of 140000", "huge file: 8.5 MiB" },
+        },
+        .{
+            .code = "return read{path=\"big.log\", lines={{1,1},{139999,140000}}, huge=true}",
+            .has = &.{ "0000001 ", "0139999 ", "0140000  needle" },
+        },
+        .{
+            .code = "return read{path=\"big.log\", tail=1}",
+            .has = &.{ "0140000  needle", "huge file: 8.5 MiB" },
+        },
+    }) |case| try case.check(&tree);
+}
+
+test "codemode huge file: each refusal names a next call that works" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try write_huge_text(tree.tmp.dir, "big.log", HUGE_LINES);
+    for ([_]struct { refused: HugeCase, next: HugeCase }{
+        .{
+            .refused = .{
+                .code = "return read{path=\"big.log\", json=true}",
+                .is_error = true,
+                .has = &.{ "8.5 MiB", "lines={1, 200}", "tail=200", "grep{path=\"big.log\"" },
+            },
+            .next = .{
+                .code = "return read{path=\"big.log\", lines={1, 200}}.content",
+                .has = &.{"0000200 "},
+            },
+        },
+        .{
+            .refused = .{
+                .code = "return grep{path=\"big.log\", pattern=\"needle\", kinds={\"code\"}}",
+                .is_error = true,
+                .has = &.{"remove kinds"},
+            },
+            .next = .{
+                .code = "return grep{path=\"big.log\", pattern=\"needle\"}:count()",
+                .has = &.{"2"},
+            },
+        },
+        .{
+            .refused = .{
+                .code = "return grep{path=\"big.log\", pattern=\"needle\", body=true}",
+                .is_error = true,
+                .has = &.{"big.log 8.5 MiB, and body=true reads no file over 8 MiB"},
+            },
+            .next = .{
+                .code = "return grep{path=\"big.log\", pattern=\"needle\", context=1}",
+                .has = &.{ "0069999 ", "0070001 " },
+            },
+        },
+        .{
+            .refused = .{
+                // The search of the normal files ran, so this is an issue of the run.
+                .code = "return grep{pattern=\"alpha|needle\", body=true, huge=true}",
+                .has = &.{"body=true reads no file over 8 MiB. Remove body."},
+            },
+            .next = .{
+                .code = "return grep{pattern=\"alpha|needle\", huge=true}:count()",
+                .has = &.{"6"},
+            },
+        },
+        // The search of the normal files stands; the note names the huge one.
+        .{
+            .refused = .{
+                .code = "return grep{pattern=\"alpha|needle\", context=1}",
+                .has = &.{ "alpha deep", "1 over 8 MiB: big.log 8.5 MiB (huge=true" },
+            },
+            .next = .{
+                .code = "return grep{pattern=\"alpha|needle\", context=1, huge=true}",
+                .has = &.{ "alpha deep", "0070001 " },
+            },
+        },
+        .{
+            .refused = .{
+                .code = "return edit{path=\"big.log\", find=\"a\\\\nb\", with=\"b\", " ++
+                    "regex=true, huge=true}",
+                .is_error = true,
+                .has = &.{ "No file was written", "literal find" },
+            },
+            .next = .{
+                .code = "return edit{path=\"big.log\", find=\"x\\n0016385\", " ++
+                    "with=\"y\\n0016385\", huge=true}",
+                .has = &.{"1 replacements in 1 files"},
+            },
+        },
+        .{
+            .refused = .{
+                .code = "return edit{path=\"big.log\", find=\"needle\", with=\"pin\", " ++
+                    "kinds={\"code\"}, huge=true}",
+                .is_error = true,
+                .has = &.{"without kinds="},
+            },
+            .next = .{
+                .code = "return edit{path=\"big.log\", find=\"needle\", with=\"needle2\", " ++
+                    "huge=true, expect=2, dry=true}",
+                .has = &.{ "dry run", "2 replacements in 1 files" },
+            },
+        },
+        .{
+            .refused = .{
+                .code = "return edit{path=\"big.log\", find=\"needle\", with=\"pin\"}",
+                .is_error = true,
+                .has = &.{ "8.5 MiB", "2 matches", "the same call with huge=true" },
+            },
+            .next = .{
+                .code = "return edit{path=\"big.log\", find=\"needle\", with=\"pin\", huge=true}",
+                .has = &.{"2 replacements in 1 files"},
+            },
+        },
+    }) |pair| {
+        try pair.refused.check(&tree);
+        try pair.next.check(&tree);
+    }
+}
+
+test "codemode huge file: edit writes the counted matches, or nothing" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const dir = tree.tmp.dir;
+    try write_huge_text(dir, "big.log", HUGE_LINES);
+    try dir.setFilePermissions(testing.io, "big.log", .fromMode(0o750), .{});
+    const before = try dir.statFile(testing.io, "big.log", .{});
+    for ([_]HugeCase{
+        .{
+            .code = "return edit{path=\"big.log\", find=\"needle\", with=\"pin\", " ++
+                "huge=true, expect=3}",
+            .is_error = true,
+            .has = &.{ "expected 3 replacements, found 2", "No file was written" },
+        },
+        .{
+            .code = "return edit{glob=\"*.log\", find=\"needle\", with=\"pin\"}",
+            .has = &.{ "0 replacements", "big.log 8.5 MiB", "huge=true edits them too" },
+        },
+    }) |case| try case.check(&tree);
+    const kept = try dir.statFile(testing.io, "big.log", .{});
+    try testing.expectEqual(before.inode, kept.inode);
+    try testing.expectEqual(before.mtime, kept.mtime);
+
+    for ([_]HugeCase{
+        .{
+            .code = "return edit{glob=\"*.log\", find=\"needle\", with=\"pin\", " ++
+                "huge=true, expect=2}",
+            .has = &.{"2 replacements in 1 files"},
+        },
+        // Line 16384 ends at the border of a window.
+        .{
+            .code = "return edit{path=\"big.log\", find=\"x\\n0016385\", " ++
+                "with=\"y\\nWINDOW\\n0016385\", huge=true}",
+            .has = &.{"1 replacements in 1 files"},
+        },
+        .{
+            .code = "return read{path=\"big.log\", lines={16385,16386}}.content",
+            .has = &.{"WINDOW\n0016385 "},
+        },
+        .{
+            .code = "return edit{path=\"big.log\", huge=true, steps={" ++
+                "{find=\"^00000(\\\\d\\\\d) \", with=\"<$1>\", regex=true}, " ++
+                "{delete=\"^0070000\"}}}",
+            .has = &.{"99 replaced, 0 inserted, 1 deleted"},
+        },
+        .{
+            .code = "return edit{path=\"big.log\", line=1, replace=\"first\"}",
+            .has = &.{"huge file: 8.5 MiB"},
+        },
+        .{
+            .code = "return read{path=\"big.log\", lines={{1,2},{70000,70001}}}",
+            .has = &.{ "first", "<02>", "0069999 ", "0070001 ", "of 140000" },
+        },
+    }) |case| try case.check(&tree);
+    const after = try dir.statFile(testing.io, "big.log", .{});
+    try testing.expectEqual(before.permissions, after.permissions);
+}
+
+test "codemode edit: a target key with a nil value is refused, no key covers the glob" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    for ([_][]const u8{ "path", "paths", "qid" }) |key| {
+        for ([_][]const u8{ "", "glob=\"*.txt\", " }) |glob| {
+            const arena = tree.memory.allocator();
+            const code = try arena.print(
+                "local p\nreturn edit{{{s}=p, {s}find=\"alpha\", with=\"beta\"}}",
+                .{ key, glob },
+            );
+            try (HugeCase{ .code = code, .is_error = true, .has = &.{
+                try arena.print("{s}= is nil", .{key}),
+                "No file was written",
+                "path=\".\"",
+            } }).check(&tree);
+        }
+    }
+    try (HugeCase{
+        .code = "return grep{pattern=\"alpha\", icase=false}:count()",
+        .has = &.{"3"},
+    }).check(&tree);
+    try (HugeCase{
+        .code = "return edit{glob=\"*.txt\", find=\"alpha\", with=\"beta\"}",
+        .has = &.{"2 replacements in 2 files"},
+    }).check(&tree);
+    try (HugeCase{
+        .code = "return write{path=\"s1.txt\", rewrite={steps={{find=\"beta\", with=\"x\"}}}}",
+        .is_error = true,
+        .has = &.{"rewrite"},
+    }).check(&tree);
+    try (HugeCase{
+        .code = "return edit{path=\".\", find=\"alpha\", with=\"beta\"}",
+        .has = &.{"1 replacements in 1 files"},
+    }).check(&tree);
+}
+
 test "codemode edit: a list read records its lines; edits={} with find= names both forms" {
     const io = testing.io;
     var tree: GrepTree = undefined;

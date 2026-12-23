@@ -148,11 +148,11 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "Edit files by line range (optional N#tag anchor), insert before/after, " ++
             "batched edits={...} (<=64/call, any order), or bulk replace-all (find/with, kinds, " ++
-            "optional top-level expect?, dry=true; <=1 MiB/file).",
+            "optional top-level expect?, dry=true; >8 MiB/file: huge=true).",
         .signature = "edit{path, lines={a,b}, replace=..., seen?, force?} | " ++
             "edit{path, line=N, before|after=..., seen?, force?} | " ++
             "edit{path, edits={{...}}, seen?, force?} | " ++
-            "edit{path|paths|glob|qid, find, with, regex?, kinds?, expect?, dry?}",
+            "edit{path|paths|glob|qid, find, with, regex?, kinds?, expect?, dry?, huge?}",
         .example = "edit{path=\"src/a.zig\", find=\"old\", with=\"new\", kinds={\"code\"}}",
         .tags = &.{
             "replace",    "lines",   "line", "before", "after", "regex", "patch", "modify",
@@ -191,12 +191,12 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "Search literal or regex patterns across files; returns Collection ({rows, paths, qid, total, totals, text}); chain :where/:select/:agg/:take/:read/:edit.",
         .signature = "grep{pattern, path?, glob?, regex?, extract?, multiline?, kinds?, " ++
-            "context?, body?, binary?}",
+            "context?, body?, binary?, huge?}",
         .example = "local g = grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"}; text(g:read())",
         .tags = &.{ "search", "rg", "find", "match", "regex", "text" },
         .args = &.{
             "pattern", "path",    "glob", "regex",  "extract", "multiline",
-            "kinds",   "context", "body", "binary",
+            "kinds",   "context", "body", "binary", "huge",
         },
     },
     .{

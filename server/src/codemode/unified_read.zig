@@ -21,6 +21,7 @@ const model_text = @import("../harness/model_text.zig");
 const read_defs = @import("../harness/read_defs.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
+const huge_file = @import("huge_file.zig");
 const surface = @import("surface.zig");
 const query_session = @import("../runner/query_session.zig");
 
@@ -32,7 +33,7 @@ pub const DEFAULT_BATCH_LINES: u32 = 400;
 /// Default context radius around `region.line` when no enclosing definition is found.
 pub const DEFAULT_REGION_CONTEXT: u32 = 10;
 /// Maximum file size read into memory (8 MiB).
-pub const FILE_BYTES_MAX: usize = 8 << 20;
+pub const FILE_BYTES_MAX: usize = huge_file.NORMAL_BYTES_MAX;
 /// Bytes probed at file start for binary NUL detection.
 pub const BINARY_PROBE_BYTES: usize = 8192;
 /// Maximum files processed in a single `.batch` call.
@@ -1573,6 +1574,9 @@ pub const ReadRequest = struct {
     match: ?[]const u8 = null,
     match_regex: bool = false,
     max_bytes: ?usize = null,
+    /// Accepted as in grep{} and edit{}. A read names its files and has a limit of its own, so
+    /// it reads a huge file also without the flag.
+    huge: bool = false,
 
     /// Closed-set description of why a `ReadRequest` option combination is invalid.
     pub const CombinationError = union(enum) {
@@ -1983,9 +1987,15 @@ pub fn format_error(
         },
         error.FileTooLarge => std.fmt.allocPrint(
             arena,
-            "Error: file exceeds read byte cap: {s}\n" ++
-                "Next step: use grep{{path=\"{s}\", pattern=\"...\"}} to locate lines first.",
-            .{ target, target },
+            "Error: huge file: {s} ({s}); this read needs all of its text\n" ++
+                "Next step: read{{path=\"{s}\", lines={{1, 200}}}} or tail=200 for a part, " ++
+                "grep{{path=\"{s}\", pattern=\"...\"}} to find lines.",
+            .{
+                target,
+                last_error_detail.take(error.FileTooLarge, target) orelse "over 8 MiB",
+                target,
+                target,
+            },
         ),
         error.InvalidJson => std.fmt.allocPrint(
             arena,
@@ -2186,7 +2196,7 @@ pub fn execute(
 
     const raw_path = req.path.?;
     const want = line_want(mode, req);
-    const loaded = load_file(arena, ctx, root_dir, raw_path, want) catch |err| {
+    const loaded = load_file(arena, ctx, root_dir, raw_path, want, req.ranges) catch |err| {
         if (err == error.MissingFile and mode == .symbol) {
             if (try try_recover_symbol(arena, ctx, req, raw_path)) |recovered| {
                 last_error_detail.clear();
@@ -2195,7 +2205,12 @@ pub fn execute(
         }
         return err;
     };
-    return run_mode(arena, ctx, loaded, mode, req, budget, data_budget);
+    var result = try run_mode(arena, ctx, loaded, mode, req, budget, data_budget);
+    if (loaded.huge) |bytes| result.text = try arena.print("{s}huge file: {s}\n", .{
+        result.text,
+        try huge_file.size_text(arena, bytes),
+    });
+    return result;
 }
 
 fn run_mode(
@@ -2231,6 +2246,12 @@ const LoadedFile = struct {
     /// `lines[0]` is line `base + 1`. A whole split has `base == 0` and `total` lines.
     base: u32,
     lines: []const []const u8,
+    /// The size of a file over FILE_BYTES_MAX. `bytes` is then empty, and `lines` can end before
+    /// the wanted window does: after the line that passes the budget of the call.
+    huge: ?u64 = null,
+    /// The lines of each range of a huge file; one window from the first range to the last does
+    /// not fit in memory.
+    parts: []const LoadedFile = &.{},
 
     fn line(loaded: LoadedFile, line_1: u32) []const u8 {
         assert(line_1 > loaded.base);
@@ -2453,23 +2474,15 @@ fn load_file(
     root_dir: Io.Dir,
     raw_path: []const u8,
     want: LineWant,
+    ranges: []const LineRange,
 ) ReadError!LoadedFile {
-    if (raw_path.len == 0) return error.MissingFile;
-    const bytes = read_file_at(
-        arena,
-        ctx.io,
-        ctx.root_path,
-        root_dir,
-        raw_path,
-        ctx.file_lease,
-    ) catch |err| {
+    return load_slot_file(arena, ctx, root_dir, raw_path, want, ranges) catch |err| {
         if (err == error.MissingFile) {
             const hint = try compute_missing_hint(arena, ctx.io, ctx.root_path, raw_path);
             last_error_detail.set(error.MissingFile, raw_path, hint);
         }
         return err;
     };
-    return split_loaded(arena, raw_path, bytes, want);
 }
 
 fn clean_display_path(raw_path: []const u8) []const u8 {
@@ -2478,14 +2491,84 @@ fn clean_display_path(raw_path: []const u8) []const u8 {
     return out;
 }
 
-fn read_file_at(
+/// The lines that `want` names of an open file over FILE_BYTES_MAX.
+fn load_huge(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    file: Io.File,
+    size: u64,
+    raw_path: []const u8,
+    want: LineWant,
+    ranges: []const LineRange,
+) ReadError!LoadedFile {
+    var probe: [BINARY_PROBE_BYTES]u8 = undefined;
+    const got = file.readPositionalAll(ctx.io, &probe, 0) catch return error.IoError;
+    if (std.mem.findScalar(u8, probe[0..got], 0) != null) return error.BinaryFile;
+    switch (want) {
+        .all, .count => {
+            const detail = try huge_file.size_text(arena, size);
+            last_error_detail.set(error.FileTooLarge, raw_path, detail);
+            return error.FileTooLarge;
+        },
+        .span, .tail => {},
+    }
+    const budget = @max(resolve_output_budget(ctx, null), resolve_data_budget(ctx, null));
+    const lines = huge_file.Lines.init(arena, ctx.io, file, size) catch |err|
+        return huge_error(err);
+    var loaded: LoadedFile = .{
+        .display_path = clean_display_path(raw_path),
+        .bytes = "",
+        .total = lines.total,
+        .base = 0,
+        .lines = &.{},
+        .huge = size,
+    };
+    if (ranges.len > 1) {
+        const parts = try arena.alloc(LoadedFile, ranges.len);
+        for (ranges, parts) |range, *part| {
+            const span: LineWant.Span = .{
+                .first = range.first,
+                .count = range.last - range.first +| 1,
+            };
+            part.* = loaded;
+            try load_window(arena, &lines, .{ .span = span }, budget, part);
+        }
+        loaded.parts = parts;
+        return loaded;
+    }
+    try load_window(arena, &lines, want, budget, &loaded);
+    return loaded;
+}
+
+fn load_window(
+    arena: Allocator,
+    lines: *const huge_file.Lines,
+    want: LineWant,
+    budget: usize,
+    loaded: *LoadedFile,
+) ReadError!void {
+    const window = want_window(want, lines.total);
+    if (window.first == 0 or window.last < window.first) return;
+    loaded.base = window.first - 1;
+    loaded.lines = lines.read(arena, window.first, window.last, budget) catch |err|
+        return huge_error(err);
+}
+
+fn huge_error(err: huge_file.Lines.Error) ReadError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled, error.ReadFailed, error.TooManyLines => error.IoError,
+    };
+}
+
+/// Opens the regular file at `path`.
+pub fn open_file(
     arena: Allocator,
     io: Io,
     root_path: []const u8,
     base_dir: Io.Dir,
     path: []const u8,
-    lease: file_cache.Lease,
-) ReadError![]const u8 {
+) ReadError!Io.File {
     // The policy and the sandbox checked the path with each `..` removed by name: open that one.
     const checked = if (root_path.len > 0 and platform_paths.has_parent_step(path))
         try platform_paths.tool_path(arena, root_path, "", path)
@@ -2495,18 +2578,26 @@ fn read_file_at(
         error.Missing, error.NulByte => return error.MissingFile,
         else => return error.IoError,
     };
-    var file = switch (opened) {
-        .file => |f| f,
+    switch (opened) {
+        .file => |file| return file,
         .folder => |d| {
             var dir = d;
             dir.close(io);
             return error.IsDir;
         },
-    };
-    defer file.close(io);
+    }
+}
 
-    const st = file.stat(io) catch return error.IoError;
-    if (st.size > FILE_BYTES_MAX) return error.FileTooLarge;
+fn read_file_at(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    file: Io.File,
+    st: Io.File.Stat,
+    path: []const u8,
+    lease: file_cache.Lease,
+) ReadError![]const u8 {
+    assert(st.size <= FILE_BYTES_MAX);
 
     const cache_key: []const u8 = if (lease != .none) blk: {
         if (root_path.len > 0 and !std.fs.path.isAbsolute(path)) {
@@ -2565,7 +2656,7 @@ fn format_numbered_range(
     }
     const end_1 = loaded.base + loaded.lines.len;
     assert(first_1 > loaded.base);
-    assert(@min(last_1, loaded.total) <= end_1);
+    if (loaded.huge == null) assert(@min(last_1, loaded.total) <= end_1);
     var out: std.ArrayList(u8) = .empty;
     var line_num = first_1;
     var shown: u32 = 0;
@@ -2778,6 +2869,7 @@ fn run_ranges(
     const entries = try arena.alloc(ReadEntry, ranges.len);
     const rendered = try arena.alloc(model_text.ReadRange, ranges.len);
     for (ranges, 0..) |r, idx| {
+        const part = if (loaded.parts.len > 0) loaded.parts[idx] else loaded;
         const first: u32 = if (total == 0 or r.first > total) 0 else r.first;
         const target_last: u32 = if (first == 0) 0 else @min(total, r.last);
         var actual_last: u32 = 0;
@@ -2787,7 +2879,7 @@ fn run_ranges(
             var ln = first;
             while (ln <= target_last) : (ln += 1) {
                 // Exact `model_text.read_ranges` line cost: "  <ln>#<2B tag>\t<line>\n".
-                const row_bytes = 7 + decimal_digits(ln) + loaded.line(ln).len;
+                const row_bytes = 7 + decimal_digits(ln) + part.line(ln).len;
                 if ((used > 0 or count > 0) and used + row_bytes > cap) {
                     truncated = true;
                     range_trunc = true;
@@ -2805,7 +2897,7 @@ fn run_ranges(
         const slice: []const []const u8 = if (count == 0)
             &.{}
         else
-            loaded.lines[first - 1 - loaded.base ..][0..count];
+            part.lines[first - 1 - part.base ..][0..count];
         const entry_first: u32 = if (count == 0) 0 else first;
         entries[idx] = .{
             .path = loaded.display_path,
@@ -2830,7 +2922,7 @@ fn run_ranges(
                 continue;
             }
             const ld = slice_lines_for_data_budget(
-                loaded,
+                if (loaded.parts.len > 0) loaded.parts[idx] else loaded,
                 first,
                 target_last,
                 &data_used,
@@ -3597,7 +3689,8 @@ fn load_slot(
     // caller's arena through `shared`.
     var slot_arena: std.heap.ArenaAllocator = .init(shared);
     // The error is not lost: the caller loads a failed slot again and returns its error.
-    slot.* = if (load_slot_file(slot_arena.allocator(), ctx, root_dir, raw_path, want)) |loaded|
+    const file = load_slot_file(slot_arena.allocator(), ctx, root_dir, raw_path, want, &.{});
+    slot.* = if (file) |loaded|
         .{ .loaded = loaded }
     else |_|
         .failed;
@@ -3611,13 +3704,21 @@ fn load_slot_file(
     root_dir: Io.Dir,
     raw_path: []const u8,
     want: LineWant,
+    ranges: []const LineRange,
 ) ReadError!LoadedFile {
     if (raw_path.len == 0) return error.MissingFile;
+    var file = try open_file(arena, ctx.io, ctx.root_path, root_dir, raw_path);
+    defer file.close(ctx.io);
+    const stat = file.stat(ctx.io) catch return error.IoError;
+    if (stat.size > FILE_BYTES_MAX) {
+        return load_huge(arena, ctx, file, stat.size, raw_path, want, ranges);
+    }
     const bytes = try read_file_at(
         arena,
         ctx.io,
         ctx.root_path,
-        root_dir,
+        file,
+        stat,
         raw_path,
         ctx.file_lease,
     );
@@ -3817,7 +3918,7 @@ fn run_batch(
         // A failed load runs again here, so its error and detail are those of this file.
         const loaded = switch (wave[slot]) {
             .loaded => |preloaded| preloaded,
-            .failed => try load_file(arena, ctx, root_dir, raw_path, want),
+            .failed => try load_file(arena, ctx, root_dir, raw_path, want, &.{}),
         };
         const remaining = soft_cap -| out.items.len;
         const cut = caps[slot] < needs[slot];
@@ -3846,8 +3947,14 @@ fn run_batch(
         const target_last = span.last;
         const header = try std.fmt.allocPrint(
             arena,
-            "=== {s} ({d} lines) ===\n",
-            .{ loaded.display_path, total },
+            "=== {s} ({d} lines{s}) ===\n",
+            .{
+                loaded.display_path,
+                total,
+                if (loaded.huge) |bytes| try arena.print(", huge file: {s}", .{
+                    try huge_file.size_text(arena, bytes),
+                }) else "",
+            },
         );
         if (idx > 0 and out.items.len + header.len + 24 > soft_cap) {
             truncated = true;

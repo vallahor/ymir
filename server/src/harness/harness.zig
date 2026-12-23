@@ -329,7 +329,10 @@ fn run_prepared(
             }
             break :read try files.read(arena, context, args, structured);
         },
-        .write => files.write(arena, context, args, structured),
+        .write => if (args.object != null and args.object.?.get("rewrite") != null)
+            files.rewrite(arena, context, args, args.object.?.get("rewrite").?, stop)
+        else
+            files.write(arena, context, args, structured),
         .edit => if (options.script and structured)
             files.edit_script(arena, context, args)
         else
