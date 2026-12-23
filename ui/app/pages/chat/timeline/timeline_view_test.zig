@@ -2425,12 +2425,12 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     try open_group(&f);
     const closed = try f.record();
     try testing.expect(std.mem.find(u8, closed, "\"+2 lines\"") != null);
-    try testing.expect(std.mem.find(u8, closed, "local b") == null);
+    try testing.expect(std.mem.find(u8, closed, "\"local\"") == null);
     try testing.expect(std.mem.find(u8, closed, "more line") == null);
     const header = try label_center(&try f.frame(), "Script");
     try click(&f, header);
     const open = try f.record();
-    try testing.expect(std.mem.find(u8, open, "local b") != null);
+    try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
     try testing.expect(std.mem.find(u8, open, "\"+2 lines\"") == null);
     try testing.expect(f.ctx.find_tag("markdown_fence") != null);
     try f.renderer.move_to(f.ctx, "markdown_fence");
@@ -2439,16 +2439,16 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     try testing.expectEqualStrings(code, f.renderer.clipboard_text());
     try click(&f, header);
     const again = try f.record();
-    try testing.expect(std.mem.find(u8, again, "local b") == null);
+    try testing.expect(std.mem.find(u8, again, "\"local\"") == null);
     try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
 }
 
 test "timeline selection: copy the displayed script and its output separately" {
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"x=1\"},\"executed\":\"expanded\"," ++
-            "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
-            "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}," ++
+        // A color at the end keeps the lines before it in one run each.
+        "\"args\":{\"code\":\"x=1\\ny=2\\nz()\"}," ++
+            "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[8,3,5]]}]," ++
             "\"output\":\"\\u001b[32mresult\\u001b[0m\"",
         "completed",
     );
@@ -2461,7 +2461,7 @@ test "timeline selection: copy the displayed script and its output separately" {
     try expect_tool_selection(&f, "result", 1, 5, true);
     const drawn = try f.frame();
     try click(&f, try label_center(&drawn, "Show as executed"));
-    try expect_tool_selection(&f, "expanded", 1, 7, false);
+    try expect_tool_selection(&f, "y=2", 0, 3, false);
     // A mode switch without a pointer press must not reuse the old byte offsets.
     f.view.input_executed.unset(0);
     const sources = f.view.selection_sources(&f.timeline);
@@ -2582,126 +2582,143 @@ fn expect_tool_selection(
     try testing.expect(selected);
 }
 
-// reference: src/gui/app_lua_display_test.odin:37 (the open input shows the display; the Copy
-// button copies the original script, `c.text`, never `c.shown`)
-test "lua display: an open script shows the server's display and Copy keeps the script" {
-    const display = "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
-        "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}";
+// The default view is the layout of the script; the switch and Copy give the source that ran.
+test "script card: the layout shows first, the switch and Copy give the exact source" {
+    const code = "local a={1,b=[=x[ k  ]=x]}  -- c\n\n\ttext(a)\n";
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"x=1\"}," ++ display ++ ",\"output\":\"done\"",
+        // `executed` is the server's own form of the statements: it is not the source.
+        "\"args\":{\"code\":\"local a={1,b=[=x[ k  ]=x]}  -- c\\n\\n\\ttext(a)\\n\"}," ++
+            "\"executed\":\"other()\",\"output\":\"done\"",
         "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    for ([_]bool{ false, true, false }) |executed| {
+        _ = try f.record();
+        var shown: std.ArrayList(u8) = .empty;
+        defer shown.deinit(gpa);
+        const source = f.view.input_source(f.timeline.row(0));
+        const text = f.view.selection_text(f.timeline.row(0), source).?;
+        for (f.view.row_lines(0)) |line| {
+            if (line.kind != .code or !line.input) continue;
+            if (shown.items.len > 0) try shown.append(gpa, '\n');
+            try shown.appendSlice(gpa, text[line.start..][0..line.len]);
+        }
+        const expected = if (executed)
+            code
+        else
+            "local a = {\n  1,\n  b = [=x[ k  ]=x]\n} -- c\ntext(a)";
+        // The end of the last line has no line of its own.
+        try testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), shown.items);
+        try f.renderer.move_to(f.ctx, "markdown_fence");
+        _ = try f.record();
+        try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+        try testing.expectEqualStrings(code, f.renderer.clipboard_text());
+        const label = if (executed) "Show formatted" else "Show as executed";
+        try click(&f, try label_center(&try f.frame(), label));
+    }
+}
+
+test "script card: a source with a syntax error shows as executed, with no switch" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a={\\nx = = 1\"},\"output\":\"done\"",
+        "failed",
     );
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
     const open = try f.record();
-    // The header keeps the script's first line; the fence shows the display.
-    try testing.expectEqual(1, std.mem.count(u8, open, "\"x = 1\""));
-    try testing.expectEqual(1, std.mem.count(u8, open, "\"x=1\""));
-    try f.renderer.move_to(f.ctx, "markdown_fence");
-    _ = try f.record();
-    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
-    try testing.expectEqualStrings("x=1", f.renderer.clipboard_text());
-    // A display of another script is refused: the script shows as it is.
-    const stale = try std.mem.replaceOwned(
-        u8,
-        gpa,
-        display,
-        "\"source\":\"x=1\"",
-        "\"source\":\"x=2\"",
+    _ = try text_at(open, "x = = 1");
+    try testing.expect(std.mem.find(u8, open, "Show as executed") == null);
+}
+
+/// The lines of the fence of row 0 that have the bar of a failed statement.
+fn failed_lines(f: *MarkdownFrame) !u32 {
+    const result = try f.frame();
+    const card = try tag_box(f, "markdown_fence");
+    var bars: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind == .text or cmd.box.width != 3 or cmd.box.height < 8) continue;
+        if (cmd.box.y >= card.y and cmd.box.y < card.y + card.height) bars += 1;
+    }
+    return bars;
+}
+
+test "script card: the failed statement has its mark in both views, on all of its lines" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a = 1\\ntext(git{x=1,\\n y=2})\\nb()\"}," ++
+            "\"result\":{\"error_line\":2,\"stopped\":false},\"error\":\"boom\"",
+        "failed",
     );
-    defer gpa.free(stale);
-    const fields = try std.mem.concat(gpa, u8, &.{ "\"args\":{\"code\":\"x=1\"},", stale });
-    defer gpa.free(fields);
-    var g = try MarkdownFrame.init_tool("codemode", fields, "completed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    // text(git{ / x = 1, / y = 2 / })
+    try testing.expectEqual(4, try failed_lines(&f));
+    try click(&f, try label_center(&try f.frame(), "Show as executed"));
+    try testing.expectEqual(2, try failed_lines(&f));
+    // No line is known: no mark.
+    var g = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"text(1)\"},\"result\":{\"error_line\":0},\"error\":\"boom\"",
+        "failed",
+    );
     defer g.deinit();
     try open_group(&g);
     g.view.set_open(0, true);
-    const raw = try g.record();
-    try testing.expectEqual(2, std.mem.count(u8, raw, "\"x=1\""));
-    try testing.expectEqual(0, std.mem.count(u8, raw, "\"x = 1\""));
+    _ = try g.record();
+    try testing.expectEqual(0, try failed_lines(&g));
 }
 
-test "lua display: live running codemode row updates on item.updated before item.completed" {
-    const display = "\"x-ymir/lua_display\":{\"version\":1," ++
-        "\"source\":\"run{cmd=[=[a\\nb]=]}\"," ++
-        "\"text\":\"run {\\n  cmd = [=[a\\nb]=]\\n}\"," ++
-        "\"map\":[[4,0,1],[2,3,1],[3,4,0],[3,5,1],[2,7,1],[10,8,1],[2,17,1]]," ++
-        "\"colors\":[]}";
-    var f = try MarkdownFrame.init_tool(
-        "codemode",
-        "\"args\":{\"code\":\"run{cmd=[=[a\\nb]=]}\"}",
-        "running",
-    );
-    defer f.deinit();
-    try open_group(&f);
-    f.view.set_open(0, true);
-    const before = try f.record();
-    try testing.expect(std.mem.find(u8, before, "run {") == null);
-    try testing.expect(std.mem.find(u8, before, "cmd = [=[a") == null);
-
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const upd_json =
-        "{\"session\":\"s\",\"type\":\"item.updated\",\"data\":{\"item\":\"t\"," ++
-        display ++ "}}";
-    const upd = try std.json.parseFromSliceLeaky(
-        wire.Event,
-        arena,
-        upd_json,
-        .{ .ignore_unknown_fields = true },
-    );
-    try testing.expectEqual(.applied, try f.timeline.apply(arena, upd));
-    try testing.expectEqual(.running, f.timeline.row(0).state);
-    const after = try f.record();
-    try testing.expect(std.mem.find(u8, after, "run {") != null);
-    try testing.expect(std.mem.find(u8, after, "cmd = [=[a") != null);
-    try testing.expect(std.mem.find(u8, after, "b]=]") != null);
-}
-
-// no reference test: user report 2026-12-04, a two-line run script card lost its second
-// line and its closing brace.
-test "lua display: a two-line run script card shows both lines and the closing brace" {
-    // The server's display of `run{cmd=[=[a\nb]=]}` (lua_display_wire.encode).
-    const display = "\"x-ymir/lua_display\":{\"version\":1," ++
-        "\"source\":\"run{cmd=[=[a\\nb]=]}\"," ++
-        "\"text\":\"run {\\n  cmd = [=[a\\nb]=]\\n}\"," ++
-        "\"map\":[[4,0,1],[2,3,1],[3,4,0],[3,5,1],[2,7,1],[10,8,1],[2,17,1]]," ++
-        "\"colors\":[]}";
-    var f = try MarkdownFrame.init_tool(
-        "codemode",
-        "\"args\":{\"code\":\"run{cmd=[=[a\\nb]=]}\"}," ++ display ++
-            ",\"output\":\"done\"",
-        "completed",
-    );
-    defer f.deinit();
-    try open_group(&f);
-    f.view.set_open(0, true);
-    _ = try f.record();
-    const result = try f.frame();
-    const card = try tag_box(&f, "markdown_fence");
-    var shown: std.ArrayList(u8) = .empty;
-    defer shown.deinit(gpa);
-    for (result.commands) |cmd| {
-        if (cmd.kind != .text) continue;
-        if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
-        try shown.appendSlice(gpa, result.bytes(cmd.kind.text.text));
-        try shown.append(gpa, '|');
+test "script card: a stopped call says so and has no failure mark" {
+    const Case = struct { fields: []const u8, stopped: bool };
+    const cases = [_]Case{
+        .{ .fields = "\"error\":\"interrupted\"", .stopped = true },
+        .{ .fields = "\"result\":{\"stopped\":true},\"error\":\"[stopped]\"", .stopped = true },
+        .{ .fields = "\"result\":{\"stopped\":false},\"error\":\"boom\"", .stopped = false },
+    };
+    for (cases) |case| {
+        const fields = try std.mem.concat(
+            gpa,
+            u8,
+            &.{ "\"args\":{\"code\":\"text(1)\"},", case.fields },
+        );
+        defer gpa.free(fields);
+        var f = try MarkdownFrame.init_tool("codemode", fields, "failed");
+        defer f.deinit();
+        try open_group(&f);
+        const drawn = try f.record();
+        try testing.expectEqual(case.stopped, std.mem.find(u8, drawn, "\"stopped\"") != null);
+        try testing.expectEqual(!case.stopped, std.mem.find(u8, drawn, "icon=close") != null);
+        // The header has its chevron with no pointer on the row.
+        try testing.expect(std.mem.find(u8, drawn, "icon=chevron_right") != null);
     }
-    try testing.expect(std.mem.find(u8, shown.items, "run {|") != null);
-    try testing.expect(std.mem.find(u8, shown.items, "cmd = [=[a|") != null);
-    try testing.expect(std.mem.find(u8, shown.items, "|b]=]|") != null);
-    try testing.expect(std.mem.find(u8, shown.items, "|}|") != null);
-    // Copy keeps the script's bytes.
-    try f.renderer.move_to(f.ctx, "markdown_fence");
+}
+
+test "script card: a script is laid out once for each source, not for each frame" {
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(gpa);
+    try code.appendSlice(gpa, "\"args\":{\"code\":\"");
+    for (0..2000) |i| try code.print(gpa, "text({d})\\n", .{i});
+    try code.appendSlice(gpa, "\"},\"output\":\"done\"");
+    var f = try MarkdownFrame.init_tool("codemode", code.items, "completed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
     _ = try f.record();
-    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
-    try testing.expectEqualStrings(
-        "run{cmd=[=[a\nb]=]}",
-        f.renderer.clipboard_text(),
-    );
+    const shown = f.view.lua_displays.getPtr(0) orelse return error.NoLayout;
+    try testing.expectEqual(2000, std.mem.count(u8, shown.script.text, "\n") + 1);
+    // A new layout would not have this range, so it shows that the entry stays.
+    const marker: ymir_client.lua_format.Range = .{ .start = 7, .end = 9 };
+    shown.failed.set(.formatted, marker);
+    for (0..3) |_| _ = try f.record();
+    const after = f.view.lua_displays.getPtr(0) orelse return error.NoLayout;
+    try testing.expectEqualDeep(@as(?@TypeOf(marker), marker), after.failed.get(.formatted));
 }
 
 /// A codemode row with a script of two lines, an output, and one nested edit whose patch has
@@ -2741,7 +2758,7 @@ test "tool card: a click on a patch's hidden-line count shows the patch, not the
     const shown = try f.record();
     try testing.expect(std.mem.find(u8, shown, "\"x30\"") != null);
     try testing.expect(std.mem.find(u8, shown, "more lines") == null);
-    try testing.expect(std.mem.find(u8, shown, "local b") == null);
+    try testing.expect(std.mem.find(u8, shown, "\"local\"") == null);
     try testing.expect(std.mem.find(u8, shown, "Build Summary") == null);
 }
 
@@ -2800,7 +2817,7 @@ test "tool card: a click on a patched script row's line still opens the whole ro
     try open_group(&f);
     try click(&f, try label_center(&try f.frame(), "Script"));
     const open = try f.record();
-    try testing.expect(std.mem.find(u8, open, "local b") != null);
+    try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
     try testing.expect(std.mem.find(u8, open, "Build Summary") != null);
     try testing.expect(std.mem.find(u8, open, "\"x30\"") != null);
     try testing.expect(std.mem.find(u8, open, "more lines") == null);
@@ -2832,25 +2849,27 @@ fn text_at(output: []const u8, text: []const u8) !usize {
     return std.mem.find(u8, output, text) orelse error.TextNotShown;
 }
 
-// The order and the two section titles are the user's decisions in lessons 126 and 132:
-// code, 'Executed calls (N)', 'Output', each collapsible. Calls as dot rows (tool_dot,
-// tool_label, faint title); output surface with Copy and Show all (i18n.odin:862, 2331).
+// The two section titles are the user's decisions in lessons 126 and 132, and the order is that
+// of the user's request of 2026-12-23: 'Executed calls (N)', code, 'Output'. Calls as dot rows
+// (tool_dot, tool_label, faint title); output surface with Copy and Show all
+// (i18n.odin:862, 2331).
 // reference: src/gui/app_layout.odin:710-731, app_tools.odin:705-731 and 886-915
-test "script card: code, then Executed calls (N) with a dot row per call, then Output" {
+test "script card: Executed calls (N) with a dot row per call, then the code, then Output" {
     var f = try script_card_frame(2, "one done");
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
     const open = try f.record();
-    const code = try text_at(open, "local a");
+    // The header has the first line in one run; the code has a run for each color.
+    const code = try text_at(open, "\"local\"");
     const calls = try text_at(open, "\"Executed calls (2)\"");
     const first = try text_at(open, "\"f1.zig\"");
     const second = try text_at(open, "\"f2.zig\"");
     const title = try text_at(open, "\"Output\"");
     const body = try text_at(open, "\"one done\"");
     const copy = try text_at(open, "\"Copy\"");
-    try testing.expect(code < calls and calls < first and first < second);
-    try testing.expect(second < title and title < body and body < copy);
+    try testing.expect(calls < first and first < second and second < code);
+    try testing.expect(code < title and title < body and body < copy);
     try testing.expectEqual(2, std.mem.count(u8, open, "icon=dot"));
     // A short output shows whole: no Show all.
     try testing.expect(std.mem.find(u8, open, "\"Show all\"") == null);
@@ -4271,7 +4290,7 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
 
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"local a = 1\"},\"executed\":\"text(1)\"," ++
+        "\"args\":{\"code\":\"local a = 1\"}," ++
             "\"output\":\"\\u001b[32mok\\u001b[0m\"",
         "completed",
     );
@@ -4283,7 +4302,7 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
     _ = try label_box(&first, "ok");
     try click(&f, try label_center(&first, "Show as executed"));
     const second = try f.frame();
-    _ = try label_box(&second, "Show the script");
+    _ = try label_box(&second, "Show formatted");
 }
 
 // reference: src/gui/app_turn_md.odin:14-88, app_msg_actions.odin:84 (Copy turn as Markdown)
@@ -7410,11 +7429,11 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
     const out_pt = (try tag_box(&f, "tool_output")).center();
 
     // 1. Output starts at bottom (back=0): wheel DOWN over output must chain to outer timeline.
-    const first_before_down = f.view.last_first;
+    const top_before_down = (try tag_box(&f, "tool_output")).y;
     try f.renderer.push(.{ .wheel = .{ .position = out_pt, .delta = .{ .x = 0, .y = 2 } } });
     _ = try f.frame();
     _ = try f.frame();
-    try testing.expect(f.view.last_first > first_before_down);
+    try testing.expect((try tag_box(&f, "tool_output")).y < top_before_down);
 
     // 2. Wheel UP over output scrolls output up only; outer timeline stays fixed.
     const out_pt2 = (try tag_box(&f, "tool_output")).center();
@@ -7434,10 +7453,11 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
 
     // 4. Output is now at top: wheel UP over output must chain to outer timeline.
     f.renderer.clock_ms += 300; // A pause ends the wheel gesture.
+    const top_before_up = (try tag_box(&f, "tool_output")).y;
     try f.renderer.push(.{ .wheel = .{ .position = out_pt2, .delta = .{ .x = 0, .y = -2 } } });
     _ = try f.frame();
     _ = try f.frame();
-    try testing.expect(f.view.last_first < first_fixed);
+    try testing.expect((try tag_box(&f, "tool_output")).y > top_before_up);
 
     // 5. Wheel DOWN over output scrolls output down only; outer timeline stays fixed.
     const out_pt3 = (try tag_box(&f, "tool_output")).center();
@@ -8427,8 +8447,7 @@ test "timeline_view: P2 cache eviction preserves on-screen markdown grids and sc
         try sbuf.writer.print(
             "{{\"id\":\"c{d}\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
                 "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"x=1\"}}," ++
-                "\"x-ymir/lua_display\":{{\"version\":1,\"source\":\"x=1\",\"text\":\"x = 1\"," ++
-                "\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}},\"output\":\"done\"}}}}",
+                "\"output\":\"done\"}}}}",
             .{i},
         );
     }

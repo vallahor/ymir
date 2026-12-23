@@ -300,7 +300,6 @@
     .{ .path = "ui/client/client.zig", .forbidden_word = 1 },
     .{ .path = "ui/client/diff.zig", .forbidden_word = 2 },
     .{ .path = "ui/client/discover.zig", .forbidden_word = 1 },
-    .{ .path = "ui/client/lua_display.zig", .forbidden_word = 2 },
     .{ .path = "ui/client/timeline.zig", .forbidden_word = 8 },
     .{ .path = "ui/gui/HostConnection.zig", .forbidden_word = 17 },
     .{ .path = "ui/gui/ImageJobs.zig", .forbidden_word = 1 },

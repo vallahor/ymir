@@ -76,7 +76,7 @@ const builtin = @import("builtin");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
-const lua_display = ymir_client.lua_display;
+const lua_format = ymir_client.lua_format;
 const text_wrap = titan.text_wrap;
 const Allocator = std.mem.Allocator;
 const MeasureText = titan.context.MeasureText;
@@ -116,17 +116,17 @@ fn code_scroll_rank(entry: CodeScrollEntry) u64 {
     return scrolled | entry.last_use;
 }
 
-/// A script's display as the view draws it: the text and its color spans, owned by the view.
+/// A script as the view draws it, made once for each source and owned by the view.
 const LuaShown = struct {
-    /// The hash of the display's JSON and of the script it was checked against.
-    key: u64,
-    text: []const u8,
-    spans: []const CodeSpan,
+    script: lua_format.Script,
+    /// The line of the source that the call's error names; 0: none.
+    error_line: u32,
+    /// The statement of that line, in each form.
+    failed: std.enums.EnumArray(lua_format.Form, ?lua_format.Range),
     last_use: u64 = 0,
 
     fn deinit(shown: *LuaShown, gpa: Allocator) void {
-        gpa.free(shown.text);
-        gpa.free(shown.spans);
+        shown.script.deinit(gpa);
         shown.* = undefined;
     }
 };
@@ -360,9 +360,7 @@ pub const Line = struct {
     patch: bool = false,
     /// A `language` or `code` line of an open tool row's input (`input_of`), not of its body.
     input: bool = false,
-    /// An input line sliced from `row.executed` instead of `input_of(row)`.
-    executed: bool = false,
-    /// An input line sliced from the script's display (`View.lua_displays`).
+    /// An input line sliced from the script's layout (`View.lua_displays`).
     display: bool = false,
     /// A wrapped line (`user`, `text`, `heading`, `list`, `failure`): its piece of the
     /// line's content (the text, the heading's text, or the list item's text after its
@@ -1119,8 +1117,9 @@ pub const View = struct {
     }
 
     pub fn input_source(view: *const View, row: RowView) Selection.Source {
-        if (row.executed.len > 0 and view.input_executed.isSet(row.index)) return .executed;
-        return if (view.lua_displays.contains(row.index)) .display else .input;
+        if (view.input_executed.isSet(row.index)) return .input;
+        const shown = view.lua_displays.getPtr(row.index) orelse return .input;
+        return if (shown.script.has_layout(is_live(row))) .display else .input;
     }
 
     pub fn selection_text(view: *const View, row: RowView, source: Selection.Source) ?[]const u8 {
@@ -1128,8 +1127,7 @@ pub const View = struct {
             .body => row.body,
             .output => view.out_text(row.index, row),
             .input => input_of(row),
-            .executed => row.executed,
-            .display => if (view.lua_displays.get(row.index)) |shown| shown.text else null,
+            .display => if (view.lua_displays.get(row.index)) |shown| shown.script.text else null,
         };
     }
 
@@ -2334,8 +2332,9 @@ pub const View = struct {
         view.check_from = @min(view.check_from, row);
     }
 
-    fn script_flags(view: *const View, row: u32) [5]u8 {
+    fn script_flags(view: *const View, row: u32) [6]u8 {
         return .{
+            @intFromBool(view.fence_wraps(.{ .row = row, .start = 0 }, true)),
             @intFromBool(view.open.isSet(row)),
             @intFromBool(view.calls_closed.isSet(row)),
             @intFromBool(view.output_closed.isSet(row)),
@@ -3471,7 +3470,7 @@ pub const View = struct {
                     // The last call of an open script with calls ends with its output.
                     const last = calls_end(timeline, parent) == row.index + 1;
                     if (last and view.open.isSet(parent)) {
-                        try view.add_output(gpa, timeline.row(parent), layout);
+                        try view.add_code_and_output(gpa, timeline.row(parent), layout);
                     }
                     return;
                 }
@@ -3591,7 +3590,7 @@ pub const View = struct {
         {
             return view.add_ask_pairs(gpa, row, layout);
         }
-        if (entry.open) {
+        if (entry.open and !is_script(row)) {
             if (!try view.add_input(gpa, row, layout)) return false;
         }
         if (!try view.add_block(gpa, row, diff_open, entry.covered)) return false;
@@ -3611,9 +3610,9 @@ pub const View = struct {
         return view.add_output_lines(gpa, row, layout);
     }
 
-    /// A script's lines after its code. Closed: the count of the calls its newest
+    /// A script's lines after its head. Closed: the count of the calls its newest
     /// NESTED_SHOWN do not list. Open: the 'Executed calls (N)' title, or with no call the
-    /// 'Output' section (with calls, the last call's lines end with it).
+    /// code and the 'Output' section (with calls, the last call's lines end with them).
     fn add_script(
         view: *View,
         gpa: Allocator,
@@ -3633,7 +3632,17 @@ pub const View = struct {
             _ = try view.add(gpa, .{ .row = row.index, .kind = .section, .len = calls });
             return;
         }
-        try view.add_output(gpa, row, layout);
+        try view.add_code_and_output(gpa, row, layout);
+    }
+
+    /// The end of open script `row`: its code, then its 'Output' section.
+    fn add_code_and_output(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+    ) Allocator.Error!void {
+        if (try view.add_input(gpa, row, layout)) try view.add_output(gpa, row, layout);
     }
 
     /// The 'Output' section of script `row`: its title, and while it is open its output
@@ -4551,25 +4560,23 @@ pub const View = struct {
     /// The input of an open tool row as a fence: its language line, then its lines, wrapped
     /// to the fence's inner width unless the fence's Wrap is off.
     fn add_input(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!bool {
-        const has_executed = row.executed.len > 0;
-        const show_executed = has_executed and view.input_executed.isSet(row.index);
-        if (has_executed) {
-            if (!try view.add(gpa, .{ .row = row.index, .kind = .input_toggle })) return false;
-        }
-        // The server's display of a script shows instead of the script; Copy keeps the script.
-        const display = if (show_executed) null else try view.lua_display_of(gpa, row);
-        const input = if (show_executed)
-            row.executed
-        else if (display) |shown|
-            shown.text
-        else
-            input_of(row);
+        var input = input_of(row);
         if (input.len == 0) return true;
+        var display = false;
+        if (is_script(row)) {
+            const shown = try view.lua_shown_of(gpa, row);
+            // The layout shows instead of the source until the switch; Copy keeps the source.
+            if (shown.script.has_layout(is_live(row))) {
+                const line: Line = .{ .row = row.index, .kind = .input_toggle };
+                if (!try view.add(gpa, line)) return false;
+                display = !view.input_executed.isSet(row.index);
+            }
+            if (display) input = shown.script.text;
+        }
         const header: Line = .{
             .row = row.index,
             .kind = .language,
             .input = true,
-            .executed = show_executed,
             .fence_icon = fence_icon(input_language(row)),
         };
         if (!try view.add(gpa, header)) return false;
@@ -4586,8 +4593,7 @@ pub const View = struct {
                 .row = row.index,
                 .kind = .code,
                 .input = true,
-                .executed = show_executed,
-                .display = display != null,
+                .display = display,
                 .start = line.start,
                 .len = line.len,
             };
@@ -4601,58 +4607,33 @@ pub const View = struct {
         return true;
     }
 
-    /// The display of script `row` that the server sent, decoded once per display; null: none,
-    /// or one that does not fit the script (the script then shows as it is).
-    fn lua_display_of(view: *View, gpa: Allocator, row: RowView) Allocator.Error!?*const LuaShown {
-        const json = row.lua_display;
-        const script = input_of(row);
-        var hasher: std.hash.Wyhash = .init(0);
-        hasher.update(json);
-        hasher.update(&.{0});
-        hasher.update(script);
-        const display_key = hasher.final();
+    /// Script `row` as the view draws it, made once for each source and its colors.
+    fn lua_shown_of(view: *View, gpa: Allocator, row: RowView) Allocator.Error!*const LuaShown {
+        assert(is_script(row));
+        const source = input_of(row);
+        const error_line = row.detail.tool.error_line;
+        const source_key = lua_format.Script.key_of(source, row.block_code);
         if (view.lua_displays.getPtr(row.index)) |old| {
-            if (old.key == display_key) {
+            if (old.script.key == source_key and old.error_line == error_line) {
                 old.last_use = view.next_cache_tick();
                 return old;
             }
             old.deinit(gpa);
             _ = view.lua_displays.remove(row.index);
         }
-        if (json.len == 0 or script.len == 0) return null;
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err|
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            };
-        const display = (try lua_display.read(arena, value, script)) orelse return null;
         if (view.lua_displays.count() >= LUA_DISPLAYS_MAX) view.evict_oldest_lua_displays(gpa);
-        var count: usize = 0;
-        for (display.colors) |color| {
-            const role = std.enums.fromInt(wire.HighlightRole, color[2]) orelse continue;
-            if (role != .plain) count += 1;
-        }
-        const text = try gpa.dupe(u8, display.text);
-        errdefer gpa.free(text);
-        const spans = try gpa.alloc(CodeSpan, count);
-        errdefer gpa.free(spans);
-        var at: usize = 0;
-        for (display.colors) |color| {
-            const role = std.enums.fromInt(wire.HighlightRole, color[2]) orelse continue;
-            if (role == .plain) continue;
-            spans[at] = .{ .start = color[0], .len = color[1] - color[0], .role = role };
-            at += 1;
-        }
+        var script: lua_format.Script = try .init(gpa, source, row.block_code);
+        errdefer script.deinit(gpa);
         try view.lua_displays.put(gpa, row.index, .{
-            .key = display_key,
-            .text = text,
-            .spans = spans,
+            .script = script,
+            .error_line = error_line,
+            .failed = .init(.{
+                .formatted = script.statement_at(source, error_line, .formatted),
+                .executed = script.statement_at(source, error_line, .executed),
+            }),
             .last_use = view.next_cache_tick(),
         });
-        return view.lua_displays.getPtr(row.index);
+        return view.lua_displays.getPtr(row.index).?;
     }
 
     fn clear_lua_displays(view: *View, gpa: Allocator) void {
@@ -4916,8 +4897,8 @@ fn block_of(row: RowView) []const u8 {
 fn input_of(row: RowView) []const u8 {
     return switch (row.detail) {
         .tool => |tool| switch (tool.verb) {
-            .codemode => if (tool.block_kind == .script) row.block else row.subject,
-            .bash, .shell_list => row.subject,
+            // The whole source: a script's block can end before it.
+            .codemode, .bash, .shell_list => row.subject,
             .read, .edit, .write, .ls, .ask_user, .other => "",
         },
         else => "",
@@ -4961,6 +4942,21 @@ fn patch_line_kind(bytes: []const u8) LineKind {
         '-' => .diff_remove,
         else => .diff_context,
     };
+}
+
+/// Whether the call of `row` can still change.
+fn is_live(row: RowView) bool {
+    return row.state == .pending or row.state == .running;
+}
+
+/// Whether `row` failed on its own: a stopped script did not.
+fn is_failed(row: RowView) bool {
+    return row.state == .failed and !is_stopped(row);
+}
+
+/// Whether `row` is a script that was stopped, not one that failed on its own.
+fn is_stopped(row: RowView) bool {
+    return is_script(row) and row.detail.tool.stopped;
 }
 
 fn is_script(row: RowView) bool {
@@ -8088,6 +8084,8 @@ const FOLLOW_NEAR: f32 = 48;
 const BlockKey = struct { row: u32, start: u32 };
 
 const fence_icon = kit.Markdown.fence_icon;
+/// The bar at the left edge of a failed statement, in logical px.
+const FAILED_MARK_W: f32 = 3;
 const rich = titan.metrics.RichText;
 
 /// The rows a selection drag `edge` past the list scrolls in one frame: half the distance, at
@@ -8175,6 +8173,13 @@ fn draw_fence(
         scroll = kept.*;
     }
 
+    const failed: ?lua_format.Range = if (initial.input) blk: {
+        const shown = view.lua_displays.getPtr(row.index) orelse break :blk null;
+        const form: lua_format.Form =
+            if (view.input_source(row) == .display) .formatted else .executed;
+        break :blk shown.failed.get(form);
+    } else null;
+    const mark_w = @min(FAILED_MARK_W * scale, pad_x);
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -8186,7 +8191,7 @@ fn draw_fence(
         if (header) {
             view.selection.add_skip(lane);
             const body = if (initial.input)
-                (if (initial.executed) row.executed else input_of(row))
+                input_of(row)
             else
                 fence_body(row.body, key.start);
             const language = if (initial.input)
@@ -8243,8 +8248,15 @@ fn draw_fence(
             }
             continue;
         }
-        const lane_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(lane).w(.grow)
-            .h(.{ .fixed = height }).child(kit.Gap.w(pad_x)));
+        var lane_open = elements.open(ctx);
+        var lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height });
+        // The failed statement: a fill over the width of the box, and a bar at its left edge, so
+        // that color is not the only sign.
+        if (failed != null and failed.?.has_line(line.start, line.start + line.len)) {
+            const bar = div().w(.{ .fixed = mark_w }).h(.grow).bg(.danger);
+            lane_box = lane_box.bg(.diff_remove).child(bar).child(kit.Gap.w(pad_x - mark_w));
+        } else lane_box = lane_box.child(kit.Gap.w(pad_x));
+        const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
         {
             const piece = clip(piece_of(view_part_of(view, line, row), line));
             const source = line_source(line);
@@ -8716,7 +8728,7 @@ fn draw_output_content(
     else
         &.{};
     // A failed call's body is softer than danger (user 12-02); the X and exit keep danger.
-    const base_color: ColorToken = if (row.state == .failed and ansi_spans.len == 0)
+    const base_color: ColorToken = if (is_failed(row) and ansi_spans.len == 0)
         .danger_text
     else
         .muted;
@@ -9305,15 +9317,13 @@ fn part_of(line: Line, row: RowView) []const u8 {
 
 fn line_source(line: Line) Selection.Source {
     if (line.input) {
-        if (line.executed) return .executed;
-        if (line.display) return .display;
-        return .input;
+        return if (line.display) .display else .input;
     }
     return if (line.kind == .output) .output else .body;
 }
 
 /// Like `part_of`, but slices tool output lines from the ANSI-stripped `ToolOuts` cache and
-/// native codemode input lines from `row.executed` when toggled.
+/// a script's lines from its layout.
 fn view_part_of(view: *const View, line: Line, row: RowView) []const u8 {
     const source = line_source(line);
     if (source == .body or line.kind == .language) return part_of(line, row);
@@ -10770,9 +10780,10 @@ fn draw_line(
                 .file_change => .file_diff,
                 else => unreachable,
             };
+            const stopped = is_stopped(row);
             const icon_color: ColorToken = switch (row.state) {
                 .running => .accent,
-                .failed => .danger,
+                .failed => if (stopped) .muted else .danger,
                 .pending, .completed => .muted,
             };
             const is_plan = row.detail == .tool and plan_view.is_plan_tool(row.title);
@@ -10918,7 +10929,7 @@ fn draw_line(
                     std.mem.count(u8, input_of(row), "\n");
                 // Right marks: exit, X, hidden lines, clock, silence, counts, hover.
                 const marks_right = hidden > 0 or failed or has_counts or exit_shown or
-                    show_clock or silent_text.len > 0 or row_hot;
+                    show_clock or silent_text.len > 0 or row_hot or is_script(row);
                 // reference: src/gui/app_tools.odin:561-574 ("question · answer")
                 if (verb == .ask_user and ask_ans.len > 0) {
                     const asked = subject.len > 0;
@@ -11015,7 +11026,9 @@ fn draw_line(
                     const code = elements.fmt_text("exit {d}", .{exit.?});
                     try tree.lower(ctx, small_text(code, .danger));
                 }
-                if (failed) {
+                if (stopped) {
+                    try tree.lower(ctx, small_text(elements.text("stopped"), .muted));
+                } else if (failed) {
                     const x: titan.command.Icon = .close;
                     const mark = elements.text(x.glyph()).icon(x).text_color(.danger);
                     try tree.lower(ctx, mark.whitespace_nowrap());
@@ -11046,7 +11059,8 @@ fn draw_line(
                         .child(kit.DiffStat.new(changed.add, changed.del, gap)));
                     try titan.Tooltip.new(counts_id).text(TOOL_COUNT_TIP).side(.above).show(ctx);
                 }
-                if (row_hot) {
+                // A script's chevron always shows; the other tools show it on hover.
+                if (row_hot or is_script(row)) {
                     const open = view.open.isSet(row.index);
                     const chevron = kit.Chevron.new(open).text_color(.muted);
                     try tree.lower(ctx, chevron.icon_size(.normal));
@@ -11084,7 +11098,7 @@ fn draw_line(
             else
                 &.{};
             // A failed call's body is softer than danger (user 12-02); the X and exit keep danger.
-            const base_color: ColorToken = if (row.state == .failed and ansi_spans.len == 0)
+            const base_color: ColorToken = if (is_failed(row) and ansi_spans.len == 0)
                 .danger_text
             else
                 .muted;
@@ -11283,7 +11297,7 @@ fn draw_line(
         .input_toggle => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             const shown = view.input_executed.isSet(line.row);
-            const caption = if (shown) "Show the script" else "Show as executed";
+            const caption = if (shown) "Show formatted" else "Show as executed";
             if (try titan.Button.draw_inline(ctx, @src(), caption, .{
                 .tag = "tool_executed",
                 .tab = false,
@@ -12212,12 +12226,9 @@ fn mono_index(ctx: *Context, text: []const u8, x: f32) usize {
 /// The code spans of the text a line shows: its row's spans of that text.
 fn code_of(view: *const View, line: Line, row: RowView) []const CodeSpan {
     if (line.input) {
-        if (line.executed) return &.{};
-        if (line.display) {
-            return if (view.lua_displays.get(line.row)) |shown| shown.spans else &.{};
-        }
-        const script = row.detail == .tool and row.detail.tool.block_kind == .script;
-        return if (script) row.block_code else &.{};
+        if (!is_script(row)) return &.{};
+        const shown = view.lua_displays.getPtr(line.row) orelse return &.{};
+        return if (line.display) shown.script.text_spans else shown.script.source_spans;
     }
     if (line.patch) return row.patch_code;
     return switch (line.kind) {
