@@ -1424,11 +1424,13 @@ test "timeline notice: a long body shows 3 lines and Show more opens the rest" {
         "\"yw_one · Message → me\"") != null);
     try testing.expect(std.mem.find(u8, folded, "role=small color=faint_text \"l3\"") != null);
     try testing.expect(std.mem.find(u8, folded, "\"l4\"") == null);
-    try testing.expect(std.mem.find(u8, folded, "role=small color=accent \"Show more\"") != null);
+    const more_ink = "role=small color=accent_text \"Show more\"";
+    try testing.expect(std.mem.find(u8, folded, more_ink) != null);
     try click(&f, try label_center(&try f.frame(), "Show more"));
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "role=small color=faint_text \"l5\"") != null);
-    try testing.expect(std.mem.find(u8, open, "role=small color=accent \"Show less\"") != null);
+    const less_ink = "role=small color=accent_text \"Show less\"";
+    try testing.expect(std.mem.find(u8, open, less_ink) != null);
     try click(&f, try label_center(&try f.frame(), "Show less"));
     const again = try f.record();
     try testing.expect(std.mem.find(u8, again, "\"l4\"") == null);
@@ -6067,7 +6069,7 @@ const LONG_REPLY_BASELINE_S1 =
     \\rectangle 288,142.5 58x17.5 color=text radius=chip
     \\text 293,143.25 48x16 role=mono color=text "inline"
     \\text 346,140.5 40x16 role=ui color=text ", and"
-    \\text 394,140.5 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 394,140.5 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
     \\text 426,140.5 8x16 role=ui color=text "."
     \\text 28,174.75 8x16 role=ui color=muted "•"
     \\text 48,172 88x16 role=ui color=text "bullet item"
@@ -6142,7 +6144,7 @@ const LONG_REPLY_BASELINE_S2 =
     \\rectangle 312,285 68x35 color=text radius=chip
     \\text 322,294.5 48x16 role=mono color=text "inline"
     \\text 380,281 40x16 role=ui color=text ", and"
-    \\text 428,281 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 428,281 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
     \\text 460,281 8x16 role=ui color=text "."
     \\text 56,357.5 8x16 role=ui color=muted "•"
     \\text 96,344 88x16 role=ui color=text "bullet item"

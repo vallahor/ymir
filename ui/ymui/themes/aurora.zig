@@ -59,6 +59,9 @@ pub const AURORA_LIGHT: themes.Preset = .{
         .line_number_active = hex("#172033"),
         .line_active_bg = hex("#e7f0fa"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#6f42c1"), // type purple
     }),
     .code = themes.code_colors(.{

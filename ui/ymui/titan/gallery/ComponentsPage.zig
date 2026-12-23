@@ -240,7 +240,7 @@ fn section_labels_icons() Element {
                 div().flex_row().gap(.md).items_center()
                     .child(Label.styled("Email", .{ .secondary = "(required)" }))
                     .child(Label.styled("Secret", .{ .masked = true }))
-                    .child(Label.new("Underlined").underline().text_color(.accent)),
+                    .child(Label.new("Underlined").underline().text_color(.accent_text)),
             ),
         )
         .child(

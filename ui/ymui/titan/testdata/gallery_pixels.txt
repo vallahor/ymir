@@ -54,5 +54,5 @@ rectangle 324,508 380x36 z=5 color=surface radius=card tag=toast
 scissor_start 340,518 316x16 z=5
 text 340,518 40x16 z=5 role=ui color=text "Saved"
 scissor_end 0,0 0x0
-text 670,518 16x16 z=5 role=ui color=faint "×" icon=close
+text 670,518 16x16 z=5 role=ui color=faint_text "×" icon=close
 border 324,508 380x36 color=border_focus kind=thin radius=card width=1,1,1,1 tag=toast

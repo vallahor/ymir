@@ -647,7 +647,7 @@ pub const Queue = struct {
                 const steer = q.modes[i] == .steer;
                 _ = try titan.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
                     .role = .small,
-                    .color = .accent,
+                    .color = .accent_text,
                 });
                 const image_count = q.image_counts[i];
                 if (image_count != 0) {
@@ -655,7 +655,10 @@ pub const Queue = struct {
                     const label = std.mem.print(&label_buffer, "{d} {s}", .{
                         image_count, if (image_count == 1) "image" else "images",
                     }) catch unreachable;
-                    _ = try titan.label(ctx, @src(), label, .{ .role = .small, .color = .accent });
+                    _ = try titan.label(ctx, @src(), label, .{
+                        .role = .small,
+                        .color = .accent_text,
+                    });
                 }
                 const edited = key != .none and key == editing;
                 if (edited) _ = try titan.label(ctx, @src(), "Editing in the composer", .{
@@ -1229,7 +1232,7 @@ pub const Queue = struct {
                 .tooltip_options = .{ .side = .above },
                 .icon_size = .small,
             })) action = .{ .source = .local, .key = key, .kind = .edit };
-            _ = try titan.label(ctx, @src(), "Steer", .{ .role = .small, .color = .accent });
+            _ = try titan.label(ctx, @src(), "Steer", .{ .role = .small, .color = .accent_text });
         } else {
             if (try draw_control(ctx, @src(), .none, "Send now", .{
                 .tag = "queue_send",

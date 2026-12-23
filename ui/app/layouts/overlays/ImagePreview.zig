@@ -106,7 +106,7 @@ pub fn draw_queue(
             var tree = elements.open(ctx);
             defer tree.close();
             try tree.lower(ctx, div().with_id(id).bg(.raised)
-                .child(text_of("Image").text_color(.accent).whitespace_nowrap()));
+                .child(text_of("Image").text_color(.accent_text).whitespace_nowrap()));
         }
         copied = chip.end;
     }

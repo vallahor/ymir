@@ -58,6 +58,9 @@ pub const ASCIINEMA: themes.Preset = .{
         .line_number_active = hex("#26b0d7"),
         .line_active_bg = hex("#1b272b"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .accent_text = .{}, // themes.follow_accent sets the three.
+        .accent_ink = .{},
+        .accent_active = .{},
         .tool = hex("#54e1b9"), // function mint-teal
     }),
     .code = themes.code_colors(.{

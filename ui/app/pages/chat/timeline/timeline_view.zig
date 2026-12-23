@@ -9578,7 +9578,7 @@ fn bubble(
                         .bg(if (hit.hovered) .hover else .surface)
                         .border(.thin).rounded(.round).px(.sm)
                         .items_center().h(.{ .fixed = body })
-                        .child(elements.text(chip_label).text_role(.small).text_color(.accent)
+                        .child(elements.text(chip_label).text_role(.small).text_color(.accent_text)
                         .whitespace_nowrap()),
                 );
             }
@@ -10632,7 +10632,7 @@ fn draw_line(
             const caption = elements.text(if (is_open) "Show less" else "Show more");
             try tree.lower(ctx, div().with_id(id).tag("auto_notice_more").semantic(.button)
                 .h(.grow).items_center()
-                .child(small_text(caption, .accent)));
+                .child(small_text(caption, .accent_text)));
             if (hit.fired()) {
                 try view.notice_open.put(gpa, row.index, opened ^ bit);
                 view.check_from = @min(view.check_from, row.index);
@@ -10938,7 +10938,7 @@ fn draw_line(
                         link_id,
                         .{ .tab = null },
                     );
-                    const link_color: ColorToken = if (link_hit.pressed) .muted else .accent;
+                    const link_color: ColorToken = if (link_hit.pressed) .muted else .accent_text;
                     const rest: Element = if (link_who.len < subject.len)
                         elements.text(clip(subject[link_who.len..]))
                             .text_color(if (row_hot) .text else .muted).whitespace_nowrap()

@@ -28,7 +28,7 @@ text 33,126 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,125 73x16
 text 58,125 72x16 role=medium color=text "Fix the …"
 scissor_end 0,0 0x0
-text 141,126 49x14 role=small color=accent "running"
+text 141,126 49x14 role=small color=accent_text "running"
 rectangle 14,150 184x46 color=selection radius=round tag=session_1
 text 33,166 14x14 role=ui color=danger "△" icon=pyramid
 scissor_start 58,158 94x30

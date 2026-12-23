@@ -296,7 +296,7 @@ pub const Card = struct {
                     .whitespace_nowrap())
                 .child(div().w(.grow).h(.grow))
                 .child(elements.text(counter).tag("dlg_counter").text_role(.small)
-                .text_color(.accent).whitespace_nowrap()));
+                .text_color(.accent_text).whitespace_nowrap()));
         } else {
             _ = try titan.label(ctx, @src(), heading(kind), .{
                 .role = .bold,
@@ -446,7 +446,7 @@ pub const Card = struct {
                 else
                     hint(kind);
                 try footer.lower(ctx, elements.text(footer_hint).text_role(.small)
-                    .text_color(if (card.armed) .faint else .accent).whitespace_nowrap());
+                    .text_color(if (card.armed) .faint else .accent_text).whitespace_nowrap());
             }
             try footer.lower(ctx, div().w(.grow).h(.grow));
             // Measure right-to-left footer button widths matching src/gui/app_dialogs.odin:456-485.

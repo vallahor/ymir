@@ -64,11 +64,11 @@ popup_shadow 29,11 70x4 z=10
 rectangle 29,11 70x4 z=10 color=raised radius=card tag=mention
 scissor_start 30,12 68x1 z=10
 rectangle 30,12 68x1 z=10 color=selection radius=none tag=mention_selected
-text 30,12 2x1 z=10 role=mono color=accent "sr" tag=palette_match
+text 30,12 2x1 z=10 role=mono color=accent_text "sr" tag=palette_match
 text 32,12 10x1 z=10 role=mono color=strong "c/main.zig"
 scissor_end 0,0 0x0
 scissor_start 30,13 68x1 z=10
-text 30,13 2x1 z=10 role=mono color=accent "sr" tag=palette_match
+text 30,13 2x1 z=10 role=mono color=accent_text "sr" tag=palette_match
 text 32,13 9x1 z=10 role=mono color=text "c/app.zig"
 scissor_end 0,0 0x0
 border 29,11 70x4 color=border_focus kind=thin radius=card width=1,1,1,1 tag=mention

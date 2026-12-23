@@ -250,7 +250,7 @@ fn draw_button(
             _ = try element.label(ctx, src, label, .{
                 .color = if (options.disabled)
                     .faint
-                else if (hit.hovered) .strong else .accent,
+                else if (hit.hovered) .strong else .accent_text,
                 .wrap = .none,
             });
             ctx.close();

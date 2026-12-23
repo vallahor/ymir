@@ -34,7 +34,7 @@ pub fn show(
     const color: command.ColorToken = if (options.tone == .neutral)
         .strong
     else
-        badges.tone_color(options.tone);
+        badges.tone_ink(options.tone);
     _ = try element.box_begin(ctx, src, .{
         .key = options.key,
         .tag = options.tag,

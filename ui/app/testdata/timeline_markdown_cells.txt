@@ -26,7 +26,7 @@ text 2,3 1x1 role=ui color=accent "△" icon=pyramid
 scissor_start 4,3 15x1
 text 4,3 14x1 role=medium color=text "Fix the parser"
 scissor_end 0,0 0x0
-text 20,3 7x1 role=small color=accent "running"
+text 20,3 7x1 role=small color=accent_text "running"
 rectangle 0,4 27x1 color=selection radius=round tag=session_1
 text 2,4 1x1 role=ui color=focus "●"
 scissor_start 4,4 18x1
@@ -51,15 +51,15 @@ scissor_start 29,2 90x9
 text 29,2 4x1 role=h1 color=strong "Plan"
 text 29,3 5x1 role=h2 color=strong "Steps"
 text 29,4 5x1 role=h3 color=strong "Notes"
-text 29,5 2x1 role=ui color=accent "• "
+text 29,5 2x1 role=ui color=accent_text "• "
 text 31,5 4x1 role=ui color=text "Run "
 rectangle 35,5 9x1 color=raised radius=round
 text 35,5 9x1 role=mono color=text "zig build"
 text 45,5 3x1 role=bold color=strong "now"
-text 31,6 2x1 role=ui color=accent "• "
+text 31,6 2x1 role=ui color=accent_text "• "
 text 33,6 4x1 role=ui color=text "see "
-text 37,6 8x1 role=ui color=accent "the docs" underline link="https://ziglang.org"
-text 29,7 3x1 role=ui color=accent "2. "
+text 37,6 8x1 role=ui color=accent_text "the docs" underline link="https://ziglang.org"
+text 29,7 3x1 role=ui color=accent_text "2. "
 text 32,7 4x1 role=ui color=text "done"
 text 29,8 2x1 role=ui color=text "A "
 rectangle 31,8 12x1 color=raised radius=round

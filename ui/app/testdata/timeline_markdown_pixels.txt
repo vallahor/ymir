@@ -28,7 +28,7 @@ text 33,126 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,125 73x16
 text 58,125 72x16 role=medium color=text "Fix the …"
 scissor_end 0,0 0x0
-text 141,126 49x14 role=small color=accent "running"
+text 141,126 49x14 role=small color=accent_text "running"
 rectangle 14,150 184x30 color=selection radius=round tag=session_1
 text 33,158 14x14 role=ui color=focus "△" icon=pyramid
 scissor_start 58,157 94x16
@@ -60,7 +60,7 @@ text 297,207.25 72x16 role=mono color=text "zig build"
 text 382,204.5 24x16 role=bold color=strong "now"
 text 256,232.75 8x16 role=ui color=muted "•"
 text 276,230 24x16 role=ui color=text "see"
-text 308,230 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
+text 308,230 64x16 role=ui color=accent_text "the docs" underline link="https://ziglang.org"
 text 240,258.25 16x16 role=ui color=muted "2."
 text 260,255.5 32x16 role=ui color=text "done"
 text 236,287 8x16 role=ui color=text "A"

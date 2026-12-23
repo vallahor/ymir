@@ -9,7 +9,8 @@ const gpa = testing.allocator;
 const ROWS =
     \\{"data":{"search":{"nodes":[{"number":12,"title":"Add login"},
     \\{"number":11,"title":"Fix router"},{"number":10,"title":"Check build"},
-    \\{"number":9,"title":"Update notes"},{"number":8,"title":"Bump deps"}]}}}
+    \\{"number":9,"title":"Update notes","state":"MERGED"},
+    \\{"number":8,"title":"Bump deps"}]}}}
 ;
 
 fn response(name: []const u8) ?[]const u8 {
@@ -164,6 +165,9 @@ test "Pull requests: fake replies, loading, filters, empty, error, retry and ref
     try testing.expect(s.shows("A GitHub token is needed"));
     try s.authenticate();
     try testing.expect(s.shows("Add login"));
+    // The accent fill is 2.95:1 on a selected row; the merged icon takes the accent text color.
+    const icon = comptime titan.command.Icon.git_pull_request.glyph();
+    try testing.expect(s.shows("color=accent_text \"" ++ icon ++ "\" icon=git_pull_request"));
     try s.click("pr_who.1");
     try testing.expectEqual(.mine, s.app.pulls.filters.who);
     try testing.expect(try s.answer());

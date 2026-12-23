@@ -1926,7 +1926,7 @@ pub const Palette = struct {
             .h(.{ .fixed = height }).px(.row_gap).pt(.sm).items_center().gap(.sm)
             .overflow_x_hidden()
             .child(elements.text(palette.provider_name(provider)).tag("palette_provider")
-            .text_role(.small).text_color(if (active) .accent else .faint_text)
+            .text_role(.small).text_color(if (active) .accent_text else .faint_text)
             .whitespace_nowrap());
         if (palette.providers.key_missing(provider)) _ = band.child(no_key_mark());
         if (active) _ = band.child(picker_check());
@@ -2266,7 +2266,7 @@ pub const Palette = struct {
         const path = palette.breadcrumb(&path_buffer);
         // The rows mount views with listeners: the body frees the builders.
         var tree = elements.open(ctx);
-        const path_text = elements.text(path).tag("palette_path").text_color(.accent)
+        const path_text = elements.text(path).tag("palette_path").text_color(.accent_text)
             .whitespace_nowrap();
         const filter_text = elements.text(palette.filter()).tag("palette_filter")
             .whitespace_nowrap();
@@ -2358,7 +2358,7 @@ pub const Palette = struct {
                 if (hit.fired()) picked = row.action;
             }
             const mark = if (row.marked) "●" else " ";
-            _ = try titan.label(ctx, @src(), mark, .{ .color = .accent, .wrap = .none });
+            _ = try titan.label(ctx, @src(), mark, .{ .color = .accent_text, .wrap = .none });
             const full = palette.level == .access and index == @backingInt(status_file.Mode.full);
             const color: titan.command.ColorToken = if (full)
                 .warning
@@ -2406,8 +2406,10 @@ pub const Palette = struct {
         defer tree.close();
         const heading = div().key(index).w(.grow).h(.{ .fixed = ctx.metrics.line }).gap(.sm)
             .child(elements.text(palette.provider_name(provider)).tag("palette_provider")
-            .text_role(.small).text_color(if (active) .accent else .faint).whitespace_nowrap());
-        if (active) _ = heading.child(elements.text("✓").text_color(.accent).whitespace_nowrap());
+            .text_role(.small).text_color(if (active) .accent_text else .faint)
+            .whitespace_nowrap());
+        if (active) _ = heading.child(elements.text("✓").text_color(.accent_text)
+            .whitespace_nowrap());
         if (palette.providers.key_missing(provider)) _ = heading.child(no_key_mark());
         try tree.lower(ctx, heading);
     }
@@ -2595,7 +2597,7 @@ fn match_text(match: MatchText) Element {
         const run_start = run.start + shift;
         if (run_start > at) _ = row.child(match.segment(match.label[at..run_start]));
         const bytes = match.label[run_start..][0..run.len];
-        _ = row.child(match.segment(bytes).tag("palette_match").text_color(.accent));
+        _ = row.child(match.segment(bytes).tag("palette_match").text_color(.accent_text));
         at = run_start + run.len;
     }
     if (at < match.label.len) _ = row.child(match.segment(match.label[at..]));
@@ -2818,7 +2820,7 @@ fn no_key_mark() Element {
 }
 
 fn picker_check() Element {
-    return elements.text("✓").icon(.check).text_color(.accent);
+    return elements.text("✓").icon(.check).text_color(.accent_text);
 }
 
 /// The thinking levels of the model picker: a column beside the list, a title and one row per

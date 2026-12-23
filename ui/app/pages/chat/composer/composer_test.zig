@@ -1648,7 +1648,7 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipI
                 if (data.file_icon == .image) icon_box = box;
                 const label = ctx.text.items[ink.text.start..][0..ink.text.len];
                 if (!std.mem.eql(u8, label, if (sent) "Image 1" else "pasted-1.png")) continue;
-                const token: titan.command.ColorToken = if (sent) .strong else .accent;
+                const token: titan.command.ColorToken = if (sent) .strong else .accent_text;
                 try testing.expectEqual(theme.rgba(token), ink.color);
                 label_box = box;
                 try writer.print("label {d},{d} {d}x{d} {t} {s}\n", .{
@@ -2815,6 +2815,63 @@ test "composer chips: file chip click and focused Enter open file in Files view"
     try testing.expectEqualStrings("open @src/main.txt ", screen.app.composer.text());
 }
 
+/// The contrast of `label` with the chip fill, blended with the opaque fill below the chip.
+fn chip_contrast(screen: *Screen, tag: []const u8, label: []const u8) !f64 {
+    const chip_id = screen.ctx.find_tag(tag) orelse return error.MissingChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+    var fill = screen.ctx.options.theme.rgba(.background);
+    var ink: ?titan.command.Rgba = null;
+    for (screen.ctx.commands.items) |cmd| {
+        if (!cmd.box.contains(chip.center())) continue;
+        switch (cmd.kind) {
+            .rectangle => |rect| fill = .{
+                .r = blend(rect.color.r, rect.color.a, fill.r),
+                .g = blend(rect.color.g, rect.color.a, fill.g),
+                .b = blend(rect.color.b, rect.color.a, fill.b),
+                .a = 255,
+            },
+            .text => |text| {
+                const drawn = screen.ctx.text.items[text.text.start..][0..text.text.len];
+                if (std.mem.eql(u8, drawn, label)) ink = text.color;
+            },
+            else => {},
+        }
+    }
+    const usage_view = @import("../../usage/usage_view.zig");
+    return usage_view.contrast(ink orelse return error.MissingText, fill);
+}
+
+fn blend(over: u8, alpha: u8, below: u8) u8 {
+    const sum = @as(u32, over) * alpha + @as(u32, below) * (255 - alpha);
+    return @intCast(@divFloor(sum + 127, 255));
+}
+
+test "composer chips: the name is readable at rest, under the pointer and pressed" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    try screen.t.write_text("open @src/main.txt ");
+    try screen.settle();
+    const chip_id = screen.ctx.find_tag("file_mention_chip") orelse return error.MissingChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+    const rest = try chip_contrast(&screen, "file_mention_chip", "src/main.txt");
+    try testing.expect(rest >= 4.5);
+    try screen.t.push(.{ .motion = .{ .position = chip.center() } });
+    try screen.settle();
+    const hovered = try chip_contrast(&screen, "file_mention_chip", "src/main.txt");
+    try testing.expect(hovered >= 4.5);
+    try screen.t.push(.{ .mouse = .{
+        .action = .press,
+        .button = .left,
+        .position = chip.center(),
+    } });
+    try screen.settle();
+    const pressed = try chip_contrast(&screen, "file_mention_chip", "src/main.txt");
+    try testing.expect(pressed >= 4.5);
+    // The three states have three fills, so their ratios differ.
+    try testing.expect(rest != hovered and hovered != pressed);
+}
+
 test "composer chips: symbol chip click and focused Enter open file at symbol line" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
@@ -3319,7 +3376,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
-        if (data.icon == .none or data.color != .accent) continue;
+        if (data.icon == .none or data.color != .accent_text) continue;
         if (data.file_icon == .image) image_side = cmd.box.width;
         if (data.file_icon == .zig) saw_file = true;
         if (data.file_icon == .rust) saw_diff = true;
@@ -3342,7 +3399,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
-        if (data.icon == .none or data.color != .accent) continue;
+        if (data.icon == .none or data.color != .accent_text) continue;
         try testing.expectEqual(image_side.?, cmd.box.width);
         try testing.expectEqual(image_side.?, cmd.box.height);
     }

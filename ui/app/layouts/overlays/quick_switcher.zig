@@ -106,9 +106,9 @@ pub const ItemKind = enum(u8) {
 
     pub fn color(kind: ItemKind) ColorToken {
         return switch (kind) {
-            .session => .accent,
+            .session => .accent_text,
             .project => .strong,
-            .open_folder => .accent,
+            .open_folder => .accent_text,
             .worktree => .warning,
             .file => .muted,
             .command => .faint,
@@ -327,10 +327,10 @@ pub const QuickSwitcher = struct {
                 const row_st = session_row_status(app, idx);
                 if (row_st != .idle) {
                     const st_lbl = sidebar.status_label(row_st);
-                    const st_col = sidebar.status_icon(row_st).color;
+                    const st_col = sidebar.status_icon(row_st).color.text_ink();
                     item.set_status(st_lbl, st_col);
                 } else if (app.is_current(idx)) {
-                    item.set_status("Active", .accent);
+                    item.set_status("Active", .accent_text);
                 }
                 if (count < cap) {
                     out[count] = item;
@@ -374,7 +374,7 @@ pub const QuickSwitcher = struct {
                     branch;
                 item.set_detail(detail_str);
                 if (cwd.len > 0 and std.mem.eql(u8, cwd, app.project_root())) {
-                    item.set_status("Current", .accent);
+                    item.set_status("Current", .accent_text);
                 }
                 out[count] = item;
                 count += 1;
@@ -882,6 +882,7 @@ test "quick switcher: fuzzy ranking unifies sessions, projects, worktrees, files
             .session => {
                 saw_session = true;
                 try testing.expectEqualStrings("Running", item.status_text());
+                try testing.expectEqual(.accent_text, item.status_color);
             },
             .worktree => {
                 saw_worktree = true;

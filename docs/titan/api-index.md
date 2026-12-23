@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3523 entries.
+3524 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3017)
+## titan (3018)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -1080,8 +1080,9 @@ titan.content.avatar.avatar_group | fn | ui/ymui/titan/content/avatar.zig:100 | 
 titan.content.badges.CHIP_ICON_SIZE | const | ui/ymui/titan/content/badges.zig:12 | const CHIP_ICON_SIZE: command.IconSize = .small | The icon size shared by every chip across the kit and screens (12 logical px at scale 1).
 titan.content.badges.Tone | enum | ui/ymui/titan/content/badges.zig:15 | const Tone = enum(u8) { neutral, accent, success, warning, danger } | The meaning of a badge or a progress bar; each tone but `neutral` is a theme token.
 titan.content.badges.tone_color | fn | ui/ymui/titan/content/badges.zig:18 | fn tone_color(tone: Tone) ColorToken | The color token of a tone: `neutral` is muted.
-titan.content.badges.chip_look | fn | ui/ymui/titan/content/badges.zig:30 | fn chip_look(ctx: *const Context, disabled: bool) element.Resolved | The chip look. A frame takes a whole cell on each side in a terminal: there the raised fill
-titan.content.badges.chip_height | fn | ui/ymui/titan/content/badges.zig:37 | fn chip_height(ctx: *const Context) element.Sizing | A chip is as high as a compact control in pixels and one line in cells.
+titan.content.badges.tone_ink | fn | ui/ymui/titan/content/badges.zig:28 | fn tone_ink(tone: Tone) ColorToken | The color of text in a tone: the accent fill is too dark for text in some themes.
+titan.content.badges.chip_look | fn | ui/ymui/titan/content/badges.zig:34 | fn chip_look(ctx: *const Context, disabled: bool) element.Resolved | The chip look. A frame takes a whole cell on each side in a terminal: there the raised fill
+titan.content.badges.chip_height | fn | ui/ymui/titan/content/badges.zig:41 | fn chip_height(ctx: *const Context) element.Sizing | A chip is as high as a compact control in pixels and one line in cells.
 titan.content.bubble.Side | enum | ui/ymui/titan/content/bubble.zig:12 | const Side = enum { assistant, user }
 titan.content.bubble.Side.alignment | fn | ui/ymui/titan/content/bubble.zig:16 | fn alignment(side: Side) element.Align
 titan.content.bubble.Run | enum | ui/ymui/titan/content/bubble.zig:21 | const Run = enum { single, first, middle, last }
@@ -1749,17 +1750,17 @@ titan.controls.key_hint.new_picked | fn | ui/ymui/titan/controls/key_hint.zig:30
 titan.controls.key_hint.put | fn | ui/ymui/titan/controls/key_hint.zig:36 | fn put(ctx: *Context, comptime src: SourceLocation, name: []const u8, look: Look) Error!void | `new` in begin/end code, with the id that `src` gives a box there.
 titan.controls.kit_button.Variant | alias | ui/ymui/titan/controls/kit_button.zig:31 | const Variant = style_file.ButtonVariant
 titan.controls.kit_button.Inset | enum | ui/ymui/titan/controls/kit_button.zig:34 | const Inset = enum(u8) { control, wide, pill } | The inner space of the box.
-titan.controls.kit_button.Options | struct | ui/ymui/titan/controls/kit_button.zig:43 | const Options = struct { key, tag, variant, size, inset, role, icon, trailing_icon, loading, on, disabled, full_width, tab, tab_index, interaction }
-titan.controls.kit_button.new | fn | ui/ymui/titan/controls/kit_button.zig:71 | fn new(name: []const u8) Element
-titan.controls.kit_button.primary | fn | ui/ymui/titan/controls/kit_button.zig:80 | fn primary(name: []const u8) Element
-titan.controls.kit_button.secondary | fn | ui/ymui/titan/controls/kit_button.zig:84 | fn secondary(name: []const u8) Element
-titan.controls.kit_button.subtle | fn | ui/ymui/titan/controls/kit_button.zig:88 | fn subtle(name: []const u8) Element
-titan.controls.kit_button.danger | fn | ui/ymui/titan/controls/kit_button.zig:92 | fn danger(name: []const u8) Element
-titan.controls.kit_button.link | fn | ui/ymui/titan/controls/kit_button.zig:96 | fn link(name: []const u8) Element
-titan.controls.kit_button.wide | fn | ui/ymui/titan/controls/kit_button.zig:131 | fn wide(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | `draw` with the wide inset.
-titan.controls.kit_button.draw | fn | ui/ymui/titan/controls/kit_button.zig:139 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A button with a text, in the height of its size. True on a click (a left press and its
-titan.controls.kit_button.draw_inline | fn | ui/ymui/titan/controls/kit_button.zig:230 | fn draw_inline(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A faint small text in the height of its row, with no frame: an action that sits in a line of
-titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:263 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
+titan.controls.kit_button.Options | struct | ui/ymui/titan/controls/kit_button.zig:43 | const Options = struct { key, tag, variant, size, inset, role, icon, trailing_icon, loading, on, disabled, full_width, tab, tab_index, underline, interaction }
+titan.controls.kit_button.new | fn | ui/ymui/titan/controls/kit_button.zig:73 | fn new(name: []const u8) Element
+titan.controls.kit_button.primary | fn | ui/ymui/titan/controls/kit_button.zig:82 | fn primary(name: []const u8) Element
+titan.controls.kit_button.secondary | fn | ui/ymui/titan/controls/kit_button.zig:86 | fn secondary(name: []const u8) Element
+titan.controls.kit_button.subtle | fn | ui/ymui/titan/controls/kit_button.zig:90 | fn subtle(name: []const u8) Element
+titan.controls.kit_button.danger | fn | ui/ymui/titan/controls/kit_button.zig:94 | fn danger(name: []const u8) Element
+titan.controls.kit_button.link | fn | ui/ymui/titan/controls/kit_button.zig:98 | fn link(name: []const u8) Element
+titan.controls.kit_button.wide | fn | ui/ymui/titan/controls/kit_button.zig:133 | fn wide(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | `draw` with the wide inset.
+titan.controls.kit_button.draw | fn | ui/ymui/titan/controls/kit_button.zig:141 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A button with a text, in the height of its size. True on a click (a left press and its
+titan.controls.kit_button.draw_inline | fn | ui/ymui/titan/controls/kit_button.zig:232 | fn draw_inline(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A faint small text in the height of its row, with no frame: an action that sits in a line of
+titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:265 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
 titan.controls.kit_toggle.LabelPlacement | enum | ui/ymui/titan/controls/kit_toggle.zig:22 | const LabelPlacement = enum(u8) { before, after }
 titan.controls.kit_toggle.Options | struct | ui/ymui/titan/controls/kit_toggle.zig:24 | const Options = struct { key, tag, disabled, tab_index, label_placement, size, hint }
 titan.controls.kit_toggle.new | fn | ui/ymui/titan/controls/kit_toggle.zig:35 | fn new(name: []const u8) Element

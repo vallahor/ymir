@@ -5457,7 +5457,7 @@ pub const App = struct {
                 .{
                     .tag = "subagent_bar_state",
                     .text = if (state_said) "" else caption,
-                    .color = snap.state.color(),
+                    .color = snap.state.color().text_ink(),
                 },
             };
             for (header_parts, 0..) |part, index| {

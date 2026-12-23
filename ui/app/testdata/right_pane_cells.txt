@@ -81,13 +81,13 @@ text 146,1 1x1 role=ui color=muted "+" icon=plus
 text 148,1 1x1 role=ui color=muted "⤢" icon=expand
 scissor_start 106,2 44x1
 text 108,2 7x1 role=ui color=text "Changes"
-text 115,2 1x1 role=small color=faint "▾" icon=chevron_down
+text 115,2 1x1 role=small color=faint_text "▾" icon=chevron_down
 scissor_start 117,2 4x1
 text 117,2 4x1 role=small color=muted "feat"
 scissor_end 0,0 0x0
 text 121,2 1x1 role=small color=faint "→" icon=arrow_right
 text 123,2 4x1 role=small color=text "main"
-text 127,2 1x1 role=small color=faint "▾" icon=chevron_down
+text 127,2 1x1 role=small color=faint_text "▾" icon=chevron_down
 text 130,2 2x1 role=mono color=success "+2"
 text 133,2 2x1 role=mono color=danger "-1"
 text 135,2 1x1 role=ui color=muted "↻" icon=refresh
@@ -112,9 +112,9 @@ scissor_start 111,3 9x1
 text 111,3 4x1 role=ui color=muted "src/"
 text 115,3 5x1 role=ui color=strong "x.lua"
 scissor_end 0,0 0x0
-text 120,3 1x1 role=ui color=faint "⧉" icon=copy
-text 122,3 1x1 role=ui color=faint "▯" icon=file
-text 124,3 1x1 role=ui color=faint "✓" icon=check
+text 120,3 1x1 role=ui color=faint_text "⧉" icon=copy
+text 122,3 1x1 role=ui color=faint_text "▯" icon=file
+text 124,3 1x1 role=ui color=faint_text "✓" icon=check
 text 145,3 2x1 role=mono color=success "+1"
 text 147,3 2x1 role=mono color=danger "-1"
 scissor_end 0,0 0x0
@@ -138,9 +138,9 @@ text 109,7 1x1 role=ui color=muted "▯" icon=file
 scissor_start 111,7 9x1
 text 111,7 9x1 role=ui color=success "notes.txt"
 scissor_end 0,0 0x0
-text 120,7 1x1 role=ui color=faint "⧉" icon=copy
-text 122,7 1x1 role=ui color=faint "▯" icon=file
-text 124,7 1x1 role=ui color=faint "✓" icon=check
+text 120,7 1x1 role=ui color=faint_text "⧉" icon=copy
+text 122,7 1x1 role=ui color=faint_text "▯" icon=file
+text 124,7 1x1 role=ui color=faint_text "✓" icon=check
 text 147,7 2x1 role=mono color=success "+1"
 scissor_end 0,0 0x0
 rectangle 106,8 44x1 color=diff_add radius=none tag=diff_line_3
