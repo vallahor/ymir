@@ -612,10 +612,7 @@ pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
     for (app.queues.slots.items) |*slot| {
         if (!slot.watching or slot.queue.needs_snapshot) continue;
         const q = &slot.queue;
-        const running = if (app.find_session(slot.session())) |index|
-            app.session_status(index) == .running
-        else
-            false;
+        const running = if (app.find_session(slot.session())) |i| app.turn_runs(i) else false;
         if (q.next_send(running)) |i| if (!app.turn_start_blocked(slot.session())) {
             const mode: wire.TurnMode = if (running) .steer else .queue;
             try send(app, client, arena, slot.session(), &slot.pending, q, i, mode);
