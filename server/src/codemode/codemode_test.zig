@@ -1694,6 +1694,9 @@ test "codemode: the call limit lists the calls that ran, counted per tool past i
             "\nstopped at call 12 (read g): 11 calls ran, 10 of them read; the text above is kept.",
         ) != null,
     );
+    // The count that a client shows is the calls that ran, not the one that was refused.
+    try testing.expectEqual(11, r.fake.calls.items.len);
+    try expect_has(r.result.details_json, "\"calls\":11,");
 }
 
 test "codemode: a steer stops the run at its next call with the output so far" {
@@ -3500,6 +3503,10 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "a\nb\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "[string \"codemode\"]:4: x") != null);
+    try expect_has(r.result.details_json, "\"error_line\":4,");
+    try r.go("local s=[=[a\nb=]\nprint(s)\nerror('x')", r.opts());
+    try expect_has(r.result.text, "(repaired the long string closers: line 2");
+    try expect_has(r.result.details_json, "\"error_line\":4,");
     // A long string closed with a slip runs as meant; a note names the repair.
     try r.go("local s=[=[#!/bin/sh\nexit \"$fail\"=]\nreturn s", r.opts());
     try testing.expectEqualStrings(
