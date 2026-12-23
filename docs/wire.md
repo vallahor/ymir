@@ -490,7 +490,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `request.opened` | yes | Request |
 | `request.resolved` | yes | `request`, `decision` |
 | `settings.updated` | yes | SettingsUpdatedData |
-| `inbox.updated` | yes | InboxUpdatedData |
+| `inbox.updated` | yes | InboxUpdatedData. The session's runner stores it. The host also sends the count live, with no `seq` and no `items`, for each session of a project whose sessions the client listed (`project/sessions`), subscribed or not: mail came for a session with no runner, or another client's turn took it. `held_mail` of the next list holds the same count |
 | `subagent.updated` | yes | WorkerUpdatedData. The root session's runner stores it. With no ready runner it goes out live with no `seq`; the snapshot's `workers` holds the change |
 | `item.delta` | no | `item`, `field`, `offset`, `text`: append `text` at byte `offset` of the field |
 | `item.updated` | no | ItemUpdatedData; with `x-ymir/highlight` it carries new code spans of the item (see "Code spans") |

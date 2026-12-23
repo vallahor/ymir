@@ -304,6 +304,8 @@ pub const Client = struct {
     since: [24]u8 = undefined,
     since_len: u8 = 0,
     subs: std.ArrayList(Sub) = .empty,
+    /// The projects whose sessions it listed: it hears of held mail in each of their sessions.
+    listed: std.bit_set.Static(PROJECTS_MAX) = .empty,
 };
 
 pub const Transport = enum { local };

@@ -597,7 +597,11 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
                     .{ entry.session, err },
                 );
         },
-        .@"inbox.updated" => entry.held_mail = event_held_mail(line) orelse return,
+        .@"inbox.updated" => {
+            const count = event_held_mail(line) orelse return;
+            entry.held_mail = count;
+            inbox.runner_told(h, entry.project, entry.session, count);
+        },
         else => {},
     }
 }
@@ -869,7 +873,14 @@ pub fn reply(
     found: *const Found,
 ) void {
     assert(found.rows.len <= LIMIT_MAX);
-    const json = page_json(h, arena, root, found) catch |err| {
+    const index: ?u32 = for (h.projects.items, 0..) |*known, i| {
+        if (std.mem.eql(u8, known.root, root)) break @intCast(i);
+    } else null;
+    if (index) |known| {
+        inbox.refresh(h, arena, known);
+        h.clients[ref.slot].listed.set(known);
+    }
+    const json = page_json(h, arena, root, index, found) catch |err| {
         std.log.warn("host: the session page was not written: {t}", .{err});
         return host.reply_error(h, ref, id, .internal, "the session index was not read");
     };
@@ -880,6 +891,7 @@ fn page_json(
     h: *Host,
     arena: std.mem.Allocator,
     root: []const u8,
+    index: ?u32,
     found: *const Found,
 ) (paths.Error || Error || codec.EncodeError)![]const u8 {
     var summaries: std.ArrayList(protocol.SessionSummary) =
@@ -903,7 +915,8 @@ fn page_json(
             .lock = if (has_runner) .held else if (held_outside) .held_outside else null,
             .size_bytes = file.size_bytes,
             .events = row.last_seq,
-            .held_mail = runners.held_mail_of(h, row.id) orelse file.unread_mail,
+            .held_mail = inbox.count_of(h, index, row.id) orelse
+                runners.held_mail_of(h, row.id) orelse file.unread_mail,
         });
     }
     return page_json_of(arena, .{ .sessions = summaries.items, .next = found.next });

@@ -74,8 +74,8 @@ pub const Runner = struct {
     indexed_seq: i64 = 0,
     /// A turn.started came and its turn.completed not yet: the listed status is `running`.
     turn_open: bool = false,
-    /// The count of its last inbox.updated: the mail it holds for the user.
-    held_mail: u32 = 0,
+    /// The count of its last inbox.updated: the mail it holds for the user; null: it told none.
+    held_mail: ?u32 = null,
     command_active: bool = false,
     started_ns: u64 = 0,
     /// The last request or answer sent to it.
@@ -124,7 +124,7 @@ pub fn runner_of(h: *Host, session: []const u8) ?u32 {
 /// that a runner does not hold goes to its next model call.
 pub fn held_mail_of(h: *Host, session: []const u8) ?u32 {
     const entry = &h.runners[runner_of(h, session) orelse return null];
-    return if (entry.ready) entry.held_mail else null;
+    return if (entry.ready) entry.held_mail orelse 0 else null;
 }
 
 pub fn runner_ref(h: *Host, slot: u32) Ref {
