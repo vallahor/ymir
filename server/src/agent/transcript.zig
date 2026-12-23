@@ -8,7 +8,8 @@
 //! result and one `user` row per run of texts and images, and a text added later to the last
 //! user message is one more row. The load joins them again: rows in the user role (`user` and
 //! `toolResult`) after one another are one history message, unless a row has
-//! `"ymirApart":true` (a new user message right after a user message).
+//! `"ymirApart":true` (a new user message right after a user message). `"ymirUserItem"` names the
+//! session and the user item of an input: `runner/queue.zig` reads it, the history does not.
 //!
 //! A fold writes one row: the summary note with `"ymirFoldKeep":N`, the first row of the kept
 //! messages. The history after the fold is the note, then the rows from N on that are not fold
@@ -94,6 +95,11 @@ pub const Mark = struct {
     fold_skills: []const types.FoldSkill = &.{},
     answer: ?AnswerUsage = null,
     at_ms: ?i64 = null,
+    /// The user item of this input, for a runner that died before it published the item.
+    user_item: ?UserItem = null,
+
+    /// A fork copies the rows and keeps their ids: the session tells whose item it is.
+    pub const UserItem = struct { session: []const u8, id: []const u8 };
 };
 
 /// Usage and identity of one provider answer, not the totals of the turn.
@@ -136,6 +142,7 @@ pub fn rows_of(
         if (index > 0) {
             row_mark.apart = false;
             row_mark.fold_keep = null;
+            row_mark.user_item = null;
         }
         var out: Writer.Allocating = .init(arena);
         if (blocks[index] == .tool_result) {
@@ -345,6 +352,13 @@ fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
             try w.writeByte(']');
         }
         try w.writeByte(']');
+    }
+    if (mark.user_item) |item| {
+        try w.writeAll(",\"ymirUserItem\":{\"session\":");
+        try codec.write_string(w, item.session);
+        try w.writeAll(",\"id\":");
+        try codec.write_string(w, item.id);
+        try w.writeByte('}');
     }
     try w.print(",\"timestamp\":{d},\"ymirNotice\":{s}}}", .{ at_ms, if (mark.notice)
         "true"
@@ -1031,6 +1045,31 @@ test "agent transcript: each block kind and the results come back as they were s
     const again = try store_rows(arena, loaded.messages, &marks);
     try testing.expectEqual(rows.len, again.len);
     for (rows, again) |row, other| try testing.expectEqualStrings(row, other);
+}
+
+test "agent transcript: the user item of an input is in its first row only, not in the history" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const message: Message = .{ .role = .user, .blocks = &.{
+        .{ .text = "a steer" },
+        .{ .tool_result = .{ .call_id = "c1", .parts = &.{.{ .text = "out" }} } },
+    } };
+    const marked = try rows_of(arena, message, null, .{
+        .user_item = .{ .session = "s_1", .id = "u1.2" },
+    }, 7);
+    const plain = try rows_of(arena, message, null, .{}, 7);
+    try testing.expectEqualStrings(
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a steer\"}]," ++
+            "\"ymirUserItem\":{\"session\":\"s_1\",\"id\":\"u1.2\"}," ++
+            "\"timestamp\":7,\"ymirNotice\":false}",
+        marked[0],
+    );
+    try testing.expectEqualStrings(plain[1], marked[1]);
+    try testing.expectEqualDeep(
+        try parse_row(arena, plain[0], null),
+        try parse_row(arena, marked[0], null),
+    );
 }
 
 test "agent transcript: a call's argument error and note are live only, never stored" {

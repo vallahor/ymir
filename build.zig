@@ -1,6 +1,9 @@
 const std = @import("std");
 const impact = @import("tools/test_impact.zig");
 const Version = @import("shared/Version.zig");
+/// The mistakes in a route tree and the compile error of each.
+const ROUTE_ERRORS: []const struct { case: []const u8, message: []const u8 } =
+    @import("ui/ymui/titan/route/wrong_pages.zon");
 
 pub const UiMode = enum {
     none,
@@ -1505,6 +1508,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     );
     const lint_step = b.step("ui_lint", "Check kit ownership and count old UI calls");
     const lint_test_step = b.step("ui_lint_test", "Test the UI lint rules");
+    const route_errors_step = b.step("route_errors", "Compare the messages of wrong route trees");
     const drop_step = b.step("composer_drop_test", "Check a file drop on the composer");
     const icon_step = b.step(
         "icon_glyphs",
@@ -1530,6 +1534,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             cache_step,
             lint_step,
             lint_test_step,
+            route_errors_step,
             drop_step,
             icon_step,
             bench_elements_step,
@@ -1579,6 +1584,20 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     const titan_test_run = b.addRunArtifact(b.addTest(.{ .root_module = titan_test }));
     gui_test.dependOn(&titan_test_run.step);
     add_client_check(opt, &b.addTest(.{ .root_module = titan }).step);
+    // Each mistake in a route tree gives its own message. The compile stops there.
+    for (ROUTE_ERRORS) |row| {
+        const case = b.addOptions();
+        case.addOption([]const u8, "name", row.case);
+        const wrong = b.addTest(.{ .name = row.case, .root_module = b.createModule(.{
+            .root_source_file = b.path("ui/ymui/titan/route/wrong_pages.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "case", .module = case.createModule() }},
+        }) });
+        wrong.expect_errors = .{ .contains = row.message };
+        route_errors_step.dependOn(&wrong.step);
+    }
+    gui_test.dependOn(route_errors_step);
 
     opt.test_step.dependOn(gui_test);
     // UI lint tool (kit ownership and old UI call count)

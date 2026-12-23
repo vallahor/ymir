@@ -589,6 +589,22 @@ const ROUTE_ENTRY =
     \\end
 ;
 
+test "runner claude: the backend switch forwards each function of the agent vtable" {
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var claude: claude_module.ClaudeAgent = undefined;
+    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = &claude };
+    const vtable = backend_agent.agent().vtable;
+    inline for (@typeInfo(agent_module.Agent.VTable).@"struct".field_names) |name| {
+        const function = @field(vtable, name);
+        if (@typeInfo(@TypeOf(function)) != .optional) continue;
+        testing.expect(function != null) catch |err| {
+            std.debug.print("not forwarded: {s}\n", .{name});
+            return err;
+        };
+    }
+}
+
 // reference: src/agent/claude.odin:13 (a0301b53d): a claude-code model always runs the Claude
 // Code child. Lesson 165: an enabled claude-subscription provider plugin does not change that.
 test "runner claude: route child always: claude-code/sonnet runs the child next to a plugin" {

@@ -1,5 +1,4 @@
-//! Titan shell: the window frame: title bar, sidebar, status bar, toolbar, the dock and the
-//! navigation stack.
+//! Titan shell: the window frame: title bar, sidebar, status bar, toolbar and the dock.
 //! It imports only `std`, `ymui`, `levi` and other Titan files (`zig build layer_check`).
 
 const std = @import("std");
@@ -7,10 +6,6 @@ const std = @import("std");
 pub const dock = @import("dock.zig");
 pub const Dock = dock.Dock;
 pub const DockState = dock.DockState;
-pub const nav_stack = @import("nav_stack.zig");
-pub const NavStack = nav_stack.NavStack;
-pub const PageCache = nav_stack.PageCache;
-pub const Presentation = nav_stack.Presentation;
 
 pub const kit_dock = @import("kit_dock.zig");
 pub const split = @import("split.zig");
@@ -27,7 +22,6 @@ pub const settings_row = @import("settings_row.zig");
 test {
     std.testing.refAllDecls(@This());
     _ = dock;
-    _ = nav_stack;
     _ = @import("breadcrumbs_test.zig");
     _ = @import("command_palette_test.zig");
     _ = @import("dock_test.zig");

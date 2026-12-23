@@ -266,7 +266,12 @@
             .skill = .titan,
             .test_filter = "titan",
             .code = .{"ui/ymui/titan/"},
-            .docs = .{ "docs/titan/design-system.md", "docs/titan/components.md", "docs/titan/testing.md" },
+            .docs = .{
+                "docs/titan/design-system.md",
+                "docs/titan/components.md",
+                "docs/titan/routes.md",
+                "docs/titan/testing.md",
+            },
         },
 
         // --- UI frontends ----------------------------------------------------

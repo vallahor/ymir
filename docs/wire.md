@@ -301,7 +301,8 @@ Notes on the served methods:
   Optional `workflow` appears on runs with `role` / `agent` `"workflow"` and carries the workflow
   progress from its last `workflow_step` row in `project.db`: `name`, `step` (the 1-based step
   number `n`), `verb` (the step verb enum name), `state` (`pending`, `running`, `done`, `failed`),
-  and `reason` (the failure error text or cause when `state` is `failed`, empty otherwise).
+  and `reason`: the failure error text or cause when `state` is `failed`, otherwise one line about the
+  last ended `check` step when it failed or was skipped, else empty.
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).

@@ -1,0 +1,234 @@
+.{
+    .{
+        .case = "root_is_page",
+        .message = "error: The root of the route tree must be a layout. Write: .layout(.window, @import(\"window.zig\"), .{}, &.{ ... })",
+    },
+    .{
+        .case = "root_params",
+        .message = "error: The root layout wrong_pages.root_params.Window has Params, but nothing above it can give them. Move them to a node below it.",
+    },
+    .{
+        .case = "no_page",
+        .message = "error: The route tree has no page. Write in a layout: .page(.home, @import(\"home.zig\"), .{}),",
+    },
+    .{
+        .case = "deep_overlay",
+        .message = "error: The overlay `.note` is below `.list`. Move its line to the root layout.",
+    },
+    .{
+        .case = "same_name",
+        .message = "error: Two routes have the name `.other`: wrong_pages.same_name.Other and wrong_pages.same_name.Note. A name is the identity of a route. Rename one of them in the route tree.",
+    },
+    .{
+        .case = "same_file",
+        .message = "error: The file wrong_pages.same_file.Other is two routes, `.other` and `.note`. One file is one route. Use one route with a parameter, or move the shared part to a component.",
+    },
+    .{
+        .case = "same_param",
+        .message = "error: The parameter `id` of wrong_pages.same_param.Note is already a parameter of a layout above it. Remove it from Params: cx.params has it.",
+    },
+    .{
+        .case = "not_in_tree",
+        .message = "error: wrong_pages.not_in_tree.Note is not in the route tree. Add one line to it, in the layout that must contain it: .page(.name, @import(\"file.zig\"), .{}),",
+    },
+    .{
+        .case = "no_failed",
+        .message = "error: The root layout wrong_pages.no_failed.Window has no `failed`, so an error could have no place to show. Write: pub fn failed(_: *@This(), cx: *Cx.Early, failure: app.Failure) Cx.Error!void { ... }",
+    },
+    .{
+        .case = "no_loading",
+        .message = "error: The root layout wrong_pages.no_loading.Window has no `loading`. Write: pub fn loading(_: *@This(), cx: *Cx.Early) Cx.Error!void { ... }",
+    },
+    .{
+        .case = "no_cancel",
+        .message = "error: Services has no `cancel`. Write: pub fn cancel(services: *Services, ticket: route.Ticket) void { ... }",
+    },
+    .{
+        .case = "no_scope",
+        .message = "error: wrong_pages.no_scope.Plain has no `open_scope` and `close_scope`. Use titan.Context, or give the drawing context both functions.",
+    },
+    .{
+        .case = "service_page",
+        .message = "error: Services leads to the state of wrong_pages.service_page.Note. A service must not hold a page. Remove that field; send the page an Event or a parameter.",
+    },
+    .{
+        .case = "few_contexts",
+        .message = "error: Route `.note` (wrong_pages.few_contexts.Note): it has parameters and `.contexts` is less than 2. The old and the new page live together for one frame. Write: .{ .contexts = 2 } or more.",
+    },
+    .{
+        .case = "no_contexts",
+        .message = "error: Route `.note` (wrong_pages.no_contexts.Note): `.contexts` and `.loaded` must be 1 or more.",
+    },
+    .{
+        .case = "few_saved",
+        .message = "error: Route `.note` (wrong_pages.few_saved.Note): `.saved` is less than `.contexts`, so a restart would lose the state of a page that is in memory. Write a larger `.saved`.",
+    },
+    .{
+        .case = "missing_draw",
+        .message = "error: Route `.note` (wrong_pages.missing_draw.Note): no `draw`. Write: pub fn draw(page: *@This(), cx: *Cx) Cx.Error!void { ... }",
+    },
+    .{
+        .case = "wrong_draw",
+        .message = "error: Route `.note` (wrong_pages.wrong_draw.Note): wrong `draw`. Write: const Cx = app.Cx(@This()); pub fn draw(page: *@This(), cx: *Cx) Cx.Error!void { ... }",
+    },
+    .{
+        .case = "misspelled",
+        .message = "error: Route `.note` (wrong_pages.misspelled.Note): `pub laoding` is not a part of a page. If the name is a mistake, correct it. If other files use it, move it to a component; else remove `pub`. A page has: Params, Data, Depends, Event, Saved, needs, saved, saved_version, draw, load, depends, loading, failed, receive, pinned, deinit, save, restore.",
+    },
+    .{
+        .case = "slice_params",
+        .message = "error: Route `.note` (wrong_pages.slice_params.Note): Params is an identity, so it must hold plain values and no pointer, slice or float. Use a typed id or route.Text(N).",
+    },
+    .{
+        .case = "float_params",
+        .message = "error: Route `.note` (wrong_pages.float_params.Note): Params is an identity, so it must hold plain values and no pointer, slice or float. Use a typed id or route.Text(N).",
+    },
+    .{
+        .case = "data_no_load",
+        .message = "error: Route `.note` (wrong_pages.data_no_load.Note): `Data` and `load` go together. Write: pub const Data = struct { ... }; pub fn load(l: Cx.Load) route.LoadError!?Data { ... }",
+    },
+    .{
+        .case = "event_no_receive",
+        .message = "error: Route `.note` (wrong_pages.event_no_receive.Note): `Event` and `receive` go together. Write: pub const Event = union(enum) { ... }; pub fn receive(page: *@This(), r: Cx.Receive) route.LoadError!void { ... }",
+    },
+    .{
+        .case = "depends_no_function",
+        .message = "error: Route `.note` (wrong_pages.depends_no_function.Note): `Depends` and `depends` go together. Write: pub const Depends = struct { ... }; pub fn depends(page: *const @This(), in: Cx.Inputs) Depends { ... }",
+    },
+    .{
+        .case = "slice_depends",
+        .message = "error: Route `.note` (wrong_pages.slice_depends.Note): Depends is compared by value, so it must hold no pointer, slice or float. Use an id, a revision or route.Text(N).",
+    },
+    .{
+        .case = "no_saved",
+        .message = "error: Route `.note` (wrong_pages.no_saved.Note): it has state and does not say what returns after the page went out of memory or the app restarted. Write: pub const saved = .{ .top }; or, if nothing returns: pub const saved = .{};",
+    },
+    .{
+        .case = "saved_list",
+        .message = "error: Route `.note` (wrong_pages.saved_list.Note): `saved` names a field that holds a pointer or a list. Write a small type: pub const Saved = struct { ... }; pub fn save(page: *const @This()) Saved { ... } pub fn restore(page: *@This(), value: Saved) void { ... }",
+    },
+    .{
+        .case = "no_default",
+        .message = "error: Route `.note` (wrong_pages.no_default.Note): the field `top` has no first value. A new page starts from its defaults. Write: top: u32 = ...,",
+    },
+    .{
+        .case = "pointer_state",
+        .message = "error: Route `.note` (wrong_pages.pointer_state.Note): the field `title` is a pointer. The page must own its state. Use a typed id, route.Text(N), or a list with a `deinit`.",
+    },
+    .{
+        .case = "no_deinit",
+        .message = "error: Route `.note` (wrong_pages.no_deinit.Note): the field `rows` must be released. Write: pub fn deinit(page: *@This(), d: Cx.Deinit) void { page.rows.deinit(d.gpa); }",
+    },
+    .{
+        .case = "load_no_error",
+        .message = "error: Route `.note` (wrong_pages.load_no_error.Note): wrong `load`. Write: pub fn load(l: Cx.Load) route.LoadError!?Data { ... }",
+    },
+    .{
+        .case = "load_arguments",
+        .message = "error: Route `.note` (wrong_pages.load_arguments.Note): wrong `load`. Write: pub fn load(l: Cx.Load) route.LoadError!?Data { ... }",
+    },
+    .{
+        .case = "wrong_depends",
+        .message = "error: Route `.note` (wrong_pages.wrong_depends.Note): wrong `depends`. Write: pub fn depends(page: *const @This(), in: Cx.Inputs) Depends { ... }",
+    },
+    .{
+        .case = "wrong_receive",
+        .message = "error: Route `.note` (wrong_pages.wrong_receive.Note): wrong `receive`. Write: pub fn receive(page: *@This(), r: Cx.Receive) route.LoadError!void { ... }",
+    },
+    .{
+        .case = "slice_event",
+        .message = "error: Route `.note` (wrong_pages.slice_event.Note): Event can wait for the end of a load, so it must hold no pointer or slice. Use an id or route.Text(N), and read a large value from services in `receive`.",
+    },
+    .{
+        .case = "wrong_loading",
+        .message = "error: Route `.note` (wrong_pages.wrong_loading.Note): wrong `loading`. Write: pub fn loading(page: *@This(), cx: *Cx.Early) Cx.Error!void { ... }",
+    },
+    .{
+        .case = "wrong_failed",
+        .message = "error: Route `.note` (wrong_pages.wrong_failed.Note): wrong `failed`. Write: pub fn failed(page: *@This(), cx: *Cx.Early, failure: app.Failure) Cx.Error!void { ... }",
+    },
+    .{
+        .case = "wrong_pinned",
+        .message = "error: Route `.note` (wrong_pages.wrong_pinned.Note): wrong `pinned`. Write: pub fn pinned(page: *const @This()) bool { ... }",
+    },
+    .{
+        .case = "wrong_deinit",
+        .message = "error: Route `.note` (wrong_pages.wrong_deinit.Note): wrong `deinit`. Write: pub fn deinit(page: *@This(), d: Cx.Deinit) void { ... }",
+    },
+    .{
+        .case = "wrong_save",
+        .message = "error: Route `.note` (wrong_pages.wrong_save.Note): wrong `save`. Write: pub fn save(page: *const @This()) Saved { ... }",
+    },
+    .{
+        .case = "wrong_restore",
+        .message = "error: Route `.note` (wrong_pages.wrong_restore.Note): wrong `restore`. Write: pub fn restore(page: *@This(), value: Saved) void { ... }",
+    },
+    .{
+        .case = "save_no_restore",
+        .message = "error: Route `.note` (wrong_pages.save_no_restore.Note): `Saved`, `save` and `restore` go together. Write: pub const Saved = struct { ... }; pub fn save(page: *const @This()) Saved { ... } pub fn restore(page: *@This(), value: Saved) void { ... }",
+    },
+    .{
+        .case = "params_enum",
+        .message = "error: Params of wrong_pages.params_enum.Note is not a struct. Each parameter has a name. Write: pub const Params = struct { id: ... };",
+    },
+    .{
+        .case = "title_function",
+        .message = "error: Route `.note` (wrong_pages.title_function.Note): `pub title` is not a part of a page. If the name is a mistake, correct it. If other files use it, move it to a component; else remove `pub`. A page has: Params, Data, Depends, Event, Saved, needs, saved, saved_version, draw, load, depends, loading, failed, receive, pinned, deinit, save, restore.",
+    },
+    .{
+        .case = "needs_other_page",
+        .message = "error: Route `.note` (wrong_pages.needs_other_page.Note): `needs` names wrong_pages.Blank(wrong_pages.needs_other_page), which is not a layout above it. Remove it from `pub const needs`, or put shared data in a layout above both, or in services. The layouts above it are: wrong_pages.Frame(wrong_pages.needs_other_page)",
+    },
+    .{
+        .case = "needs_no_list",
+        .message = "error: Route `.note` (wrong_pages.needs_no_list.Note): `needs` is not a list of layouts. Write: pub const needs = .{Layout}; The layouts above it are: wrong_pages.Frame(wrong_pages.needs_no_list)",
+    },
+    .{
+        .case = "saved_wrong_name",
+        .message = "error: Route `.note` (wrong_pages.saved_wrong_name.Note): `saved` names `.dratf`, which is not a field of the page. Correct the name in `pub const saved`. The fields are: .draft",
+    },
+    .{
+        .case = "saved_no_list",
+        .message = "error: Route `.note` (wrong_pages.saved_no_list.Note): `saved` is not a list of fields. Write: pub const saved = .{ .name, ... }; The fields are: .top",
+    },
+    .{
+        .case = "hidden_slice",
+        .message = "error: Route `.note` (wrong_pages.hidden_slice.Note): the field `head.title` is a pointer. The page must own its state. Use a typed id, route.Text(N), or a list with a `deinit`.",
+    },
+    .{
+        .case = "hidden_pointer",
+        .message = "error: Route `.note` (wrong_pages.hidden_pointer.Note): the field `head.next` is a pointer. The page must own its state. Use a typed id, route.Text(N), or a list with a `deinit`.",
+    },
+    .{
+        .case = "optional_list",
+        .message = "error: Route `.note` (wrong_pages.optional_list.Note): the field `rows` must be released. Write: pub fn deinit(page: *@This(), d: Cx.Deinit) void { ... }",
+    },
+    .{
+        .case = "undeclared_need",
+        .message = "error: wrong_pages.undeclared_need.Note reads the data of wrong_pages.undeclared_need.Window and does not say so. Write in it: pub const needs = .{wrong_pages.undeclared_need.Window};",
+    },
+    .{
+        .case = "no_layout_data",
+        .message = "error: wrong_pages.no_layout_data.List has no Data. Write `pub const Data = struct { ... };` and `pub fn load` in it.",
+    },
+    .{
+        .case = "other_page",
+        .message = "error: wrong_pages.other_page.Note asks for wrong_pages.other_page.Other, which is not a layout above it. A page reads its layouts only. Put shared data in a layout above both, or in services.",
+    },
+    .{
+        .case = "page_outlet",
+        .message = "error: wrong_pages.page_outlet.Note is a page, so it has no outlet. Write it as .layout(...) in the route tree, with its pages in it.",
+    },
+    .{
+        .case = "missing_param",
+        .message = "error: missing struct field: id",
+    },
+    .{
+        .case = "wrong_param",
+        .message = "error: no field named 'idd' in struct 'wrong_pages.wrong_param.Note.Params'",
+    },
+    .{
+        .case = "wrong_route",
+        .message = "error: no field named 'nota' in union 'store.Store(wrong_pages.Services,.{ .name = .window, .kind = .layout, .File = wrong_pages.Frame(wrong_pages.With(wrong_pages.wrong_route.Note,.{ .contexts = 8, .loaded = 4, .saved = 64 })), .options = .{ ... }, .children = &.{ ... }[0..(...)] }).Choice(.page,null)'",
+    },
+}

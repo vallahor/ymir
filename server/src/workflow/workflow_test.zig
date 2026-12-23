@@ -10,6 +10,7 @@ const git_exec = @import("../subagent/git_exec.zig");
 const prep_module = @import("../subagent/prep.zig");
 const run_module = @import("../subagent/run.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
+const subagent_info = @import("../subagent/info.zig");
 const lifetime = @import("../subagent/lifetime.zig");
 const requests = @import("../subagent/requests.zig");
 const Coordinator = @import("../subagent/tools.zig");
@@ -5625,6 +5626,361 @@ test "workflow verbs: check and inspect_tree journal and replay deterministicall
     try testing.expectEqual(@as(u32, 1), counting.check_calls);
 }
 
+const REWORK_OWNER = "yw_00000000000020a1";
+const REWORK_FEEDBACK = "src/a.zig:1: error: expected ';'";
+
+/// A check hook that gives its results in order, for the lane tests below.
+const ScriptedCheck = struct {
+    results: []const Scheduler.CheckResult,
+    next: usize = 0,
+    /// Marks the worktree of the first child as deleted before the result goes back.
+    delete_child_of: ?*Scheduler = null,
+
+    fn hooks(self: *ScriptedCheck) Scheduler.WorkflowHooks {
+        return .{ .ctx = self, .run_check = on_check };
+    }
+
+    fn on_check(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: Scheduler.CheckTarget,
+    ) runtime.CallbackError!Scheduler.CheckResult {
+        const self: *ScriptedCheck = @ptrCast(@alignCast(raw));
+        if (self.next == self.results.len) return error.OutOfMemory;
+        if (self.delete_child_of) |s| {
+            for (s.actor.entries.items) |*entry| {
+                if (entry.run.kind == .code) entry.run.cleanup = .deleted;
+            }
+        }
+        defer self.next += 1;
+        return self.results[self.next];
+    }
+};
+
+fn start_lane(s: *Scheduler) !u32 {
+    const gpa = testing.allocator;
+    const source = for (bundled.ENTRIES) |entry| {
+        if (std.mem.eql(u8, entry.name, "lane")) break entry.source;
+    } else return error.TestUnexpectedResult;
+    var compiled = try zon_workflow.parse_and_compile(gpa, source, "lane");
+    defer compiled.deinit(gpa);
+    if (compiled != .ok) return error.TestUnexpectedResult;
+    var wf = try make_workflow(REWORK_OWNER, "sup:s1", "lane", compiled.ok);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"add the parser\"}");
+    try wf.set(gpa, "cwd", EXAMPLE_PROJECT);
+    return try s.start(wf);
+}
+
+fn end_child(s: *Scheduler, index: u32, text: []const u8) !void {
+    try testing.expectEqual(run_module.State.running, s.actor.get(index).state);
+    try s.send(.{ .report = .{ .run = index, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = text } } });
+}
+
+/// Ends the turn of a child in plain text, with no `done{}`.
+fn end_child_unreported(s: *Scheduler, index: u32, text: []const u8) !void {
+    try testing.expectEqual(run_module.State.running, s.actor.get(index).state);
+    try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = text } } });
+}
+
+/// The newest child of the lane, which must have `kind`.
+fn last_child(s: *Scheduler, kind: @FieldType(Run, "kind")) !u32 {
+    var found: ?u32 = null;
+    for (s.actor.entries.items, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry.run.parent, REWORK_OWNER)) found = @intCast(i);
+    }
+    const index = found orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(kind, s.actor.get(index).kind);
+    return index;
+}
+
+fn count_children(s: *Scheduler) u32 {
+    var count: u32 = 0;
+    for (s.actor.entries.items) |entry| {
+        if (std.mem.eql(u8, entry.run.parent, REWORK_OWNER)) count += 1;
+    }
+    return count;
+}
+
+fn expect_status_reason(s: *Scheduler, db: store.Db, index: u32, expected: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const run = s.actor.get(index);
+    const one = (try subagent_info.load_workflow_for_run(arena.allocator(), db, run)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(expected, one.reason);
+    const steps = try subagent_info.load_workflow_steps(arena.allocator(), db);
+    const batch = subagent_info.workflow_of(steps, run) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(expected, batch.reason);
+}
+
+fn expect_end_mail_has(db: store.Db, needle: []const u8) !void {
+    var stmt = try db.prepare(
+        "SELECT text FROM mail WHERE recipient = 'sup:s1' ORDER BY id DESC LIMIT 1",
+    );
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    const text = stmt.column_text(0);
+    errdefer std.debug.print("end mail: {s}\n", .{text});
+    try testing.expect(std.mem.find(u8, text, needle) != null);
+}
+
+test "workflow rework: a project without a check command goes on to review" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf_idx = try start_lane(&s);
+    const code_idx = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE);
+    try end_child(&s, code_idx, "parser added");
+
+    const note = "check step 3 skipped: no project check command configured";
+    const review_idx = try last_child(&s, .review);
+    try testing.expectEqual(2, count_children(&s));
+    try expect_status_reason(&s, rig.t.db, wf_idx, note);
+
+    if (s.actor.get(review_idx).worktree) {
+        _ = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE ++ "2");
+    }
+    try end_child(&s, review_idx, "{\"summary\":\"fine\",\"result\":{\"verdict\":\"approve\"}}");
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try expect_end_mail_has(rig.t.db, note);
+}
+
+test "workflow rework: a failed check and a review resume the same agent on its branch" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    var checks: ScriptedCheck = .{ .results = &.{
+        .{ .failed = .{ .exit_code = 1, .output = REWORK_FEEDBACK } },
+        .passed,
+        .passed,
+    } };
+    s.options.workflow_hooks = checks.hooks();
+
+    const wf_idx = try start_lane(&s);
+    const code_idx = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE);
+    const code_id = s.actor.get(code_idx).id;
+    try end_child(&s, code_idx, "parser added");
+
+    try testing.expectEqual(1, count_children(&s));
+    try testing.expectEqual(run_module.State.running, s.actor.get(code_idx).state);
+    try testing.expectEqualStrings("feat/example", s.actor.get(code_idx).wt_branch);
+    const resumed_with = s.actor.get(code_idx).resume_text;
+    try testing.expect(std.mem.find(u8, resumed_with, REWORK_FEEDBACK) != null);
+    const note = "check step 3 failed (exit 1): " ++ REWORK_FEEDBACK;
+    try expect_status_reason(&s, rig.t.db, wf_idx, note);
+
+    // The second check passes, and the review asks for changes.
+    try end_child(&s, code_idx, "parser corrected");
+    const review_idx = try last_child(&s, .review);
+    try testing.expectEqual(2, count_children(&s));
+    try expect_status_reason(&s, rig.t.db, wf_idx, "");
+    if (s.actor.get(review_idx).worktree) {
+        _ = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE ++ "2");
+    }
+    try branch_ledger.record_run_end(rig.t.db, code_id, "feat/example", "2222222222", 1, 10_100);
+    try testing.expect(try branch_ledger.set_verdict_at(
+        rig.t.db,
+        code_id,
+        .changes,
+        s.actor.get(review_idx).id,
+        "name the limit",
+        10_200,
+    ));
+    const changes = "{\"summary\":\"name the limit\",\"result\":{\"verdict\":\"changes\"}}";
+    try end_child(&s, review_idx, changes);
+    try testing.expectEqual(2, count_children(&s));
+    const reviewed_with = s.actor.get(code_idx).resume_text;
+    try testing.expect(std.mem.find(u8, reviewed_with, "name the limit") != null);
+
+    // The old verdict is about the old tip: it does not fail the corrected result.
+    try end_child(&s, code_idx, "limit named");
+    try testing.expectEqual(3, count_children(&s));
+    const second_review = try last_child(&s, .review);
+    if (s.actor.get(second_review).worktree) {
+        _ = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE ++ "3");
+    }
+    try end_child(&s, second_review, "{\"summary\":\"ok\",\"result\":{\"verdict\":\"approve\"}}");
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    const persisted = (try subagents_db.result_get(rig.t.db, gpa, wf)) orelse
+        return error.TestUnexpectedResult;
+    defer gpa.free(persisted);
+    try testing.expect(std.mem.find(u8, persisted, "\"ok\":true") != null);
+    try expect_end_mail_has(rig.t.db, note);
+}
+
+test "workflow rework: a resumed agent that does not report again does not pass" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    var checks: ScriptedCheck = .{ .results = &.{
+        .{ .failed = .{ .exit_code = 1, .output = REWORK_FEEDBACK } },
+        .passed,
+    } };
+    s.options.workflow_hooks = checks.hooks();
+
+    const wf_idx = try start_lane(&s);
+    const code_idx = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE);
+    try end_child(&s, code_idx, "parser added");
+
+    // The first plain end gives the request for done{}, the second one fails the run.
+    try end_child_unreported(&s, code_idx, "corrected");
+    try end_child_unreported(&s, code_idx, "corrected");
+    try testing.expectEqual(run_module.State.failed, s.actor.get(code_idx).state);
+    try testing.expectEqual(1, checks.next);
+    try testing.expectEqual(1, count_children(&s));
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    const persisted = (try subagents_db.result_get(rig.t.db, gpa, wf)) orelse
+        return error.TestUnexpectedResult;
+    defer gpa.free(persisted);
+    try testing.expect(std.mem.find(u8, persisted, "\"ok\":false") != null);
+}
+
+test "workflow rework: a stage that timed out resumes with the reason" {
+    const gpa = testing.allocator;
+    const source =
+        \\.{
+        \\  .name = "slow",
+        \\  .description = "A stage that goes back to itself",
+        \\  .when = "test",
+        \\  .stages = .{
+        \\    .{
+        \\      .id = "implement",
+        \\      .kind = .agent,
+        \\      .role = .code,
+        \\      .worktree = false,
+        \\      .task = "{task}",
+        \\      .timeout_ms = 500,
+        \\      .on_fail = "implement",
+        \\    },
+        \\  },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, source, "slow");
+    defer compiled.deinit(gpa);
+    if (compiled != .ok) return error.TestUnexpectedResult;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    var wf = try make_workflow(REWORK_OWNER, "sup:s1", "slow", compiled.ok);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"add the parser\"}");
+    const wf_idx = try s.start(wf);
+    const code_idx = try last_child(&s, .code);
+
+    rig.fake_clock.wall += 600;
+    try s.send(.tick);
+    try testing.expectEqual(1, count_children(&s));
+    try testing.expect(s.actor.get(code_idx).state.live());
+    const resumed_with = s.actor.get(code_idx).resume_text;
+    try testing.expect(std.mem.find(u8, resumed_with, "stage timed out") != null);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+}
+
+test "workflow rework: an agent that cannot resume gives its branch to a new one" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    var checks: ScriptedCheck = .{
+        .results = &.{.{ .failed = .{ .exit_code = 1, .output = REWORK_FEEDBACK } }},
+        .delete_child_of = &s,
+    };
+    s.options.workflow_hooks = checks.hooks();
+
+    _ = try start_lane(&s);
+    const code_idx = try prepare_child_at(&s, REWORK_OWNER, EXAMPLE_WORKTREE);
+    try end_child(&s, code_idx, "parser added");
+
+    try testing.expectEqual(2, count_children(&s));
+    try testing.expectEqual(run_module.State.done, s.actor.get(code_idx).state);
+    const next = s.actor.get(try last_child(&s, .code));
+    try testing.expectEqualStrings("feat/example", next.worktree_base);
+    try testing.expect(std.mem.find(u8, next.task, REWORK_FEEDBACK) != null);
+    const told = "The branch `feat/example` already holds the work of this task";
+    try testing.expect(std.mem.find(u8, next.task, told) != null);
+    try testing.expect(std.mem.find(u8, next.task, "Do not do the task again") != null);
+}
+
+test "workflow rework: a journal of an older server replays by its recorded check result" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    // The stage code of an older server: no `status`, and a rework is a new start.
+    const old_code =
+        \\local s = subagent.code{task = "first", worktree = false, query_skip = "test"}
+        \\wait{runs = {s.run}}
+        \\local c = check{run = s.run}
+        \\if c.ok ~= true then
+        \\  s = subagent.code{task = c.summary, worktree = false, query_skip = "test"}
+        \\end
+        \\wait{runs = {s.run}}
+        \\return c.summary .. ":" .. (c.status or "none")
+    ;
+    {
+        var s1 = rig.scheduler(4);
+        defer s1.deinit();
+        const wf_idx = try s1.start(try make_workflow(REWORK_OWNER, "sup:s1", "old", old_code));
+        try end_child(&s1, try last_child(&s1, .code), "first done");
+        try testing.expectEqual(2, count_children(&s1));
+        try testing.expectEqual(run_module.State.sleeping, s1.actor.get(wf_idx).state);
+    }
+    {
+        var stmt = try rig.t.db.prepare(
+            "UPDATE workflow_step SET result = " ++
+                "'{\"ok\":false,\"summary\":\"no project check command configured\"}' " ++
+                "WHERE run = ?1 AND verb = 'check'",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, REWORK_OWNER);
+        _ = try stmt.step();
+        try testing.expectEqual(1, rig.t.db.changes());
+    }
+    const children = try subagents_db.run_load_children(rig.t.db, gpa, REWORK_OWNER);
+    defer {
+        for (children) |*child| child.deinit(gpa);
+        gpa.free(children);
+    }
+    try testing.expectEqual(2, children.len);
+    for (children) |*child| {
+        if (child.state == .done) continue;
+        child.state = .done;
+        child.told = true;
+        try subagents_db.run_put(rig.t.db, gpa, child, "s1", "second done");
+    }
+
+    var s2 = rig.scheduler(4);
+    defer s2.deinit();
+    _ = try s2.recover();
+    const wf_idx = s2.actor.find(REWORK_OWNER) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(run_module.State.done, s2.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "no project check command configured:none",
+        s2.actor.get(wf_idx).result,
+    );
+    const after = try subagents_db.run_load_children(rig.t.db, gpa, REWORK_OWNER);
+    defer {
+        for (after) |*child| child.deinit(gpa);
+        gpa.free(after);
+    }
+    try testing.expectEqual(2, after.len);
+    // An old result has no `status`: `ok` decides, so it stays a failure.
+    try expect_status_reason(
+        &s2,
+        rig.t.db,
+        wf_idx,
+        "check step 3 failed: no project check command configured",
+    );
+}
+
 test "workflow patch: replaces trailing failed step with zero side effects without divergence" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -5755,7 +6111,7 @@ test "workflow zon: executes draft -> review -> rework -> approve loop through d
     try s.send(.{ .turn_ended = .{ .run = draft1_idx, .end = .{ .done = "draft v1" } } });
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
 
-    // 2. Review round 1 requests changes -> loops back to draft with feedback injected.
+    // 2. Review round 1 requests changes -> the same draft run resumes with the feedback.
     const rev1_id = rig.runners.spawned.items[1];
     const rev1_idx = s.actor.find(rev1_id).?;
     try testing.expectEqualStrings(draft1_id, s.actor.get(rev1_idx).of);
@@ -5770,13 +6126,14 @@ test "workflow zon: executes draft -> review -> rework -> approve loop through d
     );
     try s.send(.{ .report = .{ .run = rev1_idx, .status = .issues } });
     try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "handle empty stages" } } });
-    _ = try prepare_child_at(&s, "yw_00000000000009f4", EXAMPLE_WORKTREE);
     try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
 
     // 3. Rework draft round 2 receives feedback -> completes -> spawns review round 2.
     const draft2_id = rig.runners.spawned.items[2];
     const draft2_idx = s.actor.find(draft2_id).?;
-    try testing.expect(std.mem.find(u8, s.actor.get(draft2_idx).task, "handle empty stages") != null);
+    try testing.expectEqualStrings(draft1_id, draft2_id);
+    const resumed_with = s.actor.get(draft2_idx).resume_text;
+    try testing.expect(std.mem.find(u8, resumed_with, "handle empty stages") != null);
     try s.send(.{ .report = .{ .run = draft2_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = draft2_idx, .end = .{ .done = "draft v2" } } });
     try testing.expectEqual(@as(usize, 4), rig.runners.spawned.items.len);

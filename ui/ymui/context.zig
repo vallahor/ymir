@@ -59,6 +59,13 @@ pub const LAYOUT_ELEMENTS_MAX: u32 = 65536;
 pub const WINDOW_ELEMENTS_MAX: u32 = 16384;
 /// Longest layout error text kept for layout error reporting.
 pub const LAYOUT_ERROR_TEXT_MAX: usize = 512;
+/// The id scopes open at one time (`Context.open_scope`).
+pub const ID_SCOPES_MAX: u32 = 32;
+
+/// What `open_scope` gives to `close_scope`.
+pub const ScopeMark = enum(u32) { _ };
+
+const IdScope = struct { depth: u32, seed: Id };
 
 pub const Options = struct {
     /// Elements and texts of one frame (bounded by `layout_elements_max`).
@@ -488,6 +495,9 @@ pub const Context = struct {
     overflow_logged: bool = false,
     build_zones: zones_file.Table = .{},
     scope: std.ArrayList(Id),
+    /// The open id scopes (`open_scope`), from the outside in. They are not elements.
+    id_scopes: [ID_SCOPES_MAX]IdScope = undefined,
+    id_scope_count: u32 = 0,
 
     focus: Id = .none,
     capture: Id = .none,
@@ -732,18 +742,49 @@ pub const Context = struct {
     /// counted and logged, and gets a new id, so the layout sees no duplicate.
     pub fn make_id(ctx: *Context, src: SourceLocation, key: Key) Error!Id {
         assert(ctx.in_frame);
-        const parent: Id = if (ctx.scope.items.len > 0) ctx.scope.items[ctx.scope.items.len - 1] else .none;
-        return ctx.add_id(parent, src, id_file.make(parent, src, key));
+        const id = id_file.make(ctx.id_seed(), src, key);
+        return ctx.add_id(ctx.scope.getLastOrNull() orelse .none, src, id);
     }
 
     /// The id of an element from a 64-bit name in the current scope: one hash of 8 bytes, not
     /// of the source location. The element API names its elements so; `src` goes in the logs.
     pub fn make_id_of(ctx: *Context, src: SourceLocation, name: u64) Error!Id {
         assert(ctx.in_frame);
-        const depth = ctx.scope.items.len;
-        const parent: Id = if (depth > 0) ctx.scope.items[depth - 1] else .none;
-        const value = std.hash.Wyhash.hash(@backingInt(parent), std.mem.asBytes(&name));
-        return ctx.add_id(parent, src, @fromBackingInt(if (value == 0) 1 else value));
+        const value = std.hash.Wyhash.hash(@backingInt(ctx.id_seed()), std.mem.asBytes(&name));
+        const id: Id = @fromBackingInt(if (value == 0) 1 else value);
+        return ctx.add_id(ctx.scope.getLastOrNull() orelse .none, src, id);
+    }
+
+    /// What a new id starts from: the open element, and the id scopes that are open in it.
+    pub fn id_seed(ctx: *const Context) Id {
+        if (ctx.id_scope_count > 0) {
+            const inner = ctx.id_scopes[ctx.id_scope_count - 1];
+            if (inner.depth == ctx.scope.items.len) return inner.seed;
+        }
+        return ctx.scope.getLastOrNull() orelse .none;
+    }
+
+    /// Gives the ids of the next elements their own scope and draws nothing: one instance of a
+    /// page has the same ids each frame, and another instance on the same lines has others.
+    pub fn open_scope(ctx: *Context, node: u16, slot: u16, generation: u32) Error!ScopeMark {
+        assert(ctx.in_frame);
+        if (ctx.id_scope_count == ID_SCOPES_MAX) return error.TooDeep;
+        const mark: ScopeMark = @fromBackingInt(ctx.id_scope_count);
+        var hasher: std.hash.Wyhash = .init(@backingInt(ctx.id_seed()));
+        hasher.update(std.mem.asBytes(&[_]u32{ node, slot, generation }));
+        const seed: Id = @fromBackingInt(hasher.final());
+        ctx.id_scopes[ctx.id_scope_count] = .{
+            .depth = @intCast(ctx.scope.items.len),
+            .seed = seed,
+        };
+        ctx.id_scope_count += 1;
+        return mark;
+    }
+
+    /// Ends the scope of `mark`, also after an error that left elements or scopes open in it.
+    pub fn close_scope(ctx: *Context, mark: ScopeMark) void {
+        assert(@backingInt(mark) < ctx.id_scope_count);
+        ctx.id_scope_count = @backingInt(mark);
     }
 
     fn note_duplicate(ctx: *Context, src: SourceLocation) void {
@@ -1820,6 +1861,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.commands.clearRetainingCapacity();
     ctx.canvas.reset();
     ctx.scope.clearRetainingCapacity();
+    ctx.id_scope_count = 0;
     ctx.duplicate_ids = 0;
     ctx.duplicate_source = null;
     ctx.nested_settings_row_source = null;
@@ -2050,6 +2092,7 @@ pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
 pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFailed})!Frame {
     assert(ctx.in_frame);
     assert(ctx.scope.items.len == 0);
+    assert(ctx.id_scope_count == 0);
     assert(ctx.layer_stack.items.len == 0);
     tips.finish(ctx) catch |err| {
         cancel(ctx);

@@ -51,6 +51,7 @@ const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../subagent/housekeeping.zig");
 const Guide = @import("../agent/guide.zig");
 const lane_report_module = @import("../subagent/lane_report.zig");
+const subagent_info = @import("../subagent/info.zig");
 const subagent_query = @import("../subagent/query.zig");
 const query_session = @import("query_session.zig");
 const query_sql = @import("query_sql.zig");
@@ -13233,6 +13234,22 @@ fn status_lines_write(
         error.WriteFailed => return error.OutOfMemory,
         else => |other| return other,
     };
+    const workflow = subagent_info.load_workflow_for_run(arena, coordination.db, run) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    if (workflow) |one| {
+        if (one.step > 0) {
+            w.print("\nworkflow {s}: step {d} {s} {s}", .{
+                one.name, one.step, one.verb, one.state,
+            }) catch return error.OutOfMemory;
+            if (one.reason.len > 0) {
+                w.writeAll(" · ") catch return error.OutOfMemory;
+                write_status_line(w, one.reason) catch return error.OutOfMemory;
+            }
+        }
+    }
     // The most recent events, displayed in the order they occurred.
     var events = try coordination.db.prepare("SELECT kind, text FROM (SELECT seq, kind, text " ++
         "FROM event WHERE run=?1 ORDER BY seq DESC LIMIT ?2) ORDER BY seq");
