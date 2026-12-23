@@ -1711,11 +1711,19 @@ fn mail_watch_inner(runner: *Runner, force: bool) !void {
 }
 
 /// The user acts (a prompt, Continue, a continuation's grant): held mail goes with it, and
-/// later mail starts turns again. The next watch runs at once.
+/// later mail starts turns again. The next watch runs at once. A client can have the count of this
+/// mail from `project/sessions`, before this runner told one: then the next watch tells zero.
 fn mail_release(runner: *Runner) void {
     if (!runner.mail_hold) return;
     runner.mail_hold = false;
     runner.mail_checked_ms = 0;
+    if (runner.mail_held > 0) return;
+    var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    const recipient = recipient_of(&recipient_buffer, runner.session_id);
+    runner.mail_held = subagent_db.mail_unread(runner.project_db, recipient) catch |err| {
+        std.log.warn("runner: the held mail was not counted: {t}", .{err});
+        return;
+    };
 }
 
 /// Main's held mail as the app's inbox: the unread count, and one entry per line of
