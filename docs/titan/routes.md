@@ -66,6 +66,11 @@ A node with `needs` waits until each layout in it has data, also when the node h
   service must read its present state when a load begins.
 - With more than `EVENTS_KEPT_MAX` events, or if `receive` gives an error, the load runs again.
 - With no data and no load, `deliver` returns false. The next load reads the present state.
+- `receive` changes `r.data` only, not a field of the page and not a service. An event that waits is
+  dropped when its page goes away or when there is no data for it; the next load has its effect in
+  `Data`, and nowhere else.
+- The memory of `r.arena` lives until a later load answers. It grows with each event that allocates.
+  Do not use it for a long stream.
 
 ## Who owns what
 
@@ -85,7 +90,11 @@ try router.draw(ctx);
 ```
 
 - `step` takes the requests of `cx.nav` and moves the loads. A page never changes the route while it
-  is drawn. `pending` says that one more frame is needed.
+  is drawn.
+- `pending` says that the app must draw one more frame: a request waits, the screen is older than
+  its data, a page on screen must load again, or a panel gets its place in the next frame. A page
+  off screen does not count. For the answer of a load, the service wakes the app.
+- The services must live longer than the router: it calls them for the last time in `deinit`.
 - `write_state` gives the route and the saved values as text. `read_state` takes them before the
   first `step`; it drops a record that it does not know and refuses text that it cannot read.
 - Over `STATE_BYTES_MAX`, `write_state` writes nothing and gives `error.StateTooLarge`: keep the
