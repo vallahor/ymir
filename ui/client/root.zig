@@ -21,6 +21,7 @@ pub const Link = @import("Link.zig");
 pub const Wake = @import("Wake.zig");
 pub const timeline = @import("timeline.zig");
 pub const lua_display = @import("lua_display.zig");
+pub const lua_format = @import("lua_format.zig");
 pub const fixture = @import("fixture.zig");
 pub const local_store = @import("local_store.zig");
 pub const ephemeral = @import("ephemeral.zig");
@@ -31,6 +32,7 @@ pub const Message = client.Message;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("client_test.zig");
+    _ = @import("lua_format_test.zig");
     _ = @import("client_link_test.zig");
     _ = @import("usage_wire_test.zig");
     _ = @import("local_store_test.zig");

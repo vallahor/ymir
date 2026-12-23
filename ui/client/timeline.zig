@@ -170,6 +170,10 @@ pub const Tool = struct {
     status_text: Span = .{},
     /// Whether this tool call carries a message row (`x-ymir/message`).
     is_message: bool = false,
+    /// The line (from 1) of a script's source that its error names; 0: none is known.
+    error_line: u32 = 0,
+    /// The call failed because it was stopped, not from an error of its own.
+    stopped: bool = false,
 };
 
 pub const Compaction = struct {
@@ -906,6 +910,9 @@ pub const Timeline = struct {
                 }
                 if (data.state != .running) try timeline.set(&tool.status_text, "");
                 tool.is_message = fields.@"x-ymir/message";
+                const failed = data.state == .failed;
+                tool.error_line = if (failed) error_line_of(fields.result) else 0;
+                tool.stopped = failed and stopped_of(fields);
                 const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
                         string_field(fields.args.object, "to") orelse
@@ -1352,6 +1359,23 @@ fn move(old: []const u8, fresh: *std.ArrayList(u8), span: *Span) void {
     const start: u32 = @intCast(fresh.items.len);
     fresh.appendSliceAssumeCapacity(old[span.start..][0..span.len]);
     span.start = start;
+}
+
+/// The line that a script's details name; 0: none.
+fn error_line_of(result: wire.Value) u32 {
+    if (result != .object) return 0;
+    const line = result.object.get("error_line") orelse return 0;
+    return if (line == .integer) std.math.cast(u32, line.integer) orelse 0 else 0;
+}
+
+/// Whether a failed call was stopped: its details say so, or the server closed it with no result
+/// of its own (`TOOL_INTERRUPTED` of the server's runner).
+fn stopped_of(fields: wire.ToolCallData) bool {
+    if (fields.result == .object) {
+        const stopped = fields.result.object.get("stopped") orelse wire.Value.null;
+        if (stopped == .bool and stopped.bool) return true;
+    }
+    return std.mem.eql(u8, fields.@"error" orelse "", "interrupted");
 }
 
 fn state_of(status: wire.ItemStatus) State {
@@ -2408,6 +2432,56 @@ test "timeline: stores request timeout, user mention bytes, image count and lua_
         \\"x-ymir/lua_display":{"lines":["done"]}}}}
     );
     try testing.expectEqualStrings("{\"lines\":[\"done\"]}", timeline.row(2).lua_display);
+}
+
+test "timeline: a failed script keeps the line of its error and whether it was stopped" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { status: []const u8, fields: []const u8, line: u32, stopped: bool };
+    const cases = [_]Case{
+        .{
+            .status = "failed",
+            .fields = "\"result\":{\"error_line\":7,\"stopped\":false},\"error\":\"boom\"",
+            .line = 7,
+            .stopped = false,
+        },
+        .{
+            .status = "failed",
+            .fields = "\"result\":{\"error_line\":0,\"stopped\":true},\"error\":\"[stopped]\"",
+            .line = 0,
+            .stopped = true,
+        },
+        .{ .status = "failed", .fields = "\"error\":\"interrupted\"", .line = 0, .stopped = true },
+        .{
+            .status = "failed",
+            .fields = "\"result\":{\"error_line\":-1,\"stopped\":1},\"error\":\"boom\"",
+            .line = 0,
+            .stopped = false,
+        },
+        .{
+            .status = "completed",
+            .fields = "\"result\":{\"error_line\":7,\"stopped\":true}",
+            .line = 0,
+            .stopped = false,
+        },
+    };
+    for (cases) |case| {
+        var timeline: Timeline = .init(testing.allocator);
+        defer timeline.deinit();
+        const event = try std.mem.concat(arena, u8, &.{
+            "{\"session\":\"s\",\"seq\":1,\"type\":\"item.completed\",\"data\":{\"id\":\"t_1\",",
+            "\"kind\":\"tool_call\",\"status\":\"",
+            case.status,
+            "\",\"data\":{\"tool\":\"codemode\",",
+            case.fields,
+            "}}}",
+        });
+        _ = try apply_text(&timeline, arena, event);
+        const tool = timeline.row(0).detail.tool;
+        try testing.expectEqual(case.line, tool.error_line);
+        try testing.expectEqual(case.stopped, tool.stopped);
+    }
 }
 
 // no reference test: git grep -n 'session_status' a0301b53d -- 'src/*_test.odin' finds none.
