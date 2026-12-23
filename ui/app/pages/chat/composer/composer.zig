@@ -33,7 +33,7 @@ pub const HISTORY_BYTES_MAX: u32 = 256 * 1024;
 pub const LINES_MAX: u16 = 8;
 pub const NOTICE_BYTES_MAX: u32 = 256;
 const REVIEW_DRAFTS = "Review drafts";
-const TEXT_CUT = std.fmt.comptimePrint("This draft is at its limit of {d} KiB: " ++
+pub const TEXT_CUT = std.fmt.comptimePrint("This draft is at its limit of {d} KiB: " ++
     "text past the limit is cut.", .{TEXT_BYTES_MAX / 1024});
 pub const SUGGESTION_BYTES_MAX: usize = 512;
 /// The drafts of the sessions the box left, and their size in state.json. A draft over a limit

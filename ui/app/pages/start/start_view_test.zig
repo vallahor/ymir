@@ -815,3 +815,37 @@ test "home hub: worktree list load state does not re-request across redraws whil
     try testing.expectEqual(start_view.LoadState.loaded, app.start_worktree.list_state);
     try testing.expect(!app.start_worktree.wants_list_refresh());
 }
+
+test "home hub: a long prompt is kept, and a cut at the limit is told" {
+    const limit = @import("start_view.zig").DRAFT_BYTES_MAX;
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+    app.set_project_root("/repo/main-proj");
+    app.set_project("main-proj");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "home_draft_composer");
+
+    const long = try gpa.alloc(u8, 64 * 1024 + 1);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    try screen.t.paste(long[0 .. long.len - 1]);
+    try screen.settle();
+    try testing.expectEqual(long.len - 1, app.start_worktree.draft().len);
+    try testing.expectEqual(long.len - 1, limit);
+    try testing.expectEqual(0, app.toasts.count);
+
+    try screen.t.write_text("y");
+    try screen.settle();
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expect(std.mem.find(u8, app.toasts.items()[0].text(), "64 KiB") != null);
+
+    app.start_worktree.clear_draft();
+    app.toasts.remove(0);
+    try screen.settle();
+    try screen.t.paste(long);
+    try screen.settle();
+    try testing.expectEqual(limit, app.start_worktree.draft().len);
+    try testing.expectEqual(1, app.toasts.count);
+}
