@@ -16,6 +16,7 @@ const store = @import("../store/store.zig");
 const db_module = @import("../subagent/db.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 const git_exec = @import("../subagent/git_exec.zig");
+const inbox = @import("inbox.zig");
 const requests = @import("../subagent/requests.zig");
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const Prep = @import("../subagent/prep.zig");
@@ -138,6 +139,8 @@ pub const Project = struct {
     /// Global ymir.db opened read-only for `db_pricer`; null when absent.
     ymir_db: ?db_module.Db = null,
     db_pricer: prices.DbPricer = undefined,
+    /// The held mail of its sessions, as the clients that listed them know it.
+    held: inbox.Counts = .empty,
 
     /// The binary a subagent runner of this project starts from.
     fn runner_exe(project: *const Project) []const u8 {
@@ -484,6 +487,7 @@ fn close(h: *Host, project: *Project) void {
     if (project.plugins_open) project.plugins.deinit();
     project.prep.deinit();
     project.cleaner.deinit();
+    inbox.clear(h.gpa, &project.held);
     project.db.close();
     project.* = .{};
 }
@@ -636,7 +640,9 @@ pub fn on_bell(h: *Host) void {
     const bell = if (h.bell) |*b| b else return;
     h.bell_watch.drain(bell);
     for (h.subagents) |*project| {
-        if (project.open) serve(project);
+        if (!project.open) continue;
+        serve(project);
+        inbox.watch(h, project.index);
     }
     start_pending(h);
 }
@@ -654,6 +660,7 @@ pub fn on_slice(h: *Host) void {
         );
         project.prep.retry(&project.scheduler);
         serve(project);
+        inbox.watch(h, project.index);
         purge_ended(project);
     }
     start_pending(h);

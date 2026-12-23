@@ -6957,6 +6957,36 @@ test "runner mail: a user prompt ends the hold" {
     try run_turn(&main);
 }
 
+// no reference test: the held count that `project/sessions` gives is ymir's own (backlog 2657).
+test "runner mail: a prompt or Continue before the first watch still tells that nothing waits" {
+    const subagent_db = @import("../subagent/db.zig");
+    for ([_]bool{ true, false }) |by_prompt| {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        var main = try fixture.open();
+        defer main.close();
+        _ = try subagent_db.mail_send(main.project_db, .{
+            .event_kind = .notice,
+            .sender = "subagent",
+            .recipient = "sup:s_1",
+            .text = "BEFORE_RESTART",
+        }, T0);
+        // The app has the count from the list; the request that starts the runner comes first.
+        if (by_prompt) try start_turn(&main, 1) else try main.handle_line(CONTINUE_LINE);
+        try main.mail_watch();
+        try testing.expect(main.busy());
+        try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
+        try testing.expectEqual(1, count(fixture.out.written(), "\"data\":{\"count\":0}}"));
+        try run_turn(&main);
+        fixture.clock.advance_ns(std.time.ns_per_s);
+        try main.mail_watch();
+        if (main.busy()) try run_turn(&main);
+        try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
+        try testing.expectEqual(0, try subagent_db.mail_unread(main.project_db, "sup:s_1"));
+        try testing.expect(count(fixture.out.written(), "BEFORE_RESTART") > 0);
+    }
+}
+
 // reference: src/agent_core/oracle_test.odin:21
 test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; main ends the cycle" {
     const gpa = testing.allocator;

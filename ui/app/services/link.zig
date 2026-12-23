@@ -709,6 +709,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .compact,
         .compress,
         .held_continue,
+        .held_open,
         .continue_command,
         .retry_turn,
         .queue_action,
@@ -772,6 +773,7 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .submit, .send_prompt => "Send message",
         .compact, .compress => "Compact context",
         .held_continue, .continue_command => "Continue session",
+        .held_open => "Open held mail",
         .retry_turn => "Retry message",
         .queue_action => "Update queue",
         .leave_late_prompt => "Stop the wait",
@@ -869,6 +871,7 @@ fn method_label(method: wire.Method) []const u8 {
         .@"subagents/discard" => "Discard subagent",
         .@"subagents/set_model" => "Update subagent model",
         .@"plan/read" => "Read plan",
+        .@"inbox/list" => "Open held mail",
         .@"x-ymir/continuation" => "Load continuation",
         .@"x-ymir/payload" => "Load payload",
         .@"x-ymir/session/trash" => "Trash session",
@@ -2123,8 +2126,15 @@ fn perform_intent(
         .btw_leave => try btw_leave(app, client, arena),
         .btw_close => try btw_close(app, client, arena, project),
         .compress => if (app.current()) |id| try silent_command(client, arena, id, "/compact"),
-        .held_continue => if (app.current()) |id|
-            try silent_command(client, arena, id, "/ymir-continue"),
+        .held_continue => if (app.current()) |id| {
+            silent_command(client, arena, id, "/ymir-continue") catch |err| {
+                // The mail still waits: its notice comes back.
+                app.status.held_count = @intCast(app.held_mail.sent);
+                _ = app.set_held_mail(id, app.held_mail.sent);
+                return err;
+            };
+        },
+        .held_open => if (app.held_mail.open) try begin_inbox_list(app, client),
         .continue_command => |op| if (app.current()) |id| {
             if (app.continuation.ready(app.agent_exited, app.switching)) {
                 try silent_command(client, arena, id, op.command_text());
@@ -5693,6 +5703,15 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         .request, .unknown => return .ignored,
     };
     if (event.type == .@"turn.started") app.btw.mark_used(event.session);
+    if (event.type == .@"inbox.updated") {
+        const data = decode(wire.InboxUpdatedData, scratch, event.data) orelse return .ignored;
+        const listed = app.set_held_mail(event.session, data.count);
+        const is_open = if (app.current()) |id| std.mem.eql(u8, event.session, id) else false;
+        if (listed and !is_open) {
+            _ = try apply_parked(app, scratch, event);
+            return .applied;
+        }
+    }
     const id = app.current() orelse return apply_parked(app, scratch, event);
     if (!std.mem.eql(u8, event.session, id)) {
         if (event.type == .@"subagent.updated") {
@@ -6310,6 +6329,21 @@ fn begin_read_plan_async(app: *App, client: *Client, project: Project) Error!voi
     };
     _ = client.begin_async(.plan_read, .@"plan/read", params, .{}) catch |err| switch (err) {
         error.Remote, error.Backlog => {},
+        else => return err,
+    };
+}
+
+fn begin_inbox_list(app: *App, client: *Client) Error!void {
+    const session = app.held_mail.session();
+    if (!client.serves(.@"inbox/list")) return app.held_mail.fail(session);
+    if (client.has_async_tag(.inbox_list, session)) return;
+    _ = client.begin_async(
+        .inbox_list,
+        .@"inbox/list",
+        .{ .session = session },
+        .{ .tag = session },
+    ) catch |err| switch (err) {
+        error.Remote, error.Backlog => app.held_mail.fail(session),
         else => return err,
     };
 }
@@ -7139,6 +7173,23 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                 };
                 try begin_backlog_list_async(app, client);
                 changed = true;
+            },
+            .inbox_list => {
+                changed = true;
+                var next: std.heap.ArenaAllocator = .init(app.gpa);
+                const result = client.take_async(
+                    next.allocator(),
+                    view.id,
+                    .@"inbox/list",
+                ) catch |err| {
+                    next.deinit();
+                    app.held_mail.fail(tag);
+                    switch (err) {
+                        error.Remote, error.Timeout => continue,
+                        else => return err,
+                    }
+                };
+                app.held_mail.show(tag, next, result);
             },
             .backlog_list => {
                 const result = client.take_async(

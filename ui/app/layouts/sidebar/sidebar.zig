@@ -2654,8 +2654,8 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     try draw_target_menu(app, ctx);
     try draw_ctx_menu(app, ctx);
     if (app.side.ctx_menu.open or app.cleanup.open or app.quit_dialog.open or
-        app.end_session.open or app.drafts_dialog.open or app.layout_dialog.open or
-        app.side.drag.dragging)
+        app.end_session.open or app.held_mail.open or app.drafts_dialog.open or
+        app.layout_dialog.open or app.side.drag.dragging)
     {
         app.side.assoc_popover.close();
         return;
@@ -3939,6 +3939,7 @@ fn draw_session(
         hasher.update(std.mem.asBytes(&pinned));
         hasher.update(std.mem.asBytes(&collapsed));
         hasher.update(std.mem.asBytes(&count));
+        hasher.update(std.mem.asBytes(&app.sessions.items[index].held_mail));
         hasher.update(std.mem.asBytes(&session.jump_n));
         hasher.update(std.mem.asBytes(&session.show_project));
         hasher.update(std.mem.asBytes(&session.tree_children));
@@ -4151,6 +4152,15 @@ fn draw_session_body(
     else
         "";
     if (count > 0) room -= ctx.text_size(.small, fold_text).width + gap;
+    const held_mail = app.sessions.items[index].held_mail;
+    var held_buf: [TAG_BYTES_MAX]u8 = undefined;
+    const held_text = if (held_mail == 1)
+        "1 message waits"
+    else if (held_mail > 1)
+        std.mem.print(&held_buf, "{d} messages wait", .{held_mail}) catch unreachable
+    else
+        "";
+    if (held_mail > 0) room -= sizes.icon_tile + gap;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
     if (session.show_project) {
@@ -4232,6 +4242,15 @@ fn draw_session_body(
             "session_assoc";
         try inner.lower(ctx, assoc_chip_box(ctx, assoc_chip_hit, assoc_tag, assoc_chip));
     }
+    if (held_mail > 0) {
+        var held_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const held_tag = std.mem.print(&held_tag_buf, "session_mail_{d}", .{index}) catch
+            unreachable;
+        const tile: titan.element.Sizing = .{ .fixed = sizes.icon_tile };
+        try inner.lower(ctx, div().at(@src()).tag(held_tag).semantic(.status)
+            .accessible_label(held_text).w(tile).justify_center().items_center()
+            .child(kit.Icon.new(.message_square).text_color(.focus)));
+    }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
         const fold_name = std.mem.print(&fold_tag, "subagent_fold_{d}", .{index}) catch unreachable;
@@ -4285,7 +4304,7 @@ fn draw_session_body(
     try row.lower(ctx, kit.Gap.w(sizes.row_right - pin_overhang));
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
-        const why = if (status == .idle)
+        const state = if (status == .idle)
             ""
         else if (reason.len > 0)
             reason
@@ -4293,7 +4312,14 @@ fn draw_session_body(
             "Done"
         else
             status_label(status);
-        var tip_buf: [2 * TEXT_BYTES_MAX + 2]u8 = undefined;
+        var why_buf: [TEXT_BYTES_MAX + TAG_BYTES_MAX + 1]u8 = undefined;
+        const why = if (state.len == 0)
+            held_text
+        else if (held_text.len == 0)
+            state
+        else
+            std.mem.print(&why_buf, "{s}\n{s}", .{ state, held_text }) catch held_text;
+        var tip_buf: [2 * TEXT_BYTES_MAX + TAG_BYTES_MAX + 2]u8 = undefined;
         const tip = if (cut and why.len > 0)
             std.mem.print(&tip_buf, "{s}\n{s}", .{ title_or_id, why }) catch title_or_id
         else if (cut)

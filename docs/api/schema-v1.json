@@ -879,6 +879,9 @@
     },
     "Inbox_Result": {
       "properties": {
+        "count": {
+          "type": "integer"
+        },
         "items": {
           "items": {
             "$ref": "#/$defs/Mail_Entry"
@@ -2410,6 +2413,9 @@
     },
     "Session_Summary": {
       "properties": {
+        "held_mail": {
+          "type": "integer"
+        },
         "id": {
           "type": "string"
         },

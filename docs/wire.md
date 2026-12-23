@@ -174,7 +174,7 @@ later `initialize` replies.
 | `subagents/discard` | admin | host | `session` | `{}` |
 | `subagents/set_model` | admin | host | `session`, `model`, `thinking` | `{}` |
 | `plan/read` | view | host | `project`, `plan` | `{plans}` |
-| `inbox/list` | view | unsupported | `session` | `{items}` |
+| `inbox/list` | view | host | `session` | `{count, items}`: the mail that waits for the user, oldest first (at most 50 messages, 512 KiB of text); nothing is marked read |
 | `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
 | `mail/send` | mail | unsupported | `session`, `to`, `text`, `refs` | `{id}` |
 | `mail/call` | mail | unsupported | `session`, `to`, `text`, `timeout_ms` | `{reply, timeout}` |
@@ -490,7 +490,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `request.opened` | yes | Request |
 | `request.resolved` | yes | `request`, `decision` |
 | `settings.updated` | yes | SettingsUpdatedData |
-| `inbox.updated` | yes | InboxUpdatedData |
+| `inbox.updated` | yes | InboxUpdatedData. The session's runner stores it. The host also sends the count live, with no `seq` and no `items`, for each session of a project whose sessions the client listed (`project/sessions`), subscribed or not: mail came for a session with no runner, or another client's turn took it. `held_mail` of the next list holds the same count |
 | `subagent.updated` | yes | WorkerUpdatedData. The root session's runner stores it. With no ready runner it goes out live with no `seq`; the snapshot's `workers` holds the change |
 | `item.delta` | no | `item`, `field`, `offset`, `text`: append `text` at byte `offset` of the field |
 | `item.updated` | no | ItemUpdatedData; with `x-ymir/highlight` it carries new code spans of the item (see "Code spans") |

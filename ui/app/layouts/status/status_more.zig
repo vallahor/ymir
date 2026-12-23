@@ -125,6 +125,7 @@ pub const Action = enum {
     compact,
     compress,
     held_continue,
+    held_open,
     profiler,
 };
 pub const Choice = union(enum) { skill: skills_menu.Choice, subscription, profiler };
@@ -421,9 +422,9 @@ pub fn draw_at(
     const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .w(.{ .fixed = free + slot }).h(.{ .fixed = ctx.metrics.line }).justify_end());
     defer bar.end(ctx);
-    var held_fired = false;
+    var held_action: Action = .none;
     if (placement.held) |held| {
-        held_fired = try draw_held(ctx, held, free, scale);
+        held_action = try draw_held(ctx, held, free, scale);
     }
     const more_slot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .tag("more_slot").w(.{ .fixed = slot }).h(.{ .fixed = ctx.metrics.line })
@@ -472,7 +473,7 @@ pub fn draw_at(
             .whitespace_nowrap()));
     }
     titan.box_end(ctx);
-    if (held_fired) return .held_continue;
+    if (held_action != .none) return held_action;
     if (!open) {
         if (hit.hovered) try titan.Tooltip.new(id).text("Skills, plugins").side(.above).show(ctx);
         return if (hit.fired()) .closed else .none;
@@ -482,44 +483,64 @@ pub fn draw_at(
 
 const HELD_LABEL_BYTES_MAX = 64;
 const HELD_TIP_BYTES_MAX = 2048;
-const HELD_TIP = "Mail that arrived while this session was closed:\n{s}\n" ++
-    "Continue starts a turn with it; a prompt takes it too";
+const HELD_WHAT = "Mail that arrived while this session was closed";
+const HELD_NEXT = "Continue starts a turn with it; a prompt takes it too";
 
-/// The Continue button for held mail: sits in the gap before the handle when it fits.
-fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!bool {
-    if (held.count == 0) return false;
+/// The buttons for held mail, in the gap before the handle: Open mail shows the messages and
+/// Continue gives them to the session. A narrow gap keeps Open mail, whose dialog has Continue.
+fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!Action {
+    if (held.count == 0) return .none;
     const gap = 8 * scale;
+    const pad = 12 * scale;
     const room = free - 2 * gap;
+    var open_buf: [HELD_LABEL_BYTES_MAX]u8 = undefined;
+    var open_label: []const u8 = "Open mail";
+    const open_width = ctx.text_size(.small, open_label).width + pad + gap;
     var label_buf: [HELD_LABEL_BYTES_MAX]u8 = undefined;
     var label = std.mem.print(&label_buf, "Continue · {d} waiting", .{held.count}) catch
-        return false;
-    var width = ctx.text_size(.small, label).width + 12 * scale;
-    if (width > room) {
-        label = std.mem.print(&label_buf, "Continue · {d}", .{held.count}) catch return false;
-        width = ctx.text_size(.small, label).width + 12 * scale;
+        return .none;
+    if (open_width + ctx.text_size(.small, label).width + pad > room) {
+        label = std.mem.print(&label_buf, "Continue · {d}", .{held.count}) catch return .none;
     }
-    if (width > room) return false;
-    const id = try ctx.make_id(@src(), .none);
+    const both = open_width + ctx.text_size(.small, label).width + pad <= room;
+    if (!both) {
+        open_label = std.mem.print(&open_buf, "Open mail · {d}", .{held.count}) catch
+            return .none;
+        if (ctx.text_size(.small, open_label).width + pad > room) return .none;
+    }
+    var tip_buf: [HELD_TIP_BYTES_MAX]u8 = undefined;
+    const tip = if (held.items.len == 0)
+        HELD_WHAT ++ "\n" ++ HELD_NEXT
+    else
+        std.mem.print(&tip_buf, HELD_WHAT ++ ":\n{s}\n" ++ HELD_NEXT, .{held.items}) catch
+            held.items;
+    var action: Action = .none;
+    if (try held_button(ctx, open_label, "status_held_open", tip)) action = .held_open;
+    try draw_gap(ctx, gap, 0);
+    if (both) {
+        if (try held_button(ctx, label, "status_held_continue", tip)) action = .held_continue;
+        try draw_gap(ctx, gap, 1);
+    }
+    return action;
+}
+
+fn held_button(ctx: *Context, label: []const u8, tag: []const u8, tip: []const u8) Error!bool {
+    const id = try ctx.make_id(@src(), .{ .text = tag });
     const hit = try titan.element.interact(ctx, @src(), id, .{});
     const fired = try titan.Button.draw(ctx, @src(), label, .{
-        .tag = "status_held_continue",
+        .tag = tag,
         .size = .compact,
         .role = .small,
         .interaction = hit,
     });
-    if (hit.hovered) {
-        var tip_buf: [HELD_TIP_BYTES_MAX]u8 = undefined;
-        const tip = std.mem.print(&tip_buf, HELD_TIP, .{held.items}) catch held.items;
-        try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
-    }
-    try draw_gap(ctx, gap);
+    if (hit.hovered) try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return fired;
 }
 
-fn draw_gap(ctx: *Context, gap: f32) Error!void {
+fn draw_gap(ctx: *Context, gap: f32, key: u64) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, div().at(@src()).w(.{ .fixed = gap }));
+    try tree.lower(ctx, div().at(@src()).key(key).w(.{ .fixed = gap }));
 }
 
 const Tab = enum { skills, plugins, payload, usage, profiler };

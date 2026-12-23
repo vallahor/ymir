@@ -96,7 +96,7 @@ pub const table = [_]Method{
     entry("subagents/discard", .admin, .client, .{}, .host),
     entry("subagents/set_model", .admin, .client, .{}, .host),
     entry("plan/read", .view, .client, .{}, .host),
-    entry("inbox/list", .view, .client, .{}, .none),
+    entry("inbox/list", .view, .client, .{}, .host),
     entry("inbox/release", .drive, .client, mutating, .none),
     entry("x-ymir/continuation", .drive, .client, experimental, .runner),
     entry("mail/send", .mail, .client, .{}, .none),
@@ -268,9 +268,9 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("subagents/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("subagents/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    // 82: 78 plus x-ymir/worktree/{list,branches,remove,merge}, served by the host.
+    // 87: 86 plus inbox/list, served by the host.
     try testing.expectEqual(Served.runner, get(find("vcs/status").?).served);
-    try testing.expectEqual(@as(usize, 86), advertised.len);
+    try testing.expectEqual(@as(usize, 87), advertised.len);
     const usage_summary_method = get(find("x-ymir/usage.summary").?);
     try testing.expectEqual(Level.view, usage_summary_method.level);
     try testing.expect(usage_summary_method.flags.experimental);
