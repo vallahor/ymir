@@ -37,7 +37,9 @@ const FuncId = value.FuncId;
 const LuaFailure = value.Error;
 const NIL = value.NIL;
 
-pub const MAX_PLANS: u32 = 256;
+/// Each query and each chain step of a script is one plan. Above the limit a step filters the rows
+/// that Lua holds, which have fewer columns than the query engine.
+pub const MAX_PLANS: u32 = 4096;
 pub const MAX_CHAIN_DEPTH: u32 = 32;
 pub const MAX_BATCH_SIZE: usize = 16;
 const WALK_DEPTH_MAX: u32 = 32;
@@ -3003,6 +3005,9 @@ const DerivedColumn = enum {
     receiver,
     is_external,
     resolved_path,
+    kind,
+    ignored,
+    depth,
 };
 
 /// Lets a callback read the derived columns of the rows in `tbl`: `r.leaf` has the value that
@@ -3121,6 +3126,15 @@ fn defined_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     // Only a files{} row has `ext`; the name of another row is not the name of its file.
     if (column == .name and value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil)
         return lib.ret1(ev, NIL);
+    if (column == .kind or column == .ignored or column == .depth) {
+        // A row of a query that names one of these columns has all of them as keys. Any other
+        // files{} row is a file that no rule ignores.
+        if (value.raw_get_str(&ev.o, row.u.t, "ext").kind == .nil) return lib.ret1(ev, NIL);
+        if (column == .ignored) return lib.ret1(ev, value.bool_value(false));
+        if (column == .kind) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, "file"));
+        return eval.throw(ev, "files{}: this row has no `depth`. Give it in the call or in " ++
+            "the filter: files{path=, depth=N} or :where{depth={le=N}}");
+    }
     if (column == .resolved_path) {
         if (value.raw_get_str(&ev.o, row.u.t, "resolved_callee").kind != .string) {
             return lib.ret1(ev, NIL);
@@ -3134,13 +3148,13 @@ fn defined_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
         .dir, .name => "path",
         .leaf, .receiver => "callee",
         .is_external => "resolved_callee",
-        .resolved_path => unreachable,
+        .resolved_path, .kind, .ignored, .depth => unreachable,
     });
     if (source.kind != .string) return lib.ret1(ev, NIL);
     const text = value.as_str(&ev.o, source);
     return lib.ret1(ev, switch (column) {
         .is_external => value.bool_value(repo_query.is_external_callee(text)),
-        .resolved_path => unreachable,
+        .resolved_path, .kind, .ignored, .depth => unreachable,
         .dir => try value.str_copy(&ev.o, ev.arena, repo_query.file_dir(text)),
         .name => try value.str_copy(&ev.o, ev.arena, std.fs.path.basename(text)),
         .leaf => try value.str_copy(&ev.o, ev.arena, repo_query.split_callee_parts(text).leaf),

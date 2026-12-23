@@ -8486,6 +8486,33 @@ test "codemode glob: files, grep, symbols, edit and read select the same files" 
     }
     try testing.expectEqual(0, failed);
 }
+test "codemode files: a filter by kind is the same as a table, as a callback and after many queries" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    for ([_][]const u8{ "a.zig", "b.zig" }) |path| {
+        try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "const a = 1;\n" });
+    }
+    const same = try tree.run(
+        \\local function all(i) return files{path=".", glob="*.zig,!x" .. i} end
+        \\local call = all(0):where(function(x) return x.kind == "file" and not x.ignored end):count()
+        \\local bad, depth = 0, 0
+        \\for i = 1, 300 do
+        \\  if #all(i):where{kind="file"}:all() ~= 2 then bad = bad + 1 end
+        \\  if #all(i):where{depth=1}:all() ~= 2 then depth = depth + 1 end
+        \\end
+        \\return "call " .. call .. " bad " .. bad .. " depth " .. depth
+    );
+    errdefer std.debug.print("same: {s}\n", .{same.text});
+    try testing.expect(!same.is_error);
+    try expect_has(same.text, "call 2 bad 0 depth 0");
+    const depth = try tree.run(
+        \\return files{path="."}:where(function(x) return x.depth == 1 end):count()
+    );
+    errdefer std.debug.print("depth: {s}\n", .{depth.text});
+    try testing.expect(depth.is_error);
+    try expect_has(depth.text, "this row has no `depth`");
+}
 
 test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
     var tree: GrepTree = undefined;
