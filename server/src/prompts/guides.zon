@@ -1,0 +1,111 @@
+// The guide lines after a tool result.
+.{
+    .body =
+    \\If the next step reads these definitions: one call reads them by name. A grep with body=true returns the definitions with its matches, in the same call; reads change nothing.
+    ,
+    .wait =
+    \\If this command waits for a job or a file: wait_for returns as soon as the line appears and stops at its timeout; a fixed sleep always waits the whole time.
+    ,
+    .subagents =
+    \\If you check several subagents: subagent.status{activity=true} gives one line per running subagent of yours, in one call. It only reads.
+    ,
+    .root =
+    \\If the shell command failed or you look into this library folder again: this call does the same by its root path NAME:REL and needs no shell or absolute path. It only reads.
+    ,
+    .search =
+    \\If you will read the code around them: one call returns each hit with the whole definition it is in, so there are no offsets to work out. It only reads. Limit: the result has a size budget; a long body is cut at a line, later bodies are left out, and the result says so.
+    ,
+    .single_read =
+    \\The last 2 scripts only read files. Put every read you can name in one script; read{paths={...}} returns each file whole up to 400 lines:
+    ,
+    .sliced_read =
+    \\These reads cut one file into parts. read{path} returns it whole up to 800 lines in one call; a re-read of an unchanged file returns only the new lines.
+    ,
+    .old_text_edit =
+    \\read{} already showed these lines: edit{path, lines={a,b}, replace=...} names them by number, so no old text is typed or matched.
+    ,
+    .clone =
+    \\This start passes no code evidence, so the subagent begins from the brief only. %{id} (%{scope}) is already in this session: a clone hands it to the next subagent without a rerun. Limit: a clone is the stored result; the subagent sees which files changed since.
+    ,
+    .tests =
+    \\If you will change %{file}: its tests are in %{test_path}. One call reads them with your next reads; read alone later, they cost a round. Reads change nothing.
+    ,
+    .edits =
+    \\If these edits are one change repeated in several files (a call replaced, plus the line it needs, such as an import): one edit{} call reads each file once, applies the steps in order and writes it once. Nothing is written when expect differs from the total. Limit: an insert is a whole line next to the statement of the first match of its regex (last=true: the last); a file without a match is not changed and is listed in missing.
+    ,
+    .repeat_tests =
+    \\tests{} ran twice in a row with no edit in between. All tests in those packages already ran and passed (or see the prior failure output); do not re-run tests{} without an edit.
+    ,
+    .route_loose =
+    \\These lanes belong together: use workflow.start{name="lane", args={...}} or workflow.start{code=[=[local a=subagent.%{verb}{task=args.a, accept=args.accept_a}; local r=subagent.review{of=a.run}]=], args={...}} (or agent.orchestrator{goal=...} for an open-ended goal).
+    ,
+    .route_inline =
+    \\You are doing a %{verb} stage by hand: subagent.%{verb}{inline=true, task=...} returns its checklist and the fields deliver{} needs; then deliver{verb="%{verb}", ...}.
+    ,
+    .route_result =
+    \\The %{verb} result needs: %{fields}. Form: %{call}{status="pass", summary=..., checks={{cmd=..., exit=0}}, result={%{form}}}.
+    ,
+    .route_children =
+    \\Your subagents %{ids} still run; their ends come as mail. Next: subagent.wait{ids={%{quoted_ids}}}; or subagent.cancel{id=...} for one you no longer need.
+    ,
+    .route_refused =
+    \\Refused (%{reason}). The allowed call: %{allowed_call}
+    ,
+    .route_status =
+    \\Each end arrives as mail with its typed result; a status call before that returns nothing new. subagent.list{} gives one row per subagent in one call; wait{mail=true} waits for the next end.
+    ,
+    .route_clone =
+    \\This start passes no code evidence, so the subagent begins from the brief only. %{id} (%{scope}) is already in this session: a clone hands it to the next subagent without a rerun. Limit: a clone is the stored result; the subagent sees which files changed since.
+    ,
+    .route_review =
+    \\%{id} (%{verb}) passed its checks. A merge needs a review: subagent.review{of="%{id}"}; or put both in one workflow next time.
+    ,
+    .route_cleanup =
+    \\%{id} holds commits that are not in main. Save first: subagent.handoff{id="%{id}"} (writes a bundle), then subagent.cleanup{ids={"%{id}"}}.
+    ,
+    .phase_explore =
+    \\No change yet. Next: the remaining reads in one call. Edit when you can name the place, the existing code it reuses and the done check. For a question, answer once each figure is confirmed by a read; a figure that a result of this turn gives needs no second count.
+    ,
+    .phase_changed =
+    \\Changed since the last verification: 
+    ,
+    .phase_failed =
+    \\The verification failed
+    ,
+    .phase_hard =
+    \\Hard step: state the cause you now believe and the observation that would refute it, before the next edit.
+    ,
+    .phase_checked =
+    \\A verification passed after the last edit
+    ,
+    .phase_done =
+    \\Done: 
+    ,
+    .composite_c1 =
+    \\If the fix is clear from the check output: one call with the fix, the same check, then the tests. On a failed check the script prints the report, reads the failing lines, then revert(m) undoes the fix, so the next call starts from the file as it is now.
+    ,
+    .composite_c2 =
+    \\If this output does not show the cause: one call reads the failing assertion, the code under test (the first frame outside the test file) and the places that set the asserted value. Reads change nothing; the fix comes in the next call.
+    ,
+    .composite_c4 =
+    \\If you have candidate fixes for the same lines: one call tries each with the test that failed and keeps the first that passes; revert(m) puts the file back after a failed try, so if none passes, the file is as it is now.
+    ,
+    .composite_c7 =
+    \\The check passed after the last edit, so it does not run again. Run tests{packages=...} once; if ok=true, stop and answer concisely.
+    ,
+    .composite_c9 =
+    \\If the new test reproduces a bug that is not fixed yet: one call sees it fail, applies the fix and sees it pass. With expect="fail", a pass before the fix stops the script before the edit.
+    ,
+    .why =
+    \\Why one call: each extra round trip re-reads the whole context. Safe: the edits are already applied; reads run first; effects run in script order and do not run after a failure
+    ,
+    .why_expect =
+    \\; a failure the script does not read stops what comes after it
+    ,
+    .docs_only =
+    \\Every changed file is a doc: no tests to run. If the request names a check for them, run it once; else answer.
+    ,
+    .read_streak =
+    \\%{calls} consecutive read-only calls with no edit, delegation, or answer yet. If you already located the cause or target, act now (edit, start a workflow, or answer); if user scope is ambiguous, call ask_user{} now instead of reading more files.
+    ,
+}

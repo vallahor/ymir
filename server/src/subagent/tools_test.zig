@@ -887,7 +887,7 @@ test "subagents tools: subagent.orchestrator starts an orchestrator run with rol
     // Role maps to PROMPT_ORCHESTRATOR and DIRECT_DELEGATE_ORCHESTRATOR (with workflow.run{}).
     const prole = stored.role.prompt_role();
     try testing.expectEqual(prompt_mod.Role.orchestrator, prole);
-    const head = prompt_mod.head_of(prole, .{});
+    const head = try prompt_mod.head_of(rig.arena.allocator(), prole, .{});
     try testing.expect(std.mem.indexOf(u8, head, prompt_mod.PROMPT_ORCHESTRATOR) != null);
     const desc = try description.build(rig.arena.allocator(), .{ .form = prole.form() });
     const orch_desc = prompt_codemode.DIRECT_DELEGATE_ORCHESTRATOR;
@@ -3312,7 +3312,8 @@ fn expect_prompt_role_line(row: run_module.Run, expected_line: []const u8) !void
     const process_mod = @import("../runner/process.zig");
     const prompt_mod = @import("../agent/prompt.zig");
     const prompt_role = process_mod.prompt_role_of(row, false);
-    const head = prompt_mod.head_of(prompt_role, .{});
+    const head = try prompt_mod.head_of(testing.allocator, prompt_role, .{});
+    defer testing.allocator.free(head);
     try testing.expect(std.mem.find(u8, head, expected_line) != null);
 }
 

@@ -604,7 +604,7 @@ test "contract parity 7: zero stale removed-syntax hints in helpers, hints, and 
     const static_texts = [_][]const u8{
         helpers.CLAIM_USAGE,
         helpers.SPECS.get(.wait_for).usage,
-        help.WORKFLOW_GUIDE,
+        prompt_codemode.WORKFLOW_GUIDE,
     };
     for (static_texts) |t| {
         for (forbidden) |bad| {

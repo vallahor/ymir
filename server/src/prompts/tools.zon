@@ -1,0 +1,144 @@
+// Tool descriptions. A key with the prefix script_ describes the codemode call of a tool that
+// also has a native form; the plain key is the native form.
+.{
+    .bash_preference =
+    \\One command or project script; chains of grep, sed, cat, ls or git (;, &&, |) belong in codemode.
+    ,
+    .plan =
+    \\Track one multi-step delivery (at most 8 steps). create: title, steps (the first is active). step: set state/brief/who, or append a todo step with title (never combine title with state/brief/who/notes/checks). show: outline (step=N: detail; plan=N: another plan). entry: task/report/review/fix (review needs verdict). decide: what, why, evidence (sha, file:line, doc, URL), result?; later decision=N result=. drop: end what you cannot finish. accept/checks: criteria; another agent checks a subagent's step. continuation: only on an explicit user request, with native approval; text JSON {action: arm|pause|resume|status|cancel, generation, plan, first, last, budget 1-32}.
+    ,
+    .coord =
+    \\Data side of the plan{}, start{}, msg{} and subagent.* helpers: JSON with text. Use the helpers.
+    ,
+    .proc_stack =
+    \\Data side of the stacks{} helper: the stack of a running process this agent started, top frames per thread. Use stacks{pid=N}.
+    ,
+    .wait =
+    \\End turn until message (arg: sender; its end wakes you too), reply (#id), subagent (id/name), children or timer. seconds: a time limit; only when you must act at that time.
+    ,
+    .msg =
+    \\to: subagent id/name, orchestrator or * (tree). progress: useful history only, no wake; do not send routine progress or ACKs. send: next-request delivery; returns each id and state (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymir finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent steers the next request, not cancellation. call: a blocking question; returns at once, the answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to your orchestrator when you cannot decide; text is your note. sent: your last messages and their states (queued, delivered, answered, undeliverable); id: one.
+    ,
+    .query =
+    \\Read Ymir's data by entity and field, with no SQL.
+    ,
+    .changes =
+    \\List commits, ended child runs, mail and checks since the reader's cursor.
+    ,
+    .handoff =
+    \\Build a deterministic resume packet for a run from stored db and git state.
+    ,
+    .claim =
+    \\Claim shared writes in this checkout (paths, folders ending /, globs). Busy claims notify when granted. Release when done; no paths releases all; run end releases claims.
+    ,
+    .decisions =
+    \\Search prior user answers before asking again; may be stale. Page with id/offset.
+    ,
+    .workflow =
+    \\Start, resume, or patch a durable workflow run (action: start, run, resume, or patch; inline=true: you run each stage and end it with deliver{}).
+    ,
+    .approval =
+    \\Answer a subagent's ask that ymir handed to you ([ymir approval item] #id): allow or deny, with a note.
+    ,
+    .ask_user =
+    \\Ask a blocking user decision; give concise options and recommend one with a reason. If the user leaves the choice to you, decide and explain.
+    ,
+    .db_query =
+    \\Data side of db{target=...} and transcript{}: one read-only SELECT on a ymir database as JSON rows. Use db{target="project", sql="SELECT ..."}.
+    ,
+    .search_index =
+    \\Data side of the search{} helper: ranked hits over lessons, plan entries and subagent reports. Use search{}.
+    ,
+    .lesson_store =
+    \\Data side of the lessons{} and lesson{} helpers: find, read and write the project's lessons. Use lessons{} and lesson{}.
+    ,
+    .subagent =
+    \\Start a subagent run (in codemode use subagent.code{}, .fix{}, .review{of=...}, .status{}, .list{}; never subagent{}).
+    ,
+    .agent =
+    \\Top-level agent operations (action: status). status: read-only list of your subagents, starts nothing.
+    ,
+    .read_link =
+    \\Read what a ymir://session/<id>?v=<hash>#<entry> link names: that prompt and the answer after it (no #entry: the last prompt). Says when it is gone or changed.
+    ,
+    .git_state =
+    \\Data side of the git{} helper: status, log, diff stat, diff --check and hunks in one bounded JSON result. Use git{}.
+    ,
+    .scout =
+    \\Named id/op queries. Nothing known yet: path="." first. run saves an investigation_id; expand={result_id,targets,op}; recall="s3-ab" reprints a result. IDs are session-local; structured=true gives data. signature('scout'): ops, recipes.
+    ,
+    .code_outline =
+    \\Data side of structured grep items (the enclosing declaration and the kind of each {path, line, col}), of reference queries (refs={name, paths}) and of text lookups (where={text, hits=[{path, line}], max}). Use grep{...} or query{from="refs", ...}.
+    ,
+    .codemode =
+    \\Runs one Lua 5.4 script composing Ymir's bare globals (read{}, edit{}, write{}, grep{}, files{}, symbols{}, db{}, git{}, run{}, http{}, help(), continue{}, mcp.<server>.<tool>{}). Native permissions and validation still apply; completed effects are not rolled back.
+    \\Calls: call built-ins directly without prefixes (all core tools return tables with .text, except write{} which returns a string receipt). expect="ok" (default) raises on a failure; expect="fail" or "any" returns it. A failure the script does not read (r.ok, r.exit and the other outcome fields) stops the run before the next call with an effect; reads still run.
+    \\Output: text(v) and print(v) emit; return v ends with v. Syntax errors and unknown calls run no code.
+    ,
+    .reload_settings =
+    \\Read the settings files, skills, checks, plugins and MCP servers again now; returns what changed. Codemode only.
+    ,
+    .skill =
+    \\Select or load a skill only to reflect an actual explicit user request or inherited client selection, never just because it seems useful. skill{select="name"} records task authorization without loading text; load uses that authorized skill when needed (or fulfills an explicit prompt request). Plan/subagent metadata never grants authorization. drop unloads text without revoking task selection; deselect revokes selection only when the user asks. Codemode only.
+    ,
+    .codemode_pointer =
+    \\Run a Lua 5.4 script in Ymir's native codemode VM. Follow the full codemode API contract, data helpers, recipes, tool signatures, query scope rules, and delegation rules in `<codemode_contract>` inside the system prompt.
+    ,
+    .script_read =
+    \\Read numbered lines (page with offset/limit). symbol= one definition (part of a name lists matches); symbols=[...] several; outline=true lists definitions (a folder: per file); kinds filters, body=true reads bodies. With symbol=: skeleton=true elides child bodies; callees/callers=true list what it calls and what calls it. On a file over 32 KB, full=true reads lines, not its outline.
+    ,
+    .script_write =
+    \\Write a whole file, or append at EOF with append= (folders are made).
+    ,
+    .script_edit =
+    \\Replace text in a file. old must match exactly once. edits: several replacements, in order, written once. near=LINE picks the match closest to that line. An edits item written against the original file applies there when it overlaps no earlier item.
+    ,
+    .script_bash =
+    \\Run a bash command in the working folder (sandboxed). timeout: seconds (default 120). background=true: returns a job id; job=ID with wait=seconds or kill=true: its state, exit and output tail; status_only=true requires job, reads its state and keeps it (kill=true still ends it).
+    ,
+    .script_grep =
+    \\Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown; context: lines around each match; expand="definition": each match's enclosing definition; body=true reads it.
+    ,
+    .script_find =
+    \\Find files by glob (* in a name, ** across folders). path: the folder; limit: paths shown.
+    ,
+    .script_ls =
+    \\List a folder: its folders and files.
+    ,
+    .read =
+    \\Read numbered lines (page with offset/limit). symbol= one definition (part of a name lists matches); symbols=[...] several; outline=true lists definitions (a folder: per file); kinds filters, body=true reads bodies. With symbol=: skeleton=true elides child bodies; callees/callers=true list what it calls and what calls it. A missing file with symbol(s) searches its directory, then the project; reports the missing path and actual matches.
+    ,
+    .write =
+    \\Create or overwrite a file with the whole content.
+    ,
+    .bash =
+    \\Run bash -c in the project; capped output, timeout in seconds (default 120). background=true returns a job id at once; job=ID gives its state and output tail (status_only=true requires job and omits output reads/fields; kill=true still cancels), wait=N waits up to N s for its end, kill=true ends it. Jobs end with the session or a stop.
+    ,
+    .grep =
+    \\Regex search of file contents; skips hidden, ignored and binary files. Paths are relative to the working folder (absolute outside it). The text: a summary, then the hits per file (line, role: def/call/ref..., enclosing definition); expand="none" gives path:line:text lines, expand="definition" adds signatures, body=true reads the definitions.
+    ,
+    .find =
+    \\Find files by glob pattern. Skips hidden and ignored files the glob does not name. Per folder: "dir/"[n]: a,b (dir+name: a path).
+    ,
+    .ls =
+    \\List a directory.
+    ,
+    .check =
+    \\Check edited code before builds/tests: compiler/type/lint diagnostics, no tests. paths selects files/folders; empty checks changes since the last commit.
+    ,
+    .edit =
+    \\Edit exact text; each old must match once. Batch edits[].
+    ,
+    .edit_near =
+    \\ near=LINE picks the match closest to that line.
+    ,
+    .edit_staged =
+    \\ An edits item written against the original file applies there when it overlaps no earlier item.
+    ,
+    .powershell_5 =
+    \\Run commands in Windows PowerShell 5.1 in the working folder; capped output, timeout in seconds (default 120). background=true returns a job id; job=ID gives its state and output tail. wait=N waits up to N s, kill=true ends the job; status_only=true omits output. Jobs end with the session or a stop.
+    ,
+    .powershell_7 =
+    \\Run commands in PowerShell 7 in the working folder; capped output, timeout in seconds (default 120). background=true returns a job id; job=ID gives its state and output tail. wait=N waits up to N s, kill=true ends the job; status_only=true omits output. Jobs end with the session or a stop.
+    ,
+}

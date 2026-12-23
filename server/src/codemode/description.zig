@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const prompts = @import("../prompts/codemode.zig");
+const texts = @import("../prompts/texts.zig");
 const policy_layers = @import("../policy/layers.zig");
 
 /// The intro that starts every codemode description.
@@ -79,6 +80,11 @@ pub const Options = struct {
     }
 };
 
+/// The text of this session for `key`.
+fn piece(key: texts.Key(.codemode)) []const u8 {
+    return texts.get(.codemode, key);
+}
+
 /// The codemode description, in `arena`. The order of the pieces: the intro, the recipes and core
 /// tools for the role's capabilities, the discovery line, the role tail, and the project lines.
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
@@ -86,26 +92,24 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     const emit_check = options.has_check and !options.disabled_caps.contains(.shell);
     const emit_tests = options.has_tests and !options.disabled_caps.contains(.shell);
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, prompts.DIRECT_INTRO);
-    try out.appendSlice(arena, prompts.DIRECT_QUERY);
-    const patterns = if (editable) prompts.DIRECT_PATTERNS_EDIT else prompts.DIRECT_PATTERNS_RO;
-    try out.appendSlice(arena, patterns);
+    try out.appendSlice(arena, piece(.intro));
+    try out.appendSlice(arena, piece(.query));
+    try out.appendSlice(arena, piece(if (editable) .patterns_edit else .patterns_read));
     if (editable and (emit_check or emit_tests)) {
         const verify_recipe = if (emit_check and emit_tests)
-            prompts.VERIFY_RECIPE_BOTH
+            piece(.verify_both)
         else if (emit_check)
-            prompts.VERIFY_RECIPE_CHECK
+            piece(.verify_check)
         else
-            prompts.VERIFY_RECIPE_TESTS;
+            piece(.verify_tests);
         try out.appendSlice(arena, verify_recipe);
     }
-    const core = if (editable) prompts.DIRECT_CORE_EDIT else prompts.DIRECT_CORE_RO;
+    const core = if (editable) piece(.core_edit) else piece(.core_read);
     if (emit_check or emit_tests) {
-        const run_tool_needle = "- run{cmd=";
-        if (std.mem.find(u8, core, run_tool_needle)) |pos| {
+        if (std.mem.find(u8, core, RUN_LINE)) |pos| {
             try out.appendSlice(arena, core[0..pos]);
-            if (emit_check) try out.appendSlice(arena, prompts.CHECK_TOOL_LINE);
-            if (emit_tests) try out.appendSlice(arena, prompts.TESTS_TOOL_LINE);
+            if (emit_check) try out.appendSlice(arena, piece(.check_line));
+            if (emit_tests) try out.appendSlice(arena, piece(.tests_line));
             try out.appendSlice(arena, core[pos..]);
         } else {
             try out.appendSlice(arena, core);
@@ -113,20 +117,20 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     } else {
         try out.appendSlice(arena, core);
     }
-    try out.appendSlice(arena, prompts.DIRECT_JIT);
+    try out.appendSlice(arena, piece(.on_demand));
     switch (options.form) {
         .main => {
             if (options.can_delegate()) {
-                try out.appendSlice(arena, prompts.DIRECT_DELEGATE_MAIN);
+                try out.appendSlice(arena, piece(.main));
             } else {
-                try out.appendSlice(arena, prompts.DIRECT_MAIN_RESTRICTED);
+                try out.appendSlice(arena, piece(.main_restricted));
             }
         },
         .orchestrator => {
             if (options.can_delegate()) {
-                try out.appendSlice(arena, prompts.DIRECT_DELEGATE_ORCHESTRATOR);
+                try out.appendSlice(arena, piece(.orchestrator));
             } else {
-                try out.appendSlice(arena, prompts.DIRECT_SUBAGENT);
+                try out.appendSlice(arena, piece(.subagent));
                 try out.append(arena, '\n');
                 try out.appendSlice(arena, prompts.done_guidance(.orchestrator));
             }
@@ -134,20 +138,20 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         .subagent => {
             if (options.report) {
                 if (options.done_profile == .generic) {
-                    try out.appendSlice(arena, prompts.DIRECT_SUBAGENT_REPORT);
+                    try out.appendSlice(arena, piece(.subagent_report));
                 } else {
-                    try out.appendSlice(arena, prompts.DIRECT_SUBAGENT);
+                    try out.appendSlice(arena, piece(.subagent));
                     try out.append(arena, '\n');
                     try out.appendSlice(arena, prompts.done_guidance(options.done_profile));
                 }
             } else {
-                try out.appendSlice(arena, prompts.DIRECT_SUBAGENT);
+                try out.appendSlice(arena, piece(.subagent));
             }
         },
-        .oracle => try out.appendSlice(arena, prompts.DIRECT_ORACLE),
+        .oracle => try out.appendSlice(arena, piece(.oracle)),
     }
     if (options.project_lines.len > 0) {
-        try out.appendSlice(arena, PROJECT_HEAD);
+        try out.appendSlice(arena, piece(.project_head));
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
     if (options.disabled_caps.count() == 0) return out.items;
@@ -304,6 +308,35 @@ fn project_disabled_direct(
         }
     }
     return out;
+}
+
+const RUN_LINE = "- run{cmd=";
+
+/// Why `text` cannot take the place of the embedded text `id`; null: it can. The build puts the
+/// check lines before the run line, and the projection of a disabled capability cuts by needle:
+/// a text without the needles would lose lines or name a call that the role does not have.
+pub fn override_fault(
+    arena: Allocator,
+    id: texts.Id,
+    text: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (id.file() != .codemode) return null;
+    if (id == texts.id_of(.codemode, .run_line) and !std.mem.startsWith(u8, text, RUN_LINE)) {
+        return "the text must start with \"" ++ RUN_LINE ++ "\"";
+    }
+    for (std.enums.values(Capability)) |cap| {
+        const before = try project_disabled_direct(arena, texts.raw(id), .initOne(cap));
+        const after = try project_disabled_direct(arena, text, .initOne(cap));
+        for (call_tokens(cap)) |token| {
+            if (has_call_token(before, token) or !has_call_token(after, token)) continue;
+            return try arena.print(
+                "\"{s}\" stays in the text when the capability {t} is off; keep the form of the " ++
+                    "embedded text",
+                .{ token, cap },
+            );
+        }
+    }
+    return null;
 }
 
 /// The project's own notes, committed with the repo: its `codemode` lines end the description.

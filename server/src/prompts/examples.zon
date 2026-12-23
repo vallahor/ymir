@@ -1,0 +1,123 @@
+// One copy-paste call per tool: the `Example:` line of signature(NAME) and contract(NAME).
+.{
+    .ln =
+    \\local r = ln{"-s", "src/a.zig", "link.zig"}; text(r.text)
+    ,
+    .db =
+    \\text(db{target="app.db", sql="SELECT * FROM items LIMIT 10"})
+    ,
+    .re =
+    \\local m = re.match(line, [=r[fn (\w+)]=r]); if m then print(m) end
+    ,
+    .mv =
+    \\local r = mv{"src/old.zig", "src/new.zig"}; text(r.text)
+    ,
+    .cp =
+    \\local r = cp{"-r", "src/a", "src/b"}; text(r.text)
+    ,
+    .rm =
+    \\local r = rm{"-rf", "tmp/out"}; text(r.text)
+    ,
+    .du =
+    \\local r = du{"-d", "1", "."}; text(r.text)
+    ,
+    .msg =
+    \\msg{text="ready for review"}
+    ,
+    .git =
+    \\text(git{paths={"src/main.zig"}, hunks=true})
+    ,
+    .run =
+    \\local r = run{cmd={"zig","build","check"}, timeout=120, expect="any"}; return {exit=r.exit, tail=r.tail}
+    ,
+    .tar =
+    \\local r = tar{"-tzf", "release.tar.gz"}; text(r.text)
+    ,
+    .pick =
+    \\text(pick(r, {"path", "line"}))
+    ,
+    .edit =
+    \\edit{path="src/main.zig", lines={10, 12}, replace="new line"}; edit{path="src/a.zig", find="old", with="new", kinds={"code"}}
+    ,
+    .stat =
+    \\local s = stat{path="src/main.zig"}; text(s.text)
+    ,
+    .done =
+    \\done{status="pass", summary="verified", checks={{cmd="zig build check", exit=0}}}
+    ,
+    .read =
+    \\text(read{path="src/main.zig", lines={1,80}})
+    ,
+    .grep =
+    \\local r = grep{pattern="fn main", path="src"}; text(r.text)
+    ,
+    .diff =
+    \\local d = diff{"-u", "a.txt", "b.txt"}; text(d.patch)
+    ,
+    .help =
+    \\text(help("git"))
+    ,
+    .http =
+    \\local r = http{url="https://api.example.com/status"}; text(r.text)
+    ,
+    .write =
+    \\write{path="notes.txt", content="text"}
+    ,
+    .files =
+    \\local f = files{path="src", depth=1}; text(f.text)
+    ,
+    .check =
+    \\local r = check{paths={"src/main.zig"}}; text(r)
+    ,
+    .tests =
+    \\local r = tests{packages={"src/pkg"}}; return {ok=r.ok, passed=r.passed, failures=r.failures}
+    ,
+    .steps =
+    \\text(steps{{name="check", command="zig build check"}})
+    ,
+    .mkdir =
+    \\local r = mkdir{"-p", "tmp/out"}; text(r.text)
+    ,
+    .unzip =
+    \\local r = unzip{"-l", "bundle.zip"}; text(r.text)
+    ,
+    .chmod =
+    \\local r = chmod{"+x", "scripts/run.sh"}; text(r.text)
+    ,
+    .procs =
+    \\return db{from="procs"}
+    ,
+    .lines =
+    \\return read{path="run.log"}.lines:flat_map(function(l, i) if l:contains("ERR") then return i .. ":" .. l end end)
+    ,
+    .which =
+    \\local w = which{"zig", "rg", "git"}; text(w.text)
+    ,
+    .touch =
+    \\local r = touch{"tmp/a", "tmp/b"}; text(r.text)
+    ,
+    .skill =
+    \\skill{load="zig-lang"}
+    ,
+    .@"resume" =
+    \\resume{run="r1", edit=1, lines={10, 12}, replace="new line"}
+    ,
+    .sha256 =
+    \\local r = sha256{"zig-out/bin/ymir"}; text(r.text)
+    ,
+    .symbols =
+    \\local s = symbols{path="src", name="send"}; local d = s.rows[1]; return {def=d, callers=symbols{kind="callers", name="send", path="src"}}
+    ,
+    .@"continue" =
+    \\continue{run="r1"}
+    ,
+    .wait_for =
+    \\text(wait_for{path="run.log", match="EXIT", seconds=120})
+    ,
+    .workflow =
+    \\local c = workflow.catalog{}; local w = workflow.start{name="lane", args={task="fix src/foo.zig"}}; return {catalog=c, run=w}
+    ,
+    .disk_free =
+    \\local d = disk_free{}; text(d.text)
+    ,
+}

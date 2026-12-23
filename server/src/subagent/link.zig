@@ -4,6 +4,7 @@
 //! session.db of a run folder whose name starts with the link's id.
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
@@ -14,9 +15,7 @@ const is_print = @import("../lua/support/unicode_print.zig").is_print;
 
 const Result = catalog_module.Result;
 
-pub const DESCRIPTION = "Read what a ymir://session/<id>?v=<hash>#<entry> link names: that " ++
-    "prompt and the answer after it (no #entry: the last prompt). Says when it is gone or " ++
-    "changed.";
+pub const DESCRIPTION = prompt_texts.embedded(.tools, .read_link);
 pub const SCHEMA = "{\"type\":\"object\",\"required\":[\"link\"],\"properties\":" ++
     "{\"link\":{\"type\":\"string\"}}}";
 

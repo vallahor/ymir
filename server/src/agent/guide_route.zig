@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
 const Guide = @import("guide.zig");
+const prompts = @import("../prompts/guides.zig");
+const texts = @import("../prompts/texts.zig");
 
 /// Role of the session for route guide evaluation. `.none` keeps route hints inactive for
 /// callers that do not supply route state.
@@ -286,10 +288,8 @@ fn hint_cleanup(
     const refusal = route.cleanup_refusal orelse return null;
     if (refusal.kind != .not_merged_not_saved or refusal.id.len == 0) return null;
     if (!guide.pick(.route_cleanup)) return null;
-    return try fill_alloc(arena, Guide.TEXT.get(.route_cleanup), &.{
-        refusal.id,
-        refusal.id,
-        refusal.id,
+    return try texts.render_alloc(arena, prompts.text(.route_cleanup), &.{
+        .{ .name = "id", .text = refusal.id },
     });
 }
 
@@ -309,11 +309,11 @@ fn hint_result(
         .pass => {},
     }
     if (!guide.pick(.route_result)) return null;
-    return try fill_alloc(arena, Guide.TEXT.get(.route_result), &.{
-        issue.verb.label(),
-        issue.missing_fields,
-        issue.call.label(),
-        issue.result_form,
+    return try texts.render_alloc(arena, prompts.text(.route_result), &.{
+        .{ .name = "verb", .text = issue.verb.label() },
+        .{ .name = "fields", .text = issue.missing_fields },
+        .{ .name = "call", .text = issue.call.label() },
+        .{ .name = "form", .text = issue.result_form },
     });
 }
 
@@ -328,9 +328,9 @@ fn hint_refused(
     if (guide.route.seen_refusal(key)) return null;
     if (!guide.pick(.route_refused)) return null;
     try guide.route.record_refusal(guide.gpa, key);
-    return try fill_alloc(arena, Guide.TEXT.get(.route_refused), &.{
-        refusal.reason,
-        refusal.allowed_call,
+    return try texts.render_alloc(arena, prompts.text(.route_refused), &.{
+        .{ .name = "reason", .text = refusal.reason },
+        .{ .name = "allowed_call", .text = refusal.allowed_call },
     });
 }
 
@@ -364,9 +364,9 @@ fn hint_children(
         names.writer.writeAll(id) catch return error.OutOfMemory;
         Guide.quote(&quoted.writer, id) catch return error.OutOfMemory;
     }
-    return try fill_alloc(arena, Guide.TEXT.get(.route_children), &.{
-        names.written(),
-        quoted.written(),
+    return try texts.render_alloc(arena, prompts.text(.route_children), &.{
+        .{ .name = "ids", .text = names.written() },
+        .{ .name = "quoted_ids", .text = quoted.written() },
     });
 }
 
@@ -416,7 +416,9 @@ fn hint_inline(
 
     if (!guide.pick(.route_inline)) return null;
     const verb = route.inline_verb.label();
-    return try fill_alloc(arena, Guide.TEXT.get(.route_inline), &.{ verb, verb, verb });
+    return try texts.render_alloc(arena, prompts.text(.route_inline), &.{
+        .{ .name = "verb", .text = verb },
+    });
 }
 
 fn hint_clone(
@@ -445,11 +447,10 @@ fn hint_clone(
         if (!covers) continue;
         if (!guide.pick(.route_clone)) return null;
         var out: Writer.Allocating = .init(arena);
-        Guide.fill(
-            &out.writer,
-            Guide.TEXT.get(.route_clone),
-            &.{ guide.scout_id, scope },
-        ) catch return error.OutOfMemory;
+        texts.render(&out.writer, prompts.text(.route_clone), &.{
+            .{ .name = "id", .text = guide.scout_id },
+            .{ .name = "scope", .text = scope },
+        }) catch return error.OutOfMemory;
         out.writer.print(
             "\nsubagent.{s}{{..., query={{{{clone=",
             .{verb.label()},
@@ -484,7 +485,9 @@ fn hint_loose(
     const triggered = loose_count >= 2 or (loose_count >= 1 and route.live_children.len >= 1);
     if (!triggered) return null;
     if (!guide.pick(.route_loose)) return null;
-    return try fill_alloc(arena, Guide.TEXT.get(.route_loose), &.{first_verb.?.label()});
+    return try texts.render_alloc(arena, prompts.text(.route_loose), &.{
+        .{ .name = "verb", .text = first_verb.?.label() },
+    });
 }
 
 fn hint_status(
@@ -509,7 +512,7 @@ fn hint_status(
         route.seconds_since_start.? <= STATUS_POLL_WINDOW_SECONDS;
     if (status_count < 2 and !early_poll) return null;
     if (!guide.pick(.route_status)) return null;
-    return Guide.TEXT.get(.route_status);
+    return prompts.text(.route_status);
 }
 
 fn hint_review(
@@ -537,10 +540,9 @@ fn hint_review(
         }
     }
     if (!guide.pick(.route_review)) return null;
-    return try fill_alloc(arena, Guide.TEXT.get(.route_review), &.{
-        ended.id,
-        ended.verb.label(),
-        ended.id,
+    return try texts.render_alloc(arena, prompts.text(.route_review), &.{
+        .{ .name = "id", .text = ended.id },
+        .{ .name = "verb", .text = ended.verb.label() },
     });
 }
 
@@ -644,16 +646,6 @@ fn checkout_rel_path(path: []const u8, cwd: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, rel, ".ymir/local/worktrees/")) return null;
     if (std.mem.startsWith(u8, rel, "scratch/")) return null;
     return rel;
-}
-
-fn fill_alloc(
-    arena: Allocator,
-    template: []const u8,
-    args: []const []const u8,
-) Allocator.Error![]const u8 {
-    var out: Writer.Allocating = .init(arena);
-    Guide.fill(&out.writer, template, args) catch return error.OutOfMemory;
-    return out.written();
 }
 
 fn parse_object(arena: Allocator, text: []const u8) ?Value {

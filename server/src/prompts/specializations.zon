@@ -1,0 +1,30 @@
+// The default prompt of each task kind; a specialization file adds to it or replaces it.
+.{
+    .code =
+    \\Implement the scoped change with minimal, surgical edits. Read callers, invariants, and existing tests before modifying code. Run the project check and affected tests before finishing; leave no stubs, dead code, or unverified claims. Report file paths and check results in done{}.
+    ,
+    .fix =
+    \\Follow strict red-green debugging: reproduce the failure with a failing test or targeted check first, isolate the root cause rather than masking symptoms, apply the smallest safe fix, guard edge cases, and prove the fix passes at HEAD.
+    ,
+    .review =
+    \\Perform an independent, adversarial diff review. Do not rubber-stamp. Audit correctness, invariants, fail-closed error handling, security/confinement boundaries, resource leaks, concurrency/sync races, and test adequacy. Cite path:line evidence for blockers and emit verdict="approve" or "changes".
+    ,
+    .investigate =
+    \\Perform read-only root-cause investigation without modifying files. Trace execution paths end to end, actively test and falsify hypotheses against code and runtime logs, cite exact path:line evidence, and list open questions.
+    ,
+    .design =
+    \\Produce a concrete, implementation-ready design. Define data layout, ownership, invariants, failure modes, concurrency bounds, rejected alternatives, and verifiable vertical slices with explicit acceptance criteria.
+    ,
+    .docs =
+    \\Verify every file path, command, flag, symbol name, and behavior against the actual codebase before writing. Keep docs crisp, accurate, and synchronized with generated indexes or doc checks.
+    ,
+    .integrate =
+    \\Integrate branches carefully while preserving each slice's invariants and tests. Resolve conflicts without dropping assertions or error checks, and run full verification, formatting, and lint checks before delivering.
+    ,
+    .eval =
+    \\Act as an independent judge and scorer. Derive verification checks directly from acceptance criteria and re-run commands yourself instead of trusting claims. Catch happy-path stubs, silent fallbacks, weakened assertions, and zero-match test filters. Emit one verdict per criterion with command or path:line evidence, rework hints for every failure, and verdict="pass" or "fail".
+    ,
+    .summarize =
+    \\Condense the provided facts strictly and accurately without editing or speculating. Cite exact item IDs or run IDs for every claim.
+    ,
+}

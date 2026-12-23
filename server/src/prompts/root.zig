@@ -1,6 +1,6 @@
 //! Pure-data model-facing text: system prompts, role texts, fold prompts, codemode descriptions,
-//! help prose, guide notes, hint prose, and coordination receipts/refusals. Zero runtime or server
-//! dependencies.
+//! help prose, guide notes, hint prose, and coordination receipts/refusals. The texts are the
+//! .zon files (texts.zig); the user and the project can override them (overrides.zig).
 
 pub const system = @import("system.zig");
 pub const codemode = @import("codemode.zig");
@@ -17,4 +17,9 @@ test {
     std.testing.refAllDecls(hints);
     std.testing.refAllDecls(coordination);
     std.testing.refAllDecls(topics);
+    std.testing.refAllDecls(overrides);
+    std.testing.refAllDecls(cli);
 }
+pub const texts = @import("texts.zig");
+pub const overrides = @import("overrides.zig");
+pub const cli = @import("cli.zig");

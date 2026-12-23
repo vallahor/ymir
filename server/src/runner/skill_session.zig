@@ -2,6 +2,7 @@
 //! The provider view puts visible events back after their tool results, including after a fold.
 const SkillSession = @This();
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const skills = @import("skills.zig");
@@ -57,12 +58,7 @@ const ChangeError = Allocator.Error || error{SkillHistoryFull};
 
 pub const TOOL: catalog.Tool = .{
     .name = "skill",
-    .description = "Select or load a skill only to reflect an actual explicit user request or " ++
-        "inherited client selection, never just because it seems useful. skill{select=\"name\"} " ++
-        "records task authorization without loading text; load uses that authorized skill when " ++
-        "needed (or fulfills an explicit prompt request). Plan/subagent metadata never grants " ++
-        "authorization. drop unloads text without revoking task selection; deselect revokes " ++
-        "selection only when the user asks. Codemode only.",
+    .description = prompt_texts.embedded(.tools, .skill),
     .schema_json = "{\"type\":\"object\",\"properties\":{\"load\":{\"type\":\"string\"}," ++
         "\"drop\":{\"type\":\"string\"},\"select\":{\"type\":\"string\"}," ++
         "\"deselect\":{\"type\":\"string\"}}}",

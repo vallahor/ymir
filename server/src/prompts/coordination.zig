@@ -1,8 +1,9 @@
 //! Pure-data model-facing coordination text: route refusals, request errors, scheduler notices
 //! and next-step hints, subagent tool descriptions/receipts/refusals, and runner coordination
-//! templates. Zero runtime or server dependencies.
+//! templates.
 
 const std = @import("std");
+const texts = @import("texts.zig");
 
 /// What the parent of a subagent can do with it: the closed set of the calls that a host
 /// notice or a status line names. `format` makes the codemode call of each one, and no other
@@ -353,27 +354,10 @@ pub const scheduler = struct {
 /// Tool descriptions, receipts, refusals, and handoff templates for
 /// `server/src/subagent/tools.zig`.
 pub const tools = struct {
-    pub const PLAN_DESCRIPTION =
-        "Track one multi-step delivery (at most 8 steps). create: title, steps " ++
-        "(the first is active). step: set state/brief/who, or append a todo step " ++
-        "with title (never combine title with state/brief/who/notes/checks). " ++
-        "show: outline (step=N: detail; plan=N: another plan). entry: " ++
-        "task/report/review/fix (review needs verdict). decide: what, why, " ++
-        "evidence (sha, file:line, doc, URL), result?; later decision=N result=. " ++
-        "drop: end what you cannot finish. accept/checks: criteria; another agent " ++
-        "checks a subagent's step. continuation: only on an explicit user request, " ++
-        "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
-        "generation, plan, first, last, budget 1-32}.";
-    pub const COORD_DESCRIPTION =
-        "Data side of the plan{}, start{}, msg{} and subagent.* helpers: " ++
-        "JSON with text. Use the helpers.";
-    pub const STACKS_DESCRIPTION =
-        "Data side of the stacks{} helper: the stack of a running process this agent started," ++
-        " top frames per thread. Use stacks{pid=N}.";
-    pub const WAIT_DESCRIPTION =
-        "End turn until message (arg: sender; its end wakes you too), " ++
-        "reply (#id), subagent (id/name), children or timer. seconds: a time limit; only when " ++
-        "you must act at that time.";
+    pub const PLAN_DESCRIPTION = texts.embedded(.tools, .plan);
+    pub const COORD_DESCRIPTION = texts.embedded(.tools, .coord);
+    pub const STACKS_DESCRIPTION = texts.embedded(.tools, .proc_stack);
+    pub const WAIT_DESCRIPTION = texts.embedded(.tools, .wait);
 
     pub const ORACLE_PREFIX = "[ymir oracle] ";
     pub const MSG_APPROVAL_REFUSED =

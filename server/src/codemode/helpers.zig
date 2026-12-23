@@ -13,6 +13,8 @@ const meta = @import("../lua/meta.zig");
 const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
 const help = @import("help.zig");
+const prompts = @import("../prompts/codemode.zig");
+const prompt_texts = @import("../prompts/texts.zig");
 const surface = @import("surface.zig");
 const discovery = @import("discovery.zig");
 const file_helpers = @import("file_helpers.zig");
@@ -3172,7 +3174,7 @@ fn session_example(
     name: []const u8,
 ) Allocator.Error!?[]const u8 {
     if (context.discovery == null) return null;
-    if (help.EXAMPLES.get(name)) |ex| return ex;
+    if (prompts.example(name)) |ex| return ex;
     const tool = discovery_tool(context.catalog, name) orelse return null;
     if (tool.nested_refusal != null) return null;
     return synthesize_tool_example(arena, tool);
@@ -3289,7 +3291,11 @@ pub fn signature(
     const helper_args = help.ARGUMENTS.has(name) or help.ARGS_OF.has(name);
     const returns = help.RETURNS.has(name);
     if (returns or helper_args) {
-        try report.print(arena, help.DATA_POINTER, .{name});
+        try report.appendSlice(arena, try prompt_texts.render_alloc(
+            arena,
+            prompt_texts.get(.codemode, .data_pointer),
+            &.{.{ .name = "name", .text = name }},
+        ));
     }
     const WORKFLOW_GUIDE_NAMES = std.StaticStringMap(void).initComptime(.{
         .{ "workflow", {} },
@@ -3298,7 +3304,9 @@ pub fn signature(
         .{ "workflow.resume", {} },
         .{ "workflow.patch", {} },
     });
-    if (WORKFLOW_GUIDE_NAMES.has(name)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
+    if (WORKFLOW_GUIDE_NAMES.has(name)) {
+        try report.appendSlice(arena, prompt_texts.get(.codemode, .workflow_guide));
+    }
     try report.appendSlice(arena, @import("root_signature.zig").of(name));
     return .{ .text = report.items };
 }

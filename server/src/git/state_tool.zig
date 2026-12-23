@@ -4,6 +4,7 @@
 //! direct launches with no shell (run.zig).
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const catalog_module = @import("../codemode/catalog.zig");
@@ -13,8 +14,7 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 
 pub const NAME = "git_state";
 
-pub const DESCRIPTION = "Data side of the git{} helper: status, log, diff stat, diff --check " ++
-    "and hunks in one bounded JSON result. Use git{}.";
+pub const DESCRIPTION = prompt_texts.embedded(.tools, .git_state);
 
 pub const SCHEMA = "{\"type\":\"object\",\"properties\":{\"base\":{\"type\":\"string\"," ++
     "\"description\":\"a ref: worktree vs its fork point with HEAD, ahead/behind, log " ++

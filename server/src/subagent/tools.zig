@@ -9,6 +9,7 @@
 const Coordinator = @This();
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const coord_prompts = @import("../prompts/coordination.zig").tools;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -156,16 +157,7 @@ const PLAN_SCHEMA =
     "ntry\"},\"after\":{\"type\":\"integer\",\"description\":\"show step=N: entries after" ++
     " this id (next: N)\"}}}";
 
-const MSG_DESCRIPTION =
-    "to: subagent id/name, orchestrator or * (tree). progress: useful history only, no wake; " ++
-    "do not send routine progress or ACKs. send: next-request delivery; returns each id and " ++
-    "state" ++
-    " (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymi" ++
-    "r finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent s" ++
-    "teers the next request, not cancellation. call: a blocking question; returns at once, th" ++
-    "e answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to" ++
-    " your orchestrator when you cannot decide; text is your note. sent: your last messages and" ++
-    " their states (queued, delivered, answered, undeliverable); id: one.";
+const MSG_DESCRIPTION = prompt_texts.embedded(.tools, .msg);
 
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
@@ -206,7 +198,7 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "query",
         .listed = false,
-        .description = "Read Ymir's data by entity and field, with no SQL.",
+        .description = prompt_texts.embedded(.tools, .query),
         .schema_json = schema_of(query_module.Args),
         .effect = .read,
         .fields = &.{
@@ -217,7 +209,7 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "changes",
         .listed = false,
-        .description = "List commits, ended child runs, mail and checks since the reader's cursor.",
+        .description = prompt_texts.embedded(.tools, .changes),
         .schema_json = schema_of(changes_module.Args),
         .effect = .read,
         .fields = &.{ "since", "limit" },
@@ -226,8 +218,7 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "handoff",
         .listed = false,
-        .description = "Build a deterministic resume packet for a run from stored db and " ++
-            "git state.",
+        .description = prompt_texts.embedded(.tools, .handoff),
         .schema_json = schema_of(handoff_module.Args),
         .effect = .read,
         .fields = &.{"of"},
@@ -235,9 +226,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "claim",
-        .description = "Claim shared writes in this checkout (paths, folders ending /, globs). " ++
-            "Busy claims notify when granted. Release when done; no paths releases all; " ++
-            "run end releases claims.",
+        .description = prompt_texts.embedded(.tools, .claim),
         .schema_json = CLAIM_SCHEMA,
         .effect = .write,
         .fields = &.{ "action", "paths", "priority" },
@@ -245,8 +234,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "decisions",
-        .description = "Search prior user answers before asking again; may be stale. " ++
-            "Page with id/offset.",
+        .description = prompt_texts.embedded(.tools, .decisions),
         .schema_json = DECISIONS_SCHEMA,
         // Not a read of the workspace: the script trace lists its calls.
         .effect = .process,
@@ -255,9 +243,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "workflow",
-        .description = "Start, resume, or patch a durable workflow run " ++
-            "(action: start, run, resume, or patch; inline=true: you run each stage and " ++
-            "end it with deliver{}).",
+        .description = prompt_texts.embedded(.tools, .workflow),
         .schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
             "\"action\":{\"type\":\"string\"," ++
             "\"enum\":[\"start\",\"run\",\"resume\",\"patch\"]}," ++
@@ -288,8 +274,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "approval",
-        .description = "Answer a subagent's ask that ymir handed to you ([ymir approval item] " ++
-            "#id): allow or deny, with a note.",
+        .description = prompt_texts.embedded(.tools, .approval),
         .schema_json = schema_of(Coordinator.ApprovalArgs),
         .effect = .agents,
         .fields = &.{ "id", "answer", "note" },
@@ -297,8 +282,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "ask_user",
-        .description = "Ask a blocking user decision; give concise options and recommend one " ++
-            "with a reason. If the user leaves the choice to you, decide and explain.",
+        .description = prompt_texts.embedded(.tools, .ask_user),
         .schema_json = ASK_SCHEMA,
         .effect = .agents,
         .fields = &.{"questions"},
@@ -359,9 +343,7 @@ const PROC_STACK_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"pid\"],\"properties\":{\"pid\":{\"type\":\"inte" ++
     "ger\"}}}";
 
-const DB_QUERY_DESCRIPTION =
-    "Data side of db{target=...} and transcript{}: one read-only SELECT on a ymir database " ++
-    "as JSON rows. Use db{target=\"project\", sql=\"SELECT ...\"}.";
+const DB_QUERY_DESCRIPTION = prompt_texts.embedded(.tools, .db_query);
 const DB_QUERY_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"sql\"],\"properties\":{\"name\":{\"type\":\"str" ++
     "ing\",\"description\":\"project | session | planner | a session or run id | a .db pa" ++
@@ -369,17 +351,13 @@ const DB_QUERY_SCHEMA =
     ":\"the tables and columns, with the project's db notes\"},\"args\":{\"type\":\"array" ++
     "\"},\"limit\":{\"type\":\"integer\"}}}";
 
-const SEARCH_INDEX_DESCRIPTION =
-    "Data side of the search{} helper: ranked hits over lessons, plan entries and subagent " ++
-    "reports. Use search{}.";
+const SEARCH_INDEX_DESCRIPTION = prompt_texts.embedded(.tools, .search_index);
 const SEARCH_INDEX_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"" ++
     "string\"},\"in\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"less" ++
     "ons\",\"plans\",\"reports\"]}},\"limit\":{\"type\":\"integer\"}}}";
 
-const LESSON_STORE_DESCRIPTION =
-    "Data side of the lessons{} and lesson{} helpers: find, read and write the project's " ++
-    "lessons. Use lessons{} and lesson{}.";
+const LESSON_STORE_DESCRIPTION = prompt_texts.embedded(.tools, .lesson_store);
 const LESSON_STORE_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":" ++
     "\"string\",\"enum\":[\"find\",\"get\",\"write\"]},\"about\":{\"type\":\"string\"},\"" ++
@@ -551,13 +529,6 @@ pub const Control = struct {
 /// What the caller is: it decides which coordination tools it may use.
 pub const Role = run_module.Role;
 
-/// The brief at the head of a consultant's task.
-const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for " ++
-    "your answer in the same step. Your final message is the answer: make it direct and " ++
-    "complete, with file paths and line numbers where they help. Read what you need, but do " ++
-    "not edit or write files, do not start subagents and do not ask another consultant.";
-/// The brief's addition when the consultant starts from the caller's context.
-const CONSULT_FULL = " Your context above is the caller's own context up to this question.";
 /// What a consultant starts from: the handoff text only, or the caller's context too.
 const ConsultContext = enum { handoff, full };
 /// The longest a consult waits for its consultant, and the reads of its row at most.
@@ -927,8 +898,10 @@ pub fn consult(
         .{},
     );
     var task: std.Io.Writer.Allocating = .init(arena);
-    try task.writer.writeAll(CONSULT_BRIEF);
-    if (mode == .full) try task.writer.writeAll(CONSULT_FULL);
+    try task.writer.writeAll(prompt_texts.get(.system, .consult));
+    if (mode == .full) {
+        try task.writer.writeAll(prompt_texts.get(.system, .consult_context));
+    }
     try task.writer.print("\n\nQuestion:\n{s}", .{question});
     if (std.mem.trim(u8, args.handoff, " \t\r\n").len != 0) try task.writer.print(
         "\n\nHandoff from the caller:\n{s}",

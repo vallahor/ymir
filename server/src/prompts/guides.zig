@@ -2,6 +2,7 @@
 //! route hints. Pure data with zero runtime dependencies.
 
 const std = @import("std");
+const texts = @import("texts.zig");
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -69,67 +70,12 @@ pub const Kind = enum {
 /// The start of a guide line in a tool result.
 pub const PREFIX = "[ymir guide] ";
 
-pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
-    .body = "If the next step reads these definitions: one call reads them by name. A grep with " ++
-        "body=true returns the definitions with its matches, in the same call; reads change " ++
-        "nothing.",
-    .wait = "If this command waits for a job or a file: wait_for returns as soon as the line " ++
-        "appears and stops at its timeout; a fixed sleep always waits the whole time.",
-    .subagents = "If you check several subagents: subagent.status{activity=true} gives one line " ++
-        "per running subagent of yours, in one call. It only reads.",
-    .root = "If the shell command failed or you look into this library folder again: this call " ++
-        "does the same by its root path NAME:REL and needs no shell or absolute path. It only " ++
-        "reads.",
-    .search = "If you will read the code around them: one call returns each hit with the whole " ++
-        "definition it is in, so there are no offsets to work out. It only reads. Limit: the " ++
-        "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
-        "and the result says so.",
-    .single_read = "The last 2 scripts only read files. Put every read you can name in one " ++
-        "script; read{paths={...}} returns each file whole up to 400 lines:",
-    .sliced_read = "These reads cut one file into parts. read{path} returns it whole up to " ++
-        "800 lines in one call; a re-read of an unchanged file returns only the new lines.",
-    .old_text_edit = "read{} already showed these lines: edit{path, lines={a,b}, " ++
-        "replace=...} names them by number, so no old text is typed or matched.",
-    .clone = "This start passes no code evidence, so the subagent begins from the brief " ++
-        "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
-        "without a " ++
-        "rerun. Limit: a clone is the stored result; the subagent sees which files changed " ++
-        "since.",
-    .tests = "If you will change %s: its tests are in %s. One call reads them with your next " ++
-        "reads; read alone later, they cost a round. Reads change nothing.",
-    .edits = "If these edits are one change repeated in several files (a call replaced, plus " ++
-        "the line it needs, such as an import): one edit{} call reads each file once, " ++
-        "applies the steps in order and writes it once. Nothing is written when expect " ++
-        "differs from the total. Limit: an insert is a whole line next to the statement of " ++
-        "the first match of its regex (last=true: the last); a file without a match is not " ++
-        "changed and is listed in missing.",
-    .repeat_tests = "tests{} ran twice in a row with no edit in between. All tests in those " ++
-        "packages already ran and passed (or see the prior failure output); do not re-run tests{} " ++
-        "without an edit.",
-    .route_loose = "These lanes belong together: use workflow.start{name=\"lane\", args={...}} " ++
-        "or workflow.start{code=[=[local a=subagent.%s{task=args.a, accept=args.accept_a}; " ++
-        "local r=subagent.review{of=a.run}]=], args={...}} " ++
-        "(or agent.orchestrator{goal=...} for an open-ended goal).",
-    .route_inline = "You are doing a %s stage by hand: subagent.%s{inline=true, task=...} " ++
-        "returns its checklist and the fields deliver{} needs; then deliver{verb=\"%s\", ...}.",
-    .route_result = "The %s result needs: %s. Form: %s{status=\"pass\", summary=..., " ++
-        "checks={{cmd=..., exit=0}}, result={%s}}.",
-    .route_children = "Your subagents %s still run; their ends come as mail. Next: " ++
-        "subagent.wait{ids={%s}}; or subagent.cancel{id=...} for one you no longer need.",
-    .route_refused = "Refused (%s). The allowed call: %s",
-    .route_status = "Each end arrives as mail with its typed result; a status call before that " ++
-        "returns nothing new. subagent.list{} gives one row per subagent in one call; " ++
-        "wait{mail=true} waits for the next end.",
-    .route_clone = "This start passes no code evidence, so the subagent begins from the brief " ++
-        "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
-        "without a rerun. Limit: a clone is the stored result; the subagent sees which files " ++
-        "changed since.",
-    .route_review = "%s (%s) passed its checks. A merge needs a review: " ++
-        "subagent.review{of=\"%s\"}; or put both in one workflow next time.",
-    .route_cleanup = "%s holds commits that are not in main. Save first: " ++
-        "subagent.handoff{id=\"%s\"} (writes a bundle), then " ++
-        "subagent.cleanup{ids={\"%s\"}}.",
-});
+/// The embedded texts; `text` gives the one of this session.
+pub const TEXT = texts.embedded_array(Kind, .guides, "");
+
+pub fn text(kind: Kind) []const u8 {
+    return texts.get_tag(.guides, "", Kind, kind);
+}
 
 pub const Phase = enum {
     none,
@@ -149,31 +95,50 @@ pub const Phase = enum {
 };
 
 /// The head of each phase's line; `line` fills in the session's values.
-pub const PHASE_TEXT = std.enums.EnumArray(Phase, []const u8).init(.{
-    .none = "",
-    .explore = "No change yet. Next: the remaining reads in one call. Edit when you can name " ++
-        "the place, the existing code it reuses and the done check. For a question, answer " ++
-        "once each figure is confirmed by a read; a figure that a result of this turn gives " ++
-        "needs no second count.",
-    .changed = "Changed since the last verification: ",
-    .failed = "The verification failed",
-    .hard = "Hard step: state the cause you now believe and the observation that would refute " ++
-        "it, before the next edit.",
-    .checked = "A verification passed after the last edit",
-    .done = "Done: ",
-});
+pub const PHASE_TEXT = phases: {
+    @setEvalBranchQuota(100_000);
+    var out: std.enums.EnumArray(Phase, []const u8) = .initFill("");
+    for (std.enums.values(Phase)) |phase| {
+        if (phase == .none) continue;
+        out.set(phase, texts.embedded(
+            .guides,
+            @field(texts.Key(.guides), "phase_" ++ @tagName(phase)),
+        ));
+    }
+    break :phases out;
+};
 
-pub const WHY = "Why one call: each extra round trip re-reads the whole context. Safe: the " ++
-    "edits are already applied; reads run first; effects run in script order and do not run " ++
-    "after a failure";
+pub fn phase_text(phase: Phase) []const u8 {
+    return switch (phase) {
+        .none => "",
+        inline else => |tag| texts.get(
+            .guides,
+            @field(texts.Key(.guides), "phase_" ++ @tagName(tag)),
+        ),
+    };
+}
+
+/// The line that a streak of read-only calls gets, after `prefix`.
+pub fn read_streak(
+    arena: std.mem.Allocator,
+    prefix: []const u8,
+    calls: u32,
+) std.mem.Allocator.Error![]const u8 {
+    const line = try texts.render_alloc(arena, texts.get(.guides, .read_streak), &.{
+        .{ .name = "calls", .text = try arena.print("{d}", .{calls}) },
+    });
+    return std.mem.concat(arena, u8, &.{ prefix, line });
+}
+
+/// The embedded text; `why` gives the one of this session.
+pub const WHY = texts.embedded(.guides, .why);
 /// The why line's clause of the `expect` outcome piece.
-pub const WHY_EXPECT = "; a failure the script does not read stops what comes after it";
+pub const WHY_EXPECT = texts.embedded(.guides, .why_expect);
 pub const DONE_MARK = "Done when:";
 /// The start of the source block a failed verification may carry: its paths are no failures.
 pub const CONTEXT_HEAD = "Source at the failures:";
 /// The changed line when every changed file is a doc: no tests cover a doc.
-pub const DOCS_ONLY = "Every changed file is a doc: no tests to run. If the request names a " ++
-    "check for them, run it once; else answer.";
+pub const DOCS_ONLY = texts.embedded(.guides, .docs_only);
 
 pub const Composite = enum {
     /// A compile check failed.
@@ -189,23 +154,11 @@ pub const Composite = enum {
 };
 
 /// Each composite's introduction; its snippet follows on the next line.
-pub const COMPOSITE_TEXT = std.enums.EnumArray(Composite, []const u8).init(.{
-    .c1 = "If the fix is clear from the check output: one call with the fix, the same check, " ++
-        "then the tests. On a failed check the script prints the report, reads the failing " ++
-        "lines, then revert(m) undoes the fix, so the next call starts from the file as it is " ++
-        "now.",
-    .c2 = "If this output does not show the cause: one call reads the failing assertion, the " ++
-        "code under test (the first frame outside the test file) and the places that set the " ++
-        "asserted value. Reads change nothing; the fix comes in the next call.",
-    .c4 = "If you have candidate fixes for the same lines: one call tries each with the test " ++
-        "that failed and keeps the first that passes; revert(m) puts the file back after a " ++
-        "failed try, so if none passes, the file is as it is now.",
-    .c7 = "The check passed after the last edit, so it does not run again. Run tests{packages=...} " ++
-        "once; if ok=true, stop and answer concisely.",
-    .c9 = "If the new test reproduces a bug that is not fixed yet: one call sees it fail, " ++
-        "applies the fix and sees it pass. With expect=\"fail\", a pass before the fix stops " ++
-        "the script before the edit.",
-});
+pub const COMPOSITE_TEXT = texts.embedded_array(Composite, .guides, "composite_");
+
+pub fn composite_text(composite: Composite) []const u8 {
+    return texts.get_tag(.guides, "composite_", Composite, composite);
+}
 
 /// The resume line of a kept run that a failed check stopped.
 pub const RESUME_MARK = "resume: run r";
@@ -220,8 +173,3 @@ pub fn read_streak_milestone(streak: u32) bool {
     }
     return streak > 25 and (streak - 25) % 10 == 0;
 }
-
-pub const READ_STREAK_FMT =
-    "{d} consecutive read-only calls with no edit, delegation, or answer yet. " ++
-    "If you already located the cause or target, act now (edit, start a workflow, or answer); " ++
-    "if user scope is ambiguous, call ask_user{{}} now instead of reading more files.";

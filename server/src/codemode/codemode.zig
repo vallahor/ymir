@@ -79,6 +79,7 @@ const loop_brake = @import("loop_brake.zig");
 const path_miss_guard = @import("path_miss_guard.zig");
 const discovery = @import("discovery.zig");
 const topics = @import("../prompts/topics.zig");
+const prompt_texts = @import("../prompts/texts.zig");
 const recent_text = @import("recent_text.zig");
 const bash_known = @import("../harness/bash_known.zig");
 const lua_parsers = @import("lua_parsers.zig");
@@ -1996,6 +1997,7 @@ fn script_tools(arena: Allocator, catalog: Catalog) Allocator.Error![]const Tool
     for (all) |tool| {
         if (!tool.listed) continue;
         out[count] = tool;
+        out[count].description = try prompt_texts.tool_text(arena, tool.description);
         count += 1;
     }
     std.sort.insertion(Tool, out[0..count], {}, script_before);
@@ -2016,9 +2018,9 @@ fn run_tools(
     if (bash_preferred) |preferred| {
         for (out[0..listed.len]) |*tool| {
             if (harness_catalog.kind_of(tool.name) == .bash) {
-                const base = harness_catalog.SCRIPT_BASH_DESCRIPTION;
+                const base = prompt_texts.get(.tools, .bash);
                 tool.description = if (preferred)
-                    base ++ " " ++ @import("description.zig").BASH_PREFERENCE
+                    try arena.print("{s} {s}", .{ base, prompt_texts.get(.tools, .bash_preference) })
                 else
                     base;
                 break;

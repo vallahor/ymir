@@ -43,15 +43,6 @@ pub const ParseResult = union(enum) {
     failed: Outcome,
 };
 
-pub const SYSTEM_PROMPT =
-    "Classify each user message into one or more entries with kind " ++
-    "\"request\", \"constraint\", or \"ack\". " ++
-    "Return ONLY a JSON array of objects: " ++
-    "[{\"id\": <number>, \"kind\": \"request\"|\"constraint\"|\"ack\", " ++
-    "\"span\": \"<verbatim substring>\"}]. " ++
-    "Every span MUST be an exact verbatim substring copied from that message's text. " ++
-    "Do not paraphrase, invent text, or add commentary.";
-
 /// Formats untriaged `said` rows as a JSON array for the keeper prompt.
 pub fn request_text(arena: Allocator, rows: []const backlog.Item) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);

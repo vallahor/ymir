@@ -4,6 +4,7 @@
 //! (`Runner.reload_poll`) and puts the summary in the slot, and the call returns it.
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const agent_module = @import("agent.zig");
@@ -13,8 +14,7 @@ const agent_tools = @import("../agent/tools.zig");
 /// Lua-only: codemode calls it, the provider never sees it.
 pub const TOOL: catalog.Tool = .{
     .name = "reload_settings",
-    .description = "Read the settings files, skills, checks, plugins and MCP servers again " ++
-        "now; returns what changed. Codemode only.",
+    .description = prompt_texts.embedded(.tools, .reload_settings),
     .schema_json = "{\"type\":\"object\",\"properties\":{}}",
     .effect = .process,
     // The schema names no field: codemode drops each field given, with a note.

@@ -8,6 +8,7 @@
 const AgentTool = @This();
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const types = @import("../providers/types.zig");
@@ -101,18 +102,7 @@ role_caps: codemode.CapabilitySet = .empty,
 
 pub const NAME = @import("tool_names.zig").CODEMODE_NAME;
 
-pub const DESCRIPTION =
-    "Runs one Lua 5.4 script composing Ymir's bare globals (read{}, edit{}, write{}, grep{}, " ++
-    "files{}, symbols{}, db{}, git{}, run{}, http{}, help(), continue{}, " ++
-    "mcp.<server>.<tool>{}). Native permissions and validation still apply; completed effects " ++
-    "are not rolled back.\n" ++
-    "Calls: call built-ins directly without prefixes (all core tools return tables with .text, " ++
-    "except write{} which returns a string receipt). expect=\"ok\" (default) raises on a failure; " ++
-    "expect=\"fail\" or \"any\" returns it. A failure the script does not read (r.ok, r.exit " ++
-    "and the other outcome fields) stops the run before the next call with an effect; reads " ++
-    "still run.\n" ++
-    "Output: text(v) and print(v) emit; return v ends with v. Syntax errors and unknown calls " ++
-    "run no code.";
+pub const DESCRIPTION = prompt_texts.embedded(.tools, .codemode);
 
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"," ++

@@ -20,6 +20,7 @@ const description = @import("../codemode/description.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const cache_watch = @import("cache_watch.zig");
 const prompts = @import("../prompts/system.zig");
+const prompt_texts = @import("../prompts/texts.zig");
 
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -74,40 +75,48 @@ pub const Role = enum {
 /// The outcome line of a head: the guide's, the template's when the guide is off, or none.
 const OutcomeLine = enum { none, tpl, guide };
 
-fn role_text(comptime role: Role) []const u8 {
-    return switch (role) {
-        .main => PROMPT_MAIN,
-        .orchestrator => PROMPT_ORCHESTRATOR,
-        .subagent => PROMPT_SUBAGENT,
-        .reviewer => PROMPT_REVIEWER,
-        .eval => PROMPT_EVAL,
-        .summarize => PROMPT_SUMMARIZE,
-        .oracle => PROMPT_ORACLE,
-    };
+fn role_text(role: Role) []const u8 {
+    return prompt_texts.get(.system, switch (role) {
+        .main => .role_main,
+        .orchestrator => .role_orchestrator,
+        .subagent => .role_subagent,
+        .reviewer => .role_reviewer,
+        .eval => .role_eval,
+        .summarize => .role_summarize,
+        .oracle => .role_oracle,
+    });
 }
 
-/// The common head for the role's capabilities, the outcome line, the role text and the guide
-/// line: read-only roles get no edit text.
-fn head_text(comptime role: Role, comptime line: OutcomeLine) []const u8 {
-    const tpl = if (line == .tpl) "\n" ++ OUTCOME_TPL else "";
-    const guide = if (line == .guide and role.can_edit()) PROMPT_GUIDE else "";
-    const head = if (role.can_edit()) PROMPT_HEAD else PROMPT_HEAD_READ;
-    return head ++ tpl ++ role_text(role) ++ guide;
-}
-
-/// The fixed head of `role` with the outcome pieces in force.
-pub fn head_of(role: Role, pieces: outcome_pieces.Pieces) []const u8 {
+/// The fixed head of `role` with the outcome pieces in force: the common head for the role's
+/// capabilities, the outcome line, the role text and the guide line. Read-only roles get no edit
+/// text.
+pub fn head_of(
+    arena: std.mem.Allocator,
+    role: Role,
+    pieces: outcome_pieces.Pieces,
+) std.mem.Allocator.Error![]const u8 {
     const line: OutcomeLine = if (pieces.contains(.guide))
         .guide
     else if (pieces.contains(.tpl))
         .tpl
     else
         .none;
-    return switch (role) {
-        inline else => |known_role| switch (line) {
-            inline else => |known_line| comptime head_text(known_role, known_line),
-        },
-    };
+    return std.mem.concat(arena, u8, &.{
+        prompt_texts.get(.system, if (role.can_edit()) .head_edit else .head_read),
+        if (line == .tpl) "\n" else "",
+        if (line == .tpl) prompt_texts.get(.system, .outcome) else "",
+        role_text(role),
+        if (line == .guide and role.can_edit()) prompt_texts.get(.system, .guide) else "",
+    });
+}
+
+/// Whether `head` is the head of a role that cannot edit.
+pub fn reads_only(head: []const u8) bool {
+    const read = prompt_texts.get(.system, .head_read);
+    const edit = prompt_texts.get(.system, .head_edit);
+    if (!std.mem.startsWith(u8, head, read)) return false;
+    // One text can start with the other after an override: the longer match is the head.
+    return read.len > edit.len or !std.mem.startsWith(u8, head, edit);
 }
 
 /// Only a PowerShell session adds a shell note to the system prompt.
@@ -117,15 +126,17 @@ pub fn shell_head(
     pieces: outcome_pieces.Pieces,
     version: ?@import("../harness/procs.zig").PowerShellVersion,
 ) std.mem.Allocator.Error![]const u8 {
-    const base = head_of(role, pieces);
+    const base = try head_of(arena, role, pieces);
     const powershell = version orelse return base;
     // pi 1.6.0 dist/core/tools/powershell.js:12-14 supplies the prompt snippet.
-    return arena.print("{s}\n\nExecute PowerShell commands with run{{}} in codemode " ++
-        "(powershell when direct). Commands run in {s}.", .{ base, powershell.label() });
+    const note = try prompt_texts.render_alloc(arena, prompt_texts.get(.system, .powershell), &.{
+        .{ .name = "version", .text = powershell.label() },
+    });
+    return std.mem.concat(arena, u8, &.{ base, note });
 }
 
-/// The head of the main role with the default outcome pieces: fixed text only.
-pub const HEAD_MAIN = head_text(.main, .guide);
+/// The embedded head of the main role with the default outcome pieces: fixed text only.
+pub const HEAD_MAIN = PROMPT_HEAD ++ PROMPT_MAIN ++ PROMPT_GUIDE;
 
 /// The most instruction files in the tail.
 pub const INSTRUCTIONS_MAX: u32 = 32;
@@ -317,7 +328,7 @@ pub const Prefix = struct {
 pub fn preferred_of(tools: []const types.ToolSchema) bool {
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, "codemode"))
-            return std.mem.startsWith(u8, tool.description, description.INTRO);
+            return std.mem.startsWith(u8, tool.description, prompt_texts.get(.codemode, .intro));
     }
     return false;
 }
@@ -574,13 +585,16 @@ test "codemode_api_descriptions: the description and the head teach plain calls"
 }
 
 test "agent prompt: outcome pieces toggle template and guide lines" {
-    try testing.expectEqualStrings(HEAD_MAIN, head_of(.main, outcome_pieces.DEFAULT));
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try testing.expectEqualStrings(HEAD_MAIN, try head_of(arena, .main, outcome_pieces.DEFAULT));
 
-    const none = head_of(.subagent, .empty);
+    const none = try head_of(arena, .subagent, .empty);
     try testing.expect(std.mem.find(u8, none, OUTCOME_TPL) == null);
     try testing.expect(std.mem.find(u8, none, PROMPT_GUIDE) == null);
 
-    const tpl_only = head_of(.subagent, .initOne(.tpl));
+    const tpl_only = try head_of(arena, .subagent, .initOne(.tpl));
     const tpl_pos = std.mem.find(u8, tpl_only, OUTCOME_TPL) orelse
         return error.TestExpectedSubstring;
     const subagent_pos = std.mem.find(u8, tpl_only, PROMPT_SUBAGENT) orelse
@@ -588,12 +602,12 @@ test "agent prompt: outcome pieces toggle template and guide lines" {
     try testing.expect(tpl_pos < subagent_pos);
     try testing.expect(std.mem.find(u8, tpl_only, PROMPT_GUIDE) == null);
 
-    const oracle_guide = head_of(.oracle, .initOne(.guide));
+    const oracle_guide = try head_of(arena, .oracle, .initOne(.guide));
     try testing.expect(std.mem.find(u8, oracle_guide, PROMPT_ORACLE) != null);
     try testing.expect(std.mem.find(u8, oracle_guide, PROMPT_GUIDE) == null);
     try testing.expect(std.mem.find(u8, oracle_guide, OUTCOME_TPL) == null);
 
-    const guide_only = head_of(.subagent, .initOne(.guide));
+    const guide_only = try head_of(arena, .subagent, .initOne(.guide));
     const sub_pos = std.mem.find(u8, guide_only, PROMPT_SUBAGENT) orelse
         return error.TestExpectedSubstring;
     const guide_pos = std.mem.find(u8, guide_only, PROMPT_GUIDE) orelse
@@ -601,13 +615,16 @@ test "agent prompt: outcome pieces toggle template and guide lines" {
     try testing.expect(sub_pos < guide_pos);
     try testing.expect(std.mem.find(u8, guide_only, OUTCOME_TPL) == null);
 
-    const both = head_of(.subagent, .init(.{ .tpl = true, .guide = true }));
+    const both = try head_of(arena, .subagent, .init(.{ .tpl = true, .guide = true }));
     try testing.expectEqualStrings(guide_only, both);
     try testing.expect(std.mem.find(u8, both, OUTCOME_TPL) == null);
     try testing.expect(std.mem.find(u8, both, PROMPT_GUIDE) != null);
 }
 
 test "agent prompt: read-only heads carry no edit, claim or delegation text" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
     const ro_roles = [_]Role{ .reviewer, .eval, .oracle, .summarize };
     const forbidden = [_][]const u8{
         "claim{}",
@@ -617,12 +634,12 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
         "edit{paths=r.qid}",
     };
     for (ro_roles) |role| {
-        const head = head_of(role, .initOne(.guide));
+        const head = try head_of(arena, role, .initOne(.guide));
         for (forbidden) |needle| {
             try testing.expect(std.mem.find(u8, head, needle) == null);
         }
     }
-    const sub = head_of(.subagent, .initOne(.guide));
+    const sub = try head_of(arena, .subagent, .initOne(.guide));
     try testing.expect(std.mem.find(u8, sub, "seen=true") != null);
     try testing.expect(std.mem.find(u8, sub, "Done when:") != null);
     try testing.expect(std.mem.find(u8, sub, "Delegate work") == null);
@@ -803,9 +820,12 @@ test "PowerShell preference: the rendered codemode head keeps the preference" {
 
 // reference: src/agent_core/guide_test.odin:450
 test "agent prompt: the guide line only under its piece; without it the same prompt" {
-    const off = head_of(.main, .empty);
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const off = try head_of(arena, .main, .empty);
     try testing.expect(std.mem.find(u8, off, PROMPT_GUIDE) == null);
-    const on = head_of(.main, .initOne(.guide));
+    const on = try head_of(arena, .main, .initOne(.guide));
     try testing.expectEqual(1, std.mem.count(u8, on, PROMPT_GUIDE));
     const rest = try std.mem.replaceOwned(u8, testing.allocator, on, PROMPT_GUIDE, "");
     defer testing.allocator.free(rest);
@@ -839,19 +859,25 @@ test "agent prompt: tail includes Run output folder only when set" {
 }
 
 test "orch-verbs eval: the eval head holds the eval role text" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
     const role = std.meta.stringToEnum(Role, "eval") orelse return error.TestExpectedEqual;
     try testing.expectEqual(description.Form.subagent, role.form());
     try testing.expect(std.mem.startsWith(u8, PROMPT_EVAL, "\n\nRole: eval."));
-    const head = head_of(role, .empty);
+    const head = try head_of(arena, role, .empty);
     try testing.expect(std.mem.endsWith(u8, head, PROMPT_EVAL));
     try testing.expect(std.mem.startsWith(u8, head, PROMPT_HEAD_READ));
 }
 
 test "orch-verbs summarize: the summarizer head holds the summarizer role text" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
     const role: Role = .summarize;
     try testing.expectEqual(description.Form.subagent, role.form());
     try testing.expect(std.mem.startsWith(u8, PROMPT_SUMMARIZE, "\n\nRole: summarizer."));
-    const head = head_of(role, .empty);
+    const head = try head_of(arena, role, .empty);
     try testing.expect(std.mem.endsWith(u8, head, PROMPT_SUMMARIZE));
 }
 
@@ -889,8 +915,11 @@ test "agent prompt: tail includes Model line only when Parts.model is provided" 
 }
 
 test "agent prompt: the head omits language_style and keeps the MUST and ONLY run{} rules" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
     for (std.meta.tags(Role)) |role| {
-        const head = head_of(role, outcome_pieces.DEFAULT);
+        const head = try head_of(arena, role, outcome_pieces.DEFAULT);
         try testing.expect(std.mem.find(u8, head, "<language_style>") == null);
         try testing.expect(std.mem.find(u8, head, "MUST: use codemode built-ins") != null);
         try testing.expect(std.mem.find(

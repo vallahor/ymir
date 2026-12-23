@@ -13,6 +13,7 @@ const Value = std.json.Value;
 const helpers = @import("../codemode/helpers.zig");
 const shell_words = @import("../platform/shell_words.zig");
 const prompts = @import("../prompts/guides.zig");
+const prompt_texts = @import("../prompts/texts.zig");
 
 pub const Phase = prompts.Phase;
 pub const TEXT = prompts.PHASE_TEXT;
@@ -323,8 +324,8 @@ pub const State = struct {
     /// order of effects in a script do not change between the lines of one request.
     fn write_why(state: *const State, w: *Writer) Writer.Error!void {
         if (state.why_sent) return;
-        const why_expect = if (state.expect) WHY_EXPECT else "";
-        try w.print("\n{s}{s}.", .{ WHY, why_expect });
+        const why_expect = if (state.expect) prompt_texts.get(.guides, .why_expect) else "";
+        try w.print("\n{s}{s}.", .{ prompt_texts.get(.guides, .why), why_expect });
     }
 
     /// The verification without a done call: tests{} with a declared runner, else a steps{}
@@ -338,7 +339,7 @@ pub const State = struct {
 
     /// The Failed line's head: "The verification failed[ at LOC] after the edits of FILES".
     pub fn write_failed_head(state: *const State, w: *Writer) Writer.Error!void {
-        try w.writeAll(TEXT.get(.failed));
+        try w.writeAll(prompts.phase_text(.failed));
         if (state.fail_loc.len > 0) try w.print(" at {s}", .{state.fail_loc});
         try w.writeAll(" after the edits of ");
         try state.write_files(w);
@@ -376,16 +377,16 @@ pub const State = struct {
         else
             "<the failing file>";
         switch (state.phase) {
-            .none, .explore, .hard => try w.writeAll(TEXT.get(state.phase)),
+            .none, .explore, .hard => try w.writeAll(prompts.phase_text(state.phase)),
             .changed => {
-                try w.writeAll(TEXT.get(.changed));
+                try w.writeAll(prompts.phase_text(.changed));
                 try state.write_files(w);
                 if (composite.len > 0) {
                     try w.print(". {s}", .{composite});
                     return state.write_why(w);
                 }
                 if (state.done_call.len == 0 and state.docs_only())
-                    return w.print(". {s}", .{DOCS_ONLY});
+                    return w.print(". {s}", .{prompt_texts.get(.guides, .docs_only)});
                 try w.writeAll(". Next, one call that verifies and reads a failure in the same " ++
                     "script:\nlocal r = ");
                 try state.write_verify_call(w);
@@ -409,7 +410,7 @@ pub const State = struct {
                 try state.write_why(w);
             },
             .checked => {
-                try w.print("{s} of ", .{TEXT.get(.checked)});
+                try w.print("{s} of ", .{prompts.phase_text(.checked)});
                 try state.write_recent(w);
                 try w.writeAll(
                     ". If it covers the request, answer; else run the one that does, once.",
@@ -420,7 +421,7 @@ pub const State = struct {
                     state.done_call
                 else
                     "a declared check that covers the changed files";
-                try w.print("{s}{s} passed after the last edit of ", .{ TEXT.get(.done), what });
+                try w.print("{s}{s} passed after the last edit of ", .{ prompts.phase_text(.done), what });
                 try state.write_recent(w);
                 try w.writeAll(". Next: the steps the request still asks for, then answer; a " ++
                     "wider run repeats a passed check and costs a round trip.");

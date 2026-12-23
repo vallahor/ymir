@@ -1,6 +1,7 @@
 //! Structure for the files named by the script's grep hits. No provider tool uses this route.
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
 const read_defs = @import("read_defs.zig");
@@ -19,11 +20,7 @@ const FILE_BYTES_MAX = 4 << 20;
 const INPUT_BYTES_MAX = 4 << 20;
 
 pub const NAME = "code_outline";
-pub const DESCRIPTION =
-    "Data side of structured grep items (the enclosing declaration and the kind of" ++
-    " each {path, line, col}), of reference queries (refs={name, paths}) and of te" ++
-    "xt lookups (where={text, hits=[{path, line}], max}). Use grep{...} or query{fr" ++
-    "om=\"refs\", ...}.";
+pub const DESCRIPTION = prompt_texts.embedded(.tools, .code_outline);
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"" ++
     "type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"ty" ++

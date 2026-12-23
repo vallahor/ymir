@@ -2172,12 +2172,9 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
 });
 
-pub const DATA_POINTER = prompts.DATA_POINTER;
 pub const EXAMPLES = prompts.EXAMPLES;
 pub const ARGS_OF = std.StaticStringMap([]const u8).initComptime(.{.{ "check", "check" }});
-pub const PLAN_ACTIONS = prompts.PLAN_ACTIONS;
 pub const TOOL_RETURNS_JSON =
     "[{\"mode\":\"text\",\"when\":\"default\",\"shape\":\"string\"},{\"mode\":\"data\",\"when\":\"structured=true\",\"shape\":\"table\",\"required\":[\"text\"],\"optional\":[\"metadata\",\"navigation\"]}]";
 pub const UNKNOWN_RETURNS_JSON =
     "[{\"unknown\":true}]";
-pub const WORKFLOW_GUIDE = prompts.WORKFLOW_GUIDE;

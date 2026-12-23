@@ -30,6 +30,7 @@ const NestedOp = @import("../codemode/NestedOp.zig");
 const tool_names = @import("../codemode/tool_names.zig");
 const Tools = @import("tools.zig").Tools;
 const prompts = @import("../prompts/guides.zig");
+const texts = @import("../prompts/texts.zig");
 
 gpa: Allocator,
 fired: std.enums.EnumArray(Kind, u8) = .initFill(0),
@@ -443,10 +444,7 @@ pub fn turn(
         } else {
             guide.read_only_streak +|= 1;
             if (prompts.read_streak_milestone(guide.read_only_streak)) {
-                streak_line = try arena.print(
-                    PREFIX ++ prompts.READ_STREAK_FMT,
-                    .{guide.read_only_streak},
-                );
+                streak_line = try prompts.read_streak(arena, PREFIX, guide.read_only_streak);
             }
         }
     } else if (!context.can_edit) {
@@ -636,7 +634,7 @@ pub fn hint(
     }
     if (repeat_tests_hit and !guide.phase.batch_edit and !explored and guide.pick(.repeat_tests)) {
         guide.clear_prev_reads();
-        return TEXT.get(.repeat_tests);
+        return prompts.text(.repeat_tests);
     }
     if (guide.phase.batch_edit or guide.failed or explored) {
         guide.clear_prev_reads();
@@ -669,7 +667,7 @@ pub fn hint(
     if (id_count >= 2 and guide.pick(.subagents)) return format_text(
         arena,
         "{s}\ntext(subagent.status{{activity=true}})",
-        .{TEXT.get(.subagents)},
+        .{prompts.text(.subagents)},
     );
 
     for (calls) |call| {
@@ -684,20 +682,20 @@ pub fn hint(
                 "{s}\nlocal j = run{{cmd=[=[<the command that starts the job>]=], " ++
                     "background=true}}.job\nlocal r = wait_for{{job=j, " ++
                     "match=\"<the line that means done>\", seconds={d}}}\ntext(r.tail)",
-                .{ TEXT.get(.wait), wait },
+                .{ prompts.text(.wait), wait },
             );
             return format_text(
                 arena,
                 "{s}\nlocal r = wait_for{{path=\"<the file it waits for>\", " ++
                     "match=\"<the line that means done>\", seconds={d}}}\ntext(r.tail)",
-                .{ TEXT.get(.wait), wait },
+                .{ prompts.text(.wait), wait },
             );
         }
         const form = try context.tools.root_hint(arena, command);
         if (form.len > 0 and guide.pick(.root)) return format_text(
             arena,
             "{s}\n{s}",
-            .{ TEXT.get(.root), form },
+            .{ prompts.text(.root), form },
         );
     }
 
@@ -714,11 +712,10 @@ pub fn hint(
         ) or std.mem.find(u8, text_of(args, "task"), scope) != null;
         if (covers and guide.pick(.clone)) {
             var out: Writer.Allocating = .init(arena);
-            fill(
-                &out.writer,
-                TEXT.get(.clone),
-                &.{ guide.scout_id, scope },
-            ) catch return error.OutOfMemory;
+            texts.render(&out.writer, prompts.text(.clone), &.{
+                .{ .name = "id", .text = guide.scout_id },
+                .{ .name = "scope", .text = scope },
+            }) catch return error.OutOfMemory;
             out.writer.writeAll(
                 "\nsubagent.code{task=[=[<goal, scope, check, report>]=], query={{clone=",
             ) catch return error.OutOfMemory;
@@ -730,9 +727,9 @@ pub fn hint(
 
     const search = try guide.hint_search(arena, context, calls, explored);
     if (search.len > 0 and guide.pick(.search)) return search;
-    if (sliced_hit and guide.pick(.sliced_read)) return TEXT.get(.sliced_read);
+    if (sliced_hit and guide.pick(.sliced_read)) return prompts.text(.sliced_read);
     if (combined_reads.len > 0 and guide.single_read_enabled and guide.pick(.single_read)) {
-        return format_text(arena, "{s}\n{s}", .{ TEXT.get(.single_read), combined_reads });
+        return format_text(arena, "{s}\n{s}", .{ prompts.text(.single_read), combined_reads });
     }
     const body = try hint_body(arena, calls);
     if (body.len > 0 and guide.pick(.body)) return body;
@@ -967,7 +964,7 @@ fn hint_old_text_edit(
         if (text_of(args, "find").len == 0) continue;
         if (!guide.read_covers(path, edit_matched_line(call.text))) continue;
         if (guide.pick(.old_text_edit)) {
-            return arena.print("{s}{s}", .{ PREFIX, TEXT.get(.old_text_edit) });
+            return arena.print("{s}{s}", .{ PREFIX, prompts.text(.old_text_edit) });
         }
     }
     return "";
@@ -1022,7 +1019,7 @@ const SearchQuery = struct { path: []const u8, pattern: []const u8 };
 /// it is in. read{qid=} of a grep gives the hit files, not the definitions.
 fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Error!void {
     assert(queries.len > 0);
-    try w.print("Hits in {d} files, shown as lines. {s}", .{ files, TEXT.get(.search) });
+    try w.print("Hits in {d} files, shown as lines. {s}", .{ files, prompts.text(.search) });
     for (queries) |query| {
         try w.writeAll("\ntext(grep{pattern=");
         try quote(w, query.pattern);
@@ -1078,7 +1075,10 @@ fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const 
     const base = source[if (std.mem.findScalarLast(u8, source, '/')) |slash| slash + 1 else 0..];
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
-    fill(w, TEXT.get(.tests), &.{ base, test_path }) catch return error.OutOfMemory;
+    texts.render(w, prompts.text(.tests), &.{
+        .{ .name = "file", .text = base },
+        .{ .name = "test_path", .text = test_path },
+    }) catch return error.OutOfMemory;
     w.writeAll("\ntext(read{path=") catch return error.OutOfMemory;
     quote(w, test_path) catch return error.OutOfMemory;
     w.print("{s}}})\n<your next reads>", .{outline}) catch return error.OutOfMemory;
@@ -1251,7 +1251,7 @@ fn write_edits(
     new: []const u8,
     insert: []const u8,
 ) Writer.Error!void {
-    try w.print("{s}{s}\n", .{ PREFIX, TEXT.get(.edits) });
+    try w.print("{s}{s}\n", .{ PREFIX, prompts.text(.edits) });
     const pattern = if (grep) |g| text_of(g, "pattern") else "";
     if (pattern.len > 0) {
         const path = relative(text_of(grep.?, "path"), context.cwd);
@@ -1842,19 +1842,6 @@ fn format_text(arena: Allocator, comptime format: []const u8, args: anytype) err
     return arena.print(format, args);
 }
 
-/// Writes `text` with each `%s` replaced by the next of `args`.
-pub fn fill(w: *Writer, text: []const u8, args: []const []const u8) Writer.Error!void {
-    var rest = text;
-    var index: usize = 0;
-    while (std.mem.find(u8, rest, "%s")) |at| : (index += 1) {
-        assert(index < args.len);
-        try w.writeAll(rest[0..at]);
-        try w.writeAll(args[index]);
-        rest = rest[at + 2 ..];
-    }
-    try w.writeAll(rest);
-}
-
 /// A Lua string literal in double quotes.
 pub fn quote(w: *Writer, text: []const u8) Writer.Error!void {
     try w.writeByte('"');
@@ -1985,7 +1972,7 @@ fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u
     if (model_text.is_body_report(call.text)) return "";
     const snippet = try definitions(arena, call.text, text_of(args, "path"));
     if (snippet.len == 0) return "";
-    return format_text(arena, "{s}\n{s}", .{ TEXT.get(.body), snippet });
+    return format_text(arena, "{s}\n{s}", .{ prompts.text(.body), snippet });
 }
 
 /// The read of a grep's enclosing definitions ("  [in Name first-last" tags, or the table

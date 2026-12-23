@@ -15,6 +15,7 @@ const grammars = @import("../syntax/grammars.zig");
 const languages = @import("../settings/languages.zig");
 const Store = @import("../syntax/installer.zig");
 const description = @import("description.zig");
+const texts = @import("../prompts/texts.zig");
 
 /// Bytes read from `git ls-files -z` and counted by `file_types` at most.
 pub const LISTING_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -341,8 +342,9 @@ pub const Block = struct {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, NOTICE);
         try out.appendSlice(arena, now);
-        if (covers_in(now, .tree_sitter) and std.mem.find(u8, sent, description.TS_LINE) == null) {
-            try out.appendSlice(arena, std.mem.trimStart(u8, description.TS_LINE, " "));
+        const ts_line = texts.get(.codemode, .ts_line);
+        if (covers_in(now, .tree_sitter) and std.mem.find(u8, sent, ts_line) == null) {
+            try out.appendSlice(arena, std.mem.trimStart(u8, ts_line, " "));
         }
         return out.items;
     }

@@ -1,5 +1,6 @@
 //! Schemas at the model boundary. Harness and script contracts remain separate.
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const ToolSchema = @import("../providers/types.zig").ToolSchema;
 const Kind = @import("../harness/catalog.zig").Kind;
 
@@ -11,8 +12,7 @@ pub fn harness(kind: Kind) ToolSchema {
 /// `staged` the line about an edits item written against the original file.
 pub fn edit(near: bool, staged: bool) ToolSchema {
     return EDIT[@intFromBool(near)][@intFromBool(staged)];
-}
-// reference: src/agent_core/edit_near_test.odin:10
+} // reference: src/agent_core/edit_near_test.odin:10
 test "model tools: near adds two fields and extends the edit description" {
     const near = edit(true, false);
     try std.testing.expectEqual(
@@ -26,10 +26,9 @@ test "model tools: near adds two fields and extends the edit description" {
     );
 }
 
-const EDIT_TEXT = "Edit exact text; each old must match once. Batch edits[].";
-const EDIT_NEAR = " near=LINE picks the match closest to that line.";
-const EDIT_STAGED = " An edits item written against the original file applies there when it " ++
-    "overlaps no earlier item.";
+const EDIT_TEXT = prompt_texts.embedded(.tools, .edit);
+const EDIT_NEAR = prompt_texts.embedded(.tools, .edit_near);
+const EDIT_STAGED = prompt_texts.embedded(.tools, .edit_staged);
 const NEAR_FIELD = "\"near\":{\"type\":\"integer\",\"description\":\"line of the wanted match " ++
     "when old repeats\"},";
 
@@ -69,15 +68,7 @@ pub fn extra(kind: Extra) ToolSchema {
 const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
     .read = .{
         .name = "read",
-        .description = "Read numbered lines (page with offset/limit). symb" ++
-            "ol= one definition (part of a name lists matches);" ++
-            " symbols=[...] several; outline=true lists definit" ++
-            "ions (a folder: per file); kinds filters, body=tru" ++
-            "e reads bodies. With symbol=: skeleton=true elides" ++
-            " child bodies; callees/callers=true list what it c" ++
-            "alls and what calls it. A missing file with symbol" ++
-            "(s) searches its directory, then the project; repo" ++
-            "rts the missing path and actual matches.",
+        .description = prompt_texts.embedded(.tools, .read),
         .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"str" ++
             "ing\",\"description\":\"file or folder\"},\"symbol\":{\"ty" ++
             "pe\":\"string\",\"description\":\"Foo or Parent.Foo\"},\"s" ++
@@ -95,7 +86,7 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
     },
     .write = .{
         .name = "write",
-        .description = "Create or overwrite a file with the whole content.",
+        .description = prompt_texts.embedded(.tools, .write),
         .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"str" ++
             "ing\"},\"content\":{\"type\":\"string\"},\"append\":{\"type\"" ++
             ":\"string\"}},\"required\":[\"path\"]}",
@@ -105,13 +96,7 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
     .powershell = @import("../harness/catalog.zig").schemas_for(.v7)[@backingInt(Kind.bash)],
     .bash = .{
         .name = "bash",
-        .description = "Run bash -c in the project; capped output, timeout" ++
-            " in seconds (default 120). background=true returns" ++
-            " a job id at once; job=ID gives its state and outp" ++
-            "ut tail (status_only=true requires job and omits o" ++
-            "utput reads/fields; kill=true still cancels), wait" ++
-            "=N waits up to N s for its end, kill=true ends it." ++
-            " Jobs end with the session or a stop.",
+        .description = prompt_texts.embedded(.tools, .bash),
         .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"" ++
             "string\"},\"timeout\":{\"type\":\"number\"},\"background\":" ++
             "{\"type\":\"boolean\"},\"job\":{\"type\":\"string\"},\"status" ++
@@ -120,13 +105,7 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
     },
     .grep = .{
         .name = "grep",
-        .description = "Regex search of file contents; skips hidden, ignor" ++
-            "ed and binary files. Paths are relative to the wor" ++
-            "king folder (absolute outside it). The text: a sum" ++
-            "mary, then the hits per file (line, role: def/call" ++
-            "/ref..., enclosing definition); expand=\"none\" give" ++
-            "s path:line:text lines, expand=\"definition\" adds s" ++
-            "ignatures, body=true reads the definitions.",
+        .description = prompt_texts.embedded(.tools, .grep),
         .schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"" ++
             "string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"" ++
             "string\"},\"ignoreCase\":{\"type\":\"boolean\"},\"literal\"" ++
@@ -141,9 +120,7 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
     },
     .find = .{
         .name = "find",
-        .description = "Find files by glob pattern. Skips hidden and ignor" ++
-            "ed files the glob does not name. Per folder: \"dir/" ++
-            "\"[n]: a,b (dir+name: a path).",
+        .description = prompt_texts.embedded(.tools, .find),
         .schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"" ++
             "string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":" ++
             "\"integer\",\"minimum\":1,\"maximum\":4294967295,\"descri" ++
@@ -152,7 +129,7 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
     },
     .ls = .{
         .name = "ls",
-        .description = "List a directory.",
+        .description = prompt_texts.embedded(.tools, .ls),
         .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"str" ++
             "ing\"}}}",
     },
@@ -161,10 +138,7 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
 const EXTRA = std.EnumArray(Extra, ToolSchema).init(.{
     .check = .{
         .name = "check",
-        .description = "Check edited code before builds/tests: compiler/ty" ++
-            "pe/lint diagnostics, no tests. paths selects files" ++
-            "/folders; empty checks changes since the last comm" ++
-            "it.",
+        .description = prompt_texts.embedded(.tools, .check),
         .schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"ar" ++
             "ray\",\"items\":{\"type\":\"string\"},\"description\":\"file" ++
             "s/folders; empty = uncommitted changes\"}}}",

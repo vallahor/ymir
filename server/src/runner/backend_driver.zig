@@ -21,6 +21,7 @@
 const BackendDriver = @This();
 
 const std = @import("std");
+const prompt_texts = @import("../prompts/texts.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -2390,7 +2391,7 @@ fn continue_after_drop_locked(self: *BackendDriver) Allocator.Error!void {
     var blocks_arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer blocks_arena.deinit();
     const blocks = try input_to_blocks(blocks_arena.allocator(), .{
-        .text = TRANSPORT_CONTINUE_PROMPT,
+        .text = prompt_texts.get(.system, .transport_continue),
     });
     try self.outputs.ensureUnusedCapacity(self.gpa, 1);
     self.prompt_seq += 1;
@@ -2973,11 +2974,7 @@ fn post_call_envelope_cb(
         try append_envelope_line(arena, &buf, "[ymir status] ", status_text);
     }
     if (streak_nudge > 0) {
-        const nudge_text = try std.fmt.allocPrint(
-            arena,
-            prompt_guides.READ_STREAK_FMT,
-            .{streak_nudge},
-        );
+        const nudge_text = try prompt_guides.read_streak(arena, "", streak_nudge);
         try append_envelope_line(arena, &buf, prompt_guides.PREFIX, nudge_text);
     }
     if (buf.items.len <= 5) return "";
@@ -2995,9 +2992,7 @@ fn can_edit(self: *const BackendDriver) bool {
     if (self.config.codemode_tool) |tool| {
         if (!tool.can_edit()) return false;
     }
-    if (std.mem.startsWith(u8, self.config.system_prompt, prompt_system.PROMPT_HEAD_READ)) {
-        return false;
-    }
+    if (@import("../agent/prompt.zig").reads_only(self.config.system_prompt)) return false;
     return true;
 }
 
@@ -4045,8 +4040,6 @@ fn record_tool_result_log_locked(
 const AGY_LOG_TAIL_BYTES: usize = 4096;
 const TRANSPORT_CONTINUE_NOTE = "Antigravity turn cut by a network transport error; " ++
     "continuing it once";
-const TRANSPORT_CONTINUE_PROMPT = "The connection dropped in the middle of your last turn. " ++
-    "Continue from where you stopped; do not repeat work that is done.";
 const AGY_LOG_DIAG_MAX_BYTES: usize = 240;
 
 fn agy_abort_reason_label(reason: backend.agy_db.AbortReason) []const u8 {
