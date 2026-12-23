@@ -238,6 +238,11 @@ pub const KeyCommand = enum(u8) {
     /// Move the blocks of the timeline's cursor row sideways.
     left,
     right,
+    /// The actions of the open script that has the timeline's cursor.
+    as_executed,
+    wrap,
+    show_all,
+    copy_code,
 };
 
 pub const Span = struct {
@@ -9440,7 +9445,19 @@ pub const App = struct {
                         }
                     }
                 },
-                .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
+                .up,
+                .down,
+                .enter,
+                .new_session,
+                .follow,
+                .copy,
+                .left,
+                .right,
+                .as_executed,
+                .wrap,
+                .show_all,
+                .copy_code,
+                => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
                     // The composer's keys go to its text input.
@@ -9508,7 +9525,16 @@ pub const App = struct {
                 app.intent = .create;
                 app.focus = .composer;
             },
-            .switch_pane, .follow, .copy, .left, .right => {},
+            .switch_pane,
+            .follow,
+            .copy,
+            .left,
+            .right,
+            .as_executed,
+            .wrap,
+            .show_all,
+            .copy_code,
+            => {},
         }
     }
 };
@@ -9559,6 +9585,10 @@ pub fn command_of(key: titan.event.Key, pane: Pane) ?KeyCommand {
             .sidebar => if (key.codepoint == 'n') .new_session else null,
             .timeline => switch (key.codepoint) {
                 'c' => .copy,
+                'e' => .as_executed,
+                'w' => .wrap,
+                'a' => .show_all,
+                's' => .copy_code,
                 ' ' => .enter,
                 else => null,
             },

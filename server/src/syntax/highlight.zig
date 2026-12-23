@@ -1115,11 +1115,15 @@ fn present_fields(
     var budget: Budget = .{};
     var out: std.ArrayList(protocol.Highlight) = .empty;
     const tool = std.meta.stringToEnum(HighlightTool, name);
-    const code = if (tool == .codemode) string_of(args, "code") orelse "" else "";
+    const is_script = tool == .codemode;
+    const code = if (is_script) string_of(args, "code") orelse "" else "";
+    // After a repair the clients show the code that ran.
+    const repaired = if (is_script) string_of(details, "source") orelse "" else "";
+    const shown = if (repaired.len > 0) repaired else code;
     var script: []const Span = &.{};
-    if (code.len > 0) {
+    if (shown.len > 0) {
         if (highlighter) |h| if (h.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-            script = try h.cached_spans_with_mode(arena, grammar, code, &budget, .codemode);
+            script = try h.cached_spans_with_mode(arena, grammar, shown, &budget, .codemode);
         };
     }
     // Only a cut in the output field affects its presentation.
@@ -1139,9 +1143,9 @@ fn present_fields(
         if (details) |d| try nested_highlights(h, arena, d, &budget, &out);
         // The texts of the script take what the output and the patches leave of the budget.
         if (script.len > 0) {
-            script = try h.script_text_spans(arena, code, script, &budget);
+            script = try h.script_text_spans(arena, shown, script, &budget);
             try out.insert(arena, 0, .{
-                .field = .@"args.code",
+                .field = if (repaired.len > 0) .@"result.source" else .@"args.code",
                 .index = 0,
                 .spans = try wire_spans(arena, script),
             });

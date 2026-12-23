@@ -299,6 +299,8 @@ pub const HighlightSpan = [3]u32;
 pub const HighlightField = enum {
     /// A script call's `args.code`.
     @"args.code",
+    /// The `source` of a script call's `result`: the code after a repair, in place of `args.code`.
+    @"result.source",
     /// The `output` of a read with a path.
     output,
     /// The `patch` of a write's or an edit's `result`.
