@@ -990,6 +990,49 @@ test "runner: the queue holds QUEUE_MAX prompts, then turn/start is overloaded" 
     try testing.expect(!runner.busy());
 }
 
+test "runner: a queue/clear that fails keeps each prompt in the queue and in its saved row" {
+    const TEXT_BYTES = 64 * 1024;
+    const FAILURES_MAX = 100;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"mode\":\"queue\",\"input\":{\"text\":\"";
+    // Each text needs its own block of the request's arena.
+    const long: [TEXT_BYTES]u8 = @splat('x');
+    for (0..3) |_| try runner.handle_line(start ++ long ++ "\"}}}");
+    const clear = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"queue/clear\"," ++
+        "\"params\":{\"session\":\"s_1\"}}";
+    const gpa = runner.gpa;
+    defer runner.gpa = gpa;
+    const db = runner.writer.db;
+    // The database refuses the second delete, then no memory at each allocation in turn.
+    try db.exec("CREATE TEMP TRIGGER refused BEFORE DELETE ON main.queue " ++
+        "WHEN (SELECT count(*) FROM queue) = 1 BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    if (runner.handle_line(clear)) |_| return error.Cleared else |_| {}
+    try testing.expectEqual(2, runner.queue.len());
+    try testing.expectEqual(2, try queue_rows(db));
+    try db.exec("DROP TRIGGER refused");
+    for (0..FAILURES_MAX) |fail_index| {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        runner.gpa = failing.allocator();
+        defer runner.gpa = gpa;
+        if (runner.handle_line(clear)) |_| break else |_| {}
+        try testing.expectEqual(2, runner.queue.len());
+        try testing.expectEqual(2, try queue_rows(db));
+    } else return error.NeverCleared;
+    try testing.expectEqual(0, runner.queue.len());
+    try testing.expectEqual(0, try queue_rows(db));
+}
+
+fn queue_rows(db: session.Db) !i64 {
+    var statement = try db.prepare("SELECT count(*) FROM queue");
+    defer statement.finalize();
+    if (!try statement.step()) return error.NoCount;
+    return statement.column_int(0);
+}
+
 test "runner: replay after a turn sends the stored lines; the snapshot reads idle" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
