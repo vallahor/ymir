@@ -330,6 +330,8 @@ tools_expanded: bool = false,
 script_executed: bool = false,
 /// Alt+W: a long line of a script card goes on in the next row.
 script_wrap: bool = false,
+/// Alt+A: the open script cards show all their code, calls and output.
+scripts_full: bool = false,
 /// Ctrl+T: the thinking rows show their whole text, not one line.
 thinking_shown: bool = false,
 /// The load of the session that the launch opened.
@@ -851,6 +853,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.tools_expanded = false;
         app.script_executed = false;
         app.script_wrap = false;
+        app.scripts_full = false;
         app.thinking_shown = false;
         app.branch_len = 0;
         app.cost_unknown = false;
@@ -2833,6 +2836,10 @@ pub fn input(
             },
             'w' => {
                 if (pressed) app.script_wrap = !app.script_wrap;
+                return .stay;
+            },
+            'a' => {
+                if (pressed) app.scripts_full = !app.scripts_full;
                 return .stay;
             },
             'c' => return if (pressed) app.copy_script() else .stay,

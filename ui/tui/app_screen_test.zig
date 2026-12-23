@@ -2162,9 +2162,9 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     defer h.deinit();
 
     var pty: Pty = undefined;
-    try pty.open(120, 46);
+    try pty.open(120, 60);
     defer pty.close();
-    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 46 }) };
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 60 }) };
     defer screen.terminal.deinit(gpa);
     var stream = screen.terminal.vtStream();
     defer stream.deinit();
@@ -2249,21 +2249,14 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     try wait_for_text_event(&screen, &stream, &pty, &tui, "err8");
     try vt_expect_no_inverse(&screen.terminal, 34);
 
-    // 1. Script card: 3 calls + 142ms, 4 lines of the formatted Lua, nested tree children.
+    // 1. The closed script card says what the script did, with no code and no calls.
     try testing.expect(vt_find_ascii(&screen.terminal, "Script") != null);
-    try testing.expect(vt_find_ascii(&screen.terminal, "3 calls") != null);
-    try testing.expect(vt_find_ascii(&screen.terminal, "142ms") != null);
-    // The header has the first line as it ran; the box has a space before the brace.
-    const lua_kw = vt_find_ascii(&screen.terminal, "local b") orelse return error.MissingLuaKw;
-    const lua_path = vt_find_ascii(&screen.terminal, "path = ") orelse return error.MissingLua;
-    try testing.expectEqual(lua_path.y + 2, lua_kw.y);
-    try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x12, 0x11, 0x12);
-    try vt_expect_fg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0xa1, 0x49, 0x5c);
-    try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") == null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "1 edit") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "1 failed call") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "1 read") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "local b") == null);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) == null);
     try testing.expect(vt_find_ascii(&screen.terminal, "Ctrl+O to expand") != null);
-    // Nested children use tree connectors (├─ U+251C, └─ U+2514), not flat col-0 peers.
-    try testing.expect(vt_find_codepoint(&screen.terminal, 0x251C) != null);
-    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null);
 
     // 2. Standalone read output: collapsed to 6 lines + output highlight span.
     const rd_kw = vt_find_ascii(&screen.terminal, "pub") orelse return error.MissingReadKw;
@@ -2299,6 +2292,16 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     try write_all(pty.master, "\x0f");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "err1");
     try testing.expect(vt_find_ascii(&screen.terminal, "r_line8") != null);
+    // The open script card has the formatted Lua with its colors, then its calls as a tree
+    // (├─ U+251C, └─ U+2514).
+    const lua_kw = vt_find_ascii(&screen.terminal, "local b") orelse return error.MissingLuaKw;
+    const lua_path = vt_find_ascii(&screen.terminal, "path = ") orelse return error.MissingLua;
+    try testing.expectEqual(lua_path.y + 2, lua_kw.y);
+    try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x12, 0x11, 0x12);
+    try vt_expect_fg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0xa1, 0x49, 0x5c);
+    try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") != null);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x251C) != null);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null);
     try write_all(pty.master, "\x0f");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "err1");
 
@@ -2361,7 +2364,7 @@ test "tui u2 tools: 80x24 single-child codemode dedup and failed codemode error"
         "{\"id\":\"cm_err\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{" ++
         "\"tool\":\"codemode\",\"duration_ms\":9," ++
         "\"args\":{\"code\":\"bad()\"}," ++
-        "\"error\":\"attempt to call nil\\nstack 2\\nstack 3\\nstack 4\\n" ++
+        "\"error\":\"[script error]\\nattempt to call nil\\nstack 2\\nstack 3\\nstack 4\\n" ++
         "stack 5\\nstack 6\\nstack 7\\nstack 8\"}}]}}";
     try exchange(peer, arena, .@"session/subscribe", snap);
     try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_t80", "Tools80"));
@@ -2380,10 +2383,9 @@ test "tui u2 tools: 80x24 single-child codemode dedup and failed codemode error"
     try wait_for_text_event(&screen, &stream, &pty, &tui, "attempt to call nil");
     try vt_expect_no_inverse(&screen.terminal, 18);
 
-    // Single-child codemode groups child under the card: the command text is in the header and in
-    // the row of the call, and no code box repeats it.
-    try testing.expectEqual(@as(usize, 2), vt_count_ascii(&screen.terminal, "asdf current"));
-    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null); // └─
+    // The closed line of a script with one call has the command, and no row repeats it.
+    try testing.expectEqual(@as(usize, 1), vt_count_ascii(&screen.terminal, "asdf current"));
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) == null); // └─
 
     // Failed codemode displays the first line of the error in danger_text (#ab8386).
     const err_pos = vt_find_ascii(&screen.terminal, "attempt to call nil") orelse
@@ -3522,52 +3524,67 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
     defer rig.deinit();
     const long = "boom " ++ "one two three four five six seven " ++
         "one two three four five six seven END";
-    try send_script(&rig, "s1", .failed, ",\"duration_ms\":9," ++
-        "\"result\":{\"error_line\":2,\"stopped\":false},\"error\":\"" ++ long ++ "\"");
-    try rig.wait_for("boom");
+    try send_script(&rig, "s1", .failed, ",\"duration_ms\":1200," ++
+        "\"result\":{\"error_line\":2},\"error\":\"[script error]\\nno x\\n" ++ long ++ "\"");
+    try rig.wait_for("  ▌   y = 2 …");
     const terminal = &rig.screen.terminal;
+    // The preview of the closed card has one color, with no syntax colors on the tint.
+    const closed = vt_find_ascii(terminal, "text(git{") orelse return error.MissingPreview;
+    try testing.expect(vt_find_ascii(terminal, "local a") == null);
+    const ink = vt_cell_style(terminal, closed.x, closed.y).fg_color.value();
+    for (0..3) |row| {
+        const y = closed.y + @as(u16, @intCast(row));
+        try expect_tinted_row(&rig, y, true);
+        const x = closed.x + @as(u16, if (row == 0) 5 else 2);
+        try testing.expectEqual(ink, vt_cell_style(terminal, x, y).fg_color.value());
+    }
     try write_all(rig.pty.master, "\x0f");
-    // The footer is the card's last row: the frame is complete when it shows.
-    try rig.wait_for("show less · Alt+C copy last script");
+    // The hints are the card's last row: the frame is complete when they show.
+    try rig.wait_for("Alt+W wrap · Alt+C copy code");
     const head = vt_find_ascii(terminal, "Script") orelse return error.MissingCard;
     try testing.expectEqualStrings(
-        "≡ Script  local a = 1                                         1 call · 9ms ✗ ▾\n" ++
-            "  └─ • read a.zig\n" ++
-            "  Show as executed  Alt+E\n" ++
-            "    lua\n" ++
+        "≡ Script  Read a.zig                                         failed · 1.2s ✗ ▾\n" ++
+            "    no x\n" ++
+            "  Code\n" ++
             "    local a = 1\n" ++
             "  ▌ text(git{\n" ++
             "  ▌   x = 1,\n" ++
             "  ▌   y = 2\n" ++
             "  ▌ })\n" ++
             "    b()\n" ++
-            "\n" ++
-            "    output\n" ++
+            "  Executed calls (1)\n" ++
+            "  └─ • read a.zig\n" ++
+            "  Output\n" ++
+            "    [script error]\n" ++
+            "    no x\n" ++
             "    boom one two three four five six seven one two three four five six seven E…\n" ++
-            "                        Alt+W wrap · Ctrl+O show less · Alt+C copy last script\n",
-        try rig.card_rows(head.y, head.y + 13),
+            "                              Alt+E as executed · Alt+W wrap · Alt+C copy code\n",
+        try rig.card_rows(head.y, head.y + 15),
     );
-    for (4..10) |row| {
-        try expect_tinted_row(&rig, head.y + @as(u16, @intCast(row)), row >= 5 and row <= 8);
+    for (3..9) |row| {
+        try expect_tinted_row(&rig, head.y + @as(u16, @intCast(row)), row >= 4 and row <= 7);
     }
-    try vt_expect_fg_rgb(terminal, 4, head.y + 12, 171, 131, 134);
+    try vt_expect_fg_rgb(terminal, 4, head.y + 1, 171, 131, 134);
+    try vt_expect_fg_rgb(terminal, 4, head.y + 14, 171, 131, 134);
 
     // The source as it ran, with the same statement marked, and a long line on two rows.
     try write_all(rig.pty.master, "\x1be\x1bw");
-    try rig.wait_for("no wrap · Ctrl+O show less · Alt+C copy last script");
+    try rig.wait_for("Alt+E formatted · Alt+W no wrap · Alt+C copy code");
     try testing.expectEqualStrings(
-        "  Show formatted  Alt+E\n" ++
-            "    lua\n" ++
+        "  Code\n" ++
             "    local a = 1\n" ++
             "  ▌ text(git{x=1,\n" ++
             "  ▌     y=2})\n" ++
             "    b()\n" ++
-            "\n" ++
-            "    output\n" ++
+            "  Executed calls (1)\n" ++
+            "  └─ • read a.zig\n" ++
+            "  Output\n" ++
+            "    [script error]\n" ++
+            "    no x\n" ++
             "    boom one two three four five six seven one two three four five six seven EN\n" ++
             "    D\n" ++
-            "                     Alt+W no wrap · Ctrl+O show less · Alt+C copy last script\n",
-        try rig.card_rows(head.y + 2, head.y + 12),
+            "                             Alt+E formatted · Alt+W no wrap · Alt+C copy code\n",
+        try rig.card_rows(head.y + 2, head.y + 14),
     );
 
     // Copy gives the bytes that ran, in either view.
@@ -3577,7 +3594,7 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
     try write_all(rig.pty.master, "\x1be\x1bc");
     try rig.wait_for("Copied the last script");
     try testing.expect(std.mem.find(u8, rig.screen.clipboard(), encoded) != null);
-    try rig.wait_for("Show as executed");
+    try rig.wait_for("Alt+E as executed");
     try rig.quit();
 }
 
@@ -3586,13 +3603,13 @@ test "tui script card: a stop is quiet, a time limit or a run limit is a failure
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const Case = struct { reason: []const u8, header: []const u8, failure: bool };
     const cases = [_]Case{
-        .{ .reason = "\"cancelled\"", .header = "1 call · stopped ■ ▸", .failure = false },
-        .{ .reason = "\"steered\"", .header = "1 call · stopped ■ ▸", .failure = false },
-        .{ .reason = "\"timed_out\"", .header = "1 call · timed out ✗ ▸", .failure = true },
-        .{ .reason = "\"run_limit\"", .header = "1 call · limit reached ✗ ▸", .failure = true },
+        .{ .reason = "\"cancelled\"", .header = "stopped ■ ▸", .failure = false },
+        .{ .reason = "\"steered\"", .header = "stopped ■ ▸", .failure = false },
+        .{ .reason = "\"timed_out\"", .header = "timed out ✗ ▸", .failure = true },
+        .{ .reason = "\"run_limit\"", .header = "limit reached ✗ ▸", .failure = true },
         // A reason of a newer server, and none: a plain failure.
-        .{ .reason = "\"new_reason\"", .header = "1 call ✗ ▸", .failure = true },
-        .{ .reason = "null", .header = "1 call ✗ ▸", .failure = true },
+        .{ .reason = "\"new_reason\"", .header = "failed ✗ ▸", .failure = true },
+        .{ .reason = "null", .header = "failed ✗ ▸", .failure = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case.reason});
@@ -3605,8 +3622,11 @@ test "tui script card: a stop is quiet, a time limit or a run limit is a failure
         );
         try send_script(&rig, "s1", .failed, fields);
         try rig.wait_for(case.header);
-        try rig.wait_for("why");
+        // Only a failure says why below the closed line; the output of a stop is in the open card.
         const terminal = &rig.screen.terminal;
+        try testing.expectEqual(case.failure, vt_find_ascii(terminal, "why") != null);
+        if (!case.failure) try write_all(rig.pty.master, "\x0f");
+        try rig.wait_for("why");
         const at = vt_find_ascii(terminal, "why") orelse return error.MissingOutput;
         const color = vt_cell_style(terminal, at.x, at.y).fg_color.value();
         const danger = color == .rgb and

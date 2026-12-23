@@ -1744,8 +1744,9 @@ pub const HelpOverlay = struct {
             .keys = "Alt+E",
             .description = "Show scripts formatted or as executed",
         },
-        .{ .group = .overlays, .keys = "Alt+W", .description = "Wrap or cut long script lines" },
-        .{ .group = .overlays, .keys = "Alt+C", .description = "Copy last script as executed" },
+    .{ .group = .overlays, .keys = "Alt+W", .description = "Wrap or cut long script lines" },
+    .{ .group = .overlays, .keys = "Alt+A", .description = "Show all or less of open scripts" },
+        .{ .group = .overlays, .keys = "Alt+C", .description = "Copy the code of the last script" },
         .{
             .group = .overlays,
             .keys = "Ctrl+T",

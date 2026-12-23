@@ -3,6 +3,7 @@ const std = @import("std");
 const client_file = @import("ymir_client");
 const markdown = client_file.markdown;
 const lua_format = client_file.lua_format;
+const script_card = client_file.script_card;
 const timeline = client_file.timeline;
 const status_file = client_file.status;
 const wire = client_file.wire;
@@ -30,14 +31,14 @@ const CHAT_BYTES_MAX = 2 << 20;
 const CHAT_ITEMS_MAX = 4096;
 const SCROLLBACK_LINES_MAX = 2048;
 const PROMPT_ROWS_MAX = 8;
-const COLLAPSE_CODEMODE_LINES: usize = 4;
-/// Lines of the code, and of the output, that an open script card shows.
-const SCRIPT_LINES_MAX: usize = 4000;
+/// Lines of the code, and of the output, that an open script card shows after Alt+A.
+const SCRIPT_LINES_MAX: u32 = 4000;
 const COLLAPSE_OUTPUT_LINES: usize = 6;
 const COLLAPSE_DIFF_LINES: usize = 12;
 const EXPANDED_LINES_MAX: usize = 200;
 const TAB_COLUMNS: u16 = @intCast(markdown.TAB_COLUMNS);
-const NESTED_CHILDREN_MAX: usize = 64;
+/// Calls that an open script card shows after Alt+A.
+const NESTED_CHILDREN_MAX: u32 = 64;
 pub const KEY_HINT_LINE =
     "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage";
 const KEY_HINT_MED =
@@ -878,6 +879,7 @@ pub const CacheContext = struct {
     tools_expanded: bool = false,
     script_executed: bool = false,
     script_wrap: bool = false,
+    scripts_full: bool = false,
     thinking_shown: bool = false,
     subagent_session_hash: u64 = 0,
     subagent_session_len: u8 = 0,
@@ -1083,6 +1085,7 @@ const ChatCacheKey = struct {
     tools_expanded: bool = false,
     script_executed: bool = false,
     script_wrap: bool = false,
+    scripts_full: bool = false,
     thinking_shown: bool = false,
     subagent_session_hash: u64 = 0,
     subagent_session_len: u8 = 0,
@@ -1215,6 +1218,7 @@ const ChildIndex = struct {
     count: u32 = 0,
     head: []u32 = &.{},
     next: []u32 = &.{},
+    newest_script: u32 = NONE,
 
     fn build(
         arena: Allocator,
@@ -1230,9 +1234,11 @@ const ChildIndex = struct {
         @memset(head, NONE);
         @memset(tail, NONE);
         @memset(next, NONE);
+        var newest_script: u32 = NONE;
         for (first..count) |idx| {
             const row = source.row(@intCast(idx));
             if (row.kind != .tool_call or row.detail != .tool) continue;
+            if (is_script_row(row) and !nested_child(row, first)) newest_script = @intCast(idx);
             const parent = row.detail.tool.parent.get() orelse continue;
             if (parent < first or parent >= count or parent == idx) continue;
             const p_slot = parent - first;
@@ -1245,7 +1251,13 @@ const ChildIndex = struct {
             tail[p_slot] = @intCast(idx);
             next[c_slot] = NONE;
         }
-        return .{ .first = first, .count = count, .head = head, .next = next };
+        return .{
+            .first = first,
+            .count = count,
+            .head = head,
+            .next = next,
+            .newest_script = newest_script,
+        };
     }
 
     fn first_child(index: *const ChildIndex, parent: u32) u32 {
@@ -1412,7 +1424,9 @@ fn row_cache_fingerprint(
         const dur = thought_seconds(source, row.index, count) orelse -1;
         h.update(std.mem.asBytes(&dur));
     } else if (row.kind == .tool_call) {
-        var nested: usize = 0;
+        // The newest script has the row of the key hints.
+        const is_newest = row.index == children.newest_script;
+        h.update(std.mem.asBytes(&is_newest));
         var cur = children.first_child(row.index);
         while (cur != ChildIndex.NONE) : (cur = children.next_child(cur)) {
             const child = source.row(cur);
@@ -1420,8 +1434,6 @@ fn row_cache_fingerprint(
             h.update(std.mem.asBytes(&cur));
             const child_rev = source.row_revision(cur);
             h.update(std.mem.asBytes(&child_rev));
-            nested += 1;
-            if (nested >= NESTED_CHILDREN_MAX) break;
         }
     }
     return h.final();
@@ -1445,12 +1457,10 @@ fn subagent_cache_key(app: *const App) SubagentKey {
     };
 }
 
-/// Explicit inter-row vertical rhythm: emit a blank separator between top-level chat blocks
-/// so consecutive user cards, assistant prose, tool cards, reasoning, and notices never fuse.
-fn needs_row_gap(prev: wire.ItemKind, cur: wire.ItemKind) bool {
-    _ = prev;
-    _ = cur;
-    return true;
+/// A script card. A blank row separates the rows of the chat, but closed script cards of one line
+/// make a list with no blank rows between them.
+fn is_script_row(row: timeline.RowView) bool {
+    return row.kind == .tool_call and row.detail == .tool and row.detail.tool.verb == .codemode;
 }
 
 /// Lays out the last rows: `lines_wanted` lines at least, and the lines `spool` may still
@@ -1495,6 +1505,7 @@ fn layout_chat(
         .tools_expanded = app.tools_expanded,
         .script_executed = app.script_executed,
         .script_wrap = app.script_wrap,
+        .scripts_full = app.scripts_full,
         .thinking_shown = app.thinking_shown,
         .subagent_session_hash = sub_key.hash,
         .subagent_session_len = sub_key.len,
@@ -1506,7 +1517,7 @@ fn layout_chat(
     const lines_max = lines_wanted +| SCROLLBACK_LINES_MAX;
     var start = count;
     var measured: u32 = 0;
-    var next_kind: ?wire.ItemKind = null;
+    var next_is_script: ?bool = null;
     while (start > first) {
         if (measured >= lines_wanted) {
             const more = switch (spool_from) {
@@ -1544,20 +1555,22 @@ fn layout_chat(
             row_lines = @intCast(measure.lines.items.len);
         }
         if (row_lines > 0) {
-            if (next_kind) |nk| {
-                if (needs_row_gap(row.kind, nk)) measured += 1;
+            const is_script = row_lines == 1 and is_script_row(row);
+            if (next_is_script) |next| {
+                if (!(is_script and next)) measured += 1;
             }
             measured += row_lines;
-            next_kind = row.kind;
+            next_is_script = is_script;
         }
     }
     var prev_kind: ?wire.ItemKind = null;
+    var prev_is_script = false;
     var prev_item: u32 = 0;
     var prev_parts: u32 = 0;
     for (start..count) |index| {
         const row = source.row(@intCast(index));
         if (nested_child(row, first)) continue;
-        const staged_opt = staging.find(row.index);
+        var staged_opt = staging.find(row.index);
         const fp = if (staged_opt == null)
             row_cache_fingerprint(source, row, count, &children)
         else
@@ -1566,15 +1579,20 @@ fn layout_chat(
             screen.row_cache.lookup(row.index, fingerprint)
         else
             null;
-        const will_emit: bool = if (staged_opt) |s|
-            s.lines_len > 0
-        else if (cached_opt) |c|
-            c.lines_len > 0
-        else
-            true;
-        if (will_emit) {
-            if (prev_kind) |pk| {
-                if (needs_row_gap(pk, row.kind)) {
+        if (staged_opt == null and cached_opt == null) {
+            // The cache dropped the row after the pass above. The gap needs its height first.
+            measure.reset();
+            measure.key = .{ .item = row.index, .part = 0 };
+            const scripts = &screen.scripts;
+            try draw_row(&measure, app, source, row, count, now_s, now_ms, &children, scripts);
+            try staging.store(arena, row.index, &measure);
+            staged_opt = staging.find(row.index);
+        }
+        const row_lines = if (staged_opt) |staged| staged.lines_len else cached_opt.?.lines_len;
+        const is_script = row_lines == 1 and is_script_row(row);
+        if (row_lines > 0) {
+            if (prev_kind != null) {
+                if (!(is_script and prev_is_script)) {
                     lines.key = .{ .item = prev_item, .part = prev_parts };
                     try lines.newline();
                     prev_parts += 1;
@@ -1588,14 +1606,11 @@ fn layout_chat(
         } else if (cached_opt) |cached| {
             try screen.row_cache.emit(cached, lines, row.index);
             screen.row_cache.hits += 1;
-        } else {
-            screen.row_cache.misses += 1;
-            lines.key = .{ .item = row.index, .part = 0 };
-            try draw_row(lines, app, source, row, count, now_s, now_ms, &children, &screen.scripts);
         }
         const emitted = lines.lines.items.len - before_len;
         if (emitted > 0) {
             prev_kind = row.kind;
+            prev_is_script = is_script;
             prev_item = row.index;
             prev_parts = @intCast(emitted);
         }
@@ -2253,7 +2268,7 @@ fn draw_tool_card(
 ) !void {
     const tool = if (row.detail == .tool) row.detail.tool else timeline.Tool{};
     if (tool.verb == .codemode) {
-        return draw_codemode_card(lines, app, row, body, now_ms, children_index, scripts);
+        return draw_codemode_card(lines, app, row, now_ms, children_index, scripts);
     }
     const bg = lines.palette.surface;
     const icon_style: Style = .{
@@ -2405,295 +2420,491 @@ fn buf_write(w: *Writer, bytes: []const u8) void {
 fn buf_print(w: *Writer, comptime fmt: []const u8, args: anytype) void {
     w.print(fmt, args) catch return;
 }
+/// The columns that the text of a closed script card keeps: under the first number the count of
+/// calls goes, under the second the time goes too.
+const SCRIPT_TEXT_COLUMNS_COUNT: u16 = 8;
+const SCRIPT_TEXT_COLUMNS_TIME: u16 = 3;
+/// The rows of the reason of a failure at most.
+const SCRIPT_REASON_ROWS_MAX: u32 = 2;
+
+/// The card of a script. Closed it is one line, and a failure adds a preview: the reason and the
+/// statement that failed. Open (Ctrl+O) it has the code, the calls and the output, in this order.
 fn draw_codemode_card(
     lines: *Lines,
     app: *const App,
     row: timeline.RowView,
-    body: []const u8,
     now_ms: i64,
     children_index: *const ChildIndex,
     scripts: *ScriptCache,
 ) !void {
-    const bg = lines.palette.surface;
-    const tool = row.detail.tool;
-    const dur_style: Style = .{
-        .fg = lines.palette.muted,
-        .bg = bg,
-        .mods = .{ .dim = true },
-    };
-
-    // Collect nested child rows belonging to this codemode call in O(children).
-    var children: [NESTED_CHILDREN_MAX]u32 = undefined;
-    var child_count: usize = 0;
+    const source = app.chat_timeline();
+    const phase: script_card.Phase = .of(row);
+    const open = app.tools_expanded;
+    var calls: script_card.Calls = .{};
+    var patched: u32 = 0;
     var cur = children_index.first_child(row.index);
     while (cur != ChildIndex.NONE) : (cur = children_index.next_child(cur)) {
-        if (child_count == NESTED_CHILDREN_MAX) break;
-        children[child_count] = cur;
-        child_count += 1;
+        const child = source.row(cur);
+        calls.add(child);
+        if (child.patch.len > 0) patched += 1;
     }
-
-    // Header: script icon + Script + first line; at the right calls, time, state and chevron.
-    const muted: Style = .{ .fg = lines.palette.muted, .bg = bg };
-    const quiet_stop = tool.is_quiet_stop();
-    const icon_style: Style = .{
-        .fg = if (quiet_stop) lines.palette.muted else state_color(lines.palette, row.state),
-        .bg = bg,
-        .mods = .{ .bold = true },
-    };
-    const verb_style: Style = .{
-        .fg = lines.palette.tool,
-        .bg = bg,
-        .mods = .{ .bold = true },
-    };
-    var dur_buf: [24]u8 = undefined;
-    const dur = format_duration(&dur_buf, tool.duration_ms, tool.started_ms, row.state, now_ms);
-    var meta_buf: [64]u8 = undefined;
-    var meta_writer: Writer = .fixed(&meta_buf);
-    const total_calls = if (child_count > 0) child_count else tool.retained;
-    if (total_calls > 0) {
-        const noun: []const u8 = if (total_calls == 1) "call" else "calls";
-        buf_print(&meta_writer, "{d} {s}", .{ total_calls, noun });
-    }
-    const stop: []const u8 = if (tool.stop_reason) |reason| reason.label() else "";
-    for ([_][]const u8{ stop, dur }) |part| {
-        if (part.len == 0) continue;
-        if (meta_writer.end > 0) buf_write(&meta_writer, " · ");
-        buf_write(&meta_writer, part);
-    }
-    const meta = meta_writer.buffered();
-    const right_pad: u16 = if (lines.width > 6) 1 else 0;
-    const signs_w: u16 = 3; // The state, a space and the chevron.
-    const meta_w: u16 = if (meta.len > 0) lines.measure(meta) + 1 else 0;
-    const right_w: u16 = meta_w + signs_w + right_pad;
-
-    try lines.put("≡ ", muted, false);
-    try lines.put("Script", verb_style, false);
-    const script = row.subject;
-    const first_line = std.mem.sliceTo(std.mem.trimStart(u8, script, " \t\r\n"), '\n');
-    const budget = lines.width -| lines.column -| 4 -| right_w;
-    if (first_line.len > 0 and budget > 0) {
-        var clip_buf: [512]u8 = undefined;
-        const line = std.mem.trimEnd(u8, first_line, " \t\r");
-        try lines.put_spaces(2, .{ .bg = bg });
-        try lines.put(clip_middle(lines, line, budget, &clip_buf), muted, false);
-    }
-    const with_meta = meta_w > 0 and lines.column + 2 + right_w <= lines.width;
-    const tail_w: u16 = (if (with_meta) meta_w else 0) + signs_w + right_pad;
-    if (lines.column + tail_w < lines.width) {
-        try lines.put_spaces(lines.width - tail_w - lines.column, .{ .bg = bg });
-    }
-    if (with_meta) {
-        try lines.put(meta, dur_style, false);
-        try lines.put_spaces(1, .{ .bg = bg });
-    }
-    try lines.put(if (quiet_stop) "■" else state_icon(row.state), icon_style, false);
-    try lines.put(if (app.tools_expanded) " ▾" else " ▸", muted, false);
-    try lines.fill_row(bg);
+    try draw_script_head(lines, row, source, &calls, open, now_ms);
 
     const indent: u16 = if (lines.width > 6) 2 else 0;
-    const is_failed = row.state == .failed and !quiet_stop;
-    // Do not repeat a single child's command text when collapsed; Ctrl+O reveals the Lua wrapper.
-    const skip_dup_script = blk: {
-        if (app.tools_expanded or is_failed or child_count != 1) break :blk false;
-        const only = app.chat_timeline().row(children[0]);
-        const end = std.mem.findAny(u8, only.subject, "\r\n") orelse only.subject.len;
-        const subj = only.subject[0..end];
-        break :blk subj.len > 0 and std.mem.find(u8, script, subj) != null;
+    var reason_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+    const reason: script_card.Reason = if (phase.is_failure()) .of(row.body) else .{};
+    const reason_text = reason.write(&reason_buffer);
+    try draw_script_reason(lines, reason_text, indent);
+
+    var code: ScriptCode = .{};
+    if (row.subject.len > 0 and (open or phase.is_failure())) {
+        const shown = try scripts.get(app.gpa, row);
+        code.has_layout = shown.has_layout(phase == .running);
+        const executed = !code.has_layout or (open and app.script_executed);
+        const form: lua_format.Form = if (executed) .executed else .formatted;
+        code.text = trim_trailing_newline(if (executed) row.subject else shown.text);
+        code.spans = if (executed) shown.source_spans else shown.text_spans;
+        if (phase.is_failure()) {
+            code.failed = shown.statement_at(row.subject, row.detail.tool.error_line, form);
+        }
+    }
+    var is_cut = false;
+    if (!open) {
+        try draw_script_preview(lines, code, indent);
+    } else if (code.text.len > 0) {
+        is_cut = try draw_script_code(lines, app, code, script_card.is_repaired(row), indent);
+    }
+
+    const calls_limit = if (app.scripts_full) NESTED_CHILDREN_MAX else script_card.CALLS_SHOWN;
+    const calls_shown = @min(calls.total, calls_limit);
+    if (open and calls.total > 0) {
+        is_cut = is_cut or calls.total > script_card.CALLS_SHOWN;
+        var title_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+        const title = script_card.calls_title(calls.total_of(row), calls.failed(), &title_buffer);
+        var newest_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+        const cut_title = std.mem.print(
+            &newest_buffer,
+            "{s} · newest {d}",
+            .{ title, calls_shown },
+        ) catch unreachable;
+        try draw_script_title(lines, if (calls_shown < calls.total) cut_title else title, indent);
+    }
+    // A closed card has only the calls that changed a file, with their diffs.
+    var skip = if (open) calls.total - calls_shown else 0;
+    var left = if (open) calls_shown else patched;
+    cur = children_index.first_child(row.index);
+    while (cur != ChildIndex.NONE and left > 0) : (cur = children_index.next_child(cur)) {
+        const child = source.row(cur);
+        if (skip > 0) {
+            skip -= 1;
+            continue;
+        }
+        if (!open and child.patch.len == 0) continue;
+        left -= 1;
+        try draw_script_call(lines, app, child, left == 0, reason, now_ms, indent);
+    }
+    if (patched == 0 and row.patch.len > 0) {
+        try draw_unified_diff(lines, row.patch, row.patch_code, open, indent);
+    }
+    if (!open) return;
+
+    const output = trim_trailing_newline(script_card.output_of(row));
+    if (output.len == 0) {
+        if (phase == .passed or phase == .stopped) {
+            try draw_script_title(lines, "Output (none)", indent);
+        }
+    } else if (!reason.alone) {
+        const is_output_cut = try draw_script_output(lines, app, output, phase, indent);
+        is_cut = is_cut or is_output_cut;
+    }
+    if (row.subject.len > 0 and row.index == children_index.newest_script) {
+        try draw_script_hints(lines, app, is_cut, code.has_layout);
+    }
+}
+
+/// The closed line: the label, what the script did, and at the right the state with the count of
+/// calls and the time. The text is cut first; the state, its sign and the chevron stay.
+fn draw_script_head(
+    lines: *Lines,
+    row: timeline.RowView,
+    source: *const timeline.Timeline,
+    calls: *const script_card.Calls,
+    open: bool,
+    now_ms: i64,
+) !void {
+    const palette = lines.palette;
+    const bg = palette.surface;
+    const muted: Style = .{ .fg = palette.muted, .bg = bg };
+    const phase: script_card.Phase = .of(row);
+    const tool = row.detail.tool;
+    const word: []const u8 = if (phase == .passed) "" else phase.word();
+    const word_color = if (phase.is_failure()) palette.danger else palette.muted;
+    const sign: []const u8 = if (phase == .stopped) "■" else state_icon(row.state);
+    const sign_color = switch (phase) {
+        .failed, .timed_out, .run_limit => palette.danger,
+        .stopped => palette.muted,
+        .running, .passed => state_color(palette, row.state),
     };
+    var count_buffer: [32]u8 = undefined;
+    const count: []const u8 = if (phase != .running or calls.total == 0)
+        ""
+    else
+        std.mem.print(
+            &count_buffer,
+            "{d} {s}",
+            .{ calls.total, if (calls.total == 1) "call" else "calls" },
+        ) catch unreachable;
+    const live_ms = if (tool.started_ms > 0) now_ms -| tool.started_ms else 0;
+    const ms = if (phase == .running) live_ms else tool.duration_ms orelse 0;
+    var time_buffer: [script_card.TIME_BYTES_MAX]u8 = undefined;
+    const time = script_card.time_text(&time_buffer, ms, phase);
 
-    // Nested child calls rendered as a tree under the codemode card.
-    var any_child_patch = false;
-    for (children[0..child_count], 0..) |c_idx, i| {
-        const child = app.chat_timeline().row(c_idx);
-        const c_tool = child.detail.tool;
-        const is_last = i + 1 == child_count;
-        const conn_style: Style = .{ .fg = lines.palette.border_focus, .bg = bg };
-        const c_icon_style: Style = .{
-            .fg = state_color(lines.palette, child.state),
-            .bg = bg,
-            .mods = .{ .bold = true },
-        };
-        var c_dur_buf: [24]u8 = undefined;
-        const c_dur = format_duration(
-            &c_dur_buf,
-            c_tool.duration_ms,
-            c_tool.started_ms,
-            child.state,
-            now_ms,
-        );
-        const c_dur_w: u16 = if (c_dur.len > 0) lines.measure(c_dur) else 0;
-        const c_meta_w: u16 = if (c_dur_w > 0) c_dur_w + 2 + right_pad else right_pad;
+    const label = "Script";
+    const label_width: u16 = label.len;
+    const right_pad: u16 = if (lines.width > 6) 1 else 0;
+    // The icon, the label and the gaps, then a space before the sign and one before the chevron.
+    const fixed = 2 + label_width + 2 + 2 + 4 + right_pad;
+    const room = lines.width -| fixed;
+    const separator = " · ";
+    var parts: [3][]const u8 = .{ word, count, time };
+    var width: u16 = 0;
+    for ([_]u16{ SCRIPT_TEXT_COLUMNS_COUNT, SCRIPT_TEXT_COLUMNS_TIME, 0 }, 0..) |least, step| {
+        if (step > 0) parts[step] = "";
+        width = 0;
+        for (parts) |part| {
+            if (part.len == 0) continue;
+            width += lines.measure(part) + @as(u16, if (width > 0) separator.len - 1 else 0);
+        }
+        if (room >= width + least) break;
+    }
 
-        if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg });
-        try lines.put(if (is_last) "└─ " else "├─ ", conn_style, false);
-        const c_icon = if (child.state == .completed) "•" else state_icon(child.state);
-        try lines.put(c_icon, c_icon_style, false);
-        try lines.put(" ", .{ .bg = bg }, false);
-        const c_verb = if (child.tool_verb.len > 0) child.tool_verb else child.title;
-        try lines.put(c_verb, .{ .fg = lines.palette.tool, .bg = bg }, false);
-        const c_end = std.mem.findAny(u8, child.subject, "\r\n") orelse child.subject.len;
-        const c_subj = if (is_asked(app, child.id)) ASKED_SUBJECT else child.subject[0..c_end];
-        if (c_subj.len > 0 and lines.column + 1 < lines.width) {
-            const c_budget = lines.width -| lines.column -| 1 -| c_meta_w;
-            if (c_budget > 0) {
-                var c_clip_buf: [512]u8 = undefined;
-                const c_shown = clip_middle(lines, c_subj, c_budget, &c_clip_buf);
-                if (c_shown.len > 0) {
-                    try lines.put(" ", .{ .bg = bg }, false);
-                    try lines.put(c_shown, .{ .fg = lines.palette.text, .bg = bg }, false);
-                }
+    try lines.put("≡ ", muted, false);
+    try lines.put(label, .{ .fg = palette.tool, .bg = bg, .mods = .{ .bold = true } }, false);
+    var summary_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+    const summary = script_card.summary(source, row, calls, &summary_buffer);
+    const budget = room -| width;
+    if (summary.len > 0 and budget > 0) {
+        try lines.put_spaces(2, .{ .bg = bg });
+        const whole = fit_columns(lines, summary, budget) == summary.len;
+        const take = if (whole) summary.len else fit_columns(lines, summary, budget - 1);
+        try lines.put(summary[0..take], muted, false);
+        if (!whole) try lines.put("…", muted, false);
+    }
+    const right = width + 4 + right_pad;
+    try lines.put_spaces(@max(lines.width -| right -| lines.column, 1), .{ .bg = bg });
+    var is_first = true;
+    for (parts, 0..) |part, index| {
+        if (part.len == 0) continue;
+        if (!is_first) try lines.put(separator, muted, false);
+        is_first = false;
+        const color = if (index == 0) word_color else palette.muted;
+        try lines.put(part, .{ .fg = color, .bg = bg }, false);
+    }
+    try lines.put_spaces(1, .{ .bg = bg });
+    try lines.put(sign, .{ .fg = sign_color, .bg = bg, .mods = .{ .bold = true } }, false);
+    try lines.put(if (open) " ▾" else " ▸", muted, false);
+    try lines.fill_row(bg);
+}
+
+/// Why the script failed, below its label.
+fn draw_script_reason(lines: *Lines, reason: []const u8, indent: u16) !void {
+    if (reason.len == 0) return;
+    const bg = lines.palette.surface;
+    const style: Style = .{ .fg = lines.palette.danger_text, .bg = bg };
+    var rest = reason;
+    for (0..SCRIPT_REASON_ROWS_MAX) |index| {
+        try lines.put_spaces(indent * 2, .{ .bg = bg });
+        const room = lines.width -| lines.column -| 1;
+        const is_last = index + 1 == SCRIPT_REASON_ROWS_MAX;
+        const cut = is_last and fit_columns(lines, rest, room) < rest.len;
+        var take = fit_columns(lines, rest, if (cut) room -| 1 else room);
+        if (!cut and take < rest.len) {
+            if (std.mem.findScalarLast(u8, rest[0..take], ' ')) |space| {
+                if (space > 0) take = space;
             }
         }
-        if (c_dur_w > 0 and lines.column + c_dur_w + 2 + right_pad <= lines.width) {
-            const target = lines.width - c_dur_w - right_pad;
-            if (lines.column < target) try lines.put_spaces(target - lines.column, .{ .bg = bg });
-            try lines.put(c_dur, dur_style, false);
-        } else if (c_dur_w > 0 and lines.column + c_dur_w + 2 <= lines.width) {
-            try lines.put("  ", .{ .bg = bg }, false);
-            try lines.put(c_dur, dur_style, false);
-        }
+        try lines.put(rest[0..take], style, false);
+        if (cut) try lines.put("…", style, false);
         try lines.fill_row(bg);
+        rest = std.mem.trimStart(u8, rest[take..], " ");
+        if (rest.len == 0 or take == 0) return;
+    }
+}
 
-        const child_indent: u16 = @min(indent + 3, lines.width -| 4);
-        if (child.patch.len > 0) {
-            any_child_patch = true;
-            try draw_unified_diff(
-                lines,
-                child.patch,
-                child.patch_code,
-                app.tools_expanded,
-                child_indent,
-            );
+/// The code of a script in the form that the card shows.
+const ScriptCode = struct {
+    text: []const u8 = "",
+    spans: []const timeline.CodeSpan = &.{},
+    /// The statement that failed, as a range of `text`.
+    failed: ?lua_format.Range = null,
+    has_layout: bool = false,
+};
+
+/// The first lines of the statement that failed, in one color: the syntax colors are not
+/// readable on the tint.
+fn draw_script_preview(lines: *Lines, code: ScriptCode, indent: u16) !void {
+    const range = code.failed orelse return;
+    const end = @min(range.end, code.text.len);
+    const before = code.text[0..@min(range.start, end)];
+    const start = if (std.mem.findScalarLast(u8, before, '\n')) |newline| newline + 1 else 0;
+    const text = trim_trailing_newline(code.text[start..end]);
+    const total = count_text_lines(text);
+    const box: ScriptBox = .{ .wrap = false, .indent = indent, .fg = lines.palette.text };
+    var it = std.mem.splitScalar(u8, text, '\n');
+    for (0..@min(total, script_card.PREVIEW_LINES_MAX)) |index| {
+        const line = std.mem.trimEnd(u8, it.next() orelse break, "\r");
+        const more = index + 1 == script_card.PREVIEW_LINES_MAX and
+            total > script_card.PREVIEW_LINES_MAX;
+        var buffer: [512]u8 = undefined;
+        // A line that is too long for the buffer is cut at the width, with the same sign.
+        const shown = if (more) std.mem.print(&buffer, "{s} …", .{line}) catch line else line;
+        try draw_script_line(lines, shown, 0, true, box);
+    }
+}
+
+fn draw_script_title(lines: *Lines, title: []const u8, indent: u16) !void {
+    const bg = lines.palette.surface;
+    try lines.put_spaces(indent, .{ .bg = bg });
+    const room = lines.width -| lines.column;
+    try lines.put(
+        title[0..fit_columns(lines, title, room)],
+        .{ .fg = lines.palette.muted, .bg = bg },
+        false,
+    );
+    try lines.fill_row(bg);
+}
+
+/// Returns whether the section is longer than it shows at first.
+fn draw_script_code(
+    lines: *Lines,
+    app: *const App,
+    code: ScriptCode,
+    repaired: bool,
+    indent: u16,
+) !bool {
+    const total: u32 = @intCast(count_text_lines(code.text));
+    const limit = if (app.scripts_full) SCRIPT_LINES_MAX else script_card.CODE_LINES_SHOWN;
+    const shown = @min(total, limit);
+    const failed_line: ?u32 = if (code.failed) |range|
+        @intCast(std.mem.countScalar(u8, code.text[0..@min(range.start, code.text.len)], '\n'))
+    else
+        null;
+    var buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+    try draw_script_title(lines, script_card.code_title(shown, total, repaired, &buffer), indent);
+    try draw_script_lines(
+        lines,
+        code.text,
+        script_card.first_code_line(total, shown, failed_line),
+        shown,
+        .{
+            .spans = code.spans,
+            .failed = code.failed,
+            .wrap = app.script_wrap,
+            .indent = indent,
+            .fg = lines.palette.text,
+        },
+    );
+    return total > script_card.CODE_LINES_SHOWN;
+}
+
+/// Returns whether the section is longer than it shows at first.
+fn draw_script_output(
+    lines: *Lines,
+    app: *const App,
+    output: []const u8,
+    phase: script_card.Phase,
+    indent: u16,
+) !bool {
+    const total: u32 = @intCast(count_text_lines(output));
+    const limit = if (app.scripts_full) SCRIPT_LINES_MAX else script_card.OUTPUT_LINES_SHOWN;
+    const shown = @min(total, limit);
+    var buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+    try draw_script_title(lines, script_card.output_title(shown, total, &buffer), indent);
+    const palette = lines.palette;
+    try draw_script_lines(lines, output, total - shown, shown, .{
+        .wrap = app.script_wrap,
+        .indent = indent,
+        .fg = if (phase.is_failure()) palette.danger_text else palette.text,
+    });
+    return total > script_card.OUTPUT_LINES_SHOWN;
+}
+
+/// The keys of the open script cards, under the newest one. The first hints stay when the row is
+/// narrow.
+fn draw_script_hints(lines: *Lines, app: *const App, is_cut: bool, has_layout: bool) !void {
+    const separator = " · ";
+    const all_hints = [_][]const u8{
+        if (!is_cut) "" else if (app.scripts_full) "Alt+A show less" else "Alt+A show all",
+        "Alt+C copy code",
+        if (app.script_wrap) "Alt+W no wrap" else "Alt+W wrap",
+        if (!has_layout) "" else if (app.script_executed)
+            "Alt+E formatted"
+        else
+            "Alt+E as executed",
+    };
+    const right_pad: u16 = if (lines.width > 6) 1 else 0;
+    var shown: usize = 0;
+    var width: u16 = 0;
+    for (all_hints) |hint| {
+        const more = if (hint.len == 0) 0 else lines.measure(hint) +
+            @as(u16, if (width > 0) separator.len - 1 else 0);
+        if (width + more + right_pad > lines.width) break;
+        width += more;
+        shown += 1;
+    }
+    if (width == 0) return;
+    const bg = lines.palette.surface;
+    const style: Style = .{ .fg = lines.palette.muted, .bg = bg };
+    try lines.put_spaces(lines.width - width - right_pad, .{ .bg = bg });
+    var is_first = true;
+    while (shown > 0) {
+        shown -= 1;
+        if (all_hints[shown].len == 0) continue;
+        if (!is_first) try lines.put(separator, style, false);
+        is_first = false;
+        try lines.put(all_hints[shown], style, false);
+    }
+    try lines.fill_row(bg);
+}
+
+/// One call of a script: its row, its diff, and in an open card its text.
+fn draw_script_call(
+    lines: *Lines,
+    app: *const App,
+    child: timeline.RowView,
+    is_last: bool,
+    reason: script_card.Reason,
+    now_ms: i64,
+    indent: u16,
+) !void {
+    const bg = lines.palette.surface;
+    const muted: Style = .{ .fg = lines.palette.muted, .bg = bg };
+    const right_pad: u16 = if (lines.width > 6) 1 else 0;
+    const tool = child.detail.tool;
+    const conn_style: Style = .{ .fg = lines.palette.border_focus, .bg = bg };
+    const c_icon_style: Style = .{
+        .fg = state_color(lines.palette, child.state),
+        .bg = bg,
+        .mods = .{ .bold = true },
+    };
+    var c_dur_buf: [24]u8 = undefined;
+    const c_dur = format_duration(
+        &c_dur_buf,
+        tool.duration_ms,
+        tool.started_ms,
+        child.state,
+        now_ms,
+    );
+    const c_dur_w: u16 = if (c_dur.len > 0) lines.measure(c_dur) else 0;
+    const c_meta_w: u16 = if (c_dur_w > 0) c_dur_w + 2 + right_pad else right_pad;
+
+    if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg });
+    try lines.put(if (is_last) "└─ " else "├─ ", conn_style, false);
+    const c_icon = if (child.state == .completed) "•" else state_icon(child.state);
+    try lines.put(c_icon, c_icon_style, false);
+    try lines.put(" ", .{ .bg = bg }, false);
+    const c_verb = if (child.tool_verb.len > 0) child.tool_verb else child.title;
+    try lines.put(c_verb, .{ .fg = lines.palette.tool, .bg = bg }, false);
+    const c_end = std.mem.findAny(u8, child.subject, "\r\n") orelse child.subject.len;
+    const c_subj = if (is_asked(app, child.id)) ASKED_SUBJECT else child.subject[0..c_end];
+    if (c_subj.len > 0 and lines.column + 1 < lines.width) {
+        const c_budget = lines.width -| lines.column -| 1 -| c_meta_w;
+        if (c_budget > 0) {
+            var c_clip_buf: [512]u8 = undefined;
+            const c_shown = clip_middle(lines, c_subj, c_budget, &c_clip_buf);
+            if (c_shown.len > 0) {
+                try lines.put(" ", .{ .bg = bg }, false);
+                try lines.put(c_shown, .{ .fg = lines.palette.text, .bg = bg }, false);
+            }
         }
-        const c_body = markdown.clip_utf8(child.body, BODY_BYTES_MAX);
-        if (child.state == .failed and c_body.len > 0) {
+    }
+    if (c_dur_w > 0 and lines.column + c_dur_w + 2 + right_pad <= lines.width) {
+        const target = lines.width - c_dur_w - right_pad;
+        if (lines.column < target) try lines.put_spaces(target - lines.column, .{ .bg = bg });
+        try lines.put(c_dur, muted, false);
+    } else if (c_dur_w > 0 and lines.column + c_dur_w + 2 <= lines.width) {
+        try lines.put("  ", .{ .bg = bg }, false);
+        try lines.put(c_dur, muted, false);
+    }
+    try lines.fill_row(bg);
+
+    const child_indent: u16 = @min(indent + 3, lines.width -| 4);
+    if (child.patch.len > 0) {
+        try draw_unified_diff(
+            lines,
+            child.patch,
+            child.patch_code,
+            app.tools_expanded,
+            child_indent,
+        );
+    }
+    const c_body = markdown.clip_utf8(child.body, BODY_BYTES_MAX);
+    const is_reason = reason.line.len > 0 and
+        std.mem.eql(u8, std.mem.trim(u8, c_body, " \t\r\n"), reason.line);
+    if (child.state == .failed and c_body.len > 0) {
+        // The reason of the card has this text already.
+        if (is_reason) return;
+        try draw_tail_lines(
+            lines,
+            c_body,
+            COLLAPSE_OUTPUT_LINES,
+            app.tools_expanded,
+            child_indent,
+            lines.palette.danger_text,
+        );
+    } else if (app.tools_expanded and c_body.len > 0 and child.patch.len == 0) {
+        if (tool.verb == .read or child.body_code.len > 0) {
+            try draw_highlighted_lines(
+                lines,
+                c_body,
+                child.body_code,
+                COLLAPSE_OUTPUT_LINES,
+                true,
+                child_indent,
+                lines.palette.text,
+            );
+        } else {
             try draw_tail_lines(
                 lines,
                 c_body,
                 COLLAPSE_OUTPUT_LINES,
-                app.tools_expanded,
+                true,
                 child_indent,
-                lines.palette.danger_text,
+                lines.palette.text,
             );
-        } else if (app.tools_expanded and c_body.len > 0 and child.patch.len == 0) {
-            if (c_tool.verb == .read or child.body_code.len > 0) {
-                try draw_highlighted_lines(
-                    lines,
-                    c_body,
-                    child.body_code,
-                    COLLAPSE_OUTPUT_LINES,
-                    true,
-                    child_indent,
-                    lines.palette.text,
-                );
-            } else {
-                try draw_tail_lines(
-                    lines,
-                    c_body,
-                    COLLAPSE_OUTPUT_LINES,
-                    true,
-                    child_indent,
-                    lines.palette.text,
-                );
-            }
         }
-    }
-
-    if (!any_child_patch and row.patch.len > 0) {
-        try draw_unified_diff(lines, row.patch, row.patch_code, app.tools_expanded, indent);
-    }
-    if (script.len > 0 and !skip_dup_script) {
-        const shown = try scripts.get(app.gpa, row);
-        const has_layout = shown.has_layout(row.state == .running or row.state == .pending);
-        const form: lua_format.Form =
-            if (has_layout and !app.script_executed) .formatted else .executed;
-        if (has_layout and app.tools_expanded) {
-            const label = if (app.script_executed) "Show formatted" else "Show as executed";
-            if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg });
-            try lines.put(label, .{ .fg = lines.palette.text, .bg = bg }, false);
-            try lines.put("  Alt+E", dur_style, false);
-            try lines.fill_row(bg);
-        }
-        try draw_script_box(lines, if (form == .formatted) shown.text else script, .{
-            .label = "lua",
-            .spans = if (form == .formatted) shown.text_spans else shown.source_spans,
-            .failed = if (is_failed) shown.statement_at(script, tool.error_line, form) else null,
-            .lines_max = COLLAPSE_CODEMODE_LINES,
-            .expanded = app.tools_expanded,
-            .wrap = app.script_wrap,
-            .indent = indent,
-            .fg = lines.palette.text,
-        });
-    }
-    if (body.len > 0 and (row.state == .failed or app.tools_expanded)) {
-        if (app.tools_expanded) try lines.fill_row(bg);
-        try draw_script_box(lines, body, .{
-            .label = "output",
-            .lines_max = COLLAPSE_OUTPUT_LINES,
-            .expanded = app.tools_expanded,
-            .wrap = app.script_wrap,
-            .indent = indent,
-            .fg = if (is_failed) lines.palette.danger_text else lines.palette.text,
-        });
-    }
-    if (app.tools_expanded and script.len > 0) {
-        const wrap_label = if (app.script_wrap) "Alt+W no wrap" else "Alt+W wrap";
-        var footer_buf: [96]u8 = undefined;
-        var footer: Writer = .fixed(&footer_buf);
-        buf_print(&footer, "{s} · Ctrl+O show less · Alt+C copy last script", .{wrap_label});
-        const footer_w = lines.measure(footer.buffered());
-        try lines.put_spaces(lines.width -| footer_w -| right_pad, .{ .bg = bg });
-        try lines.put(footer.buffered(), dur_style, false);
-        try lines.fill_row(bg);
     }
 }
 
-/// How `draw_script_box` draws the code or the output of a script card.
+/// How `draw_script_lines` draws the code or the output of a script card.
 const ScriptBox = struct {
-    label: []const u8,
     spans: []const timeline.CodeSpan = &.{},
     /// The statement that failed, as a range of the text.
     failed: ?lua_format.Range = null,
-    lines_max: usize,
-    expanded: bool,
     wrap: bool,
     indent: u16,
     fg: Color,
 };
 
-fn draw_script_box(lines: *Lines, text: []const u8, box: ScriptBox) !void {
-    const trimmed = trim_trailing_newline(text);
-    if (trimmed.len == 0) return;
-    const bg = lines.palette.canvas;
-    if (box.expanded) {
-        if (box.indent > 0) try lines.put_spaces(box.indent, .{ .bg = lines.palette.surface });
-        try lines.put_spaces(2, .{ .bg = bg });
-        try lines.put(box.label, .{ .fg = lines.palette.muted, .bg = bg }, false);
-        try lines.fill_row(bg);
-    }
-    const limit = if (box.expanded) SCRIPT_LINES_MAX else box.lines_max;
-    const total = count_text_lines(trimmed);
+/// `shown` lines of `text` from line `first` on.
+fn draw_script_lines(
+    lines: *Lines,
+    text: []const u8,
+    first: u32,
+    shown: u32,
+    box: ScriptBox,
+) !void {
     var start: u32 = 0;
-    var it = std.mem.splitScalar(u8, trimmed, '\n');
-    for (0..@min(total, limit)) |_| {
-        const raw = it.next() orelse break;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    for (0..first + shown) |index| {
+        const raw = it.next() orelse return;
         const end = start + @as(u32, @intCast(raw.len));
-        const marked = if (box.failed) |range| range.has_line(start, end) else false;
-        try draw_script_line(lines, std.mem.trimEnd(u8, raw, "\r"), start, marked, box);
+        if (index >= first) {
+            const marked = if (box.failed) |range| range.has_line(start, end) else false;
+            try draw_script_line(lines, std.mem.trimEnd(u8, raw, "\r"), start, marked, box);
+        }
         start = end + 1;
     }
-    if (total <= limit) return;
-    if (!box.expanded) return draw_collapse_note(lines, total - limit, false, box.indent, bg);
-    var note_buf: [48]u8 = undefined;
-    const note = std.mem.print(&note_buf, "… (+{d} lines)", .{total - limit}) catch "";
-    try draw_script_line(lines, note, start, false, .{
-        .label = "",
-        .lines_max = 1,
-        .expanded = true,
-        .wrap = false,
-        .indent = box.indent,
-        .fg = lines.palette.muted,
-    });
 }
 
 /// One line of the text of `box`, on more rows when it wraps. A bar and a tint over the whole
@@ -6170,6 +6381,7 @@ pub fn draw(
             .tools_expanded = app.tools_expanded,
             .script_executed = app.script_executed,
             .script_wrap = app.script_wrap,
+            .scripts_full = app.scripts_full,
             .thinking_shown = app.thinking_shown,
             .subagent_session_hash = sub_key.hash,
             .subagent_session_len = sub_key.len,
@@ -7476,6 +7688,7 @@ test "tui screen: a running script is laid out once for each source, not for eac
         }},
     });
     app.tools_expanded = true;
+    app.scripts_full = true;
 
     var screen: Screen = .{};
     defer screen.deinit(gpa);
@@ -7486,4 +7699,333 @@ test "tui screen: a running script is laid out once for each source, not for eac
         try testing.expect(lines.lines.items.len >= 2000);
     }
     try testing.expectEqual(1, screen.scripts.formatted);
+}
+
+/// A chat of script cards, laid out as rows of plain text.
+const ScriptScene = struct {
+    arena: Allocator,
+    app: App,
+    screen: Screen = .{},
+    items: std.ArrayList(wire.Item) = .empty,
+
+    fn init(arena: Allocator) ScriptScene {
+        const folders: wire.SessionCreateParams = .{ .root = "/proj", .cwd = "/proj" };
+        return .{ .arena = arena, .app = .init(std.testing.allocator, folders, "/proj", "/home/u") };
+    }
+
+    fn deinit(scene: *ScriptScene) void {
+        scene.screen.deinit(std.testing.allocator);
+        scene.app.deinit();
+    }
+
+    fn add(scene: *ScriptScene, id: []const u8, status: wire.ItemStatus, data: []const u8) !void {
+        try scene.items.append(scene.arena, .{
+            .id = id,
+            .kind = .tool_call,
+            .status = status,
+            .data = try std.json.parseFromSliceLeaky(wire.Value, scene.arena, data, .{}),
+        });
+    }
+
+    /// A script of `code_lines` lines, `text(1)` and so on, with `fields` after its arguments.
+    fn add_script(
+        scene: *ScriptScene,
+        id: []const u8,
+        status: wire.ItemStatus,
+        code_lines: u32,
+        fields: []const u8,
+    ) !void {
+        var data: Writer.Allocating = .init(scene.arena);
+        try data.writer.writeAll("{\"tool\":\"codemode\",\"args\":{\"code\":\"");
+        for (1..code_lines + 1) |line| try data.writer.print("text({d})\\n", .{line});
+        try data.writer.print("\"}}{s}}}", .{fields});
+        try scene.add(id, status, data.written());
+    }
+
+    fn add_reads(scene: *ScriptScene, parent: []const u8, count: u32) !void {
+        for (1..count + 1) |index| {
+            const id = try scene.arena.print("{s}_{d}", .{ parent, index });
+            try scene.add(id, .completed, try scene.arena.print(
+                "{{\"tool\":\"read\",\"parent\":\"{s}\",\"args\":{{\"path\":\"f{d}.zig\"}}}}",
+                .{ parent, index },
+            ));
+        }
+    }
+
+    fn load(scene: *ScriptScene) !void {
+        try scene.app.timeline.load(scene.arena, .{
+            .snapshot_seq = 1,
+            .session = .{ .id = "s_script", .title = "Script", .status = .idle, .last_seq = 1 },
+            .items = scene.items.items,
+        });
+    }
+
+    fn rows_of(scene: *ScriptScene, screen: *Screen, width: u16) ![]const []const u8 {
+        const palette = theme.palette(.targino);
+        var lines: Lines = .init(scene.arena, width, .grapheme_cluster, .truecolor, palette);
+        _ = try layout_chat(screen, &lines, &scene.app, 100, 1000, .off);
+        const rows = try scene.arena.alloc([]const u8, lines.lines.items.len);
+        for (rows, 0..) |*row, index| {
+            row.* = try test_strip_ansi(scene.arena, lines.row_text(index));
+            try std.testing.expect(std.unicode.utf8ValidateSlice(row.*));
+            try std.testing.expect(lines.measure(row.*) <= width);
+        }
+        return rows;
+    }
+
+    /// The rows as the client draws them, which are also the rows of a client with no cache.
+    fn draw(scene: *ScriptScene, width: u16) ![]const []const u8 {
+        const warm = try scene.rows_of(&scene.screen, width);
+        var cold_screen: Screen = .{};
+        defer cold_screen.deinit(std.testing.allocator);
+        const cold = try scene.rows_of(&cold_screen, width);
+        try std.testing.expectEqual(cold.len, warm.len);
+        for (cold, warm) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+        return warm;
+    }
+};
+
+fn test_rows_with(rows: []const []const u8, needle: []const u8) u32 {
+    var count: u32 = 0;
+    for (rows) |row| count += @intFromBool(std.mem.find(u8, row, needle) != null);
+    return count;
+}
+
+fn test_row_of(rows: []const []const u8, needle: []const u8) !usize {
+    for (rows, 0..) |row, index| {
+        if (std.mem.find(u8, row, needle) != null) return index;
+    }
+    std.debug.print("no row with: {s}\n", .{needle});
+    for (rows) |row| std.debug.print("|{s}|\n", .{row});
+    return error.MissingRow;
+}
+
+test "tui script card: a closed card keeps its state, its sign and its chevron at each width" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const Case = struct { status: wire.ItemStatus, fields: []const u8, end: []const u8 };
+    const cases = [_]Case{
+        .{ .status = .running, .fields = "", .end = "running … ▸" },
+        .{ .status = .completed, .fields = "", .end = " ✓ ▸" },
+        .{ .status = .failed, .fields = "", .end = "failed ✗ ▸" },
+        .{
+            .status = .failed,
+            .fields = ",\"result\":{\"stop_reason\":\"timed_out\"}",
+            .end = "timed out ✗ ▸",
+        },
+        .{
+            .status = .failed,
+            .fields = ",\"result\":{\"stop_reason\":\"run_limit\"}",
+            .end = "limit reached ✗ ▸",
+        },
+        .{
+            .status = .failed,
+            .fields = ",\"result\":{\"stop_reason\":\"cancelled\"}",
+            .end = "stopped ■ ▸",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.end});
+        var scene: ScriptScene = .init(arena_state.allocator());
+        defer scene.deinit();
+        try scene.add_script("s1", case.status, 1, case.fields);
+        const subject = "漢字の長い名前/漢字の長い名前/漢字の長い名前/漢字の長い名前.zig";
+        try scene.add("c1", .completed, "{\"tool\":\"read\",\"parent\":\"s1\"," ++
+            "\"args\":{\"path\":\"" ++ subject ++ "\"}}");
+        try scene.load();
+        const wide = try scene.draw(200);
+        try testing.expectEqual(1, wide.len);
+        try testing.expectEqual(1, test_rows_with(wide, subject));
+        for ([_]u16{ 79, 40 }) |width| {
+            const rows = try scene.draw(width);
+            try testing.expectEqual(1, rows.len);
+            const shown = std.mem.trimEnd(u8, rows[0], " ");
+            // The count of calls goes first when the row is narrow.
+            const live = case.status == .running and width == 79;
+            const end = if (live) "running · 1 call … ▸" else case.end;
+            try testing.expect(std.mem.endsWith(u8, shown, end));
+            try testing.expect(std.mem.startsWith(u8, shown, "≡ Script "));
+        }
+        const again = try scene.draw(200);
+        try testing.expectEqualStrings(wide[0], again[0]);
+    }
+}
+
+test "tui script card: passed cards make a list, and a failure has a blank row on both sides" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scene: ScriptScene = .init(arena);
+    defer scene.deinit();
+    for (0..10) |index| {
+        try scene.add_script(try arena.print("s{d}", .{index}), .completed, 1, "");
+    }
+    try scene.load();
+    try testing.expectEqual(10, (try scene.draw(79)).len);
+
+    const error_text = ",\"error\":\"[script error]\\nno x\"";
+    try scene.add_script("f", .failed, 1, error_text);
+    try scene.add_script("after", .completed, 1, "");
+    try scene.add("b", .completed, "{\"tool\":\"bash\",\"args\":{\"command\":\"echo hi\"}}");
+    try scene.load();
+    const rows = try scene.draw(79);
+    const failed = try test_row_of(rows, "failed ✗ ▸");
+    try testing.expectEqual(11, failed);
+    try testing.expectEqualStrings("", std.mem.trim(u8, rows[10], " "));
+    try testing.expectEqual(failed + 1, try test_row_of(rows, "no x"));
+    try testing.expectEqualStrings("", std.mem.trim(u8, rows[failed + 2], " "));
+    // A card of another kind keeps its blank row.
+    try testing.expectEqualStrings("", std.mem.trim(u8, rows[failed + 4], " "));
+    try testing.expectEqual(failed + 5, try test_row_of(rows, "echo hi"));
+}
+
+test "tui script card: the count has all calls, while the script runs and after it" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_]wire.ItemStatus{ .running, .completed }) |status| {
+        var scene: ScriptScene = .init(arena_state.allocator());
+        defer scene.deinit();
+        try scene.add_script("s1", status, 1, "");
+        try scene.add_reads("s1", 200);
+        try scene.load();
+        const count = if (status == .running) "200 calls" else "200 reads";
+        try testing.expectEqual(1, test_rows_with(try scene.draw(79), count));
+        scene.app.tools_expanded = true;
+        _ = try test_row_of(try scene.draw(79), "Executed calls (200) · newest 8");
+    }
+}
+
+test "tui script card: a closed failure shows its reason and the statement that failed" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const error_text = ",\"error\":\"my output\\nmore\\n\\n[stopped]\\ntimed out after 30 s\"";
+    const Case = struct { line: u32, rows: u32 };
+    for ([_]Case{ .{ .line = 30, .rows = 3 }, .{ .line = 0, .rows = 2 } }) |case| {
+        var scene: ScriptScene = .init(arena_state.allocator());
+        defer scene.deinit();
+        try scene.add_script("s1", .failed, 60, try arena_state.allocator().print(
+            ",\"result\":{{\"stop_reason\":\"timed_out\",\"error_line\":{d}}}{s}",
+            .{ case.line, error_text },
+        ));
+        try scene.load();
+        const rows = try scene.draw(79);
+        try testing.expectEqual(case.rows, rows.len);
+        try testing.expectEqualStrings(
+            "    timed out after 30 s",
+            std.mem.trimEnd(u8, rows[1], " "),
+        );
+        try testing.expectEqual(0, test_rows_with(rows, "my output"));
+        if (case.line > 0) {
+            try testing.expectEqualStrings("  ▌ text(30)", std.mem.trimEnd(u8, rows[2], " "));
+        }
+    }
+}
+
+test "tui script card: an open card has code, calls and output, cut until Alt+A" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scene: ScriptScene = .init(arena);
+    defer scene.deinit();
+    var output: Writer.Allocating = .init(arena);
+    for (1..201) |line| try output.writer.print("out {d}\\n", .{line});
+    const fields = try arena.print(",\"output\":\"{s}\"", .{output.written()});
+    try scene.add_script("s1", .completed, 60, fields);
+    try scene.add_reads("s1", 40);
+    try scene.load();
+    scene.app.tools_expanded = true;
+
+    const cut = try scene.draw(79);
+    const code = try test_row_of(cut, "Code · 16 of 60 lines");
+    const calls = try test_row_of(cut, "Executed calls (40) · newest 8");
+    const output_at = try test_row_of(cut, "Output · last 16 of 200 lines");
+    try testing.expectEqual(code + 1 + 16, calls);
+    try testing.expectEqual(calls + 1 + 8, output_at);
+    try testing.expectEqual(16, test_rows_with(cut, "text("));
+    try testing.expectEqual(output_at + 1, try test_row_of(cut, "out 185"));
+    // The hints are the last row.
+    try testing.expectEqual(output_at + 1 + 16 + 1, cut.len);
+    try testing.expectEqual(cut.len - 1, try test_row_of(cut, "Alt+A show all"));
+
+    // The rows are the rows of a cold cache after each switch and each width.
+    scene.app.scripts_full = true;
+    for ([_]u16{ 79, 60, 79 }) |width| {
+        const full = try scene.draw(width);
+        try testing.expectEqual(60, test_rows_with(full, "text("));
+        try testing.expectEqual(40, test_rows_with(full, ".zig"));
+        try testing.expectEqual(200, test_rows_with(full, "out "));
+        _ = try test_row_of(full, "Alt+A show less");
+    }
+    scene.app.scripts_full = false;
+    try testing.expectEqual(cut.len, (try scene.draw(79)).len);
+}
+
+test "tui script card: one row of hints for all open cards, under the newest one" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var scene: ScriptScene = .init(arena_state.allocator());
+    defer scene.deinit();
+    scene.app.tools_expanded = true;
+    try scene.add_script("s1", .completed, 1, "");
+    try scene.load();
+    try testing.expectEqual(1, test_rows_with(try scene.draw(79), "Alt+C copy code"));
+    // The older card is in the cache with its hints, and must lose them.
+    try scene.add_script("s2", .completed, 1, "");
+    try scene.load();
+    const rows = try scene.draw(79);
+    try testing.expectEqual(1, test_rows_with(rows, "Alt+C copy code"));
+    try testing.expectEqual(rows.len - 1, try test_row_of(rows, "Alt+C copy code"));
+    // Nothing is cut, so no key shows more.
+    try testing.expectEqual(0, test_rows_with(rows, "Alt+A"));
+}
+
+test "tui script card: an empty output has a row after the end, and none while the script runs" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const Case = struct { status: wire.ItemStatus, fields: []const u8, rows: u32 };
+    const cases = [_]Case{
+        .{ .status = .completed, .fields = ",\"output\":\"(no output)\"", .rows = 1 },
+        .{ .status = .completed, .fields = "", .rows = 1 },
+        .{ .status = .running, .fields = "", .rows = 0 },
+    };
+    for (cases) |case| {
+        var scene: ScriptScene = .init(arena_state.allocator());
+        defer scene.deinit();
+        scene.app.tools_expanded = true;
+        try scene.add_script("s1", case.status, 1, case.fields);
+        try scene.load();
+        const rows = try scene.draw(79);
+        try testing.expectEqual(case.rows, test_rows_with(rows, "Output (none)"));
+        try testing.expectEqual(case.rows, test_rows_with(rows, "Output"));
+        try testing.expectEqual(0, test_rows_with(rows, "Executed calls"));
+    }
+}
+
+test "tui script card: a long line is cut at the width, and draws in full when it wraps" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scene: ScriptScene = .init(arena);
+    defer scene.deinit();
+    var long: Writer.Allocating = .init(arena);
+    for (0..2500) |_| try long.writer.writeAll("漢");
+    try scene.add_script("s1", .completed, 1, try arena.print(
+        ",\"output\":\"{s}\"",
+        .{long.written()},
+    ));
+    try scene.load();
+    scene.app.tools_expanded = true;
+    try testing.expectEqual(1, test_rows_with(try scene.draw(79), "漢"));
+    scene.app.script_wrap = true;
+    var count: usize = 0;
+    for (try scene.draw(79)) |row| count += std.mem.count(u8, row, "漢");
+    try testing.expectEqual(2500, count);
 }
