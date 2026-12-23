@@ -162,6 +162,8 @@ pub const Tool = struct {
     presentation: ?Presentation = null,
     verb: ToolVerb = .other,
     retained: u32 = 0,
+    /// The calls that a script made, from its result; 0: not known.
+    calls: u32 = 0,
     subject: Span = .{},
     /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
     call_id: Span = .{},
@@ -890,6 +892,7 @@ pub const Timeline = struct {
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
                 tool.verb = std.meta.stringToEnum(ToolVerb, fields.tool) orelse .other;
                 tool.presentation = fields.@"x-ymir/presentation";
+                tool.calls = count_of(fields.result, "calls");
                 tool.retained = 0;
                 if (retained_envelope(fields.result)) |nested| {
                     if (nested.get("calls")) |calls| {
@@ -921,7 +924,7 @@ pub const Timeline = struct {
                 if (data.state != .running) try timeline.set(&tool.status_text, "");
                 tool.is_message = fields.@"x-ymir/message";
                 const failed = data.state == .failed;
-                tool.error_line = if (failed) error_line_of(fields.result) else 0;
+                tool.error_line = if (failed) count_of(fields.result, "error_line") else 0;
                 tool.stop_reason = if (failed) stop_reason_of(fields) else null;
                 const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
@@ -1349,11 +1352,11 @@ fn move(old: []const u8, fresh: *std.ArrayList(u8), span: *Span) void {
     span.start = start;
 }
 
-/// The line that a script's details name; 0: none.
-fn error_line_of(result: wire.Value) u32 {
+/// The count or the line that a script's details name `key`; 0: none.
+fn count_of(result: wire.Value, key: []const u8) u32 {
     if (result != .object) return 0;
-    const line = result.object.get("error_line") orelse return 0;
-    return if (line == .integer) std.math.cast(u32, line.integer) orelse 0 else 0;
+    const value = result.object.get(key) orelse return 0;
+    return if (value == .integer) std.math.cast(u32, value.integer) orelse 0 else 0;
 }
 
 /// Why a failed call stopped: its details name the reason, or its turn ended before it did
