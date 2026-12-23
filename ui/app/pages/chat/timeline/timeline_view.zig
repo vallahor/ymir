@@ -2834,6 +2834,27 @@ pub const View = struct {
         }
     }
 
+    /// Makes the layouts of the open scripts in lines `first..end` that the cache dropped: their
+    /// lines point into the layout.
+    fn keep_lua_displays(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        first: u32,
+        end: u32,
+    ) Allocator.Error!void {
+        var last_row: ?u32 = null;
+        for (first..end) |index| {
+            const row_index = view.line_at(@intCast(index)).row;
+            if (last_row == row_index) continue;
+            last_row = row_index;
+            const row = timeline.row(row_index);
+            if (!is_script(row) or !view.open.isSet(row_index)) continue;
+            view.touch_row_caches(row_index);
+            if (!view.lua_displays.contains(row_index)) _ = try view.lua_shown_of(gpa, row);
+        }
+    }
+
     const FillBudget = struct {
         clock: ?*const fn (?*anyopaque) u64 = null,
         clock_ctx: ?*anyopaque = null,
@@ -6745,6 +6766,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     const end = @min(window.end, message_count);
+    try view.keep_lua_displays(gpa, timeline, window.first, end);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
     var reply: ?titan.Id = null;
