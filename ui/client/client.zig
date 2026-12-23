@@ -329,6 +329,8 @@ pub const Client = struct {
     last_error: RemoteError = .{},
     /// Before the handshake assume legacy support. Experimental methods require opt-in.
     served: std.EnumSet(wire.Method) = served_of(&.{}),
+    /// `capabilities.queue_cancel_images` of the host.
+    cancel_returns_images: bool = false,
     /// One deadline for every wait from now on; null: each wait gets `config.timeout_ms`.
     deadline: ?Io.Timeout = null,
 
@@ -464,6 +466,7 @@ pub const Client = struct {
         });
         try client.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n");
         client.served = served_of(result.capabilities.methods);
+        client.cancel_returns_images = result.capabilities.queue_cancel_images;
         return result;
     }
 

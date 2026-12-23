@@ -355,6 +355,8 @@ pub const HostInfo = struct {
 pub const ServerCapabilities = struct {
     /// The methods the host answers. A client does not call another one.
     methods: []const []const u8 = &.{},
+    /// `queue/cancel` returns the images of the prompt; false: the host is older.
+    queue_cancel_images: bool = false,
 };
 
 pub const InitializeResult = struct {

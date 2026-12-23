@@ -78,7 +78,7 @@ The reply:
 | `protocol_version` | 1 |
 | `server_info` | `name` "ymir-server", `version` (the product version, `YEAR.wWEEK.dDAY.LN-CHANNEL`, or `dev` for a local build; docs/install.md), `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms), `grammars` (the built-in grammars for an About page: `name`, `version`, `licence`, `repo` as host/owner/name; static for the build, so the handshake carries them) |
 | `client` | `id` (`c_N`, never reused), `author` (`{id, name, via: "local"}`, from USER), `level` |
-| `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64) |
+| `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64), `queue_cancel_images` (true: `queue/cancel` returns the images of the prompt; absent in an older host) |
 | `host` | `id` (`h_` and 16 hex digits, new per start), `projects` (`{id, name, root}` per known project) |
 
 The host reports `server_info.wire` and `server_info.build` but does not require or compare
@@ -210,6 +210,9 @@ later `initialize` replies.
 | `x-ymir/oracle` | drive | unsupported | `session`, `value` | `{value}` |
 | `x-ymir/continue_at` | drive | unsupported | `session`, `value` | `{value}` |
 | `x-ymir/usage` | view | unsupported | `session`, `value` | `{value}` |
+
+An image of `input.images` can have a `name`, the file name for a person: at most 255 bytes of
+UTF-8 with no control character. Another name is refused with `invalid_params`.
 
 `vcs/diff` reads Git changes in the session's working folder, or in a worker's worktree
 when `worker` names a worker run id (the reply adds `worktree`, `base`, `shared` when the

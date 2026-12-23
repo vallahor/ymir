@@ -216,11 +216,13 @@ pub const Item = ItemOf(Raw);
 /// Attachment limits for one input, before base64 and JSON encoding.
 pub const INPUT_IMAGES_MAX = 8;
 pub const INPUT_IMAGE_BYTES_MAX = 2 * 1024 * 1024;
+/// The longest file name that common file systems take.
+pub const INPUT_IMAGE_NAME_BYTES_MAX = 255;
 
 pub const Image = struct {
     mime_type: []const u8,
     base64: []const u8,
-    /// The file name for a person; empty: the client gave none.
+    /// The file name for a person, with no control character; empty: the client gave none.
     name: []const u8 = "",
 
     pub const omit_empty = .{"name"};
@@ -1009,6 +1011,10 @@ pub const ServerCapabilities = struct {
     methods: []const []const u8,
     events: []const []const u8,
     limits: Limits,
+    /// `queue/cancel` returns the images of the prompt; absent: the host is older.
+    queue_cancel_images: bool = false,
+
+    pub const omit_empty = .{"queue_cancel_images"};
 };
 
 pub const ProjectRef = struct {
