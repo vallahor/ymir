@@ -1978,7 +1978,8 @@ const SCROLL_RETURN = [_]StoredSession{
 };
 
 const LONG_BODY = " The reader keeps the place in this answer while other sessions open, load " ++
-    "and close. This text wraps to a number of lines that changes with the width of the window, so " ++
+    "and close. This text wraps to a number of lines that changes with the width of the " ++
+    "window, so " ++
     "a kept line offset is a real position in the answer and not only the first line of it. " ++
     "The last words of the answer make one more line at the usual width of the chat column.";
 
