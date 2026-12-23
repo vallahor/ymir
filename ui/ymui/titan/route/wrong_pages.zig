@@ -339,8 +339,8 @@ const saved_list = struct {
         rows: std.ArrayList(u8) = .empty,
         const Cx = app.Cx(@This());
         pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
-        pub fn deinit(note: *@This(), gpa: std.mem.Allocator) void {
-            note.rows.deinit(gpa);
+        pub fn deinit(note: *@This(), d: Cx.Deinit) void {
+            note.rows.deinit(d.gpa);
         }
     };
 };
@@ -370,6 +370,238 @@ const no_deinit = struct {
     const Note = struct {
         pub const saved = .{};
         rows: std.ArrayList(u8) = .empty,
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+// ---- The exact form of each declaration ----
+
+const load_no_error = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Data = struct { n: u32 };
+        pub fn load(_: Cx.Load) ?Data {
+            return .{ .n = 1 };
+        }
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const load_arguments = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Data = struct { n: u32 };
+        pub fn load(_: Cx.Load, _: u32) route.LoadError!?Data {
+            return .{ .n = 1 };
+        }
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_depends = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Depends = struct { n: u32 };
+        pub fn depends(_: Cx.Inputs) Depends {
+            return .{ .n = 1 };
+        }
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_receive = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Event = union(enum) { renamed };
+        pub fn receive(_: *@This(), _: Event) void {}
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const slice_event = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Event = union(enum) { renamed: []const u8 };
+        pub fn receive(_: *@This(), _: Cx.Receive) route.LoadError!void {}
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_loading = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub fn loading(_: *@This(), _: *Cx) Cx.Error!void {}
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_failed = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub fn failed(_: *@This(), _: *Cx.Early) Cx.Error!void {}
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_pinned = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub fn pinned(_: *const @This()) u32 {
+            return 1;
+        }
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_deinit = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub fn deinit(_: *@This(), _: std.mem.Allocator) void {}
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_save = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Saved = struct { n: u32 };
+        pub fn save(_: *const @This()) u32 {
+            return 1;
+        }
+        pub fn restore(_: *@This(), _: Saved) void {}
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const wrong_restore = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Saved = struct { n: u32 };
+        pub fn save(_: *const @This()) Saved {
+            return .{ .n = 1 };
+        }
+        pub fn restore(_: *@This(), _: u32) void {}
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const save_no_restore = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Saved = struct { n: u32 };
+        pub fn save(_: *const @This()) Saved {
+            return .{ .n = 1 };
+        }
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const params_enum = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const Params = enum { one, two };
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const title_function = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub fn title(_: *const @This()) []const u8 {
+            return "note";
+        }
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const needs_other_page = struct {
+    const app = route.App(Services, Ui, .layout(.window, Window, .{}, &.{
+        .page(.other, Other, .{}),
+        .page(.note, Note, .{}),
+    }));
+    const Window = Frame(@This());
+    const Other = Blank(@This());
+    const Note = struct {
+        pub const needs = .{Other};
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const needs_no_list = struct {
+    const app = route.App(Services, Ui, .layout(.window, Window, .{}, &.{
+        .page(.other, Other, .{}),
+        .page(.note, Note, .{}),
+    }));
+    const Window = Frame(@This());
+    const Other = Blank(@This());
+    const Note = struct {
+        pub const needs = Other;
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const saved_wrong_name = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const saved = .{.dratf};
+        draft: u32 = 0,
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const saved_no_list = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const saved = .top;
+        top: u32 = 0,
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const hidden_slice = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const saved = .{};
+        head: struct { title: []const u8 = "" } = .{},
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const hidden_pointer = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const saved = .{};
+        head: ?struct { next: *u32 } = null,
+        const Cx = app.Cx(@This());
+        pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
+    };
+};
+
+const optional_list = struct {
+    const app = With(Note, .{}).app;
+    const Note = struct {
+        pub const saved = .{};
+        rows: ?std.ArrayList(u8) = null,
         const Cx = app.Cx(@This());
         pub fn draw(_: *@This(), _: *Cx) Cx.Error!void {}
     };

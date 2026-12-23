@@ -208,6 +208,7 @@ pub fn Store(comptime ServicesType: type, comptime root: route.Node) type {
         pub fn SavedOf(comptime File: type) type {
             if (@hasDecl(File, "Saved")) return File.Saved;
             if (!@hasDecl(File, "saved")) return struct {};
+            check.saved_fields(flat[@backingInt(id_of(File))].node);
             const count = File.saved.len;
             var names: [count][]const u8 = undefined;
             var types: [count]type = undefined;

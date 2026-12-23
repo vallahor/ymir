@@ -72,7 +72,39 @@ fn check_pair(comptime other: Node, comptime child: Node) void {
 }
 
 pub fn has_params(comptime File: type) bool {
-    return @hasDecl(File, "Params") and @typeInfo(File.Params).@"struct".field_names.len != 0;
+    if (!@hasDecl(File, "Params")) return false;
+    if (@TypeOf(File.Params) != type or @typeInfo(File.Params) != .@"struct")
+        @compileError("Params of " ++ @typeName(File) ++ " is not a struct. Each parameter has " ++
+            "a name. Write: pub const Params = struct { id: ... };");
+    return @typeInfo(File.Params).@"struct".field_names.len != 0;
+}
+
+fn where_of(comptime node: Node) []const u8 {
+    return "Route `." ++ @tagName(node.name) ++ "` (" ++ @typeName(node.File) ++ "): ";
+}
+
+/// The store calls it before it makes a type from the names in `saved`.
+pub fn saved_fields(comptime node: Node) void {
+    comptime {
+        const File = node.File;
+        const where = where_of(node);
+        var fields: []const u8 = "";
+        for (@typeInfo(File).@"struct".field_names) |name| fields = fields ++ " ." ++ name;
+        const tuple = switch (@typeInfo(@TypeOf(File.saved))) {
+            .@"struct" => |info| info.is_tuple,
+            else => false,
+        };
+        if (!tuple) @compileError(where ++ "`saved` is not a list of fields. " ++
+            "Write: pub const saved = .{ .name, ... }; The fields are:" ++ fields);
+        for (File.saved) |field| {
+            if (@TypeOf(field) != @EnumLiteral()) @compileError(where ++ "`saved` holds a value " ++
+                "that is not the name of a field. Write each name with a dot. The fields are:" ++
+                fields);
+            if (!@hasField(File, @tagName(field))) @compileError(where ++ "`saved` names `." ++
+                @tagName(field) ++ "`, which is not a field of the page. Correct the name in " ++
+                "`pub const saved`. The fields are:" ++ fields);
+        }
+    }
 }
 
 /// A value that is safe as an identity, an input or a record: no pointer in it.
@@ -108,11 +140,44 @@ fn has_float(comptime T: type) bool {
     };
 }
 
-fn is_pointer(comptime T: type) bool {
+/// The path of the first pointer in a field, or null. A type with a `deinit` owns what it
+/// points to.
+fn pointer_path(comptime T: type, comptime path: []const u8) ?[]const u8 {
+    if (is_owner(T)) return null;
+    switch (@typeInfo(T)) {
+        .pointer => return path,
+        .optional => |info| return pointer_path(info.child, path),
+        .array => |info| return pointer_path(info.child, path),
+        .@"struct" => |info| for (info.field_names, info.field_types) |name, F| {
+            if (pointer_path(F, path ++ "." ++ name)) |found| return found;
+        },
+        .@"union" => |info| for (info.field_names, info.field_types) |name, F| {
+            if (pointer_path(F, path ++ "." ++ name)) |found| return found;
+        },
+        else => {},
+    }
+    return null;
+}
+
+fn is_owner(comptime T: type) bool {
     return switch (@typeInfo(T)) {
-        .pointer => true,
-        .optional => |info| is_pointer(info.child),
-        .array => |info| is_pointer(info.child),
+        .@"struct", .@"union" => @hasDecl(T, "deinit"),
+        else => false,
+    };
+}
+
+/// A type with a `deinit` at any depth.
+fn holds_owner(comptime T: type) bool {
+    if (is_owner(T)) return true;
+    return switch (@typeInfo(T)) {
+        .optional => |info| holds_owner(info.child),
+        .array => |info| holds_owner(info.child),
+        .@"struct" => |info| for (info.field_types) |F| {
+            if (holds_owner(F)) break true;
+        } else false,
+        .@"union" => |info| for (info.field_types) |F| {
+            if (holds_owner(F)) break true;
+        } else false,
         else => false,
     };
 }
@@ -159,7 +224,7 @@ pub fn app(comptime App: type) void {
 fn check_node(comptime App: type, comptime node: Node) void {
     const File = node.File;
     const id = App.Store.id_of(File);
-    const where = "Route `." ++ @tagName(node.name) ++ "` (" ++ @typeName(File) ++ "): ";
+    const where = where_of(node);
     const info = @typeInfo(File).@"struct";
     for (info.decl_names) |name| {
         if (!@hasField(Declaration, name)) @compileError(where ++ "`pub " ++ name ++
@@ -173,8 +238,9 @@ fn check_node(comptime App: type, comptime node: Node) void {
         "together for one frame. Write: .{ .contexts = 2 } or more.");
     if (node.options.contexts == 0 or node.options.loaded == 0) @compileError(where ++
         "`.contexts` and `.loaded` must be 1 or more.");
-    check_draw(App, File, where);
     check_values(File, where);
+    check_functions(App, File, where);
+    check_needs(App, File, where);
     check_fields(File, where);
     if (!plain(App.Store.SavedOf(File))) @compileError(where ++ "`saved` names a field that " ++
         "holds a pointer or a list. Write a small type: pub const Saved = struct { ... }; " ++
@@ -188,14 +254,77 @@ fn check_node(comptime App: type, comptime node: Node) void {
         "field; send the page an Event or a parameter.");
 }
 
-fn check_draw(comptime App: type, comptime File: type, comptime where: []const u8) void {
+/// Each function has one exact form, so the message can give the line to write.
+fn check_functions(comptime App: type, comptime File: type, comptime where: []const u8) void {
     if (!@hasDecl(File, "draw")) @compileError(where ++ "no `draw`. " ++
         "Write: pub fn draw(page: *@This(), cx: *Cx) Cx.Error!void { ... }");
-    const draw = @typeInfo(@TypeOf(File.draw)).@"fn";
-    if (draw.param_types.len != 2 or draw.param_types[0] != *File or
-        draw.param_types[1] != *App.Cx(File)) @compileError(where ++ "wrong `draw`. " ++
-        "Write: const Cx = app.Cx(@This()); " ++
+    const Cx = App.Cx(File);
+    const Drawn = Cx.Error!void;
+    const Saved = App.Store.SavedOf(File);
+    const Data = App.Store.DataOf(File);
+    const Depends = App.Store.DependsOf(File);
+    check_function(File, where, "draw", &.{ *File, *Cx }, Drawn, "const Cx = app.Cx(@This()); " ++
         "pub fn draw(page: *@This(), cx: *Cx) Cx.Error!void { ... }");
+    check_function(File, where, "loading", &.{ *File, *Cx.Early }, Drawn, "pub fn loading(" ++
+        "page: *@This(), cx: *Cx.Early) Cx.Error!void { ... }");
+    check_function(File, where, "failed", &.{ *File, *Cx.Early, App.Failure }, Drawn, "pub fn " ++
+        "failed(page: *@This(), cx: *Cx.Early, failure: app.Failure) Cx.Error!void { ... }");
+    check_function(File, where, "load", &.{Cx.Load}, route.LoadError!?Data, "pub fn load(" ++
+        "l: Cx.Load) route.LoadError!?Data { ... }");
+    check_function(File, where, "depends", &.{ *const File, Cx.Inputs }, Depends, "pub " ++
+        "fn depends(page: *const @This(), in: Cx.Inputs) Depends { ... }");
+    check_function(File, where, "receive", &.{ *File, Cx.Receive }, route.LoadError!void, "pub " ++
+        "fn receive(page: *@This(), r: Cx.Receive) route.LoadError!void { ... }");
+    check_function(File, where, "pinned", &.{*const File}, bool, "pub fn pinned(" ++
+        "page: *const @This()) bool { ... }");
+    check_function(File, where, "deinit", &.{ *File, Cx.Deinit }, void, "pub fn deinit(" ++
+        "page: *@This(), d: Cx.Deinit) void { ... }");
+    check_function(File, where, "save", &.{*const File}, Saved, "pub fn save(" ++
+        "page: *const @This()) Saved { ... }");
+    check_function(File, where, "restore", &.{ *File, Saved }, void, "pub fn restore(" ++
+        "page: *@This(), value: Saved) void { ... }");
+}
+
+fn check_function(
+    comptime File: type,
+    comptime where: []const u8,
+    comptime name: []const u8,
+    comptime params: []const type,
+    comptime Result: type,
+    comptime line: []const u8,
+) void {
+    if (!@hasDecl(File, name)) return;
+    const right = switch (@typeInfo(@TypeOf(@field(File, name)))) {
+        .@"fn" => |info| info.return_type == Result and info.param_types.len == params.len and
+            for (info.param_types, params) |Found, Param| {
+                if (Found != Param) break false;
+            } else true,
+        else => false,
+    };
+    if (!right) @compileError(where ++ "wrong `" ++ name ++ "`. Write: " ++ line);
+}
+
+fn check_needs(comptime App: type, comptime File: type, comptime where: []const u8) void {
+    if (!@hasDecl(File, "needs")) return;
+    var above: []const u8 = "";
+    const path = App.Store.chain(App.Store.id_of(File));
+    for (path[0 .. path.len - 1]) |id| above = above ++ " " ++ @typeName(App.Store.file(id));
+    if (above.len == 0) @compileError(where ++ "no layout is above the root. Remove `needs`.");
+    const tuple = switch (@typeInfo(@TypeOf(File.needs))) {
+        .@"struct" => |info| info.is_tuple,
+        else => false,
+    };
+    if (!tuple) @compileError(where ++ "`needs` is not a list of layouts. " ++
+        "Write: pub const needs = .{Layout}; The layouts above it are:" ++ above);
+    for (File.needs) |Above| {
+        if (@TypeOf(Above) != type) @compileError(where ++ "`needs` holds a value that is not " ++
+            "the type of a layout. The layouts above it are:" ++ above);
+        for (path[0 .. path.len - 1]) |id| {
+            if (App.Store.file(id) == Above) break;
+        } else @compileError(where ++ "`needs` names " ++ @typeName(Above) ++ ", which is not a " ++
+            "layout above it. Remove it from `pub const needs`, or put shared data in a layout " ++
+            "above both, or in services. The layouts above it are:" ++ above);
+    }
 }
 
 fn check_values(comptime File: type, comptime where: []const u8) void {
@@ -207,7 +336,15 @@ fn check_values(comptime File: type, comptime where: []const u8) void {
         "pub fn load(l: Cx.Load) route.LoadError!?Data { ... }");
     if (@hasDecl(File, "Event") != @hasDecl(File, "receive")) @compileError(where ++
         "`Event` and `receive` go together. Write: pub const Event = union(enum) { ... }; " ++
-        "pub fn receive(page: *@This(), data: *Data, event: Event) void { ... }");
+        "pub fn receive(page: *@This(), r: Cx.Receive) route.LoadError!void { ... }");
+    if (@hasDecl(File, "Event") and !plain(File.Event)) @compileError(where ++ "Event can wait " ++
+        "for the end of a load, so it must hold no pointer or slice. Use an id or " ++
+        "route.Text(N), and read a large value from services in `receive`.");
+    const own = @hasDecl(File, "Saved");
+    if (own != @hasDecl(File, "save") or own != @hasDecl(File, "restore")) @compileError(where ++
+        "`Saved`, `save` and `restore` go together. Write: pub const Saved = struct { ... }; " ++
+        "pub fn save(page: *const @This()) Saved { ... } " ++
+        "pub fn restore(page: *@This(), value: Saved) void { ... }");
     if (@hasDecl(File, "Depends") != @hasDecl(File, "depends")) @compileError(where ++
         "`Depends` and `depends` go together. Write: pub const Depends = struct { ... }; " ++
         "pub fn depends(page: *const @This(), in: Cx.Inputs) Depends { ... }");
@@ -222,13 +359,13 @@ fn check_fields(comptime File: type, comptime where: []const u8) void {
         if (attr.defaultValue(F) == null) @compileError(where ++ "the field `" ++ name ++
             "` has no first value. A new page starts from its defaults. Write: " ++ name ++
             ": " ++ @typeName(F) ++ " = ...,");
-        if (is_pointer(F)) @compileError(where ++ "the field `" ++ name ++
+        if (pointer_path(F, name)) |path| @compileError(where ++ "the field `" ++ path ++
             "` is a pointer. The page must own its state. Use a typed id, " ++
             "route.Text(N), or a list with a `deinit`.");
-        if (@typeInfo(F) == .@"struct" and @hasDecl(F, "deinit") and !@hasDecl(File, "deinit"))
+        if (holds_owner(F) and !@hasDecl(File, "deinit"))
             @compileError(where ++ "the field `" ++ name ++ "` must be released. Write: " ++
-                "pub fn deinit(page: *@This(), gpa: std.mem.Allocator) void { page." ++ name ++
-                ".deinit(gpa); }");
+                "pub fn deinit(page: *@This(), d: Cx.Deinit) void { " ++
+                (if (is_owner(F)) "page." ++ name ++ ".deinit(d.gpa);" else "...") ++ " }");
     }
     if (info.field_names.len != 0 and !@hasDecl(File, "saved") and !@hasDecl(File, "Saved"))
         @compileError(where ++ "it has state and does not say what returns after the " ++
