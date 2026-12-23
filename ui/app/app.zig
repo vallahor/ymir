@@ -655,8 +655,6 @@ pub const App = struct {
     /// The open session's timeline.
     timeline: Timeline,
     view: timeline_view.View = .{},
-    /// The queued and steering prompts of the last frame: a new one follows the timeline's end.
-    queue_seen: u32 = 0,
     /// When Stop sent the abort; null: none. "Stopping…" shows until the run ends or
     /// `STOP_WAIT_MS` pass.
     stopping_ms: ?u64 = null,
@@ -3140,7 +3138,7 @@ pub const App = struct {
             app.diff.pick = .all;
             app.diff.turn = 0;
         }
-        app.diff_pending = true;
+        app.ask_diff();
     }
 
     /// After a diff load: the kept choices of the view on screen go on its files. A subagent
@@ -3314,6 +3312,9 @@ pub const App = struct {
         app.clear_wait = false;
         app.auto_skills_checked = false;
         app.auto_skills_guard = 0;
+        // The end of a run is an alert only when this session was seen to run.
+        app.notify_watch = .{};
+        app.notify_was_busy = false;
     }
 
     /// Empties the timeline and frees its buffers past what a switch keeps.
@@ -3370,11 +3371,14 @@ pub const App = struct {
     ) (queue_file.Error || error{ SessionIdTooLong, WrongSession })!void {
         if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
         // An edited queue row is kept for the old session before the new timeline shows.
+        const again = if (app.current()) |shown| std.mem.eql(u8, shown, id) else false;
         try app.switch_session(id, session_kind);
         app.btw.set_unread(id, false);
         app.agent_exited = false;
         app.session_up = true;
         std.mem.swap(Timeline, &app.timeline, built);
+        // A resync replaces the rows under the view: it finds its place again by item.
+        if (again) app.view.restore_scroll_anchor();
         app.crumb_title_len = 0;
         app.keep_crumb_title(snapshot.session.title);
         for (app.timeline.rows.items(.kind), 0..) |kind, index| {
@@ -3542,6 +3546,12 @@ pub const App = struct {
         if (app.intent == .none) app.intent = intent;
     }
 
+    /// A diff read that the user or an open asks for: failed reads before it do not count.
+    pub fn ask_diff(app: *App) void {
+        app.diff.failed_asks = 0;
+        app.diff_pending = true;
+    }
+
     pub fn take_diff(app: *App, files: []const diff_view.FileInput) void {
         const id = app.current() orelse return;
         const index = app.find_session(id);
@@ -3552,7 +3562,7 @@ pub const App = struct {
         const blen = @min(base_slice.len, base_copy.len);
         @memcpy(base_copy[0..blen], base_slice[0..blen]);
         app.diff.load_ordered(files, branch, base_copy[0..blen]) catch |err| {
-            app.composer.set_notice(.failure, "Cannot display changes: {t}", .{err});
+            app.diff.ask_failed(@errorName(err));
         };
         if (branch.len > 0 and !app.git.has_repo) {
             app.git.set_branch(branch, false, 0, 0, false);
@@ -4095,6 +4105,19 @@ pub const App = struct {
         return false;
     }
 
+    /// Says why a return to a session could not show the row that the user left.
+    fn report_lost_place(app: *App, view: *timeline_view.View, now_ms: u64) void {
+        const reason = view.lost_place orelse return;
+        view.lost_place = null;
+        app.toasts.push(switch (reason) {
+            .read_failed => .failure,
+            .too_far => .info,
+        }, switch (reason) {
+            .read_failed => "Older messages did not load. The view cannot go back to your place.",
+            .too_far => "Your place is too far back to load. The oldest loaded messages show.",
+        }, now_ms +| toasts_file.ERROR_MS);
+    }
+
     /// Evaluates session attention transitions for the open session and schedules wake timers
     /// (src/gui/app_dialogs.odin:594).
     fn tick_notifications(app: *App, ctx: *Context) void {
@@ -4216,7 +4239,7 @@ pub const App = struct {
     /// Shows the right pane, overriding narrow-window hiding as well.
     pub fn panel_show(app: *App) void {
         _ = app.panels.panel_show();
-        if (app.current() != null) app.diff_pending = true;
+        if (app.current() != null) app.ask_diff();
     }
 
     /// Expands the right pane (showing it first when hidden or narrow) or restores the layout.
@@ -4232,7 +4255,10 @@ pub const App = struct {
         }
         app.panel_maxed = false;
         app.panels.toggle(side);
-        if (side == .right and app.current() != null) app.diff_pending = app.panels.shown(.right);
+        if (side == .right and app.current() != null) {
+            app.diff_pending = false;
+            if (app.panels.shown(.right)) app.ask_diff();
+        }
         if (side == .left) app.focus = if (app.panels.shown(.left)) .sidebar else .composer;
     }
 
@@ -5305,6 +5331,7 @@ pub const App = struct {
                     app.intent = .{ .older_items = .subagent };
                 } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
+            app.report_lost_place(&app.subagent_view, ctx.now_ms);
         }
         if (pixels or app.subagent_bar_bottom) {
             var tree = elements.open(ctx);
@@ -5712,7 +5739,7 @@ pub const App = struct {
         if (pane_action != .none) ctx.refresh(@src());
         switch (pane_action) {
             .none => {},
-            .refresh => app.diff_pending = app.current() != null,
+            .refresh => if (app.current() != null) app.ask_diff(),
             .close => app.toggle_side(.right),
             .maximize => app.panel_maxed = true,
             .restore => app.panel_maxed = false,
@@ -6858,11 +6885,6 @@ pub const App = struct {
         };
         const stopping = app.stop_pending(ctx);
         const queued = (if (local) |q| q.count else 0) + app.pending.count;
-        if (queued > app.queue_seen) {
-            app.view.cursor = null;
-            app.view.follow_requested = true;
-        }
-        app.queue_seen = queued;
         const restore = if (local) |q|
             q.recovered.items.len != 0 or q.hold.kind != .none
         else
@@ -7002,6 +7024,7 @@ pub const App = struct {
                     app.intent = .{ .older_items = .session };
                 } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
+            app.report_lost_place(&app.view, ctx.now_ms);
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
             if (app.view.take_open_diff()) |request| {

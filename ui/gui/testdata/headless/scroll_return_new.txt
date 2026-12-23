@@ -1,0 +1,29 @@
+# An answer that comes while another session is open: a chat that the user scrolled up keeps
+# its place, and a chat at its end shows the end with the answer.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+type "first question"
+key enter
+wait "first question" 10000
+type "queued question"
+key enter
+wait 300
+wheel "ONE699" 60
+wait 300
+place-watch "ONE"
+click "Return two"
+wait-session sr_two 10000
+wait "TWO089" 10000
+type "second question"
+key enter
+wait "second question" 10000
+wait 5000
+click "Return one"
+wait-session sr_one 10000
+wait 1500
+place-end "ONE"
+expect-not "NEWREPLY has come."
+click "Return two"
+wait-session sr_two 10000
+wait "NEWREPLY has come." 10000

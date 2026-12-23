@@ -1,0 +1,23 @@
+# An agent that writes its answer all the time: a chat that the user scrolled up keeps its place
+# over a visit to another session, and the answer is still coming at the return.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+type "first question"
+key enter
+wait "NEWREPLY has come." 10000
+wheel "NEWREPLY has come." 60
+wait 300
+place-watch "ONE"
+click "Return two"
+wait-session sr_two 10000
+wait "TWO089" 10000
+wait 1000
+click "Return one"
+wait-session sr_one 10000
+wait 1500
+shot build/headless-shots/scroll_return_running-s1_after.png
+place-end "ONE"
+# The turn ran over the whole visit.
+click "Scroll to end"
+wait "Working for" 5000

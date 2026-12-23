@@ -85,6 +85,16 @@ pub fn enqueue_text(app: *App, session: []const u8, body: []const u8) Error!void
     const q = try app.queues.get(app.gpa, session);
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
+    follow_sent(app, session);
+}
+
+/// The view goes to the end when the user sends a prompt to the open session. Only the send
+/// moves it: a queue that comes with a switch or from the host leaves the place of the user.
+fn follow_sent(app: *App, session: []const u8) void {
+    const current = app.current() orelse return;
+    if (!std.mem.eql(u8, current, session)) return;
+    app.view.cursor = null;
+    app.view.follow_requested = true;
 }
 
 pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -211,11 +221,10 @@ fn begin_turn_start(
                 ) catch |err| {
                     std.log.debug("timeline: pending user skipped: {t}", .{err});
                 };
-                app.view.cursor = null;
-                app.view.follow_requested = true;
             }
         }
     }
+    if (local_key == .none) follow_sent(app, session);
 }
 
 pub fn finish_turn_start(

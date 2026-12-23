@@ -605,6 +605,52 @@ test "headless run: Compress sends the silent prompt only for an open session" {
     try std.testing.expectEqualStrings("my draft", app.composer.text());
 }
 
+/// The most places that `place-watch` keeps at a time.
+const PLACES_MAX = 4;
+
+/// Where the topmost drawn text with `needle` is, and what the frames since then drew there.
+const WatchedPlace = struct {
+    needle: headless.Span,
+    tolerance: f32,
+    start: Spot,
+    last: Spot,
+    /// Runs of frames that drew the place again after a frame without it.
+    returns: u32 = 0,
+    drawn: bool = true,
+    moved: bool = false,
+
+    const SPOT_BYTES_MAX = 48;
+
+    const Spot = struct {
+        text: [SPOT_BYTES_MAX]u8,
+        len: u8,
+        y: f32,
+
+        fn same(a: *const Spot, b: *const Spot, tolerance: f32) bool {
+            return @abs(a.y - b.y) <= tolerance and
+                std.mem.eql(u8, a.text[0..a.len], b.text[0..b.len]);
+        }
+
+        fn of(screen: *const Screen, needle: []const u8) ?Spot {
+            var top: ?u32 = null;
+            const boxes = screen.texts.items(.box);
+            for (screen.order.items) |index| {
+                if (std.mem.find(u8, screen.text_of(index), needle) == null) continue;
+                if (top == null or boxes[index].y < boxes[top.?].y) top = index;
+            }
+            const index = top orelse return null;
+            const drawn = screen.text_of(index);
+            var spot: Spot = .{
+                .text = undefined,
+                .len = @intCast(@min(drawn.len, SPOT_BYTES_MAX)),
+                .y = boxes[index].y,
+            };
+            @memcpy(spot.text[0..spot.len], drawn[0..spot.len]);
+            return spot;
+        }
+    };
+};
+
 const Runner = struct {
     gpa: Allocator,
     io: std.Io,
@@ -663,6 +709,8 @@ const Runner = struct {
     paused_subagents: std.ArrayList([]const u8) = .empty,
     subagent_models: std.ArrayList(SubagentModelOverride) = .empty,
     project_patch: ?[]const u8 = null,
+    /// The error text of the next read of the Git diff (`diff-fail`).
+    diff_fail: ?headless.Span = null,
     files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
     usage_host: ?UsageHost = null,
@@ -672,6 +720,8 @@ const Runner = struct {
     simulated_host_build_len: u8 = 0,
     mic_result: ?headless.Span = null,
     simulated_host_wire: bool = false,
+    /// The places of `place-watch`; null: a free slot.
+    places: [PLACES_MAX]?WatchedPlace = @splat(null),
     host_stale_active: bool = false,
     oracle_owner: [64]u8 = undefined,
     oracle_owner_len: u8 = 0,
@@ -1387,6 +1437,10 @@ const Runner = struct {
     fn load_scripted_diff(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
         if (app.diff.pick.recorded()) return runner.load_scripted_recorded_diff(arena);
+        if (runner.diff_fail) |message| {
+            runner.diff_fail = null;
+            return app.diff.ask_failed(runner.text(message));
+        }
         if (app.active_subagent_tab()) |tab| {
             const subagent_id = app.subagent_tab_id(tab);
             if (runner.host_state) |*parsed| {
@@ -2110,6 +2164,7 @@ const Runner = struct {
             return grew or host_changed;
         };
         if (runner.script.roles or runner.linting) try runner.read_frame(&frame);
+        try runner.check_places();
         if (@import("skill_install.zig").perform(
             runner.app,
             runner.io,
@@ -3866,6 +3921,63 @@ const Runner = struct {
         }
     }
 
+    /// Compares the frame with each watched place and prints each change of it.
+    fn check_places(runner: *Runner) !void {
+        for (&runner.places) |*slot| {
+            const place = if (slot.*) |*value| value else continue;
+            const spot = WatchedPlace.Spot.of(runner.screen, runner.text(place.needle)) orelse {
+                place.drawn = false;
+                continue;
+            };
+            if (!place.drawn) place.returns += 1;
+            const shown = place.drawn and spot.same(&place.last, 0);
+            place.drawn = true;
+            place.last = spot;
+            const same = spot.same(&place.start, place.tolerance);
+            if (!same) place.moved = true;
+            if (!shown) try runner.out.print(
+                "place {s}: \"{s}\" at y {d:.1}, kept \"{s}\" at y {d:.1}\n",
+                .{
+                    if (same) "same" else "MOVED",
+                    spot.text[0..spot.len],
+                    spot.y,
+                    place.start.text[0..place.start.len],
+                    place.start.y,
+                },
+            );
+        }
+    }
+
+    fn place_watch(runner: *Runner, needle: headless.Span, tolerance: f32) !void {
+        const spot = WatchedPlace.Spot.of(runner.screen, runner.text(needle)) orelse
+            return runner.fail_not_drawn(.{ .text = needle }, 1);
+        for (&runner.places) |*slot| {
+            if (slot.* != null) continue;
+            slot.* = .{
+                .needle = needle,
+                .tolerance = tolerance,
+                .start = spot,
+                .last = spot,
+            };
+            return;
+        }
+        return runner.fail("too many watched places");
+    }
+
+    fn place_end(runner: *Runner, needle: headless.Span) !void {
+        for (&runner.places) |*slot| {
+            const place = if (slot.*) |*value| value else continue;
+            if (!std.mem.eql(u8, runner.text(place.needle), runner.text(needle))) continue;
+            const ended = place.*;
+            slot.* = null;
+            if (ended.moved) return runner.fail("a frame drew another place");
+            if (ended.returns == 0) return runner.fail("no frame drew the place again");
+            if (!ended.drawn) return runner.fail("the last frame does not draw the place");
+            return;
+        }
+        return runner.fail("the place is not watched");
+    }
+
     /// Sample the captured RGBA surface, in the same logical coordinates as `shot`.
     fn expect_fill(runner: *Runner, at: headless.Point, want: headless.Rgb) !void {
         if (at.x < 0 or at.y < 0 or at.x >= runner.width or at.y >= runner.height)
@@ -4208,6 +4320,7 @@ const Runner = struct {
                 try runner.settle();
             },
             .agent_fail => |item| runner.fails.set(item.command, item.message),
+            .diff_fail => |message| runner.diff_fail = message,
             .agent_exit => |item| {
                 const open = try runner.agent_session("agent-exit", item.session);
                 try runner.start_session(open);
@@ -4289,6 +4402,8 @@ const Runner = struct {
                 const word = if (status) |value| @tagName(value) else "none";
                 try runner.out.print("session {s} turn {s}\n", .{ current, word });
             },
+            .place_watch => |item| try runner.place_watch(item.needle, item.tolerance),
+            .place_end => |needle| try runner.place_end(needle),
             .agent_sent => {
                 for (0..runner.sent.len) |index| {
                     try runner.out.print("{s}\n", .{runner.sent_text(@intCast(index))});

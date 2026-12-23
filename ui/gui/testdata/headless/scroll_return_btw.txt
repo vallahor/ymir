@@ -1,0 +1,18 @@
+# A visit to the /btw of the session: the main chat that the user scrolled up keeps its place.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+wheel "ONE699" 60
+wait 300
+place-watch "ONE"
+key cmd+n
+wait "=/btw" 10000
+wait 1000
+dump
+type "side question"
+key enter
+wait "NEWREPLY has come." 20000
+click "=Main"
+wait 1500
+shot build/headless-shots/scroll_return_btw-s1_after.png
+place-end "ONE"

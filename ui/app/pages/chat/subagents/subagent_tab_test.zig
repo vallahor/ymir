@@ -7,6 +7,7 @@ const App = @import("../../../app.zig").App;
 const T = std.testing;
 const gpa = T.allocator;
 const Testing = titan.testing.Testing;
+const timeline_view = @import("../timeline/timeline_view.zig");
 const Icon = titan.command.Icon;
 const subagent_tabs = @import("subagent_tabs.zig");
 const link = @import("../../../services/link.zig");
@@ -1933,7 +1934,303 @@ test "session panel keep: leaving marks rows seen and same-session switch keeps 
     try T.expect(app.view.scroll_anchor.follow_tail);
     try T.expect(std.mem.find(u8, t.recorded(), "Main message 64") != null);
 }
-test "session panel keep: a reload without the kept rows shows the end, not the top" {
+/// Two sessions with long chats, drawn as in the window; a visit parks no timeline.
+const ReturnFrame = struct {
+    arena: std.heap.ArenaAllocator = .init(gpa),
+    app: App = .init(gpa),
+    ctx: *titan.Context,
+    t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1)),
+    seq: i64 = 0,
+
+    fn deinit(f: *ReturnFrame) void {
+        f.t.deinit();
+        f.ctx.destroy(gpa);
+        f.app.deinit();
+        f.arena.deinit();
+    }
+
+    fn show(f: *ReturnFrame, id: []const u8, items: []client.wire.Item, older: ?[]const u8) !void {
+        f.seq += 1;
+        try f.app.switch_session(id, .existing);
+        try f.app.timeline.load(f.arena.allocator(), .{
+            .snapshot_seq = f.seq,
+            .session = .{ .id = id, .status = .idle, .last_seq = f.seq },
+            .items = items,
+            .history_cursor = older,
+        });
+    }
+
+    fn show_main(f: *ReturnFrame, id: []const u8, from: u32, count: u32) !void {
+        const items = try make_chat_items(f.arena.allocator(), from, count);
+        return f.show(id, items, if (from > 0) "older" else null);
+    }
+
+    fn wheel(f: *ReturnFrame, rows: f32) !void {
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.push(.{ .wheel = .{
+            .position = .{ .x = 600, .y = 200 },
+            .delta = .{ .x = 0, .y = -rows },
+        } });
+        _ = try f.t.settle(f.ctx, &f.app);
+        try T.expect(f.app.view.away);
+    }
+
+    fn frame(f: *ReturnFrame) !void {
+        _ = try titan.renderer.run_frame(f.ctx, &f.t, &f.app);
+    }
+
+    /// The first message line that the last frame drew, with its place; "" for none.
+    fn top(f: *ReturnFrame) ![]const u8 {
+        var lines = std.mem.splitScalar(u8, f.t.recorded(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "Main message") == null) continue;
+            return f.arena.allocator().dupe(u8, line);
+        }
+        return "";
+    }
+
+    /// Each of the next frames draws `kept` at its place.
+    fn expect_kept(f: *ReturnFrame, kept: []const u8, anchor: timeline_view.ScrollAnchor) !void {
+        try T.expect(kept.len > 0);
+        for (0..6) |_| {
+            try f.frame();
+            try T.expectEqualStrings(kept, try f.top());
+        }
+        try T.expectEqualDeep(anchor, f.app.view.scroll_anchor);
+        try T.expect(f.app.view.away);
+    }
+
+    /// A frame with no place yet asks for the next older page.
+    fn expect_older_asked(f: *ReturnFrame) !void {
+        f.app.intent = .none;
+        try f.frame();
+        if (f.app.intent != .older_items) try f.frame();
+        try T.expectEqualStrings("", try f.top());
+        try T.expectEqual(.older_items, std.meta.activeTag(f.app.intent));
+        f.app.intent = .none;
+    }
+
+    /// The page of `count` items before item `from`, as the reply of `session/items` puts it.
+    fn older_page(f: *ReturnFrame, from: u32, count: u32) !void {
+        const items = try make_chat_items(f.arena.allocator(), from, count);
+        f.app.intent = .none;
+        const added = try f.app.timeline.prepend(f.arena.allocator(), .{
+            .items = items,
+            .next = if (from > 0) "older" else null,
+        });
+        try f.app.view.prepend_rows(gpa, added);
+    }
+};
+
+test "session return: two chats keep their row, line and pixels over five switches" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    const ids = [_][]const u8{ "one", "two" };
+    const firsts = [_]u32{ 0, 200 };
+    var kept: [2][]const u8 = undefined;
+    var anchors: [2]timeline_view.ScrollAnchor = undefined;
+    for (ids, firsts, [_]f32{ 21.3, 8.6 }, 0..) |id, first, rows, i| {
+        try f.show_main(id, first, 90);
+        try f.wheel(rows);
+        kept[i] = try f.top();
+        anchors[i] = f.app.view.scroll_anchor;
+        try T.expect(anchors[i].item_id != 0);
+    }
+    try T.expect(anchors[0].top_px != 0 or anchors[1].top_px != 0);
+    for (0..5) |visit| {
+        const i = visit % 2;
+        try f.show_main(ids[i], firsts[i], 90);
+        try f.expect_kept(kept[i], anchors[i]);
+    }
+}
+
+test "session return: older pages load until the kept row is there, and no frame shows the end" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 200);
+    try f.wheel(260);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    try f.show_main("one", 150, 50);
+    var from: u32 = 150;
+    while (true) {
+        try f.frame();
+        if (f.app.view.seek == null) break;
+        for (0..3) |_| {
+            try T.expectEqualStrings("", try f.top());
+            try f.frame();
+        }
+        try T.expect(from >= 50);
+        try T.expectEqual(.older_items, std.meta.activeTag(f.app.intent));
+        from -= 50;
+        try f.older_page(from, 50);
+    }
+    try T.expect(from < 150);
+    try f.expect_kept(kept, anchor);
+}
+
+test "session return: at the page limit the oldest loaded row shows, not the end" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 60);
+    try f.wheel(40);
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.show_main("one", 1000, 60);
+    var from: u32 = 1000;
+    var pages: u32 = 0;
+    while (true) : (pages += 1) {
+        try f.frame();
+        if (f.app.view.seek == null) break;
+        try T.expect(pages < timeline_view.AnchorSeek.PAGES_MAX);
+        from -= 2;
+        try f.older_page(from, 2);
+    }
+    try T.expectEqual(timeline_view.AnchorSeek.PAGES_MAX, pages);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expectEqual(0, f.app.view.last_first);
+    try T.expect(f.app.view.away);
+}
+
+test "session return: a kept row that is gone gives the next row in time" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    const alloc = f.arena.allocator();
+    const items = try make_chat_items(alloc, 0, 60);
+    for (items, 0..) |*item, i| {
+        item.at = try alloc.print("2026-12-23T10:{d:0>2}:00Z", .{i});
+    }
+    try f.show("one", items, null);
+    try f.wheel(60);
+    const row = f.app.view.line_at(f.app.view.last_first).row;
+    try T.expect(row > 5 and row < 50);
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const parts = [_][]const client.wire.Item{ items[0..row], items[row + 1 ..] };
+    const left = try std.mem.concat(alloc, client.wire.Item, &parts);
+    try f.show("one", left, null);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const shown = f.app.view.line_at(f.app.view.last_first).row;
+    try T.expectEqualStrings(items[row + 1].id, f.app.timeline.row(shown).id);
+    try T.expect(f.app.view.away);
+}
+
+test "session return: a top row with no id keeps its place after older rows came" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    const alloc = f.arena.allocator();
+    try f.show_main("probe", 40, 60);
+    try f.wheel(60);
+    const row = f.app.view.line_at(f.app.view.last_first).row;
+    try T.expect(row > 5 and row < 50);
+    const items = try make_chat_items(alloc, 40, 60);
+    items[row].id = "";
+    try f.show("one", items, null);
+    try f.wheel(60);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    try T.expectEqual(row, f.app.view.line_at(f.app.view.last_first).row);
+    try T.expectEqual(1, anchor.row_delta);
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const longer = try make_chat_items(alloc, 0, 100);
+    longer[40 + row].id = "";
+    try f.show("one", longer, null);
+    try f.expect_kept(kept, anchor);
+}
+
+test "session return: another window width keeps the row and its part of the text" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    const alloc = f.arena.allocator();
+    const phrase = "the reader keeps this part of the answer ";
+    const words: [60][phrase.len]u8 = @splat(phrase.*);
+    const items = try make_chat_items(alloc, 0, 7);
+    items[3].data = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        alloc,
+        try alloc.print("{{\"text\":\"{s}\"}}", .{@as([]const u8, @ptrCast(&words))}),
+        .{},
+    );
+    items[5].data = items[3].data;
+    try f.show("one", items, null);
+    try f.wheel(85);
+    const kept = f.app.view.scroll_anchor;
+    try T.expect(kept.line_offset > 3);
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    f.t.frame_metrics = .pixels(.{ .width = 1700, .height = 700 }, 1);
+    try f.show("one", items, null);
+    for (0..6) |_| {
+        try f.frame();
+        try T.expectEqual(kept.item_id, f.app.view.scroll_anchor.item_id);
+        try T.expectEqual(kept.row_delta, f.app.view.scroll_anchor.row_delta);
+    }
+    const other = f.app.view.scroll_anchor;
+    try T.expect(other.row_lines != kept.row_lines);
+    try T.expectEqual(
+        @as(u64, kept.line_offset) * other.row_lines / kept.row_lines,
+        other.line_offset,
+    );
+}
+
+test "session return: messages of the absence move the end, not a place above it" {
+    const event = struct {
+        fn of(alloc: std.mem.Allocator, seq: i64, item: client.wire.Item) !client.wire.Event {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            try std.json.Stringify.value(item, .{}, &out.writer);
+            return .{
+                .seq = seq,
+                .session = "one",
+                .type = .@"item.completed",
+                .data = try std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    alloc,
+                    out.written(),
+                    .{},
+                ),
+            };
+        }
+    }.of;
+    for ([_]bool{ true, false }) |scrolled| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        const alloc = f.arena.allocator();
+        try f.show_main("one", 0, 60);
+        if (scrolled) try f.wheel(30.4) else _ = try f.t.settle(f.ctx, &f.app);
+        const kept = try f.top();
+        const anchor = f.app.view.scroll_anchor;
+        try f.show_main("two", 500, 20);
+        _ = try f.t.settle(f.ctx, &f.app);
+        // The warm timeline shows first; the missed events come after the subscribe reply.
+        try f.show_main("one", 0, 60);
+        try f.frame();
+        const last = f.app.timeline.last_seq + 2;
+        f.app.view.caught_up_seq = last;
+        for (try make_chat_items(alloc, 60, 2), 0..) |item, i| {
+            const seq = last - 1 + @as(i64, @intCast(i));
+            _ = try f.app.timeline.apply(alloc, try event(alloc, seq, item));
+        }
+        if (scrolled) {
+            try f.expect_kept(kept, anchor);
+        } else {
+            _ = try f.t.settle(f.ctx, &f.app);
+            try T.expect(!f.app.view.away);
+            try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 61") != null);
+        }
+        // A prompt that comes now goes to the end as before.
+        const prompt = (try make_chat_items(alloc, 62, 1))[0];
+        _ = try f.app.timeline.apply(alloc, try event(alloc, last + 1, prompt));
+        _ = try f.t.settle(f.ctx, &f.app);
+        try T.expect(!f.app.view.away);
+        try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 62") != null);
+    }
+}
+
+test "session panel keep: a reload without the kept rows shows the nearest row, not the end" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1948,7 +2245,7 @@ test "session panel keep: a reload without the kept rows shows the end, not the 
         .{ .id = "beta", .status = .idle },
     });
     try app.set_current("alpha");
-    const Visit = struct { first: u32, unseen_at: ?usize, last: []const u8 };
+    const Visit = struct { first: u32, unseen_at: ?usize, last: []const u8, away: bool = false };
     const visits = [_]Visit{
         .{ .first = 0, .unseen_at = null, .last = "Main message 59" },
         // The window moved by 55 rows: the first unseen message is 60, at row 5.
@@ -1956,7 +2253,7 @@ test "session panel keep: a reload without the kept rows shows the end, not the 
         // The last seen message left the window.
         .{ .first = 200, .unseen_at = null, .last = "Main message 259" },
         // The kept row of a view in the middle left the window.
-        .{ .first = 400, .unseen_at = null, .last = "Main message 459" },
+        .{ .first = 400, .unseen_at = null, .last = "Main message 400", .away = true },
     };
     for (visits, 0..) |visit, index| {
         const seq: i64 = @intCast(index + 1);
@@ -1969,7 +2266,7 @@ test "session panel keep: a reload without the kept rows shows the end, not the 
         _ = try t.settle(ctx, &app);
         try T.expectEqual(visit.unseen_at, app.view.unseen_at);
         try T.expect(std.mem.find(u8, t.recorded(), visit.last) != null);
-        try T.expect(!app.view.away);
+        try T.expectEqual(visit.away, app.view.away);
         if (visit.first == 200) {
             app.view.away = true;
             app.view.last_first /= 2;
@@ -1984,5 +2281,100 @@ test "session panel keep: a reload without the kept rows shows the end, not the 
             .items = try make_chat_items(alloc, 900, 1),
         });
         _ = try t.settle(ctx, &app);
+    }
+}
+
+test "session return: a queued prompt of the kept session does not move the view" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 90);
+    try f.app.pending.reserve_prompt(gpa, "queued work");
+    _ = f.app.pending.push("queued work");
+    try f.wheel(21.3);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    // The queue of the host can come with the rows, or some frames after them.
+    for ([_]u32{ 0, 3 }) |frames_before_queue| {
+        try f.show_main("two", 200, 90);
+        while (f.app.pending.count > 0) f.app.pending.remove(0, .remote);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.show_main("one", 0, 90);
+        while (f.app.pending.count > 0) f.app.pending.remove(0, .remote);
+        for (0..frames_before_queue) |_| try f.frame();
+        try f.app.pending.reserve_prompt(gpa, "queued work");
+        _ = f.app.pending.push("queued work");
+        try f.expect_kept(kept, anchor);
+    }
+}
+
+test "session return: a failed read of older pages waits and reads again" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 200);
+    try f.wheel(260);
+    const kept = try f.top();
+    const anchor = f.app.view.scroll_anchor;
+    for ([_]u32{ 1, timeline_view.View.OLDER_RETRY_LIMIT }) |failures| {
+        try f.show_main("two", 500, 20);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.show_main("one", 150, 50);
+        for (0..failures) |_| {
+            try f.expect_older_asked();
+            f.app.view.note_older_failed();
+            // No read before the wait ends, and no other place.
+            try f.frame();
+            try T.expectEqualStrings("", try f.top());
+            try T.expect(f.app.intent != .older_items);
+            f.t.clock_ms += 60_000;
+        }
+        try f.expect_older_asked();
+        try f.older_page(0, 150);
+        try f.expect_kept(kept, anchor);
+    }
+}
+
+test "session return: after the last failed read the nearest row shows, with the reason" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 200);
+    try f.wheel(260);
+    try f.show_main("two", 500, 20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.show_main("one", 150, 50);
+    for (0..timeline_view.View.OLDER_RETRY_LIMIT + 1) |_| {
+        f.t.clock_ms += 60_000;
+        try f.expect_older_asked();
+        f.app.view.note_older_failed();
+        try f.frame();
+    }
+    try f.frame();
+    try T.expect(f.app.view.seek == null);
+    try T.expect(std.mem.find(u8, try f.top(), "Main message 150") != null);
+    try T.expect(f.app.view.away);
+    try T.expectEqual(1, f.app.toasts.count);
+    const toast = f.app.toasts.items()[0].text();
+    try T.expect(std.mem.find(u8, toast, "Older messages did not load") != null);
+}
+
+test "session return: a switch from a running session to an idle one is not a finished run" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.app.switch_session("one", .existing);
+    try f.app.timeline.load(f.arena.allocator(), .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "one", .status = .running, .last_seq = 1 },
+        .items = try make_chat_items(f.arena.allocator(), 0, 20),
+    });
+    f.app.timeline.turn_status = .running;
+    f.seq = 1;
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(f.app.turn_running());
+    try f.show_main("two", 200, 20);
+    for (0..4) |_| {
+        try f.frame();
+        try T.expect(!f.app.turn_running());
+        try T.expectEqual(0, f.app.notify_watch.done_at);
+        try T.expect(f.app.pending_alert == null);
+        f.t.clock_ms += 10_000;
     }
 }
