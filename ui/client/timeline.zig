@@ -2311,7 +2311,8 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     try testing.expectEqual(0, script.patch_code.len);
     // After a repair the block is the code that ran, and the spans are offsets in it.
     _ = try apply_text(&timeline, arena,
-        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\{"seq":2,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
         \\ "args":{"code":"local\nx = 1"},"result":{"source":"--\nlocal x = 1"},"x-ymir/highlight":[
         \\  {"field":"result.source","spans":[[3,5,1]]}]}}}
     );
@@ -2325,7 +2326,8 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
 
     // An edit's patch: its spans are offsets in the patch.
     _ = try apply_text(&timeline, arena,
-        \\{"seq":3,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\{"seq":3,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
         \\ "args":{"path":"a.zig","old":"a","new":"b"},
         \\ "result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-const a\n+var b\n"},
         \\ "x-ymir/highlight":[{"field":"result.patch","spans":[[13,5,1],[22,3,1]]}]}}}
@@ -2338,14 +2340,16 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     // A tool's output spans count only when the output shows; a block that is not a script
     // takes none.
     _ = try apply_text(&timeline, arena,
-        \\{"seq":4,"session":"s","type":"item.completed","data":{"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\{"seq":4,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
         \\ "args":{"path":"a.zig","old":"a","new":"b"},"output":"",
         \\ "x-ymir/highlight":[{"field":"output","spans":[[0,1,1]]},{"field":"args.code","spans":[[0,1,1]]}]}}}
     );
     try testing.expectEqual(0, timeline.row(2).body_code.len);
     try testing.expectEqual(0, timeline.row(2).block_code.len);
     _ = try apply_text(&timeline, arena,
-        \\{"seq":5,"session":"s","type":"item.completed","data":{"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"read",
+        \\{"seq":5,"session":"s","type":"item.completed","data":{
+        \\ "id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"read",
         \\ "args":{"path":"a.lua"},"output":"return nil",
         \\ "x-ymir/highlight":[{"field":"output","spans":[[0,6,2],[7,3,7]]}]}}}
     );
