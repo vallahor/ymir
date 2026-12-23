@@ -12,6 +12,7 @@ pub const ProviderUsage = @import("ProviderUsage.zig");
 pub const usage_format = @import("usage_format.zig");
 pub const markdown = @import("markdown.zig");
 pub const prompt_image = @import("prompt_image.zig");
+pub const queue_order = @import("queue_order.zig");
 pub const status = @import("status.zig");
 pub const workflow_status = @import("workflow_status.zig");
 pub const wire = @import("wire.zig");

@@ -10151,6 +10151,62 @@ const SteerRig = struct {
         return copy;
     }
 
+    /// `queue/update` of the entry at `index`; the result is what the runner wrote.
+    fn update(rig: *SteerRig, index: usize, comptime change: []const u8) ![]const u8 {
+        var buffer: [256]u8 = undefined;
+        const before = rig.out.written().len;
+        try rig.runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\"," ++
+            "\"method\":\"queue/update\",\"id\":4,\"params\":{{\"session\":\"s_test\"," ++
+            "\"id\":\"{s}\"," ++ change ++ "}}}}", .{rig.runner.queue.entries.items[index].id}));
+        return rig.out.written()[before..];
+    }
+
+    /// The queue in memory and its rows have `texts` in this order.
+    fn expect_queue(rig: *SteerRig, texts: []const []const u8) !void {
+        const entries = rig.runner.queue.entries.items;
+        try testing.expectEqual(texts.len, entries.len);
+        var rows_in_order = try rig.runner.writer.db.prepare(
+            "SELECT text, mode FROM queue ORDER BY pos, id",
+        );
+        defer rows_in_order.finalize();
+        for (texts, entries) |text, entry| {
+            try testing.expectEqualStrings(text, entry.prompt.input.text);
+            try testing.expect(try rows_in_order.step());
+            try testing.expectEqualStrings(text, rows_in_order.column_text(0));
+            try testing.expectEqualStrings(@tagName(entry.mode), rows_in_order.column_text(1));
+        }
+        try testing.expect(!try rows_in_order.step());
+    }
+
+    /// The agent has the offered steers of the queue, in the order of the queue.
+    fn expect_agent_order(rig: *SteerRig) !void {
+        const steers = rig.h.native.steers.items;
+        var count: usize = 0;
+        for (rig.runner.queue.entries.items) |entry| {
+            if (entry.handoff != .offered) continue;
+            try testing.expect(count < steers.len);
+            const user = steers[count].user orelse return error.NoUserItem;
+            try testing.expectEqualStrings(entry.id, user.a);
+            count += 1;
+        }
+        try testing.expectEqual(steers.len, count);
+    }
+
+    /// Makes each COMMIT after a `change` of the queue table fail, until `allow_commit`.
+    fn refuse_commit(rig: *SteerRig, comptime change: []const u8) !void {
+        try rig.runner.writer.db.exec("PRAGMA foreign_keys = ON; " ++
+            "CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY); CREATE TEMP TABLE child " ++
+            "(id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED); " ++
+            "CREATE TEMP TRIGGER no_commit AFTER " ++ change ++ " ON main.queue " ++
+            "BEGIN INSERT INTO child VALUES (1); END");
+    }
+
+    fn allow_commit(rig: *SteerRig) !void {
+        try rig.runner.writer.db.exec(
+            "DROP TRIGGER no_commit; DROP TABLE child; DROP TABLE parent",
+        );
+    }
+
     fn interrupt(rig: *SteerRig) !void {
         try rig.runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/interrupt\"," ++
             "\"id\":2,\"params\":{\"session\":\"s_test\"}}");
@@ -10169,6 +10225,226 @@ const SteerRig = struct {
         return total;
     }
 };
+
+test "queue/update: a mixed list arrives in the grouped order after moves and mode changes" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("queue", "text q1");
+    try rig.queue("steer", "text s1");
+    try rig.queue("queue", "text q2");
+    try rig.queue("steer", "text s2");
+    // Each move goes past an entry of the other mode, which keeps its place.
+    const moved = try rig.update(3, "\"move\":\"up\"");
+    try testing.expect(std.mem.find(u8, moved, "\"changed\":true") != null);
+    try testing.expectEqual(2, std.mem.count(u8, moved, "\"handoff\":\"offered\""));
+    try rig.expect_queue(&.{ "text q1", "text s2", "text q2", "text s1" });
+    try rig.expect_agent_order();
+    _ = try rig.update(0, "\"move\":\"down\"");
+    try rig.expect_queue(&.{ "text q2", "text s2", "text q1", "text s1" });
+    // The running turn gets the new steer in front of the one that follows it in the list.
+    _ = try rig.update(2, "\"mode\":\"steer\"");
+    try rig.runner.step();
+    try testing.expectEqual(3, rig.h.native.steers.items.len);
+    try rig.expect_agent_order();
+    // The agent gives an offered steer back.
+    const later = try rig.update(3, "\"mode\":\"queue\"");
+    try testing.expectEqual(2, std.mem.count(u8, later, "\"handoff\":\"offered\""));
+    try rig.expect_queue(&.{ "text q2", "text s2", "text q1", "text s1" });
+    try rig.expect_agent_order();
+
+    // A new runner has the same order and modes, and each entry waits.
+    {
+        const copy = try rig.killed_copy();
+        defer testing.allocator.free(copy);
+        var again: SteerRig = undefined;
+        try again.open(&.{}, copy);
+        defer again.close();
+        try again.expect_queue(&.{ "text q2", "text s2", "text q1", "text s1" });
+        for (rig.runner.queue.entries.items, again.runner.queue.entries.items) |old, new| {
+            try testing.expectEqual(old.mode, new.mode);
+            try testing.expectEqual(.waiting, new.handoff);
+        }
+    }
+
+    // docs/wire.md: the steers, then the rest, each group in the order of the list.
+    var grouped: [4][]const u8 = undefined;
+    var count: usize = 0;
+    for ([_]@import("../wire/protocol.zig").TurnMode{ .steer, .queue }) |mode| {
+        for (rig.runner.queue.entries.items) |entry| {
+            if (entry.mode != mode) continue;
+            grouped[count] = try testing.allocator.dupe(u8, entry.prompt.input.text);
+            count += 1;
+        }
+    }
+    defer for (grouped[0..count]) |text| testing.allocator.free(text);
+    try testing.expectEqual(4, count);
+    rig.release.set(testing.io);
+    try rig.settle();
+    try testing.expectEqual(3, rig.runner.turns);
+    var items = try rig.runner.writer.db.prepare(
+        "SELECT data FROM item WHERE kind = 'user_message' ORDER BY seq",
+    );
+    defer items.finalize();
+    try testing.expect(try items.step());
+    try rig.h.finish();
+    const bodies = rig.h.server.bodies.items;
+    try testing.expectEqual(4, bodies.len);
+    var end: usize = 0;
+    for (grouped) |text| {
+        try testing.expect(try items.step());
+        try testing.expect(std.mem.find(u8, items.column_text(0), text) != null);
+        try testing.expectEqual(1, std.mem.count(u8, bodies[3], text));
+        const at = std.mem.find(u8, bodies[3], text) orelse return error.NotSent;
+        try testing.expect(at > end);
+        end = at;
+    }
+    try testing.expect(!try items.step());
+}
+
+test "queue/update: a steer that the agent took gives conflict and nothing changes" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("steer", "text s1");
+    try rig.queue("steer", "text s2");
+    const seq = rig.runner.last_seq();
+    // The agent's thread waits for the held call: it does not read the list now.
+    rig.h.native.steers.items[0].taken = true;
+    inline for (.{
+        .{ 0, "\"mode\":\"queue\"" },
+        .{ 0, "\"move\":\"down\"" },
+        .{ 1, "\"move\":\"up\"" },
+    }) |change| {
+        const refused = try rig.update(change[0], change[1]);
+        try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
+        try testing.expect(std.mem.find(u8, refused, "already read") != null);
+        try testing.expectEqual(seq, rig.runner.last_seq());
+        try rig.expect_queue(&.{ "text s1", "text s2" });
+        try rig.expect_agent_order();
+    }
+    rig.h.native.steers.items[0].taken = false;
+    const id = try testing.allocator.dupe(u8, rig.runner.queue.entries.items[0].id);
+    defer testing.allocator.free(id);
+    rig.release.set(testing.io);
+    try rig.settle();
+    try testing.expectEqual(1, try rig.shown("text s1"));
+    try testing.expectEqual(1, try rig.shown("text s2"));
+    // The message is in the transcript now, and the answer is the same.
+    var buffer: [256]u8 = undefined;
+    const before = rig.out.written().len;
+    try rig.runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\"," ++
+        "\"method\":\"queue/update\",\"id\":5,\"params\":{{\"session\":\"s_test\"," ++
+        "\"id\":\"{s}\",\"move\":\"up\"}}}}", .{id}));
+    const late = rig.out.written()[before..];
+    try testing.expect(std.mem.find(u8, late, "\"kind\":\"conflict\"") != null);
+}
+
+test "queue/update: a failed COMMIT keeps the list, the rows and the agent's order" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("steer", "text s1");
+    try rig.queue("steer", "text s2");
+    const seq = rig.runner.last_seq();
+    try rig.refuse_commit("UPDATE");
+    inline for (.{ "\"move\":\"up\"", "\"mode\":\"queue\"" }) |change| {
+        const before = rig.out.written().len;
+        if (rig.update(1, change)) |_| return error.Changed else |_| {}
+        const out = rig.out.written()[before..];
+        try testing.expect(std.mem.find(u8, out, "the events were not stored") != null);
+        try testing.expect(std.mem.find(u8, out, "queue.updated") == null);
+        try testing.expectEqual(seq, rig.runner.last_seq());
+        try testing.expectEqual(.steer, rig.runner.queue.entries.items[1].mode);
+        try rig.expect_queue(&.{ "text s1", "text s2" });
+        try rig.expect_agent_order();
+    }
+    try rig.allow_commit();
+    // The agent gave the second steer back: the next step offers it again.
+    try testing.expectEqual(.waiting, rig.runner.queue.entries.items[1].handoff);
+    try rig.runner.step();
+    try testing.expectEqual(2, rig.h.native.steers.items.len);
+    try rig.expect_agent_order();
+    // A new message that cannot be saved is not in the queue.
+    try rig.refuse_commit("INSERT");
+    if (rig.queue("steer", "text s3")) |_| return error.Added else |_| {}
+    try rig.allow_commit();
+    try rig.expect_queue(&.{ "text s1", "text s2" });
+    rig.release.set(testing.io);
+    try rig.settle();
+    try rig.h.finish();
+    const last = rig.h.server.bodies.items[1];
+    try testing.expectEqual(1, std.mem.count(u8, last, "text s1"));
+    try testing.expectEqual(1, std.mem.count(u8, last, "text s2"));
+}
+
+test "queue edit: the message goes back to its place; the next one does not wait for it" {
+    const gpa = testing.allocator;
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("queue", "text q1");
+    try rig.queue("queue", "text q2");
+    try rig.queue("queue", "text q3");
+    const next = try gpa.dupe(u8, rig.runner.queue.entries.items[2].id);
+    defer gpa.free(next);
+    const start = "{{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":6,\"params\":" ++
+        "{{\"session\":\"s_test\",\"mode\":\"queue\",\"before\":\"{s}\",\"input\":" ++
+        "{{\"text\":\"{s}\",\"images\":[" ++ "{s}" ++ "]}}}}}}";
+    var buffer: [1024]u8 = undefined;
+
+    // The user cancels the edit: the same text, image, mode and place.
+    const out = rig.out.written().len;
+    try rig.cancel(rig.runner.queue.entries.items[1].id);
+    try testing.expect(std.mem.find(u8, rig.out.written()[out..], SteerRig.PNG) != null);
+    try rig.expect_queue(&.{ "text q1", "text q3" });
+    try rig.runner.handle_line(
+        try std.mem.print(&buffer, start, .{ next, "text q2", SteerRig.IMAGE }),
+    );
+    try rig.expect_queue(&.{ "text q1", "text q2", "text q3" });
+    const back = &rig.runner.queue.entries.items[1];
+    try testing.expectEqual(.queue, back.mode);
+    try testing.expectEqualStrings(SteerRig.PNG, back.prompt.input.images[0].base64);
+
+    // The turn ends while the text is out: the queue runs to its end.
+    try rig.cancel(back.id);
+    rig.release.set(testing.io);
+    try rig.settle();
+    try testing.expectEqual(3, rig.runner.turns);
+    try testing.expectEqual(1, try rig.shown("text q3"));
+    try rig.runner.handle_line(
+        try std.mem.print(&buffer, start, .{ next, "text new", SteerRig.IMAGE }),
+    );
+    try rig.settle();
+    try testing.expectEqual(1, try rig.shown("text new"));
+    try testing.expectEqual(0, try rig.shown("text q2"));
+    try rig.h.finish();
+    const bodies = rig.h.server.bodies.items;
+    try testing.expectEqual(5, bodies.len);
+    try testing.expectEqual(1, std.mem.count(u8, bodies[4], "text new"));
+    try testing.expectEqual(0, rig.requests("text q2"));
+}
 
 test "pending steer: a stop before the agent reads it starts the next turn with it" {
     var rig: SteerRig = undefined;
@@ -10574,7 +10850,12 @@ test "pending steer: a cancel finds each queue row that the snapshot of a killed
     const Shown = struct { queue: []const protocol.QueueEntry = &.{} };
     const view = try codec.decode(Shown, arena_state.allocator(), shown.snapshot, null);
     try testing.expectEqual(2, view.queue.len);
-    try testing.expectEqualDeep(try rig.runner.queue.view(arena_state.allocator()), view.queue);
+    const arena = arena_state.allocator();
+    const saved = try arena.dupe(protocol.QueueEntry, try rig.runner.queue.view(arena));
+    // The agent of the killed session is gone, and with it the copy of the steer.
+    try testing.expectEqual(.offered, saved[1].handoff);
+    saved[1].handoff = null;
+    try testing.expectEqualDeep(saved, view.queue);
 
     var reopened: SteerRig = undefined;
     try reopened.open(&.{}, copy);

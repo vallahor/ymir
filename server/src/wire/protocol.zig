@@ -550,6 +550,9 @@ pub const Request = struct {
     };
 };
 
+/// `offered`: the agent has a copy of the steer and did not read it yet.
+pub const QueueHandoff = enum { offered };
+
 pub const QueueEntry = struct {
     id: []const u8,
     author: Author,
@@ -557,7 +560,9 @@ pub const QueueEntry = struct {
     mode: TurnMode,
     at: []const u8,
     image_count: u8 = 0,
-    pub const omit_empty = .{"image_count"};
+    /// Absent: the message waits in the runner.
+    handoff: ?QueueHandoff = null,
+    pub const omit_empty = .{ "image_count", "handoff" };
 };
 
 pub const MailEntry = struct {
@@ -1013,8 +1018,10 @@ pub const ServerCapabilities = struct {
     limits: Limits,
     /// `queue/cancel` returns the images of the prompt; absent: the host is older.
     queue_cancel_images: bool = false,
+    /// The host serves `queue/update` and `before` of `turn/start`; absent: the host is older.
+    queue_update: bool = false,
 
-    pub const omit_empty = .{"queue_cancel_images"};
+    pub const omit_empty = .{ "queue_cancel_images", "queue_update" };
 };
 
 pub const ProjectRef = struct {
@@ -1170,6 +1177,8 @@ pub const TurnStartParams = struct {
     input: Input,
     /// Default: steer while a turn runs, else start a turn.
     mode: ?TurnMode = null,
+    /// The queued message that the input goes in front of. No such message: the end of the queue.
+    before: ?[]const u8 = null,
     client_request_id: ?[]const u8 = null,
 };
 
@@ -1872,6 +1881,24 @@ pub const QueueCancelParams = struct {
     session: []const u8,
     id: []const u8,
     client_request_id: ?[]const u8 = null,
+};
+
+/// Toward the first or the last entry of the queue.
+pub const QueueMove = enum { up, down };
+
+/// One of `mode` and `move`.
+pub const QueueUpdateParams = struct {
+    session: []const u8,
+    id: []const u8,
+    mode: ?TurnMode = null,
+    /// Changes places with the nearest message of the same mode.
+    move: ?QueueMove = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const QueueUpdateResult = struct {
+    seq: i64,
+    changed: bool,
 };
 
 /// `images` are those of the cancelled prompt, so that a client can edit the prompt again.
@@ -2908,6 +2935,7 @@ pub const method_types = [_]MethodTypes{
     types("turn/interrupt", TurnInterruptParams, SeqResult),
     types("queue/list", SessionParams, QueueResult),
     types("queue/cancel", QueueCancelParams, QueueCancelResult),
+    types("queue/update", QueueUpdateParams, QueueUpdateResult),
     types("queue/clear", MutateParams, QueueClearResult),
     types("command/exec", CommandExecParams, ItemResult),
     types("command/interrupt", CommandInterruptParams, SeqResult),

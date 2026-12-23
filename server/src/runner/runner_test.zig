@@ -681,6 +681,102 @@ test "runner: queue/cancel publishes the pull, each entry that goes back, then t
     try testing.expectEqual(1, count(empty, "no queued prompt with this id"));
 }
 
+test "runner: queue/update checks the request and the author, and starts no turn" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_1\",";
+    const update = "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"queue/update\",\"params\":" ++
+        "{{\"session\":\"s_1\",\"id\":\"{s}\"{s}}}}}";
+    var buffer: [512]u8 = undefined;
+    {
+        var runner = try fixture.open();
+        defer runner.close();
+        try runner.handle_line(start ++ "\"input\":{\"text\":\"first\"}}}");
+        inline for (.{ "qa", "qb", "qc" }) |text| {
+            const added = try send(fixture, &runner, start ++ "\"mode\":\"queue\"," ++
+                "\"input\":{\"text\":\"" ++ text ++ "\"}}}");
+            defer testing.allocator.free(added);
+            // An older client gets the entries as before.
+            try testing.expectEqual(0, count(added, "handoff"));
+        }
+        const drive = "\"author\":{\"id\":\"other\",\"name\":\"\",\"via\":\"token\"}," ++
+            "\"level\":\"drive\"";
+        const admin = "\"author\":{\"id\":\"other\",\"name\":\"\",\"via\":\"token\"}," ++
+            "\"level\":\"admin\"";
+        const Case = struct { index: ?usize, change: []const u8, answer: []const u8 };
+        for ([_]Case{
+            .{ .index = 1, .change = "", .answer = "\"kind\":\"invalid_params\"" },
+            .{
+                .index = 1,
+                .change = ",\"mode\":\"steer\",\"move\":\"up\"",
+                .answer = "\"kind\":\"invalid_params\"",
+            },
+            .{ .index = null, .change = ",\"move\":\"up\"", .answer = "\"kind\":\"not_found\"" },
+            .{
+                .index = 1,
+                .change = ",\"move\":\"up\"," ++ drive,
+                .answer = "\"kind\":\"forbidden\"",
+            },
+            .{ .index = 0, .change = ",\"move\":\"up\"", .answer = "\"changed\":false" },
+            .{ .index = 2, .change = ",\"move\":\"down\"", .answer = "\"changed\":false" },
+            .{ .index = 1, .change = ",\"mode\":\"queue\"", .answer = "\"changed\":false" },
+        }) |case| {
+            const id = if (case.index) |index| runner.queue.entries.items[index].id else "nope";
+            const line = try std.mem.print(&buffer, update, .{ id, case.change });
+            const reply = try send(fixture, &runner, line);
+            defer testing.allocator.free(reply);
+            try testing.expectEqual(1, count(reply, case.answer));
+            try testing.expectEqual(0, count(reply, "queue.updated"));
+        }
+        const line = try std.mem.print(&buffer, update, .{
+            runner.queue.entries.items[2].id,
+            ",\"move\":\"up\"," ++ admin,
+        });
+        const reply = try send(fixture, &runner, line);
+        defer testing.allocator.free(reply);
+        var texts: [512]u8 = undefined;
+        try testing.expectEqualStrings("qa,qc,qb,|", try queue_texts(reply, &texts));
+        try testing.expectEqual(1, count(reply, "\"changed\":true"));
+    }
+    // No turn runs after a restart: the changed prompt waits for the next step.
+    var runner = try fixture.open();
+    defer runner.close();
+    try testing.expectEqual(3, runner.queue.len());
+    try testing.expectEqualStrings("qc", runner.queue.entries.items[1].prompt.input.text);
+    fixture.out.clearRetainingCapacity();
+    const id = runner.queue.entries.items[1].id;
+    const steer = try std.mem.print(&buffer, update, .{ id, ",\"mode\":\"steer\"" });
+    const reply = try send(fixture, &runner, steer);
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(1, count(reply, "\"changed\":true"));
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, count(reply, "\"type\":\"turn.started\""));
+}
+
+// The fake agent takes a steer as a CLI backend does: it has no copy to give back.
+test "runner: queue/update of a steer that a backend without withdraw took gives conflict" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_1\",\"input\":{\"text\":";
+    try runner.handle_line(start ++ "\"first\"}}}");
+    try runner.handle_line(start ++ "\"now\"},\"mode\":\"steer\"}}");
+    var buffer: [256]u8 = undefined;
+    const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":" ++
+        "\"queue/update\",\"params\":{{\"session\":\"s_1\",\"id\":\"{s}\",\"mode\":\"queue\"}}}}", .{
+        runner.queue.entries.items[0].id,
+    });
+    try runner.step();
+    try testing.expectEqual(0, runner.queue.len());
+    const reply = try send(fixture, &runner, line);
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(1, count(reply, "\"kind\":\"conflict\""));
+    try testing.expectEqual(0, count(reply, "queue.updated"));
+}
+
 /// A limit that answers every usage event with `decision`.
 const FakeLimit = struct {
     decision: limit_module.Decision = .@"continue",
@@ -1019,11 +1115,15 @@ test "runner: a queue/clear that fails keeps each prompt in the queue and in its
         "CREATE TEMP TABLE child (id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED); " ++
         "CREATE TEMP TRIGGER no_commit AFTER DELETE ON main.queue " ++
         "BEGIN INSERT INTO child VALUES (1); END");
+    fixture.out.clearRetainingCapacity();
     const seq = runner.writer.last_seq;
     if (runner.handle_line(clear)) |_| return error.Cleared else |_| {}
     try testing.expectEqual(2, runner.queue.len());
     try testing.expectEqual(2, try queue_rows(db));
-    try testing.expectEqual(seq, runner.writer.last_seq);
+    // The one stored event is the pull before the delete.
+    try testing.expectEqual(seq + 1, runner.writer.last_seq);
+    try testing.expectEqual(1, count(fixture.out.written(), "the events were not stored"));
+    try testing.expectEqual(1, count(fixture.out.written(), "queue.updated"));
     try db.exec("DROP TRIGGER no_commit");
     for (0..FAILURES_MAX) |fail_index| {
         var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });

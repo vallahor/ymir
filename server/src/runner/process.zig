@@ -5119,6 +5119,7 @@ const Models = struct {
         .steer_pending = vt_steer_pending,
         .submit = vt_submit,
         .withdraw = vt_withdraw,
+        .swap_steers = vt_swap_steers,
         .abort = vt_abort,
         .next = vt_next,
         .answer = vt_answer,
@@ -5173,6 +5174,10 @@ const Models = struct {
 
     fn vt_withdraw(context: *anyopaque, id: []const u8) agent_module.Withdrawal {
         return from(context).current().withdraw(id);
+    }
+
+    fn vt_swap_steers(context: *anyopaque, a: []const u8, b: []const u8) bool {
+        return from(context).current().swap_steers(a, b);
     }
 
     fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {

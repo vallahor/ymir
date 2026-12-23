@@ -1844,6 +1844,16 @@
         "author": {
           "$ref": "#/$defs/Author"
         },
+        "handoff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Queue_Handoff"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -1857,6 +1867,14 @@
       "required": ["id", "author", "text", "mode", "at"],
       "type": "object"
     },
+    "Queue_Handoff": {
+      "enum": ["offered"],
+      "type": "string"
+    },
+    "Queue_Move": {
+      "enum": ["up", "down"],
+      "type": "string"
+    },
     "Queue_Result": {
       "properties": {
         "queue": {
@@ -1866,6 +1884,60 @@
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "Queue_Update_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Turn_Mode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "move": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Queue_Move"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "id"],
+      "type": "object"
+    },
+    "Queue_Update_Result": {
+      "properties": {
+        "changed": {
+          "type": "boolean"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": ["seq", "changed"],
       "type": "object"
     },
     "Reasoning_Data": {
@@ -2156,6 +2228,9 @@
           "type": "array"
         },
         "queue_cancel_images": {
+          "type": "boolean"
+        },
+        "queue_update": {
           "type": "boolean"
         }
       },
@@ -3182,6 +3257,16 @@
     },
     "Turn_Start_Params": {
       "properties": {
+        "before": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "client_request_id": {
           "anyOf": [
             {
@@ -4124,6 +4209,17 @@
       },
       "result": {
         "$ref": "#/$defs/Queue_Result"
+      }
+    },
+    "queue/update": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Queue_Update_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Queue_Update_Result"
       }
     },
     "request/approval": {

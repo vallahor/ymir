@@ -3022,15 +3022,22 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
 /// Takes each unread steer back from the agent, for the next turn. One that the agent read gets
 /// its user item now: the agent's own output of it can be gone with a stop.
 fn sweep_steers(runner: *Runner) !void {
+    var returned = false;
     var index: usize = 0;
     while (index < runner.queue.len()) {
         const entry = &runner.queue.entries.items[index];
+        const offered = entry.handoff == .offered;
         if (runner.take_back(entry)) {
+            returned = returned or offered;
             index += 1;
         } else {
             try runner.publish_read(index, entry.user_item());
         }
     }
+    if (!returned) return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    _ = try runner.publish_queue(arena_state.allocator());
 }
 
 fn begin_queued_turn(runner: *Runner) !void {
@@ -3078,6 +3085,8 @@ pub fn step(runner: *Runner) !void {
             // A tracked steer stays in the queue until its user item says that the agent read it.
             if (tracked == null) return runner.publish_read(index, user);
             entry.handoff = .offered;
+            runner.place_offered(index);
+            _ = try runner.publish_queue(arena);
             return;
         }
     }
@@ -4710,6 +4719,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"skills/set" => runner.skills_set(arena, message),
         .@"queue/list" => runner.queue_list(arena, message),
         .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
+        .@"queue/update" => runner.queue_update(arena, message, caller),
         .@"queue/clear" => runner.queue_clear(arena, message),
         .@"request/respond" => runner.request_respond(arena, message, caller),
         .@"settings/read" => runner.settings_read(arena, message),
@@ -6149,19 +6159,12 @@ fn turn_start(
             mode,
             session.rfc3339_ms(&time_buffer, at_ms),
         );
-        const index = runner.queue.len() - 1;
-        runner.queue.entries.items[index].said_id = said_id;
-        Queue.save(
-            runner.queue.entries.items[index].user_item(),
-            arena,
-            runner.writer.db,
-            runner.writer.last_seq + 1,
-            at_ms,
-        ) catch |err| {
-            runner.queue.remove(runner.gpa, index);
-            return err;
-        };
-        _ = try runner.publish_queue(arena);
+        const last = runner.queue.len() - 1;
+        runner.queue.entries.items[last].said_id = said_id;
+        const slot = if (params.before) |id| runner.queue.find(id) orelse last else last;
+        runner.queue.place_last(slot);
+        errdefer runner.queue.remove(runner.gpa, slot);
+        _ = try runner.store_queue(arena, .{ .added = .{ .index = slot, .at_ms = at_ms } });
     } else {
         if (said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
         try runner.begin_turn(user_id, input, mode, caller.author);
@@ -8928,7 +8931,10 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
             kept.appendAssumeCapacity(entry.view());
         }
     }
-    const seq = try runner.store_clear(withdrawn.items, kept.items);
+    const seq = try runner.store_queue(arena, .{ .cleared = .{
+        .withdrawn = withdrawn.items,
+        .kept = kept.items,
+    } });
     for (withdrawn.items) |entry| {
         runner.queue.remove(runner.gpa, runner.queue.find(entry.id).?);
     }
@@ -8939,12 +8945,129 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
     });
 }
 
-/// Deletes the rows of `withdrawn` and publishes the queue `kept` in one transaction.
-fn store_clear(
+/// Changes the mode of a queued prompt or its place among the prompts of its mode.
+fn queue_update(
     runner: *Runner,
-    withdrawn: []const protocol.QueueEntry,
-    kept: []const protocol.QueueEntry,
-) !i64 {
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.QueueUpdateParams, arena, message) orelse return;
+    if ((params.mode == null) == (params.move == null)) {
+        return runner.reply_kind(message.id, .invalid_params, "give one of mode and move");
+    }
+    const index = runner.queue.find(params.id) orelse {
+        if (try Queue.delivered(runner.writer.db, params.id))
+            return runner.reply_kind(message.id, .conflict, READ_ALREADY);
+        return runner.reply_kind(message.id, .not_found, "no queued prompt with this id");
+    };
+    const author = runner.queue.entries.items[index].author;
+    if (!std.mem.eql(u8, author.id, caller.author.id) and !caller.admin()) {
+        return runner.reply_kind(
+            message.id,
+            .forbidden,
+            "only its author or an admin changes a queued prompt",
+        );
+    }
+    const change = if (params.mode) |mode|
+        try runner.change_mode(arena, index, mode)
+    else
+        try runner.move_entry(arena, index, params.move.?);
+    switch (change) {
+        .taken => return runner.reply_kind(message.id, .conflict, READ_ALREADY),
+        .same => return runner.reply(message.id, protocol.QueueUpdateResult{
+            .seq = runner.writer.last_seq,
+            .changed = false,
+        }),
+        .changed => |seq| {
+            runner.continuation.invalidate(.Queue_Edit);
+            // The next step offers a waiting steer to the running turn.
+            if (runner.busy()) runner.agent_woke();
+            return runner.reply(message.id, protocol.QueueUpdateResult{
+                .seq = seq,
+                .changed = true,
+            });
+        },
+    }
+}
+
+const QueueChanged = union(enum) {
+    /// The agent read the prompt; the queue is as before.
+    taken,
+    same,
+    /// The seq of the new `queue.updated`.
+    changed: i64,
+};
+
+fn change_mode(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    index: usize,
+    mode: protocol.TurnMode,
+) !QueueChanged {
+    const entry = &runner.queue.entries.items[index];
+    if (entry.mode == mode) return .same;
+    // After a failure below the steer waits, and the next step offers it again.
+    if (!runner.take_back(entry)) return .taken;
+    const old = entry.mode;
+    entry.mode = mode;
+    errdefer entry.mode = old;
+    return .{ .changed = try runner.store_queue(arena, .order) };
+}
+
+fn move_entry(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    index: usize,
+    move: protocol.QueueMove,
+) !QueueChanged {
+    const other = runner.queue.neighbor(index, move) orelse return .same;
+    const entries = runner.queue.entries.items;
+    const a = &entries[index];
+    const b = &entries[other];
+    const both_offered = a.handoff == .offered and b.handoff == .offered;
+    if (both_offered) {
+        if (!runner.agent.swap_steers(a.id, b.id)) return .taken;
+    } else if (!runner.take_back(a) or !runner.take_back(b)) {
+        // At most one of them was offered, and the agent read it.
+        return .taken;
+    }
+    std.mem.swap(Queue.Entry, a, b);
+    errdefer {
+        std.mem.swap(Queue.Entry, a, b);
+        // False: the agent read one of them after the exchange, and the other one follows it.
+        if (both_offered) _ = runner.agent.swap_steers(a.id, b.id);
+    }
+    return .{ .changed = try runner.store_queue(arena, .order) };
+}
+
+/// Puts the agent's copy of the steer at `index`, which it got last, in front of its copies of the
+/// steers that follow in the queue.
+fn place_offered(runner: *Runner, index: usize) void {
+    const entries = runner.queue.entries.items;
+    assert(entries[index].handoff == .offered);
+    var later = entries.len;
+    while (later > index + 1) {
+        later -= 1;
+        if (entries[later].handoff != .offered) continue;
+        // The agent took one of them, and with it all that it has in front.
+        if (!runner.agent.swap_steers(entries[index].id, entries[later].id)) return;
+    }
+}
+
+const QueueChange = union(enum) {
+    /// The queue has a new entry at `index`.
+    added: struct { index: usize, at_ms: i64 },
+    /// The queue has its new order and modes.
+    order,
+    cleared: struct {
+        withdrawn: []const protocol.QueueEntry,
+        kept: []const protocol.QueueEntry,
+    },
+};
+
+/// Writes the rows of `change` and publishes the queue in one transaction.
+fn store_queue(runner: *Runner, arena: std.mem.Allocator, change: QueueChange) !i64 {
     var lines: std.Io.Writer.Allocating = .init(runner.gpa);
     defer lines.deinit();
     try runner.writer.begin_batch();
@@ -8955,9 +9078,28 @@ fn store_clear(
             runner.out = wire;
             runner.writer.rollback_batch();
         }
-        for (withdrawn) |entry| try Queue.discard(runner.writer.db, entry.id);
-        const turn = runner.turn_or_null();
-        break :stored try runner.publish(.@"queue.updated", turn, null, null, kept, null);
+        const db = runner.writer.db;
+        switch (change) {
+            .added => |added| {
+                const user = runner.queue.entries.items[added.index].user_item();
+                try Queue.save(user, arena, db, runner.writer.last_seq + 1, added.at_ms);
+                try runner.queue.save_order(db);
+            },
+            .order => try runner.queue.save_order(db),
+            .cleared => |cleared| {
+                for (cleared.withdrawn) |entry| try Queue.discard(db, entry.id);
+                const turn = runner.turn_or_null();
+                break :stored try runner.publish(
+                    .@"queue.updated",
+                    turn,
+                    null,
+                    null,
+                    cleared.kept,
+                    null,
+                );
+            },
+        }
+        break :stored try runner.publish_queue(arena);
     };
     try runner.end_publish_batch(wire, &lines);
     return seq;

@@ -460,7 +460,7 @@ fn handshake_and_exit(source: ExitSource) !void {
         try std.mem.print(&wire_buffer, "\"wire\":\"{s}\"", .{&wire}),
     ) != null);
     try testing.expect(std.mem.find(u8, init_reply, "\"build\":\"test\"") != null);
-    try testing.expect(std.mem.find(u8, init_reply, "\"queue_cancel_images\":true}") != null);
+    try testing.expect(std.mem.find(u8, init_reply, "\"queue_cancel_images\":true,\"queue_update\":true}") != null);
     try testing.expect(std.mem.startsWith(
         u8,
         init_reply,
@@ -715,9 +715,11 @@ fn forward_rewrite_and_retry(client: *LineIn, runner: *LineIn) !void {
     // A prompt without an answer yet: under a new client_request_id the same text reaches the
     // runner a second time, under the same one it does not, and the first result still counts.
     const start = "\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\"," ++
-        "\"input\":{\"text\":\"go\"},\"client_request_id\":";
+        "\"input\":{\"text\":\"go\"},\"before\":\"i0\",\"client_request_id\":";
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":40," ++ start ++ "\"p1\"}}\n");
-    const stalled = try forwarded_id(try runner.expect("\"client_request_id\":\"p1\""));
+    const stalled = try forwarded_id(
+        try runner.expect("\"before\":\"i0\",\"client_request_id\":\"p1\""),
+    );
     var stalled_buffer: [32]u8 = undefined;
     const stalled_id = try std.mem.print(&stalled_buffer, "{s}", .{stalled});
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":41," ++ start ++ "\"p2\"}}\n");

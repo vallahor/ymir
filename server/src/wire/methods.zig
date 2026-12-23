@@ -74,6 +74,7 @@ pub const table = [_]Method{
     entry("turn/interrupt", .drive, .client, mutating, .runner),
     entry("queue/list", .view, .client, .{}, .runner),
     entry("queue/cancel", .drive, .client, mutating, .runner),
+    entry("queue/update", .drive, .client, mutating, .runner),
     entry("queue/clear", .drive, .client, mutating, .runner),
     entry("command/exec", .drive, .client, mutating, .runner),
     entry("command/interrupt", .drive, .client, mutating, .runner),

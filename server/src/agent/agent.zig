@@ -889,6 +889,7 @@ const vtable: seam.Agent.VTable = .{
     .steer_pending = vt_steer_pending,
     .submit = vt_submit,
     .withdraw = vt_withdraw,
+    .swap_steers = vt_swap_steers,
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
@@ -1127,15 +1128,29 @@ fn vt_withdraw(context: *anyopaque, id: []const u8) seam.Withdrawal {
     const native = from(context);
     native.lock();
     defer native.unlock();
+    native.remove_steer(native.unread_steer(id) orelse return .taken);
+    return .withdrawn;
+}
+
+fn vt_swap_steers(context: *anyopaque, a: []const u8, b: []const u8) bool {
+    const native = from(context);
+    native.lock();
+    defer native.unlock();
+    const first = native.unread_steer(a) orelse return false;
+    const second = native.unread_steer(b) orelse return false;
+    std.mem.swap(Steer, &native.steers.items[first], &native.steers.items[second]);
+    return true;
+}
+
+/// The index of the steer `id` that the agent did not take. The caller holds the lock.
+fn unread_steer(native: *const Native, id: []const u8) ?usize {
     assert(native.steers.items.len <= STEERS_MAX);
     for (native.steers.items, 0..) |*steer, index| {
         if (steer.taken) continue;
         const user = steer.user orelse continue;
-        if (!std.mem.eql(u8, user.a, id)) continue;
-        native.remove_steer(index);
-        return .withdrawn;
+        if (std.mem.eql(u8, user.a, id)) return index;
     }
-    return .taken;
+    return null;
 }
 
 fn vt_abort(context: *anyopaque) bool {

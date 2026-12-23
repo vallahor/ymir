@@ -64,6 +64,10 @@ pub const Entry = struct {
             .mode = entry.mode,
             .at = entry.at,
             .image_count = @intCast(entry.prompt.input.images.len),
+            .handoff = switch (entry.handoff) {
+                .waiting => null,
+                .offered => .offered,
+            },
         };
     }
 };
@@ -126,6 +130,31 @@ pub fn push(
 pub fn find(queue: *const Queue, id: []const u8) ?usize {
     for (queue.entries.items, 0..) |entry, index| {
         if (std.mem.eql(u8, entry.id, id)) return index;
+    }
+    return null;
+}
+
+/// Puts the last entry at `index`; the entries from there move one place back.
+pub fn place_last(queue: *Queue, index: usize) void {
+    const moved = queue.entries.items[index..];
+    std.mem.rotate(Entry, moved, moved.len - 1);
+}
+
+/// The nearest entry of the same mode as the one at `index`, in the direction of `move`.
+pub fn neighbor(queue: *const Queue, index: usize, move: protocol.QueueMove) ?usize {
+    const entries = queue.entries.items;
+    const mode = entries[index].mode;
+    switch (move) {
+        .up => {
+            var other = index;
+            while (other > 0) {
+                other -= 1;
+                if (entries[other].mode == mode) return other;
+            }
+        },
+        .down => for (entries[index + 1 ..], index + 1..) |entry, other| {
+            if (entry.mode == mode) return other;
+        },
     }
     return null;
 }
@@ -197,6 +226,35 @@ pub fn save(
     try statement.bind_text(5, images.written());
     try statement.bind_int(6, at_ms);
     _ = try statement.step();
+}
+
+/// Writes the order and the modes of the entries to their rows. The rows exchange the positions
+/// that they have: the row of a prompt that starts now is not an entry, and keeps its place.
+pub fn save_order(queue: *const Queue, db: session.Db) sqlite.Error!void {
+    const entries = queue.entries.items;
+    assert(entries.len <= ROWS_MAX);
+    var buffer: [ROWS_MAX]i64 = undefined;
+    const positions = buffer[0..entries.len];
+    for (entries, positions) |entry, *position| {
+        var row = try db.prepare("SELECT pos FROM queue WHERE " ++ saved_item ++ " = ?");
+        defer row.finalize();
+        try row.bind_text(1, entry.id);
+        position.* = if (try row.step()) row.column_int(0) else 0;
+    }
+    std.mem.sort(i64, positions, {}, std.sort.asc(i64));
+    var least: i64 = 0;
+    for (entries, positions) |entry, saved| {
+        const position = @max(saved, least);
+        least = position + 1;
+        // A row can hold large images: write only those that change.
+        var row = try db.prepare("UPDATE queue SET pos = ?1, mode = ?2 WHERE " ++ saved_item ++
+            " = ?3 AND (pos <> ?1 OR mode <> ?2)");
+        defer row.finalize();
+        try row.bind_int(1, position);
+        try row.bind_text(2, @tagName(entry.mode));
+        try row.bind_text(3, entry.id);
+        _ = try row.step();
+    }
 }
 
 pub fn discard(db: session.Db, id: []const u8) sqlite.Error!void {

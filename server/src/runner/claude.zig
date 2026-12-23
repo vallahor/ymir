@@ -307,6 +307,7 @@ pub const BackendAgent = struct {
         .steer_pending = forward_steer_pending,
         .submit = forward_submit,
         .withdraw = forward_withdraw,
+        .swap_steers = forward_swap_steers,
         .abort = forward_abort,
         .next = forward_next,
         .answer = forward_answer,
@@ -378,6 +379,10 @@ pub const BackendAgent = struct {
 
     fn forward_withdraw(context: *anyopaque, id: []const u8) agent_module.Withdrawal {
         return from(context).current().withdraw(id);
+    }
+
+    fn forward_swap_steers(context: *anyopaque, a: []const u8, b: []const u8) bool {
+        return from(context).current().swap_steers(a, b);
     }
 
     fn forward_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
