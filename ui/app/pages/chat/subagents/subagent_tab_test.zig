@@ -2565,6 +2565,31 @@ test "session return: a press, a key or a jump of the user ends the return" {
     }
 }
 
+test "session return: a jump beside an old pointed cursor ends the return" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 200);
+    _ = try f.t.settle(f.ctx, &f.app);
+    // The click puts the cursor on a message; the wheel then leaves that message.
+    try f.t.click(.{ .x = 600, .y = 200 });
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(f.app.view.cursor_pointed);
+    try f.wheel(260);
+    try f.resync(150, 50);
+    try f.expect_older_asked();
+    f.app.view.note_older_failed();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(f.app.view.seek != null);
+    try T.expect(f.app.view.cursor_pointed);
+    f.app.view.goto_row(20);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(f.app.view.seek == null);
+    const chosen = try f.top();
+    try f.older_page(0, 150);
+    for (0..4) |_| try f.frame();
+    try T.expectEqualStrings(chosen, try f.top());
+}
+
 test "session return: after the last failed read the nearest row stays, with one notice" {
     var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
     defer f.deinit();
@@ -2703,6 +2728,24 @@ test "own send: a jump and a small move up keep the place beside a keyboard curs
         }
         try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") == null);
     }
+}
+
+test "own send: a jump wins over a new prompt that makes the scroll bar appear" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 2);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(!f.app.view.has_vbar);
+    try T.expect(f.app.view.at_tail);
+    try T.expectEqual(null, f.app.view.cursor);
+    const first = try f.top();
+    try T.expect(first.len > 0);
+    try f.prompt_comes(60);
+    f.app.view.goto_row(0);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expect(f.app.view.has_vbar);
+    try T.expectEqual(0, f.app.view.last_first);
+    try T.expectEqualStrings(first, try f.top());
 }
 
 test "session return: a switch from a running session to an idle one is not a finished run" {

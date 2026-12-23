@@ -2082,8 +2082,8 @@ pub const View = struct {
     /// True when the user chose another place while the nearest loaded row shows: a wheel or a
     /// press on the list (also one that moves nothing), a jump, or the keyboard cursor.
     fn place_taken(view: *const View, ctx: *Context) bool {
-        if (view.follow_requested or view.goto_pending != null or view.rail_go != null or
-            view.find.go or view.key_cursor()) return true;
+        if (view.follow_requested or view.goto_pending != null or view.goto_target != null or
+            view.rail_go != null or view.find.go or view.key_cursor()) return true;
         const box = ctx.box_of(view.last_outer) orelse return false;
         const list: titan.context.Target = .{
             .id = view.last_outer,
@@ -6286,7 +6286,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const caught_up = view.caught_up_seq > 0 and timeline.prompt_seq <= view.caught_up_seq;
     // A keyboard cursor holds the view only while the end is not in view.
-    const placed = if (view.key_cursor()) !view.at_tail else view.away;
+    const at_cursor = view.key_cursor() and view.goto_target == null;
+    const placed = if (at_cursor) !view.at_tail else view.away;
     if (!view.restore_top and !caught_up and !placed and rows_now > view.rows_seen) {
         // A prompt came while the user is at the end: the view follows it. A view that the user
         // scrolled up, also with the keys, stays; only the send of the user moves it
