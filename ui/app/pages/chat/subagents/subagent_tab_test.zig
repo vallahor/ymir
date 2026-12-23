@@ -2022,6 +2022,19 @@ const ReturnFrame = struct {
         });
     }
 
+    /// The host lost events of the open session "one": its snapshot now starts at item `from`.
+    fn resync(f: *ReturnFrame, from: u32, count: u32) !void {
+        const arena = f.arena.allocator();
+        f.seq += 1;
+        const snapshot: client.wire.Snapshot = .{
+            .snapshot_seq = f.seq,
+            .session = .{ .id = "one", .title = "Chat", .status = .idle, .last_seq = f.seq },
+            .items = try make_chat_items(arena, from, count),
+            .history_cursor = "older",
+        };
+        try f.app.load_current(arena, "one", &snapshot, .existing);
+    }
+
     /// The page of `count` items before item `from`, as the reply of `session/items` puts it.
     fn older_page(f: *ReturnFrame, from: u32, count: u32) !void {
         const items = try make_chat_items(f.arena.allocator(), from, count);
@@ -2412,8 +2425,97 @@ test "session return: a silent host shows the loaded rows early, with one notice
         try T.expect(std.mem.find(u8, try f.top(), "Main message 150") != null);
         try T.expectEqual(1, f.app.toasts.count);
     }
+    // The notice is there: a silent host does not wake the window four times each second.
+    for (0..2) |_| {
+        f.app.intent = .none;
+        try f.frame();
+    }
+    f.app.intent = .none;
+    f.t.clock_ms += 1000;
+    for (0..2) |_| try f.frame();
+    try T.expectEqual(.none, std.meta.activeTag(f.app.intent));
+    f.t.clock_ms += timeline_view.AnchorSeek.SHOW_MS;
+    try f.expect_older_asked();
+    f.app.intent = .none;
+    f.t.clock_ms += 1000;
+    for (0..2) |_| try f.frame();
+    try T.expectEqual(.none, std.meta.activeTag(f.app.intent));
     try f.older_page(0, 150);
     try f.expect_kept(kept, anchor);
+}
+
+test "session return: a resync keeps the rows that show, with no second notice" {
+    // The new snapshot has the row that shows, or it starts after it.
+    for ([_]u32{ 150, 170 }) |from| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        const kept = try show_without_place(&f);
+        try T.expectEqual(1, f.app.toasts.count);
+        f.app.toasts.count = 0;
+        const first = try f.arena.allocator().print("Main message {d}", .{from});
+        for (0..2) |_| {
+            try f.resync(from, 200 - from);
+            for (0..3) |_| {
+                try f.frame();
+                try T.expect(std.mem.find(u8, try f.top(), first) != null);
+            }
+            f.t.clock_ms += 60_000;
+            try f.expect_older_asked();
+            f.app.view.note_older_failed();
+            try f.frame();
+            try T.expectEqual(0, f.app.toasts.count);
+        }
+        f.t.clock_ms += 60_000;
+        try f.expect_older_asked();
+        // A page without the kept row moves nothing, also when it has the row that showed first.
+        try f.older_page(145, from - 145);
+        for (0..3) |_| {
+            try f.frame();
+            try T.expect(std.mem.find(u8, try f.top(), first) != null);
+        }
+        try f.older_page(0, 145);
+        try f.expect_kept(kept.top, kept.anchor);
+    }
+}
+
+test "session return: a press on the notice does not cancel the return" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    // With no right panel the notice is over the end of the list.
+    f.app.panels.hidden.set(.right, true);
+    const kept = try show_without_place(&f);
+    const notice = f.ctx.box_of(f.ctx.find_tag("toasts") orelse return error.NoNotice) orelse
+        return error.NoNotice;
+    const list = f.ctx.box_of(f.ctx.find_tag("timeline") orelse return error.NoList) orelse
+        return error.NoList;
+    const at = notice.center();
+    try T.expect(list.contains(at));
+    try f.t.click(at);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.older_page(0, 150);
+    try f.expect_kept(kept.top, kept.anchor);
+}
+
+test "session return: a press, a key or a jump of the user ends the return" {
+    for (std.enums.values(enum { press, key, jump })) |gesture| {
+        var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+        defer f.deinit();
+        _ = try show_without_place(&f);
+        switch (gesture) {
+            .press => try f.t.click(.{ .x = 600, .y = 200 }),
+            .key => {
+                f.app.focus = .timeline;
+                try f.t.press_key(.up, .{});
+            },
+            .jump => f.app.view.goto_row(20),
+        }
+        _ = try f.t.settle(f.ctx, &f.app);
+        try T.expect(f.app.view.seek == null);
+        const chosen = try f.top();
+        try f.older_page(0, 150);
+        for (0..4) |_| try f.frame();
+        try T.expectEqualStrings(chosen, try f.top());
+    }
 }
 
 test "session return: after the last failed read the nearest row stays, with one notice" {
@@ -2459,6 +2561,32 @@ test "own send: only the send of the user moves a scrolled chat to the end" {
     _ = try f.t.settle(f.ctx, &f.app);
     try T.expect(!f.app.view.away);
     try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 91") != null);
+}
+
+test "own send: a chat that the keys scrolled stays for the prompt of another client" {
+    var f: ReturnFrame = .{ .ctx = try titan.Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.show_main("one", 0, 90);
+    _ = try f.t.settle(f.ctx, &f.app);
+    f.app.focus = .timeline;
+    for (0..40) |_| {
+        try f.t.press_key(.up, .{});
+        _ = try f.t.settle(f.ctx, &f.app);
+    }
+    const kept = try f.top();
+    const cursor = f.app.view.cursor;
+    try T.expectEqual(50, cursor);
+    try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 89") == null);
+    try f.prompt_comes(91);
+    for (0..6) |_| {
+        try f.frame();
+        try T.expectEqualStrings(kept, try f.top());
+    }
+    try T.expectEqual(cursor, f.app.view.cursor);
+    try queue_link.enqueue_text(&f.app, "one", "own prompt");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try T.expectEqual(null, f.app.view.cursor);
+    try T.expect(std.mem.find(u8, f.t.recorded(), "Main message 90") != null);
 }
 
 test "session return: a switch from a running session to an idle one is not a finished run" {

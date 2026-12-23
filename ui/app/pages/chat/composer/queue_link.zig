@@ -46,7 +46,7 @@ pub fn enqueue_text(app: *App, session: []const u8, body: []const u8) Error!void
 
 /// The view goes to the end when the user sends a prompt to the open session. Only the send
 /// moves it: a queue that comes with a switch or from the host leaves the place of the user.
-fn follow_sent(app: *App, session: []const u8) void {
+pub fn follow_sent(app: *App, session: []const u8) void {
     const current = app.current() orelse return;
     if (!std.mem.eql(u8, current, session)) return;
     app.view.cursor = null;
@@ -59,7 +59,7 @@ pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     if (editor == .steer and app.turn_running()) {
         const q = app.local_queue() orelse return;
         const index = q.find(editor.steer) orelse return;
-        try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
+        try send_now(app, client, arena, app.current().?, q, index, .steer);
     }
 }
 
@@ -380,6 +380,21 @@ fn send(
     try begin_turn_start(app, client, arena, session, q, body, input, mode, false, key);
 }
 
+/// Sends a queued row on the order of the user: the view goes to the end if the row went.
+fn send_now(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    q: *queue.Queue,
+    i: u32,
+    mode: wire.TurnMode,
+) Error!void {
+    const before = client.next_id;
+    try send(app, client, arena, session, &app.pending, q, i, mode);
+    if (client.next_id != before) follow_sent(app, session);
+}
+
 /// Mark a queued steer as awaiting host delivery and retain its image chips for withdrawal.
 pub fn record_steer(
     app: *App,
@@ -461,7 +476,6 @@ pub fn submit_direct(
 pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!void {
     const session = app.current() orelse return;
     if (app.composer.editing != .none) return error.FinishEdit;
-    if (a.kind == .send) follow_sent(app, session);
     switch (a.source) {
         .local => {
             const q = app.local_queue() orelse return;
@@ -475,7 +489,9 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 .remove => q.remove(i, .local),
                 .send, .start => {
                     const mode: wire.TurnMode = if (app.turn_running()) .steer else .queue;
-                    try send(app, client, arena, session, &app.pending, q, i, mode);
+                    if (a.kind == .send) {
+                        try send_now(app, client, arena, session, q, i, mode);
+                    } else try send(app, client, arena, session, &app.pending, q, i, mode);
                 },
                 .edit => try edit_local(app, q, i),
                 .back, .cancel_edit => return,

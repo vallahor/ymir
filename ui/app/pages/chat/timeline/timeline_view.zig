@@ -580,7 +580,8 @@ pub const AnchorSeek = struct {
     const HINT_MS: u64 = 150;
     /// After this time with no page the loaded rows show.
     pub const SHOW_MS: u64 = 3000;
-    /// A page in flight is asked for again after this time: a request can be lost.
+    /// A page in flight is asked for again after this time: a request can be lost. While the
+    /// nearest rows show, after `SHOW_MS`.
     const ASK_MS: u64 = 250;
 };
 
@@ -1617,10 +1618,19 @@ pub const View = struct {
     }
 
     pub fn reset_content(view: *View) void {
+        const seek = view.seek;
+        const shown = view.scroll_anchor;
         var choices: Choices = .{};
         choices.exchange(view);
         view.reset();
         choices.exchange(view);
+        // The nearest rows show for a place that did not load: they stay, with no new notice.
+        if (seek) |early| if (early.kept != null) {
+            view.go_to_anchor(shown);
+            view.seek = early;
+            view.seek.?.pages = 0;
+            view.seek.?.ask_at_ms = 0;
+        };
         view.restore_scroll_anchor();
     }
 
@@ -2004,7 +2014,8 @@ pub const View = struct {
             if (view.older_retry_ready(ctx)) {
                 if (ctx.now_ms >= seek.ask_at_ms) {
                     view.older_wanted = true;
-                    seek.ask_at_ms = ctx.now_ms +| AnchorSeek.ASK_MS;
+                    const wait_ms = if (early == null) AnchorSeek.ASK_MS else AnchorSeek.SHOW_MS;
+                    seek.ask_at_ms = ctx.now_ms +| wait_ms;
                 }
                 ctx.wake_at(seek.ask_at_ms, @src());
             }
@@ -2018,6 +2029,7 @@ pub const View = struct {
                 return true;
             }
             seek.kept = anchor;
+            if (seek.ask_at_ms != 0) seek.ask_at_ms = ctx.now_ms +| AnchorSeek.SHOW_MS;
             view.lost_place = .read_failed;
             view.go_to_anchor(anchor_at(timeline, 0));
             return false;
@@ -2055,18 +2067,31 @@ pub const View = struct {
     /// press on the list (also one that moves nothing), a jump, or the keyboard cursor.
     fn place_taken(view: *const View, ctx: *Context) bool {
         if (view.follow_requested or view.goto_pending != null or view.goto_target != null or
-            view.rail_go != null or view.find.go or
-            (view.cursor != null and !view.cursor_pointed)) return true;
+            view.rail_go != null or view.find.go or view.key_cursor()) return true;
         const box = ctx.box_of(view.last_outer) orelse return false;
-        for (ctx.frame_events()) |event| {
-            const at = switch (event.data) {
-                .wheel => |wheel| wheel.position,
-                .mouse => |mouse| if (mouse.action == .press) mouse.position else continue,
+        const list: titan.context.Target = .{
+            .id = view.last_outer,
+            .box = box,
+            .layer = ctx.layer,
+        };
+        for (ctx.frame_events()) |*event| {
+            // A press on a notice above the list is not for the list.
+            const taken = switch (event.data) {
+                .wheel => ctx.match(event, list, @src()),
+                .mouse => |mouse| if (mouse.action == .press)
+                    ctx.match_point(mouse.position, list)
+                else
+                    continue,
                 else => continue,
             };
-            if (box.contains(at)) return true;
+            if (taken == .yes) return true;
         }
         return false;
+    }
+
+    /// The user put the cursor on a row with the keys: the list stays at that row.
+    fn key_cursor(view: *const View) bool {
+        return view.cursor != null and !view.cursor_pointed;
     }
 
     fn read_row_flags(view: *const View, row: u32) RowFlags {
@@ -6244,9 +6269,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (sid.len > 0) try view.track_session_unseen(gpa, timeline, sid, rows_now);
     }
     const caught_up = view.caught_up_seq > 0 and timeline.prompt_seq <= view.caught_up_seq;
-    if (!view.restore_top and !caught_up and !view.away and rows_now > view.rows_seen) {
+    const placed = view.away or view.key_cursor();
+    if (!view.restore_top and !caught_up and !placed and rows_now > view.rows_seen) {
         // A prompt came while the user is at the end: the view follows it. A view that the user
-        // scrolled up stays; only the send of the user moves it (`queue_link.follow_sent`).
+        // scrolled up, also with the keys, stays; only the send of the user moves it
+        // (`queue_link.follow_sent`).
         for (view.rows_seen..rows_now) |index| {
             const r = timeline.row(@intCast(index));
             if (r.kind != .user_message or r.automatic) continue;

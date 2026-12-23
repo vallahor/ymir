@@ -3044,7 +3044,10 @@ const Runner = struct {
                 }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
                 if (asked.command == .prompt) {
-                    if (app.current()) |cur| app.btw.mark_asked(cur, sent_input.text);
+                    if (app.current()) |cur| {
+                        app.btw.mark_asked(cur, sent_input.text);
+                        ymir_app.queue_link.follow_sent(app, cur);
+                    }
                 }
                 app.composer.sent();
             },
@@ -3060,11 +3063,15 @@ const Runner = struct {
                 }
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
-                if (app.current()) |cur| app.btw.mark_asked(cur, body);
+                if (app.current()) |cur| {
+                    app.btw.mark_asked(cur, body);
+                    ymir_app.queue_link.follow_sent(app, cur);
+                }
             },
             .retry_turn => {
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
+                if (app.current()) |cur| ymir_app.queue_link.follow_sent(app, cur);
             },
             .respond => {
                 const open = runner.scripted_current() orelse return;
@@ -5335,4 +5342,17 @@ test "headless run: btw forks side session, keeps mode, isolates queue" {
     app.intent = .btw_leave;
     try runner.perform();
     try std.testing.expectEqualStrings("", app.composer.text());
+
+    // A send of the user moves the view to the end, as with a real host.
+    app.view.follow_requested = false;
+    app.composer.set_text("own prompt");
+    app.intent = .{ .submit = .queue };
+    try runner.perform();
+    try std.testing.expectEqualStrings("", app.composer.text());
+    try std.testing.expect(app.view.follow_requested);
+    app.view.follow_requested = false;
+    try app.direct_prompt.appendSlice(gpa, "direct prompt");
+    app.intent = .send_prompt;
+    try runner.perform();
+    try std.testing.expect(app.view.follow_requested);
 }

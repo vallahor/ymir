@@ -733,6 +733,7 @@ fn perform_ephemeral(connection: *HostConnection, app: *App, arena: Allocator, n
                 return;
             };
             app.composer.sent();
+            ymir_app.queue_link.follow_sent(app, session);
         },
         .interrupt => {
             const eph = &(connection.ephemeral orelse return);
@@ -1734,9 +1735,11 @@ test "host connection: ephemeral stdio, WAL listing, passive held observation, a
 
     // Writable forked session accepts a real turn over direct stdio without disturbing owner.
     app.composer.set_text("hello on fork");
+    app.view.follow_requested = false;
     app.ask(.{ .submit = .queue });
     connection.perform(&app, arena, now);
     try std.testing.expectEqualStrings("", app.composer.text());
+    try std.testing.expect(app.view.follow_requested);
     var fork_done = false;
     for (0..128) |_| {
         const msg = try connection.ephemeral.?.client.next_message(arena);

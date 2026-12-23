@@ -2556,6 +2556,7 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     , .{ .ignore_unknown_fields = true });
     try app.timeline.load(arena.allocator(), snapshot);
     app.intent = .{ .retry_turn = 0 };
+    app.view.follow_requested = false;
 
     try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
     try testing.expectEqualStrings("", app.composer.notice());
@@ -2567,6 +2568,8 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     try testing.expect(std.mem.find(u8, r1, "\"session\":\"s_1\"") != null);
     try testing.expect(std.mem.find(u8, r1, "\"text\":\"fix the parser\"") != null);
     try testing.expectEqualStrings("unsent draft", app.composer.text());
+    // Retry is a send of the user: a view scrolled up goes to the end.
+    try testing.expect(app.view.follow_requested);
 }
 
 test "diff comment prompt: send_prompt submits turn/start without altering composer draft" {
@@ -2982,6 +2985,10 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
     try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
     try testing.expectEqual(40, app.timeline.row_count());
 
+    // The user build shows no notice for a read that failed: the timeline tells about it.
+    app.composer.notice_policy = .release;
+    app.composer.clear_notice();
+
     // Bounded exponential backoff: 1s, 2s, 4s, 8s, 16s without scrolling away.
     const delays = [_]u64{ 1000, 2000, 4000, 8000, 16_000 };
     for (delays) |delay| {
@@ -2999,6 +3006,8 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
 
     // Retry cap reached: staying at the top no longer schedules retries.
     _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(0, app.toasts.count);
     t.clock_ms += 60_000;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent.none, app.intent);
