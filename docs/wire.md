@@ -652,6 +652,22 @@ both. A string `result.patch` declares a patch; `args.path` selects its optional
 No command name, file extension in stdout, or empty span list changes stdout into source.
 This metadata does not change the text returned to the model.
 
+The `result` of a `codemode` call has these fields when they apply:
+
+| Field | Meaning |
+|---|---|
+| `stop_reason` | Why the call ended before its script did. See the values below. |
+| `error_line` | The line of the code that ran at which the script failed. |
+| `source` | The whole code that ran, only when the server repaired `args.code`. |
+| `resumed` | `true`: the call resumed a kept script; `error_line` is a line of that script. |
+
+When a turn ends with an open tool call of any tool, the call fails with the error `interrupted`
+and a `stop_reason`. `cancelled` (the user) and `steered` (a message) are stops that a person asked
+for. The others are failures: `turn_failed`, `turn_ended`, `backend_ended`, `run_limit`,
+`replaced`, `host_closed` and `host_ended`. An older server gave no `stop_reason` with this error:
+a client then does not know who ended the call. A client shows a reason that it does not know
+as a failure.
+
 ### Code spans
 
 The server colours code; a client only draws. `x-ymir/highlight` is a list of entries

@@ -373,6 +373,13 @@ pub fn is_repaired(script: RowView) bool {
     return std.mem.startsWith(u8, script.body, REPAIRED_HEAD);
 }
 
+/// The line of `source_of` that the error names; 0: none. A script that an older server repaired
+/// has no text of the code that ran, so its line is not a line of the shown code.
+pub fn error_line_of(script: RowView) u32 {
+    if (script.source.len == 0 and is_repaired(script)) return 0;
+    return script.detail.tool.error_line;
+}
+
 test {
     _ = @import("script_card_test.zig");
 }

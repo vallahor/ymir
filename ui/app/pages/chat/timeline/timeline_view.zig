@@ -5104,7 +5104,7 @@ pub const View = struct {
     /// The statement that failed, under the reason of a closed script.
     fn add_script_preview(view: *View, gpa: Allocator, row: RowView) Allocator.Error!bool {
         assert(is_script(row));
-        if (row.detail.tool.error_line == 0 or input_of(row).len == 0) return true;
+        if (script_card.error_line_of(row) == 0 or input_of(row).len == 0) return true;
         const shown = try view.lua_shown_of(gpa, row);
         const display = shown.script.has_layout(is_live(row)) and
             !view.input_executed.isSet(row.index);
@@ -5135,7 +5135,7 @@ pub const View = struct {
     fn lua_shown_of(view: *View, gpa: Allocator, row: RowView) Allocator.Error!*const LuaShown {
         assert(is_script(row));
         const source = input_of(row);
-        const error_line = row.detail.tool.error_line;
+        const error_line = script_card.error_line_of(row);
         const source_key = lua_format.Script.key_of(source, row.block_code);
         if (view.lua_displays.getPtr(row.index)) |old| {
             if (old.script.key == source_key and old.error_line == error_line) {

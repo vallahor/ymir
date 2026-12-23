@@ -3448,15 +3448,17 @@ test "script card: a failed resume call marks no line, its error is of the kept 
     try click(&f, try label_center(&try f.frame(), "Show as executed"));
     try testing.expectEqual(0, try failed_lines(&f));
 }
-test "script card: a repaired script says so over the code as it was written" {
+test "script card: a repair that an older server saved with no source marks no line" {
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"text(1)\"},\"error\":\"(repaired the quotes: 1)\\none\\ntwo\"",
+        "\"args\":{\"code\":\"text(1)\\ntext(2)\"},\"result\":{\"error_line\":2}," ++
+            "\"error\":\"(repaired the quotes: 1)\\none\\ntwo\"",
         "failed",
     );
     defer f.deinit();
     f.view.set_open(0, true);
     _ = try text_at(try f.record(), "\"Code · repaired before the run\"");
+    try testing.expectEqual(0, try failed_lines(&f));
 }
 
 test "script card: a shows all of one card, then its limits again with the title in view" {

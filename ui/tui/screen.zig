@@ -2490,7 +2490,8 @@ fn draw_codemode_card(
         code.text = trim_trailing_newline(if (executed) code_source else shown.text);
         code.spans = if (executed) shown.source_spans else shown.text_spans;
         if (phase.is_failure()) {
-            code.failed = shown.statement_at(code_source, row.detail.tool.error_line, form);
+            const line = script_card.error_line_of(row);
+            code.failed = shown.statement_at(code_source, line, form);
         }
     }
     var is_cut = false;
