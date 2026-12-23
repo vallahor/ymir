@@ -2382,8 +2382,10 @@ pub const Palette = struct {
         defer tree.close();
         const heading = div().key(index).w(.grow).h(.{ .fixed = ctx.metrics.line }).gap(.sm)
             .child(elements.text(palette.provider_name(provider)).tag("palette_provider")
-            .text_role(.small).text_color(if (active) .accent_text else .faint).whitespace_nowrap());
-        if (active) _ = heading.child(elements.text("✓").text_color(.accent_text).whitespace_nowrap());
+            .text_role(.small).text_color(if (active) .accent_text else .faint)
+            .whitespace_nowrap());
+        if (active) _ = heading.child(elements.text("✓").text_color(.accent_text)
+            .whitespace_nowrap());
         if (palette.providers.key_missing(provider)) _ = heading.child(no_key_mark());
         try tree.lower(ctx, heading);
     }

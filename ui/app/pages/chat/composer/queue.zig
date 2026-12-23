@@ -655,7 +655,10 @@ pub const Queue = struct {
                     const label = std.mem.print(&label_buffer, "{d} {s}", .{
                         image_count, if (image_count == 1) "image" else "images",
                     }) catch unreachable;
-                    _ = try titan.label(ctx, @src(), label, .{ .role = .small, .color = .accent_text });
+                    _ = try titan.label(ctx, @src(), label, .{
+                        .role = .small,
+                        .color = .accent_text,
+                    });
                 }
                 const edited = key != .none and key == editing;
                 if (edited) _ = try titan.label(ctx, @src(), "Editing in the composer", .{
