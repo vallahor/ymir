@@ -1093,7 +1093,12 @@ test "host prompts: a session keeps its texts over a restart; project files need
 
     try fixture.put(".", "PROJECT-ONE");
     try fixture.turns("s_3", null, true);
-    const trusted = try std.process.run(gpa, io, .{
+    const trusted = try safe_root.run_isolated(gpa, io, .{
+        .root = root,
+        .home = home,
+        .tmp = temp,
+        .state_dir = state,
+    }, .{
         .argv = &.{ runner_exe, "prompts", "trust", "--root", root, "--state", state },
     });
     defer gpa.free(trusted.stdout);

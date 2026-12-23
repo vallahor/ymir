@@ -140,9 +140,9 @@ pub fn load(arena: Allocator, io: std.Io, given: Sources) Allocator.Error!Outcom
         const why = project.refused orelse "they need your approval";
         return .{ .ok = .{ .overrides = out.items, .notice = try arena.print(
             "The project's prompt files in " ++ REL_DIR ++ " are not used: {s}. Read them, " ++
-                "then run: ymir-server prompts trust --root \"{s}\". " ++
+                "then run: ymir-server prompts trust --root \"{s}\" --state \"{s}\". " ++
                 "New sessions use them after that.",
-            .{ why, sources.root },
+            .{ why, sources.root, std.fs.path.dirname(sources.store_path) orelse "." },
         ) } };
     }
     // After the user's texts: `install` keeps the last text of a key.
