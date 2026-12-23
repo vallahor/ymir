@@ -1534,8 +1534,8 @@ test "subagent diff: each view lists its own changes and gets back its own panel
     // The session's own choices: a closed section, a picked file, a scroll and a selection.
     const selection: @FieldType(@TypeOf(app.diff.body), "selection") = .{
         .file = 1,
-        .anchor = .{ .row = 1, .byte = 0 },
-        .end = .{ .row = 2, .byte = 1 },
+        .anchor = .{ .row = 2, .byte = 0 },
+        .end = .{ .row = 3, .byte = 1 },
         .lines = true,
         .dragging = false,
     };
