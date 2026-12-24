@@ -3076,7 +3076,7 @@ fn unknown_table_error(
             "Error: query: unknown table '{s}'. db{{}} reads typed Ymir/repo tables, not " ++
                 "raw SQLite catalogs.\n" ++
                 "Next step: db{{target=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
-                "schema=true}} or db{{from=\"sessions\", limit=20}}.",
+                "schema=true}} or db{{from=\"sessions\"}}:limit(20).",
             .{name},
         );
     }
@@ -3103,7 +3103,7 @@ fn unknown_table_error(
     return arena.print(
         "Error: query: unknown table '{s}'.\n" ++
             valid_tables ++
-            "Next step: db{{from=\"runs\", limit=20}} or call contract(\"db\").",
+            "Next step: db{{from=\"runs\"}}:limit(20) or call contract(\"db\").",
         .{name},
     );
 }
@@ -4154,7 +4154,7 @@ fn run_virtual_query(
             return .{
                 .failed = true,
                 .text = "Error: query: \"continue\" must be a qid string.\n" ++
-                    "Next step: db{continue=r.qid}",
+                    "Next step: r:next()",
             };
         }
         const vh = coordination.query_state.virtual_handles.get(cv.string) orelse {
@@ -4341,7 +4341,7 @@ fn run_virtual_query(
             raw_err
         else
             try arena.print(
-                "Error: {s}\nNext step: db{{from={s}, limit=20}}",
+                "Error: {s}\nNext step: db{{from={s}}}:limit(20)",
                 .{
                     raw_err,
                     try file_query.quote_lua_string(
@@ -4542,12 +4542,12 @@ pub fn query_with(
     }) catch return .{
         .failed = true,
         .text = "Error: query: invalid JSON arguments.\n" ++
-            "Next step: db{from=\"runs\", limit=20}",
+            "Next step: db{from=\"runs\"}:limit(20)",
     };
     if (parsed != .object) return .{
         .failed = true,
         .text = "Error: query: arguments must be a JSON object.\n" ++
-            "Next step: db{from=\"runs\", limit=20}",
+            "Next step: db{from=\"runs\"}:limit(20)",
     };
 
     // Normalize safe forgiving top-level aliases across all unified query backends
@@ -7754,7 +7754,7 @@ pub fn handoff(coordination: *Coordination, arena: Allocator) (db_module.Error |
             (branch_ledger.latest_verdict_by(coordination.db, lane, id) catch null) != null)
         {
             try w.print(
-                "\nFull verdict: db{{from=\"reviews\", where={{lane=\"{s}\"}}}}",
+                "\nFull verdict: db{{from=\"reviews\"}}:where{{lane=\"{s}\"}}",
                 .{lane},
             );
         }
@@ -23270,7 +23270,7 @@ test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route
         clock.wall,
     );
     const answer_cut = (try coord.handoff(arena)) orelse return error.MissingReport;
-    const expected_line = "Full verdict: db{from=\"reviews\", where={lane=\"yw_lane_a4\"}}";
+    const expected_line = "Full verdict: db{from=\"reviews\"}:where{lane=\"yw_lane_a4\"}";
     try testing.expect(std.mem.find(u8, answer_cut, expected_line) != null);
 
     // Feed through scheduler so runs.answer and child_end mail both receive it.

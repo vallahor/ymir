@@ -2865,11 +2865,11 @@ fn miss_hint(
             ),
             .backlog => try text.writeAll(
                 "\nnote: backlog is not a readable SQL table here; use " ++
-                    "db{from=\"backlog\", where={state=\"open\"}}.",
+                    "db{from=\"backlog\"}:where{state=\"open\"}.",
             ),
             .requests => try text.writeAll(
                 "\nnote: requests is not a readable SQL table here; use " ++
-                    "db{from=\"requests\", where={state=\"open\"}}.",
+                    "db{from=\"requests\"}:where{state=\"open\"}.",
             ),
             .sessions, .session => try text.writeAll(
                 "\nnote: no SQL table \"sessions\" exists here; use " ++

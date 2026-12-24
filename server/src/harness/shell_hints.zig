@@ -1361,7 +1361,7 @@ test "shell hints: read-only git commands suggest query{} helpers once per subco
     const status_hint = "hint: db{from=\"status\"} gives repo status without run{}";
     const diff_hint =
         "hint: db{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") gives diffs without run{}";
-    const log_hint = "hint: db{from=\"commits\", limit=20} gives commit history without run{}";
+    const log_hint = "hint: db{from=\"commits\"}:limit(20) gives commit history without run{}";
     const show_hint = "hint: db{from=\"commits\", rev=...} or " ++
         "git{show=\"REV:PATH\"} reads commits without run{}";
     const blame_hint =

@@ -308,7 +308,7 @@ test "query_sql: db= on the state ymir.db gives the rows that db{} gives" {
         "Error: query: not a readable SQLite file; db{target=...} reads target=\"project\", " ++
             "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in this " ++
             "checkout\n" ++
-            "Next step: db{target=\"ymir\", from=\"kv\", limit=20}",
+            "Next step: db{target=\"ymir\", from=\"kv\"}:limit(20)",
         refused.text,
     );
 }
@@ -1243,7 +1243,7 @@ test "query_sql: forgiving ergonomics, aliases, partial select, errors, and TOON
         errdefer std.debug.print("{s}\n", .{r_reserved.text});
         try testing.expect(std.mem.find(u8, r_reserved.text, "did you mean 'in'?") != null);
         try testing.expect(
-            std.mem.find(u8, r_reserved.text, "where={state={[\"in\"]=\"value\"}}") != null,
+            std.mem.find(u8, r_reserved.text, ":where{state={[\"in\"]=\"value\"}}") != null,
         );
         try testing.expect(std.mem.find(u8, r_reserved.text, "{in=") == null);
     }
@@ -1718,7 +1718,7 @@ test "query_sql: sqlite_master catalog and error prompts preserve db and list sc
         try testing.expect(std.mem.find(u8, res.text, "did you mean 'event'?") != null);
         try testing.expect(std.mem.find(u8, res.text, "tables:") != null);
         try testing.expect(
-            std.mem.find(u8, res.text, "db{target=\"session\", from=\"event\", limit=20}") != null,
+            std.mem.find(u8, res.text, "db{target=\"session\", from=\"event\"}:limit(20)") != null,
         );
     }
 
