@@ -241,8 +241,8 @@
     .workflow_body =
     \\API (unified workflow.* namespace; no global subagent in codemode):
     \\  workflow.catalog{match?, tag?, tier?} -> {workflows, count, text}
-    \\  workflow.start{name|path|code, args?, idempotency_key?} -> {run, text} (main)
-    \\  workflow.run{name|path|code, args?, inline?, idempotency_key?} -> {run, text}
+    \\  workflow.start{name|path|code, args?, model?, effort?, models?, context?, idempotency_key?} -> {run, text} (main; context={...} runs read-only queries before each stage)
+    \\  workflow.run{name|path|code, args?, inline?, model?, effort?, models?, idempotency_key?} -> {run, text}
     \\  workflow.wait{ids, mail?, seconds?} -> {[id]={state,report?,verdict?,text}}
     \\  workflow.status{id?, activity?, brief?, minutes?} -> {..., text}
     \\  workflow.cancel{id, force?, reason?} -> {text}

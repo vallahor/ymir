@@ -1057,7 +1057,7 @@ test "codemode description: error forms, result states and the cuts of their rec
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
             for ([_][]const u8{
-                "- Most used functions of module kit, by files that import it (Zig, Go; ",
+                "- Most used functions of module kit, functions and methods in one script",
                 "- Never used, in the whole repository; a use is a name in an import list",
             }) |recipe| try testing.expect(std.mem.find(u8, desc, recipe) != null);
         }

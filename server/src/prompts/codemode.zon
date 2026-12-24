@@ -45,9 +45,14 @@
     \\  re.match(s,pat,init?,flags?)->str|c1,c2|nil (multi-return, ^ anchors) | re.find(s,pat,init?,flags?)->s,e,c1..|nil (1-based bytes) | re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp->str; 1 grp->cap1; >=2/named->{[1..N],<k>=...}) | re.gsub(s,pat,repl,n?,flags?)->str,count (2-val: wrap (re.gsub(...)) in tables; repl %0-%9/%%|tbl|fn [tbl/fn gets cap1..]).
     ,
     .query_recipe =
-    \\- Most used functions of module kit, by files that import it (Zig, Go; for named imports, as in Python, JS or TS, count the import lists as below: an importer can have its own function of that name): local api = symbols{path="src/kit"}:where{kind="fn"}; local users = symbols{kind="imports", path="src"}:where{target={contains="kit"}}; return { top = symbols{kind="calls", path="src", glob="!*_test.*"}:where{is_external=false, leaf={one_of=api:pluck("name")}, path={one_of=users:pluck("path")}}:agg({"receiver","leaf"}, {calls="count", files="count_distinct(path)"}, "-calls"):limit(15) }
+    \\- Most used functions of module kit, functions and methods in one script, so no second one is needed; keep path= on both symbols{}, src being the folder that uses kit (Zig; in Go, group by receiver and leaf in the files that import kit; for named imports, as in Python, JS or TS, count the import lists as below: an importer can have its own function of that name): local api = symbols{path="src/kit"}:where{kind="fn"}; local calls = symbols{kind="calls", path="src", glob="!*test*"}:where{is_external=false, test_block=false, leaf={one_of=api:pluck("name")}}; local n = {calls="count", files="count_distinct(path)"}; return { functions = calls:where{resolved_path={prefix="src/kit/"}}:agg("resolved_callee", n, "-calls"):limit(15), methods_by_name = calls:where{resolved_path={null=true}}:agg("leaf", {calls="count", files="count_distinct(path)", on="collect_distinct(receiver,3)"}, "-calls"):limit(15) }
     \\- Never used, in the whole repository; a use is a name in an import list, not an equal word: local icons = grep{pattern=[=r[^export const (?<name>\w+)]=r], path="src/icons.ts", extract=true}; local used = grep{pattern=[=r[(?s)\{([^{}]*)\}\s*from\s*["'][^"']*/icons["']]=r], kinds={"code"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\w+]=r]) end); return { dead = icons:where{name={not_in=used}}:select{"name","line"} }
     \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps
+    \\- Batch, for a step with no logic: return {a=read{path="a"}.text, uses=grep{pattern="name"}:limit(20), tests=files{glob="*test*"}:limit(20)}
+    \\- Whole definitions in place of search and then read: symbols{name={"f","T"}, body=true} | grep{pattern="text", body=true}
+    \\- One scan, several answers: local c = symbols{kind="calls", path="src", glob="!*test*"}; c:where{leaf="open"}:count(); c:agg("leaf", {n="count", files="count_distinct(path)"}, "-n"):limit(15)
+    \\- Many files to rows: files{glob="**/package.json"}:parse_files({json=true}):select{"path","name"}
+    \\- Size: a list of rows stops at 32768, a Lua function step refuses more than 65536, a scan of a very large tree stops early (partial=true). :where{col=..}, :agg and :count run in the engine: put them before a function, and give path= the folder that the question is about.
     \\
     ,
     .intro =
@@ -67,14 +72,14 @@
     \\
     \\Query tools (scope: path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection methods; Pick: code->symbols{} | text/comments->grep{} | many files/>400L/JSON->files{}:parse_files | few files->read{}):
     \\- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} (.text has N#tag; .content/.lines raw; .lines/.entries/.items are plain lists: #, [i], : ok):
-    \\  path="a" -> {path,content,text,lines,total,first,last} (<=800L/48KiB else lines=/symbols{body=true}; with lines={a,b}, .lines[1] is line a)
+    \\  path="a" -> {path,content,text,lines,total,first,last} (<=800L/48KiB else lines=/symbols{body=true}; long lines are read whole or noted when cut; with lines={a,b}, .lines[1] is line a)
     \\  lines={{a,b},..} -> {entries={{first,last,content,lines,text}},text,total} (NO top-level .lines)
-    \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text} (<=400L/file)
+    \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text} (<=400L/file; missing path in list returns existing items with partial=true and a note)
     \\  json=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}
-    \\- grep{pattern="re"|{"a","b"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={"code"|"comment"|"string"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\n; body=true: enclosing defs with N#tag (no extract/lookaround/named); skips binary files (binary=true: 1 excerpt/match) and, in a folder, files >8 MiB (huge=true takes them, also in edit).
+    \\- grep{pattern="re"|{"a","b"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={"code"|"comment"|"string"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\n; body=true: enclosing defs with N#tag (no extract/lookaround/named); skips binary files (binary=true: 1 excerpt/match) and, in a folder, files >8 MiB (huge=true takes them, also in edit); missing path in a list returns existing rows with partial=true + note, and a glob with 0 rows notes ignored/unentered folders.
     \\- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; test files: glob="*_test.go" only, "!*_test.go" without).
     \\- symbols{kind?="defs"|"refs"|"callers"|"imports"|"calls", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback, skips comments/strings; name="fn"|{"fn","Type"}; match="a|b"; body=true adds N#tag .text + raw d.body; context=0..10).
-    \\  All kinds have {path,dir,line,test_block(Zig, Rust tests; else glob)} plus:
+    \\  All kinds have {path,dir,line,test_block(AST inline tests in Zig/Rust; false + test-glob note for file-test langs)} plus:
     \\  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|variable|module|test|section(Rust mod, impl); kind="fn" = function+method),enclosing(parent type; top="")
     \\  calls: callee(as written),receiver(text before the last . or ::; "" for a bare call),leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee),resolved_path,is_external(std/builtin/ext),enclosing,text
     \\  callers: enclosing,callee,text | refs: name,enclosing,kind(definition|call|use),text; also imported names, functions passed as values, JSX <Tag> (calls has none of these)
@@ -131,9 +136,9 @@
     .core_edit =
     \\
     \\Edit, FS & Exec tools:
-    \\- edit (positional OR bulk, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written}:
+    \\- edit (positional OR bulk, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} (.text includes the new N#tag lines of the changed region, so a follow-up edit needs no re-read):
     \\  positional: edit{path, lines={a,b}|{"a#tag","b#tag"}|line=N|"N#tag", replace|before|after, edits?, seen?, force?, dry?} (replace="" deletes; "\n" blank; before/after take line= only; seen=true uses plain int lines).
-    \\  bulk: edit{path?, glob?, qid?, find, with, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures, NOT %1).
+    \\  bulk: edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures, NOT %1; steps= is atomic all-or-nothing, prefer over read+re_gsub+write for multiple changes).
     \\- write{path, content} -> string receipt (NOT table); write{path, append="text"}.
     \\- FS & Utils (no shell; argv or named keys; verdicts in ok/found/changed/failed never throw--only usage/IO/policy throws; flags/fields: help{load="fs"}):
     \\  mv|cp|mkdir|rm|chmod|ln|touch ->{ok,op,paths,count,dry,text,error?} | stat{path} | disk_free{path?}
@@ -164,7 +169,7 @@
     ,
     .main =
     \\
-    \\Delegation (async workflows; child end=mail; NEVER poll): workflow.catalog{match?,tag?,tier?="project"|"user"|"bundled"}->{workflows,count,text} | workflow.start{name|path|code,args?}->{run,text} (e.g. name="lane",args={task="..."}) | workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (help{load="workflow"}).
+    \\Delegation (async workflows; child end=mail; NEVER poll): workflow.catalog{match?,tag?,tier?="project"|"user"|"bundled"}->{workflows,count,text} | workflow.start{name|path|code,args?}->{run,text} (opts: model?, effort?, models?, context?={...} pre-run stage queries; e.g. name="lane",args={task="..."}) | workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (help{load="workflow"}).
     \\plan{title,steps={"..."}} | plan{step=N,state="todo"|"active"|"done"|"skipped"|"blocked"} | plan{action="list"|"show"|"drop",id=N} (help{load="plan"}) | ask_user{questions={{question,options}}}->str | msg{to,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.
     ,
     .main_restricted =

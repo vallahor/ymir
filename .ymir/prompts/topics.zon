@@ -1,0 +1,53 @@
+.{
+    .workflow_body =
+    \\API (unified workflow.* namespace; no global subagent in codemode):
+    \\  workflow.catalog{match?, tag?, tier?} -> {workflows, count, text}
+    \\  workflow.start{name|path|code, args?, model?, effort?, models?, context?, idempotency_key?} -> {run, text} (main; context={...} runs read-only queries before each stage)
+    \\  workflow.run{name|path|code, args?, inline?, model?, effort?, models?, idempotency_key?} -> {run, text}
+    \\  workflow.wait{ids, mail?, seconds?} -> {[id]={state,report?,verdict?,text}}
+    \\  workflow.status{id?, activity?, brief?, minutes?} -> {..., text}
+    \\  workflow.cancel{id, force?, reason?} -> {text}
+    \\  workflow.handoff{id, model?, effort?, restart?, text?} -> {text}
+    \\  workflow.list{ids?, state?, match?, limit?} -> rows, text
+    \\  workflow.cleanup{ids?|filters?, dry?, expect?, discard?} -> {runs, text}
+    \\  workflow.resume{ref} -> {run, text} | workflow.patch{run, code} -> {run, text}
+    \\%{topics.hierarchy}3-tier discovery (first match wins; fail-closed on syntax error):
+    \\  1. Project: <workspace>/.ymir/workflows/<name>.{zon,lua}
+    \\  2. User:    ~/.ymir/workflows/<name>.{zon,lua}
+    \\  3. Bundled Tier-3 .zon defaults (no Zig compiler needed on target host):
+    \\  adversarial: red-team/blue-team hardening (build -> red_team -> blue_team -> check -> judge).
+    \\  debate: parallel multi-perspective debate (proposer/critic/simplifier) -> judge synthesis + gate.
+    \\  design: architecture design exploration + human approval gate.
+    \\  docs: documentation author stage in an isolated worktree.
+    \\  fanout: loop slices through nested lane workflows + final review.
+    \\  investigate: read-only root-cause investigation.
+    \\  issue_factory: bounded loop processing args.issues via nested lane workflows.
+    \\  judge: isolated code -> check -> independent LLM-as-a-Judge eval scorer + bounded rework.
+    \\  lane: isolated code -> check -> independent review + bounded rework.
+    \\  pipeline: compose args.workflows sequentially, forwarding outputs between stages.
+    \\  race: speculative parallel BEAM race (any_ok + cancel_losers) -> check -> review.
+    \\  review: single read-only independent code review.
+    \\  review_panel: parallel 3-lens review (policy, tests, behavior).
+    \\  solo: single code agent -> check + bounded rework.
+    \\  tdd: red-green-refactor loop (failing test -> fix -> check -> review).
+    \\  Common args: task:string, query?:table, query_skip?:string, slices?:string[], issues?:string[], workflows?:string[]
+    \\Declarative .zon schema (strict closed-world, parsed natively by server):
+    \\  Root: name?, description?, when? (routing hint), tags?:string[], inputs?:{name,description?,required?,default?}[], callbacks?:"<file>.lua" (relative to .ymir/workflows/), target?:"local"|"<host>", inline?:bool, max_revisions?:u32, entry?:string, stages:StageSpec[].
+    \\  StageKind:
+    \\    .agent    -- role (.code|.fix|.review|.investigate|.design|.docs|.eval), task, of?, model?, effort?, worktree?, target?
+    \\                 a stage that runs again (.code|.fix|.design|.docs) resumes its run with {feedback}; if it cannot, a new run starts from its branch
+    \\    .workflow -- nested workflow: workflow="<name>", args="Lua table expr", target? (depth cap 8)
+    \\    .check    -- deterministic host check{run=...} -> {ok, status="passed"|"failed"|"skipped", summary, exit?}, of?
+    \\                 skipped (no check command): ok=false, takes on_ok; workflow.status and the end mail show why
+    \\                 validate="result.ok" fails a skipped check; use "result.ok or result.status == 'skipped'"
+    \\    .gate     -- human decide{question, options?, approve?}
+    \\    .parallel -- fan-out branches (agent or nested workflow), policy=.all_ok|.any_ok
+    \\    .script   -- pure deterministic Lua (zero LLM; ctx, args, cb, data helpers)
+    \\    .loop     -- bounded loop (max_iterations<=64): foreach | while_expr | until_expr + body (workflow | role+task | script)
+    \\  Templates: {task}, {prev}, {feedback}, {item}, {index}, {stage.<id>}.
+    \\  Callbacks (syntax-checked at load; expr or block): before, validate, next (returns next stage id / 'done' / 'block'), plus cb.<fn> from callbacks .lua.
+    \\  Authoring & porting from Warp/GitHub Actions/LangGraph/Ralph loops:
+    \\    Load skill{load="workflow-authoring"} for templates and recipes.
+    \\
+    ,
+}

@@ -1,6 +1,6 @@
 .{
     .query_recipe =
-    \\- Most used functions of module kit, functions and methods in one script, so no second one is needed (Zig; in Go, group by receiver and leaf in the files that import kit; for named imports, as in Python, JS or TS, count the import lists as below: an importer can have its own function of that name): local api = symbols{path="src/kit"}:where{kind="fn"}; local calls = symbols{kind="calls", path="src", glob="!*test*"}:where{is_external=false, test_block=false, leaf={one_of=api:pluck("name")}}; local n = {calls="count", files="count_distinct(path)"}; return { functions = calls:where{resolved_path={prefix="src/kit/"}}:agg("resolved_callee", n, "-calls"):limit(15), methods_by_name = calls:where{resolved_path={null=true}}:agg("leaf", {calls="count", files="count_distinct(path)", on="collect_distinct(receiver,3)"}, "-calls"):limit(15) }
+    \\- Most used functions of module kit, functions and methods in one script, so no second one is needed; keep path= on both symbols{}, src being the folder that uses kit (Zig; in Go, group by receiver and leaf in the files that import kit; for named imports, as in Python, JS or TS, count the import lists as below: an importer can have its own function of that name): local api = symbols{path="src/kit"}:where{kind="fn"}; local calls = symbols{kind="calls", path="src", glob="!*test*"}:where{is_external=false, test_block=false, leaf={one_of=api:pluck("name")}}; local n = {calls="count", files="count_distinct(path)"}; return { functions = calls:where{resolved_path={prefix="src/kit/"}}:agg("resolved_callee", n, "-calls"):limit(15), methods_by_name = calls:where{resolved_path={null=true}}:agg("leaf", {calls="count", files="count_distinct(path)", on="collect_distinct(receiver,3)"}, "-calls"):limit(15) }
     \\- Never used, in the whole repository; a use is a name in an import list, not an equal word: local icons = grep{pattern=[=r[^export const (?<name>\w+)]=r], path="src/icons.ts", extract=true}; local used = grep{pattern=[=r[(?s)\{([^{}]*)\}\s*from\s*["'][^"']*/icons["']]=r], kinds={"code"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\w+]=r]) end); return { dead = icons:where{name={not_in=used}}:select{"name","line"} }
     \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps
     \\- Batch, for a step with no logic: return {a=read{path="a"}.text, uses=grep{pattern="name"}:limit(20), tests=files{glob="*test*"}:limit(20)}
@@ -9,5 +9,63 @@
     \\- Many files to rows: files{glob="**/package.json"}:parse_files({json=true}):select{"path","name"}
     \\- Size: a list of rows stops at 32768, a Lua function step refuses more than 65536, a scan of a very large tree stops early (partial=true). :where{col=..}, :agg and :count run in the engine: put them before a function, and give path= the folder that the question is about.
     \\
+    ,
+    .query =
+    \\
+    \\
+    \\Query tools (scope: path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection methods; Pick: code->symbols{} | text/comments->grep{} | many files/>400L/JSON->files{}:parse_files | few files->read{}):
+    \\- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} (.text has N#tag; .content/.lines raw; .lines/.entries/.items are plain lists: #, [i], : ok):
+    \\  path="a" -> {path,content,text,lines,total,first,last} (<=800L/48KiB else lines=/symbols{body=true}; long lines are read whole or noted when cut; with lines={a,b}, .lines[1] is line a)
+    \\  lines={{a,b},..} -> {entries={{first,last,content,lines,text}},text,total} (NO top-level .lines)
+    \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text} (<=400L/file; missing path in list returns existing items with partial=true and a note)
+    \\  json=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}
+    \\- grep{pattern="re"|{"a","b"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={"code"|"comment"|"string"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=false literal; extract=true: 1 row/match (match+<k>); multiline auto on (?s)/\n; body=true: enclosing defs with N#tag (no extract/lookaround/named); skips binary files (binary=true: 1 excerpt/match) and, in a folder, files >8 MiB (huge=true takes them, also in edit); missing path in a list returns existing rows with partial=true + note, and a glob with 0 rows notes ignored/unentered folders.
+    \\- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; test files: glob="*_test.go" only, "!*_test.go" without).
+    \\- symbols{kind?="defs"|"refs"|"callers"|"imports"|"calls", path?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback, skips comments/strings; name="fn"|{"fn","Type"}; match="a|b"; body=true adds N#tag .text + raw d.body; context=0..10).
+    \\  All kinds have {path,dir,line,test_block(AST inline tests in Zig/Rust; false + test-glob note for file-test langs)} plus:
+    \\  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|variable|module|test|section(Rust mod, impl); kind="fn" = function+method),enclosing(parent type; top="")
+    \\  calls: callee(as written),receiver(text before the last . or ::; "" for a bare call),leaf(->defs.name),resolved_callee(expands Zig aliases; else = callee),resolved_path,is_external(std/builtin/ext),enclosing,text
+    \\  callers: enclosing,callee,text | refs: name,enclosing,kind(definition|call|use),text; also imported names, functions passed as values, JSX <Tag> (calls has none of these)
+    \\  imports: target(module as written; also `export .. from`),alias,kind,module; resolved_path,resolved_dir,is_external are right for Zig only
+    \\  Syntax only, no types: a join on leaf also counts same-named functions of other modules (recipe).
+    \\  Grammars: Zig C C++ C# Go Rust Python JS TS TSX Java PHP Ruby Lua Odin Bash (no refs: PHP, Bash; no imports: Odin, Bash).
+    \\- db{target?="session"|"project"|"planner"|"ymir"|"<path.db>", from?, sql?, args?, of?, schema?} -> #ref:Collection (full ORM pushdown; NEVER pass target= with from=; args={...} binds ?; runs/reports/handoffs scope to current session tree--pass of=sid for another; timestamps=epoch; full cols: schema=true):
+    \\  runs{id,name,state(running|done|failed|cancelled|died),cause,parent,created,ended,task,model,agent,role,kind,turns,cost,error,branch,answer}
+    \\  reports{run,at,status(pass|issues|blocked),summary} | handoffs{run,status,summary,body,issues,not_checked,created}
+    \\  backlog{id,kind(task|question),text,state(open|done|blocked),run,rank,session,decision,answer,created,updated}
+    \\  lessons{id,topic,title,symptom,cause,fix,body,paths,text,verified_commit} | commits{hash,short_hash,author,date,subject,files_count,insertions,deletions}
+    \\  sessions|plans|procs (cols: schema=true).
+    \\
+    \\Collection (#ref:Collection -- lazy immutable ORM over files/symbols/grep/db/read/lists; NO for/ipairs/pairs/while char/token scanners or list loops, also for effects and literal lists: ({3,4}):map(function(n) return f(n) end), nested -> :flat_map, keys -> t:entries():map(fn(e) e.key,e.value); acc[#acc+1]=x inside :reduce OK):
+    \\  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; lazy chains use .rows[1]/:first(), NEVER xs[1]; ->list results index normally). Bind & branch `local base = files{}|symbols{}|grep{}|db{}`: cached 1x pushdown scan (trust `scan:` complete footers; never re-run).
+    \\  Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} | :where(fn(r))
+    \\    #ref:where ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within="7d"|"24h"|"30m"|match|not_match (prefix/suffix/contains/icontains accept str or any-of list; within=epoch).
+    \\    IN/NOT IN subquery: leaf={one_of=defs:pluck("name")} | name={not_in=live:pluck("leaf")} (server-side semi/anti join pushdown).
+    \\  Shape: :select{"a", alias="col", calc=fn(r,i)} | :rename{old="new"} | :extend{col=val|fn(r,i)} | :pluck("col")->list
+    \\  Agg: :agg(group?="c"|{"c1","c2"}|fn|{alias=fn}, {col="count"|"count_if(expr)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f,N?)"|"collect_distinct(f,N?)"}, order?="-col") (nil group->1 row; count_if: f,!f,==/!=/</<=/>/>=,'s',:starts_with/:ends_with/:contains,and/or; collect*(f,N?) skips nil/"" & renders inline [a;b;c]).
+    \\  Order: :having(pred) | :order_by("-col"|"col"|{"a","-b"}) ("-"=desc) | :offset(k) | :limit(n) | :distinct(k?) | :top_per(group, "-col", n) | :window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}
+    \\  Join: :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) | :left_join(rhs, same) (on: "col"|{"a","b"}|{l="r"}; drop_rk defaults true when l~=r; unmatched=nil) | :union_all(rhs) | :union(rhs)
+    \\  Files/Regex: files{...}:parse_files({json=true}|{jsonl=true}|fn(content,f)->row|rows|nil) (batched, skips binary, no 400L cap, adds path/dir) | files{...}:sections(pat?)->{path,dir,index,line,end_line,header,body,lines,bytes} (default: markdown headings) | xs:extract(col, pat, {keep?}?) (merges named (?<k>...) captures; drops non-matches unless keep=true)
+    \\  Helpers: :map(k|fn)->list | :flat_map(k|fn?)->list | :group_by(k)->map | :index_by(k,val?)->map | :contains(v)->bool | :slice(first,last?)->str (lines, NOT list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :entries()
+    \\  Sinks: :count(pred?)|:sum(k?)->num | :first(pred?)|:last(pred?)|:min_by(k)|:max_by(k)->row? | :any(pred?)|:every(pred)|:none(pred?)->bool | :reduce(init, fn(acc,x,i))->acc
+    \\  Pipes (0-hit no-op): :next() | :all(max_pages?=32) | :read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check() (More: help{load="data"}).
+    ,
+    .core_edit =
+    \\
+    \\Edit, FS & Exec tools:
+    \\- edit (positional OR bulk, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} (.text includes the new N#tag lines of the changed region, so a follow-up edit needs no re-read):
+    \\  positional: edit{path, lines={a,b}|{"a#tag","b#tag"}|line=N|"N#tag", replace|before|after, edits?, seen?, force?, dry?} (replace="" deletes; "\n" blank; before/after take line= only; seen=true uses plain int lines).
+    \\  bulk: edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$ captures, NOT %1; steps= is atomic all-or-nothing, prefer over read+re_gsub+write for multiple changes).
+    \\- write{path, content} -> string receipt (NOT table); write{path, append="text"}.
+    \\- FS & Utils (no shell; argv or named keys; verdicts in ok/found/changed/failed never throw--only usage/IO/policy throws; flags/fields: help{load="fs"}):
+    \\  mv|cp|mkdir|rm|chmod|ln|touch ->{ok,op,paths,count,dry,text,error?} | stat{path} | disk_free{path?}
+    \\  du|sha256|which{...}(found,path?)|diff{"-u","a","b"}|diff{a_text=,b_text=}(changed,patch)|tar|unzip ->{ok,text,...}.
+    \\- git{"status","-s"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (string ops on .stdout; help{load="git"}).
+    \\%{codemode.run_line}%{codemode.lua_line}
+    ,
+    .main =
+    \\
+    \\Delegation (async workflows; child end=mail; NEVER poll): workflow.catalog{match?,tag?,tier?="project"|"user"|"bundled"}->{workflows,count,text} | workflow.start{name|path|code,args?}->{run,text} (opts: model?, effort?, models?, context?={...} pre-run stage queries; e.g. name="lane",args={task="..."}) | workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (help{load="workflow"}).
+    \\plan{title,steps={"..."}} | plan{step=N,state="todo"|"active"|"done"|"skipped"|"blocked"} | plan{action="list"|"show"|"drop",id=N} (help{load="plan"}) | ask_user{questions={{question,options}}}->str | msg{to,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.
     ,
 }
