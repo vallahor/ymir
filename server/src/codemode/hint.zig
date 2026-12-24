@@ -2409,7 +2409,7 @@ fn query_example_for_entity(arena: Allocator, entity: []const u8) Allocator.Erro
         .ast => prompts.QUERY_ENTITY_AST,
         .file => arena.print(prompts.QUERY_ENTITY_FILE_FMT, .{entity}),
         .git_window => arena.print(prompts.QUERY_ENTITY_GIT_WINDOW_FMT, .{entity}),
-        .git_path => arena.print(prompts.QUERY_ENTITY_GIT_PATH_FMT, .{entity}),
+        .git_path => prompts.QUERY_ENTITY_GIT_PATH,
         .git_symbol_history => prompts.QUERY_ENTITY_GIT_SYMBOL_HISTORY,
         .git_plain => arena.print(prompts.QUERY_ENTITY_PLAIN_FMT, .{entity}),
         .obs_logs => prompts.QUERY_ENTITY_OBS_LOGS,

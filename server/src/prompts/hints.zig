@@ -490,7 +490,7 @@ pub const codemode = struct {
     pub const QUERY_ENTITY_FILE_FMT =
         "db{{from=\"{s}\"}}:where{{path={{prefix=\"config\"}}}}:limit(20)";
     pub const QUERY_ENTITY_GIT_WINDOW_FMT = "db{{from=\"{s}\"}}:limit(10)";
-    pub const QUERY_ENTITY_GIT_PATH_FMT = "db{{from=\"{s}\"}}:where{{path=\"src/main.zig\"}}";
+    pub const QUERY_ENTITY_GIT_PATH = "git{\"blame\", \"src/main.zig\"}";
     pub const QUERY_ENTITY_GIT_SYMBOL_HISTORY =
         "git{\"log\", \"-L\", \":main:src/main.zig\"}";
     pub const QUERY_ENTITY_PLAIN_FMT = "db{{from=\"{s}\"}}:limit(20)";
