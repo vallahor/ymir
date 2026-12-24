@@ -663,6 +663,42 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
     try expect_fresh_equal(&view, &timeline, layout);
 }
 
+// regression: panic "index out of bounds: index 88, len 86" in lay_out (2026-12-23).
+test "timeline_view: a row with no lines lays out after the row before it got shorter" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"one two three four"}},
+        \\ {"id":"i_2","kind":"agent_message","status":"running","data":{"text":""}}]}
+    ;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 9, .user_mark = 2 };
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(0, view.rows.items[1].count);
+    const lines_before = view.cached.items.len;
+
+    try apply(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"user_message","status":"completed","data":{"text":"one"}}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try testing.expect(view.cached.items.len < lines_before);
+    try apply(&timeline, arena,
+        \\{"session":"s","type":"item.delta","data":{"item":"i_2","field":"text","offset":0,"text":"next"}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try testing.expect(view.rows.items[1].count > 0);
+    try expect_fresh_equal(&view, &timeline, layout);
+}
+
 // no reference test: the backend MCP route has no reference (port parity ended 2026-12-03).
 // The item is the one the runner stores for the server test "backend_integration: a codemode
 // edit over MCP keeps the nested patch in its tool end": a script on the backend route has
