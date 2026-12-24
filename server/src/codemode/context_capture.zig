@@ -1,5 +1,6 @@
 //! Turns the `context` table of workflow.start into items that a run row can hold. A value whose
-//! whole query is in the lazy plan store becomes that query as data; any other value becomes its JSON.
+//! whole query is in the lazy plan store becomes that query as data;
+//! any other value becomes its JSON.
 
 const std = @import("std");
 const eval = @import("../lua/eval.zig");

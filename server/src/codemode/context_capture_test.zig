@@ -598,7 +598,8 @@ test "workflow context: a wide files{} or symbols{} leaves out the files of a de
         .{ .code = "symbols{}", .shown = "src/a.zig" },
         .{ .code = "symbols{}:pluck(\"name\")", .shown = "wake" },
         .{
-            .code = "files{path=\"src\"}:where{path={not_in=files{path=\"secret\"}:pluck(\"path\")}}",
+            .code = "files{path=\"src\"}:where{path={not_in=" ++
+                "files{path=\"secret\"}:pluck(\"path\")}}",
             .shown = "deny file.read secret/**",
         },
     }) |case| {

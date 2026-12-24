@@ -1,7 +1,7 @@
 //! The `context` of workflow.start: the source that the caller already knows, for each agent of the
-//! workflow. A query is kept as data (workflow_query.zig) and runs again at the start of each agent,
-//! through the agent's own codemode tool: its checkout, its gate, and the renderer of codemode
-//! results.
+//! workflow. A query is kept as data (workflow_query.zig) and runs again at the start of each
+//! agent, through the agent's own codemode tool: its checkout, its gate, and the renderer of
+//! codemode results.
 
 const std = @import("std");
 const db_module = @import("db.zig");
