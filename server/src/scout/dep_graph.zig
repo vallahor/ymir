@@ -128,7 +128,14 @@ pub fn execute_json(
         );
     }
     const obj = request.object;
-    const into = if (obj.get("into")) |v| (if (v == .string) v.string else "") else "";
+    const into = if (obj.get("into")) |v| switch (v) {
+        .string => |s| s,
+        .null => "",
+        else => return file_query.fail_result(
+            "Error: symbols: into must be a string path.\n" ++
+                "Next step: symbols{kind=\"calls\", into=\"<folder or file>\"}",
+        ),
+    } else "";
     var into_kind: IntoKind = .none;
     const table: GraphTable = blk: {
         if (obj.get("from")) |from_val| if (from_val == .string) {
@@ -144,6 +151,11 @@ pub fn execute_json(
                     },
                     .none => {},
                 };
+                return file_query.fail_result(try arena.print(
+                    "Error: symbols: into= is only valid with kind=\"calls\", kind=\"imports\", or kind=\"refs\" (got \"{s}\").\n" ++
+                        "Next step: symbols{{kind=\"calls\", into=\"{s}\"}}",
+                    .{ from_val.string, into },
+                ));
             }
             if (std.meta.stringToEnum(GraphTable, from_val.string)) |known| break :blk known;
         };
@@ -822,7 +834,7 @@ const IntoFile = struct {
         return index.inside.contains(universal.split_callee_parts(call.resolved_callee).leaf);
     }
     /// False when an import binds the first name of `text`, the resolver has no file for it, and
-    /// its text does not name a folder or file of `path`: `std.mem.find`, `react.memo`.
+    /// its text does not name a folder or file of `path`: `std.mem.find`, `pkg.memo`.
     fn may_reach(file: *const IntoFile, text: []const u8, path: []const u8) bool {
         const binding = file.bindings.get(first_name(text)) orelse return true;
         if (file.imported[binding.import].len > 0) return true;
@@ -909,7 +921,7 @@ const IntoJoin = struct {
             while (head + 1 < calls.len and calls[head + 1].start_byte == call.start_byte) {
                 head += 1;
             }
-            if (head > at) if (try join.proof_of(file, source, head)) |proof| switch (proof.via) {
+            if (head == at + 1) if (try join.proof_of(file, source, head)) |proof| switch (proof.via) {
                 .import, .type => {
                     // `Box().pack()`, or `Box.make().pack()`. The type of another result, as of
                     // `box.items()`, is not known.
@@ -1043,24 +1055,29 @@ fn execute_into(
     var truncated = found.truncated;
 
     var index: IntoIndex = .{ .into = into };
-    var rest: std.ArrayList(file_query.DiscoveredFile) = .empty;
     if (req.into_kind == .calls) {
-        // A name is only in `into` when no file of the repository, read or not, defines it.
-        const all = if (covers_whole_repo(req))
-            found
-        else
-            try discover_path(io, arena, root_dir, .{ .table = req.table }, ".", bounds);
-        truncated = truncated or all.truncated;
-        index.is_complete = !all.truncated;
-        var seen: std.hash_map.String(void) = .empty;
-        for (found.files) |file| try seen.put(arena, file.path, {});
-        var inside: std.ArrayList(file_query.DiscoveredFile) = .empty;
-        for (all.files) |file| {
-            if (index.covers(file.path)) {
-                try inside.append(arena, file);
-            } else if (!seen.contains(file.path)) try rest.append(arena, file);
+        if (covers_whole_repo(req) and !found.truncated) {
+            index.is_complete = true;
+            var inside: std.ArrayList(file_query.DiscoveredFile) = .empty;
+            for (found.files) |file| {
+                if (index.covers(file.path)) try inside.append(arena, file);
+            }
+            try index.add_files(io, arena, &worker_arenas, inside.items, req.stop);
+        } else {
+            const into_found = try discover_path(
+                io,
+                arena,
+                root_dir,
+                .{ .table = req.table, .tree = req.tree },
+                into,
+                bounds,
+            );
+            if (into_found.error_text.len > 0) {
+                return file_query.fail_result(into_found.error_text);
+            }
+            truncated = truncated or into_found.truncated;
+            try index.add_files(io, arena, &worker_arenas, into_found.files, req.stop);
         }
-        try index.add_files(io, arena, &worker_arenas, inside.items, req.stop);
     }
     const files = found.files;
     const extracted = try extract_calls_parallel(io, arena, &worker_arenas, files, &.{}, .{}, .{
@@ -1071,8 +1088,6 @@ fn execute_into(
     for (files, extracted) |file, one| {
         if (!index.covers(file.path)) try index.add(arena, file.path, one);
     }
-    try index.add_files(io, arena, &worker_arenas, rest.items, req.stop);
-
     var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
     const tree = req.tree orelse disk.tree();
     var modules: repo_query.LazyModules = .{ .tree = tree };
@@ -1121,7 +1136,7 @@ fn execute_into(
             var target: ?[]const u8 = null;
             if (one.used_fallback) {
                 const known = places orelse continue;
-                if (known.items.len == 1 and !index.outside.contains(leaf)) {
+                if (index.is_complete and known.items.len == 1 and !index.outside.contains(leaf)) {
                     target = try target_of(arena, known.items[0], leaf);
                 }
             } else if (try join.proof_of(&file, source_file.content, at)) |proof| {

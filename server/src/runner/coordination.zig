@@ -3015,11 +3015,14 @@ const TableArgKey = enum {
 
     fn takes(from_name: []const u8, key: []const u8) bool {
         const own = std.meta.stringToEnum(TableArgKey, key) orelse return false;
-        const into_entity = std.meta.stringToEnum(dep_graph.IntoKind, from_name);
+        const is_into_entity = if (std.meta.stringToEnum(dep_graph.IntoKind, from_name)) |k|
+            k != .none
+        else
+            false;
         return switch (own) {
             .match => std.meta.stringToEnum(obs_query.ObsTable, from_name) == .procs,
-            .glob, .lang, .full => into_entity != null or dep_graph.is_graph_table(from_name),
-            .into => into_entity != null and into_entity.? != .none,
+            .glob, .lang, .full => is_into_entity or dep_graph.is_graph_table(from_name),
+            .into => is_into_entity,
         };
     }
 };

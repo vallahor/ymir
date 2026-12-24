@@ -1052,12 +1052,21 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
         const sole_res = try into_summary(
             arena,
             tmp.dir,
-            "{\"from\":\"calls\",\"path\":\"app.go\",\"into\":\"kit\"}",
+            "{\"from\":\"calls\",\"path\":\".\",\"into\":\"kit\"}",
         );
         try testing.expect(!sole_res.failed);
         try testing.expect(std.mem.find(u8, sole_res.rows_text, "name kit/box.SoleFn\n") != null);
         try testing.expect(std.mem.find(u8, sole_res.rows_text, "SharedFn") == null);
         try testing.expect(std.mem.find(u8, sole_res.note, "SharedFn") != null);
+        // Narrowed path does not scan the whole repository, so via=name is not claimed.
+        const narrow_res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.go\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!narrow_res.failed);
+        try testing.expect(std.mem.find(u8, narrow_res.rows_text, "SoleFn") == null);
+        try testing.expect(std.mem.find(u8, narrow_res.note, "SoleFn") != null);
     }
 
     {
@@ -1079,7 +1088,7 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
         const kt = try into_summary(
             arena,
             tmp.dir,
-            "{\"from\":\"calls\",\"path\":\"app.kt\",\"into\":\"kit\"}",
+            "{\"from\":\"calls\",\"path\":\".\",\"into\":\"kit\"}",
         );
         try testing.expect(!kt.failed);
         try testing.expect(std.mem.find(u8, kt.rows_text, "text kit/box.sole_kt\n") != null);
@@ -1130,5 +1139,109 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
         try testing.expect(!res.failed);
         try testing.expectEqual(@as(usize, 0), res.rows_text.len);
         try testing.expect(std.mem.find(u8, res.note, "save") != null);
+    }
+    // Container types, call args, 3-link chains, same-file calls, and execute_json into= validation.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/store.ts",
+            \\export class Store {
+            \\  static make() { return new Store(); }
+            \\  items() { return []; }
+            \\  pack() {}
+            \\  find() {}
+            \\}
+            \\export function local_helper() {}
+            \\export function run_inside() {
+            \\  local_helper();
+            \\}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "other.ts",
+            \\export function local_helper() {}
+            \\export function pack() {}
+            \\export function find() {}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "app.ts",
+            \\import { Store } from "./kit/store";
+            \\declare function take(x: unknown, y: unknown): void;
+            \\export function run(stores: Store[], single: Store, raw: unknown) {
+            \\  stores.find();
+            \\  single.find();
+            \\  take(raw, Store);
+            \\  (raw as any).find();
+            \\  Store.make().pack();
+            \\  Store.make().items().pack();
+            \\}
+            \\
+        );
+        const app_res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!app_res.failed);
+        // Only single.find() (via=type), two Store.make() (via=import), Store.make().pack() (via=chain),
+        // and Store.make().items() (via=chain) are proved; stores.find() and 3-link .pack() are omitted.
+        try testing.expect(std.mem.find(u8, app_res.rows_text, "type Store.find\n") != null);
+        try testing.expect(std.mem.find(u8, app_res.rows_text, "chain Store.pack\n") != null);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, app_res.rows_text, "Store.find\n"));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, app_res.rows_text, "Store.pack\n"));
+        try testing.expect(std.mem.find(u8, app_res.note, "find") != null);
+        try testing.expect(std.mem.find(u8, app_res.note, "pack") != null);
+
+        // Same-file bare call inside into resolves with via=import even when another file defines the name.
+        const inside_res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"kit/store.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!inside_res.failed);
+        try testing.expect(std.mem.find(u8, inside_res.rows_text, "import kit/store.local_helper\n") != null);
+
+        // execute_json rejects invalid into= types and unsupported from kinds.
+        const bad_kind = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"defs\",\"path\":\".\",\"into\":\"kit\"}",
+        );
+        try testing.expect(bad_kind.failed);
+        const bad_type = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\".\",\"into\":123}",
+        );
+        try testing.expect(bad_type.failed);
+    }
+    // Go slice and map container types must not type the variable as the element type.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/box.go",
+            \\package kit
+            \\type Box struct{}
+            \\func (b *Box) Pack() {}
+            \\func run(boxes []Box, by_key map[string]Box, one *Box) {
+            \\    boxes.Pack()
+            \\    by_key.Pack()
+            \\    one.Pack()
+            \\}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "other/other.go",
+            \\package other
+            \\type Other struct{}
+            \\func (o *Other) Pack() {}
+            \\
+        );
+        const go_res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"kit/box.go\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!go_res.failed);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, go_res.rows_text, "type Box.Pack\n"));
+        try testing.expect(std.mem.find(u8, go_res.note, "Pack") != null);
     }
 }

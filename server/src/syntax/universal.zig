@@ -1156,7 +1156,7 @@ pub fn extract_into_facts(
         // The first type of a declaration is the outer one: `List` of `x: List(Context)`.
         const slot = try declared.getOrPut(arena, ts.ts_node_start_byte(found.name));
         if (slot.found_existing) continue;
-        const type_name = ts.text(found.type_node, source);
+        const type_name = found.type_name;
         const target = try aliases.resolve(arena, type_name);
         try typed.append(arena, .{
             .name = ts.text(found.name, source),
@@ -1275,31 +1275,154 @@ fn is_name_leaf(node: ts.Node) bool {
     const kind = ts.kind(node);
     return is_identifier_kind(kind) or std.mem.find(u8, kind, "identifier") != null;
 }
+/// True when `text` contains only whitespace, pointer/optional/colon marks, lifetimes, or
+/// type qualifiers (no container brackets, call parens, operators, or assignment).
+fn is_type_affix(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        const ch = text[i];
+        if (std.ascii.isWhitespace(ch) or ch == ':' or ch == '*' or ch == '&' or ch == '?') {
+            i += 1;
+            continue;
+        }
+        if (ch == '\'') {
+            i += 1;
+            if (i >= text.len or (!std.ascii.isAlphabetic(text[i]) and text[i] != '_')) return false;
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+            continue;
+        }
+        if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            const start = i;
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+            const word = text[start..i];
+            const is_qual = std.mem.eql(u8, word, "const") or
+                std.mem.eql(u8, word, "mut") or
+                std.mem.eql(u8, word, "struct") or
+                std.mem.eql(u8, word, "class") or
+                std.mem.eql(u8, word, "enum") or
+                std.mem.eql(u8, word, "union") or
+                std.mem.eql(u8, word, "readonly") or
+                std.mem.eql(u8, word, "volatile") or
+                std.mem.eql(u8, word, "restrict") or
+                std.mem.eql(u8, word, "final") or
+                std.mem.eql(u8, word, "ref") or
+                std.mem.eql(u8, word, "in") or
+                std.mem.eql(u8, word, "out") or
+                std.mem.eql(u8, word, "dyn") or
+                std.mem.eql(u8, word, "impl");
+            if (!is_qual) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn is_plain_type_wrapper(parent: ts.Node, cur: ts.Node, source: []const u8) bool {
+    const p_start = ts.ts_node_start_byte(parent);
+    const p_end = ts.ts_node_end_byte(parent);
+    const c_start = ts.ts_node_start_byte(cur);
+    const c_end = ts.ts_node_end_byte(cur);
+    if (c_start < p_start or c_end > p_end) return false;
+    return is_type_affix(source[p_start..c_start]) and is_type_affix(source[c_end..p_end]);
+}
+
+/// If `text` is `[type_affix] + dotted_expr` ending with `whole` (e.g. `*const kit.Box` when
+/// the grammar attaches `*const` to the left of `.`), returns the `dotted_expr` slice (`kit.Box`).
+fn prefixed_dotted_type(text: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (is_dotted_expr(text[i..]) and is_type_affix(text[0..i])) return text[i..];
+        const ch = text[i];
+        if (std.ascii.isWhitespace(ch) or ch == ':' or ch == '*' or ch == '&' or ch == '?') {
+            i += 1;
+        } else if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+        } else {
+            return null;
+        }
+    }
+    return null;
+}
+
+fn is_declaration_node(parent: ts.Node) bool {
+    const kind = ts.kind(parent);
+    if (std.mem.find(u8, kind, "expr") != null or
+        std.mem.find(u8, kind, "call") != null or
+        std.mem.find(u8, kind, "arg") != null or
+        std.mem.find(u8, kind, "cast") != null or
+        std.mem.find(u8, kind, "assert") != null or
+        ((std.mem.find(u8, kind, "function") != null or
+            std.mem.find(u8, kind, "method") != null) and
+            std.mem.find(u8, kind, "param") == null) or
+        std.mem.find(u8, kind, "return") != null or
+        std.mem.find(u8, kind, "generic") != null or
+        std.mem.find(u8, kind, "union") != null or
+        std.mem.find(u8, kind, "array") != null or
+        std.mem.find(u8, kind, "slice") != null or
+        std.mem.find(u8, kind, "map") != null or
+        std.mem.find(u8, kind, "tuple") != null)
+    {
+        return false;
+    }
+    return true;
+}
+
 /// The name that is in the same declaration as `type_node`, and the whole type as written.
+/// Accepts only direct type annotations (with optional pointer/reference/optional/qualifier
+/// wrappers), rejecting container types (`Box[]`, `[]Box`, `map[K]Box`, `Vec<Box>`) and
+/// non-declaration positions (`f(x, Box)`, `x as Box`).
 fn declaration_of_type(
     type_node: ts.Node,
     source: []const u8,
-) ?struct { name: ts.Node, type_node: ts.Node } {
+) ?struct { name: ts.Node, type_name: []const u8 } {
     var whole = type_node;
+    var type_name = ts.text(type_node, source);
     var cur = type_node;
     for (0..DECLARATION_DEPTH_MAX) |_| {
         const parent = ts.ts_node_parent(cur);
         if (ts.ts_node_is_null(parent)) return null;
         const same_end = ts.ts_node_end_byte(parent) == ts.ts_node_end_byte(whole);
-        if (same_end and is_dotted_expr(ts.text(parent, source))) {
-            whole = parent;
+        if (same_end) {
+            const ptext = ts.text(parent, source);
+            if (is_dotted_expr(ptext)) {
+                whole = parent;
+                type_name = ptext;
+                cur = parent;
+                continue;
+            }
+            if (prefixed_dotted_type(ptext)) |dotted| {
+                whole = parent;
+                type_name = dotted;
+                cur = parent;
+                continue;
+            }
+        }
+        if (is_plain_type_wrapper(parent, cur, source)) {
             cur = parent;
             continue;
         }
+        if (!is_declaration_node(parent)) return null;
         const count = ts.ts_node_named_child_count(parent);
         if (count > DECLARATION_CHILDREN_MAX) return null;
+        const cur_start = ts.ts_node_start_byte(cur);
+        const cur_end = ts.ts_node_end_byte(cur);
         for (0..count) |i| {
             const child = ts.ts_node_named_child(parent, @intCast(i));
-            if (ts.ts_node_start_byte(child) == ts.ts_node_start_byte(cur)) continue;
+            if (ts.ts_node_start_byte(child) == cur_start) continue;
             const name = declared_leaf(child) orelse continue;
-            return .{ .name = name, .type_node = whole };
+            const n_start = ts.ts_node_start_byte(name);
+            const n_end = ts.ts_node_end_byte(name);
+            const between = if (n_end <= cur_start)
+                source[n_end..cur_start]
+            else if (cur_end <= n_start)
+                source[cur_end..n_start]
+            else
+                continue;
+            if (!is_type_affix(between)) continue;
+            return .{ .name = name, .type_name = type_name };
         }
-        cur = parent;
+        return null;
     }
     return null;
 }
@@ -1309,6 +1432,7 @@ fn declared_leaf(node: ts.Node) ?ts.Node {
     var cur = node;
     for (0..DECLARATION_DEPTH_MAX) |_| {
         if (is_name_leaf(cur)) return cur;
+        if (std.mem.find(u8, ts.kind(cur), "function") != null) return null;
         const declarator = ts.ts_node_child_by_field_name(cur, "declarator", 10);
         const next = if (ts.ts_node_is_null(declarator))
             ts.ts_node_child_by_field_name(cur, "name", 4)
