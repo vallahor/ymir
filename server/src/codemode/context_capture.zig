@@ -282,6 +282,7 @@ const StoredField = enum {
     glob,
     depth,
     lang,
+    into,
     from,
     where,
     callee,
@@ -371,7 +372,7 @@ const QueryReader = struct {
                     inline else => |tag| @field(workflow_query.Name, @tagName(tag)),
                 };
                 const given = switch (field) {
-                    .path, .paths => try r.path_literal(entry.v, depth + 1),
+                    .path, .paths, .into => try r.path_literal(entry.v, depth + 1),
                     else => try r.literal(entry.v, depth + 1),
                 };
                 try fields.append(arena, .{ .name = name, .value = given orelse return null });

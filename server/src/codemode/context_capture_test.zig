@@ -692,3 +692,24 @@ test "workflow context: a wide files{} or symbols{} leaves out the files of a de
         }
     }
 }
+test "workflow context: symbols{kind=\"calls\", into=...} is stored and re-run as a query" {
+    var agent: Checkout = undefined;
+    try agent.init(null);
+    defer agent.deinit();
+    const arena = agent.memory.allocator();
+    try agent.write("lib/kit.ts", "export function helper() { return 1; }\n");
+    try agent.write("src/use.ts", "import { helper } from \"../lib/kit\";\nexport function run() { return helper(); }\n");
+    _ = try agent.run(
+        "workflow.start{name=\"lane\", context={uses=symbols{kind=\"calls\", into=\"lib\"}}}",
+    );
+    const items = try workflow_context.decode(arena, agent.context);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    const query = items[0].query orelse return error.TestUnexpectedResult;
+    const text = try workflow_query.lua_text(arena, query);
+    try expect_part(text, "symbols{");
+    try expect_part(text, "into=\"lib\"");
+    const sent = try agent.packet(agent.context, 16 << 10);
+    errdefer std.debug.print("{s}\n", .{sent});
+    try expect_part(sent, "src/use.ts");
+    try expect_part(sent, "lib/kit.helper");
+}

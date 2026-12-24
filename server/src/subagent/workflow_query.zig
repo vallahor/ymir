@@ -25,6 +25,7 @@ pub const Name = enum {
     depth,
     lang,
     kind,
+    into,
     name,
     pattern,
     regex,

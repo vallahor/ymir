@@ -80,6 +80,8 @@ pub const CallRow = struct {
     resolved_path: []const u8 = "",
     /// In a test inside the file (`TestBlocks`); null: no syntax tree gave the row.
     test_block: ?bool = null,
+    /// The first byte of the call in its source: `a().b()` and its `a()` have the same.
+    start_byte: u32 = 0,
 };
 
 pub const StringRow = struct {
@@ -116,6 +118,8 @@ pub const RefRow = struct {
     kind: RefKind,
     text: []const u8,
     test_block: ?bool = null,
+    /// The first byte of the name in its source.
+    start_byte: u32 = 0,
 };
 
 pub const HeadingRow = struct {
@@ -901,6 +905,7 @@ pub fn extract_calls_filtered_status(
                         .resolved_callee = resolved,
                         .resolved_path = target.path,
                         .test_block = blocks.at(start_line),
+                        .start_byte = ts.ts_node_start_byte(node),
                     });
                 }
             }
@@ -1082,6 +1087,165 @@ pub fn extract_imports_with_fallback(
 ) Allocator.Error![]const ImportRow {
     return (try extract_imports_with_fallback_info(arena, path, source, stop)).rows;
 }
+/// A name that an import binds in its file: `import { other as o }` gives the name `o` with
+/// the original `other`. The name "" stands for all names of the file: `#include "kit.h"`.
+pub const Binding = struct {
+    name: []const u8,
+    original: []const u8,
+    /// The index of the import in `IntoFacts.imports`.
+    import: u32,
+};
+
+/// A name that a declaration gives a type: `ctx` of `ctx: *const kit.Context`.
+pub const TypedName = struct {
+    name: []const u8,
+    /// The type as written, and as the aliases of the file resolve it (`CallRow.resolved_*`).
+    type_name: []const u8,
+    resolved_type: []const u8,
+    resolved_path: []const u8,
+    line: u32,
+};
+
+/// What `symbols{into=...}` reads of one file besides its rows.
+pub const IntoFacts = struct {
+    imports: []const ImportRow = &.{},
+    bindings: []const Binding = &.{},
+    typed: []const TypedName = &.{},
+};
+
+const DECLARATION_DEPTH_MAX: u32 = 8;
+
+/// The imports of a file with the names that they bind.
+pub fn extract_into_facts(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    builtin: grammars.Builtin,
+) Allocator.Error!IntoFacts {
+    var imports: std.ArrayList(ImportRow) = .empty;
+    var bindings: std.ArrayList(Binding) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and imports.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        if (try extract_import_node(arena, path, source, node, ts.kind(node), builtin)) |row| {
+            const index: u32 = @intCast(imports.items.len);
+            try imports.append(arena, row);
+            try bind_import(arena, source, node, row, index, &bindings);
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    return .{ .imports = imports.items, .bindings = bindings.items, .typed = &.{} };
+}
+
+/// Adds the names that the import `node` binds.
+fn bind_import(
+    arena: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    row: ImportRow,
+    index: u32,
+    bindings: *std.ArrayList(Binding),
+) Allocator.Error!void {
+    if (row.alias.len > 0) {
+        return bindings.append(arena, .{
+            .name = row.alias,
+            .original = row.alias,
+            .import = index,
+        });
+    }
+    const before = bindings.items.len;
+    switch (row.kind) {
+        .zig_import => return,
+        .require, .dynamic => {
+            // `const { a } = require("x")`: the declaration whose value starts with the import.
+            const start = ts.ts_node_start_byte(node);
+            var cur = node;
+            for (0..DECLARATION_DEPTH_MAX) |_| {
+                const parent = ts.ts_node_parent(cur);
+                if (ts.ts_node_is_null(parent)) break;
+                const name = ts.ts_node_child_by_field_name(parent, "name", 4);
+                if (!ts.ts_node_is_null(name) and ts.ts_node_end_byte(name) <= start) {
+                    return bind_names(arena, source, name, "", index, bindings);
+                }
+                if (ts.ts_node_start_byte(parent) != start) break;
+                cur = parent;
+            }
+            return;
+        },
+        .import, .export_from, .use, .include, .using => {
+            try bind_names(arena, source, node, row.target, index, bindings);
+            if (bindings.items.len > before) return;
+            // The target holds every name: `use kit::{a, b}`, `import kit.Context`.
+            try bind_names(arena, source, node, "", index, bindings);
+            if (bindings.items.len > before) return;
+        },
+    }
+    try bindings.append(arena, .{ .name = "", .original = "", .import = index });
+    const slash = if (std.mem.findScalarLast(u8, row.target, '/')) |at| at + 1 else 0;
+    const last = row.target[slash..];
+    try bindings.append(arena, .{ .name = last, .original = last, .import = index });
+}
+
+/// Adds the identifiers below `node` that are not in `target`, a slice of `source`.
+fn bind_names(
+    arena: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    target: []const u8,
+    index: u32,
+    bindings: *std.ArrayList(Binding),
+) Allocator.Error!void {
+    var cursor = ts.ts_tree_cursor_new(node);
+    defer ts.ts_tree_cursor_delete(&cursor);
+    walk: while (bindings.items.len < ROWS_PER_FILE_MAX) {
+        const leaf = ts.ts_tree_cursor_current_node(&cursor);
+        if (is_name_leaf(leaf)) {
+            const name = ts.text(leaf, source);
+            const in_target = @intFromPtr(name.ptr) >= @intFromPtr(target.ptr) and
+                @intFromPtr(name.ptr) < @intFromPtr(target.ptr) + target.len;
+            const original = original_name(leaf, source);
+            if (!in_target) if (original) |from| {
+                try bindings.append(arena, .{ .name = name, .original = from, .import = index });
+            };
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+}
+
+/// The name that `leaf` has in its module: `other` for the `o` of `other as o`. Null for
+/// `other`, which the file does not bind.
+fn original_name(leaf: ts.Node, source: []const u8) ?[]const u8 {
+    const parent = ts.ts_node_parent(leaf);
+    if (ts.ts_node_is_null(parent)) return ts.text(leaf, source);
+    const pairs = [_][2][]const u8{
+        .{ "alias", "name" },
+        .{ "alias", "path" },
+        .{ "value", "key" },
+    };
+    for (pairs) |pair| {
+        const alias = ts.ts_node_child_by_field_name(parent, pair[0].ptr, @intCast(pair[0].len));
+        const from = ts.ts_node_child_by_field_name(parent, pair[1].ptr, @intCast(pair[1].len));
+        if (ts.ts_node_is_null(alias) or ts.ts_node_is_null(from)) continue;
+        if (ts.ts_node_start_byte(alias) != ts.ts_node_start_byte(leaf)) return null;
+        return split_callee_parts(ts.text(from, source)).leaf;
+    }
+    return ts.text(leaf, source);
+}
+
+fn is_name_leaf(node: ts.Node) bool {
+    if (ts.ts_node_child_count(node) > 0 or !ts.ts_node_is_named(node)) return false;
+    const kind = ts.kind(node);
+    return is_identifier_kind(kind) or std.mem.find(u8, kind, "identifier") != null;
+}
 
 /// Extracts normalized identifier reference rows across built-in code grammars.
 pub fn extract_refs(
@@ -1151,6 +1315,7 @@ pub fn extract_refs_filtered_status(
                         .kind = kind,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                         .test_block = blocks.at(start_line),
+                        .start_byte = ts.ts_node_start_byte(node),
                     });
                 }
             }

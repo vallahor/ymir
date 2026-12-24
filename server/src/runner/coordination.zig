@@ -2914,6 +2914,7 @@ fn has_ast_dispatch_key(obj: std.json.ObjectMap) bool {
 
 fn classify_entity(entity: []const u8, obj: std.json.ObjectMap) ?QueryBackend {
     if (file_query.is_file_table(entity)) return .file;
+    if (obj.get("into") != null and TableArgKey.takes(entity, "into")) return .graph;
     if (std.meta.stringToEnum(dep_graph.GraphTable, entity)) |gt| {
         return switch (gt) {
             .imports => if (has_ast_dispatch_key(obj)) .repo else .graph,
@@ -3009,12 +3010,16 @@ const TableArgKey = enum {
     glob,
     lang,
     full,
+    /// The folder or file that the calls, imports or refs go to: a graph query.
+    into,
 
     fn takes(from_name: []const u8, key: []const u8) bool {
         const own = std.meta.stringToEnum(TableArgKey, key) orelse return false;
+        const into_entity = std.meta.stringToEnum(dep_graph.IntoKind, from_name);
         return switch (own) {
             .match => std.meta.stringToEnum(obs_query.ObsTable, from_name) == .procs,
-            .glob, .lang, .full => dep_graph.is_graph_table(from_name),
+            .glob, .lang, .full => into_entity != null or dep_graph.is_graph_table(from_name),
+            .into => into_entity != null and into_entity.? != .none,
         };
     }
 };

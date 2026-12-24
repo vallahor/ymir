@@ -120,6 +120,11 @@ const CALLS_COLS = [_]ColDef{
     .{ .name = "is_external", .ty = .bool },
     .{ .name = "resolved_path", .ty = .str },
 };
+/// `symbols{kind="calls", into=...}`.
+const CALLS_INTO_COLS = CALLS_COLS ++ [_]ColDef{
+    .{ .name = "target", .ty = .str },
+    .{ .name = "via", .ty = .str },
+};
 
 const REFS_COLS = [_]ColDef{
     .{ .name = "path", .ty = .str },
@@ -304,7 +309,10 @@ const Checker = struct {
                 if (std.mem.eql(u8, ks, "defs") or def_kind.is_kind_name(ks)) {
                     base = .{ .closed = &DEFS_COLS };
                 } else if (std.mem.eql(u8, ks, "calls")) {
-                    base = .{ .closed = &CALLS_COLS };
+                    base = if (self.table_field(arg0, "into") != null)
+                        .{ .closed = &CALLS_INTO_COLS }
+                    else
+                        .{ .closed = &CALLS_COLS };
                 } else if (std.mem.eql(u8, ks, "refs")) {
                     base = .{ .closed = &REFS_COLS };
                 } else if (std.mem.eql(u8, ks, "imports")) {
