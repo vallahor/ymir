@@ -1286,6 +1286,35 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
         try testing.expectEqual(@as(usize, 2), std.mem.count(u8, res.rows_text, "type Box.pack\n"));
         try testing.expect(std.mem.find(u8, res.note, "pack") != null);
     }
+    // Class field type must not leak to an untyped same-name method parameter.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/box.ts",
+            \\export class Box {
+            \\  pack() {}
+            \\}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "app.ts",
+            \\import { Box } from "./kit/box";
+            \\export class Job {
+            \\  box: Box;
+            \\  run(box) {
+            \\    box.pack();
+            \\  }
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u8, res.rows_text, "type Box.pack\n"));
+        try testing.expect(std.mem.find(u8, res.note, "pack") != null);
+    }
     // Barrel re-export must not match a different file's definition via=import or via=name.
     {
         var tmp = testing.tmpDir(.{});

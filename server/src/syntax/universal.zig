@@ -1386,7 +1386,7 @@ fn declaration_name_node(parent: ts.Node, type_child: ts.Node) ?ts.Node {
 fn enclosing_body_scope(node: ts.Node) struct { end_line: u32, end_byte: u32 } {
     var cur = ts.ts_node_parent(node);
     while (!ts.ts_node_is_null(cur)) : (cur = ts.ts_node_parent(cur)) {
-        if (has_field(cur, "body")) {
+        if (has_field(cur, "body") and has_field(cur, "parameters")) {
             return .{
                 .end_line = ts.ts_node_end_point(cur).row + 1,
                 .end_byte = ts.ts_node_end_byte(cur),
