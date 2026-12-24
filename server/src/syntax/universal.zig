@@ -1104,6 +1104,9 @@ pub const TypedName = struct {
     resolved_type: []const u8,
     resolved_path: []const u8,
     line: u32,
+    start_byte: u32 = 0,
+    scope_end_line: u32 = 0,
+    scope_end_byte: u32 = 0,
 };
 
 /// What `symbols{into=...}` reads of one file besides its rows.
@@ -1114,8 +1117,6 @@ pub const IntoFacts = struct {
 };
 
 const DECLARATION_DEPTH_MAX: u32 = 8;
-/// A node with more children is a list of declarations, not one.
-const DECLARATION_CHILDREN_MAX: u32 = 12;
 
 /// The imports of a file with the names that they bind, and the names that `type_nodes` (the
 /// `@type` captures of its highlight query) give a type.
@@ -1158,12 +1159,16 @@ pub fn extract_into_facts(
         if (slot.found_existing) continue;
         const type_name = found.type_name;
         const target = try aliases.resolve(arena, type_name);
+        const scope = enclosing_body_scope(found.decl);
         try typed.append(arena, .{
             .name = ts.text(found.name, source),
             .type_name = type_name,
             .resolved_type = target.name,
             .resolved_path = target.path,
             .line = ts.ts_node_start_point(found.name).row + 1,
+            .start_byte = ts.ts_node_start_byte(found.name),
+            .scope_end_line = scope.end_line,
+            .scope_end_byte = scope.end_byte,
         });
     }
     return .{ .imports = imports.items, .bindings = bindings.items, .typed = typed.items };
@@ -1275,152 +1280,149 @@ fn is_name_leaf(node: ts.Node) bool {
     const kind = ts.kind(node);
     return is_identifier_kind(kind) or std.mem.find(u8, kind, "identifier") != null;
 }
-/// True when `text` contains only whitespace, pointer/optional/colon marks, lifetimes, or
-/// type qualifiers (no container brackets, call parens, operators, or assignment).
-fn is_type_affix(text: []const u8) bool {
-    var i: usize = 0;
-    while (i < text.len) {
-        const ch = text[i];
-        if (std.ascii.isWhitespace(ch) or ch == ':' or ch == '*' or ch == '&' or ch == '?') {
-            i += 1;
-            continue;
-        }
-        if (ch == '\'') {
-            i += 1;
-            if (i >= text.len or (!std.ascii.isAlphabetic(text[i]) and text[i] != '_')) return false;
-            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
-            continue;
-        }
-        if (std.ascii.isAlphabetic(ch) or ch == '_') {
-            const start = i;
-            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
-            const word = text[start..i];
-            const is_qual = std.mem.eql(u8, word, "const") or
-                std.mem.eql(u8, word, "mut") or
-                std.mem.eql(u8, word, "struct") or
-                std.mem.eql(u8, word, "class") or
-                std.mem.eql(u8, word, "enum") or
-                std.mem.eql(u8, word, "union") or
-                std.mem.eql(u8, word, "readonly") or
-                std.mem.eql(u8, word, "volatile") or
-                std.mem.eql(u8, word, "restrict") or
-                std.mem.eql(u8, word, "final") or
-                std.mem.eql(u8, word, "ref") or
-                std.mem.eql(u8, word, "in") or
-                std.mem.eql(u8, word, "out") or
-                std.mem.eql(u8, word, "dyn") or
-                std.mem.eql(u8, word, "impl");
-            if (!is_qual) return false;
-            continue;
-        }
+fn has_field(node: ts.Node, comptime name: []const u8) bool {
+    return !ts.ts_node_is_null(ts.ts_node_child_by_field_name(node, name.ptr, name.len));
+}
+
+fn is_container_delimiter(kind: []const u8) bool {
+    if (kind.len != 1) return false;
+    return switch (kind[0]) {
+        '[', ']', '<', '>', '(', ')', '{', '}', '|', ',', '=' => true,
+        else => false,
+    };
+}
+
+fn has_container_delimiter(node: ts.Node) bool {
+    const count = ts.ts_node_child_count(node);
+    for (0..count) |i| {
+        const child = ts.ts_node_child(node, @intCast(i));
+        if (!ts.ts_node_is_named(child) and is_container_delimiter(ts.kind(child))) return true;
+    }
+    return false;
+}
+
+fn has_member_separator(node: ts.Node) bool {
+    const count = ts.ts_node_child_count(node);
+    for (0..count) |i| {
+        const child = ts.ts_node_child(node, @intCast(i));
+        if (ts.ts_node_is_named(child)) continue;
+        const kind = ts.kind(child);
+        if (std.mem.eql(u8, kind, ".") or std.mem.eql(u8, kind, "::")) return true;
+    }
+    return false;
+}
+
+fn is_direct_type_wrapper(parent: ts.Node, cur: ts.Node) bool {
+    if (ts.ts_node_end_byte(parent) != ts.ts_node_end_byte(cur)) return false;
+    if (has_field(parent, "name") or
+        has_field(parent, "pattern") or
+        has_field(parent, "declarator") or
+        has_field(parent, "parameters") or
+        has_field(parent, "element"))
+    {
         return false;
     }
-    return true;
+    if (has_container_delimiter(parent)) return false;
+    if (ts.ts_node_named_child_count(parent) == 1) return true;
+    const type_field = ts.ts_node_child_by_field_name(parent, "type", 4);
+    return !ts.ts_node_is_null(type_field) and ts.ts_node_eq(type_field, cur);
 }
 
-fn is_plain_type_wrapper(parent: ts.Node, cur: ts.Node, source: []const u8) bool {
-    const p_start = ts.ts_node_start_byte(parent);
-    const p_end = ts.ts_node_end_byte(parent);
-    const c_start = ts.ts_node_start_byte(cur);
-    const c_end = ts.ts_node_end_byte(cur);
-    if (c_start < p_start or c_end > p_end) return false;
-    return is_type_affix(source[p_start..c_start]) and is_type_affix(source[c_end..p_end]);
-}
-
-/// If `text` is `[type_affix] + dotted_expr` ending with `whole` (e.g. `*const kit.Box` when
-/// the grammar attaches `*const` to the left of `.`), returns the `dotted_expr` slice (`kit.Box`).
-fn prefixed_dotted_type(text: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < text.len) {
-        if (is_dotted_expr(text[i..]) and is_type_affix(text[0..i])) return text[i..];
-        const ch = text[i];
-        if (std.ascii.isWhitespace(ch) or ch == ':' or ch == '*' or ch == '&' or ch == '?') {
-            i += 1;
-        } else if (std.ascii.isAlphabetic(ch) or ch == '_') {
-            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
-        } else {
-            return null;
-        }
+fn unwrap_prefix_wrapper(node: ts.Node) ?ts.Node {
+    var cur = node;
+    for (0..DECLARATION_DEPTH_MAX) |_| {
+        if (is_name_leaf(cur)) return cur;
+        if (has_container_delimiter(cur)) return null;
+        if (ts.ts_node_named_child_count(cur) == 2 and has_member_separator(cur)) return cur;
+        if (ts.ts_node_named_child_count(cur) != 1) return null;
+        const inner = ts.ts_node_named_child(cur, 0);
+        if (ts.ts_node_end_byte(inner) != ts.ts_node_end_byte(cur)) return null;
+        cur = inner;
     }
     return null;
 }
 
-fn is_declaration_node(parent: ts.Node) bool {
-    const kind = ts.kind(parent);
-    if (std.mem.find(u8, kind, "expr") != null or
-        std.mem.find(u8, kind, "call") != null or
-        std.mem.find(u8, kind, "arg") != null or
-        std.mem.find(u8, kind, "cast") != null or
-        std.mem.find(u8, kind, "assert") != null or
-        ((std.mem.find(u8, kind, "function") != null or
-            std.mem.find(u8, kind, "method") != null) and
-            std.mem.find(u8, kind, "param") == null) or
-        std.mem.find(u8, kind, "return") != null or
-        std.mem.find(u8, kind, "generic") != null or
-        std.mem.find(u8, kind, "union") != null or
-        std.mem.find(u8, kind, "array") != null or
-        std.mem.find(u8, kind, "slice") != null or
-        std.mem.find(u8, kind, "map") != null or
-        std.mem.find(u8, kind, "tuple") != null)
-    {
-        return false;
-    }
-    return true;
+fn is_dotted_node(node: ts.Node, depth: u32) bool {
+    if (depth >= DECLARATION_DEPTH_MAX) return false;
+    if (is_name_leaf(node)) return true;
+    if (has_container_delimiter(node)) return false;
+    if (ts.ts_node_named_child_count(node) != 2 or !has_member_separator(node)) return false;
+    const lhs = ts.ts_node_named_child(node, 0);
+    const rhs = ts.ts_node_named_child(node, 1);
+    return is_name_leaf(rhs) and is_dotted_node(lhs, depth + 1);
 }
 
-/// The name that is in the same declaration as `type_node`, and the whole type as written.
-/// Accepts only direct type annotations (with optional pointer/reference/optional/qualifier
-/// wrappers), rejecting container types (`Box[]`, `[]Box`, `map[K]Box`, `Vec<Box>`) and
-/// non-declaration positions (`f(x, Box)`, `x as Box`).
+fn declaration_name_node(parent: ts.Node, type_child: ts.Node) ?ts.Node {
+    const fields = [_][]const u8{ "name", "pattern", "declarator", "left" };
+    for (fields) |field| {
+        const child = ts.ts_node_child_by_field_name(parent, field.ptr, @intCast(field.len));
+        if (!ts.ts_node_is_null(child) and !ts.ts_node_eq(child, type_child)) return child;
+    }
+    if (ts.ts_node_named_child_count(parent) == 2) {
+        const first = ts.ts_node_named_child(parent, 0);
+        const second = ts.ts_node_named_child(parent, 1);
+        const other = if (ts.ts_node_eq(first, type_child)) second else first;
+        if (is_name_leaf(other)) return other;
+    }
+    return null;
+}
+
+fn enclosing_body_scope(node: ts.Node) struct { end_line: u32, end_byte: u32 } {
+    var cur = ts.ts_node_parent(node);
+    while (!ts.ts_node_is_null(cur)) : (cur = ts.ts_node_parent(cur)) {
+        if (has_field(cur, "body")) {
+            return .{
+                .end_line = ts.ts_node_end_point(cur).row + 1,
+                .end_byte = ts.ts_node_end_byte(cur),
+            };
+        }
+    }
+    return .{ .end_line = 0, .end_byte = 0 };
+}
+
+/// The name and declaration node that share a typed declaration with `type_node`, and the type
+/// name as written. Proved purely from `@type` captures and tree-sitter structure/fields.
 fn declaration_of_type(
     type_node: ts.Node,
     source: []const u8,
-) ?struct { name: ts.Node, type_name: []const u8 } {
-    var whole = type_node;
-    var type_name = ts.text(type_node, source);
+) ?struct { name: ts.Node, decl: ts.Node, type_name: []const u8 } {
+    var type_start = ts.ts_node_start_byte(type_node);
+    const type_end = ts.ts_node_end_byte(type_node);
     var cur = type_node;
     for (0..DECLARATION_DEPTH_MAX) |_| {
         const parent = ts.ts_node_parent(cur);
         if (ts.ts_node_is_null(parent)) return null;
-        const same_end = ts.ts_node_end_byte(parent) == ts.ts_node_end_byte(whole);
-        if (same_end) {
-            const ptext = ts.text(parent, source);
-            if (is_dotted_expr(ptext)) {
-                whole = parent;
-                type_name = ptext;
-                cur = parent;
-                continue;
-            }
-            if (prefixed_dotted_type(ptext)) |dotted| {
-                whole = parent;
-                type_name = dotted;
-                cur = parent;
-                continue;
+        if (ts.ts_node_end_byte(parent) == type_end and
+            ts.ts_node_named_child_count(parent) == 2 and
+            ts.ts_node_eq(ts.ts_node_named_child(parent, 1), cur) and
+            has_member_separator(parent) and
+            !has_container_delimiter(parent))
+        {
+            if (unwrap_prefix_wrapper(ts.ts_node_named_child(parent, 0))) |lhs| {
+                if (is_dotted_node(lhs, 0)) {
+                    type_start = ts.ts_node_start_byte(lhs);
+                    cur = parent;
+                    continue;
+                }
             }
         }
-        if (is_plain_type_wrapper(parent, cur, source)) {
+        if (!has_field(parent, "parameters")) {
+            const type_field = ts.ts_node_child_by_field_name(parent, "type", 4);
+            if (!ts.ts_node_is_null(type_field) and ts.ts_node_eq(type_field, cur)) {
+                if (declaration_name_node(parent, cur)) |name_node| {
+                    if (declared_leaf(name_node)) |name| {
+                        return .{
+                            .name = name,
+                            .decl = parent,
+                            .type_name = source[type_start..type_end],
+                        };
+                    }
+                }
+            }
+        }
+        if (is_direct_type_wrapper(parent, cur)) {
             cur = parent;
             continue;
-        }
-        if (!is_declaration_node(parent)) return null;
-        const count = ts.ts_node_named_child_count(parent);
-        if (count > DECLARATION_CHILDREN_MAX) return null;
-        const cur_start = ts.ts_node_start_byte(cur);
-        const cur_end = ts.ts_node_end_byte(cur);
-        for (0..count) |i| {
-            const child = ts.ts_node_named_child(parent, @intCast(i));
-            if (ts.ts_node_start_byte(child) == cur_start) continue;
-            const name = declared_leaf(child) orelse continue;
-            const n_start = ts.ts_node_start_byte(name);
-            const n_end = ts.ts_node_end_byte(name);
-            const between = if (n_end <= cur_start)
-                source[n_end..cur_start]
-            else if (cur_end <= n_start)
-                source[cur_end..n_start]
-            else
-                continue;
-            if (!is_type_affix(between)) continue;
-            return .{ .name = name, .type_name = type_name };
         }
         return null;
     }
@@ -1432,7 +1434,7 @@ fn declared_leaf(node: ts.Node) ?ts.Node {
     var cur = node;
     for (0..DECLARATION_DEPTH_MAX) |_| {
         if (is_name_leaf(cur)) return cur;
-        if (std.mem.find(u8, ts.kind(cur), "function") != null) return null;
+        if (has_field(cur, "parameters")) return null;
         const declarator = ts.ts_node_child_by_field_name(cur, "declarator", 10);
         const next = if (ts.ts_node_is_null(declarator))
             ts.ts_node_child_by_field_name(cur, "name", 4)

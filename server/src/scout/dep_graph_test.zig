@@ -1244,4 +1244,80 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, go_res.rows_text, "type Box.Pack\n"));
         try testing.expect(std.mem.find(u8, go_res.note, "Pack") != null);
     }
+    // Nested function and lambda parameter types must not leak to outer untyped variables.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/box.ts",
+            \\export class Box {
+            \\  pack() {}
+            \\}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "other.ts",
+            \\export class Other {
+            \\  pack() {}
+            \\}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "app.ts",
+            \\import { Box } from "./kit/box";
+            \\export function outer(x, items) {
+            \\  function inner(x: Box) {
+            \\    x.pack();
+            \\  }
+            \\  items.forEach((x: Box) => {
+            \\    x.pack();
+            \\  });
+            \\  x.pack();
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        // Only the two inner typed calls (`inner` and arrow callback) resolve; outer `x.pack()` does not.
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, res.rows_text, "type Box.pack\n"));
+        try testing.expect(std.mem.find(u8, res.note, "pack") != null);
+    }
+    // Barrel re-export must not match a different file's definition via=import or via=name.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/index.ts",
+            \\export { ping } from "./real";
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "kit/other.ts",
+            \\export function ping() {}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "app.ts",
+            \\import { ping } from "./kit/index";
+            \\export function run() {
+            \\  ping();
+            \\}
+            \\
+        );
+        const narrow = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!narrow.failed);
+        try testing.expectEqual(@as(usize, 0), narrow.rows_text.len);
+        try testing.expect(std.mem.find(u8, narrow.note, "ping") != null);
+
+        const whole = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\".\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!whole.failed);
+        try testing.expectEqual(@as(usize, 0), whole.rows_text.len);
+        try testing.expect(std.mem.find(u8, whole.note, "ping") != null);
+    }
 }

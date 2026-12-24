@@ -654,25 +654,20 @@ const IntoIndex = struct {
         for (files, read) |file, one| try index.add(arena, file.path, one);
     }
 
-    /// The definition of `name` that `owner`, the last name before it, and `file` lead to: in
-    /// `file`, in the type `owner`, or in the file or folder `owner`. Null: none, or many.
+    /// The definition of `name` declared in `file` (or in the type `owner` declared in `file`).
+    /// Never falls back to another file under `into`.
     fn find(index: *const IntoIndex, name: []const u8, owner: []const u8, file: []const u8) ?Place {
         const places = index.inside.getPtr(name) orelse return null;
         if (index.find_method(name, owner, file)) |place| return place;
-        var free: ?Place = null;
-        var free_count: usize = 0;
         for (places.items) |place| {
             if (place.owner.len > 0) continue;
             if (std.mem.eql(u8, place.path, file)) return place;
-            if (owner.len > 0 and !is_module_name(place.path, owner)) continue;
-            free = place;
-            free_count += 1;
         }
-        return if (free_count == 1) free else null;
+        return null;
     }
 
-    /// The method `name` of the type `owner`, whose file can have the name of the type. Types of
-    /// one name can be in many files: the nearest to `file` counts, and two equally near give null.
+    /// The method `name` of the type `owner` declared in `file`, whose stem may equal `owner`.
+    /// Never falls back to another file under `into`.
     fn find_method(
         index: *const IntoIndex,
         name: []const u8,
@@ -681,27 +676,15 @@ const IntoIndex = struct {
     ) ?Place {
         if (owner.len == 0) return null;
         const places = index.inside.getPtr(name) orelse return null;
-        var best: ?Place = null;
-        var best_rank: u2 = 0;
-        var is_many = false;
         for (places.items) |place| {
+            if (!std.mem.eql(u8, place.path, file)) continue;
             const type_name = if (place.owner.len > 0)
                 place.owner
             else
                 std.fs.path.stem(place.path);
-            if (!std.mem.eql(u8, type_name, owner)) continue;
-            const rank: u2 = if (std.mem.eql(u8, place.path, file))
-                2
-            else if (std.mem.eql(u8, dir_name(place.path), dir_name(file))) 1 else 0;
-            if (best == null or rank > best_rank) {
-                best = place;
-                best_rank = rank;
-                is_many = false;
-            } else if (rank == best_rank and !std.mem.eql(u8, place.path, best.?.path)) {
-                is_many = true;
-            }
+            if (std.mem.eql(u8, type_name, owner)) return place;
         }
-        return if (is_many) null else best;
+        return null;
     }
 };
 
@@ -793,24 +776,49 @@ const IntoFile = struct {
             if (is_type(def.kind)) slot.value_ptr.* = def.kind;
         }
         for (extracted.facts.typed) |typed| {
-            var last: u32 = 0;
+            var best_last: u32 = 0;
+            var best_span: u32 = std.math.maxInt(u32);
             for (extracted.defs) |def| switch (def.kind) {
                 .function, .method, .procedure, .@"test" => {
-                    if (def.first <= typed.line) last = @max(last, def.last);
+                    if (def.first <= typed.line and typed.line <= def.last) {
+                        const span = def.last - def.first;
+                        if (span < best_span or (span == best_span and def.last < best_last)) {
+                            best_span = span;
+                            best_last = def.last;
+                        }
+                    }
                 },
                 else => {},
             };
+            const last = if (typed.scope_end_line > 0 and best_last > 0)
+                @min(best_last, typed.scope_end_line)
+            else if (typed.scope_end_line > 0)
+                typed.scope_end_line
+            else
+                best_last;
             const slot = try file.typed.getOrPutValue(arena, typed.name, .empty);
             try slot.value_ptr.append(arena, .{ .declared = typed, .last = last });
         }
         return file;
     }
-    /// The type that a declaration before the call, in the same function, gives `name`.
-    fn type_of(file: *const IntoFile, name: []const u8, line: u32) ?universal.TypedName {
+    /// The type that a declaration before the call, in the same innermost scope, gives `name`.
+    fn type_of(file: *const IntoFile, name: []const u8, line: u32, byte: u32) ?universal.TypedName {
         const declarations = file.typed.getPtr(name) orelse return null;
         var found: ?universal.TypedName = null;
+        var found_last: u32 = std.math.maxInt(u32);
         for (declarations.items) |typed| {
-            if (typed.declared.line <= line and line <= typed.last) found = typed.declared;
+            if (typed.declared.line > line or line > typed.last) continue;
+            if (typed.declared.scope_end_byte > 0 and
+                (byte < typed.declared.start_byte or byte > typed.declared.scope_end_byte))
+            {
+                continue;
+            }
+            if (found == null or typed.last < found_last or
+                (typed.last == found_last and typed.declared.line >= found.?.line))
+            {
+                found = typed.declared;
+                found_last = typed.last;
+            }
         }
         return found;
     }
@@ -837,7 +845,9 @@ const IntoFile = struct {
     /// its text does not name a folder or file of `path`: `std.mem.find`, `pkg.memo`.
     fn may_reach(file: *const IntoFile, text: []const u8, path: []const u8) bool {
         const binding = file.bindings.get(first_name(text)) orelse return true;
-        if (file.imported[binding.import].len > 0) return true;
+        if (file.imported[binding.import].len > 0) {
+            return std.mem.eql(u8, file.imported[binding.import], path);
+        }
         const target = file.extracted.facts.imports[binding.import].target;
         var words = std.mem.tokenizeAny(u8, target, "/.:\\{}, ;\"'@");
         while (words.next()) |word| {
@@ -969,7 +979,7 @@ const IntoJoin = struct {
             return .{ .via = .import, .place = place, .name = leaf };
         }
         // A type of the same file, or a name with a declared type.
-        const typed = file.type_of(receiver, call.line);
+        const typed = file.type_of(receiver, call.line, call.start_byte);
         const type_name = if (typed) |t| t.type_name else receiver;
         if (index.covers(file.path)) if (file.defined.get(type_name)) |kind| {
             const own = index.find_method(leaf, type_name, file.path);
@@ -1006,9 +1016,19 @@ const IntoJoin = struct {
         if (!index.is_complete or index.outside.contains(leaf)) return null;
         const places = index.inside.getPtr(leaf) orelse return null;
         var place = places.items[0];
-        if (file.type_of(receiver, call.line)) |typed| {
+        if (file.type_of(receiver, call.line, call.start_byte)) |typed| {
             const owner = universal.split_callee_parts(typed.type_name).leaf;
-            place = index.find_method(leaf, owner, file.path) orelse return null;
+            var matched: ?IntoIndex.Place = null;
+            for (places.items) |candidate| {
+                const type_name = if (candidate.owner.len > 0)
+                    candidate.owner
+                else
+                    std.fs.path.stem(candidate.path);
+                if (!std.mem.eql(u8, type_name, owner)) continue;
+                if (matched != null and !std.mem.eql(u8, candidate.path, matched.?.path)) return null;
+                matched = candidate;
+            }
+            place = matched orelse return null;
             if (!file.may_reach(typed.type_name, place.path)) return null;
         } else if (receiver.len == 0) {
             // A global of the language can have the name too: an import or the folder tells.
@@ -1149,7 +1169,11 @@ fn execute_into(
                 const is_own = file.defined.contains(leaf) and !index.covers(file.path);
                 if (receiver.len == 0 and is_own) continue;
                 const head = if (receiver.len > 0) receiver else leaf;
-                if (!file.may_reach(head, places.?.items[0].path)) continue;
+                const resolved_inside = if (file.bindings.get(first_name(head))) |b|
+                    index.covers(file.imported[b.import])
+                else
+                    false;
+                if (!resolved_inside and !file.may_reach(head, places.?.items[0].path)) continue;
                 const slot = try counts.unproved.getOrPutValue(arena, language, .{});
                 slot.value_ptr.count += 1;
                 const names = &slot.value_ptr.names;
