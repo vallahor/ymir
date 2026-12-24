@@ -8727,7 +8727,8 @@ test "codemode stream: the rows of a join keep the test_block of both sides" {
     // The other name of the key takes `path` out of the joined row.
     try expect_streamed_marks("right 3 out 1 other 1", 2,
         \\local names = {{file="mark.zig"}, {file="none.zig"}}
-        \\local both = ({names[1], names[2]}):left_join(grep{pattern="mark", path="."}, {on={file="path"}})
+        \\local g = grep{pattern="mark", path="."}
+        \\local both = ({names[1], names[2]}):left_join(g, {on={file="path"}})
         \\local inside = both:where{test_block=true}:map(function(r) return r.line end):join(",")
         \\local out = both:where{test_block=false}:count()
         \\local other = both:where(function(r) return r.test_block == nil end):count()
@@ -8794,9 +8795,8 @@ test "codemode: store() keeps the test_block of grep and symbol rows for a later
         \\local g = grep{pattern="mark", path="."}
         \\store("grep", g.rows)
         \\store("calls", {inner=symbols{kind="calls", path="mark.zig"}.rows})
-        \\local shown = 0
-        \\g.rows[1]:entries():map(function(e) if e.key == "test_block" then shown = shown + 1 end end)
-        \\return "shown " .. shown
+        \\local keys = g.rows[1]:entries()
+        \\return "shown " .. keys:count(function(e) return e.key == "test_block" end)
     );
     errdefer std.debug.print("{s}\n", .{kept.text});
     try testing.expect(!kept.is_error);
