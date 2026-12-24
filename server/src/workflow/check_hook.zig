@@ -77,7 +77,8 @@ pub fn run(
     if (checkers.len == 0) return .missing_config;
 
     var changed: std.ArrayList([]const u8) = .empty;
-    try collect_changed_files(arena, opts, real_dir, &changed);
+    const in_git_repo = try collect_changed_files(arena, opts, real_dir, &changed);
+    if (in_git_repo and changed.items.len == 0) return .passed;
 
     var units: std.ArrayList(Unit) = .empty;
     for (changed.items) |file| {
@@ -111,7 +112,7 @@ pub fn run(
         );
         if (argv.len == 0) continue;
 
-        const out = Child.run_controlled(
+        const out = run_child_safe(
             arena,
             opts.io,
             opts.clock,
@@ -217,55 +218,58 @@ fn collect_changed_files(
     opts: Options,
     real_dir: []const u8,
     paths: *std.ArrayList([]const u8),
-) Allocator.Error!void {
-    const top_raw = run_git(
+) Allocator.Error!bool {
+    const top_raw = try run_git(
         arena,
         opts,
         real_dir,
         &.{ "git", "rev-parse", "--show-toplevel" },
-    ) catch return;
-    const toplevel = std.mem.trimEnd(u8, top_raw orelse return, "\r\n");
-    if (toplevel.len == 0) return;
+    );
+    const toplevel = std.mem.trimEnd(u8, top_raw orelse return false, "\r\n");
+    if (toplevel.len == 0) return false;
     const real_top = Io.Dir.cwd().realPathFileAlloc(opts.io, toplevel, arena) catch toplevel;
+    if (!std.mem.eql(u8, real_dir, real_top)) {
+        if ((try run_git(arena, opts, real_dir, &.{ "git", "check-ignore", "-q", "." })) != null) {
+            return false;
+        }
+    }
 
-    const status_out = run_git(
+    const status_out = try run_git(
         arena,
         opts,
         real_dir,
         &.{ "git", "status", "--porcelain", "-z", "--untracked-files=all", "--", "." },
-    ) catch return;
-    if (status_out) |txt| {
-        var entries = std.mem.splitScalar(u8, txt, 0);
-        while (entries.next()) |entry| {
-            if (entry.len < 4) continue;
-            if (entry[0] == 'R' or entry[1] == 'R' or entry[0] == 'C' or entry[1] == 'C') {
-                _ = entries.next();
-            }
-            if (entry[0] == 'D' or entry[1] == 'D') continue;
-            try append_if_eligible(arena, real_top, real_dir, entry[3..], paths);
+    );
+    const status_txt = status_out orelse return false;
+    var status_entries = std.mem.splitScalar(u8, status_txt, 0);
+    while (status_entries.next()) |entry| {
+        if (entry.len < 4) continue;
+        if (entry[0] == 'R' or entry[1] == 'R' or entry[0] == 'C' or entry[1] == 'C') {
+            _ = status_entries.next();
         }
+        if (entry[0] == 'D' or entry[1] == 'D') continue;
+        try append_if_eligible(arena, real_top, real_dir, entry[3..], paths);
     }
 
     // Also include files committed on the worktree branch since its base commit.
     if (opts.base_commit.len > 0) {
         const range = try arena.print("{s}..HEAD", .{opts.base_commit});
-        const diff_out = run_git(
+        const diff_out = try run_git(
             arena,
             opts,
             real_dir,
             &.{ "git", "diff", "--name-only", "--diff-filter=d", "-z", range, "--", "." },
-        ) catch return;
-        if (diff_out) |txt| {
-            var entries = std.mem.splitScalar(u8, txt, 0);
-            while (entries.next()) |rel| {
-                if (rel.len == 0) continue;
-                try append_if_eligible(arena, real_top, real_dir, rel, paths);
-            }
+        );
+        const diff_txt = diff_out orelse return false;
+        var entries = std.mem.splitScalar(u8, diff_txt, 0);
+        while (entries.next()) |rel| {
+            if (rel.len == 0) continue;
+            try append_if_eligible(arena, real_top, real_dir, rel, paths);
         }
     } else if (paths.items.len == 0 and opts.project_root.len > 0 and
         !std.mem.eql(u8, opts.work_dir, opts.project_root))
     {
-        const diff_out = run_git(
+        const diff_out = try run_git(
             arena,
             opts,
             real_dir,
@@ -274,15 +278,15 @@ fn collect_changed_files(
                 "--diff-filter=d", "-r",        "-z",             "HEAD",
                 "--",              ".",
             },
-        ) catch return;
-        if (diff_out) |txt| {
-            var entries = std.mem.splitScalar(u8, txt, 0);
-            while (entries.next()) |rel| {
-                if (rel.len == 0) continue;
-                try append_if_eligible(arena, real_top, real_dir, rel, paths);
-            }
+        );
+        const diff_txt = diff_out orelse return false;
+        var entries = std.mem.splitScalar(u8, diff_txt, 0);
+        while (entries.next()) |rel| {
+            if (rel.len == 0) continue;
+            try append_if_eligible(arena, real_top, real_dir, rel, paths);
         }
     }
+    return true;
 }
 
 fn run_git(
@@ -291,7 +295,7 @@ fn run_git(
     cwd: []const u8,
     argv: []const []const u8,
 ) Allocator.Error!?[]const u8 {
-    const out = Child.run_controlled(
+    const out = run_child_safe(
         arena,
         opts.io,
         opts.clock,
@@ -313,6 +317,65 @@ fn run_git(
         else => {},
     }
     return null;
+}
+
+fn run_child_safe(
+    arena: Allocator,
+    io: Io,
+    clock: Clock,
+    options: Child.Options,
+    timeout_ns: ?u64,
+    stop: ?*const std.atomic.Value(bool),
+) Child.RunError!Child.Output {
+    const Worker = struct {
+        io: Io,
+        clock: Clock,
+        options: Child.Options,
+        timeout_ns: ?u64,
+        stop: ?*const std.atomic.Value(bool),
+        worker_arena: std.heap.ArenaAllocator,
+        result: Child.RunError!Child.Output = error.SystemResources,
+
+        fn exec(self: *@This()) void {
+            self.result = Child.run_controlled(
+                self.worker_arena.allocator(),
+                self.io,
+                self.clock,
+                self.options,
+                self.timeout_ns,
+                self.stop,
+            );
+        }
+    };
+
+    var worker: Worker = .{
+        .io = io,
+        .clock = clock,
+        .options = options,
+        .timeout_ns = timeout_ns,
+        .stop = stop,
+        .worker_arena = .init(std.heap.page_allocator),
+    };
+    defer worker.worker_arena.deinit();
+
+    const thread = std.Thread.spawn(.{}, Worker.exec, .{&worker}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SystemResources,
+    };
+    thread.join();
+
+    const raw = try worker.result;
+    const stdout = try arena.dupe(u8, raw.stdout);
+    const stderr = try arena.dupe(u8, raw.stderr);
+    return .{
+        .end = raw.end,
+        .killed = raw.killed,
+        .timed_out = raw.timed_out,
+        .stdout = stdout,
+        .stderr = stderr,
+        .stdout_total = raw.stdout_total,
+        .stderr_total = raw.stderr_total,
+    };
 }
 
 fn append_if_eligible(
@@ -528,4 +591,80 @@ test "workflow check_hook: runs configured root checker from .ymir/checks.json (
     try testing.expect(fail_res == .failed);
     try testing.expectEqual(@as(i32, 1), fail_res.failed.exit_code);
     try testing.expect(std.mem.find(u8, fail_res.failed.output, "custom_fail") != null);
+}
+
+test "workflow check_hook: succeeds while thread owns an active Loop" {
+    const testing = std.testing;
+    const Loop = @import("../loop/loop.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "marker.txt", .data = "ok\n" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data =
+        \\{"checks":[{"id":"loop_ok","per":"root","markers":["marker.txt"],"run":["true"]}]}
+        ,
+    });
+
+    var clk = @import("../clock.zig").SystemClock.init(testing.io);
+    var loop = try Loop.init(testing.allocator, testing.io, clk.clock(), .{ .post_max = 16 });
+    defer loop.deinit();
+
+    const res = try run(arena, .{
+        .io = testing.io,
+        .clock = clk.clock(),
+        .project_root = dir,
+        .work_dir = dir,
+    });
+    try testing.expect(res == .passed);
+}
+
+test "workflow check_hook: skips root checkers on untouched git repo" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "marker.txt", .data = "ok\n" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data =
+        \\{"checks":[{"id":"root_fail","per":"root","markers":["marker.txt"],"run":["false"]}]}
+        ,
+    });
+
+    var clk = @import("../clock.zig").SystemClock.init(testing.io);
+    const git_opts: Options = .{
+        .io = testing.io,
+        .clock = clk.clock(),
+        .project_root = dir,
+        .work_dir = dir,
+    };
+    try testing.expect((try run_git(arena, git_opts, dir, &.{ "git", "init" })) != null);
+    try testing.expect((try run_git(arena, git_opts, dir, &.{ "git", "add", "." })) != null);
+    try testing.expect((try run_git(arena, git_opts, dir, &.{
+        "git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init",
+    })) != null);
+    const head_raw = (try run_git(arena, git_opts, dir, &.{ "git", "rev-parse", "HEAD" })) orelse
+        return error.TestUnexpectedResult;
+    const base_commit = std.mem.trimEnd(u8, head_raw, "\r\n");
+
+    const res = try run(arena, .{
+        .io = testing.io,
+        .clock = clk.clock(),
+        .project_root = dir,
+        .work_dir = dir,
+        .base_commit = base_commit,
+    });
+    try testing.expect(res == .passed);
 }
