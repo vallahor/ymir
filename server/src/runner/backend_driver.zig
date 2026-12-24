@@ -457,6 +457,8 @@ pub const Config = struct {
     default_model: []const u8 = "",
     /// The model catalog folder (`model_catalog.catalogs_dir`); "": the seed rows only.
     catalogs_dir: []const u8 = "",
+    /// Bounded wait for `ModelQueryMode.settled` when catalog discovery is in flight.
+    catalog_settle_timeout_ms: u32 = CATALOG_SETTLE_TIMEOUT_MS,
     thinking_level: []const u8 = "",
     start_refusal: ?[]const u8 = null,
     /// Subagent mail/steer source (spec 3.8 #3: pushed mail becomes a steer).
@@ -1289,6 +1291,7 @@ const vtable: agent_module.Agent.VTable = .{
     .stats = vt_stats,
     .select_model = vt_select_model,
     .models = vt_models,
+    .models_with_mode = vt_models_with_mode,
     .catalogs = vt_catalogs,
     .usable = vt_usable,
     .selected = vt_selected,
@@ -1559,18 +1562,72 @@ fn vt_select_model(context: *anyopaque, model: []const u8) Allocator.Error!void 
     self.flush_pending_usage();
 }
 
+/// Maximum wait for in-flight catalog discovery when a caller requests `.settled` models.
+pub const CATALOG_SETTLE_TIMEOUT_MS: u32 = 8_000;
+
+fn seed_models_for(
+    arena: Allocator,
+    product: products.ProductId,
+    pending: bool,
+) Allocator.Error![]const agent_module.Model {
+    const base = models_for(product);
+    const out = try arena.dupe(agent_module.Model, base);
+    for (out) |*row| {
+        row.origin = .seed;
+        row.discovery_pending = pending;
+    }
+    return out;
+}
+
+fn catalog_pending(self: *const BackendDriver, list: ?*const model_catalog.List) bool {
+    if (self.catalog_busy.load(.acquire)) return true;
+    const shown = list orelse return true;
+    const failure = shown.failure orelse return false;
+    return switch (failure) {
+        .missing_cli, .not_logged_in => false,
+        .timeout, .http_status, .bad_output, .refused, .too_old => true,
+    };
+}
+
+fn wait_catalog_settled(self: *BackendDriver) void {
+    const deadline_ns = self.clock.monotonic_ns() +|
+        @as(u64, self.config.catalog_settle_timeout_ms) * std.time.ns_per_ms;
+    while (self.catalog_busy.load(.acquire)) {
+        if (self.clock.monotonic_ns() >= deadline_ns) break;
+        self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+}
+
 fn vt_models(
     context: *anyopaque,
     arena: Allocator,
+) Allocator.Error![]const agent_module.Model {
+    return vt_models_with_mode(context, arena, .cached);
+}
+
+fn vt_models_with_mode(
+    context: *anyopaque,
+    arena: Allocator,
+    mode: agent_module.ModelQueryMode,
 ) Allocator.Error![]const agent_module.Model {
     const self = from(context);
     if (!self.catalog_enabled()) return models_for(self.config.product);
     self.catalog_mu.lockUncancelable(self.io);
     defer self.catalog_mu.unlock(self.io);
-    const list = try self.catalog_list_locked();
+    var list = try self.catalog_list_locked();
     self.catalog_kick_locked(list);
-    const shown = list orelse return models_for(self.config.product);
-    if (shown.entries.len == 0) return models_for(self.config.product);
+    if (mode == .settled and (list == null or list.?.entries.len == 0)) {
+        if (self.catalog_busy.load(.acquire)) {
+            self.catalog_mu.unlock(self.io);
+            self.wait_catalog_settled();
+            self.catalog_mu.lockUncancelable(self.io);
+        }
+        list = try self.catalog_list_locked();
+    }
+    const shown = list orelse
+        return seed_models_for(arena, self.config.product, self.catalog_pending(null));
+    if (shown.entries.len == 0)
+        return seed_models_for(arena, self.config.product, self.catalog_pending(shown));
     const default_window: u32 = switch (self.config.product) {
         .codex => @intCast(CODEX_WINDOW),
         .@"claude-code", .antigravity => model_catalog.WINDOW_DEFAULT,

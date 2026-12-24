@@ -14,6 +14,7 @@ const help = @import("../codemode/help.zig");
 const consent = @import("../plugin/consent.zig");
 const paths = @import("../platform/paths.zig");
 const store = @import("../store/store.zig");
+const sqlite = @import("sqlite");
 
 pub const REL_DIR = ".ymir/prompts";
 pub const FILE_BYTES_MAX: u32 = 256 * 1024;
@@ -133,7 +134,10 @@ pub fn load(arena: Allocator, io: std.Io, given: Sources) Allocator.Error!Outcom
     const sources = try resolved(arena, io, given);
     var out: std.ArrayList(texts.Override) = .empty;
     const user = try read_files(arena, io, sources, .user);
-    if (try parse_files(arena, sources, .user, &user, &out)) |why| return .{ .refused = why };
+    switch (try check_files(arena, sources, .user, &user, &out)) {
+        .ok => {},
+        .refused => |why| return .{ .refused = why },
+    }
     const project = try read_files(arena, io, sources, .project);
     if (project.empty()) return .{ .ok = .{ .overrides = out.items } };
     if (project.refused != null or !try approved(arena, sources, &project)) {
@@ -146,8 +150,9 @@ pub fn load(arena: Allocator, io: std.Io, given: Sources) Allocator.Error!Outcom
         ) } };
     }
     // After the user's texts: `install` keeps the last text of a key.
-    if (try parse_files(arena, sources, .project, &project, &out)) |why| {
-        return .{ .refused = why };
+    switch (try check_files(arena, sources, .project, &project, &out)) {
+        .ok => {},
+        .refused => |why| return .{ .refused = why },
     }
     return .{ .ok = .{ .overrides = out.items } };
 }
@@ -172,8 +177,9 @@ fn check_files(
     files: *const Files,
     out: *std.ArrayList(texts.Override),
 ) Allocator.Error!Outcome([]const texts.Override) {
+    const start = out.items.len;
     if (try parse_files(arena, sources, tier, files, out)) |why| return .{ .refused = why };
-    for (out.items) |override| {
+    for (out.items[start..]) |override| {
         const name = unknown_call(override.text) orelse continue;
         const file = override.id.file();
         return .{ .refused = try arena.print("{s}:{d}: key {s}: {s}{{}} is no codemode function", .{
@@ -416,6 +422,66 @@ const Calls = struct {
     }
 };
 
+/// The prompt overrides that a session started with, kept in its session.db: a restart gives the
+/// same texts, so the provider's cache stays valid.
+pub const PromptPin = union(enum) {
+    pub const KEY = "x-ymir/prompts";
+
+    kept: []const texts.Override,
+    none,
+    /// The db did not open or read: `store` finds out whether it holds a pin.
+    unread,
+
+    pub fn read(arena: Allocator, io: std.Io, path: []const u8) Allocator.Error!PromptPin {
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| {
+            return if (err == error.FileNotFound) .none else .unread;
+        };
+        var refusal: store.Refusal = .{};
+        var db = store.open(
+            .session,
+            try arena.dupeSentinel(u8, path, 0),
+            .read_only,
+            &refusal,
+        ) catch return .unread;
+        defer db.close();
+        const value = row(arena, db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .unread,
+        };
+        const overrides = try decode(arena, value orelse return .none);
+        return if (overrides) |kept| .{ .kept = kept } else .none;
+    }
+
+    fn row(arena: Allocator, db: sqlite.Db) !?[]const u8 {
+        var statement = try db.prepare("SELECT value FROM setting WHERE key = ?");
+        defer statement.finalize();
+        try statement.bind_text(1, KEY);
+        if (!try statement.step()) return null;
+        return try arena.dupe(u8, statement.column_text(0));
+    }
+
+    /// False: the db holds a pin that `read` did not get; this process has other texts.
+    pub fn store_new(
+        arena: Allocator,
+        db: sqlite.Db,
+        overrides: []const texts.Override,
+        now_ms: i64,
+    ) !bool {
+        if (try row(arena, db)) |value| {
+            if (try decode(arena, value) != null) return false;
+        }
+        var statement = try db.prepare(
+            "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, KEY);
+        try statement.bind_text(2, try encode(arena, overrides));
+        try statement.bind_int(3, now_ms);
+        _ = try statement.step();
+        return true;
+    }
+};
+
 /// The overrides of a session as one JSON text, for its store.
 pub fn encode(
     arena: Allocator,
@@ -591,4 +657,14 @@ test "prompt overrides: the embedded files pass the check of an override file" {
         try testing.expectEqualStrings(override.text, copy.text);
     }
     try testing.expectEqualStrings("no_such", unknown_call("use no_such{} now").?);
+}
+test "prompt overrides: load refuses an unknown codemode function in a user prompt file" {
+    var tiers: TestTiers = undefined;
+    try tiers.init();
+    defer tiers.deinit();
+    const file = "home/" ++ REL_DIR ++ "/system.zon";
+    try tiers.expect_refused(
+        ".{\n    .consult = \"call bogus{} now\",\n}",
+        &.{ file ++ ":2: key consult", "bogus{} is no codemode function" },
+    );
 }

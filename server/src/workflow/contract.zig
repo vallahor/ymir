@@ -348,7 +348,12 @@ pub fn selected_text(arena: Allocator, args: Value) error{OutOfMemory}![]const u
 
 /// Models that a start keeps for the nested starts of its script.
 const STORED_MODELS_MAX: usize = 1024;
-const StoredModel = struct { provider: []const u8, id: []const u8, login: bool = false };
+const StoredModel = struct {
+    provider: []const u8,
+    id: []const u8,
+    login: bool = false,
+    discovery_pending: bool = false,
+};
 
 /// The JSON of the first `STORED_MODELS_MAX` of `offered` for `stored_models`.
 pub fn models_json(
@@ -358,7 +363,12 @@ pub fn models_json(
     const models = offered[0..@min(offered.len, STORED_MODELS_MAX)];
     const rows = try arena.alloc(StoredModel, models.len);
     for (rows, models) |*row, model| {
-        row.* = .{ .provider = model.provider, .id = model.id, .login = model.login };
+        row.* = .{
+            .provider = model.provider,
+            .id = model.id,
+            .login = model.login,
+            .discovery_pending = model.discovery_pending,
+        };
     }
     return std.json.Stringify.valueAlloc(arena, rows, .{});
 }
@@ -377,7 +387,12 @@ pub fn stored_models(
     };
     const models = try arena.alloc(agent_module.Model, rows.len);
     for (models, rows) |*model, row| {
-        model.* = .{ .provider = row.provider, .id = row.id, .login = row.login };
+        model.* = .{
+            .provider = row.provider,
+            .id = row.id,
+            .login = row.login,
+            .discovery_pending = row.discovery_pending,
+        };
     }
     return models;
 }
@@ -496,6 +511,22 @@ fn is_agent_program(provider: []const u8) bool {
     };
 }
 
+fn incomplete_discovery_refusal(
+    arena: Allocator,
+    text: []const u8,
+    available: []const agent_module.Model,
+) error{OutOfMemory}!?[]const u8 {
+    var pending: std.ArrayList([]const u8) = .empty;
+    for (available) |row| {
+        if (row.discovery_pending) try append_new(arena, &pending, row.provider);
+    }
+    if (pending.items.len == 0) return null;
+    return try arena.print(
+        "model \"{s}\" cannot be resolved from a short name while model discovery " ++
+            "for {s} is incomplete; pass a full \"provider/model\" id",
+        .{ text, try std.mem.join(arena, ", ", pending.items) },
+    );
+}
 /// A full id (`provider/model`), or a short name that fits exactly one available model.
 fn resolve_model(
     arena: Allocator,
@@ -516,7 +547,7 @@ fn resolve_model(
         for (available) |model| {
             if (!std.mem.eql(u8, model.provider, provider)) continue;
             if (std.mem.eql(u8, model.id, text[provider.len + 1 ..])) return .{ .id = text };
-            listed = true;
+            if (!model.discovery_pending) listed = true;
         }
         if (!listed) return .{ .id = text };
     }
@@ -539,6 +570,9 @@ fn resolve_model(
         const one: ?agent_module.Model =
             if (found.len == 1) found[0] else same_model(found, offered.current);
         if (one) |model| {
+            if (try incomplete_discovery_refusal(arena, text, available)) |why| {
+                return .{ .refused = why };
+            }
             return .{ .id = try arena.print("{s}/{s}", .{ model.provider, model.id }) };
         }
         var ids: std.ArrayList([]const u8) = .empty;
@@ -550,6 +584,11 @@ fn resolve_model(
                 "then give that full id",
             .{ text, try std.mem.join(arena, ", ", ids.items) },
         ) };
+    }
+    if (!requests.valid_model(text) and fits.items.len == 0) {
+        if (try incomplete_discovery_refusal(arena, text, available)) |why| {
+            return .{ .refused = why };
+        }
     }
     var near = fits;
     if (near.items.len == 0) for (available) |model| {
@@ -813,5 +852,164 @@ test "workflow contract: admit refuses undeclared and missing inputs and keeps t
             ),
             .refused => |why| try testing.expect(std.mem.startsWith(u8, why, case.want)),
         }
+    }
+}
+test "workflow contract: pending discovery refuses short names and allows full ids" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const contract = (try Contract.parse(arena, "judge", bundled.lookup("judge").?.source)).?;
+    const cold_models = [_]agent_module.Model{
+        .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .origin = .seed },
+        .{
+            .provider = "claude-code",
+            .id = "sonnet",
+            .origin = .seed,
+            .discovery_pending = true,
+        },
+    };
+    const static_seed_models = [_]agent_module.Model{
+        .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .origin = .seed },
+        .{ .provider = "zai", .id = "glm-5", .origin = .seed },
+    };
+    const settled_models = [_]agent_module.Model{
+        .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .origin = .seed },
+        .{ .provider = "claude-code", .id = "claude-sonnet-4-6", .origin = .live },
+        .{ .provider = "claude-code", .id = "claude-opus-4-6", .origin = .live },
+    };
+    const base_args = try std.json.parseFromSliceLeaky(Value, arena, "{\"task\":\"x\"}", .{});
+
+    // Pending discovery: short names (matched or unmatched) are refused with guidance.
+    const cold_short = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"model\":\"sonnet\"}",
+        .{},
+    );
+    const r_short = try contract.admit(
+        arena,
+        .caller,
+        base_args,
+        .from(cold_short.object),
+        .{ .models = &cold_models },
+    );
+    switch (r_short) {
+        .ok => return error.UnexpectedOk,
+        .refused => |why| {
+            try testing.expect(std.mem.find(u8, why, "claude-code is incomplete") != null);
+            try testing.expect(std.mem.find(u8, why, "provider/model") != null);
+        },
+    }
+    const cold_other = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"model\":\"claude-sonnet-4-6\"}",
+        .{},
+    );
+    const r_other = try contract.admit(
+        arena,
+        .caller,
+        base_args,
+        .from(cold_other.object),
+        .{ .models = &cold_models },
+    );
+    switch (r_other) {
+        .ok => return error.UnexpectedOk,
+        .refused => |why| try testing.expect(
+            std.mem.find(u8, why, "claude-code is incomplete") != null,
+        ),
+    }
+    const cold_missing = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"model\":\"claude-opus-4-6\"}",
+        .{},
+    );
+    const r_missing = try contract.admit(
+        arena,
+        .caller,
+        base_args,
+        .from(cold_missing.object),
+        .{ .models = &cold_models },
+    );
+    switch (r_missing) {
+        .ok => return error.UnexpectedOk,
+        .refused => |why| try testing.expect(
+            std.mem.find(u8, why, "claude-code is incomplete") != null,
+        ),
+    }
+
+    // Stored models JSON preserves discovery_pending for nested workflows.
+    const json_text = try models_json(arena, &cold_models);
+    const roundtrip = try stored_models(arena, json_text);
+    try testing.expectEqual(@as(usize, 2), roundtrip.len);
+    try testing.expect(!roundtrip[0].discovery_pending);
+    try testing.expect(roundtrip[1].discovery_pending);
+
+    // Static built-in .seed catalogs (discovery_pending=false) do NOT block short names.
+    const r_static = try contract.admit(
+        arena,
+        .caller,
+        base_args,
+        .from(cold_other.object),
+        .{ .models = &static_seed_models },
+    );
+    switch (r_static) {
+        .ok => |val| try testing.expectEqualStrings(
+            "anthropic/claude-sonnet-4-6",
+            val.object.get("model").?.string,
+        ),
+        .refused => return error.UnexpectedRefusal,
+    }
+
+    // Pending discovery: explicit full provider/model ids still pass.
+    const cold_full = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"model\":\"claude-code/claude-sonnet-4-6\"}",
+        .{},
+    );
+    const r_full = try contract.admit(
+        arena,
+        .caller,
+        base_args,
+        .from(cold_full.object),
+        .{ .models = &cold_models },
+    );
+    switch (r_full) {
+        .ok => |val| try testing.expectEqualStrings(
+            "claude-code/claude-sonnet-4-6",
+            val.object.get("model").?.string,
+        ),
+        .refused => return error.UnexpectedRefusal,
+    }
+
+    // Settled: multi-provider ambiguity is caught; unique short name resolves cleanly.
+    const r_ambig = try contract.admit(
+        arena,
+        .caller,
+        base_args,
+        .from(cold_other.object),
+        .{ .models = &settled_models },
+    );
+    switch (r_ambig) {
+        .ok => return error.UnexpectedOk,
+        .refused => |why| try testing.expect(
+            std.mem.find(u8, why, "more than one provider") != null,
+        ),
+    }
+    const r_unique = try contract.admit(
+        arena,
+        .caller,
+        base_args,
+        .from(cold_missing.object),
+        .{ .models = &settled_models },
+    );
+    switch (r_unique) {
+        .ok => |val| try testing.expectEqualStrings(
+            "claude-code/claude-opus-4-6",
+            val.object.get("model").?.string,
+        ),
+        .refused => return error.UnexpectedRefusal,
     }
 }

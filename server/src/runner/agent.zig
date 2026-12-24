@@ -826,6 +826,8 @@ pub const Model = struct {
     login: bool = false,
     /// Freshness of the list this row came from; null when unknown.
     origin: ?model_catalog.Origin = null,
+    /// True when dynamic catalog discovery for this provider has not settled yet.
+    discovery_pending: bool = false,
 };
 
 /// Status of one route's dynamic model catalog for `model/list`.
@@ -834,6 +836,12 @@ pub const Catalog = struct {
     origin: model_catalog.Origin,
     age_s: i64 = 0,
     failure: ?model_catalog.Failure = null,
+};
+/// Controls whether `Agent.models_with_mode` returns immediately from cached/seed data or waits
+/// (bounded) for in-flight catalog discovery to settle.
+pub const ModelQueryMode = enum {
+    cached,
+    settled,
 };
 
 pub const Agent = struct {
@@ -882,6 +890,12 @@ pub const Agent = struct {
         /// The models that the agent lists, in `arena`; null: none.
         models: ?*const fn (context: *anyopaque, arena: std.mem
             .Allocator) error{OutOfMemory}![]const Model = null,
+        /// Mode-aware model listing; null falls back to `models`.
+        models_with_mode: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            mode: ModelQueryMode,
+        ) error{OutOfMemory}![]const Model = null,
         /// Per-route catalog status rows (origin, age, last failure) for `model/list`.
         catalogs: ?*const fn (context: *anyopaque, arena: std.mem
             .Allocator) error{OutOfMemory}![]const Catalog = null,
@@ -987,6 +1001,17 @@ pub const Agent = struct {
     }
 
     pub fn models(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}![]const Model {
+        return agent.models_with_mode(arena, .cached);
+    }
+
+    pub fn models_with_mode(
+        agent: Agent,
+        arena: std.mem.Allocator,
+        mode: ModelQueryMode,
+    ) error{OutOfMemory}![]const Model {
+        if (agent.vtable.models_with_mode) |models_fn| {
+            return models_fn(agent.context, arena, mode);
+        }
         const models_fn = agent.vtable.models orelse return &.{};
         return models_fn(agent.context, arena);
     }

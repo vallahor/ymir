@@ -164,65 +164,7 @@ const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
 /// resumes it.
 const CLAUDE_SESSION_KEY = "x-ymir/claude-session";
 
-/// The prompt overrides that a session started with, kept in its session.db: a restart gives the
-/// same texts, so the provider's cache stays valid.
-const PromptPin = union(enum) {
-    const KEY = "x-ymir/prompts";
-
-    kept: []const prompt_texts.Override,
-    none,
-    /// The db did not open or read: `store` finds out whether it holds a pin.
-    unread,
-
-    fn read(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{OutOfMemory}!PromptPin {
-        std.Io.Dir.cwd().access(io, path, .{}) catch |err| {
-            return if (err == error.FileNotFound) .none else .unread;
-        };
-        var refusal: store.Refusal = .{};
-        var db = store.open(
-            .session,
-            try arena.dupeSentinel(u8, path, 0),
-            .read_only,
-            &refusal,
-        ) catch return .unread;
-        defer db.close();
-        const value = row(arena, db) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .unread,
-        };
-        const overrides = try prompt_files.decode(arena, value orelse return .none);
-        return if (overrides) |kept| .{ .kept = kept } else .none;
-    }
-
-    fn row(arena: std.mem.Allocator, db: sqlite.Db) !?[]const u8 {
-        var statement = try db.prepare("SELECT value FROM setting WHERE key = ?");
-        defer statement.finalize();
-        try statement.bind_text(1, KEY);
-        if (!try statement.step()) return null;
-        return try arena.dupe(u8, statement.column_text(0));
-    }
-
-    /// False: the db holds a pin that `read` did not get; this process has other texts.
-    fn store_new(
-        arena: std.mem.Allocator,
-        db: sqlite.Db,
-        overrides: []const prompt_texts.Override,
-        now_ms: i64,
-    ) !bool {
-        if (try row(arena, db)) |value| {
-            if (try prompt_files.decode(arena, value) != null) return false;
-        }
-        var statement = try db.prepare(
-            "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)",
-        );
-        defer statement.finalize();
-        try statement.bind_text(1, KEY);
-        try statement.bind_text(2, try prompt_files.encode(arena, overrides));
-        try statement.bind_int(3, now_ms);
-        _ = try statement.step();
-        return true;
-    }
-};
+const PromptPin = prompt_files.PromptPin;
 /// The grammar store's folder in the global state root (13-state-layout).
 const GRAMMARS_FOLDER = "grammars";
 /// The installed fff versions under the state folder (search/fff.zig `Places.installed`).
@@ -5165,6 +5107,7 @@ const Models = struct {
         .stats = vt_stats,
         .select_model = vt_select_model,
         .models = vt_models,
+        .models_with_mode = vt_models_with_mode,
         .catalogs = vt_catalogs,
         .usable = vt_usable,
         .selected = vt_selected,
@@ -5271,7 +5214,15 @@ const Models = struct {
         context: *anyopaque,
         arena: std.mem.Allocator,
     ) error{OutOfMemory}![]const agent_module.Model {
-        return from(context).model_rows(arena, .session);
+        return from(context).model_rows_with_mode(arena, .session, .cached);
+    }
+
+    fn vt_models_with_mode(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        mode: agent_module.ModelQueryMode,
+    ) error{OutOfMemory}![]const agent_module.Model {
+        return from(context).model_rows_with_mode(arena, .session, mode);
     }
 
     const CatalogScope = enum { session, project };
@@ -5280,6 +5231,15 @@ const Models = struct {
         models: *Models,
         arena: std.mem.Allocator,
         scope: CatalogScope,
+    ) error{OutOfMemory}![]const agent_module.Model {
+        return models.model_rows_with_mode(arena, scope, .cached);
+    }
+
+    fn model_rows_with_mode(
+        models: *Models,
+        arena: std.mem.Allocator,
+        scope: CatalogScope,
+        query_mode: agent_module.ModelQueryMode,
     ) error{OutOfMemory}![]const agent_module.Model {
         const budget_end_ns = models.clock.monotonic_ns() +|
             @as(u64, MODEL_ROWS_BUDGET_MS) * std.time.ns_per_ms;
@@ -5391,7 +5351,8 @@ const Models = struct {
                 models.remaining_budget_ms(budget_end_ns),
                 BackendDriver.ANTIGRAVITY_MODELS_TIMEOUT_MS,
             );
-            const disc_mode: BackendDriver.DiscoveryMode = if (use_disk_cache)
+            const disc_mode: BackendDriver.DiscoveryMode = if (use_disk_cache and
+                query_mode == .cached)
                 .non_blocking
             else
                 .blocking;
