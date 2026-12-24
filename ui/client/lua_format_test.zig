@@ -171,7 +171,8 @@ const SAMPLE =
     "repeat x += 1; --[[ y ]] until x >= 3 return { [f] = a .. 'q', g{1, {2}} }\n";
 
 const LONG_TABLES =
-    "return { brief=read{path=\"server/src/runner/coordination.zig\", lines={{5085,5175}}}.text,\n" ++
+    "return { brief=read{path=\"server/src/runner/coordination.zig\", " ++
+    "lines={{5085,5175}}}.text,\n" ++
     "  led=read{path=\"a.zig\", lines={{385,430}}}.text }";
 
 test "lua format: the lines of a script that grows stay, and only its last line changes" {
