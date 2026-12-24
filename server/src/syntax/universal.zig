@@ -1149,9 +1149,14 @@ pub fn extract_into_facts(
     var declared: std.hash_map.Auto(u32, void) = .empty;
     const aliases = try extract_file_aliases(arena, path, source);
     var type_starts: std.hash_map.Auto(u32, void) = .empty;
-    for (type_nodes) |node| try type_starts.put(arena, ts.ts_node_start_byte(node), {});
+    var type_spans: std.hash_map.Auto(u64, void) = .empty;
+    for (type_nodes) |node| {
+        const start = ts.ts_node_start_byte(node);
+        try type_starts.put(arena, start, {});
+        try type_spans.put(arena, node_span_key(node), {});
+    }
     for (type_nodes) |type_node| {
-        const found = declaration_of_type(type_node, source) orelse continue;
+        const found = declaration_of_type(type_node, source, &type_spans) orelse continue;
         // The `Box` of `List<Box>` is an argument of a type, not the type of a name `List`.
         if (type_starts.contains(ts.ts_node_start_byte(found.name))) continue;
         // The first type of a declaration is the outer one: `List` of `x: List(Context)`.
@@ -1284,72 +1289,79 @@ fn has_field(node: ts.Node, comptime name: []const u8) bool {
     return !ts.ts_node_is_null(ts.ts_node_child_by_field_name(node, name.ptr, name.len));
 }
 
-fn is_container_delimiter(kind: []const u8) bool {
-    if (kind.len != 1) return false;
-    return switch (kind[0]) {
-        '[', ']', '<', '>', '(', ')', '{', '}', '|', ',', '=' => true,
-        else => false,
-    };
-}
-
-fn has_container_delimiter(node: ts.Node) bool {
-    const count = ts.ts_node_child_count(node);
-    for (0..count) |i| {
-        const child = ts.ts_node_child(node, @intCast(i));
-        if (!ts.ts_node_is_named(child) and is_container_delimiter(ts.kind(child))) return true;
-    }
-    return false;
-}
-
-fn has_member_separator(node: ts.Node) bool {
-    const count = ts.ts_node_child_count(node);
-    for (0..count) |i| {
-        const child = ts.ts_node_child(node, @intCast(i));
-        if (ts.ts_node_is_named(child)) continue;
-        const kind = ts.kind(child);
-        if (std.mem.eql(u8, kind, ".") or std.mem.eql(u8, kind, "::")) return true;
-    }
-    return false;
-}
-
 fn is_direct_type_wrapper(parent: ts.Node, cur: ts.Node) bool {
     if (ts.ts_node_end_byte(parent) != ts.ts_node_end_byte(cur)) return false;
     if (has_field(parent, "name") or
         has_field(parent, "pattern") or
         has_field(parent, "declarator") or
         has_field(parent, "parameters") or
-        has_field(parent, "element"))
+        has_field(parent, "element") or
+        has_field(parent, "value") or
+        has_field(parent, "operand"))
     {
         return false;
     }
-    if (has_container_delimiter(parent)) return false;
     if (ts.ts_node_named_child_count(parent) == 1) return true;
     const type_field = ts.ts_node_child_by_field_name(parent, "type", 4);
     return !ts.ts_node_is_null(type_field) and ts.ts_node_eq(type_field, cur);
 }
 
-fn unwrap_prefix_wrapper(node: ts.Node) ?ts.Node {
-    var cur = node;
-    for (0..DECLARATION_DEPTH_MAX) |_| {
-        if (is_name_leaf(cur)) return cur;
-        if (has_container_delimiter(cur)) return null;
-        if (ts.ts_node_named_child_count(cur) == 2 and has_member_separator(cur)) return cur;
-        if (ts.ts_node_named_child_count(cur) != 1) return null;
-        const inner = ts.ts_node_named_child(cur, 0);
-        if (ts.ts_node_end_byte(inner) != ts.ts_node_end_byte(cur)) return null;
-        cur = inner;
-    }
-    return null;
+fn node_span_key(node: ts.Node) u64 {
+    return (@as(u64, ts.ts_node_start_byte(node)) << 32) | ts.ts_node_end_byte(node);
 }
 
-fn is_dotted_node(node: ts.Node, depth: u32) bool {
-    if (depth >= DECLARATION_DEPTH_MAX) return false;
-    if (is_name_leaf(node)) return true;
-    if (has_container_delimiter(node)) return false;
-    if (ts.ts_node_named_child_count(node) != 2 or !has_member_separator(node)) return false;
+fn qualified_type_start(
+    parent: ts.Node,
+    rhs: ts.Node,
+    type_spans: *const std.hash_map.Auto(u64, void),
+) ?u32 {
+    if (ts.ts_node_end_byte(parent) != ts.ts_node_end_byte(rhs)) return null;
+    if (ts.ts_node_named_child_count(parent) != 2 or ts.ts_node_child_count(parent) != 3) {
+        return null;
+    }
+    if (!ts.ts_node_eq(ts.ts_node_named_child(parent, 1), rhs)) return null;
+    if (has_field(parent, "type") or
+        has_field(parent, "key") or
+        has_field(parent, "element") or
+        has_field(parent, "parameters"))
+    {
+        return null;
+    }
+    const lhs = ts.ts_node_named_child(parent, 0);
+    if (type_spans.contains(node_span_key(lhs))) return null;
+    return dotted_name_start(lhs, type_spans, 0);
+}
+
+fn dotted_name_start(
+    node: ts.Node,
+    type_spans: *const std.hash_map.Auto(u64, void),
+    depth: u32,
+) ?u32 {
+    if (depth >= DECLARATION_DEPTH_MAX) return null;
+    if (is_name_leaf(node)) return ts.ts_node_start_byte(node);
+    if (ts.ts_node_named_child_count(node) == 1) {
+        const inner = ts.ts_node_named_child(node, 0);
+        if (ts.ts_node_end_byte(inner) == ts.ts_node_end_byte(node)) {
+            return dotted_name_start(inner, type_spans, depth + 1);
+        }
+        return null;
+    }
+    if (ts.ts_node_named_child_count(node) != 2 or ts.ts_node_child_count(node) != 3) return null;
     const lhs = ts.ts_node_named_child(node, 0);
     const rhs = ts.ts_node_named_child(node, 1);
-    return is_name_leaf(rhs) and is_dotted_node(lhs, depth + 1);
+    if (!is_name_leaf(rhs) or type_spans.contains(node_span_key(lhs))) return null;
+    return dotted_name_start(lhs, type_spans, depth + 1);
+}
+
+fn is_in_signature_list(node: ts.Node) bool {
+    const list = ts.ts_node_parent(node);
+    if (ts.ts_node_is_null(list)) return false;
+    const owner = ts.ts_node_parent(list);
+    if (ts.ts_node_is_null(owner)) return false;
+    const params = ts.ts_node_child_by_field_name(owner, "parameters", 10);
+    if (!ts.ts_node_is_null(params) and ts.ts_node_eq(params, list)) return true;
+    const body = ts.ts_node_child_by_field_name(owner, "body", 4);
+    return !ts.ts_node_is_null(body) and !ts.ts_node_eq(body, list);
 }
 
 fn declaration_name_node(parent: ts.Node, type_child: ts.Node) ?ts.Node {
@@ -1358,7 +1370,11 @@ fn declaration_name_node(parent: ts.Node, type_child: ts.Node) ?ts.Node {
         const child = ts.ts_node_child_by_field_name(parent, field.ptr, @intCast(field.len));
         if (!ts.ts_node_is_null(child) and !ts.ts_node_eq(child, type_child)) return child;
     }
-    if (ts.ts_node_named_child_count(parent) == 2) {
+    if (is_in_signature_list(parent) and
+        !has_field(parent, "value") and
+        !has_field(parent, "operand") and
+        ts.ts_node_named_child_count(parent) == 2)
+    {
         const first = ts.ts_node_named_child(parent, 0);
         const second = ts.ts_node_named_child(parent, 1);
         const other = if (ts.ts_node_eq(first, type_child)) second else first;
@@ -1385,6 +1401,7 @@ fn enclosing_body_scope(node: ts.Node) struct { end_line: u32, end_byte: u32 } {
 fn declaration_of_type(
     type_node: ts.Node,
     source: []const u8,
+    type_spans: *const std.hash_map.Auto(u64, void),
 ) ?struct { name: ts.Node, decl: ts.Node, type_name: []const u8 } {
     var type_start = ts.ts_node_start_byte(type_node);
     const type_end = ts.ts_node_end_byte(type_node);
@@ -1392,19 +1409,10 @@ fn declaration_of_type(
     for (0..DECLARATION_DEPTH_MAX) |_| {
         const parent = ts.ts_node_parent(cur);
         if (ts.ts_node_is_null(parent)) return null;
-        if (ts.ts_node_end_byte(parent) == type_end and
-            ts.ts_node_named_child_count(parent) == 2 and
-            ts.ts_node_eq(ts.ts_node_named_child(parent, 1), cur) and
-            has_member_separator(parent) and
-            !has_container_delimiter(parent))
-        {
-            if (unwrap_prefix_wrapper(ts.ts_node_named_child(parent, 0))) |lhs| {
-                if (is_dotted_node(lhs, 0)) {
-                    type_start = ts.ts_node_start_byte(lhs);
-                    cur = parent;
-                    continue;
-                }
-            }
+        if (qualified_type_start(parent, cur, type_spans)) |start| {
+            type_start = start;
+            cur = parent;
+            continue;
         }
         if (!has_field(parent, "parameters")) {
             const type_field = ts.ts_node_child_by_field_name(parent, "type", 4);

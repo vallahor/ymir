@@ -1222,7 +1222,9 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
             \\package kit
             \\type Box struct{}
             \\func (b *Box) Pack() {}
-            \\func run(boxes []Box, by_key map[string]Box, one *Box) {
+            \\func run(boxes []Box, by_key map[string]Box, one *Box, raw any) {
+            \\    _ = raw.(Box)
+            \\    raw.Pack()
             \\    boxes.Pack()
             \\    by_key.Pack()
             \\    one.Pack()
@@ -1279,7 +1281,8 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
             "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
         );
         try testing.expect(!res.failed);
-        // Only the two inner typed calls (`inner` and arrow callback) resolve; outer `x.pack()` does not.
+        // Only the two inner typed calls (`inner` and arrow callback) resolve;
+        // outer `x.pack()` stays unproved.
         try testing.expectEqual(@as(usize, 2), std.mem.count(u8, res.rows_text, "type Box.pack\n"));
         try testing.expect(std.mem.find(u8, res.note, "pack") != null);
     }

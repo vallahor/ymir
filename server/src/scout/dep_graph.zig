@@ -1025,7 +1025,8 @@ const IntoJoin = struct {
                 else
                     std.fs.path.stem(candidate.path);
                 if (!std.mem.eql(u8, type_name, owner)) continue;
-                if (matched != null and !std.mem.eql(u8, candidate.path, matched.?.path)) return null;
+                if (matched != null and
+                    !std.mem.eql(u8, candidate.path, matched.?.path)) return null;
                 matched = candidate;
             }
             place = matched orelse return null;
