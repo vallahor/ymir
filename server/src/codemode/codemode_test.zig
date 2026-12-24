@@ -19031,6 +19031,25 @@ test "codemode huge file: grep and read find the lines, and a search names what 
             .code = "return grep{path=\"big.log\", pattern=\"xx\"}:count()",
             .has = &.{"truncated input: grep gave 50000 of 140000 rows"},
         },
+        // A filter that did not see each row does not say that a row is absent.
+        .{
+            .code = "return grep{path=\"big.log\", pattern=\"^\\\\d+\", extract=true}" ++
+                ":where{match=\"0139999\"}:count()",
+            .is_error = true,
+            .has = &.{ ":where needs every row", "50000 of 140000 rows were read" },
+        },
+        .{
+            .code = "local w = grep{path=\"big.log\", pattern=\"^\\\\d+\", extract=true}\n" ++
+                "return ({{n=\"0139999\"}}):where{n={not_in=w:pluck(\"match\")}}:count()",
+            .is_error = true,
+            .has = &.{"50000 of 140000 rows were read"},
+        },
+        // The rows that were read are enough for the limit.
+        .{
+            .code = "return grep{path=\"big.log\", pattern=\"^\\\\d+\", extract=true}" ++
+                ":where{match=\"0000002\"}:limit(1):count()",
+            .has = &.{"1"},
+        },
         .{
             .code = "return grep{pattern=\"needle\", huge=true}:count()",
             .has = &.{"2"},

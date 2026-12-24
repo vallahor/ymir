@@ -1244,6 +1244,68 @@ pub const Store = struct {
         ));
     }
 
+    /// The rows of a grep that the row limit cut, and the first step that read them as all rows.
+    const CutRows = struct {
+        read: i64,
+        total: i64,
+        reader: ?ChainMethod = null,
+
+        fn of(ev: *Eval, target: *const CompiledTarget, grep: TableId) ?CutRows {
+            if (target.grep_limit != null or target.source.had_explicit_limit) return null;
+            const rows = value.raw_get_str(&ev.o, grep, "rows");
+            const total = value.raw_get_str(&ev.o, grep, "total");
+            if (rows.kind != .table or total.kind != .int) return null;
+            const read = value.raw_len(&ev.o, rows.u.t);
+            if (!value.truthy(value.raw_get_str(&ev.o, grep, "more"))) return null;
+            return if (read < total.u.i) .{ .read = read, .total = total.u.i } else null;
+        }
+
+        /// `more` of the result still shows the cut after a step that keeps each row.
+        fn note_step(cut: *CutRows, method: ChainMethod) void {
+            if (cut.reader != null) return;
+            switch (method) {
+                .select, .rename, .extend, .enumerate, .pick => {},
+                .limit, .take, .offset, .drop => {},
+                else => cut.reader = method,
+            }
+        }
+
+        fn refuse(cut: CutRows, ev: *Eval) LuaFailure!void {
+            const method = cut.reader orelse return;
+            return eval.throw(ev, try ev.arena.print(
+                "grep{{}}: :{t} needs every row, but {d} of {d} rows were read (the row limit). " ++
+                    "Next step: put the condition in pattern=, or narrow path= or glob=.",
+                .{ method, cut.read, cut.total },
+            ));
+        }
+    };
+
+    /// True when the first rows of the result come from the first rows of the input.
+    fn is_row_filter(method: ChainMethod) bool {
+        return switch (method) {
+            .where, .where_any, .having, .filter, .reject, .compact, .extract => true,
+            .select, .rename, .extend, .enumerate, .pick, .pluck, .map, .flat_map => true,
+            .limit, .take, .offset, .drop, .semi_join, .intersect, .anti_join, .except => true,
+            else => false,
+        };
+    }
+
+    /// True when the sink found the row that it looks for, which the rows not read cannot change.
+    fn is_sink_settled(sink: SinkMethod, result: Value) bool {
+        return switch (sink) {
+            .first, .any => value.truthy(result),
+            .none => !value.truthy(result),
+            .count, .sum, .min_by, .max_by => false,
+        };
+    }
+
+    /// True when `result` has the rows that a limit asked for: no later row can change it.
+    fn is_limit_met(ev: *Eval, step: ChainStep, result: Value) bool {
+        if (step.method != .limit and step.method != .take) return false;
+        if (result.kind != .table or step.args.len == 0 or step.args[0].kind != .int) return false;
+        return value.raw_len(&ev.o, result.u.t) >= step.args[0].u.i;
+    }
+
     /// Says in a footer note what the steps that run in Lua cannot learn from `test_block`:
     /// it is false in each row of a file with no test form, and nil where no tree gave the row.
     fn check_test_scope(
@@ -1308,12 +1370,18 @@ pub const Store = struct {
         else
             NIL;
         var post_truncated = false;
+        var cut: ?CutRows = if (grep_val.kind == .table) .of(ev, target, grep_val.u.t) else null;
         for (target.post_steps) |step| {
             const before_len: i64 = if (cur.kind == .table) blk: {
                 const rv = value.raw_get_str(&ev.o, cur.u.t, "rows");
                 break :blk if (rv.kind == .table) value.raw_len(&ev.o, rv.u.t) else value.raw_len(&ev.o, cur.u.t);
             } else 0;
             cur = try run_post_step(ev, cur, @tagName(step.method), step.args);
+            if (cut) |*rows| {
+                rows.note_step(step.method);
+                if (!is_row_filter(step.method)) try rows.refuse(ev);
+                if (is_limit_met(ev, step, cur)) cut = null;
+            }
             if ((step.method == .take or step.method == .limit) and cur.kind == .table) {
                 const after_len = value.raw_len(&ev.o, cur.u.t);
                 if (after_len < before_len) post_truncated = true;
@@ -1321,6 +1389,7 @@ pub const Store = struct {
         }
         if (target.sink) |s| {
             cur = try run_post_step(ev, cur, @tagName(s.method), s.args);
+            if (cut != null and is_sink_settled(s.method, cur)) cut = null;
         } else if (target.wrap_grep_collection and target.post_steps.len > 0 and
             cur.kind == .table and !value.is_soft_error(&ev.o, cur))
         {
@@ -1334,6 +1403,7 @@ pub const Store = struct {
                 orig_skipped,
             );
         }
+        if (cut) |rows| try rows.refuse(ev);
         if (target.target_table == .none) {
             target.sink_result = cur;
             return;
