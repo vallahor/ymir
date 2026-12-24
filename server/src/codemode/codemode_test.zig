@@ -8342,6 +8342,17 @@ test "codemode grep: a named group with the name of a row column is refused" {
     }
 }
 
+test "codemode joins: a left join keeps the right key, which is nil in a row with no match" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const rows = "local j = ({{k=\"x\"},{k=\"y\"}}):left_join({{b=\"x\",w=1}}, {on={k=\"b\"}";
+    try tree.expect_text("1", rows ++ "})\n" ++
+        "return j:where(function(r) return r.b == nil end):count()");
+    try tree.expect_text("2", rows ++ ", drop_rk=true})\n" ++
+        "return j:where(function(r) return r.b == nil end):count()");
+}
+
 /// One small tree for the glob contract. Each source file defines, calls and imports `mark`.
 const GLOB_TREE = [_][]const u8{
     "top.zig",            "top_test.zig",     "tests/root.zig", "src/main.zig",
@@ -8762,11 +8773,11 @@ test "codemode stream: the rows of a join keep the test_block of both sides" {
         \\local inside = both:where{test_block=true}
         \\return "left " .. inside:map(function(r) return r.path .. r.line end):join(",")
     );
-    // The other name of the key takes `path` out of the joined row.
+    // `drop_rk` takes `path` out of the joined row.
     try expect_streamed_marks("right 3 out 1 other 1", 2,
         \\local names = {{file="mark.zig"}, {file="none.zig"}}
         \\local g = grep{pattern="mark", path="."}
-        \\local both = ({names[1], names[2]}):left_join(g, {on={file="path"}})
+        \\local both = ({names[1], names[2]}):left_join(g, {on={file="path"}, drop_rk=true})
         \\local inside = both:where{test_block=true}:map(function(r) return r.line end):join(",")
         \\local out = both:where{test_block=false}:count()
         \\local other = both:where(function(r) return r.test_block == nil end):count()
