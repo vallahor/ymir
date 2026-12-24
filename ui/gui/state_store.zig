@@ -94,12 +94,13 @@ pub const Store = struct {
     }
 
     pub fn save(store: *Store, io: Io, gpa: Allocator, state: *const schema.State) Error!void {
-        const bytes = schema.encode(gpa, state) catch |err| switch (err) {
-            error.TooLarge => return error.StateTooLarge,
-            else => |rest| return rest,
-        };
+        const bytes = try encode(gpa, state);
         defer gpa.free(bytes);
-        if (bytes.len > FILE_BYTES_MAX) return error.StateTooLarge;
+        return store.write(io, bytes);
+    }
+
+    /// `bytes`: a state from `encode`.
+    pub fn write(store: *Store, io: Io, bytes: []const u8) Error!void {
         if (store.db) |db| return put(io, db, bytes);
         var file = store.dir.createFileAtomic(io, LOOSE, .{
             .replace = true,
@@ -213,7 +214,17 @@ fn seed_state(dir: Dir, io: Io, arena: Allocator) Error!?schema.State {
     return try parse(arena, bytes);
 }
 
-fn parse(arena: Allocator, bytes: []const u8) Error!schema.State {
+pub fn encode(gpa: Allocator, state: *const schema.State) Error![]u8 {
+    const bytes = schema.encode(gpa, state) catch |err| switch (err) {
+        error.TooLarge => return error.StateTooLarge,
+        else => |rest| return rest,
+    };
+    errdefer gpa.free(bytes);
+    if (bytes.len > FILE_BYTES_MAX) return error.StateTooLarge;
+    return bytes;
+}
+
+pub fn parse(arena: Allocator, bytes: []const u8) Error!schema.State {
     return schema.decode(arena, bytes) catch |err| switch (err) {
         error.TooLarge => error.StateTooLarge,
         else => |rest| rest,

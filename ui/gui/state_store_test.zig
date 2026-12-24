@@ -207,6 +207,92 @@ test "GUI state: a saved image draft reaches the next prompt after reopen" {
     try testing.expect(!try removed.step());
 }
 
+// `close` alone writes nothing: the app ends as after a crash.
+test "GUI state: the waiting prompts and the draft survive a crash" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const data = "\x89PNG\r\n\x1a\n" ++ "queued image";
+    {
+        var p = try Persistence.open(gpa, io, &f.env, false);
+        defer p.close(io);
+        var app = App.init(gpa);
+        defer app.deinit();
+        try p.restore(&app, f.root);
+        try p.restore_queues(io, &app);
+        try app.switch_session("s_open", .created);
+        var buffer: [256]u8 = undefined;
+        const chip = try app.composer.images.insert(gpa, &buffer, .{
+            .data = data,
+            .source = "queued.png",
+            .text = "",
+            .caret = 0,
+        });
+        const open = try app.queues.get(gpa, "s_open");
+        for ([_][]const u8{ "first", chip, "sent before the crash" }) |body| {
+            try open.reserve_prompt(gpa, body);
+            _ = open.push(body);
+        }
+        const parked = try app.queues.get(gpa, "s_parked");
+        try parked.reserve_prompt(gpa, "parked");
+        _ = parked.push("parked");
+        // The prompts are saved at once, the draft after the delay.
+        app.composer.set_text("half a thought");
+        try testing.expectEqual(2_000, p.save_running(io, gpa, &app, true, 1_000));
+        app.queues.find("s_open").?.remove(2, .local);
+        // The box shows the text of a queued prompt: the draft is still the text of the user.
+        try app.composer.stash.ensureTotalCapacity(gpa, app.composer.len);
+        app.composer.begin_edit(gpa, .{ .queue = app.queues.find("s_open").?.keys[0] }, "first");
+        try testing.expectEqual(1_000, p.save_running(io, gpa, &app, true, 2_000));
+        try testing.expectEqual(null, p.save_running(io, gpa, &app, false, 3_000));
+        try testing.expectEqual(null, p.save_running(io, gpa, &app, false, 9_000));
+
+        // A second window does not get the prompts that the first one can still send.
+        const previous = quiet_warnings();
+        defer testing.log_level = previous;
+        var second = try Persistence.open(gpa, io, &f.env, false);
+        defer second.close(io);
+        var other = App.init(gpa);
+        defer other.deinit();
+        try second.restore_queues(io, &other);
+        try testing.expectEqual(0, other.queues.slots.items.len);
+        try testing.expectEqual(null, second.save_running(io, gpa, &other, true, 1_000));
+    }
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    var app = App.init(gpa);
+    defer app.deinit();
+    try p.restore(&app, f.root);
+    try p.restore_queues(io, &app);
+    try app.switch_session("s_open", .existing);
+    try testing.expectEqualStrings("half a thought", app.composer.text());
+    const q = app.queues.find("s_open") orelse return error.NoQueue;
+    try testing.expectEqual(2, q.count);
+    try testing.expect(q.waits_for_user());
+    try testing.expectEqualStrings("first", q.text(0));
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const input = try app.composer.images.payload(scratch.allocator(), q.text(1));
+    const images = input.images orelse return error.NoImages;
+    try testing.expectEqual(1, images.len);
+    try testing.expectEqualStrings("image/png", images[0].mime_type);
+    const parked = app.queues.find("s_parked") orelse return error.NoQueue;
+    try testing.expectEqualStrings("parked", parked.text(0));
+
+    q.remove(1, .local);
+    q.remove(0, .local);
+    parked.remove(0, .local);
+    _ = p.save_running(io, gpa, &app, true, 1_000);
+    for ([_][:0]const u8{
+        "SELECT 1 FROM queue WHERE pos >= 0",
+        "SELECT 1 FROM queue_image",
+        "SELECT 1 FROM kv WHERE key LIKE 'gui:queue-image-marks:%'",
+    }) |sql| {
+        var left = try p.store.?.db.?.prepare(sql);
+        defer left.finalize();
+        try testing.expect(!try left.step());
+    }
+}
+
 test "GUI state Zig decision: interactive uses the server root, not SDL preferences" {
     var f = try Fixture.init();
     defer f.deinit();

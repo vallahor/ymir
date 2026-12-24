@@ -293,8 +293,10 @@ pub fn restore_with_images(
         _ = scratch.reset(.retain_capacity);
         const key = draft.key.bytes;
         if (key.len == 0) continue;
+        const pos = draft_images.DRAFT_POS;
+        const memory = scratch.allocator();
         const restored = if (db) |database|
-            draft_images.load(database, scratch.allocator(), app, key) catch |err| switch (err) {
+            draft_images.load(database, memory, app, key, pos) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => blk: {
                     std.log.warn("cannot load draft images: {t}", .{err});
@@ -546,12 +548,10 @@ pub fn capture(
         const left_ms = if (draft.at_ms > 0) draft.at_ms else now_ms;
         try capture_draft(arena, &drafts, state, key, stored, value.len, left_ms);
     }
-    const browsing = composer.history_cursor != null;
-    const value = if (browsing) composer.draft.items else composer.text();
-    const caret = if (browsing) composer.draft_caret else composer.caret_to orelse composer.caret;
+    const own = composer.own_draft();
     const key = app.current() orelse try arena.print("new:{s}", .{project_root});
-    const stored = try composer.images.draft_text(arena, .{ .text = value, .caret = caret });
-    try capture_draft(arena, &drafts, state, key, stored, value.len, now_ms);
+    const stored = try composer.images.draft_text(arena, .{ .text = own.text, .caret = own.caret });
+    try capture_draft(arena, &drafts, state, key, stored, own.text.len, now_ms);
     next.drafts = drafts.items;
     next.dock = if (screens.state.docks_kept(&app.ui_state.docks))
         .{ .docks = app.ui_state.docks }

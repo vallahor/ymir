@@ -248,7 +248,7 @@ fn begin_turn_start(
     slot.turn_start = pts;
     // A send from the draft answers the pause, and a row does when the failed prompt is still a
     // row. While its text is in the draft, Send now sends one row and the others wait.
-    if (from_composer or (local_key != .none and q.paused == .row)) q.paused = .none;
+    if (from_composer or (local_key != .none and q.paused != .draft)) q.paused = .none;
     q.due = false;
     if (app.current()) |cur| {
         if (std.mem.eql(u8, cur, session)) {

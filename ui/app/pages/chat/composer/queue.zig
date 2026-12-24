@@ -34,8 +34,9 @@ pub const Action = struct {
 };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 /// Why the rows wait for the user. `row`: the prompt that failed is still a row. `draft`: its
-/// text left the queue, so the next prompt from the draft goes before the rows.
-pub const Pause = enum { none, row, draft };
+/// text left the queue, so the next prompt from the draft goes before the rows. `restart`: the
+/// rows come from an earlier run of the app.
+pub const Pause = enum { none, row, draft, restart };
 /// What the queue needs to draw a queued message's images, for one draw call.
 pub const Thumbs = struct {
     gpa: Allocator,
@@ -1329,8 +1330,11 @@ const WAITS = "Waits for you";
 /// Send now cannot go while an unconfirmed action is not checked.
 fn send_tip(q: *const Queue) []const u8 {
     if (q.hold.kind != .none) return "Waits for the unconfirmed text below: check that first";
-    if (q.paused != .none) return "A prompt did not go, so the rows wait. Sends this one now";
-    return "Send now";
+    return switch (q.paused) {
+        .none => "Send now",
+        .row, .draft => "A prompt did not go, so the rows wait. Sends this one now",
+        .restart => "The app closed before these went, so the rows wait. Sends this one now",
+    };
 }
 
 /// A local steer never went to the agent; a remote one is taken back from it.

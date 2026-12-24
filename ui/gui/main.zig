@@ -785,6 +785,7 @@ fn app_screen(
     const exe_len = std.process.executablePath(io, &exe_buffer) catch 0;
     app.settings_window.set_executable(exe_buffer[0..exe_len], init.environ_map.get("HOME") orelse "");
     try persistence.restore(app, project_folder);
+    try persistence.restore_queues(io, app);
     try persistence.restore_subagents(io, app);
     set_rebuild_source(app, io, init.environ_map);
     app.alert_state.env_override = ymir_app.dialogs.AlertState.parse_env(
@@ -837,6 +838,7 @@ fn app_screen(
     const reason = while (true) {
         switch (try app_loop(renderer, ctx, app, connection, &arena_state, .{
             .frames_max = options.frames_max,
+            .persistence = &persistence,
             .report = report_or_null,
             .memory = if (options.perf_hud) memory else null,
             .err_out = err_out,
@@ -910,6 +912,7 @@ fn quit_of(go: ymir_app.QuitDialog.Go) gui.exit_report.QuitReason {
 
 const Loop = struct {
     frames_max: ?u32,
+    persistence: *@import("state_store").Persistence,
     report: ?*gui.frame_stats.Report,
     /// The allocator boundary that counts the perf HUD's allocations per frame; null when off.
     memory: ?*gui.frame_stats.CountingAllocator = null,
@@ -1384,6 +1387,11 @@ fn app_loop(
             timeout_ms = @min(timeout_ms orelse delay, delay);
         }
         if (floats.delay()) |delay| timeout_ms = @min(timeout_ms orelse delay, delay);
+        const changed = main_drew or pending != null;
+        const kept = loop.persistence;
+        if (kept.save_running(renderer.io, app.gpa, app, changed, loop_now)) |delay| {
+            timeout_ms = @min(timeout_ms orelse delay, delay);
+        }
         if (loop.report) |report| try report.wait(timeout_ms);
         // A live edge drag draws its frames from inside this wait.
         const others = floats.renderers();

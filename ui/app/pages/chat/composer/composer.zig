@@ -669,6 +669,17 @@ pub const Composer = struct {
         composer.clear_notice();
     }
 
+    /// The text of the user, also while the box shows a queued message or an earlier prompt.
+    pub fn own_draft(composer: *const Composer) Images.Draft {
+        if (composer.editing != .none) {
+            return .{ .text = composer.stash.items, .caret = composer.stash_caret };
+        }
+        if (composer.history_cursor != null) {
+            return .{ .text = composer.draft.items, .caret = composer.draft_caret };
+        }
+        return .{ .text = composer.text(), .caret = composer.caret_to orelse composer.caret };
+    }
+
     pub fn restore(
         composer: *Composer,
         gpa: Allocator,
@@ -1673,12 +1684,7 @@ pub const Composer = struct {
         to: ?[]const u8,
     ) ?drafts_file.Full {
         // An edit of a queued message goes back to the queue: the stash is the user's text.
-        const own = if (composer.editing != .none)
-            composer.stash.items
-        else if (composer.history_cursor != null)
-            composer.draft.items
-        else
-            composer.text();
+        const own = composer.own_draft().text;
         if (std.mem.trim(u8, own, " \t\r\n").len == 0) return null;
         var count: u32 = 0;
         var bytes: u64 = 0;
