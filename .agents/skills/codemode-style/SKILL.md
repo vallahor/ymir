@@ -243,7 +243,7 @@ matches in one pass, `:or_else(val|fn)` on any value (table, nil, primitive) to 
 - Compact FP NO->DO (never `for`/`ipairs`/`pairs`/`while` loops):
   `for/ipairs` -> `xs:where(p):map(f)` | line/diff scan -> `s:re_find_all([=r[(?m-s)^.*p.*$]=r])`
   or `:reduce(a,fn)` | count/map -> `:agg()` / `:entries()` | multi-file IO -> `read{path=ps}` /
-  `grep{path=ps}`.
+  `grep{path=ps}` | defs regex `grep{}` -> `symbols{path=p, name={"f","T"}, body=true}` (works on external paths too).
 `git{}` report mode and argv mode both return `{ok, exit, text, stdout, stderr}` (run string ops on `.stdout`, e.g. `g.stdout:split("\n")`, not `g:split`); `run{}` returns `{ok, exit, state, text, tail, ms, job?}` (no `.stdout`; prefer `timeout=N` over `background=true`; `ok = true` only when `exit == 0`); `read{path=p, lines={{a,b},{c,d}}}` returns `{mode, entries={{first,last,content,lines,text}}, text, total}` (no top-level `.lines`), `read{path=p, tail=N}` (without `match=`) refreshes read state, `read{qid=g.qid}` on a 0-hit handle returns empty `items={}`, and `paths`/`qid` cannot combine with `lines=`; `wait{mail=true}` returns a table `{woke, text, why?}`.
 ```lua
 return {
@@ -275,8 +275,9 @@ edit{
   },
 }
 ```
-### CM7b. Bulk replace-all (`edit{}` with `find`/`with` or `steps`)
+### CM7b. Single-file anchor & bulk replace (`edit{}` with `find`/`with` or `steps`)
 
+- **Preferred for unique single-site edits (no `#tag` counting needed):** `edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}` or atomic multi-hunk `steps={{find=..., with=...}, ...}`. Updates read-state automatically.
 - **Single pattern replace-all (no `steps` needed):** replaces every occurrence of `find` with `with`
   in one file (`path=`) or many (`paths=`/`glob=`/`qid=`). Add `kinds={"code"}` to skip comments and
   strings via Tree-sitter.

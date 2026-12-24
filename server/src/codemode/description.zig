@@ -946,7 +946,7 @@ test "codemode description: structural integrity guards against prompt truncatio
         "plan{title,steps={\"...\"}} | " ++
             "plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
     ) != null);
-    try testing.expect(std.mem.find(u8, main_desc, "  bulk: edit{") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "  anchor/bulk (") != null);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
 
     const orch_desc = try build(arena, .{ .form = .orchestrator });
@@ -1163,7 +1163,12 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, ":parse_files(") != null);
     try testing.expect(std.mem.find(u8, both, ":sections(") != null);
     try testing.expect(std.mem.find(u8, both, ":extract(") != null);
-    try testing.expect(std.mem.find(u8, both, "batch in edits={}") != null);
+    try testing.expect(std.mem.find(u8, both, "anchor find/with+expect=1") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        both,
+        "defs regex grep->symbols{name={...}, body=true}",
+    ) != null);
     try testing.expect(std.mem.find(u8, both, "cached 1x pushdown scan") != null);
     try testing.expect(std.mem.find(
         u8,

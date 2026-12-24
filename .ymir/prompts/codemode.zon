@@ -1,9 +1,9 @@
 .{
     .query_recipe =
     \\- Never used, in the whole repository; a use is a name in an import list: local d = grep{pattern=[=r[^export const (?<name>\w+)]=r], path="src/icons.ts", extract=true}; local u = grep{pattern=[=r[(?s)\{([^{}]*)\}\s*from\s*["'][^"']*/icons["']]=r], kinds={"code"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\w+]=r]) end); return {dead=d:where{name={not_in=u}}:select{"name","line"}}
-    \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps
+    \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps | defs regex grep->symbols{name={...}, body=true}
     \\- Batch: return {a=read{path="a"}.text, uses=grep{pattern="name"}:limit(20), tests=files{glob="*test*"}:limit(20)}
-    \\- Whole defs: symbols{name={"f","T"}, body=true} | grep{pattern="text", body=true}
+    \\- Whole defs: symbols{path=p, name={"f","T"}, body=true} (defs/types, incl. external paths) | grep{pattern="text", body=true} (literals/errors)
     \\- One scan, several answers: local c = symbols{kind="calls", path="src", glob="!*test*"}; c:where{leaf="open"}:count(); c:agg("leaf", {n="count", files="count_distinct(path)"}, "-n"):limit(15)
     \\- Many files: files{glob="**/package.json"}:parse_files({json=true}):select{"path","name"}
     \\- Limits: 32768 rows/list, 65536/Lua step; huge trees stop early (partial=true). Push :where{..}/:agg/:count before Lua fns; scope path=.
@@ -50,9 +50,9 @@
     .core_edit =
     \\
     \\Edit, FS & Exec tools:
-    \\- edit (positional OR bulk, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} (.text has new N#tag lines):
+    \\- edit (anchor/bulk OR positional, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} (.text has new N#tag lines):
+    \\  anchor/bulk (preferred when snippet is unique; no #tag needed): edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$, NOT %1; expect=1 guards single-site anchor; steps= atomic).
     \\  positional: edit{path, lines={a,b}|{"a#tag","b#tag"}|line=N|"N#tag", replace|before|after, edits?, seen?, force?, dry?} (replace="" deletes; "\n" blank; before/after need line=; seen=true plain ints).
-    \\  bulk: edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$, NOT %1; steps= atomic).
     \\- write{path, content} -> str receipt; write{path, append="text"}.
     \\- FS/Utils (no shell; argv or named keys; never throw; help{load="fs"}): mv|cp|mkdir|rm|chmod|ln|touch ->{ok,op,paths,count,dry,text,error?} | stat{path} | disk_free{path?} | du|sha256|which{...}(found,path?)|diff{"-u","a","b"}|diff{a_text=,b_text=}(changed,patch)|tar|unzip ->{ok,text,...}.
     \\- git{"status","-s"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (string ops on .stdout; help{load="git"}).
