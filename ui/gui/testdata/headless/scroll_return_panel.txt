@@ -1,5 +1,6 @@
 # Each session keeps its side panel: a visit to a session with the other panel state, and so
 # another chat width, gives the chat its place and its width back.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

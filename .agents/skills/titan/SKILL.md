@@ -65,7 +65,8 @@ a source file.
 ### Add a screen to a route tree
 
 `titan.route` keeps one instance of state for each page (`docs/titan/routes.md`; example:
-`ui/ymui/titan/route/notes/`). `ui/app/` has no route tree yet: there, use the folders of section 1.
+`ui/ymui/titan/route/notes/`). The tree of ymir is `ui/app/routes.zig`. The old screens draw through
+`ui/app/legacy.zig` until they become pages: to change one of them, use the folders of section 1.
 
 1. Add one line to the tree, in the layout that contains the screen.
 2. Make the file: `const Cx = app.Cx(@This());` and `draw`. Run `zig build check`. The compiler

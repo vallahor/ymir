@@ -1,5 +1,6 @@
 # The host refuses six reads of the older messages at the return to a kept place: the nearest
 # loaded messages and one notice show at once, and a page that comes later moves nothing.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

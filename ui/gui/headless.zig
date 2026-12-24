@@ -580,7 +580,8 @@ pub const Command = union(enum) {
     clip,
     /// `advance MS`: the app's clock jumps MS ahead.
     advance: u32,
-    /// `disk-free GB`: the free disk size that the app reads from now on, at once.
+    /// `disk-free GB`: the free disk size that the app reads from now on, at once. On the first
+    /// line it acts before the first frame, also in a real run, which else reads the volume.
     disk_free: u32,
     /// `fake-model PROVIDER MODEL`: the open session runs this model from now on.
     fake_model: struct { provider: Span, model: Span },

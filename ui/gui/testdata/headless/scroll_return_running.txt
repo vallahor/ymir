@@ -1,5 +1,6 @@
 # An agent that writes its answer all the time: a chat that the user scrolled up keeps its place
 # over a visit to another session, and the answer is still coming at the return.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

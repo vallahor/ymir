@@ -92,8 +92,37 @@ const SETTLE_POLL_MS = 4;
 const JOB_TIMEOUT_MS = 10_000;
 /// Starting virtual clock for scripted runs: above zero so `0` keeps its unset meaning in timers.
 const VIRTUAL_CLOCK_START_MS: u64 = 1_000_000;
-/// The free bytes that a scripted run reads: no warning, and the same frame on each machine.
+/// The free bytes that a run with no real host reads: no warning, and the same frame on each
+/// machine.
 const SCRIPT_DISK_FREE: u64 = 100 << 30;
+
+/// The free bytes that the app reads before the first command; null: the size of the volume.
+/// A `disk-free` on the first line acts here, because the low disk notice stays when it is shown
+/// and the first frames come before the script starts.
+fn first_disk_free(script: *const headless.Script, real: bool) ?u64 {
+    const commands = script.entries.items(.command);
+    if (commands.len > 0 and commands[0] == .disk_free) {
+        return @as(u64, commands[0].disk_free) << 30;
+    }
+    return if (real) null else SCRIPT_DISK_FREE;
+}
+
+test "headless run: a real run reads the volume unless its script starts with disk-free" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { source: []const u8, scripted: ?u64, real: ?u64 }{
+        .{ .source = "size 800 600", .scripted = SCRIPT_DISK_FREE, .real = null },
+        .{ .source = "size 800 600\ndisk-free 14", .scripted = SCRIPT_DISK_FREE, .real = null },
+        .{ .source = "# note\ndisk-free 14\nquit", .scripted = 14 << 30, .real = 14 << 30 },
+        .{ .source = "", .scripted = SCRIPT_DISK_FREE, .real = null },
+    };
+    for (cases) |case| {
+        var diagnostics: headless.Diagnostics = .{};
+        var script = try headless.parse(gpa, std.testing.io, case.source, "", &diagnostics);
+        defer script.deinit(gpa);
+        try std.testing.expectEqual(case.scripted, first_disk_free(&script, false));
+        try std.testing.expectEqual(case.real, first_disk_free(&script, true));
+    }
+}
 /// The frames a settle runs before SETTLE_MS can end it: the frame that takes the input, the
 /// frame that draws its result and a redo. A Debug frame over the Settings modal can take
 /// longer than SETTLE_MS, and the drawn frame must still show what the input changed.
@@ -4775,7 +4804,7 @@ pub fn run(
     app.terminals.available = @import("TerminalRuntime.zig").supported;
     app.set_project_root(project_root);
     app.set_project(std.fs.path.basename(project_root));
-    app.status.disk_free_fixed = SCRIPT_DISK_FREE;
+    app.status.disk_free_fixed = first_disk_free(&script, options.real);
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }

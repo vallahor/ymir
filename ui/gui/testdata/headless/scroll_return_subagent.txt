@@ -1,5 +1,6 @@
 # A subagent tab and the main chat of one session, both scrolled up: each keeps its place over a
 # visit to another session. The session comes back with its main chat on screen.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

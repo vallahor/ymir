@@ -1,5 +1,6 @@
 # A running agent and a prompt that waits in the queue: the queue that comes back with the
 # session does not move the chat that the user scrolled up.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000
