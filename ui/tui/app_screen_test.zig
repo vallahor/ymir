@@ -4953,6 +4953,66 @@ test "tui queue edit: steer edit preserves mode/before, Escape restores original
     try rig.wait_for("Unknown command: /not-a-cmd");
     try expect_prompt(&rig, "my draft");
     try rig.wait_gone("Editing queued");
+
+    // (f) Rejected `before` (older runner invalid_params) retries once without `before`
+    // on both save (Enter) and cancel (Escape).
+    try send_queue(&rig, 12, q1 ++ "," ++ q2_ed ++ "," ++ q3);
+    try rig.wait_for("[queued] later queued");
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\x1b[A");
+    try rig.wait_for("> [steer, not read] second steer edited");
+    try write_all(master, "\r");
+    const cancel7 = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings("q_2b", cancel7.params.object.get("id").?.string);
+    try respond(rig.peer, cancel7.id, "{\"seq\":13}");
+    try send_queue(&rig, 13, q1 ++ "," ++ q3);
+    try expect_prompt(&rig, "second steer edited");
+
+    try write_all(master, " fallback\r");
+    const save_before = try request(rig.peer, arena, .@"turn/start");
+    try testing.expectEqualStrings("q_3", save_before.params.object.get("before").?.string);
+    try respond_error(rig.peer, save_before.id, "invalid_params", "send it without `before`");
+    const save_retry = try request(rig.peer, arena, .@"turn/start");
+    try testing.expectEqualStrings(
+        "second steer edited fallback",
+        save_retry.params.object.get("input").?.object.get("text").?.string,
+    );
+    try testing.expectEqualStrings("steer", save_retry.params.object.get("mode").?.string);
+    try testing.expect(save_retry.params.object.get("before") == null);
+    try respond(rig.peer, save_retry.id, "{\"item\":\"u_5\",\"queued\":true,\"seq\":14}");
+    try send_queue(&rig, 14, q1 ++ "," ++ q2_ed ++ "," ++ q3);
+    try expect_prompt(&rig, "my draft");
+    try rig.wait_gone("Editing steer");
+
+    // Same fallback on Escape.
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\x1b[A");
+    try rig.wait_for("> [steer, not read] second steer edited");
+    try write_all(master, "\r");
+    const cancel8 = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings("q_2b", cancel8.params.object.get("id").?.string);
+    try respond(rig.peer, cancel8.id, "{\"seq\":15}");
+    try send_queue(&rig, 15, q1 ++ "," ++ q3);
+    try expect_prompt(&rig, "second steer edited");
+
+    try write_all(master, " discard\x1b");
+    const esc_before = try request(rig.peer, arena, .@"turn/start");
+    try testing.expectEqualStrings("q_3", esc_before.params.object.get("before").?.string);
+    try respond_error(rig.peer, esc_before.id, "invalid_params", "send it without `before`");
+    const esc_retry = try request(rig.peer, arena, .@"turn/start");
+    try testing.expectEqualStrings(
+        "second steer edited",
+        esc_retry.params.object.get("input").?.object.get("text").?.string,
+    );
+    try testing.expectEqualStrings("steer", esc_retry.params.object.get("mode").?.string);
+    try testing.expect(esc_retry.params.object.get("before") == null);
+    try respond(rig.peer, esc_retry.id, "{\"item\":\"u_6\",\"queued\":true,\"seq\":16}");
+    try send_queue(&rig, 16, q1 ++ "," ++ q2_ed ++ "," ++ q3);
+    try expect_prompt(&rig, "my draft");
+    try rig.wait_gone("Editing steer");
+
     try write_all(master, "\x15");
     try expect_prompt(&rig, "");
     try rig.quit();

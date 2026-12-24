@@ -1263,6 +1263,24 @@ fn finish_queue_edit_restore_draft(app: *App) void {
     edit_state.deinit(app.gpa);
 }
 
+fn start_turn_with_before_fallback(
+    client: *Client,
+    arena: Allocator,
+    params: wire.TurnStartParams,
+) Error!wire.TurnStartResult {
+    return client.call(arena, .@"turn/start", params) catch |err| switch (err) {
+        error.Remote => {
+            if (params.before != null and client.last_error.kind == .invalid_params) {
+                var fallback = params;
+                fallback.before = null;
+                return client.call(arena, .@"turn/start", fallback);
+            }
+            return err;
+        },
+        else => return err,
+    };
+}
+
 fn cancel_queue_edit(app: *App, client: *Client, arena: Allocator) Error!void {
     const edit_state = if (app.queue_edit) |*qe| qe else return;
     if (app.session_len == 0) {
@@ -1271,7 +1289,7 @@ fn cancel_queue_edit(app: *App, client: *Client, arena: Allocator) Error!void {
         return;
     }
     const orig_images = try edit_state.original_images.wire_images(arena);
-    const started = client.call(arena, .@"turn/start", .{
+    const started = start_turn_with_before_fallback(client, arena, .{
         .session = app.session(),
         .input = .{
             .text = edit_state.original_text,
@@ -2351,7 +2369,7 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
         if (app.session_len == 0) try app.create(client, arena);
         const effective_mode = if (app.queue_edit) |qe| qe.mode else mode;
         const before_id: ?[]const u8 = if (app.queue_edit) |*qe| qe.before() else null;
-        const started = try client.call(arena, .@"turn/start", .{
+        const started = try start_turn_with_before_fallback(client, arena, .{
             .session = app.session(),
             .input = .{ .text = prompt, .images = try app.attachments.wire_images(arena) },
             .mode = effective_mode,
