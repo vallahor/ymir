@@ -103,6 +103,7 @@ const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
 const tree_print = @import("../agent/tree_print.zig");
 const Finder = @import("../scout/finder.zig");
+const repo_query = @import("../scout/repo_query.zig");
 const TestScope = @import("../scout/test_scope.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
@@ -3972,9 +3973,16 @@ fn lazy_note_partial(
     const test_note = value.raw_get_str(&ev.o, tbl, "test_note");
     if (test_note.kind == .string) try lazy_note(ev, value.as_str(&ev.o, test_note));
     const partial_v = value.raw_get_str(&ev.o, tbl, "partial");
-    const is_partial = partial_v.kind == .bool and partial_v.u.b;
+    const is_marked = partial_v.kind == .bool and partial_v.u.b;
     const more_v = value.raw_get_str(&ev.o, tbl, "more");
     const is_more = more_v.kind == .bool and more_v.u.b;
+    // `PathSplit.mark` told of the missing paths of a grep; only a cut of its rows is left.
+    const is_grep = value.raw_get_str(&ev.o, fields, "pattern").kind != .nil or
+        value.raw_get_str(&ev.o, fields, "patterns").kind != .nil;
+    const is_told = is_marked and is_grep and
+        try missing_scope_path(ev, runner, fields) != null;
+    if (is_told and !(is_more and has_post)) return;
+    const is_partial = is_marked and !is_told;
     const scope = try format_lazy_scope(ev, runner, fields, helper);
     if (!is_partial and !(is_more and has_post)) {
         if (!is_raw_source) {
@@ -13343,8 +13351,11 @@ const PathSplit = struct {
     missing: []const []const u8 = &.{},
 
     /// Splits a list that has both kinds. Any other list stays whole in `present`: with no path
-    /// that exists the call fails and names the first one.
-    fn of(runner: *Runner, paths: []const []const u8) Allocator.Error!PathSplit {
+    /// that exists the call fails and names the first one, and so it does inside try(), which
+    /// takes the error. Call it after the gate of the call.
+    fn of(ev: *Eval, paths: []const []const u8) Allocator.Error!PathSplit {
+        if (ev.protected > 0) return .{ .present = paths };
+        const runner = runner_of(ev);
         const io = runner.options.io orelse return .{ .present = paths };
         if (runner.options.root.len == 0 or paths.len < 2) return .{ .present = paths };
         var present: std.ArrayList([]const u8) = .empty;
@@ -13357,8 +13368,8 @@ const PathSplit = struct {
         return .{ .present = present.items, .missing = missing.items };
     }
 
-    /// Tells that `result` has only the rows of the paths that exist. Outside try() it is a
-    /// failed read for the calls that write.
+    /// Tells that `result` has only the rows of the paths that exist. For the calls that write
+    /// it is a failed read.
     fn mark(split: PathSplit, ev: *Eval, tool: []const u8, result: TableId) LuaFailure!void {
         assert(split.missing.len > 0);
         const runner = runner_of(ev);
@@ -13380,8 +13391,8 @@ const PathSplit = struct {
     }
 };
 
-/// Notes for a scan with no row: each pattern of its `glob` that names a folder the scan does
-/// not enter, and the call that works.
+/// The reason for a files{} or symbols{} scan with no row, when it is in the `glob`.
+/// `execute_unified_grep` does this for grep{}.
 fn lazy_note_scope(ev: *Eval, tbl: TableId, fields: TableId) LuaFailure!void {
     const totals = value.raw_get_str(&ev.o, tbl, "totals");
     const counted = if (totals.kind == .table)
@@ -13389,10 +13400,9 @@ fn lazy_note_scope(ev: *Eval, tbl: TableId, fields: TableId) LuaFailure!void {
     else
         value.raw_get_str(&ev.o, tbl, "total");
     if (counted.kind != .int or counted.u.i != 0) return;
-    const runner = runner_of(ev);
     const paths = try scope_texts(ev, value.raw_get_str(&ev.o, fields, "path"));
-    for (try scope_texts(ev, value.raw_get_str(&ev.o, fields, "glob"))) |glob|
-        try note_unentered_glob(runner, paths, glob);
+    const globs = try scope_texts(ev, value.raw_get_str(&ev.o, fields, "glob"));
+    try note_unentered_glob(runner_of(ev), paths, try std.mem.join(ev.arena, ",", globs));
 }
 
 /// The texts of a `path` or `glob` field: one string, or a list.
@@ -13402,106 +13412,179 @@ fn scope_texts(ev: *Eval, field: Value) LuaFailure![]const []const u8 {
     return ev.arena.dupe([]const u8, &.{value.as_str(&ev.o, field)});
 }
 
+/// The most patterns of one glob that a note explains.
+const GLOB_REASONS_MAX = 3;
+
+/// One note for a scan of `paths` with no row: each pattern of `glob` that names a place where
+/// the scan does not look, and the call that works.
 fn note_unentered_glob(
     runner: *Runner,
     paths: []const []const u8,
     glob: []const u8,
 ) Allocator.Error!void {
     const io = runner.options.io orelse return;
-    if (runner.options.root.len == 0) return;
-    const bases: []const []const u8 = if (paths.len == 0) &.{""} else paths;
-    var patterns: @import("../scout/repo_query.zig").GlobPatterns = .{ .rest = glob };
+    const root = runner.options.root;
+    if (root.len == 0 or glob.len == 0) return;
+    const arena = runner.arena;
+    var folders: std.array_hash_map.String(void) = .empty;
+    if (paths.len == 0) try folders.put(arena, "", {});
+    for (paths) |path| {
+        if (path.len > 0 and path[0] == '~') continue;
+        const full = try std.fs.path.resolve(arena, &.{ root, path });
+        const folder = path_below(root, full) orelse continue;
+        // A file has nothing below it: the scan matches the glob with its whole path.
+        const is_file = if (std.Io.Dir.cwd().statFile(io, full, .{})) |stat|
+            stat.kind == .file
+        else |_|
+            false;
+        try folders.put(arena, if (is_file) "" else folder, {});
+    }
+    var reasons: std.ArrayList([]const u8) = .empty;
+    var patterns: repo_query.GlobPatterns = .{ .rest = glob };
     while (patterns.next()) |pattern| {
         if (pattern[0] == '!') continue;
-        for (bases) |base| {
-            const note = try unentered_glob_note(runner, io, base, pattern) orelse continue;
-            try add_data_note(runner, note);
-            break;
+        const last_slash = std.mem.findScalarLast(u8, pattern, '/') orelse 0;
+        const names_folders = std.mem.findScalar(u8, pattern[0..last_slash], '{') != null;
+        const plain: []const []const u8 = if (names_folders)
+            try repo_query.expand_glob(arena, pattern)
+        else
+            &.{pattern};
+        for (plain) |one| {
+            if (reasons.items.len == GLOB_REASONS_MAX) break;
+            const reason = try glob_reason(runner, io, folders.keys(), one) orelse continue;
+            try reasons.append(arena, try arena.print("glob \"{s}\" {s}", .{ one, reason }));
         }
     }
+    if (reasons.items.len == 0) return;
+    const told = try std.mem.join(arena, "; ", reasons.items);
+    try add_data_note(runner, try arena.print("note: no row: {s}", .{told}));
 }
 
-/// Why the scan of the folder `base` finds nothing with `pattern`, from the folder that the
-/// pattern names before its first wildcard. Null: a scan can enter that folder.
-fn unentered_glob_note(
+/// Why no scan of `folders` can find a file with `pattern`. Null: one of them looks there.
+fn glob_reason(
     runner: *Runner,
     io: std.Io,
-    base: []const u8,
+    folders: []const []const u8,
     pattern: []const u8,
 ) Allocator.Error!?[]const u8 {
     const arena = runner.arena;
+    if (path_below(runner.options.root, pattern)) |inside| return try arena.print(
+        "is an absolute path, and a glob matches paths of the project. Use {s}",
+        .{try GlobPlace.of(inside).works(arena)},
+    );
+    var missing: ?[]const u8 = null;
+    var is_open = false;
+    for (folders) |folder| switch (try glob_entry(runner, io, folder, pattern)) {
+        .open => is_open = true,
+        .missing => |reason| missing = missing orelse reason,
+        .left_out => |reason| return reason,
+    };
+    return if (is_open) null else missing;
+}
+
+/// `full` from `root` ("": the root itself); null when it is not in the root.
+fn path_below(root: []const u8, full: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, full, root)) return null;
+    if (full.len == root.len) return "";
+    return if (full[root.len] == '/') full[root.len + 1 ..] else null;
+}
+
+/// What a glob names before its first wildcard, and the part after it.
+const GlobPlace = struct {
+    path: []const u8,
+    rest: []const u8,
+
+    fn of(pattern: []const u8) GlobPlace {
+        const wildcard = std.mem.findAny(u8, pattern, "*?[{") orelse
+            return .{ .path = std.mem.trimEnd(u8, pattern, "/"), .rest = "" };
+        const slash = std.mem.findScalarLast(u8, pattern[0..wildcard], '/') orelse
+            return .{ .path = "", .rest = pattern };
+        return .{
+            .path = std.mem.trimEnd(u8, pattern[0..slash], "/"),
+            .rest = pattern[slash + 1 ..],
+        };
+    }
+
+    /// The arguments that search this place.
+    fn works(place: GlobPlace, arena: Allocator) Allocator.Error![]const u8 {
+        const path = if (place.path.len > 0) place.path else ".";
+        if (place.rest.len == 0) return arena.print("path=\"{s}\"", .{path});
+        if (place.path.len == 0) return arena.print("path=\".\", glob=\"{s}\"", .{place.rest});
+        return arena.print("path=\"{s}\", glob=\"{s}/{s}\"", .{ path, path, place.rest });
+    }
+};
+
+const GlobEntry = union(enum) { open, missing: []const u8, left_out: []const u8 };
+
+/// Whether a scan of `folder` (from the root) comes to the place that `pattern` names.
+fn glob_entry(
+    runner: *Runner,
+    io: std.Io,
+    folder: []const u8,
+    pattern: []const u8,
+) Allocator.Error!GlobEntry {
+    const arena = runner.arena;
     const root = runner.options.root;
-    const wildcard = std.mem.findAny(u8, pattern, "*?[{");
-    const literal = pattern[0 .. wildcard orelse pattern.len];
-    const slash = std.mem.findScalarLast(u8, literal, '/');
-    const named = if (wildcard == null) literal else literal[0 .. slash orelse 0];
-    const rest = if (wildcard == null) "" else pattern[if (slash) |at| at + 1 else 0..];
-    const is_absolute = std.fs.path.isAbsolute(pattern);
-    if (named.len == 0 and !is_absolute) return null;
-    if (base.len > 0 and base[0] == '~') return null;
-
-    const is_from_root = std.mem.startsWith(u8, named, base) and
-        (named.len == base.len or named[base.len] == '/');
-    const from = if (is_from_root) "" else base;
-    const full = if (is_absolute)
-        try std.fs.path.resolve(arena, &.{ "/", named })
+    var tail = pattern;
+    while (std.mem.startsWith(u8, tail, "**/")) tail = tail[3..];
+    // Such a pattern matches at any depth: only a place directly in the folder is looked at.
+    const is_any_depth = tail.len < pattern.len or std.mem.findScalar(u8, pattern, '/') == null;
+    const placed = if (is_any_depth)
+        try std.fs.path.join(arena, &.{ folder, tail })
     else
-        try std.fs.path.resolve(arena, &.{ root, from, named });
-    const is_inside = full.len > root.len + 1 and std.mem.startsWith(u8, full, root) and
-        full[root.len] == '/';
-    const path = if (is_inside) full[root.len + 1 ..] else full;
-    if (try is_missing_path(runner, io, path)) return try arena.print(
-        "note: no row: glob \"{s}\" names a path that is not there: {s} does not exist",
-        .{ pattern, path },
-    );
-    const works = if (rest.len == 0)
-        try arena.print("path=\"{s}\"", .{path})
-    else if (is_inside)
-        try arena.print("path=\"{s}\", glob=\"{s}/{s}\"", .{ path, path, rest })
-    else
-        try arena.print("path=\"{s}\", glob=\"{s}\"", .{ path, rest });
-    if (is_absolute) return try arena.print(
-        "note: no row: glob \"{s}\" is an absolute path, and a glob matches paths of the " ++
-            "project. Use {s}",
-        .{ pattern, works },
-    );
-    if (!is_inside) return null;
+        try repo_query.glob_pattern_in(arena, folder, pattern);
+    var place: GlobPlace = .of(std.mem.trimStart(u8, placed, "/"));
+    const full = try std.fs.path.resolve(arena, &.{ root, place.path });
+    const path = path_below(root, full) orelse return .open;
+    if (path.len == 0 or std.mem.eql(u8, path, folder)) return .open;
+    place.path = path;
+    const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch |err| {
+        if (err != error.FileNotFound or is_any_depth) return .open;
+        const reason = "names a path that is not there: {s} does not exist";
+        if (pattern[0] != '/') return .{ .missing = try arena.print(reason, .{path}) };
+        const outside: GlobPlace = .of(pattern);
+        const filter = if (outside.rest.len == 0)
+            ""
+        else
+            try arena.print(", glob=\"{s}\"", .{outside.rest});
+        return .{ .missing = try arena.print(
+            reason ++ " in the project. For a folder outside it use path=\"{s}\"{s}",
+            .{ path, outside.path, filter },
+        ) };
+    };
 
-    var end: usize = 0;
+    // The scan starts in `folder`, also when a rule leaves that one out.
+    var end: usize = if (path_below(folder, path) != null) folder.len else 0;
     while (end < path.len) {
         end = std.mem.findScalarPos(u8, path, end + 1, '/') orelse path.len;
         // The rules of an entry are those of the folders above it, not of deeper ones.
         var ignore: Ignore = .{};
         const rules = try ignore.above_levels(arena, io, root, path[0..end], .file);
-        const is_folder = end < path.len or wildcard != null;
+        const is_folder = end < path.len or stat.kind == .directory;
         const why = ignore.leaves_out(rules.levels, path[0..end], is_folder) orelse continue;
         const reason = switch (why) {
             .ignored => "the ignore files leave out",
             .hidden => "a scan does not enter the hidden",
             .dependency => "a scan does not enter the dependency folder",
         };
-        return try arena.print(
-            "note: no row: {s} {s}, and glob \"{s}\" does not open it. Use {s}",
-            .{ reason, path[0..end], pattern, works },
-        );
+        return .{ .left_out = try arena.print(
+            "does not open it: {s} {s}. Use {s}",
+            .{ reason, path[0..end], try place.works(arena) },
+        ) };
     }
-    return null;
+    return .open;
 }
 
-/// The first `path` of a scan's fields that does not exist, or null.
-fn missing_scope_path(ev: *Eval, runner: *Runner, fields: TableId) Allocator.Error!?[]const u8 {
+/// The first path of a scan's fields (`paths` for a grep) that does not exist, or null.
+fn missing_scope_path(ev: *Eval, runner: *Runner, fields: TableId) LuaFailure!?[]const u8 {
     const io = runner.options.io orelse return null;
     const path_v = value.raw_get_str(&ev.o, fields, "path");
-    const count: i64 = if (path_v.kind == .table) value.raw_len(&ev.o, path_v.u.t) else 1;
-    var i: i64 = 1;
-    while (i <= count) : (i += 1) {
-        const item = if (path_v.kind == .table)
-            value.raw_get(&ev.o, path_v.u.t, value.int_value(i))
-        else
-            path_v;
-        if (item.kind != .string) continue;
-        const text = value.as_str(&ev.o, item);
-        if (try is_missing_path(runner, io, text)) return try runner.arena.dupe(u8, text);
+    const paths = if (path_v.kind != .nil)
+        try scope_texts(ev, path_v)
+    else
+        try grep_paths(ev, runner, value.raw_get_str(&ev.o, fields, "paths")) orelse &.{};
+    for (paths) |path| {
+        if (try is_missing_path(runner, io, path)) return try runner.arena.dupe(u8, path);
     }
     return null;
 }
@@ -14052,10 +14135,14 @@ fn wrap_delegated_read_text(
                     try set_val(ev, out, "text", text_val);
                     if (is_cut) {
                         try set_val(ev, out, "truncated", value.bool_value(true));
+                        const works = if (std.mem.startsWith(u8, raw_path, "~"))
+                            "; read the file by its full path"
+                        else
+                            "";
                         try add_data_note(runner, try runner.arena.print(
                             "note: read{{}} cut a long line of {s}: .content and .lines do not " ++
-                                "hold it whole (truncated=true); read the file by its full path",
-                            .{raw_path},
+                                "hold it whole (truncated=true){s}",
+                            .{ raw_path, works },
                         ));
                     }
                     return helpers.checked_result(ev, out, .read_slice);
@@ -14461,7 +14548,7 @@ fn execute_unified_read(
         const line = try access_check(access, ev.arena, .read, p);
         if (line.len > 0) return eval.throw(ev, line);
     }
-    const split: PathSplit = try .of(runner, gate_paths.items);
+    const split: PathSplit = try .of(ev, gate_paths.items);
     if (split.missing.len > 0) {
         req.qid = null;
         req.paths = split.present;
@@ -17437,6 +17524,9 @@ fn native_grep_table(
     }
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "text", shown);
+    const given = value.raw_get_str(&ev.o, fields, "paths");
+    const split: PathSplit = try .of(ev, try grep_paths(ev, runner_of(ev), given) orelse &.{});
+    if (split.missing.len > 0) try split.mark(ev, "grep", out);
     return helpers.checked_result(ev, out, .grep_text);
 }
 
@@ -17470,7 +17560,14 @@ fn run_native_grep_each(
             );
         }
     }
-    const scoped = try grep_paths(ev, runner, value.raw_get_str(o, fields_tbl, "paths"));
+    const given = try grep_paths(ev, runner, value.raw_get_str(o, fields_tbl, "paths"));
+    const split: PathSplit = try .of(ev, given orelse &.{});
+    // The search of a path that exists has its own gate; a refusal does not tell which exist.
+    for (split.missing) |path| {
+        const asked = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = path }, .{});
+        if (try gate_check(ev, "grep", asked)) |why| return eval.throw(ev, why);
+    }
+    const scoped: ?[]const []const u8 = if (given != null) split.present else null;
     const path_count: usize = if (scoped) |paths| paths.len else 1;
     if (pattern_count * path_count > NATIVE_GREP_CALLS_MAX) {
         return eval.throw_at_caller(ev, try ev.arena.print(
@@ -17666,39 +17763,7 @@ fn named_huge_file(ev: *Eval, runner: *Runner, fields: TableId) LuaFailure!?[]co
     return null;
 }
 
-/// Runs grep{} over the paths of the call that exist, and tells of the missing ones.
 fn exec_grep_normalized(
-    ev: *Eval,
-    runner: *Runner,
-    fields_in: Value,
-    args: []const Value,
-    func: FuncId,
-    agg_scan: bool,
-    had_explicit_limit: bool,
-) LuaFailure![]const Value {
-    const given = value.raw_get_str(&ev.o, fields_in.u.t, "paths");
-    const split: PathSplit = try .of(runner, try grep_paths(ev, runner, given) orelse &.{});
-    var fields = fields_in;
-    if (split.missing.len > 0) {
-        const kept = try copy_table_without(ev, fields_in.u.t, "paths");
-        try set_val(ev, kept, "paths", try helpers.string_list_table(ev, split.present));
-        fields = value.table_value(kept);
-    }
-    const out = try exec_grep_present(
-        ev,
-        runner,
-        fields,
-        args,
-        func,
-        agg_scan,
-        had_explicit_limit,
-    );
-    if (split.missing.len > 0 and out.len > 0 and out[0].kind == .table)
-        try split.mark(ev, "grep", out[0].u.t);
-    return out;
-}
-
-fn exec_grep_present(
     ev: *Eval,
     runner: *Runner,
     fields_in: Value,
@@ -17880,6 +17945,8 @@ fn execute_unified_grep(
     // Enforce PolicyGate before scanning files.
     const gate_tool = if (req.pattern != null or req.patterns.len > 0) "grep" else "find";
     if (try gate_check(ev, gate_tool, encoded)) |why| return eval.throw(ev, why);
+    const split: PathSplit = try .of(ev, req.paths);
+    req.paths = split.present;
 
     if (runner.options.root.len > 0 and runner.options.io != null) {
         const backing = runner.gpa orelse runner.arena;
@@ -17968,7 +18035,10 @@ fn execute_unified_grep(
         const store = runner.handle_store();
         const qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});
         _ = try res.register_handle(store, qid, encoded);
-        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid, &stamps));
+        const table = try grep_result_to_lua(ev, res, qid, &stamps);
+        if (split.missing.len > 0 and table.kind == .table)
+            try split.mark(ev, "grep", table.u.t);
+        return lib.ret1(ev, table);
     }
 
     // Fallback when running over a fake catalog without a real workspace root.

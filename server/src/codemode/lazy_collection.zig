@@ -1396,7 +1396,7 @@ pub const Store = struct {
             }
             try refuse_cut_input(ev, target, decoded.u.t);
             try check_test_scope(ev, cbs, target, decoded.u.t);
-            if (cbs.note_scope) |note_fn|
+            if (cbs.note_scope) |note_fn| if (!target.source.is_grep)
                 try note_fn(ev, decoded.u.t, target.source.fields_table);
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;

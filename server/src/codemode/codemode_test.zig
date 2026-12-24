@@ -11656,14 +11656,40 @@ test "codemode missing path: a list gives the rows of the paths that exist and b
         error.FileNotFound,
         tree.tmp.dir.access(testing.io, "out.txt", .{}),
     );
+    // Inside try() a missing path is an error of the call, as each other failure.
     const guarded = try run_streamed(arena, tools, &tree.stop, "t1",
         \\local r = try(read{path={"one.txt", "no/a.txt"}})
-        \\write{path="out.txt", content=json.encode(r.partial)}
-        \\return read{path="out.txt"}.content
+        \\local g = try(grep{pattern="alpha", path={"one.txt", "no/b.txt"}}:count())
+        \\return json.encode({r.ok, g.ok}) .. " " .. r.error .. " " .. g.error
     );
     errdefer std.debug.print("guarded: {s}\n", .{guarded.text});
     try testing.expect(!guarded.is_error);
-    try expect_has(guarded.text, "true");
+    try expect_has(guarded.text, "[false,false]");
+    try expect_has(guarded.text, "not found: no/a.txt");
+    try expect_has(guarded.text, "not found: no/b.txt");
+
+    // One note tells of the missing path, and no other one gives a wrong reason.
+    const greps = [_][]const u8{
+        \\return "rows " .. grep{pattern="alpha", path={"one.txt", "no/a.txt"}}:count()
+        ,
+        \\local g = grep{pattern="alpha", path={"one.txt", "no/a.txt"}}
+        \\return "rows " .. #g.rows
+        ,
+        \\local g = grep{pattern="alpha", path={"one.txt", "no/a.txt"}, body=true}
+        \\return "rows " .. #g.rows .. (g.partial and "" or " whole")
+        ,
+    };
+    for (greps, 0..) |script, index| {
+        const id = try arena.print("c{d}", .{index});
+        const told = try run_streamed(arena, tools, &tree.stop, id, script);
+        errdefer std.debug.print("told {d}: {s}\n", .{ index, told.text });
+        try testing.expect(!told.is_error);
+        try expect_has(told.text, "rows 1");
+        try expect_has(told.text, "note: path not found: no/a.txt -- grep{}");
+        try testing.expectEqual(1, std.mem.count(u8, told.text, "note: "));
+        for ([_][]const u8{ "stopped early", "more=true", "complete (", " whole" }) |wrong|
+            try testing.expect(std.mem.find(u8, told.text, wrong) == null);
+    }
 
     const failing = [_][]const u8{
         \\return grep{pattern="alpha", path={"no/a.txt", "no/b.txt"}}:count()
@@ -11759,6 +11785,74 @@ test "codemode glob: no row for an ignored, missing or absolute folder gives the
     );
     errdefer std.debug.print("honest: {s}\n", .{honest.text});
     try testing.expect(std.mem.find(u8, honest.text, "note: ") == null);
+    const gen = "the ignore files leave out src/gen";
+    const out = "the ignore files leave out zig-out";
+    // With no `reason` the scan did look there: no note.
+    const Scope = struct { call: []const u8, reason: []const u8 = "", works: []const u8 = "" };
+    const scopes = [_]Scope{
+        .{ .call = "files{path=\"src/\", glob=\"src/gen/*.py\"}", .reason = gen },
+        .{ .call = "files{path=\".\", glob=\"src/gen/*.py\"}", .reason = gen },
+        .{ .call = "files{path=\"src/\", glob=\"gen/*.py\"}", .reason = gen },
+        .{ .call = "files{path=\"src/\", glob=\"src/*.nope\"}" },
+        .{ .call = "files{path=\"zig-out/\", glob=\"zig-out/bin/*.nope\"}" },
+        .{ .call = "files{path=\"zig-out\", glob=\"*.nope\"}" },
+        .{
+            .call = "grep{pattern=\"alpha\", path={\"src\", \"zig-out\"}, glob=\"gen/*.py\"}",
+            .reason = gen,
+            .works = "path=\"src/gen\", glob=\"src/gen/*.py\"",
+        },
+        .{
+            .call = "grep{pattern=\"alpha\", path={\"zig-out\", \"src\"}, glob=\"gen/*.py\"}",
+            .reason = gen,
+        },
+        .{ .call = "grep{pattern=\"alpha\", path={\"zig-out\", \"src\"}, glob=\"bin/*.go\"}" },
+        .{ .call = "files{glob=\"zig-out/\"}", .reason = out, .works = "Use path=\"zig-out\"" },
+        .{ .call = "files{glob=\"zig-out\"}", .reason = out, .works = "Use path=\"zig-out\"" },
+        .{ .call = "files{glob=\"src/gen/\"}", .reason = gen, .works = "Use path=\"src/gen\"" },
+        .{
+            .call = "files{glob=\"**/zig-out/*\"}",
+            .reason = out,
+            .works = "path=\"zig-out\", glob=\"zig-out/*\"",
+        },
+        .{
+            .call = "files{glob=\"{zig-out,src}/bin/*\"}",
+            .reason = out,
+            .works = "path=\"zig-out/bin\", glob=\"zig-out/bin/*\"",
+        },
+        .{
+            .call = "files{glob=\"/zig-out/bin/*\"}",
+            .reason = out,
+            .works = "path=\"zig-out/bin\", glob=\"zig-out/bin/*\"",
+        },
+        .{
+            .call = "files{glob=\"/nope/deep/*\"}",
+            .reason = "nope/deep does not exist",
+            .works = "path=\"/nope/deep\", glob=\"*\"",
+        },
+        .{ .call = "grep{pattern=\"zebra\", glob=\"kept.py\"}" },
+        .{ .call = "grep{pattern=\"zebra\", glob=\"**/lost/*.py\"}" },
+    };
+    for (scopes, 0..) |scope, index| {
+        const id = try arena.print("s{d}", .{index});
+        const code = try arena.print("return \"rows \" .. {s}:count()", .{scope.call});
+        const none = try run_streamed(arena, tools, &tree.stop, id, code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, none.text });
+        try expect_has(none.text, "rows 0");
+        try expect_has(none.text, scope.reason);
+        try expect_has(none.text, scope.works);
+        const notes: usize = if (scope.reason.len > 0) 1 else 0;
+        try testing.expectEqual(notes, std.mem.count(u8, none.text, "note: "));
+    }
+
+    // Made last: grep{} tells of a dependency folder in each scan with no row.
+    try dir.createDirPath(io, "node_modules/lib");
+    try dir.writeFile(io, .{ .sub_path = "node_modules/lib/a.py", .data = "alpha\n" });
+    const packages = try run_streamed(arena, tools, &tree.stop, "p1",
+        \\return "rows " .. files{glob="node_modules/"}:count()
+    );
+    errdefer std.debug.print("packages: {s}\n", .{packages.text});
+    try expect_has(packages.text, "does not enter the dependency folder node_modules");
+    try expect_has(packages.text, "Use path=\"node_modules\"");
 }
 
 test "codemode read: a long line of a home path is whole, and a cut that stays is told" {
