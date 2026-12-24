@@ -256,6 +256,7 @@ pub fn is_test_file(path: []const u8) bool {
         if (stem_word_ci(parts.stem, '_', &.{ "test", "spec" })) return true;
         if (matches_language_test_glob(base)) return true;
     }
+    if (is_android_instrumentation_manifest(path, base)) return true;
     return has_dir_in(path, &TEST_DIRS);
 }
 
@@ -282,6 +283,23 @@ fn has_dir_in(path: []const u8, set: []const []const u8) bool {
         if (path[i] == '/' or path[i] == '\\') {
             const seg = path[start..i];
             if (seg.len > 0 and in_set_ci(seg, set)) return true;
+            start = i + 1;
+        }
+    }
+    return false;
+}
+
+fn is_android_instrumentation_manifest(path: []const u8, base: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(base, "AndroidManifest.xml")) return false;
+    const prefix = "androidtest";
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        if (path[i] == '/' or path[i] == '\\') {
+            const seg = path[start..i];
+            if (seg.len >= prefix.len and std.ascii.eqlIgnoreCase(seg[0..prefix.len], prefix)) {
+                return true;
+            }
             start = i + 1;
         }
     }
@@ -364,6 +382,24 @@ test "diff_meta: is_test_file matches reference classifier" {
         "src/app.ts",          "Latest.java",        "package-lock.json",
         "generated/a_test.go", "src/test.ts",        "contest.py",
         "a.min.js",            "src/mockingbird.ts",
+    };
+    for (yes) |path| try testing.expect(is_test_file(path));
+    for (no) |path| try testing.expect(!is_test_file(path));
+}
+
+test "diff_meta: android instrumentation manifests classify as tests" {
+    const yes = [_][]const u8{
+        "androidTest/AndroidManifest.xml",
+        "src/androidTest/AndroidManifest.xml",
+        "app/src/androidTestDebug/AndroidManifest.xml",
+        "app/src/androidTestRelease/AndroidManifest.xml",
+        "app\\src\\androidTest\\AndroidManifest.xml",
+    };
+    const no = [_][]const u8{
+        "src/main/AndroidManifest.xml",
+        "app/src/debug/AndroidManifest.xml",
+        "AndroidManifest.xml",
+        "generated/androidTest/AndroidManifest.xml",
     };
     for (yes) |path| try testing.expect(is_test_file(path));
     for (no) |path| try testing.expect(!is_test_file(path));

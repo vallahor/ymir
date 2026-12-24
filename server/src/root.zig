@@ -169,6 +169,7 @@ pub const host = struct {
 pub const cli = struct {
     pub const pool = @import("cli/pool_cli.zig");
     pub const storage = @import("cli/storage_cli.zig");
+    pub const usage = @import("cli/usage_cli.zig");
 };
 
 test {
@@ -337,6 +338,7 @@ test {
     _ = host.pool_settings;
     _ = cli.pool;
     _ = cli.storage;
+    _ = cli.usage;
     _ = harness;
     _ = mcp;
     _ = plugin;

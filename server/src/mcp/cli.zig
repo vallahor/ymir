@@ -17,17 +17,17 @@ const protocol = @import("protocol.zig");
 const Servers = @import("servers.zig");
 
 pub const USAGE =
-    \\usage: ymir mcp install|configure ID JSON [--project ROOT]
+    \\usage: ymir mcp install|configure|edit ID JSON [--project ROOT]
     \\       ymir mcp trust|enable|disable ID [--project ROOT]
     \\       ymir mcp inspect|reload [--project ROOT]
     \\Install stores configuration only. Trust and enable are separate explicit controls.
-    \\Configure revokes trust and disables the server. Environment and header values are
+    \\Configure and edit revoke trust and disable the server. Environment and header values are
     \\source environment variable names, not credentials. Reload runs in this foreground
     \\process only; use the session RPC to reload a running agent at an idle boundary.
     \\
 ;
 
-pub const Action = enum { inspect, install, configure, trust, enable, disable, reload };
+pub const Action = enum { inspect, install, configure, edit, trust, enable, disable, reload };
 const HelpFlag = enum { @"--help", @"-h" };
 const Flag = enum { @"--project" };
 /// The most positional arguments after the action: `ID JSON`.
@@ -67,7 +67,7 @@ pub fn parse(args: []const []const u8) ?Parsed {
     const wanted: usize = switch (request.action) {
         .inspect, .reload => 0,
         .trust, .enable, .disable => 1,
-        .install, .configure => 2,
+        .install, .configure, .edit => 2,
     };
     if (count != wanted) return null;
     if (count > 0) request.id = positional[0];
@@ -207,6 +207,19 @@ fn apply(
     try config.change(db, place.root, request.id, action, encoded);
 }
 
+fn apply_edit(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    request: Request,
+) (Refused || error{OutOfMemory})!void {
+    if (!config.valid_id(request.id)) return error.IdInvalid;
+    const place = try place_of(arena, io, environ, request.project);
+    var db = (try open_store(arena, io, place, .write)).?;
+    defer db.close();
+    try config.edit(arena, db, place.root, request.id, request.input);
+}
+
 /// Starts each trusted and enabled server once, as a session would, and stops it.
 fn reload(
     arena: std.mem.Allocator,
@@ -306,19 +319,26 @@ fn execute(
         try err.writeAll("mcp: MCP is not supported on Windows\n");
         return 1;
     }
-    const action: ?config.Change = switch (request.action) {
-        .inspect, .reload => null,
-        .install => .install,
-        .configure => .configure,
-        .trust => .trust,
-        .enable => .enable,
-        .disable => .disable,
-    };
-    if (action) |change| {
-        apply(arena, io, environ, request, change) catch |failure| switch (failure) {
+    if (request.action == .edit) {
+        apply_edit(arena, io, environ, request) catch |failure| switch (failure) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |refused| return refuse(err, refused),
         };
+    } else {
+        const action: ?config.Change = switch (request.action) {
+            .inspect, .reload, .edit => null,
+            .install => .install,
+            .configure => .configure,
+            .trust => .trust,
+            .enable => .enable,
+            .disable => .disable,
+        };
+        if (action) |change| {
+            apply(arena, io, environ, request, change) catch |failure| switch (failure) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refused| return refuse(err, refused),
+            };
+        }
     }
     if (request.action == .reload) {
         const ready = reload(arena, gpa, io, environ, request.project, err) catch |failure|
@@ -532,4 +552,45 @@ test "mcp cli: each action writes its row and the session loader reads it" {
     try expect_outcome(usage, try call(arena, &environ, &.{"enable"}));
     const help: Outcome = .{ .code = 0, .out = USAGE, .err = "" };
     try expect_outcome(help, try call(arena, &environ, &.{"--help"}));
+}
+
+test "mcp cli: edit merges partial JSON in place and revokes trust" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var home_dir = testing.tmpDir(.{});
+    defer home_dir.cleanup();
+    const home = try home_dir.dir.realPathFileAlloc(testing.io, ".", arena);
+    var proj_dir = testing.tmpDir(.{});
+    defer proj_dir.cleanup();
+    const project = try proj_dir.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("HOME", home);
+
+    const flag = "--project";
+    const initial = "{\"transport\":\"http\",\"url\":\"https://example.com/mcp\",\"headers\":{\"Authorization\":\"TOK_1\"}}";
+    try testing.expectEqual(@as(u8, 0), (try call(arena, &environ, &.{ "install", "web", initial, flag, project })).code);
+    try testing.expectEqual(@as(u8, 0), (try call(arena, &environ, &.{ "trust", "web", flag, project })).code);
+    try testing.expectEqual(@as(u8, 0), (try call(arena, &environ, &.{ "enable", "web", flag, project })).code);
+
+    // Partial edit updates only headers and revokes trust/enabled.
+    const edited = try call(arena, &environ, &.{
+        "edit",
+        "web",
+        "{\"headers\":{\"Authorization\":\"TOK_2\"}}",
+        flag,
+        project,
+    });
+    try expect_outcome(.{
+        .code = 0,
+        .out = "[{\"id\":\"web\",\"trusted\":false,\"enabled\":false}]\n",
+        .err = "",
+    }, edited);
+
+    // Unknown server returns exit 1.
+    const unknown = try call(arena, &environ, &.{ "edit", "nope", "{\"url\":\"https://example.com/v2\"}", flag, project });
+    try testing.expectEqual(@as(u8, 1), unknown.code);
 }

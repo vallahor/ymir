@@ -1174,6 +1174,10 @@ pub const DbPricer = struct {
         .{ "gemini-pro-orchestrator-neon", "gemini-4-neon" },
         .{ "gemini-pro-orchestrator", "gemini-4-carbon" },
         .{ "antigravity-model-1532", "gemini-4-neon" },
+        .{ "claude-opus-5.6", "claude-opus-5-6" },
+        .{ "claude-opus-5-6", "claude-opus-5.6" },
+        .{ "claude-sonnet-5.6", "claude-sonnet-5-6" },
+        .{ "claude-sonnet-5-6", "claude-sonnet-5.6" },
     });
 
     /// Maps Antigravity model variants that share base model rates:
@@ -3054,4 +3058,39 @@ test "spend prices: typed snapshot rates cost the same as the JSON snapshot" {
         }
     }
     for (sources) |seen| try testing.expect(seen > 100);
+}
+
+test "spend prices: claude 5.6 lookup, fallback, suffix stripping, and dot/dash aliases" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try put_manual(db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "claude-opus-5-6",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":15,\"output\":75,\"cache_read\":1.5,\"cache_write\":18.75}}",
+    });
+    try put_manual(db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-5-6",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3,\"cache_write\":3.75}}",
+    });
+    var db_pricer = DbPricer{ .db = db, .gpa = testing.allocator };
+    const p = db_pricer.pricer();
+    const tokens: Tokens = .{ .input = 1_000_000, .output = 1_000_000 };
+    try testing.expectApproxEqAbs(@as(f64, 90.0), p.cost("anthropic", "claude-opus-5-6", tokens).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 90.0), p.cost("claude-code", "claude-opus-5-6", tokens).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 18.0), p.cost("anthropic", "claude-sonnet-5-6", tokens).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 18.0), p.cost("claude-subscription", "claude-sonnet-5-6", tokens).?, 1e-9);
+
+    // Dot-version alias and variant suffixes.
+    try testing.expectApproxEqAbs(@as(f64, 90.0), p.cost("anthropic", "claude-opus-5.6", tokens).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 90.0), p.cost("claude-code", "anthropic/claude-opus-5-6[1m]:thinking", tokens).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 18.0), p.cost("anthropic", "claude-sonnet-5.6:extended", tokens).?, 1e-9);
 }

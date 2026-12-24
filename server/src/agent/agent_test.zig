@@ -237,6 +237,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                     try w.print(" in {s} as {s}", .{ start.parent, start.call_id });
                 try w.writeAll("\n");
             },
+            .tool_args_delta => {},
             .tool_status => |status| try w.print("status {s}: {s}\n", .{
                 status.call_id, status.text,
             }),

@@ -196,6 +196,7 @@ const TrackedSettingKey = enum {
 const DeltaField = enum {
     reasoning,
     thought,
+    args,
 };
 
 pub const ModelChoice = struct {
@@ -852,7 +853,10 @@ pub const AcpTranslator = struct {
                 const item_id = wire.json_str(data, "item");
                 const txt = wire.json_str(data, "text");
                 if (item_id.len == 0 or txt.len == 0) return;
-
+                const field = wire.json_str(data, "field");
+                if (std.meta.stringToEnum(DeltaField, field)) |df| {
+                    if (df == .args) return;
+                }
                 if (self.items.getPtr(item_id)) |entry| {
                     entry.emitted_delta = true;
                     switch (entry.kind) {
@@ -890,12 +894,12 @@ pub const AcpTranslator = struct {
                     }
                 } else {
                     // Fallback when a delta arrives without a prior item.started.
-                    const field = wire.json_str(data, "field");
                     const kind: SessionUpdateKind = if (std.meta.stringToEnum(
                         DeltaField,
                         field,
                     )) |df| switch (df) {
                         .reasoning, .thought => .agent_thought_chunk,
+                        .args => return,
                     } else .agent_message_chunk;
                     try acp_lines.append(
                         arena,

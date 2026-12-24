@@ -13,7 +13,8 @@ const USAGE =
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
     \\       ymir-server prompts export|check|trust [--user|--project] [--root DIR] [--state DIR]
     \\       ymir-server pool [--state DIR] <action> [ARG...]
-    \\       ymir-server storage-cleanup DIR
+    \\       ymir-server storage-cleanup DIR [--prune-tools [DAYS]]
+    \\       ymir-server usage [--window 24h|7d|30d|90d|all] [--group model|day|hour|project|session|provider] [--scope global|project] [--project DIR] [--state DIR] [--json]
     \\       ymir-server vault set|list|delete|grant|revoke|status [ARG...] (vault help)
     \\       ymir-server mcp ... (mcp --help)
     \\       ymir-server --mcp-stdio SOCKET
@@ -36,6 +37,7 @@ const Command = enum {
     prompts,
     pool,
     @"storage-cleanup",
+    usage,
     vault,
     mcp,
     @"--mcp-stdio",
@@ -108,6 +110,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .prompts => return ymir_server.prompts.cli.run(init, rest, out, err),
         .pool => return ymir_server.cli.pool.run(init, rest, out, err),
         .@"storage-cleanup" => return ymir_server.cli.storage.run(init, rest, out, err),
+        .usage => return ymir_server.cli.usage.run(init, rest, out, err),
         .vault => return ymir_server.vault.cli.run(init, rest, out, err),
         .mcp => return ymir_server.mcp.cli.run(init, rest, out, err),
         .@"--mcp-stdio" => return ymir_server.backend.mcp_server.run_stdio_relay(io, rest, err),

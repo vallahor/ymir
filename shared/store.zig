@@ -117,6 +117,7 @@ pub fn open_with_timeout(
             // the version are read again in one statement, so they come from one snapshot.
             const now = try snapshot_state(db);
             if (now.objects == 0) {
+                try db.exec("PRAGMA auto_vacuum = INCREMENTAL");
                 try use_wal(db);
                 try create(db, s, refusal);
                 if (kind == .project) {
@@ -165,6 +166,9 @@ pub fn open_with_timeout(
     try check_version(s, version);
     // Check every existing object before making any, so a refused file stays unchanged.
     for (s.objects) |object| _ = try ensure_check(db, object, refusal);
+    if ((try snapshot_state(db)).objects == 0) {
+        try db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    }
     try use_wal(db);
     try db.begin_immediate();
     errdefer db.rollback();

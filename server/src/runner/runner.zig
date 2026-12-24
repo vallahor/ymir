@@ -2753,15 +2753,32 @@ fn publish_tool_item(
 }
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
-    if (start.opens_message) try runner.open_agent_message();
+    if (start.opens_message and runner.message_id.items.len == 0) try runner.open_agent_message();
     const started_ms = runner.clock.wall_ms();
     const gpa = runner.gpa;
     if (runner.open_tool_index(start.call_id)) |index| {
         const open_tool = &runner.open_tools.items[index];
-        if (open_tool.pending and !start.pending) {
-            // The call the model asked for runs now: its item starts.
-            open_tool.pending = false;
-            open_tool.started_ms = started_ms;
+        if (open_tool.pending) {
+            if (start.name.len > 0 and !std.mem.eql(u8, open_tool.name, start.name)) {
+                const fresh_name = try gpa.dupe(u8, start.name);
+                gpa.free(open_tool.name);
+                open_tool.name = fresh_name;
+            }
+            if (start.parent.len > 0 and open_tool.parent.len == 0) {
+                if (runner.open_tool_item(start.parent)) |parent| {
+                    open_tool.parent = try gpa.dupe(u8, parent);
+                }
+            }
+            if (start.args.len > 0) {
+                const fresh_args = try gpa.dupe(u8, start.args);
+                gpa.free(open_tool.args);
+                open_tool.args = fresh_args;
+            }
+            if (!start.pending) {
+                // The call the model asked for runs now: its item starts.
+                open_tool.pending = false;
+                open_tool.started_ms = started_ms;
+            }
             return runner.publish_tool_item(.@"item.started", open_tool, .running, .{});
         }
         // A second start of an open call id: the older item ends first, so each item that
@@ -2796,6 +2813,42 @@ fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
     assert(runner.open_tool_ids.count() == runner.open_tools.items.len);
     const opened = &runner.open_tools.items[runner.open_tools.items.len - 1];
     try runner.publish_tool_item(.@"item.started", opened, .running, .{});
+}
+
+fn tool_args_delta(runner: *Runner, delta: agent_module.ToolArgsDelta) !void {
+    const gpa = runner.gpa;
+    const item_id: []const u8 = if (runner.open_tool_index(delta.call_id)) |index|
+        runner.open_tools.items[index].item
+    else blk: {
+        if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
+        try runner.close_reasoning(.completed);
+        if (runner.message_id.items.len == 0) try runner.open_agent_message();
+        try runner.open_tools.ensureUnusedCapacity(gpa, 1);
+        try runner.open_tool_ids.ensureUnusedCapacity(gpa, 1);
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        var tool: OpenTool = .{ .item = &.{}, .call_id = &.{}, .name = &.{}, .args = &.{} };
+        {
+            errdefer tool.free(gpa);
+            tool.item = try gpa.dupe(u8, runner.new_id(&id_buffer, "t"));
+            tool.call_id = try gpa.dupe(u8, delta.call_id);
+            tool.name = try gpa.dupe(u8, delta.name);
+            tool.args = try gpa.dupe(u8, "{}");
+            tool.pending = true;
+            tool.started_ms = 0;
+        }
+        runner.open_tools.appendAssumeCapacity(tool);
+        runner.open_tool_ids.putAssumeCapacityNoClobber(tool.call_id, {});
+        assert(runner.open_tool_ids.count() == runner.open_tools.items.len);
+        const opened = &runner.open_tools.items[runner.open_tools.items.len - 1];
+        try runner.publish_tool_item(.@"item.started", opened, .running, .{});
+        break :blk opened.item;
+    };
+    _ = try runner.publish(.@"item.delta", runner.turn.items, item_id, null, protocol.ItemDeltaData{
+        .item = item_id,
+        .field = "args",
+        .offset = @intCast(delta.offset),
+        .text = delta.text,
+    }, null);
 }
 
 /// The index in `open_tools` of the open tool call `call_id`; null: no such call runs.
@@ -3448,7 +3501,7 @@ fn step_turn(runner: *Runner) !void {
             const wire = runner.begin_publish_batch(&lines, runner.open_items_count() + 1);
             errdefer runner.abort_publish_batch(wire, &lines);
             try runner.close_reasoning(.completed);
-            try runner.open_agent_message();
+            if (runner.message_id.items.len == 0) try runner.open_agent_message();
             try runner.end_publish_batch(wire, &lines);
         },
         .delta => |text| {
@@ -3491,13 +3544,14 @@ fn step_turn(runner: *Runner) !void {
             defer lines.deinit();
             var events: usize = 1;
             if (runner.reasoning_id.items.len > 0) events += 1;
-            if (start.opens_message) events += 1;
+            if (start.opens_message and runner.message_id.items.len == 0) events += 1;
             const wire = runner.begin_publish_batch(&lines, events);
             errdefer runner.abort_publish_batch(wire, &lines);
             try runner.close_reasoning(.completed);
             try runner.tool_started(start);
             try runner.end_publish_batch(wire, &lines);
         },
+        .tool_args_delta => |delta| try runner.tool_args_delta(delta),
         .tool_status => |status| if (runner.open_tool_item(status.call_id)) |id| {
             const update: protocol.ItemUpdatedData = .{ .item = id, .status_text = status.text };
             _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);

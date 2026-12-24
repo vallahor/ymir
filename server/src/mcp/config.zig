@@ -498,6 +498,98 @@ pub fn change(
     committed = true;
 }
 
+const PatchField = enum { transport, command, args, env, url, headers };
+
+/// Merges a partial JSON object (`patch_json`) onto an existing stored server JSON (`existing_json`)
+/// and validates + canonically encodes the merged configuration via `encode_input`.
+pub fn merge_patch(
+    arena: std.mem.Allocator,
+    existing_json: []const u8,
+    patch_json: []const u8,
+) (WriteError || error{OutOfMemory})![]const u8 {
+    if (patch_json.len == 0 or patch_json.len > INPUT_BYTES_MAX) return error.InputSize;
+    var depth: i32 = 0;
+    var quoted = false;
+    var escaped = false;
+    for (patch_json) |byte| {
+        if (quoted) {
+            if (escaped) {
+                escaped = false;
+            } else if (byte == '\\') {
+                escaped = true;
+            } else if (byte == '"') {
+                quoted = false;
+            }
+        } else if (byte == '"') {
+            quoted = true;
+        } else if (byte == '{' or byte == '[') {
+            depth += 1;
+            if (depth > INPUT_DEPTH_MAX) return error.InputDepth;
+        } else if (byte == '}' or byte == ']') {
+            depth -= 1;
+        }
+    }
+
+    var base = std.json.parseFromSlice(std.json.Value, arena, existing_json, .{}) catch
+        return error.Read;
+    defer base.deinit();
+    if (base.value != .object) return error.Read;
+
+    var patch = std.json.parseFromSlice(std.json.Value, arena, patch_json, .{}) catch
+        return error.InputShape;
+    defer patch.deinit();
+    if (patch.value != .object) return error.InputShape;
+
+    var it = patch.value.object.iterator();
+    while (it.next()) |entry| {
+        if (std.meta.stringToEnum(PatchField, entry.key_ptr.*) == null) {
+            return error.InputShape;
+        }
+        try base.value.object.put(base.arena.allocator(), entry.key_ptr.*, entry.value_ptr.*);
+    }
+
+    var merged_buf: std.Io.Writer.Allocating = .init(arena);
+    defer merged_buf.deinit();
+    std.json.Stringify.value(base.value, .{}, &merged_buf.writer) catch return error.OutOfMemory;
+    return encode_input(arena, merged_buf.written());
+}
+
+/// Applies a partial JSON patch to an existing MCP server row under `root` in one immediate
+/// transaction, revoking trust and disabling the server.
+pub fn edit(
+    arena: std.mem.Allocator,
+    db: sqlite.Db,
+    root: []const u8,
+    id: []const u8,
+    patch_json: []const u8,
+) (WriteError || error{OutOfMemory})!void {
+    std.debug.assert(valid_id(id));
+    db.begin_immediate() catch return error.Begin;
+    var committed = false;
+    defer if (!committed) db.rollback();
+
+    const existing: []const u8 = blk: {
+        var query = db.prepare("SELECT config FROM mcp_config WHERE root = ?1 AND id = ?2") catch
+            return error.Read;
+        defer query.finalize();
+        query.bind_text(1, root) catch return error.Read;
+        query.bind_text(2, id) catch return error.Read;
+        const found = query.step() catch return error.Read;
+        if (!found) return error.NotInstalled;
+        break :blk try arena.dupe(u8, query.column_text(0));
+    };
+
+    const encoded = try merge_patch(arena, existing, patch_json);
+    const done = run_sql(
+        db,
+        "UPDATE mcp_config SET config = ?1, trusted = 0, enabled = 0 WHERE root = ?2 AND id = ?3",
+        &.{ encoded, root, id },
+    );
+    if (!done) return error.Transaction;
+    db.commit() catch return error.Transaction;
+    committed = true;
+}
+
 /// The servers of `root` as JSON: id, trusted and enabled only; never the command, the URL,
 /// the arguments or the variable names.
 pub fn inspect(
@@ -716,4 +808,68 @@ test "mcp config: each refused input names its rule; an accepted one is stored w
         try encode_input(arena, "{\"transport\":\"http\",\"url\":\"http://127.0.0.1:8080/mcp\"," ++
             "\"headers\":{\"X-API-Key\":\"TOKEN\"},\"command\":null}"),
     );
+}
+
+test "mcp config: edit merges partial fields, rejects unknown server, and revokes trust" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try temp_path(&path_buf, &tmp, "mcp_edit.db");
+    var refusal: store.Refusal = .{};
+    var db = try open_store(db_path, &refusal);
+    defer db.close();
+    const root = "/work/demo";
+    // Unknown server is rejected.
+    try testing.expectError(
+        error.NotInstalled,
+        edit(arena, db, root, "missing", "{\"args\":[\"--fast\"]}"),
+    );
+
+    // Install, trust, and enable a stdio server.
+    const initial = try encode_input(
+        arena,
+        "{\"transport\":\"stdio\",\"command\":\"/usr/bin/mcp-srv\",\"args\":[\"--port\",\"1\"],\"env\":{\"A\":\"VAR_A\"}}",
+    );
+    try change(db, root, "srv", .install, initial);
+    try change(db, root, "srv", .trust, "");
+    try change(db, root, "srv", .enable, "");
+
+    const before_rows = try load_enabled(arena, db, root);
+    try testing.expectEqual(@as(usize, 1), before_rows.len);
+
+    // Partial edit updates args and env while preserving transport and command, and revokes trust.
+    try edit(arena, db, root, "srv", "{\"args\":[\"--port\",\"2\"],\"env\":{\"B\":\"VAR_B\"}}");
+    try testing.expectEqual(@as(usize, 0), (try load_enabled(arena, db, root)).len);
+    try testing.expectError(error.Untrusted, change(db, root, "srv", .enable, ""));
+
+    // Re-trust and enable to verify merged fields persisted intact.
+    try change(db, root, "srv", .trust, "");
+    try change(db, root, "srv", .enable, "");
+    const after_rows = try load_enabled(arena, db, root);
+    try testing.expectEqual(@as(usize, 1), after_rows.len);
+    const env = [_][]const u8{"VAR_B=secret"};
+    const parsed = try parse(arena, "srv", after_rows[0].config, &env);
+    try testing.expectEqual(Transport.stdio, parsed.transport);
+    try testing.expectEqual(@as(usize, 3), parsed.argv.len);
+    try testing.expectEqualStrings("/usr/bin/mcp-srv", parsed.argv[0]);
+    try testing.expectEqualStrings("--port", parsed.argv[1]);
+    try testing.expectEqualStrings("2", parsed.argv[2]);
+    try testing.expectEqual(@as(usize, 1), parsed.env.len);
+    try testing.expectEqualStrings("B=secret", parsed.env[0]);
+}
+
+test "mcp config: merge_patch inserts new keys via base.arena without mutating caller allocator" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const merged = try merge_patch(
+        arena,
+        "{\"transport\":\"stdio\",\"command\":\"/usr/bin/mcp-srv\",\"args\":[]}",
+        "{\"env\":{\"TOKEN\":\"MY_TOKEN\"}}",
+    );
+    try testing.expect(std.mem.find(u8, merged, "\"TOKEN\":\"MY_TOKEN\"") != null);
+    try testing.expect(std.mem.find(u8, merged, "\"command\":\"/usr/bin/mcp-srv\"") != null);
 }

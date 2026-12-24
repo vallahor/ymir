@@ -643,6 +643,7 @@ const Kind = enum {
     message_end,
     thinking,
     tool_start,
+    tool_args_delta,
     tool_status,
     tool_end,
     approval,
@@ -675,6 +676,7 @@ const Item = struct {
     e: []u8 = &.{},
     flag: bool = false,
     tool_message_boundary: bool = false,
+    offset: usize = 0,
     audit: i64 = 0,
     approval_nonce: seam.ApprovalNonce = .none,
     tokens_after: i64 = 0,
@@ -746,6 +748,12 @@ const Item = struct {
                 .parent = item.d,
                 .pending = item.flag,
                 .opens_message = item.tool_message_boundary,
+            } },
+            .tool_args_delta => .{ .tool_args_delta = .{
+                .call_id = item.a,
+                .name = item.b,
+                .offset = item.offset,
+                .text = item.c,
             } },
             .tool_status => .{ .tool_status = .{ .call_id = item.a, .text = item.b } },
             .tool_end => .{ .tool_end = .{
@@ -3255,6 +3263,7 @@ fn request_answer(
             collect.text.items,
         );
         _ = try collect.publish_cut_stream();
+        try collect.abort_streamed_tools("cancelled");
         return .ended;
     }
     var failure: ?[]const u8 = collect.failure;
@@ -3291,6 +3300,7 @@ fn request_answer(
             collect.text.items,
         );
         const had_effects = try collect.publish_cut_stream();
+        try collect.abort_streamed_tools("cancelled");
         if (outcome) |result| {
             if (result.end) |end| if (!had_effects and end.exhausted and native.fallback_route() != null) {
                 switch (end.class) {
@@ -3312,14 +3322,21 @@ fn request_answer(
     if (collect.early) {
         if (answer != .batch or answer.batch == 0) {
             const had_effects = try collect.publish_cut_stream();
-            if (had_effects) return .ended;
+            if (had_effects) {
+                try collect.abort_streamed_tools("cancelled");
+                return .ended;
+            }
         }
     }
     const before_answer = native.history.items().len;
     switch (answer) {
-        .ended => return .ended,
+        .ended => {
+            try collect.abort_streamed_tools("cancelled");
+            return .ended;
+        },
         .fallback, .rule_cut => unreachable,
         .continuation => |next| {
+            try collect.abort_streamed_tools("cancelled");
             if (next.progress) try native.history.append_text(.assistant, collect.text.items);
             if (next.reason == .empty and !collect.started) {
                 try native.push(.{ .kind = .message_start });
@@ -3421,6 +3438,7 @@ fn request_answer(
 /// sees the cut answer as an empty message, also when no text came.
 fn rule_cut(native: *Native, collect: *Collect, index: u8) TurnError!Answer {
     assert(!collect.early);
+    try collect.abort_streamed_tools("cancelled");
     if (!collect.started) try native.push(.{ .kind = .message_start });
     try native.push_text(.message_end, "");
     native.rules.fire(index);
@@ -6008,6 +6026,10 @@ const Collect = struct {
         streamed_args: []const u8 = "",
         /// The argument deltas so far, kept only for the stream rules.
         streamed: std.ArrayList(u8) = .empty,
+        /// Bytes of `streamed` already emitted as live `.tool_args_delta` updates.
+        emitted_args_len: usize = 0,
+        /// Monotonic timestamp of the last emitted `.tool_args_delta` for throttling.
+        last_delta_ns: u64 = 0,
     };
 
     fn answer(collect: *const Collect) error{OutOfMemory}!Answer {
@@ -6224,6 +6246,7 @@ const Collect = struct {
         try keep_stream_result(native, &slot, collect.arena);
         try native.push_tool_start(&slot, false);
         try native.push_tool_end(&slot, slot.result.text);
+        if (collect.call_count > 0) collect.calls[0].emitted_args_len = 0;
         return true;
     }
 
@@ -6232,6 +6255,9 @@ const Collect = struct {
         if (!appended_answer) {
             _ = collect.publish_cut_stream() catch |err| {
                 std.log.warn("agent: the cut script result was not kept: {t}", .{err});
+            };
+            collect.abort_streamed_tools("cancelled") catch |err| {
+                std.log.warn("agent: pending streamed tools were not closed: {t}", .{err});
             };
             return;
         }
@@ -6252,6 +6278,49 @@ const Collect = struct {
             error.OutOfMemory => collect.oom = true,
             error.QueueFull => collect.queue_full = true,
         };
+    }
+
+    const TOOL_ARGS_DELTA_MIN_NS: u64 = 50 * std.time.ns_per_ms;
+    const TOOL_ARGS_DELTA_FLUSH_BYTES: usize = 256;
+
+    fn maybe_push_tool_args_delta(
+        collect: *Collect,
+        call: *Pending,
+        force: bool,
+    ) error{ OutOfMemory, QueueFull }!void {
+        if (collect.watched() or collect.rule != null) return;
+        const pending_bytes = call.streamed.items.len - call.emitted_args_len;
+        if (pending_bytes == 0) return;
+        const now_ns = collect.native.clock.monotonic_ns();
+        const due = force or
+            call.emitted_args_len == 0 or
+            pending_bytes >= TOOL_ARGS_DELTA_FLUSH_BYTES or
+            now_ns -| call.last_delta_ns >= TOOL_ARGS_DELTA_MIN_NS;
+        if (!due) return;
+        const chunk = call.streamed.items[call.emitted_args_len..];
+        var item = try Item.copy(collect.native.gpa, .tool_args_delta, &.{ call.id, call.name, chunk });
+        item.offset = call.emitted_args_len;
+        try collect.native.push(item);
+        call.emitted_args_len = call.streamed.items.len;
+        call.last_delta_ns = now_ns;
+        collect.native.wake.call();
+    }
+
+    fn abort_streamed_tools(collect: *Collect, reason: []const u8) error{ OutOfMemory, QueueFull }!void {
+        var last_streamed: ?usize = null;
+        for (collect.calls[0..collect.call_count], 0..) |call, index| {
+            if (call.emitted_args_len > 0) last_streamed = index;
+        }
+        const close_index = last_streamed orelse return;
+        for (collect.calls[0..collect.call_count], 0..) |*call, index| {
+            if (call.emitted_args_len == 0) continue;
+            var item = try Item.copy(collect.native.gpa, .tool_end, &.{ call.id, reason, "{}" });
+            item.flag = true;
+            if (!collect.started and index == close_index) item.tool_message_boundary = true;
+            try collect.native.push(item);
+            call.emitted_args_len = 0;
+        }
+        collect.native.wake.call();
     }
 
     fn take(collect: *Collect, event: types.Event) error{ OutOfMemory, QueueFull }!void {
@@ -6319,16 +6388,24 @@ const Collect = struct {
                 if (collect.early and collect.calls[0].index == delta.index) {
                     try collect.feed_stream(delta.text);
                 }
-                if (!collect.watched()) return;
+                if (!collect.watched() and !collect.stream) return;
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index != delta.index) continue;
                     try call.streamed.appendSlice(arena, delta.text);
-                    try collect.watch(call.streamed.items, true);
+                    if (collect.watched()) try collect.watch(call.streamed.items, true);
+                    if (collect.stream and call.id.len > 0 and call.name.len > 0) {
+                        try collect.maybe_push_tool_args_delta(call, false);
+                    }
                 }
             },
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index != end.index) continue;
+                    if (collect.stream and call.id.len > 0 and call.name.len > 0 and
+                        call.emitted_args_len > 0 and call.streamed.items.len > call.emitted_args_len)
+                    {
+                        try collect.maybe_push_tool_args_delta(call, true);
+                    }
                     call.streamed_args = try arena.dupe(u8, end.text);
                     const checked = try tool_args.check(arena, end.text);
                     call.args = checked.args;
@@ -6397,6 +6474,7 @@ const Collect = struct {
     fn end_attempt(collect: *Collect) error{ OutOfMemory, QueueFull }!void {
         assert(!collect.early and collect.cut_result == null);
         const native = collect.native;
+        try collect.abort_streamed_tools("retry");
         if (collect.started) {
             try collect.partial_text.append(collect.arena, collect.text.items);
             try native.push_text(.message_end, collect.text.items);
@@ -8450,4 +8528,51 @@ test "agent: resume keeps pinned system tail stable and mid-session tool deltas 
     }
     try testing.expect(saw_policy_notice);
     try testing.expect(saw_tool_addition);
+}
+
+test "agent: Collect throttles and flushes live tool_args_delta before tool_end" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const arena = project.memory.allocator();
+    const native = &project.native;
+
+    var collect: Collect = .{
+        .native = native,
+        .arena = arena,
+        .stream = true,
+    };
+
+    try collect.take(.{ .tool_start = .{ .index = 0, .id = "call_1", .name = "edit" } });
+    // First small delta emits immediately without opening a premature assistant message.
+    try collect.take(.{ .tool_args_delta = .{ .index = 0, .text = "{\"path\":\"a.zig\"," } });
+    // Tiny follow-up within the throttle window is buffered instead of flooding the queue.
+    try collect.take(.{ .tool_args_delta = .{ .index = 0, .text = "\"replace\":\"x\"" } });
+    try testing.expectEqual(@as(usize, 1), native.queue.items.len);
+
+    // Final tool_end flushes the buffered tail.
+    try collect.take(.{ .tool_end = .{ .index = 0, .text = "{\"path\":\"a.zig\",\"replace\":\"x\"}" } });
+    try testing.expectEqual(@as(usize, 2), native.queue.items.len);
+
+    const first = native.queue.items[0].output();
+    try testing.expect(first == .tool_args_delta);
+    try testing.expectEqualStrings("call_1", first.tool_args_delta.call_id);
+    try testing.expectEqualStrings("edit", first.tool_args_delta.name);
+    try testing.expectEqual(@as(usize, 0), first.tool_args_delta.offset);
+    try testing.expectEqualStrings("{\"path\":\"a.zig\",", first.tool_args_delta.text);
+
+    const second = native.queue.items[1].output();
+    try testing.expect(second == .tool_args_delta);
+    try testing.expectEqual(@as(usize, "{\"path\":\"a.zig\",".len), second.tool_args_delta.offset);
+    try testing.expectEqualStrings("\"replace\":\"x\"", second.tool_args_delta.text);
+
+    // Mid-stream retry (end_attempt) closes pending streamed tool calls and signals message boundary.
+    try collect.end_attempt();
+    try testing.expectEqual(@as(usize, 3), native.queue.items.len);
+    const aborted = native.queue.items[2].output();
+    try testing.expect(aborted == .tool_end);
+    try testing.expectEqualStrings("call_1", aborted.tool_end.call_id);
+    try testing.expect(aborted.tool_end.is_error);
+    try testing.expect(aborted.tool_end.closes_message);
 }

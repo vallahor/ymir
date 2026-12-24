@@ -10846,3 +10846,64 @@ test "runner: layered settings JSON <-> DB live sync on write and external disk 
     );
     try testing.expectEqualStrings("\"off\"", (try read_db_setting(arena, db_file, "sandbox")).?);
 }
+
+test "runner: live tool_args_delta opens pending tool_call and emits item.delta args before execution" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_args_delta = .{ .call_id = "c1", .name = "raw_edit", .offset = 0, .text = "{\"path\":\"a.zig\"," } },
+        .{ .tool_args_delta = .{ .call_id = "c1", .name = "raw_edit", .offset = 16, .text = "\"replace\":\"ok\"}" } },
+        .{ .tool_start = .{ .call_id = "c1", .name = "edit", .args = "{\"path\":\"a.zig\",\"replace\":\"ok\"}", .pending = false } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "done" } },
+    };
+    var script: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.agent = script.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    var steps: u32 = 0;
+    while (runner.wants_step()) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        try runner.step();
+    }
+    const text = out.written();
+    try testing.expect(std.mem.find(u8, text, "\"offset\":0") != null);
+    try testing.expect(std.mem.find(u8, text, "\"offset\":16") != null);
+    try testing.expect(std.mem.find(u8, text, "\"tool\":\"edit\"") != null);
+    try testing.expect(std.mem.find(u8, text, "\"type\":\"item.completed\"") != null);
+}
+
+test "runner: live tool_args_delta opens agent message before tool and closes cleanly on abort before fallback" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_args_delta = .{ .call_id = "c1", .name = "bash", .offset = 0, .text = "{\"command\":\"ls\"}" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "cancelled", .is_error = true, .closes_message = true } },
+        .message_start,
+        .{ .delta = "fallback answer" },
+        .{ .message_end = "fallback answer" },
+    };
+    var script: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.agent = script.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    var steps: u32 = 0;
+    while (runner.wants_step()) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        try runner.step();
+    }
+    const text = out.written();
+    const agent_started = std.mem.find(u8, text, "\"kind\":\"agent_message\"") orelse return error.TestUnexpectedResult;
+    const tool_started = std.mem.find(u8, text, "\"kind\":\"tool_call\"") orelse return error.TestUnexpectedResult;
+    try testing.expect(agent_started < tool_started);
+    try testing.expect(std.mem.find(u8, text, "fallback answer") != null);
+}

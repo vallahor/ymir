@@ -68,6 +68,8 @@ pub const Output = union(enum) {
     pending,
     /// A tool call starts; the texts are valid until the next call.
     tool_start: ToolStart,
+    /// Throttled live tool-call argument chunk streamed before the tool runs.
+    tool_args_delta: ToolArgsDelta,
     tool_status: struct { call_id: []const u8, text: []const u8 },
     /// A tool call ends; the texts are valid until the next call.
     tool_end: ToolEnd,
@@ -133,6 +135,14 @@ pub const ToolStart = struct {
     pending: bool = false,
     /// The first call carries the start of an otherwise empty assistant item.
     opens_message: bool = false,
+};
+
+pub const ToolArgsDelta = struct {
+    call_id: []const u8,
+    name: []const u8,
+    /// Byte offset into the raw argument JSON stream where `text` appends.
+    offset: usize,
+    text: []const u8,
 };
 
 pub const ToolEnd = struct {

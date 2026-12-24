@@ -841,3 +841,40 @@ test "acp_server: end-to-end stdio lifecycle, replay, and EOF shutdown" {
     const term2 = try child2.wait(io);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term2);
 }
+test "acp translator ignores tool argument deltas for tracked and untracked items" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tr = AcpTranslator.init(testing.allocator, "0.0.0");
+    defer tr.deinit();
+
+    // Tracked tool_call: field="args" delta must not emit tool output or mark emitted_delta.
+    _ = try tr.handle_runner_line(
+        arena,
+        "s_abc",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":1,\"session\":\"s_abc\"," ++
+            "\"turn\":\"t1\",\"type\":\"item.started\",\"at\":\"T\",\"data\":{\"id\":\"tc_args\"," ++
+            "\"turn\":\"t1\",\"kind\":\"tool_call\",\"status\":\"running\",\"at\":\"T\"," ++
+            "\"data\":{\"tool\":\"read\",\"args\":{},\"x-ymir/pending\":true}}}}",
+    );
+    const tracked = try tr.handle_runner_line(
+        arena,
+        "s_abc",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":2,\"session\":\"s_abc\"," ++
+            "\"turn\":\"t1\",\"type\":\"item.delta\",\"at\":\"T\"," ++
+            "\"data\":{\"item\":\"tc_args\",\"field\":\"args\",\"offset\":0,\"text\":\"{\\\"path\\\":\\\"a.zig\\\"}\" }}}",
+    );
+    try testing.expectEqual(@as(usize, 0), tracked.acp_lines.len);
+    try testing.expect(!tr.items.get("tc_args").?.emitted_delta);
+
+    // Untracked item: field="args" delta must not leak as agent_message_chunk.
+    const untracked = try tr.handle_runner_line(
+        arena,
+        "s_abc",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":3,\"session\":\"s_abc\"," ++
+            "\"turn\":\"t1\",\"type\":\"item.delta\",\"at\":\"T\"," ++
+            "\"data\":{\"item\":\"tc_missing\",\"field\":\"args\",\"offset\":0,\"text\":\"{\\\"k\\\":1}\" }}}",
+    );
+    try testing.expectEqual(@as(usize, 0), untracked.acp_lines.len);
+}

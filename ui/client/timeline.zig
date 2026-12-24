@@ -381,7 +381,7 @@ pub const Change = enum {
 };
 
 /// The fields an `item.delta` grows: both are the row's body.
-const DeltaField = enum { text, output };
+const DeltaField = enum { text, output, args };
 
 pub const Timeline = struct {
     gpa: Allocator,
@@ -1186,8 +1186,28 @@ pub const Timeline = struct {
     /// A delta past the end of its field means deltas were lost (a link loss): the timeline
     /// skips it, and the item's `item.completed` brings the whole text.
     fn put_delta(timeline: *Timeline, delta: wire.ItemDeltaData, at_ms: ?i64) Error!Change {
-        _ = std.meta.stringToEnum(DeltaField, delta.field) orelse return .ignored;
+        const field = std.meta.stringToEnum(DeltaField, delta.field) orelse return .ignored;
         const index = timeline.find(delta.item) orelse return .ignored;
+        if (field == .args) {
+            if (timeline.rows.items(.kind)[index] != .tool_call) return .ignored;
+            var extra = timeline.rows.items(.extra)[index];
+            if (delta.offset == 0 and std.mem.eql(u8, timeline.text(extra), "{}")) {
+                try timeline.set(&extra, delta.text);
+            } else {
+                if (delta.offset < 0 or delta.offset > extra.len) return .ignored;
+                const offset: u32 = @intCast(delta.offset);
+                try timeline.splice(&extra, offset, delta.text);
+            }
+            timeline.rows.items(.extra)[index] = extra;
+            if (delta.text.len > 0) {
+                if (at_ms) |ms| {
+                    const detail = &timeline.rows.items(.detail)[index];
+                    if (detail.* == .tool and ms > detail.tool.heard_ms) detail.tool.heard_ms = ms;
+                }
+            }
+            timeline.touch(index);
+            return .applied;
+        }
         var body = timeline.rows.items(.body)[index];
         if (delta.offset < 0 or delta.offset > body.len) return .ignored;
         const offset: u32 = @intCast(delta.offset);
@@ -2754,4 +2774,46 @@ test "timeline: pending user row is adopted in place by matching item and remove
     try testing.expectEqual(@as(u32, 3), timeline.row_count());
     timeline.remove_pending_user();
     try testing.expectEqual(@as(u32, 2), timeline.row_count());
+}
+
+test "timeline: live args item.delta streams into pending tool_call row before execution" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"seq":1,"session":"s","type":"item.started","data":{"id":"t_1","kind":"tool_call","status":"running","data":{"tool":"edit","args":{},"x-ymir/pending":true,"x-ymir/call_id":"c1"}}}
+    ));
+    try testing.expectEqual(@as(u32, 1), timeline.row_count());
+    try testing.expectEqual(State.pending, timeline.row(0).state);
+    try testing.expectEqualStrings("{}", timeline.row(0).extra);
+
+    // Live arg deltas replace the initial "{}" placeholder and grow incrementally.
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.delta","data":{"item":"t_1","field":"args","offset":0,"text":"{\"path\":\"a.zig\","}}
+    ));
+    try testing.expectEqualStrings("{\"path\":\"a.zig\",", timeline.row(0).extra);
+
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.delta","data":{"item":"t_1","field":"args","offset":16,"text":"\"replace\":\"ok\"}"}}
+    ));
+    try testing.expectEqualStrings("{\"path\":\"a.zig\",\"replace\":\"ok\"}", timeline.row(0).extra);
+
+    // Transition to running keeps the row and updates to canonical args.
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"seq":4,"session":"s","type":"item.started","data":{"id":"t_1","kind":"tool_call","status":"running","data":{"tool":"edit","args":{"path":"a.zig","replace":"ok"},"x-ymir/call_id":"c1"}}}
+    ));
+    try testing.expectEqual(@as(u32, 1), timeline.row_count());
+    try testing.expectEqual(State.running, timeline.row(0).state);
+    try testing.expectEqualStrings("{\"path\":\"a.zig\",\"replace\":\"ok\"}", timeline.row(0).extra);
+    // Non-tool rows ignore field="args" deltas without corrupting extra.
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"seq":5,"session":"s","type":"item.started","data":{"id":"a_1","kind":"agent_message","status":"running","data":{"text":"hi"}}}
+    ));
+    try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
+        \\{"seq":6,"session":"s","type":"item.delta","data":{"item":"a_1","field":"args","offset":0,"text":"bad"}}
+    ));
+    try testing.expectEqualStrings("", timeline.row(1).extra);
 }

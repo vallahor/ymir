@@ -728,6 +728,7 @@ pub const TurnCompletedData = struct {
 
 pub const ItemDeltaData = struct {
     item: []const u8,
+    /// The growing item field: `"text"`, `"output"`, or `"args"` (live tool-call arguments).
     field: []const u8,
     /// The byte offset in `field` where `text` goes.
     offset: i64,

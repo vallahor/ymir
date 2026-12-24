@@ -1212,3 +1212,37 @@ test "model_catalog: ids, routes and windows" {
     try testing.expectEqual(0, window_of("claude-opus-4-5"));
     try testing.expectEqual(0, window_of("gpt-6"));
 }
+
+test "model_catalog: claude 5.6 models resolve with 1M context window" {
+    try testing.expect(id_valid("claude-opus-5-6"));
+    try testing.expect(id_valid("claude-sonnet-5-6"));
+    try testing.expectEqual(@as(u32, 1_000_000), window_of("claude-opus-5-6"));
+    try testing.expectEqual(@as(u32, 1_000_000), window_of("claude-sonnet-5-6"));
+    try testing.expectEqual(@as(u32, 1_000_000), window_of("claude-opus-5.6"));
+    try testing.expectEqual(@as(u32, 1_000_000), window_of("claude-sonnet-5.6"));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const models =
+        "[{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\"," ++
+        "\"displayName\":\"Opus 5.6\",\"supportsEffort\":true," ++
+        "\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"max\"]}," ++
+        "{\"value\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-5-6\"," ++
+        "\"displayName\":\"Sonnet 5.6\",\"supportsEffort\":true," ++
+        "\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}," ++
+        "{\"value\":\"claude-opus-5-6\",\"displayName\":\"Claude Opus 5.6\"}," ++
+        "{\"value\":\"claude-sonnet-5-6\",\"displayName\":\"Claude Sonnet 5.6\"}]";
+    const line =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+        "\"request_id\":\"r56\",\"response\":{\"claude_code_version\":\"2.1.9\"," ++
+        "\"models\":" ++ models ++ "}}}";
+    const parsed = try parse_claude_initialize(arena, line, "r56");
+    try testing.expectEqual(@as(usize, 4), parsed.entries.len);
+    try testing.expectEqualStrings("claude-opus-5-6", parsed.entries[0].resolved);
+    try testing.expectEqual(@as(u32, 1_000_000), parsed.entries[0].window);
+    try testing.expectEqualStrings("claude-sonnet-5-6", parsed.entries[1].resolved);
+    try testing.expectEqual(@as(u32, 1_000_000), parsed.entries[1].window);
+    try testing.expectEqual(@as(u32, 1_000_000), parsed.entries[2].window);
+    try testing.expectEqual(@as(u32, 1_000_000), parsed.entries[3].window);
+}
