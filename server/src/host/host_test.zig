@@ -120,7 +120,7 @@ const StubStarter = struct {
         else
             null;
         const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
-            "{\"session\":\"s_1\",\"last_seq\":0}}\n";
+            "{\"session\":\"s_1\",\"last_seq\":0,\"queue_update\":true}}\n";
         _ = c.write(pair[1], ready, ready.len);
         const length = @min(request.session.len, self.session.len);
         @memcpy(self.session[0..length], request.session[0..length]);
@@ -200,7 +200,7 @@ fn wait_bell(bell: *@import("../subagent/bell.zig")) !void {
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)
 test "wire: the session/export schema id" {
-    try testing.expectEqualStrings("27bcb56e44c83f6d", &host.wire_id());
+    try testing.expectEqualStrings("a1578ee0294d7239", &host.wire_id());
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
@@ -460,7 +460,8 @@ fn handshake_and_exit(source: ExitSource) !void {
         try std.mem.print(&wire_buffer, "\"wire\":\"{s}\"", .{&wire}),
     ) != null);
     try testing.expect(std.mem.find(u8, init_reply, "\"build\":\"test\"") != null);
-    try testing.expect(std.mem.find(u8, init_reply, "\"queue_cancel_images\":true}") != null);
+    const queue_capabilities = "\"queue_cancel_images\":true,\"queue_update\":true}";
+    try testing.expect(std.mem.find(u8, init_reply, queue_capabilities) != null);
     try testing.expect(std.mem.startsWith(
         u8,
         init_reply,
@@ -715,9 +716,11 @@ fn forward_rewrite_and_retry(client: *LineIn, runner: *LineIn) !void {
     // A prompt without an answer yet: under a new client_request_id the same text reaches the
     // runner a second time, under the same one it does not, and the first result still counts.
     const start = "\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\"," ++
-        "\"input\":{\"text\":\"go\"},\"client_request_id\":";
+        "\"input\":{\"text\":\"go\"},\"before\":\"i0\",\"client_request_id\":";
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":40," ++ start ++ "\"p1\"}}\n");
-    const stalled = try forwarded_id(try runner.expect("\"client_request_id\":\"p1\""));
+    const stalled = try forwarded_id(
+        try runner.expect("\"before\":\"i0\",\"client_request_id\":\"p1\""),
+    );
     var stalled_buffer: [32]u8 = undefined;
     const stalled_id = try std.mem.print(&stalled_buffer, "{s}", .{stalled});
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":41," ++ start ++ "\"p2\"}}\n");
@@ -7326,6 +7329,11 @@ test "host: read methods reply while runner launches and forward once ready" {
         .{stats_fwd[stats_id_start..stats_id_end]},
     ));
     _ = try c1.expect("\"id\":2,");
+
+    // This runner did not say that it reads `before`: the host refuses it.
+    const refused_before = try send_request(&c2, &line, 23, "turn/start", "{\"session\":" ++
+        "\"s_launch\",\"input\":{\"text\":\"go\"},\"before\":\"i0\"}");
+    try testing.expect(std.mem.find(u8, refused_before, "older than the host") != null);
 
     // Live ready runner now receives forwarded session/read, settings/read, and session/items.
     const methods_to_check = [_]struct { id: u32, name: []const u8, marker: []const u8 }{

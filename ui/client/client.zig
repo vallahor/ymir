@@ -274,6 +274,7 @@ fn served_of(names: []const []const u8) std.EnumSet(wire.Method) {
     if (names.len == 0) {
         var legacy: std.EnumSet(wire.Method) = .full;
         legacy.remove(usage.METHOD);
+        legacy.remove(.@"queue/update");
         legacy.remove(.@"x-ymir/session/trash");
         legacy.remove(.@"x-ymir/session/untrash");
         legacy.remove(.@"x-ymir/session/reload");

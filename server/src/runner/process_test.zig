@@ -1416,6 +1416,58 @@ test "runner process: drain replies with an error on failing requests and logs n
     }
 }
 
+test "runner process: a full saved queue gets overloaded; the loop wakes at the end of the wait" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1767323100000 };
+    var fake: FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+        .root = root,
+        .session = "s_full",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    const db = runner.writer.db;
+    var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
+    defer reader.deinit(gpa);
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_full\",\"mode\":\"queue\",\"input\":{\"text\":\"go\"}}}\n";
+    try db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 65) " ++
+        "INSERT INTO queue (pos, mode, author, text, images, at) " ++
+        "SELECT i, 'queue', '{}', 'p', '[]', 1 FROM n");
+    _ = try reader.feed(gpa, start);
+    try process.drain(&runner, &reader, &out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\"kind\":\"overloaded\"") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "the saved queue is full") != null);
+    try testing.expect(!runner.busy());
+    try db.exec("DELETE FROM queue");
+
+    try testing.expectEqual(null, process.step_timeout(&runner));
+    for (0..2) |_| _ = try reader.feed(gpa, start);
+    try process.drain(&runner, &reader, &out.writer);
+    try db.exec("CREATE TEMP TRIGGER refused BEFORE INSERT ON main.event " ++
+        "WHEN NEW.type = 'turn.started' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    try testing.expectEqual(0, process.step_timeout(&runner));
+    for (0..100) |_| {
+        if (!runner.wants_step()) break;
+        try runner.step();
+    }
+    try testing.expectEqual(std.time.ns_per_s, process.step_timeout(&runner));
+    clock.advance_ns(std.time.ns_per_s);
+    try testing.expectEqual(0, process.step_timeout(&runner));
+}
+
 const BURST_ROWS = 7000;
 const BURST_NOTES = 100;
 

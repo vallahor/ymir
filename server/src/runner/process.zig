@@ -137,6 +137,15 @@ const BELL_TOKEN: Loop.Token = 3;
 /// While the turn waits for the agent's thread, the loop also looks again after this long, so
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
+
+/// The longest time until the loop calls `step` again. Null: only an event brings the next step.
+pub fn step_timeout(runner: *const Runner) ?u64 {
+    if (runner.wants_step()) return 0;
+    const poll: ?u64 = if (runner.waits_for_agent()) AGENT_POLL_NS else null;
+    const wait_ns = runner.retry_wait_ns() orelse return poll;
+    return @min(poll orelse wait_ns, wait_ns);
+}
+
 /// How often a user's shell line sends its new output.
 const COMMAND_POLL_NS: u64 = 50 * std.time.ns_per_ms;
 /// The loop wakes this often while the runner has an oracle check to make.
@@ -2182,9 +2191,7 @@ pub fn run(
             bell_watch.stop(&coordination.bell, &loop);
             bell_watching = false;
         }
-        var timeout: ?u64 = if (runner.wants_step())
-            0
-        else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
+        var timeout = step_timeout(&runner);
         // Background bash (including gate{}) can outlive the current model call.
         const shells = session_tools.harness.shells();
         const commands = runner.command_runs() or
@@ -5119,6 +5126,7 @@ const Models = struct {
         .steer_pending = vt_steer_pending,
         .submit = vt_submit,
         .withdraw = vt_withdraw,
+        .swap_steers = vt_swap_steers,
         .abort = vt_abort,
         .next = vt_next,
         .answer = vt_answer,
@@ -5173,6 +5181,10 @@ const Models = struct {
 
     fn vt_withdraw(context: *anyopaque, id: []const u8) agent_module.Withdrawal {
         return from(context).current().withdraw(id);
+    }
+
+    fn vt_swap_steers(context: *anyopaque, a: []const u8, b: []const u8) bool {
+        return from(context).current().swap_steers(a, b);
     }
 
     fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
@@ -7293,6 +7305,10 @@ pub fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) Dr
                     error.Store => .{
                         .kind = .internal,
                         .text = "session store write failed (Store)",
+                    },
+                    error.QueueTooLarge => .{
+                        .kind = .overloaded,
+                        .text = "the saved queue is full (QueueTooLarge)",
                     },
                     error.Sqlite => .{ .kind = .internal, .text = "database error (Sqlite)" },
                     error.Busy => .{ .kind = .internal, .text = "database is busy (Busy)" },

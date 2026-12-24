@@ -74,6 +74,7 @@ pub const table = [_]Method{
     entry("turn/interrupt", .drive, .client, mutating, .runner),
     entry("queue/list", .view, .client, .{}, .runner),
     entry("queue/cancel", .drive, .client, mutating, .runner),
+    entry("queue/update", .drive, .client, mutating, .runner),
     entry("queue/clear", .drive, .client, mutating, .runner),
     entry("command/exec", .drive, .client, mutating, .runner),
     entry("command/interrupt", .drive, .client, mutating, .runner),
@@ -252,8 +253,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 108: 104 plus x-ymir/worktree/{list,branches,remove,merge}.
-    try testing.expectEqual(@as(usize, 112), table.len);
+    // 113: 112 plus queue/update.
+    try testing.expectEqual(@as(usize, 113), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -268,9 +269,9 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("subagents/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("subagents/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    // 87: 86 plus inbox/list, served by the host.
+    // 88: 87 plus queue/update, served by the runner.
     try testing.expectEqual(Served.runner, get(find("vcs/status").?).served);
-    try testing.expectEqual(@as(usize, 87), advertised.len);
+    try testing.expectEqual(@as(usize, 88), advertised.len);
     const usage_summary_method = get(find("x-ymir/usage.summary").?);
     try testing.expectEqual(Level.view, usage_summary_method.level);
     try testing.expect(usage_summary_method.flags.experimental);

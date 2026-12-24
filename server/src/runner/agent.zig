@@ -849,6 +849,9 @@ pub const Agent = struct {
         /// Removes the unread steer `id` that `submit` accepted; also after `abort` or the
         /// turn's last output. An agent with `submit` for steers has it.
         withdraw: ?*const fn (context: *anyopaque, id: []const u8) Withdrawal = null,
+        /// Exchanges the places of the unread steers `a` and `b` that `submit` accepted. False: one
+        /// of them is taken and nothing changes. An agent with `submit` for steers has it.
+        swap_steers: ?*const fn (context: *anyopaque, a: []const u8, b: []const u8) bool = null,
         /// Stops the running turn; false: no turn runs.
         abort: *const fn (context: *anyopaque) bool,
         /// The next output of the running turn; null: no turn runs.
@@ -923,6 +926,11 @@ pub const Agent = struct {
         // An agent without it holds no unread copy.
         const function = agent.vtable.withdraw orelse return .withdrawn;
         return function(agent.context, id);
+    }
+
+    pub fn swap_steers(agent: Agent, a: []const u8, b: []const u8) bool {
+        const function = agent.vtable.swap_steers orelse return false;
+        return function(agent.context, a, b);
     }
 
     pub fn abort(agent: Agent) bool {

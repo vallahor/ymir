@@ -59,6 +59,7 @@ const fold_outline = @import("fold_outline.zig");
 const fold_regions = @import("fold_regions.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const PolicyGate = @import("../policy/gate.zig");
+const audit = @import("../policy/audit.zig");
 const PluginHost = @import("../plugin/host.zig");
 const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
@@ -888,6 +889,7 @@ const vtable: seam.Agent.VTable = .{
     .steer_pending = vt_steer_pending,
     .submit = vt_submit,
     .withdraw = vt_withdraw,
+    .swap_steers = vt_swap_steers,
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
@@ -1125,15 +1127,29 @@ fn vt_withdraw(context: *anyopaque, id: []const u8) seam.Withdrawal {
     const native = from(context);
     native.lock();
     defer native.unlock();
+    native.remove_steer(native.unread_steer(id) orelse return .taken);
+    return .withdrawn;
+}
+
+fn vt_swap_steers(context: *anyopaque, a: []const u8, b: []const u8) bool {
+    const native = from(context);
+    native.lock();
+    defer native.unlock();
+    const first = native.unread_steer(a) orelse return false;
+    const second = native.unread_steer(b) orelse return false;
+    std.mem.swap(Steer, &native.steers.items[first], &native.steers.items[second]);
+    return true;
+}
+
+/// The index of the steer `id` that the agent did not take. The caller holds the lock.
+fn unread_steer(native: *const Native, id: []const u8) ?usize {
     assert(native.steers.items.len <= STEERS_MAX);
     for (native.steers.items, 0..) |*steer, index| {
         if (steer.taken) continue;
         const user = steer.user orelse continue;
-        if (!std.mem.eql(u8, user.a, id)) continue;
-        native.remove_steer(index);
-        return .withdrawn;
+        if (std.mem.eql(u8, user.a, id)) return index;
     }
-    return .taken;
+    return null;
 }
 
 fn vt_abort(context: *anyopaque) bool {
@@ -2220,7 +2236,7 @@ fn expand_mentions(
     return .{ .text = text, .images = input.images };
 }
 
-const MENTION_CALL_ID = "mention";
+const MENTION_CALL_ID = audit.MENTION_CALL_ID;
 const MENTION_ASK = "the read needs approval: an eager mention does not ask; source not supplied";
 
 /// A mention's read: the gate first, as for the model's calls, then the read tool.

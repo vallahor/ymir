@@ -78,7 +78,7 @@ The reply:
 | `protocol_version` | 1 |
 | `server_info` | `name` "ymir-server", `version` (the product version, `YEAR.wWEEK.dDAY.LN-CHANNEL`, or `dev` for a local build; docs/install.md), `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms), `grammars` (the built-in grammars for an About page: `name`, `version`, `licence`, `repo` as host/owner/name; static for the build, so the handshake carries them) |
 | `client` | `id` (`c_N`, never reused), `author` (`{id, name, via: "local"}`, from USER), `level` |
-| `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64), `queue_cancel_images` (true: `queue/cancel` returns the images of the prompt; absent in an older host) |
+| `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64), `queue_cancel_images` (true: `queue/cancel` returns the images of the prompt; absent in an older host), `queue_update` (true: the host serves `queue/update` and `before` of `turn/start`; absent in an older host) |
 | `host` | `id` (`h_` and 16 hex digits, new per start), `projects` (`{id, name, root}` per known project) |
 
 The host reports `server_info.wire` and `server_info.build` but does not require or compare
@@ -118,10 +118,11 @@ later `initialize` replies.
 | `session/close` | drive | host | `session`, `force` | `{closed, ended?, held?, held_outside?, lock?}` |
 | `session/fork` | admin | host | `session`, `before_item` or `through_turn`, `title`, `side`, `seed` | `{session}` |
 | `participants/list` | view | host | `session` | `{presence}` |
-| `turn/start` | drive | runner | `session`, `input`, `mode` | `{item, queued, seq}` |
+| `turn/start` | drive | runner | `session`, `input`, `mode`, `before` | `{item, queued, seq}` |
 | `turn/interrupt` | drive | runner | `session`, `then` | `{seq}` |
 | `queue/list` | view | runner | `session` | `{queue}` |
 | `queue/cancel` | drive | runner | `session`, `id` | `{seq}`, `images` of the cancelled prompt |
+| `queue/update` | drive | runner | `session`, `id`, one of `mode` and `move` | `{seq, changed}` |
 | `queue/clear` | drive | runner | `session` | `{withdrawn, seq}` |
 | `request/respond` | drive | runner | `session`, `request`, `decision` | `{seq}` |
 | `settings/read` | view | runner | `session`, `scope`, `keys` | `{settings}` |
@@ -267,6 +268,36 @@ Notes on the served methods:
   `/ymir-undo [force] [redo] [FILE...]` is served as `files/undo` (`force` and `redo` are flags, any other word is
   a path). Another text that starts with `/ymir-` is a client's own command: it is no prompt. All reply with item
   `""`, start no turn and make no user item.
+  `before` is the id of a queued message: the input goes in the queue in front of it. When that message is gone,
+  the input goes to the end of the queue; when no turn runs, it starts a turn as without `before`. A session whose
+  runner is older than the host (`--runner-bin`) answers `before` with `invalid_params` and `queue/update` with
+  `method_not_found`.
+- When a queued message cannot start its turn, it keeps its place in the queue. A `status.updated` with the level
+  `error` says that the queue waits and when the runner tries again: after 1 s, then after two times the last wait,
+  at most 64 s. When a turn starts, or a `queue/cancel` or a `queue/clear` removes that message, the wait
+  ends: a `status.updated` with the level `info` takes the place of the error, and the next message does not wait.
+- `queue/update` changes one queued message. The caller is its author or an admin; another author gets
+  `forbidden`. Give one of `mode` and `move`; both or none gets `invalid_params`. `mode` (`steer`, `queue`) keeps the
+  message in its place in the queue. A message that becomes a `steer` goes to the running turn; the request itself
+  starts no turn. `move` (`up`, `down`) exchanges the message with the nearest one of the same mode; the messages of
+  the other mode keep their places. The first or the last message of its mode, or the mode that it has, gives
+  `changed: false` and no event. When the agent already read the message (or, for `move`, its neighbor), the answer is
+  `conflict` and the queue does not change. An unknown id gets `not_found`. The order and the modes stay after a
+  restart. The author rule is for the message that the request names: a `move`, or a `before` of `turn/start`, can
+  change the place of another author's message.
+- To edit a queued message, send `queue/cancel`, which gives the images back, then `turn/start` with the old `mode`
+  and with `before` set to the id that followed it. The message gets a new id. While it is out of the queue, the
+  other messages do not wait for it. To cancel the edit, send the same `turn/start` with the old text and images.
+  Keep the text until the reply comes: after `overloaded` or a lost link only the client has it. After a lost link,
+  send the request again with the same `client_request_id`: the host gives the first result again. The host keeps
+  that id only in memory and only after the runner replied. When the host or the runner ended before the reply,
+  read `queue/list` and the last items first: the message can be there, and a second request adds it again.
+- `queue/cancel` and `queue/clear` change the saved queue and publish it in one transaction. After an error nothing
+  is changed, and the client can send the request again.
+- `queue/cancel` answers `not_found` for a message that the agent read and for one that is not in the queue.
+- `queue.updated` and `queue/list` give the places in the queue. The agent gets every `steer` before every `queue`
+  message, each group in that order: the queue [Q1, S1, Q2] arrives as S1, Q1, Q2. A client draws that order
+  (`delivery_order` in `ui/client/queue_order.zig`).
 - `files/history` lists the session's file snapshot groups, newest first: `limit` 20 by default, at most 100
   (`limit` under 1 gets `invalid_params` with `path: "limit"`). Each entry is `{id, kind, at, files}`: `id` is
   the group's time in ns as a string, `kind` is `turn` or `undo`, `at` is ms, and each file is
@@ -490,7 +521,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `turn.completed` | yes | `status` (`completed`, `interrupted`, `failed`), `usage` |
 | `item.started` | yes | Item (`id`, `turn`, `kind`, `author`, `status`, `at`, `data`) |
 | `item.completed` | yes | Item |
-| `queue.updated` | yes | the whole queue: a list of QueueEntry |
+| `queue.updated` | yes | the whole queue: a list of QueueEntry. `handoff: "offered"`: the agent has a copy of the steer and did not read it yet; absent: the message waits |
 | `request.opened` | yes | Request |
 | `request.resolved` | yes | `request`, `decision` |
 | `settings.updated` | yes | SettingsUpdatedData |

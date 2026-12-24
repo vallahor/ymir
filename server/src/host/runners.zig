@@ -77,6 +77,8 @@ pub const Runner = struct {
     /// The count of its last inbox.updated: the mail it holds for the user; null: it told none.
     held_mail: ?u32 = null,
     command_active: bool = false,
+    /// The runner reads `before` of `turn/start`. A runner that is older than the host ignores it.
+    queue_update: bool = false,
     started_ns: u64 = 0,
     /// The last request or answer sent to it.
     active_ns: u64 = 0,
@@ -661,6 +663,9 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     switch (note) {
         .@"runner/ready" => {
             if (entry.ready) return;
+            const params = host.object_members(list, "params", &params_buffer);
+            const queue_update = members_module.find(params, "queue_update");
+            entry.queue_update = queue_update != null and queue_update.?.kind == .true;
             runner_ready(h, slot);
         },
         .@"runner/commands" => {
