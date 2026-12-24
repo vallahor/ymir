@@ -8810,18 +8810,27 @@ test "codemode streamed text: entries{leaves=true} gives the leaf paths of neste
         \\local plain = data:entries()
         \\return out:join("\n") .. "\n" .. #plain .. " " .. plain[1].key
     );
-    // A limit marks the row where it stopped; an unknown option is an error.
-    try expect_streamed_text(&.{}, "32 depth table\n10000 count\nfalse",
+    // All the rows or an error: a filter could drop the mark of a cut list.
+    try expect_streamed_text(&.{}, "20001\n" ++
+        "entries: 262145 items, over the 262144 one call takes; do the work in parts\n" ++
+        "entries: leaves=true goes 32 tables deep, and a.a has more; call it on an inner table\n" ++
+        "entries: the only option is leaves=true",
+        \\local big = {}
+        \\for i = 1, 20001 do big[i] = {version=i} end
+        \\local function why(t, o)
+        \\  local ok, err = pcall(function() return t:entries(o) end)
+        \\  return ok and "ok" or err:match("entries: .*")
+        \\end
+        \\local rows = big:entries{leaves=true}:where{key={suffix=".version"}}:count()
+        \\local chunk = {}
+        \\for i = 1, 256 do chunk[i] = i end
+        \\local many = {}
+        \\for i = 1, 1025 do many[i] = chunk end
         \\local loop = {}
         \\loop.a = loop
-        \\local deep = loop:entries{leaves=true}
-        \\local dots = #deep[1].key:split(".")
-        \\local many = {}
-        \\for i = 1, 10001 do many[i] = i end
-        \\local cut = many:entries{leaves=true}
-        \\local ok = pcall(function() return many:entries{leafs=true} end)
-        \\local first = dots .. " " .. deep[1].cut .. " " .. type(deep[1].value)
-        \\return first .. "\n" .. #cut .. " " .. cut[#cut].cut .. "\n" .. (ok and "true" or "false")
+        \\local deep = why(loop, {leaves=true}):gsub("a[.a]+ has", "a.a has")
+        \\local bad = why(many, {leafs=true})
+        \\return rows .. "\n" .. why(many, {leaves=true}) .. "\n" .. deep .. "\n" .. bad
     );
 }
 
@@ -8874,6 +8883,16 @@ test "codemode streamed text: a shown window grows to the end of a small definit
         "path: w.txt\nlines: 2-3 of 4\ntext[2\t]{line\ttext:raw}:\n  2#XX\t  one\n  3#XX\t  two\n",
         "return read{path='w.txt', lines={2, 3}}",
     );
+    // A window in a small type shows the methods it cuts, not all of the type.
+    const method = "path: s.zig\nlines: 2-4 of 8\ntext[3\t]{line\ttext:raw}:\n" ++
+        "  2#XX\t    fn one() void {\n  3#XX\t        step();\n  4#XX\t    }\n";
+    const typed = [_]StreamedFile{.{
+        .path = "s.zig",
+        .data = "const S = struct {\n    fn one() void {\n        step();\n    }\n" ++
+            "    fn two() void {\n        step();\n    }\n};\n",
+    }};
+    try expect_window(&typed, method, "return read{path='s.zig', lines={2, 4}}");
+    try expect_window(&typed, method, "return read{path='s.zig', lines={2, 3}}");
     // A large definition is named with the call for the lines that the window does not have.
     try expect_window(
         &files,

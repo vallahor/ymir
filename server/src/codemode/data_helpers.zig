@@ -3056,12 +3056,8 @@ fn lib_entries(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
-/// The nested tables that `entries(t, {leaves=true})` goes into; a table below is one row.
+/// The nested tables that `entries(t, {leaves=true})` goes into; a table below is an error.
 const LEAVES_DEPTH_MAX = 32;
-/// The rows of `entries(t, {leaves=true})`.
-const LEAVES_MAX = 10_000;
-/// Why a leaf row is not the whole answer: its table is too deep, or it is the last row allowed.
-const LeavesCut = enum { depth, count };
 
 /// The option of `entries`; only a table is one, so `xs:map(entries)` can pass its index.
 fn entries_leaves(ev: *Eval, args: []const Value) Error!bool {
@@ -3104,7 +3100,8 @@ fn sorted_entries(ev: *Eval, name: []const u8, t: TableId) Error![]const Entry {
 }
 
 /// One row for each value below `root` that is not a table with entries; `key` is its path.
-/// An empty table and JSON null are values.
+/// An empty table and JSON null are values. A limit is an error, never a mark on a row: a filter
+/// or a count would drop the mark.
 fn push_leaves(ev: *Eval, out: *Out, root: TableId) Error!void {
     const name = "entries";
     const Level = struct { rest: []const Entry, path: []const u8 };
@@ -3121,29 +3118,23 @@ fn push_leaves(ev: *Eval, out: *Out, root: TableId) Error!void {
         const entry = level.rest[0];
         level.rest = level.rest[1..];
         const path = try leaf_path(ev, level.path, entry.key);
-        var cut: ?LeavesCut = null;
         if (entry.item.kind == .table and entry.item.u.t != ev.json_null) {
             try eval.force_if_lazy(ev, entry.item.u.t);
             const below = try sorted_entries(ev, name, entry.item.u.t);
-            if (below.len > 0 and levels.items.len < LEAVES_DEPTH_MAX) {
+            if (below.len > 0) {
+                if (levels.items.len == LEAVES_DEPTH_MAX) {
+                    const msg = try ev.arena.print("{s}: leaves=true goes {d} tables deep, " ++
+                        "and {s} has more; call it on an inner table", .{
+                        name, LEAVES_DEPTH_MAX, path,
+                    });
+                    return eval.throw_at_caller(ev, msg);
+                }
                 levels.appendAssumeCapacity(.{ .rest = below, .path = path });
                 continue;
             }
-            if (below.len > 0) cut = .depth;
         }
-        const is_last = out.n + 1 == LEAVES_MAX and
-            for (levels.items) |open| {
-                if (open.rest.len > 0) break true;
-            } else false;
-        if (is_last) cut = .count;
         const path_value = try value.str_copy(&ev.o, ev.arena, path);
-        const pair = try entry_pair(ev, path_value, entry.item);
-        if (cut) |why| {
-            const text = try value.str_copy(&ev.o, ev.arena, @tagName(why));
-            try value.raw_set_str(&ev.o, ev.arena, pair.u.t, "cut", text);
-        }
-        try push(ev, out, name, pair);
-        if (is_last) return;
+        try push(ev, out, name, try entry_pair(ev, path_value, entry.item));
     }
 }
 

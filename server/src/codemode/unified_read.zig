@@ -3039,6 +3039,7 @@ pub fn grow_windows(
         for (grown, windows) |*wide, window| for (defs) |def| {
             const first = def_first(def);
             if (!cuts(def, window) or def.last - first + 1 > lines_small) continue;
+            if (is_container(defs, def)) continue;
             wide.first = @min(wide.first, first);
             wide.last = @max(wide.last, def.last);
         };
