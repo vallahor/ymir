@@ -556,6 +556,8 @@ test "session: the snapshot queue leaves out the prompt of the running turn and 
         .at = "A",
         .data = .{ .json = "{}" },
     });
+    const offered = "[{\"id\":\"q_3\",\"handoff\":\"offered\"}]";
+    _ = try writer.append(T0, raw_event(.@"queue.updated", "t_1", offered), null);
     // With no runner the turn ended: a new runner restores the prompt that has no item.
     for ([_]bool{ true, false }) |runner_ready| {
         var read = try session.read_subscribe(testing.allocator, .{
@@ -571,6 +573,8 @@ test "session: the snapshot queue leaves out the prompt of the running turn and 
         try testing.expect(std.mem.find(u8, queue, "\"q_2\"") == null);
         try testing.expect(std.mem.find(u8, queue, "\"q_3\"") != null);
         try testing.expect(std.mem.find(u8, queue, "\"bad\"") == null);
+        const handoffs = std.mem.count(u8, queue, "\"handoff\":\"offered\"");
+        try testing.expectEqual(@intFromBool(runner_ready), handoffs);
     }
 }
 

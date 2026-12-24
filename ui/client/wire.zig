@@ -119,6 +119,7 @@ pub const Method = enum {
     @"turn/interrupt",
     @"queue/list",
     @"queue/cancel",
+    @"queue/update",
     @"queue/clear",
     @"context/compact",
     @"command/exec",
@@ -706,6 +707,9 @@ pub const TurnStartParams = struct {
     input: Input,
     /// Null: steer while a turn runs, else start a turn.
     mode: ?TurnMode = null,
+    /// The queued message that the input goes in front of. A host without `queue/update`
+    /// ignores it.
+    before: ?[]const u8 = null,
     client_request_id: ?[]const u8 = null,
 };
 
@@ -750,6 +754,23 @@ pub const QueueCancelParams = struct {
     session: []const u8,
     id: []const u8,
     client_request_id: ?[]const u8 = null,
+};
+
+pub const QueueMove = enum { up, down };
+
+/// One of `mode` and `move`.
+pub const QueueUpdateParams = struct {
+    session: []const u8,
+    id: []const u8,
+    mode: ?TurnMode = null,
+    /// Changes places with the nearest message of the same mode.
+    move: ?QueueMove = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const QueueUpdateResult = struct {
+    seq: i64,
+    changed: bool,
 };
 
 pub const QueueClearResult = struct {
@@ -1935,6 +1956,7 @@ pub fn Params(comptime method: Method) type {
         .@"turn/interrupt" => TurnInterruptParams,
         .@"queue/list" => SessionParams,
         .@"queue/cancel" => QueueCancelParams,
+        .@"queue/update" => QueueUpdateParams,
         .@"queue/clear" => MutateParams,
         .@"context/compact" => CompactParams,
         .@"command/exec" => CommandExecParams,
@@ -2018,6 +2040,7 @@ pub fn Result(comptime method: Method) type {
         .@"skills/set" => SeqResult,
         .@"queue/list" => QueueResult,
         .@"queue/cancel" => QueueCancelResult,
+        .@"queue/update" => QueueUpdateResult,
         .@"queue/clear" => QueueClearResult,
         .@"command/exec", .@"context/compact" => ItemResult,
         .@"commands/list" => CommandsListResult,

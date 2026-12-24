@@ -836,7 +836,7 @@ fn method_label(method: wire.Method) []const u8 {
         .@"turn/start" => "Send message",
         .@"turn/interrupt" => "Stop turn",
         .@"queue/list" => "Load queue",
-        .@"queue/cancel", .@"queue/clear" => "Update queue",
+        .@"queue/cancel", .@"queue/update", .@"queue/clear" => "Update queue",
         .@"context/compact" => "Compact context",
         .@"command/exec" => "Run command",
         .@"command/interrupt" => "Stop command",

@@ -805,6 +805,8 @@ fn snapshot(
             });
         }
     }
+    // Only the events say which steers the agent has.
+    if (running and queue.items.len > 0) try mark_offered(db, seq, queue.items);
     var skills: []const u8 = "";
     if (request.stopped()) return .read;
     if (cursor > 0) {
@@ -863,6 +865,22 @@ fn snapshot(
 
 /// The bytes after the subagents member: `,"history_cursor":"<seq>"` and the closing brace.
 const SUBAGENTS_TAIL_BYTES = ",\"history_cursor\":\"\"}".len + 20;
+
+/// Marks the entries that the last `queue.updated` up to `seq` shows as offered.
+fn mark_offered(db: Db, seq: i64, queue: []protocol.QueueEntry) sqlite.Error!void {
+    var statement = try db.prepare("SELECT json_extract(entry.value, '$.id') FROM (SELECT data " ++
+        "FROM event WHERE type = 'queue.updated' AND seq <= ? " ++
+        "ORDER BY seq DESC LIMIT 1) AS last, json_each(last.data, '$.data') AS entry " ++
+        "WHERE json_extract(entry.value, '$.handoff') = 'offered'");
+    defer statement.finalize();
+    try statement.bind_int(1, seq);
+    while (try statement.step()) {
+        const id = statement.column_text(0);
+        for (queue) |*entry| {
+            if (std.mem.eql(u8, entry.id, id)) entry.handoff = .offered;
+        }
+    }
+}
 
 /// One `session/items` page.
 pub const ItemsPage = struct {

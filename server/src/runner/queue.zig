@@ -64,6 +64,10 @@ pub const Entry = struct {
             .mode = entry.mode,
             .at = entry.at,
             .image_count = @intCast(entry.prompt.input.images.len),
+            .handoff = switch (entry.handoff) {
+                .waiting => null,
+                .offered => .offered,
+            },
         };
     }
 };
@@ -80,6 +84,12 @@ pub fn len(queue: *const Queue) u32 {
 
 pub fn full(queue: *const Queue) bool {
     return queue.entries.items.len >= QUEUE_MAX;
+}
+
+/// More than QUEUE_MAX prompts: an open found the row of a started prompt too. No other prompt gets
+/// a row until one leaves.
+pub fn over_full(queue: *const Queue) bool {
+    return queue.entries.items.len > QUEUE_MAX;
 }
 
 /// Adds an entry at the end; the strings are copied. The caller checks `full` first.
@@ -124,6 +134,31 @@ pub fn find(queue: *const Queue, id: []const u8) ?usize {
     return null;
 }
 
+/// Puts the last entry at `index`; the entries from there move one place back.
+pub fn place_last(queue: *Queue, index: usize) void {
+    const moved = queue.entries.items[index..];
+    std.mem.rotate(Entry, moved, moved.len - 1);
+}
+
+/// The nearest entry of the same mode as the one at `index`, in the direction of `move`.
+pub fn neighbor(queue: *const Queue, index: usize, move: protocol.QueueMove) ?usize {
+    const entries = queue.entries.items;
+    const mode = entries[index].mode;
+    switch (move) {
+        .up => {
+            var other = index;
+            while (other > 0) {
+                other -= 1;
+                if (entries[other].mode == mode) return other;
+            }
+        },
+        .down => for (entries[index + 1 ..], index + 1..) |entry, other| {
+            if (entry.mode == mode) return other;
+        },
+    }
+    return null;
+}
+
 /// Removes the entry at `index` and frees it.
 pub fn remove(queue: *Queue, gpa: std.mem.Allocator, index: usize) void {
     var entry = queue.entries.orderedRemove(index);
@@ -138,12 +173,17 @@ pub fn first_waiting_steer(queue: *const Queue) ?usize {
     return null;
 }
 
-/// Takes the first entry of `mode` (null: of any mode) out of the queue. The caller frees it.
-pub fn take(queue: *Queue, mode: ?protocol.TurnMode) ?Entry {
+/// The index of the prompt that starts the next turn. A steer that the last turn did not read goes
+/// before the prompts for a later turn. An entry that is offered while no turn runs is one that the
+/// agent read: only its user item is missing.
+pub fn next_prompt(queue: *const Queue) ?usize {
+    var first: ?usize = null;
     for (queue.entries.items, 0..) |entry, index| {
-        if (mode == null or entry.mode == mode.?) return queue.entries.orderedRemove(index);
+        if (entry.handoff == .offered) continue;
+        if (entry.mode == .steer) return index;
+        if (first == null) first = index;
     }
-    return null;
+    return first;
 }
 
 /// The queue as the API shows it; the strings are views of the entries.
@@ -156,13 +196,37 @@ pub fn view(
     return out;
 }
 
+/// `view` without the entry `id`, which leaves the queue with this event.
+pub fn view_without(
+    queue: *const Queue,
+    arena: std.mem.Allocator,
+    id: []const u8,
+) error{OutOfMemory}![]const protocol.QueueEntry {
+    var out: std.ArrayList(protocol.QueueEntry) = try .initCapacity(arena, queue.entries.items.len);
+    for (queue.entries.items) |*entry| {
+        if (!std.mem.eql(u8, entry.id, id)) out.appendAssumeCapacity(entry.view());
+    }
+    return out.items;
+}
+
 // The session queue has an integer row id. Keep the wire id with its author so a
 // restored prompt gets the same user item as the original turn/start reply.
 const SavedAuthor = session.QueueAuthor;
 const saved_item = "json_extract(queue.author, '$.item')";
-pub const SaveError = sqlite.Error || codec.EncodeError;
+/// The user items that the agent of the session `?` has in its history; null for the other rows.
+const history_items = "(SELECT CASE WHEN instr(data, '\"ymirUserItem\":') > 0 AND " ++
+    "json_valid(data) AND json_extract(data, '$.ymirUserItem.session') = ? " ++
+    "THEN json_extract(data, '$.ymirUserItem.id') END FROM agent_message)";
+pub const SaveError = sqlite.Error || codec.EncodeError || error{QueueTooLarge};
 pub const LoadError = sqlite.Error || codec.DecodeError || std.mem.Allocator.Error ||
     error{ InvalidQueue, QueueTooLarge };
+
+fn rows(db: session.Db) sqlite.Error!i64 {
+    var statement = try db.prepare("SELECT count(*) FROM queue");
+    defer statement.finalize();
+    if (!try statement.step()) return error.Sqlite;
+    return statement.column_int(0);
+}
 
 /// Saves the row of `user`. It stays until the user item is in the transcript.
 pub fn save(
@@ -172,6 +236,7 @@ pub fn save(
     position: i64,
     at_ms: i64,
 ) SaveError!void {
+    if (try rows(db) >= ROWS_MAX) return error.QueueTooLarge;
     var encoded: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&encoded.writer, SavedAuthor{ .item = user.id, .author = user.author });
     var images: std.Io.Writer.Allocating = .init(arena);
@@ -189,10 +254,51 @@ pub fn save(
     _ = try statement.step();
 }
 
+/// Writes the order and the modes of the entries to their rows. The rows exchange the positions
+/// that they have: the row of a prompt that starts now is not an entry, and keeps its place.
+pub fn save_order(queue: *const Queue, db: session.Db) sqlite.Error!void {
+    const entries = queue.entries.items;
+    assert(entries.len <= ROWS_MAX);
+    var buffer: [ROWS_MAX]i64 = undefined;
+    const positions = buffer[0..entries.len];
+    for (entries, positions) |entry, *position| {
+        var row = try db.prepare("SELECT pos FROM queue WHERE " ++ saved_item ++ " = ?");
+        defer row.finalize();
+        try row.bind_text(1, entry.id);
+        position.* = if (try row.step()) row.column_int(0) else 0;
+    }
+    std.mem.sort(i64, positions, {}, std.sort.asc(i64));
+    var least: i64 = 0;
+    for (entries, positions) |entry, saved| {
+        const position = @max(saved, least);
+        least = position + 1;
+        // A row can hold large images: write only those that change.
+        var row = try db.prepare("UPDATE queue SET pos = ?1, mode = ?2 WHERE " ++ saved_item ++
+            " = ?3 AND (pos <> ?1 OR mode <> ?2)");
+        defer row.finalize();
+        try row.bind_int(1, position);
+        try row.bind_text(2, @tagName(entry.mode));
+        try row.bind_text(3, entry.id);
+        _ = try row.step();
+    }
+}
+
 pub fn discard(db: session.Db, id: []const u8) sqlite.Error!void {
     var statement = try db.prepare("DELETE FROM queue WHERE " ++ saved_item ++ " = ?");
     defer statement.finalize();
     try statement.bind_text(1, id);
+    _ = try statement.step();
+}
+
+/// Deletes the row of a prompt that the agent did not accept. A prompt that is already in its
+/// history keeps the row: the next open shows it and does not send it again.
+pub fn discard_unread(db: session.Db, session_id: []const u8, id: []const u8) sqlite.Error!void {
+    if (!try MessageLog.has_table(db)) return discard(db, id);
+    var statement = try db.prepare("DELETE FROM queue WHERE " ++ saved_item ++ " = ? AND " ++
+        "coalesce(" ++ saved_item ++ " IN " ++ history_items ++ ", 0) = 0");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_text(2, session_id);
     _ = try statement.step();
 }
 
@@ -214,10 +320,7 @@ pub fn read_by_agent(
 ) (sqlite.Error || std.mem.Allocator.Error)![]const []const u8 {
     if (!try MessageLog.has_table(db)) return &.{};
     var statement = try db.prepare("SELECT " ++ saved_item ++ " FROM queue WHERE " ++ saved_item ++
-        " IN (SELECT CASE WHEN instr(data, '\"ymirUserItem\":') > 0 AND json_valid(data) AND " ++
-        "json_extract(data, '$.ymirUserItem.session') = ? " ++
-        "THEN json_extract(data, '$.ymirUserItem.id') END FROM agent_message) " ++
-        "ORDER BY pos, id LIMIT ?");
+        " IN " ++ history_items ++ " ORDER BY pos, id LIMIT ?");
     defer statement.finalize();
     try statement.bind_text(1, session_id);
     try statement.bind_int(2, ROWS_MAX);
@@ -265,7 +368,7 @@ pub fn restore(queue: *Queue, gpa: std.mem.Allocator, db: session.Db) LoadError!
 
 const testing = std.testing;
 
-test "runner queue: push, find, take by mode, remove" {
+test "runner queue: push, find, next prompt, remove" {
     const gpa = testing.allocator;
     var queue: Queue = .{};
     defer queue.deinit(gpa);
@@ -274,12 +377,14 @@ test "runner queue: push, find, take by mode, remove" {
     try queue.push(gpa, "q2", author, .{ .text = "now" }, .steer, "T");
     try testing.expectEqual(@as(u32, 2), queue.len());
     try testing.expectEqual(@as(?usize, 1), queue.find("q2"));
-    var steer = queue.take(.steer).?;
-    defer steer.deinit(gpa);
-    try testing.expectEqualStrings("now", steer.prompt.input.text);
-    try testing.expectEqualStrings("Ana", steer.author.name);
-    try testing.expect(queue.take(.steer) == null);
-    queue.remove(gpa, queue.find("q1").?);
+    // The steer goes first, but not when the agent read it.
+    try testing.expectEqual(1, queue.next_prompt());
+    try testing.expectEqualStrings("Ana", queue.entries.items[1].author.name);
+    queue.entries.items[1].handoff = .offered;
+    try testing.expectEqual(0, queue.next_prompt());
+    queue.remove(gpa, 0);
+    try testing.expectEqual(null, queue.next_prompt());
+    queue.remove(gpa, 0);
     try testing.expectEqual(@as(u32, 0), queue.len());
 }
 
