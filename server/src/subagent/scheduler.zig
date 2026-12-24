@@ -95,6 +95,8 @@ pending_ends: std.ArrayList(PendingEnd) = .empty,
 persist_busy_run: ?u32 = null,
 /// True during `send(.tick)` after `flush_pending_ends(.due)` has already attempted this tick.
 tick_flushed_pending: bool = false,
+/// True during `deinit()` so shutdown flushes DB rows without waking or spawning parents.
+shutting_down: bool = false,
 /// Active yielded inline stages keyed by workflow run id. Owned by `gpa`.
 inline_stages: std.ArrayList(ActiveInlineStage) = .empty,
 /// Solo actor bindings for `inline_background` workflows. Owned by `gpa`.
@@ -389,7 +391,7 @@ pub const LIMIT_PREFIX = coord_prompts.LIMIT_PREFIX;
 pub const NO_VERDICT_TEXT = coord_prompts.NO_VERDICT_TEXT;
 
 /// Records `merge_pending` in the branch ledger when an ended run is ahead of its base.
-fn record_branch_end(scheduler: *Scheduler, index: u32) void {
+fn record_branch_end(scheduler: *Scheduler, index: u32) error{Busy}!void {
     const run = scheduler.actor.get(index);
     if (run.report_git.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
@@ -407,13 +409,14 @@ fn record_branch_end(scheduler: *Scheduler, index: u32) void {
     if (branch_name.len == 0) return;
     const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
     branch_ledger.record_run_end(scheduler.db, run.id, branch_name, tip, ahead, now) catch |err| {
+        if (err == error.Busy) return error.Busy;
         std.log.warn("subagents: branch ledger record for {s} failed: {t}", .{ run.id, err });
     };
 }
 
 /// Files a branch verdict when a review run (`kind == .review` with `of=ID`) ends via
 /// `done{status="pass"|"issues", summary=S}` without calling `review{}`.
-fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
+fn record_review_verdict(scheduler: *Scheduler, index: u32) error{Busy}!void {
     const run = scheduler.actor.get(index);
     if (run.of.len == 0) return;
     if (run.kind != .review) return;
@@ -421,18 +424,27 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const details = review_done_details(scheduler.db, arena, run);
+    const details = try review_done_details(scheduler.db, arena, run);
     const verdict: branch_ledger.Verdict = details.verdict orelse switch (run.report) {
         .pass => .approve,
         .issues => .changes,
         .none, .blocked => return,
     };
     const existing = (branch_ledger.get(scheduler.db, arena, run.of) catch |err| {
+        if (err == error.Busy) return error.Busy;
         std.log.warn("subagents: branch row for {s} was not read: {t}", .{ run.of, err });
         return;
     }) orelse return;
     if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
-    if ((branch_ledger.latest_verdict_by(scheduler.db, run.of, run.id) catch null) != null) return;
+    const prev_verdict = branch_ledger.latest_verdict_by(
+        scheduler.db,
+        run.of,
+        run.id,
+    ) catch |err| blk: {
+        if (err == error.Busy) return error.Busy;
+        break :blk null;
+    };
+    if (prev_verdict != null) return;
     const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
     _ = branch_ledger.set_verdict_at(
         scheduler.db,
@@ -442,6 +454,7 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
         details.summary,
         now,
     ) catch |err| {
+        if (err == error.Busy) return error.Busy;
         std.log.warn("subagents: branch verdict for {s} by {s} failed: {t}", .{
             run.of, run.id, err,
         });
@@ -457,8 +470,9 @@ fn review_done_details(
     db: db_module.Db,
     arena: std.mem.Allocator,
     run: *const Run,
-) ReviewDoneDetails {
+) error{Busy}!ReviewDoneDetails {
     const raw_opt = db_module.result_get(db, arena, run) catch |err| {
+        if (err == error.Busy) return error.Busy;
         std.log.warn("subagents: result of {s} was not read: {t}", .{ run.id, err });
         return .{ .summary = run.result };
     };
@@ -781,8 +795,9 @@ pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: 
 /// A row or answer that still waits for its write gets one last try; one that fails again
 /// is lost, with a log line. project.db must still be open.
 pub fn deinit(scheduler: *Scheduler) void {
-    _ = scheduler.save_unsaved(.all);
-    scheduler.flush_pending_ends(.all);
+    scheduler.shutting_down = true;
+    const busy = scheduler.save_unsaved(.all);
+    if (!busy) scheduler.flush_pending_ends(.all);
     for (scheduler.pending_ends.items) |item| {
         const run = scheduler.actor.get(item.run);
         std.log.warn(
@@ -935,6 +950,18 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     try scheduler.actor.receive(effective_msg, now_ms, &effects);
     // A tick counted the active time itself.
     if (msg != .tick) scheduler.actor.count_active(now_ms);
+    if (msg == .@"resume") {
+        const resumed = msg.@"resume".run;
+        if (scheduler.find_pending_end(resumed)) |pending_idx| {
+            _ = scheduler.pending_ends.orderedRemove(pending_idx);
+            scheduler.release_claims(resumed) catch |err| {
+                std.log.warn(
+                    "subagents: releasing prior claims before resume of {s} failed: {t}",
+                    .{ scheduler.actor.get(resumed).id, err },
+                );
+            };
+        }
+    }
     // A report is written at once; it does not wait for the save interval.
     const save_now: ?u32 = if (msg == .report) msg.report.run else null;
     try scheduler.run_effects(&effects, save_now);
@@ -971,10 +998,12 @@ fn long_samples(scheduler: *Scheduler) Error!void {
 const SaveScope = enum { due, all };
 
 /// Causal stage of an ended run's durable writes to project.db:
-/// run row -> end event -> parent/monitor mail -> claim release.
+/// run row -> end event -> branch ledger -> review verdict -> parent/monitor mail -> claim release.
 const EndStage = enum {
     run_row,
     event,
+    branch_end,
+    review_verdict,
     mail,
     claims,
 };
@@ -1011,7 +1040,7 @@ fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) bool {
         };
         if (!entry.unsaved and entry.answer_unsaved == null and !waits) continue;
         scheduler.persist(@intCast(i)) catch |err| switch (err) {
-            error.Busy => if (scope == .due) return true,
+            error.Busy => return true,
             else => {},
         };
     }
@@ -1069,7 +1098,8 @@ fn enqueue_pending_end(scheduler: *Scheduler, state: PendingEnd) void {
     };
 }
 
-/// Runs the remaining causal stages of an ended run (`run_row -> event -> mail -> claims`).
+/// Runs the remaining causal stages of an ended run:
+/// `run_row -> event -> branch_end -> review_verdict -> mail -> claims`.
 /// Updates `state.stage` in place as each stage commits so a retry after `error.Busy` never
 /// repeats an already-committed write.
 fn run_end_steps(scheduler: *Scheduler, state: *PendingEnd) PendingOutcome {
@@ -1077,7 +1107,7 @@ fn run_end_steps(scheduler: *Scheduler, state: *PendingEnd) PendingOutcome {
     const entry = &scheduler.actor.entries.items[index];
     if (entry.gone) return .done;
     const run = &entry.run;
-    if (state.stage != .claims and (!run.state.terminal() or run.ended_ms != state.ended_ms)) {
+    if (!run.state.terminal() or run.ended_ms != state.ended_ms) {
         return .done;
     }
 
@@ -1099,8 +1129,20 @@ fn run_end_steps(scheduler: *Scheduler, state: *PendingEnd) PendingOutcome {
                 .{ run.id, err },
             ),
         };
-        scheduler.record_branch_end(index);
-        scheduler.record_review_verdict(index);
+        state.stage = .branch_end;
+    }
+
+    if (state.stage == .branch_end) {
+        scheduler.record_branch_end(index) catch |err| switch (err) {
+            error.Busy => return .busy,
+        };
+        state.stage = .review_verdict;
+    }
+
+    if (state.stage == .review_verdict) {
+        scheduler.record_review_verdict(index) catch |err| switch (err) {
+            error.Busy => return .busy,
+        };
         scheduler.close_ended_plan_steps(index);
         state.stage = .mail;
     }
@@ -1114,7 +1156,7 @@ fn run_end_steps(scheduler: *Scheduler, state: *PendingEnd) PendingOutcome {
                         "subagents: the end notice of {s} failed: {t}",
                         .{ scheduler.actor.get(index).id, err },
                     );
-                    return .failed;
+                    scheduler.actor.entries.items[index].end_notice_pending = false;
                 },
             };
         }
@@ -1139,10 +1181,11 @@ fn run_end_steps(scheduler: *Scheduler, state: *PendingEnd) PendingOutcome {
 
 /// Handles an `.end_notice` effect under `TICK_BUSY_MS`. If the preceding `.persist` failed
 /// with `error.Busy` (`row_busy`), defers from `.run_row` without stalling further; otherwise
-/// runs `event -> mail -> claims` and enqueues the remaining stage on `error.Busy`.
+/// starts at `.run_row` when the row or answer is still unsaved, or `.event` when committed,
+/// and enqueues the remaining stage on `error.Busy`.
 fn handle_end_notice(scheduler: *Scheduler, index: u32, row_busy: bool) void {
-    const run = scheduler.actor.get(index);
-    const ended_ms = run.ended_ms;
+    const entry = &scheduler.actor.entries.items[index];
+    const ended_ms = entry.run.ended_ms;
     if (scheduler.find_pending_end(index)) |existing_idx| {
         if (scheduler.pending_ends.items[existing_idx].ended_ms == ended_ms) {
             if (scheduler.tick_flushed_pending) return;
@@ -1166,11 +1209,12 @@ fn handle_end_notice(scheduler: *Scheduler, index: u32, row_busy: bool) void {
         _ = scheduler.pending_ends.orderedRemove(existing_idx);
     }
 
+    const needs_row = row_busy or entry.unsaved or entry.answer_unsaved != null;
     var state: PendingEnd = .{
         .run = index,
         .ended_ms = ended_ms,
         .at_ms = scheduler.clock.wall_ms(),
-        .stage = if (row_busy) .run_row else .event,
+        .stage = if (needs_row) .run_row else .event,
     };
     if (row_busy) {
         scheduler.enqueue_pending_end(state);
@@ -1185,9 +1229,9 @@ fn handle_end_notice(scheduler: *Scheduler, index: u32, row_busy: bool) void {
     }
 }
 
-/// Flushes deferred run-end writes in FIFO order. Under `.due` (tick), uses `TICK_BUSY_MS`
-/// and stops at the first `error.Busy` so one tick never stalls per queued run. Under `.all`
-/// (shutdown/drain), uses the full `busy_ms` to flush everything before close.
+/// Flushes deferred run-end writes in FIFO order. Under `.due` (tick), uses `TICK_BUSY_MS`;
+/// under `.all` (shutdown/drain), uses `busy_ms`. Both stop at the first `error.Busy` so a
+/// held lock never multiplies waits across queued entries.
 fn flush_pending_ends(scheduler: *Scheduler, scope: SaveScope) void {
     if (scheduler.pending_ends.items.len == 0) return;
     if (scope == .due) scheduler.tick_busy_enter();
@@ -1207,8 +1251,7 @@ fn flush_pending_ends(scheduler: *Scheduler, scope: SaveScope) void {
                 if (scheduler.find_pending_end(target_run)) |cur| {
                     scheduler.pending_ends.items[cur] = state;
                 }
-                if (scope == .due) return;
-                idx += 1;
+                return;
             },
         }
     }
@@ -2225,6 +2268,12 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     if (scheduler.options.ring) |r| {
         r.ring(recipient);
         for (watchers) |watcher| r.ring(watcher);
+    }
+    if (scheduler.shutting_down) {
+        const entry = &scheduler.actor.entries.items[index];
+        entry.run.told = true;
+        entry.end_notice_pending = false;
+        return;
     }
     scheduler.send_end(.{ .told = .{ .run = index } });
 }
@@ -4338,7 +4387,9 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     ) catch |e| return map_err(e)) |v| break :blk v;
                 }
                 if (r.kind == .review or r.role == .reviewer) {
-                    if (review_done_details(self.scheduler.db, arena, r).verdict) |v| break :blk v;
+                    const details = review_done_details(self.scheduler.db, arena, r) catch |e|
+                        return map_err(e);
+                    if (details.verdict) |v| break :blk v;
                     if (self.scheduler.options.state_root.len > 0) {
                         if (open_planner_for_limits(
                             arena,

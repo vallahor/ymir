@@ -3752,7 +3752,7 @@ test "subagents scheduler: end writes retry under TICK_BUSY_MS without stalling 
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }
 
-test "subagents scheduler: claim release retry after mail commits produces no duplicate event or mail" {
+test "subagents scheduler: claim release retry after mail commits avoids dupes" {
     var rig = try Rig.init();
     defer rig.deinit();
     testing.log_level = .err;
@@ -3909,7 +3909,7 @@ test "subagents scheduler: busy run row end preserves causal order and flushes o
         try other.exec("ROLLBACK");
     }
 
-    // At the instant parent mail rang: run row and end event were committed, claims not yet released.
+    // At the instant parent mail rang: row and event committed, claims still held.
     try testing.expect(probe.rang);
     try testing.expectEqual(@as(?run_module.State, .done), probe.state);
     try testing.expectEqual(@as(i64, 1), probe.events);
@@ -3922,4 +3922,304 @@ test "subagents scheduler: busy run row end preserves causal order and flushes o
     const bus = try db_module.bus_load(rig.t.db, arena);
     try testing.expectEqual(@as(usize, 1), bus.holds.items.len);
     try testing.expectEqualStrings("yw_b", bus.holds.items[0].who);
+}
+
+test "subagents scheduler: mail busy after event commits retries without duplicating event" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    var other = try open_other_project_db(&rig.t.tmp);
+    defer other.close();
+
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+    });
+    defer s.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const a = try s.start(try new_run("yw_a", "sup:s1", false));
+    try testing.expect((try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_a",
+        "/p/src/",
+        0,
+        1,
+    )).granted);
+    try testing.expect(!(try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_b",
+        "/p/src/a.zig",
+        0,
+        2,
+    )).granted);
+
+    // End run under a lock so the row/event stages are deferred, then simulate event already
+    // committed and mail hitting SQLITE_BUSY under TICK_BUSY_MS.
+    try other.exec("BEGIN IMMEDIATE");
+    s.busy_ms = 20;
+    try rig.t.db.busy_timeout(20);
+    s.send_end(.{ .turn_ended = .{ .run = a, .end = .{ .done = "done" } } });
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    try other.exec("ROLLBACK");
+
+    try s.persist(a);
+    try db_module.event_add(rig.t.db, rig.fake_clock.wall, "yw_a", .done, "done");
+    s.pending_ends.items[0].stage = .mail;
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_a", "done"));
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
+
+    // Hold lock again during tick: .mail hits error.Busy under TICK_BUSY_MS and stays queued.
+    try other.exec("BEGIN IMMEDIATE");
+    s.busy_ms = store.BUSY_TIMEOUT_MS;
+    try rig.t.db.busy_timeout(store.BUSY_TIMEOUT_MS);
+    const started: std.Io.Timestamp = .now(testing.io, .awake);
+    try s.send(.tick);
+    const blocked_ms = started.untilNow(testing.io, .awake).toMilliseconds();
+    if (blocked_ms >= store.BUSY_TIMEOUT_MS) {
+        std.debug.print("the host loop was blocked for {d} ms\n", .{blocked_ms});
+        return error.HostLoopBlocked;
+    }
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    try testing.expectEqual(.mail, s.pending_ends.items[0].stage);
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_a", "done"));
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
+
+    // Release lock and tick: mail and claims flush, and end event count stays 1 (no duplicate).
+    try other.exec("ROLLBACK");
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+    try testing.expect(s.actor.get(a).told);
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_a", "done"));
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
+    const bus = try db_module.bus_load(rig.t.db, arena);
+    try testing.expectEqual(@as(usize, 1), bus.holds.items.len);
+    try testing.expectEqualStrings("yw_b", bus.holds.items[0].who);
+}
+
+test "subagents scheduler: resumed run releases prior claims and guards stale claims" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    var other = try open_other_project_db(&rig.t.tmp);
+    defer other.close();
+
+    const LockAfterMail = struct {
+        other: *Db,
+        locked: bool = false,
+
+        fn ring(context: *anyopaque, who: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.locked or !std.mem.eql(u8, who, "sup:s1")) return;
+            self.other.exec("BEGIN IMMEDIATE") catch |err|
+                std.debug.panic("lock acquisition failed: {t}", .{err});
+            self.locked = true;
+        }
+    };
+    var hook: LockAfterMail = .{ .other = &other };
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .ring = .{ .context = &hook, .ring_fn = LockAfterMail.ring },
+    });
+    defer s.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const a = try s.start(try new_run("yw_a", "sup:s1", false));
+    try testing.expect((try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_a",
+        "/p/old/",
+        0,
+        1,
+    )).granted);
+    try testing.expect(!(try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_b",
+        "/p/old/a.zig",
+        0,
+        2,
+    )).granted);
+
+    try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "done" } } });
+    try testing.expect(hook.locked);
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    try testing.expectEqual(.claims, s.pending_ends.items[0].stage);
+    const old_pending = s.pending_ends.items[0];
+
+    // Release lock and resume before any tick runs: resume cancels the stale PendingEnd and
+    // synchronously releases prior claims before the resumed run executes.
+    try other.exec("ROLLBACK");
+    try s.send(.{ .@"resume" = .{ .run = a, .text = "continue" } });
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+    const bus_after_resume = try db_module.bus_load(rig.t.db, arena);
+    try testing.expectEqual(@as(usize, 1), bus_after_resume.holds.items.len);
+    try testing.expectEqualStrings("yw_b", bus_after_resume.holds.items[0].who);
+
+    // Resumed run acquires a brand-new claim; even if a stale .claims entry is encountered,
+    // the terminal/ended_ms guard drops it without wiping the resumed run's new claim.
+    try testing.expect((try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_a",
+        "/p/new/",
+        0,
+        3,
+    )).granted);
+    try s.pending_ends.append(testing.allocator, old_pending);
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+    const bus_after_tick = try db_module.bus_load(rig.t.db, arena);
+    var saw_new = false;
+    for (bus_after_tick.holds.items) |hold| {
+        if (std.mem.eql(u8, hold.who, "yw_a") and std.mem.eql(u8, hold.pattern, "/p/new/")) {
+            saw_new = true;
+        }
+    }
+    try testing.expect(saw_new);
+}
+
+test "subagents scheduler: deinit flush skips parent wake and bounds busy wait" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    var other = try open_other_project_db(&rig.t.tmp);
+    defer other.close();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Part 1: deinit flushes pending DB writes without waking/spawning a sleeping parent.
+    var spawns_before_deinit: usize = 0;
+    {
+        var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+            .runners = rig.runners.runners(),
+            .preparer = rig.preparer.preparer(),
+        });
+        defer s.deinit();
+        s.busy_ms = 20;
+        try rig.t.db.busy_timeout(20);
+
+        const parent = try s.start(try new_run("yw_p", "sup:s1", false));
+        const child = try s.start(try new_run("yw_c", "yw_p", false));
+        try s.send(.{ .turn_ended = .{
+            .run = parent,
+            .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
+        } });
+        try testing.expect((try db_module.claim_take(
+            rig.t.db,
+            arena,
+            "yw_c",
+            "/p/child/",
+            0,
+            1,
+        )).granted);
+        spawns_before_deinit = rig.runners.spawned.items.len;
+
+        try other.exec("BEGIN IMMEDIATE");
+        s.send_end(.{ .turn_ended = .{ .run = child, .end = .{ .done = "done" } } });
+        try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+        try other.exec("ROLLBACK");
+    }
+
+    try testing.expectEqual(spawns_before_deinit, rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.done, try row_state(rig.t.db, "yw_c"));
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_c", "done"));
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
+    const bus = try db_module.bus_load(rig.t.db, arena);
+    try testing.expectEqual(@as(usize, 0), bus.holds.items.len);
+
+    // Part 2: deinit stops on the first error.Busy instead of multiplying busy_ms across N runs.
+    {
+        var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+            .runners = rig.runners.runners(),
+            .preparer = rig.preparer.preparer(),
+        });
+        s.busy_ms = 40;
+        try rig.t.db.busy_timeout(40);
+
+        const r1 = try s.start(try new_run("yw_b1", "sup:s1", false));
+        const r2 = try s.start(try new_run("yw_b2", "sup:s1", false));
+        const r3 = try s.start(try new_run("yw_b3", "sup:s1", false));
+        const r4 = try s.start(try new_run("yw_b4", "sup:s1", false));
+
+        try other.exec("BEGIN IMMEDIATE");
+        s.send_end(.{ .turn_ended = .{ .run = r1, .end = .{ .done = "1" } } });
+        s.send_end(.{ .turn_ended = .{ .run = r2, .end = .{ .done = "2" } } });
+        s.send_end(.{ .turn_ended = .{ .run = r3, .end = .{ .done = "3" } } });
+        s.send_end(.{ .turn_ended = .{ .run = r4, .end = .{ .done = "4" } } });
+        try testing.expectEqual(@as(usize, 4), s.pending_ends.items.len);
+
+        const started: std.Io.Timestamp = .now(testing.io, .awake);
+        s.deinit();
+        const elapsed_ms = started.untilNow(testing.io, .awake).toMilliseconds();
+        try other.exec("ROLLBACK");
+        // Bounded to a single busy timeout, not 4 * 40ms (or 8 * 40ms across save + flush).
+        try testing.expect(elapsed_ms < 160);
+    }
+}
+
+test "subagents scheduler: pending end retries preserve multi-run FIFO order" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    var other = try open_other_project_db(&rig.t.tmp);
+    defer other.close();
+
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+    });
+    defer s.deinit();
+    s.busy_ms = 20;
+    try rig.t.db.busy_timeout(20);
+
+    const r1 = try s.start(try new_run("yw_f1", "sup:s1", false));
+    const r2 = try s.start(try new_run("yw_f2", "sup:s1", false));
+    const r3 = try s.start(try new_run("yw_f3", "sup:s1", false));
+
+    try other.exec("BEGIN IMMEDIATE");
+    s.send_end(.{ .turn_ended = .{ .run = r1, .end = .{ .done = "first" } } });
+    s.send_end(.{ .turn_ended = .{ .run = r2, .end = .{ .done = "second" } } });
+    s.send_end(.{ .turn_ended = .{ .run = r3, .end = .{ .done = "third" } } });
+    try testing.expectEqual(@as(usize, 3), s.pending_ends.items.len);
+    try testing.expectEqual(r1, s.pending_ends.items[0].run);
+    try testing.expectEqual(r2, s.pending_ends.items[1].run);
+    try testing.expectEqual(r3, s.pending_ends.items[2].run);
+
+    try other.exec("ROLLBACK");
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+
+    // Verify end events were written in exact FIFO order (yw_f1, yw_f2, yw_f3).
+    var stmt = try rig.t.db.prepare(
+        "SELECT run FROM event WHERE kind = 'done' ORDER BY seq ASC",
+    );
+    defer stmt.finalize();
+    const expected = [_][]const u8{ "yw_f1", "yw_f2", "yw_f3" };
+    for (expected) |want| {
+        try testing.expect(try stmt.step());
+        try testing.expectEqualStrings(want, stmt.column_text(0));
+    }
+    try testing.expect(!(try stmt.step()));
+    try testing.expectEqual(@as(u32, 3), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }
