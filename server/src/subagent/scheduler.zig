@@ -1171,8 +1171,9 @@ fn gate_start(scheduler: *Scheduler, gated: *Run) Error!void {
             if (inherited.len > 0) try gated.set(scheduler.gpa, "workflow_id", inherited);
         }
     }
-    const is_default_bundled = project_workflows.is_bundled_name(gated.workflow_name);
-    if (gated.role == .workflow and gated.workflow_name.len > 0 and !is_default_bundled) {
+    if (gated.role == .workflow and gated.workflow_name.len > 0 and
+        !try scheduler.is_reusable_workflow_template(gated))
+    {
         if (try scheduler.has_live_workflow_name(gated.workflow_name)) {
             const text = std.mem.print(
                 &scheduler.refused_buffer,
@@ -2924,6 +2925,37 @@ pub fn find_for_resume(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     return index;
 }
 
+/// True when `gated` names a reusable Tier-1 (project), Tier-2 (user), or Tier-3 (bundled)
+/// workflow template rather than an ad-hoc singleton inline workflow.
+fn is_reusable_workflow_template(scheduler: *Scheduler, gated: *const Run) Error!bool {
+    if (project_workflows.is_bundled_name(gated.workflow_name)) return true;
+    if (project_workflows.is_template_path_for_name(
+        gated.workflow_path,
+        gated.workflow_name,
+    )) return true;
+    const io = scheduler.options.io orelse std.Io.Threaded.global_single_threaded.io();
+    const primary_ws = if (gated.cwd.len > 0) gated.cwd else scheduler.options.project_root;
+    if (try project_workflows.is_template_name(
+        scheduler.gpa,
+        io,
+        primary_ws,
+        scheduler.options.home,
+        gated.workflow_name,
+    )) return true;
+    if (gated.cwd.len > 0 and scheduler.options.project_root.len > 0 and
+        !std.mem.eql(u8, gated.cwd, scheduler.options.project_root))
+    {
+        return try project_workflows.is_template_name(
+            scheduler.gpa,
+            io,
+            scheduler.options.project_root,
+            "",
+            gated.workflow_name,
+        );
+    }
+    return false;
+}
+
 /// True when a live workflow run in memory or project.db already uses `name`.
 fn has_live_workflow_name(scheduler: *Scheduler, name: []const u8) Error!bool {
     for (scheduler.actor.entries.items) |entry| {
@@ -2934,13 +2966,20 @@ fn has_live_workflow_name(scheduler: *Scheduler, name: []const u8) Error!bool {
         }
     }
     var stmt = try scheduler.db.prepare(
-        "SELECT 1 FROM run WHERE state IN ('queued', 'running', 'sleeping') " ++
+        "SELECT id FROM run WHERE state IN ('queued', 'running', 'sleeping') " ++
             "AND json_extract(data, '$.role') = 'workflow' " ++
-            "AND json_extract(data, '$.workflow_name') = ?1 LIMIT 1",
+            "AND json_extract(data, '$.workflow_name') = ?1",
     );
     defer stmt.finalize();
     try stmt.bind_text(1, name);
-    return try stmt.step();
+    while (try stmt.step()) {
+        const id = stmt.column_text(0);
+        if (scheduler.actor.find(id)) |idx| {
+            if (!scheduler.actor.get(idx).state.live()) continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 /// Resolves a workflow reference (run id or workflow name) among `sender`'s descendants.

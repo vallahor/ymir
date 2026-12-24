@@ -7396,3 +7396,48 @@ test "workflow stress: any_ok preserves total timeout budget across failures and
     try testing.expectEqual(run_module.Report.blocked, ho.status);
     try testing.expect(std.mem.find(u8, ho.body, "\"status\":\"blocked\"") != null);
 }
+
+test "project_workflows: is_template_path_for_name and is_template_name cover all 3 tiers" {
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    try testing.expect(project_workflows.is_template_path_for_name(".ymir/workflows/zig_lane.zon", "zig_lane"));
+    try testing.expect(project_workflows.is_template_path_for_name("./.ymir/workflows/zig_lane.lua", "zig_lane"));
+    try testing.expect(project_workflows.is_template_path_for_name("~/.ymir/workflows/my_wf.zon", "my_wf"));
+    try testing.expect(project_workflows.is_template_path_for_name("bundled:lane.zon", "lane"));
+    try testing.expect(!project_workflows.is_template_path_for_name(".ymir/workflows/zig_lane.zon", "other"));
+    try testing.expect(!project_workflows.is_template_path_for_name("workflows/deploy.lua", "deploy"));
+    try testing.expect(!project_workflows.is_template_path_for_name("", "zig_lane"));
+    try testing.expect(!project_workflows.is_template_path_for_name(".ymir/workflows/sub/foo.lua", "sub/foo"));
+    try testing.expect(!project_workflows.is_template_path_for_name("./bundled:lane.zon", "lane"));
+    try testing.expect(!project_workflows.is_template_path_for_name("./~/.ymir/workflows/my_wf.lua", "my_wf"));
+    try testing.expect(!project_workflows.is_template_path_for_name("bundled:bogus.zon", "bogus"));
+
+    var ws_tmp = testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    try ws_tmp.dir.createDirPath(io, ".ymir/workflows");
+    try ws_tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/zig_lane.zon",
+        .data = ".{ .name = \"zig_lane\", .stages = .{} }\n",
+    });
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    try home_tmp.dir.createDirPath(io, ".ymir/workflows");
+    try home_tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/user_wf.lua",
+        .data = "return 'ok'\n",
+    });
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ws_path = try arena.print(".zig-cache/tmp/{s}", .{&ws_tmp.sub_path});
+    const home_path = try arena.print(".zig-cache/tmp/{s}", .{&home_tmp.sub_path});
+
+    try testing.expect(try project_workflows.is_template_name(gpa, io, ws_path, home_path, "zig_lane"));
+    try testing.expect(try project_workflows.is_template_name(gpa, io, ws_path, home_path, "user_wf"));
+    try testing.expect(try project_workflows.is_template_name(gpa, io, ws_path, home_path, "lane"));
+    try testing.expect(!try project_workflows.is_template_name(gpa, io, ws_path, home_path, "ad_hoc_inline"));
+    try testing.expect(!try project_workflows.is_template_name(gpa, io, ws_path, home_path, "../escape"));
+}

@@ -3237,3 +3237,223 @@ test "subagents scheduler: secondary host does not adopt peer live rows until al
     try testing.expectEqual(run_module.State.running, s.actor.get(paused_idx).state);
     try testing.expect((try s.find_for_resume("yw_peer_ended")) != null);
 }
+
+fn new_workflow_run(
+    id: []const u8,
+    parent: []const u8,
+    wf_name: []const u8,
+    wf_path: []const u8,
+    code: []const u8,
+) !Run {
+    var run: Run = .{
+        .role = .workflow,
+        .worktree = false,
+    };
+    errdefer run.deinit(testing.allocator);
+    try run.set(testing.allocator, "id", id);
+    try run.set(testing.allocator, "parent", parent);
+    try run.set(testing.allocator, "name", if (wf_name.len > 0) wf_name else "workflow");
+    try run.set(testing.allocator, "task", "workflow");
+    try run.set(testing.allocator, "workflow_name", wf_name);
+    if (wf_path.len > 0) try run.set(testing.allocator, "workflow_path", wf_path);
+    try run.set(testing.allocator, "workflow_code", code);
+    return run;
+}
+
+test "subagents scheduler workflow: Tier-1 project and Tier-2 user templates allow concurrent runs" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    var ws_tmp = testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try ws_tmp.dir.createDirPath(io, ".ymir/workflows");
+    try ws_tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/zig_lane.zon",
+        .data = ".{ .name = \"zig_lane\", .stages = .{} }\n",
+    });
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    try home_tmp.dir.createDirPath(io, ".ymir/workflows");
+    try home_tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/user_lane.lua",
+        .data = "return 'ok'\n",
+    });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ws_path = try arena.print(".zig-cache/tmp/{s}", .{&ws_tmp.sub_path});
+    const home_path = try arena.print(".zig-cache/tmp/{s}", .{&home_tmp.sub_path});
+
+    var s = rig.scheduler();
+    defer s.deinit();
+    s.options.project_root = ws_path;
+    s.options.home = home_path;
+    s.options.io = io;
+
+    const sleep_code = "sleep{ms=60000}";
+
+    // Tier-1 project template with canonical workflow_path: concurrent same-session & cross-session runs.
+    const t1_a = try s.start(try new_workflow_run(
+        "yw_t1_a",
+        "sup:s1",
+        "zig_lane",
+        ".ymir/workflows/zig_lane.zon",
+        sleep_code,
+    ));
+    const t1_b = try s.start(try new_workflow_run(
+        "yw_t1_b",
+        "sup:s1",
+        "zig_lane",
+        ".ymir/workflows/zig_lane.zon",
+        sleep_code,
+    ));
+    const t1_c = try s.start(try new_workflow_run(
+        "yw_t1_c",
+        "sup:s2",
+        "zig_lane",
+        "",
+        sleep_code,
+    ));
+    try testing.expect(s.actor.get(t1_a).state.live());
+    try testing.expect(s.actor.get(t1_b).state.live());
+    try testing.expect(s.actor.get(t1_c).state.live());
+
+    // Tier-2 user template: concurrent runs both with canonical display path and resolved via home.
+    const t2_a = try s.start(try new_workflow_run(
+        "yw_t2_a",
+        "sup:s1",
+        "user_lane",
+        "~/.ymir/workflows/user_lane.lua",
+        sleep_code,
+    ));
+    const t2_b = try s.start(try new_workflow_run(
+        "yw_t2_b",
+        "sup:s2",
+        "user_lane",
+        "",
+        sleep_code,
+    ));
+    try testing.expect(s.actor.get(t2_a).state.live());
+    try testing.expect(s.actor.get(t2_b).state.live());
+
+    // Overriding a template with a custom workflow_name still enforces singleton protection.
+    const custom_a = try s.start(try new_workflow_run(
+        "yw_custom_a",
+        "sup:s1",
+        "nightly-release",
+        ".ymir/workflows/zig_lane.zon",
+        sleep_code,
+    ));
+    try testing.expect(s.actor.get(custom_a).state.live());
+    try testing.expectError(
+        error.LimitRefused,
+        s.start(try new_workflow_run(
+            "yw_custom_b",
+            "sup:s1",
+            "nightly-release",
+            ".ymir/workflows/zig_lane.zon",
+            sleep_code,
+        )),
+    );
+    try testing.expectEqualStrings(
+        "workflow name \"nightly-release\" is already live",
+        s.refused(),
+    );
+}
+
+test "subagents scheduler workflow: Tier-3 bundled templates continue to allow concurrent runs" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler();
+    defer s.deinit();
+
+    const sleep_code = "sleep{ms=60000}";
+    const b1 = try s.start(try new_workflow_run(
+        "yw_b1",
+        "sup:s1",
+        "lane",
+        "bundled:lane.zon",
+        sleep_code,
+    ));
+    const b2 = try s.start(try new_workflow_run(
+        "yw_b2",
+        "sup:s1",
+        "lane",
+        "",
+        sleep_code,
+    ));
+    try testing.expect(s.actor.get(b1).state.live());
+    try testing.expect(s.actor.get(b2).state.live());
+}
+
+test "subagents scheduler workflow: inline named workflows enforce singleton and clean up on failure" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler();
+    defer s.deinit();
+
+    const sleep_code = "sleep{ms=60000}";
+
+    // Explicit inline code= workflow with custom name enforces singleton while live.
+    const first = try s.start(try new_workflow_run(
+        "yw_inline_1",
+        "sup:s1",
+        "custom_singleton",
+        "",
+        sleep_code,
+    ));
+    try testing.expect(s.actor.get(first).state.live());
+    try testing.expectError(
+        error.LimitRefused,
+        s.start(try new_workflow_run(
+            "yw_inline_2",
+            "sup:s1",
+            "custom_singleton",
+            "",
+            sleep_code,
+        )),
+    );
+    try testing.expectEqualStrings(
+        "workflow name \"custom_singleton\" is already live",
+        s.refused(),
+    );
+
+    // Failed gate admission (nesting limit) does not poison subsequent starts with "already live".
+    const p1 = try s.start(try new_run("yw_nest_1", "sup:s1", false));
+    const p2 = try s.start(try new_run("yw_nest_2", "yw_nest_1", false));
+    const p3 = try s.start(try new_run("yw_nest_3", "yw_nest_2", false));
+    const p4 = try s.start(try new_run("yw_nest_4", "yw_nest_3", false));
+    _ = .{ p1, p2, p3, p4 };
+    try testing.expectError(
+        error.LimitRefused,
+        s.start(try new_workflow_run(
+            "yw_fail_gate",
+            "yw_nest_4",
+            "ephemeral_singleton",
+            "",
+            sleep_code,
+        )),
+    );
+    const after_fail = try s.start(try new_workflow_run(
+        "yw_after_fail",
+        "sup:s1",
+        "ephemeral_singleton",
+        "",
+        sleep_code,
+    ));
+    try testing.expect(s.actor.get(after_fail).state.live());
+
+    // A stale live row in project.db whose in-memory run is already terminal does not block reuse.
+    s.actor.entries.items[first].run.state = .failed;
+    const second = try s.start(try new_workflow_run(
+        "yw_inline_3",
+        "sup:s1",
+        "custom_singleton",
+        "",
+        sleep_code,
+    ));
+    try testing.expect(s.actor.get(second).state.live());
+}

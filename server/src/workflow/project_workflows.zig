@@ -999,6 +999,62 @@ pub fn load_bundled_workflow(
 pub fn is_bundled_name(name: []const u8) bool {
     return bundled.lookup(name) != null;
 }
+
+/// Returns true when `path` is a canonical Tier-1 (`.ymir/workflows/<name>.{zon,lua}`),
+/// Tier-2 (`~/.ymir/workflows/<name>.{zon,lua}`), or Tier-3 (`bundled:<name>.zon`)
+/// template path matching `name`. Pure string check with no filesystem I/O.
+pub fn is_template_path_for_name(path: []const u8, name: []const u8) bool {
+    if (path.len == 0 or name.len == 0) return false;
+    if (validate_name(name) != null) return false;
+    const bundled_prefix = "bundled:";
+    if (std.mem.startsWith(u8, path, bundled_prefix) and
+        std.mem.endsWith(u8, path, WORKFLOW_ZON_EXT))
+    {
+        const stem = path[bundled_prefix.len .. path.len - WORKFLOW_ZON_EXT.len];
+        return std.mem.eql(u8, stem, name) and is_bundled_name(stem);
+    }
+    const user_prefix = USER_WORKFLOWS_DISPLAY_DIR ++ "/";
+    const project_prefix = WORKFLOWS_REL_DIR ++ "/";
+    const file_part = if (std.mem.startsWith(u8, path, user_prefix))
+        path[user_prefix.len..]
+    else blk: {
+        const project_path = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+        if (!std.mem.startsWith(u8, project_path, project_prefix)) return false;
+        break :blk project_path[project_prefix.len..];
+    };
+    const stem = if (std.mem.endsWith(u8, file_part, WORKFLOW_ZON_EXT))
+        file_part[0 .. file_part.len - WORKFLOW_ZON_EXT.len]
+    else if (std.mem.endsWith(u8, file_part, WORKFLOW_EXT))
+        file_part[0 .. file_part.len - WORKFLOW_EXT.len]
+    else
+        return false;
+    return std.mem.eql(u8, stem, name);
+}
+
+/// Returns true when `name` resolves to a reusable workflow template in any tier:
+/// Tier-3 bundled `.zon` defaults, Tier-1 `<workspace>/.ymir/workflows/<name>.{zon,lua}`,
+/// or Tier-2 `<home>/.ymir/workflows/<name>.{zon,lua}`.
+pub fn is_template_name(
+    gpa: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    home: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!bool {
+    if (is_bundled_name(name)) return true;
+    if (validate_name(name) != null) return false;
+    if (workspace.len > 0) {
+        var project_res = try resolve_project_workflow_path(gpa, io, workspace, name);
+        defer project_res.deinit(gpa);
+        if (project_res == .ok) return true;
+    }
+    if (home.len > 0) {
+        var user_res = try resolve_user_workflow_path(gpa, io, home, name);
+        defer user_res.deinit(gpa);
+        if (user_res == .ok) return true;
+    }
+    return false;
+}
 /// Lists sorted deduplicated available workflow names across all 3 tiers:
 /// project `.ymir/workflows/`, user `~/.ymir/workflows/`, and bundled Tier-3 `.zon` defaults.
 pub fn list_workflows(
