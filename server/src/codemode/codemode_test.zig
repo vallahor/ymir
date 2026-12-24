@@ -8885,6 +8885,49 @@ test "codemode streamed text: a shown window grows to the end of a small definit
     );
 }
 
+test "codemode streamed text: a read with a part of the lines has more=true and a note" {
+    const row: [100]u8 = @as([99]u8, @splat('x')) ++ "\n".*;
+    const files = [_]StreamedFile{
+        .{ .path = "long.txt", .data = std.mem.asBytes(&@as([900][2]u8, @splat("x\n".*))) },
+        .{ .path = "wide.txt", .data = std.mem.asBytes(&@as([900][100]u8, @splat(row))) },
+    };
+    // The default of 800 lines.
+    try expect_streamed_text(&files, "1599 true\n\n" ++
+        "note: read{} cut long.txt at line 800 of 900: .content and .lines end there; " ++
+        "read the rest with lines={801, N}",
+        \\local r = read{path="long.txt"}
+        \\return #r.content .. " " .. json.encode(r.more)
+    );
+    // The byte limit: a window, two windows, a tail and a batch.
+    const ends = ": .content and .lines end there; read the rest with lines=";
+    const note = "\nnote: read{} cut ";
+    try expect_streamed_text(&files, "450true 0true true 458true 400true true\n" ++
+        note ++ "wide.txt at line 451 of 900" ++ ends ++ "{452, N}" ++
+        note ++ "wide.txt at line 451 of 900" ++ ends ++ "{452, N}" ++
+        "; more=true marks 1 more cut .entries" ++
+        note ++ "wide.txt at line 468 of 900" ++ ends ++ "{469, N}" ++
+        note ++ "long.txt at line 400 of 900" ++ ends ++ "{401, N}" ++
+        "; more=true marks 1 more cut .entries",
+        \\local a = read{path="wide.txt", lines={2, 890}}
+        \\local b = read{path="wide.txt", lines={{2, 890}, {895, 899}}}
+        \\local c = read{path="wide.txt", tail=890}
+        \\local d = read{paths={"long.txt", "wide.txt"}}
+        \\local function b_of(r) return json.encode(r.more) end
+        \\local windows = #a.lines .. b_of(a) .. " " .. #b.entries[2].lines .. b_of(b.entries[2])
+        \\local last = d.items[1].last .. b_of(d.items[1]) .. " " .. b_of(d)
+        \\return windows .. " " .. b_of(b) .. " " .. #c.lines .. b_of(c) .. " " .. last
+    );
+    // A part that the call asked for is no cut.
+    try expect_streamed_text(&files, "3 3 900 null null null",
+        \\local a = read{path="long.txt", lines={2, 4}}
+        \\local b = read{paths={"long.txt", "wide.txt"}, limit=3}
+        \\local c = read{path="long.txt", whole=true}
+        \\local n = #a.lines .. " " .. b.items[2].last .. " " .. #c.lines
+        \\local more = json.encode(a.more) .. " " .. json.encode(b.more)
+        \\return n .. " " .. more .. " " .. json.encode(c.more)
+    );
+}
+
 /// As expect_streamed_text; `#XX` in `want` stands for each line tag.
 fn expect_window(files: []const StreamedFile, want: []const u8, script: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

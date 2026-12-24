@@ -14141,6 +14141,30 @@ fn uncut_line(shown: []const u8, number: u32, file_lines: []const []const u8) []
     return if (std.mem.startsWith(u8, line, shown[0..at])) line else shown;
 }
 
+/// The sign of a cut for a read that the `read` tool renders: `more=true` in the result and the
+/// note of `unified_read.cut_note`. The result keeps its shape when it names no lines.
+fn mark_cut_read(ev: *Eval, runner: *Runner, fields: Value, result: Value) LuaFailure!void {
+    if (fields.kind != .table or result.kind != .table) return;
+    const path = value.raw_get_str(&ev.o, fields.u.t, "path");
+    if (path.kind != .string) return;
+    var lines: [3]u32 = undefined;
+    for ([_][]const u8{ "first", "last", "total" }, &lines) |key, *line| {
+        const n = lua_exact_int(value.raw_get_str(&ev.o, result.u.t, key)) orelse return;
+        line.* = std.math.cast(u32, n) orelse return;
+    }
+    const first, const last, const total = lines;
+    const limit_v = value.raw_get_str(&ev.o, fields.u.t, "limit");
+    const limit: ?u32 = if (lua_exact_int(limit_v)) |n| std.math.lossyCast(u32, n) else null;
+    // A page with no line has no line where it ends.
+    if (first == 0 or last < first) return;
+    if (last >= unified_read.asked_last(first, limit, total)) return;
+    try set_val(ev, result.u.t, "more", value.bool_value(true));
+    try add_data_note(
+        runner,
+        try unified_read.cut_at_note(runner.arena, value.as_str(&ev.o, path), last, total),
+    );
+}
+
 fn wrap_delegated_read_text(
     ev: *Eval,
     raw_path: []const u8,
@@ -14337,11 +14361,13 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 if (track_dedup and !is_full) {
                     if (try try_dedup_delegated_read(ev, runner, fields_val.u.t)) |dedup_val| {
                         runner.read_ok_count +|= 1;
+                        try mark_cut_read(ev, runner, fields_val, dedup_val);
                         return ret_recorded(ev, runner, dedup_val);
                     }
                     if (is_bare_default_read(ev, fields_val.u.t)) {
                         if (try try_default_capped_read(ev, runner, fields_val.u.t)) |capped_val| {
                             runner.read_ok_count +|= 1;
+                            try mark_cut_read(ev, runner, fields_val, capped_val);
                             return ret_recorded(ev, runner, capped_val);
                         }
                     }
@@ -14412,8 +14438,10 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         const checked = try helpers.checked_result(ev, wrapped.u.t, shape);
                         return ret_recorded(ev, runner, checked);
                     }
+                    try mark_cut_read(ev, runner, fields_val, wrapped);
                     return ret_recorded(ev, runner, wrapped);
                 }
+                if (out_vals.len > 0) try mark_cut_read(ev, runner, fields_val, out_vals[0]);
                 try record_last_call_value(ev, runner, out_vals);
                 return out_vals;
             }
@@ -14764,7 +14792,7 @@ fn execute_unified_read(
             .structured = is_structured,
             .number = 0,
         });
-        const lua_val = try read_result_to_lua(ev, res);
+        const lua_val = try read_result_to_lua(ev, req, res);
         if (res.truncated and req.limit == null and req.ranges.len == 0 and req.tail == null and
             lua_val.kind == .table)
         {
@@ -14836,7 +14864,7 @@ fn execute_unified_read(
             model_text.read_ranges(&buf.writer, p, total, rendered) catch {
                 return error.OutOfMemory;
             };
-            return lib.ret1(ev, try read_result_to_lua(ev, .{
+            return lib.ret1(ev, try read_result_to_lua(ev, req, .{
                 .mode = .ranges,
                 .entries = entries,
                 .truncated = false,
@@ -14897,13 +14925,18 @@ fn outline_items_to_lua(ev: *Eval, items: []const unified_read.OutlineItem) LuaF
     return itbl;
 }
 
-fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value {
+fn read_result_to_lua(
+    ev: *Eval,
+    req: unified_read.ReadRequest,
+    res: unified_read.ReadResult,
+) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "mode", @tagName(res.mode));
     try set_str(ev, out, "text", res.text);
 
     var any_lua_data = false;
     var any_lua_truncated = false;
+    var more = res.files_left > 0;
     const entries_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     for (res.entries, 0..) |entry, idx| {
@@ -14921,6 +14954,10 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         try set_val(ev, et, "last", value.int_value(@intCast(eff_last)));
         try set_val(ev, et, "total", value.int_value(@intCast(entry.total)));
         try set_val(ev, et, "truncated", value.bool_value(eff_trunc));
+        if (unified_read.is_cut(req, res.mode, entry)) {
+            more = true;
+            try set_val(ev, et, "more", value.bool_value(true));
+        }
         if (entry.lua_data) |ld| {
             if (ld.lines) |ls| {
                 const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
@@ -15050,6 +15087,7 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         "truncated",
         value.bool_value(if (any_lua_data) any_lua_truncated else res.truncated),
     );
+    if (more) try set_val(ev, out, "more", value.bool_value(true));
     try set_val(ev, out, "entries", value.table_value(entries_tbl));
     if (res.mode == .batch) {
         try set_val(ev, out, "items", value.table_value(entries_tbl));

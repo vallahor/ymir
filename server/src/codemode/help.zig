@@ -474,7 +474,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "sections", "files{...}:sections(pat?) -> list: splits files by heading/delimiter regex into {path,dir,index,line,end_line,header,body,lines,bytes}." },
     .{ "extend", "extend(list|row, {col=val|fn, ...}|fn) / xs:extend{...} -> list|row: immutable " ++
         "shallow copy adding/updating derived or constant columns on each row (or a single row)." },
-    .{ "entries", "entries(t:table, {leaves=true}?) / t:entries() -> list: {{key, value, cut?}, ...} in " ++
+    .{ "entries", "entries(t:table, {leaves=true}?) / t:entries() -> list: " ++
+        "{{key, value, cut?}, ...} in " ++
         "deterministic keys(t) order (bridges group_by maps into :map/:sort_by chains). " ++
         "leaves=true: one row for each nested value, key = its path (labels.paste, items[1]); " ++
         "cut=\"depth\"|\"count\" marks a row where a limit stopped it. entries(nil) is {}." },
@@ -1826,13 +1827,14 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "read",
         "[" ++
-            "{\"mode\":\"lines\",\"optional\":[\"total\",\"next\",\"note\"]," ++
+            "{\"mode\":\"lines\",\"optional\":[\"total\",\"next\",\"more\",\"note\"]," ++
             "\"required\":[\"path\",\"first\",\"last\",\"lines\",\"content\",\"text\"]," ++
             "\"shape\":\"table\"," ++
             "\"when\":\"default or structured=true without symbol, symbols, kinds, body, " ++
             "outline or region\"}," ++
             "{\"mode\":\"unified\",\"optional\":[\"path\",\"first\",\"last\",\"total\"," ++
-            "\"content\",\"lines\",\"data\",\"json\",\"rows\",\"items\",\"paths\",\"entries\"]," ++
+            "\"content\",\"lines\",\"data\",\"json\",\"rows\",\"items\",\"paths\",\"entries\"," ++
+            "\"more\"]," ++
             "\"required\":[\"mode\",\"truncated\",\"text\"],\"shape\":\"table\"," ++
             "\"when\":\"unified options (whole, lines, json, jsonl, tail, match, paths, qid)\"}," ++
             "{\"item\":{\"optional\":[\"line\",\"label\",\"signature\",\"parent\",\"depth\"," ++

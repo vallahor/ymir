@@ -1760,30 +1760,76 @@ pub const ReadResult = struct {
     entries: []const ReadEntry,
     truncated: bool,
     text: []const u8,
+    /// The files of a batch that have no entry.
+    files_left: usize = 0,
 };
-/// A note when the byte limit cut the lines that `req` names: `.content` has no sign of it.
-pub fn cut_note(arena: Allocator, req: ReadRequest, res: ReadResult) Allocator.Error!?[]const u8 {
-    if (req.max_bytes != null) return null;
-    for (res.entries) |entry| {
-        const last = if (entry.lua_data) |data| data.last else entry.last;
-        const truncated = if (entry.lua_data) |data| data.truncated else entry.truncated;
-        const cut = truncated and switch (res.mode) {
-            .whole, .ranges, .batch => true,
-            // A shorter range than the file is no cut: only lines that the call names count.
-            .slice, .lines => if (req.limit) |limit|
-                entry.first > 0 and last < @min(entry.total, entry.first +| limit -| 1)
+
+/// A read ends before the last line that `req` asks for. A shorter range that the call names, or
+/// its own `max_bytes`, is no cut.
+pub fn is_cut(req: ReadRequest, mode: ReadMode, entry: ReadEntry) bool {
+    const last = if (entry.lua_data) |data| data.last else entry.last;
+    const truncated = if (entry.lua_data) |data| data.truncated else entry.truncated;
+    if (!truncated or req.max_bytes != null) return false;
+    switch (mode) {
+        .whole, .ranges, .tail, .region => return true,
+        .match => {
+            const limit = req.limit orelse return true;
+            return std.mem.countScalar(u8, entry.payload.text, '\n') < limit;
+        },
+        .slice, .lines, .batch => {
+            if (entry.first == 0 or entry.payload == .outline) return false;
+            const asked = if (mode == .batch and req.ranges.len == 1)
+                @min(entry.total, req.ranges[0].last)
             else
-                false,
-            else => false,
-        };
-        if (!cut) continue;
-        return try arena.print(
-            "note: read{{}} cut {s} at line {d} of {d}: .content and .lines end there; " ++
-                "read the rest with lines={{{d}, N}}",
-            .{ entry.path, last, entry.total, last + 1 },
+                asked_last(entry.first, req.limit, entry.total);
+            return last < asked;
+        },
+        .outline, .symbol, .json, .jsonl => return false,
+    }
+}
+
+/// The last line that a read from `first` asks for; with no `limit`, the end of the file.
+pub fn asked_last(first: u32, limit: ?u32, total: u32) u32 {
+    return if (limit) |lines| @min(total, first +| lines -| 1) else total;
+}
+
+/// The note for a part of the lines: `.content` has no sign of it.
+pub fn cut_at_note(
+    arena: Allocator,
+    path: []const u8,
+    last: u32,
+    total: u32,
+) Allocator.Error![]const u8 {
+    return arena.print(
+        "note: read{{}} cut {s} at line {d} of {d}: .content and .lines end there; " ++
+            "read the rest with lines={{{d}, N}}",
+        .{ path, last, total, last + 1 },
+    );
+}
+
+/// A note when the result has a part of the lines or of the files that `req` asks for.
+pub fn cut_note(arena: Allocator, req: ReadRequest, res: ReadResult) Allocator.Error!?[]const u8 {
+    var note: std.ArrayList(u8) = .empty;
+    var cut_count: u32 = 0;
+    for (res.entries) |entry| {
+        if (!is_cut(req, res.mode, entry)) continue;
+        cut_count += 1;
+        if (cut_count > 1) continue;
+        const last = if (entry.lua_data) |data| data.last else entry.last;
+        try note.appendSlice(arena, try cut_at_note(arena, entry.path, last, entry.total));
+    }
+    if (cut_count > 1) {
+        try note.print(arena, "; more=true marks {d} more cut .entries", .{cut_count - 1});
+    }
+    if (res.files_left > 0) {
+        if (note.items.len > 0) try note.append(arena, '\n');
+        try note.print(
+            arena,
+            "note: read{{}} gave {d} of {d} files: read the others in a new call",
+            .{ res.entries.len, res.entries.len + res.files_left },
         );
     }
-    return null;
+    return if (note.items.len > 0) note.items else null;
 }
 
 /// Formats an actionable `Error:` / `Next step:` message without leaking absolute root paths.
@@ -4178,6 +4224,7 @@ fn run_batch(
         .entries = entries.items,
         .truncated = truncated,
         .text = out.items,
+        .files_left = raw_paths.len - entries.items.len,
     };
 }
 
