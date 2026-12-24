@@ -568,7 +568,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         ".zon/.lua workflows across 3 tiers (.ymir/workflows/ > ~/.ymir/workflows/ > bundled) " ++
         "with routing triggers (when), descriptions, tags, and targets." },
     .{ "workflow.start", "workflow.start{code?:string | path?:string | name?:string, " ++
-        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "args?:any, context?:table, inline?:boolean, idempotency_key?:string, " ++
+        "source_revision?:string} -> " ++
         "{run:string, text:string}: main only; starts a durable 3-tier .zon/.lua workflow; " ++
         "its end comes as mail. Bundled Tier-3 .zon defaults (overridable in .ymir/workflows/):" ++
         prompts.NATIVE_WORKFLOW_ARGS ++ "\n  Common args: " ++
@@ -1490,22 +1491,22 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "workflow.start", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "code",  "name",   "args",   "inline", "idempotency_key", "source_revision",
-                "model", "effort", "models",
+                "code",  "name",   "args",   "inline",  "idempotency_key", "source_revision",
+                "model", "effort", "models", "context",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "path",  "name",   "args",   "inline", "idempotency_key", "source_revision",
-                "model", "effort", "models",
+                "path",  "name",   "args",   "inline",  "idempotency_key", "source_revision",
+                "model", "effort", "models", "context",
             },
             .required = &.{"path"},
         },
         .{
             .fields = &.{
                 "name",  "args",   "inline", "idempotency_key", "source_revision",
-                "model", "effort", "models",
+                "model", "effort", "models", "context",
             },
             .required = &.{"name"},
         },

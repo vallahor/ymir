@@ -1866,15 +1866,32 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
     const one = try main_coord.workflow_call(arena, "{\"action\":\"catalog\",\"match\":\"solo\"}");
     try testing.expect(std.mem.find(u8, one.text, call_text) != null);
 
+    // Lua text of a caller is no query.
+    const with_text = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"solo\",\"args\":{\"task\":\"x\"}," ++
+            "\"context\":\"[{\\\"key\\\":\\\"n\\\",\\\"source\\\":\\\"msg{}\\\"}]\"}",
+    );
+    try testing.expect(with_text.failed);
+    try testing.expectEqual(0, host.scheduler.actor.entries.items.len);
+
     const r_start = try call_with_host(
         &host,
         &main_coord,
         arena,
         .workflow,
-        "{\"action\":\"start\",\"name\":\"solo\",\"args\":{\"task\":\"build feature\"}}",
+        "{\"action\":\"start\",\"name\":\"solo\",\"args\":{\"task\":\"build feature\"}," ++
+            "\"context\":\"[{\\\"key\\\":\\\"n\\\",\\\"value\\\":\\\"1\\\"}]\"}",
     );
     try testing.expect(!r_start.failed);
     const wf_row = try workflow_run_of(arena, host.db, r_start.details_json);
+    // An agent of the workflow, or of a workflow inside it, finds the context in this row.
+    const workflow_context = @import("../subagent/workflow_context.zig");
+    const stage: run_module.Run = .{ .id = "yw_stage", .workflow_id = wf_row.id };
+    try testing.expectEqualStrings(
+        "[{\"key\":\"n\",\"value\":\"1\"}]",
+        try workflow_context.of_run(arena, host.db, stage),
+    );
     try testing.expectEqualStrings("solo", wf_row.workflow_name);
     try testing.expect(wf_row.workflow_code.len > 0);
 

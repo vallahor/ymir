@@ -59,6 +59,22 @@ fn from(context: ?*anyopaque) *MessageLog {
     return @ptrCast(@alignCast(context.?));
 }
 
+/// When the newest notice whose text starts with `head` was stored; null: none.
+pub fn notice_at(message_log: *MessageLog, head: []const u8) sqlite.Error!?i64 {
+    const db = message_log.db;
+    db.lock();
+    defer db.unlock();
+    if (!try has_table(db)) return null;
+    var statement = try db.prepare("SELECT at FROM agent_message WHERE CASE WHEN " ++
+        "json_valid(data) THEN coalesce(json_extract(data, '$.ymirNotice') = 1 AND " ++
+        "substr(json_extract(data, '$.content[0].text'), 1, length(?1)) = ?1, 0) " ++
+        "ELSE 0 END ORDER BY n DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, head);
+    if (!try statement.step()) return null;
+    return statement.column_int(0);
+}
+
 /// Null: the row was not stored (a failure is logged).
 fn append(context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 {
     return from(context).insert(at_ms, data, ctx_window) catch |err| {
@@ -458,6 +474,30 @@ fn load(arena: std.mem.Allocator, message_log: *MessageLog) !transcript.Assemble
     try message_log.log().newest_fn.?(message_log, loader.visit());
     if (loader.failure) |failure| return failure.err();
     return loader.finish();
+}
+
+test "message log: the time of a stored notice is of its newest row and of no other text" {
+    const HEAD = "<mark>\nData";
+    var missing: MessageLog = .{ .db = try memory_db(false) };
+    defer missing.db.close();
+    try testing.expectEqual(null, try missing.notice_at(HEAD));
+    var message_log: MessageLog = .{ .db = try memory_db(true) };
+    defer message_log.db.close();
+    const row = "{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]," ++
+        "\"ymirNotice\":{s}}}";
+    const Case = struct { at: i64, text: []const u8, notice: []const u8, found: ?i64 };
+    for ([_]Case{
+        .{ .at = 5, .text = "<mark>\\nData x", .notice = "false", .found = null },
+        .{ .at = 6, .text = "quote: <mark>\\nData x", .notice = "true", .found = null },
+        .{ .at = 7, .text = "<mark>\\nData x", .notice = "true", .found = 7 },
+        .{ .at = 8, .text = "other", .notice = "true", .found = 7 },
+        .{ .at = 9, .text = "<mark>\\nData y", .notice = "true", .found = 9 },
+    }) |case| {
+        var buffer: [256]u8 = undefined;
+        const data = try std.mem.print(&buffer, row, .{ case.text, case.notice });
+        _ = try message_log.insert(case.at, data, 0);
+        try testing.expectEqual(case.found, try message_log.notice_at(HEAD));
+    }
 }
 
 test "message log: an empty or a missing table gives an empty history" {

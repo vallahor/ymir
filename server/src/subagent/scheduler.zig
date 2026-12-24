@@ -5472,7 +5472,7 @@ const REWORK_IN_FOLDER =
 /// False when the run cannot continue now (deleted, held by a cleanup check, or not live after
 /// the resume): the caller starts a new run. A run that is already live took the text before:
 /// a stage goes on only after its run ended, so this is the replay of a start that was cut.
-fn resume_for_rework(
+pub fn resume_for_rework(
     scheduler: *Scheduler,
     owner: []const u8,
     id: []const u8,
@@ -5491,7 +5491,7 @@ fn resume_for_rework(
         // A held resume leaves the old end in place, and the workflow would read it as the new
         // one.
         if (scheduler.options.cleaner) |cleaner| if (cleaner.reserves(index)) return false;
-        try scheduler.send(.{ .@"resume" = .{ .run = index, .text = text } });
+        try scheduler.send(.{ .@"resume" = .{ .run = index, .text = text, .rework = true } });
         if (!scheduler.actor.get(index).state.live()) return false;
     }
     // The report of the last turn is not about the rework: the run must report again.
