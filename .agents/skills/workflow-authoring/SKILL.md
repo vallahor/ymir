@@ -115,6 +115,40 @@ Unknown fields are rejected at load time.
 | **LangGraph / CrewAI** (nodes, state dict, conditional edges, subgraphs) | `stages`, `ctx` table, `next` callback, `.workflow` nested stages |
 | **Ralph / autonomous coding loops** (iterate until tests pass or queue empty) | `.loop` with `until_expr` or `foreach` + `max_iterations` + nested `lane` or `.agent` + `.check` |
 | **Remote build/GPU runners** | `target = "build-box"` on root, stage, or parallel branch |
+### Remote & Cloud Target Registry (`targets.zon`)
+
+Non-local `.target = "<name>"` stages and nested workflows resolve through a dynamic `.zon` target registry (no hostnames or credentials in source code):
+1. Embedded empty default
+2. User tier: `~/.ymir/targets.zon`
+3. Project tier: `<workspace>/.ymir/targets.zon` (overrides user targets with the same `name`)
+
+Supported closed transport kinds: `.local`, `.ssh`, `.http`, `.unix`. Unknown targets, unknown transports, and unset `auth_env` variables fail closed.
+
+```zig
+.{
+    .targets = .{
+        .{
+            .name = "build-box",
+            .kind = .ssh,
+            .host = "build.internal",
+            .user = "builder",
+            .port = 22,
+            .workdir = "/srv/work",
+            .command = .{ "ymir-runner" },
+            .timeout_ms = 600_000,
+            .tags = .{ "linux", "build" },
+        },
+        .{
+            .name = "cloud-runner",
+            .kind = .http,
+            .url = "https://runner.example.invalid/v1/dispatch",
+            .auth_env = "YMIR_CLOUD_RUNNER_TOKEN",
+            .timeout_ms = 300_000,
+            .labels = .{ "remote" },
+        },
+    },
+}
+```
 
 ### Example: Issue Factory with callbacks & remote target
 
