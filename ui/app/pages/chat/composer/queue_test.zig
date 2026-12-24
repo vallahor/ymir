@@ -1934,15 +1934,15 @@ test "queue compacting: queues during compaction and drops duplicate composer pr
     try s.requests(&.{&.{ "turn/start", "s_1", "second prompt" }});
 }
 
-test "queue: delivery_order puts steers before queued and tracks focus by entry id across move and removal" {
+test "queue: delivery_order, wire_next_id, handoff shift, and focus tracking" {
     var q: queue.Queue = .{};
     defer q.deinit(gpa);
 
     try q.load(gpa, &.{
         .{ .id = "q_1", .text = "queued one", .mode = .queue },
-        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "s_1", .text = "steer one", .mode = .steer, .handoff = "offered" },
         .{ .id = "q_2", .text = "queued two", .mode = .queue },
-        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer, .handoff = "sent" },
     });
     // Steers first, then queued, preserving relative order within each mode.
     try t.expectEqual(@as(u32, 4), q.count);
@@ -1950,8 +1950,20 @@ test "queue: delivery_order puts steers before queued and tracks focus by entry 
     try t.expectEqualStrings("s_2", q.id(1));
     try t.expectEqualStrings("q_1", q.id(2));
     try t.expectEqualStrings("q_2", q.id(3));
+    try t.expectEqual(queue.Handoff.offered, q.handoffs[0]);
+    try t.expectEqual(queue.Handoff.sent, q.handoffs[1]);
+    // wire_next_id follows server/wire order (q_1 -> s_1 -> q_2 -> s_2 -> null), not display order.
+    try t.expectEqualStrings("q_2", q.wire_next_id(0).?);
+    try t.expectEqual(@as(?[]const u8, null), q.wire_next_id(1));
+    try t.expectEqualStrings("s_1", q.wire_next_id(2).?);
+    try t.expectEqualStrings("s_2", q.wire_next_id(3).?);
+    // remove() shifts handoffs and wire_pos alongside parallel arrays.
+    q.remove(0, .remote);
+    try t.expectEqualStrings("s_2", q.id(0));
+    try t.expectEqual(queue.Handoff.sent, q.handoffs[0]);
+    try t.expectEqualStrings("q_2", q.wire_next_id(1).?);
 
-    // Focus q_2 on move_up, then move q_2 to first queued slot -> move_up disabled, focus flips to move_down.
+    // Focus q_2 on move_up, then move q_2 to first queued slot -> flips to move_down.
     q.note_focus("q_2", .move_up);
     try q.load(gpa, &.{
         .{ .id = "s_1", .text = "steer one", .mode = .steer },
@@ -1975,4 +1987,58 @@ test "queue: delivery_order puts steers before queued and tracks focus by entry 
     try q.load(gpa, &.{});
     try t.expectEqualStrings("", q.focused_id_slice());
     try t.expect(q.take_focus_lost_to_composer());
+}
+
+test "queue: queue/update sends mode/move, handles conflict notice, and guards Alt+Up/Down focus" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "st_1", .text = "steer one", .mode = .steer },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+    });
+    try s.frame();
+
+    // While composer holds focus, Alt+Up must NOT trigger a remote queue/update move.
+    s.app.focus = .composer;
+    try s.frame();
+    const id_before_alt = s.client.next_id;
+    try s.key(.up, .{ .alt = true });
+    try s.dispatch();
+    try t.expectEqual(id_before_alt, s.client.next_id);
+
+    // Move q_2 up via queue/update button click -> sends queue/update move=up.
+    try s.reply(0, "\"result\":{\"seq\":20,\"changed\":true}");
+    try s.click_row("queue_move_up", 1);
+    try s.dispatch();
+
+    // Send now on q_1 -> sends queue/update mode=steer.
+    try s.reply(0, "\"result\":{\"seq\":21,\"changed\":true}");
+    try s.click_row("queue_send", 0);
+    try s.dispatch();
+
+    // Back to queue on st_1 -> sends queue/update mode=queue.
+    try s.reply(0, "\"result\":{\"seq\":22,\"changed\":true}");
+    try s.click("pending_steer_back");
+    try s.dispatch();
+
+    // Conflict error from queue/update shows notice to user.
+    try s.reply(
+        0,
+        "\"error\":{\"code\":-32009,\"message\":\"Already sent to the agent\"," ++
+            "\"data\":{\"kind\":\"conflict\"}}",
+    );
+    try s.click_row("queue_move_up", 1);
+    try s.dispatch();
+    try t.expect(std.mem.find(u8, s.app.composer.notice(), "Already sent to the agent") != null);
+
+    try s.requests(&.{
+        &.{ "queue/update", "s_1", "q_2", "up" },
+        &.{ "queue/update", "s_1", "q_1", "steer" },
+        &.{ "queue/update", "s_1", "st_1", "queue" },
+        &.{ "queue/update", "s_1", "q_2", "up" },
+    });
 }

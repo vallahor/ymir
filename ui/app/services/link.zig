@@ -5860,8 +5860,11 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         const seq = event.seq orelse return .ignored;
         if (seq < app.pending.floor_seq) return .ignored;
         const rows = decode([]const wire.QueueEntry, scratch, event.data) orelse return .ignored;
+        const prev_count = app.pending.count;
         try app.pending.load(app.gpa, rows);
-        if (rows.len == 0 and is_queue_retry_notice(app.composer.notice())) {
+        if ((rows.len == 0 or rows.len < prev_count) and
+            is_queue_retry_notice(app.composer.notice()))
+        {
             app.composer.clear_failure_notice();
         }
         if (app.local_queue()) |q| q.awaiting_steer = false;
@@ -5903,8 +5906,8 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
                 const failed = status.@"x-ymir/level" == .@"error";
                 const level: composer_file.NoticeLevel = if (failed) .failure else .info;
                 app.composer.set_notice(level, "{s}", .{line});
-            } else {
-                app.composer.clear_notice();
+            } else if (is_queue_retry_notice(app.composer.notice())) {
+                app.composer.clear_failure_notice();
             }
         }
     }

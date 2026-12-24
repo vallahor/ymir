@@ -3562,6 +3562,11 @@ const Runner = struct {
                     try runner.fill_palette();
                 }
             },
+            .queue_update => {
+                if (std.mem.find(u8, runner.script_source, "# queue_update") != null) {
+                    runner.app.queue_update = true;
+                }
+            },
             else => {},
         }
     }

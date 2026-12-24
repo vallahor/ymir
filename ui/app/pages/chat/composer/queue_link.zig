@@ -129,15 +129,28 @@ pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
         const q = try app.queues.get(app.gpa, session);
         if (q.needs_snapshot) return error.CheckDelivery;
         const body = try arena.dupe(u8, app.composer.text());
-        const input = try app.composer.input_for(arena, body);
+        var input = try app.composer.input_for(arena, body);
+        input.images = try app.remote_edit.merge_images(arena, input.images);
         const mode = app.remote_edit.mode;
         const before_opt: ?[]const u8 = if (app.remote_edit.before_slice()) |b|
             try arena.dupe(u8, b)
         else
             null;
         if (mode == .queue) try q.reserve_prompt(app.gpa, body);
-        try begin_turn_start(app, client, arena, session, q, body, input, mode, true, .none, before_opt);
-        app.remote_edit.clear();
+        try begin_turn_start(
+            app,
+            client,
+            arena,
+            session,
+            q,
+            body,
+            input,
+            mode,
+            true,
+            .none,
+            before_opt,
+        );
+        app.remote_edit.clear(app.gpa);
         app.composer.end_edit();
         follow_sent(app, session);
         return;
@@ -273,7 +286,7 @@ fn begin_turn_start(
     if (app.current()) |cur| {
         if (std.mem.eql(u8, cur, session)) {
             app.prompt_wait = true;
-            if (mode == .queue and local_key == .none) {
+            if (mode == .queue and local_key == .none and !app.turn_running()) {
                 app.timeline.set_pending_user(
                     arena,
                     input.text,
@@ -340,15 +353,17 @@ pub fn finish_turn_start(
     const body = pts.raw_text.items;
     if (pts.mode == .queue and started.queued) {
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
-        const row = if (pts.local_key != .none) q.find(pts.local_key) else null;
-        const idx: u32 = row orelse blk: {
-            try q.reserve_prompt(app.gpa, body);
-            break :blk q.find(q.push_pulled(body)).?;
-        };
-        try take_raced_prompt(app, client, arena, session, pending, q, idx, started.item);
-        return true;
+        if (!app.queue_update) {
+            const row = if (pts.local_key != .none) q.find(pts.local_key) else null;
+            const idx: u32 = row orelse blk: {
+                try q.reserve_prompt(app.gpa, body);
+                break :blk q.find(q.push_pulled(body)).?;
+            };
+            try take_raced_prompt(app, client, arena, session, pending, q, idx, started.item);
+            return true;
+        }
     }
-    if (is_current and pts.mode == .queue and pts.local_key == .none) {
+    if (is_current and pts.mode == .queue and pts.local_key == .none and !started.queued) {
         app.timeline.confirm_pending_user(started.item) catch |err| {
             std.log.debug("timeline: confirm pending user failed: {t}", .{err});
             app.timeline.remove_pending_user();
@@ -363,6 +378,7 @@ pub fn finish_turn_start(
     if (pts.local_key != .none) {
         if (q.find(pts.local_key)) |idx| q.remove(idx, .local);
     }
+    if (q.count > 0 and q.paused == .none and q.modes[0] == .steer) q.due = true;
     if (pts.from_composer) app.btw.mark_asked(session, pts.wire_text.items);
     return true;
 }
@@ -576,17 +592,6 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
     if (q.needs_snapshot) return error.CheckDelivery;
     const body = app.composer.text();
     const input = try app.composer.input_for(arena, body);
-    if (app.queue_update and app.turn_running()) {
-        try q.hold.begin(client.io, app.gpa, body.len);
-        _ = try client.call(arena, .@"turn/start", .{
-            .session = session,
-            .input = input,
-            .mode = mode,
-            .client_request_id = &q.hold.request,
-        });
-        app.composer.sent();
-        return;
-    }
     // Reserve space in the local queue so a race cancellation can recover the prompt without
     // losing text, while showing the in-flight send as a normal user bubble (not queued).
     if (mode == .queue) try q.reserve_prompt(app.gpa, body);
@@ -627,15 +632,28 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
         const q = try app.queues.get(app.gpa, session);
         if (q.needs_snapshot) return error.CheckDelivery;
         const body = try arena.dupe(u8, app.remote_edit.original.items);
-        const input = try app.composer.input_for(arena, body);
+        var input = try app.composer.input_for(arena, body);
+        input.images = try app.remote_edit.merge_images(arena, input.images);
         const mode = app.remote_edit.mode;
         const before_opt: ?[]const u8 = if (app.remote_edit.before_slice()) |b|
             try arena.dupe(u8, b)
         else
             null;
         if (mode == .queue) try q.reserve_prompt(app.gpa, body);
-        try begin_turn_start(app, client, arena, session, q, body, input, mode, true, .none, before_opt);
-        app.remote_edit.clear();
+        try begin_turn_start(
+            app,
+            client,
+            arena,
+            session,
+            q,
+            body,
+            input,
+            mode,
+            true,
+            .none,
+            before_opt,
+        );
+        app.remote_edit.clear(app.gpa);
         app.composer.end_edit();
         return;
     }
@@ -697,9 +715,17 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                         const held = try app.queues.get(app.gpa, session);
                         const raw_len = held.steered_raw_len(body) orelse body.len;
                         if (raw_len > composer.TEXT_BYTES_MAX) return error.DraftTooLarge;
-                        try app.composer.stash.ensureTotalCapacity(app.gpa, composer.TEXT_BYTES_MAX);
-                        const before_id: []const u8 = if (i + 1 < q.count) q.id(i + 1) else "";
+                        try app.composer.stash.ensureTotalCapacity(
+                            app.gpa,
+                            composer.TEXT_BYTES_MAX,
+                        );
+                        const before_id: []const u8 = q.wire_next_id(i) orelse "";
                         const mode = q.modes[i];
+                        try app.remote_edit.reserve(
+                            app.gpa,
+                            before_id.len,
+                            @max(body.len, raw_len),
+                        );
                         try held.hold.begin(client.io, app.gpa, body.len);
                         const reply = client.call(arena, .@"queue/cancel", .{
                             .session = session,
@@ -713,12 +739,18 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                             }
                             return err;
                         };
-                        const restored = (held.take_steered_raw(
+                        const restored_opt = held.take_steered_raw(
                             arena,
                             body,
                             &app.composer.images,
-                        ) catch null) orelse body;
-                        try app.remote_edit.begin(app.gpa, mode, before_id, restored);
+                        ) catch null;
+                        const restored = restored_opt orelse body;
+                        app.remote_edit.begin_reserved(mode, before_id, restored);
+                        if (restored_opt == null and reply.images.len > 0) {
+                            app.remote_edit.set_images(app.gpa, reply.images) catch |err| {
+                                std.log.debug("queue: remote edit images skipped: {t}", .{err});
+                            };
+                        }
                         const editor: queue.Editor = if (mode == .steer)
                             .{ .steer = .none }
                         else

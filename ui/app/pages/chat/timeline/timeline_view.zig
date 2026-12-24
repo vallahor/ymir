@@ -3970,7 +3970,8 @@ pub const View = struct {
                         if (shown < user_lines) {
                             view.cached.shrinkRetainingCapacity(user_start + shown);
                             view.rows.items[row.index].user_cut = true;
-                            const next_max_h = max_h + timeline_layout.USER_MORE_H * layout.pixel_scale;
+                            const next_max_h = max_h +
+                                timeline_layout.USER_MORE_H * layout.pixel_scale;
                             view.rows.items[row.index].user_can_full = full_h > next_max_h;
                         }
                     }
@@ -6744,7 +6745,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         view.working_since_ms = null;
         view.working_turn_hash = 0;
     }
-    const preceded_by_non_user = message_count > 0 and view.line_at(message_count - 1).kind != .user;
+    const preceded_by_non_user = message_count > 0 and
+        view.line_at(message_count - 1).kind != .user;
     const pending_opts: pending_steers.DrawOptions = .{
         .width = width,
         .editing = options.pending_steers_editing,
@@ -6752,7 +6754,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .preceded_by_non_user = preceded_by_non_user,
     };
     const tail_pending_h = if (!cells)
-        pending_steers.measure(ctx, options.pending_steers, pending_opts)
+        try pending_steers.measure(gpa, ctx, options.pending_steers, pending_opts)
     else
         0;
     const has_pending_steers = tail_pending_h > 0;
@@ -7721,11 +7723,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 else
                     0;
                 const bubble_w = @min(
-                    width * BUBBLE_FRACTION,
+                    width,
                     @max(
                         bubble_fold_width(ctx, entry),
-                        ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
-                            bubble_padding(ctx),
+                        @min(
+                            width * BUBBLE_FRACTION,
+                            ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
+                                bubble_padding(ctx),
+                        ),
                     ),
                 );
                 const top_edge = bubble_edge(ctx, line.first);
@@ -8108,7 +8113,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         try vertical_gap(ctx, @src(), index, tail.after - padding - images_height);
     }
     if (has_pending_steers and window.end > message_count) {
-        if (try pending_steers.draw(ctx, options.pending_steers.?, pending_opts)) |act| {
+        const pending_q = options.pending_steers.?;
+        if (try pending_steers.draw(gpa, ctx, pending_q, pending_opts)) |act| {
             view.pending_steer_action = act;
         }
     }

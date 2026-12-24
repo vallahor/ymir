@@ -102,6 +102,8 @@ pub const Queue = struct {
     modes: [ROWS_MAX]wire.TurnMode = undefined,
     image_counts: [ROWS_MAX]u8 = undefined,
     handoffs: [ROWS_MAX]Handoff = @splat(.waiting),
+    wire_pos: [ROWS_MAX]u32 = @splat(0),
+    focus_seen: bool = false,
     focused_id: [128]u8 = undefined,
     focused_id_len: u8 = 0,
     focused_control: FocusControl = .none,
@@ -456,11 +458,155 @@ pub const Queue = struct {
     }
 
     pub fn note_focus(q: *Queue, entry_id: []const u8, control_kind: FocusControl) void {
-        const n = @min(entry_id.len, q.focused_id.len);
-        @memcpy(q.focused_id[0..n], entry_id[0..n]);
-        q.focused_id_len = @intCast(n);
+        if (entry_id.len == 0 or entry_id.len > q.focused_id.len) {
+            q.clear_focus();
+            return;
+        }
+        @memcpy(q.focused_id[0..entry_id.len], entry_id);
+        q.focused_id_len = @intCast(entry_id.len);
         q.focused_control = control_kind;
         q.focus_lost_to_composer = false;
+    }
+
+    pub fn apply_refocus(
+        q: *Queue,
+        ctx: *titan.Context,
+        control_id: titan.Id,
+        entry_id: []const u8,
+        control_kind: FocusControl,
+        disabled: bool,
+    ) void {
+        if (disabled or !q.refocus_pending) return;
+        if (!q.focused_matches(entry_id)) return;
+        if (q.focused_control != control_kind and q.focused_control != .none) return;
+        ctx.focus = control_id;
+        q.focused_control = control_kind;
+        q.refocus_pending = false;
+    }
+
+    pub fn observe_focus(
+        q: *Queue,
+        ctx: *const titan.Context,
+        control_id: titan.Id,
+        entry_id: []const u8,
+        control_kind: FocusControl,
+        row_has_focus: *bool,
+    ) void {
+        if (ctx.focus != control_id) return;
+        row_has_focus.* = true;
+        q.focus_seen = true;
+        q.note_focus(entry_id, control_kind);
+    }
+
+    /// Returns the id of the entry immediately following `index` in server/wire order, or null
+    /// when `index` is last in server/wire order.
+    pub fn wire_next_id(q: *const Queue, index: u32) ?[]const u8 {
+        if (index >= q.count) return null;
+        const pos = q.wire_pos[index];
+        var best_idx: ?u32 = null;
+        var best_pos: u32 = std.math.maxInt(u32);
+        for (0..q.count) |j| {
+            const u: u32 = @intCast(j);
+            const p = q.wire_pos[u];
+            if (p > pos and p < best_pos) {
+                best_pos = p;
+                best_idx = u;
+            }
+        }
+        return if (best_idx) |bi| q.id(bi) else null;
+    }
+    pub fn draw_icon_action(
+        q: *Queue,
+        ctx: *titan.Context,
+        src: std.lang.SourceLocation,
+        key: titan.id.Key,
+        icon: titan.command.Icon,
+        entry_id: []const u8,
+        focus_kind: FocusControl,
+        row_has_focus: *bool,
+        options: IconButton.Options,
+    ) titan.context.Error!bool {
+        const control_id = try ctx.make_id(src, key);
+        q.apply_refocus(ctx, control_id, entry_id, focus_kind, options.disabled);
+        const hit = try IconButton.draw(ctx, control_id, icon, options);
+        if (hit.fired()) {
+            ctx.focus = control_id;
+            row_has_focus.* = true;
+            q.focus_seen = true;
+            q.note_focus(entry_id, focus_kind);
+        }
+        q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        return hit.fired();
+    }
+
+    pub fn draw_button_action(
+        q: *Queue,
+        ctx: *titan.Context,
+        src: std.lang.SourceLocation,
+        key: titan.id.Key,
+        label: []const u8,
+        entry_id: []const u8,
+        focus_kind: FocusControl,
+        row_has_focus: *bool,
+        options: Button.Options,
+    ) titan.context.Error!bool {
+        const control_id = try ctx.make_id(src, key);
+        q.apply_refocus(ctx, control_id, entry_id, focus_kind, options.disabled);
+        const hit = try titan.element.interact(ctx, src, control_id, .{
+            .tab = if (options.tab) .stop else null,
+            .disabled = options.disabled or options.loading,
+            .tab_index = options.tab_index,
+        });
+        var draw_opts = options;
+        draw_opts.interaction = hit;
+        const fired = try Button.draw(ctx, src, label, draw_opts);
+        if (fired) {
+            ctx.focus = control_id;
+            row_has_focus.* = true;
+            q.focus_seen = true;
+            q.note_focus(entry_id, focus_kind);
+        }
+        q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        return fired;
+    }
+
+    fn draw_control_action(
+        q: *Queue,
+        ctx: *titan.Context,
+        src: std.lang.SourceLocation,
+        key: titan.id.Key,
+        label: []const u8,
+        entry_id: []const u8,
+        focus_kind: FocusControl,
+        row_has_focus: *bool,
+        options: struct {
+            tag: []const u8,
+            icon: titan.command.Icon = .none,
+            tip: ?[]const u8 = null,
+        },
+    ) titan.context.Error!bool {
+        const control_id = try ctx.make_id(src, key);
+        q.apply_refocus(ctx, control_id, entry_id, focus_kind, false);
+        const hit = try titan.element.interact(ctx, src, control_id, .{});
+        const fired = try Button.draw(ctx, src, label, .{
+            .tag = options.tag,
+            .variant = .icon,
+            .size = .default,
+            .role = .small,
+            .icon = options.icon,
+            .interaction = hit,
+        });
+        if (options.tip) |tip| {
+            try titan.Tooltip.new(control_id).text(tip).side(.above).show(ctx);
+        }
+        if (fired) {
+            ctx.focus = control_id;
+            row_has_focus.* = true;
+            q.focus_seen = true;
+            q.note_focus(entry_id, focus_kind);
+        }
+        q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        return fired;
     }
 
     pub fn clear_focus(q: *Queue) void {
@@ -507,9 +653,13 @@ pub const Queue = struct {
         else
             0;
         const fid = q.id(fallback);
-        const n = @min(fid.len, q.focused_id.len);
-        @memcpy(q.focused_id[0..n], fid[0..n]);
-        q.focused_id_len = @intCast(n);
+        if (fid.len == 0 or fid.len > q.focused_id.len) {
+            q.clear_focus();
+            q.focus_lost_to_composer = true;
+            return;
+        }
+        @memcpy(q.focused_id[0..fid.len], fid);
+        q.focused_id_len = @intCast(fid.len);
         const bounds = q.mode_bounds(fallback);
         if (q.focused_control == .move_up and bounds.first) {
             q.focused_control = if (bounds.count >= 2) .move_down else .none;
@@ -543,10 +693,8 @@ pub const Queue = struct {
             }
             total += row.id.len + row.text.len;
             if (total > wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
-            if (@hasField(wire.QueueEntry, "handoff")) {
-                if (row.handoff) |h| {
-                    handoffs[i] = std.meta.stringToEnum(Handoff, @tagName(h)) orelse .waiting;
-                }
+            if (row.handoff) |h| {
+                handoffs[i] = std.meta.stringToEnum(Handoff, h) orelse .waiting;
             }
             for (0..q.count) |j| {
                 if (!std.mem.eql(u8, q.id(@intCast(j)), row.id)) continue;
@@ -555,7 +703,6 @@ pub const Queue = struct {
                 folded[i] = q.folded[j];
                 bscroll[i] = q.bubble_scroll[j];
                 brem[i] = q.bubble_scroll_rem[j];
-                if (!@hasField(wire.QueueEntry, "handoff")) handoffs[i] = q.handoffs[j];
                 break;
             } else {
                 if (next == std.math.maxInt(u32)) return error.QueueTooLarge;
@@ -570,6 +717,7 @@ pub const Queue = struct {
             const row = rows[src_idx];
             q.ids[i] = q.append(row.id);
             q.texts[i] = q.append(row.text);
+            q.wire_pos[i] = src_idx;
             q.modes[i] = row.mode;
             q.image_counts[i] = row.image_count;
         }
@@ -703,9 +851,9 @@ pub const Queue = struct {
             for (q.texts[i + 1 .. q.count]) |*later| later.at -= s.len;
         }
         inline for (.{
-            "keys",         "ids",    "texts",         "modes",
-            "expanded",     "folded", "bubble_scroll", "bubble_scroll_rem",
-            "image_counts",
+            "keys",          "ids",               "texts",        "modes",
+            "handoffs",      "wire_pos",          "expanded",     "folded",
+            "bubble_scroll", "bubble_scroll_rem", "image_counts",
         }) |field| {
             const items = @field(q, field)[0..q.count];
             @memmove(items[i .. q.count - 1], items[i + 1 ..]);
@@ -1251,7 +1399,14 @@ pub const Queue = struct {
             }
         }
         const total_matching: u32 = @intCast(matching.len);
-        const content_h = q.pixel_content_height(visible, total_matching, line_h, scale, chip_h, images);
+        const content_h = q.pixel_content_height(
+            visible,
+            total_matching,
+            line_h,
+            scale,
+            chip_h,
+            images,
+        );
         const scrolls = content_h > cap;
         const view_h = if (scrolls) cap else content_h;
         const max_scroll = @max(0, content_h - view_h);
@@ -1433,7 +1588,15 @@ pub const Queue = struct {
                 (y_pos + 24 * scale > q.box_scroll + 0.5 and
                     y_pos < q.box_scroll + view_h - 0.5);
             if (act_vis) {
-                if (try q.draw_local_actions(ctx, i, key, source, editing, scale, opts.queue_update)) |picked| {
+                if (try q.draw_local_actions(
+                    ctx,
+                    i,
+                    key,
+                    source,
+                    editing,
+                    scale,
+                    opts.queue_update,
+                )) |picked| {
                     action = picked;
                 }
             } else {
@@ -1453,7 +1616,11 @@ pub const Queue = struct {
             const title = if (visible.len >= matching.len)
                 "Show fewer"
             else
-                std.mem.print(&group_buf, "Show all {d} queued", .{total_matching}) catch unreachable;
+                std.mem.print(
+                    &group_buf,
+                    "Show all {d} queued",
+                    .{total_matching},
+                ) catch unreachable;
             var group_tree = elements.open(ctx);
             const group = try group_tree.begin_free(ctx, div().at(@src()).h(.{ .fixed = grp_h })
                 .w(.grow).bg(.surface));
@@ -1492,6 +1659,7 @@ pub const Queue = struct {
         queue_update: bool,
     ) titan.context.Error!?Action {
         var action: ?Action = null;
+        var row_has_focus = false;
         const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
         var row_tree = elements.open(ctx);
         // reference: a0301b53d:src/gui/app_queue.odin:411-436 (24*S row, 2*S gap, Send now with
@@ -1519,123 +1687,166 @@ pub const Queue = struct {
                 action = .{ .source = source, .key = key, .kind = .cancel_edit };
         } else if (steer) {
             if (show_move) {
-                if (try IconButton.button(ctx, @src(), .chevron_up, .{
-                    .key = num_key,
-                    .tag = "queue_move_up",
-                    .accessible_label = "Move up",
-                    .tooltip_text = "Move up",
-                    .tooltip_options = .{ .side = .above },
-                    .icon_size = .small,
-                    .disabled = bounds.first,
-                })) {
-                    q.note_focus(entry_id, .move_up);
-                    action = .{ .source = source, .key = key, .kind = .move_up };
-                }
-                if (try IconButton.button(ctx, @src(), .chevron_down, .{
-                    .key = num_key,
-                    .tag = "queue_move_down",
-                    .accessible_label = "Move down",
-                    .tooltip_text = "Move down",
-                    .tooltip_options = .{ .side = .above },
-                    .icon_size = .small,
-                    .disabled = bounds.last,
-                })) {
-                    q.note_focus(entry_id, .move_down);
-                    action = .{ .source = source, .key = key, .kind = .move_down };
-                }
+                if (try q.draw_icon_action(
+                    ctx,
+                    @src(),
+                    num_key,
+                    .chevron_up,
+                    entry_id,
+                    .move_up,
+                    &row_has_focus,
+                    .{
+                        .tag = "queue_move_up",
+                        .accessible_label = "Move up",
+                        .tooltip_text = "Move up",
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                        .disabled = bounds.first,
+                    },
+                )) action = .{ .source = source, .key = key, .kind = .move_up };
+                if (try q.draw_icon_action(
+                    ctx,
+                    @src(),
+                    num_key,
+                    .chevron_down,
+                    entry_id,
+                    .move_down,
+                    &row_has_focus,
+                    .{
+                        .tag = "queue_move_down",
+                        .accessible_label = "Move down",
+                        .tooltip_text = "Move down",
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                        .disabled = bounds.last,
+                    },
+                )) action = .{ .source = source, .key = key, .kind = .move_down };
             }
-            if (waits and try draw_control(ctx, @src(), num_key, "Send now", .{
-                .tag = "queue_send",
-                .icon = .arrow_up,
-                .tip = send_tip(q),
-            })) {
-                q.note_focus(entry_id, .send);
-                action = .{ .source = source, .key = key, .kind = .send };
+            if (waits) {
+                if (try q.draw_control_action(
+                    ctx,
+                    @src(),
+                    num_key,
+                    "Send now",
+                    entry_id,
+                    .send,
+                    &row_has_focus,
+                    .{ .tag = "queue_send", .icon = .arrow_up, .tip = send_tip(q) },
+                )) action = .{ .source = source, .key = key, .kind = .send };
             }
             const back_tip = steer_back_tip(source, waits);
-            if (try draw_control(ctx, @src(), num_key, "Back to queue", .{
-                .tag = "steer_back",
-                .icon = .arrow_down,
-                .tip = back_tip,
-            })) {
-                q.note_focus(entry_id, .back);
-                action = .{ .source = source, .key = key, .kind = .back };
-            }
+            if (try q.draw_control_action(
+                ctx,
+                @src(),
+                num_key,
+                "Back to queue",
+                entry_id,
+                .back,
+                &row_has_focus,
+                .{ .tag = "steer_back", .icon = .arrow_down, .tip = back_tip },
+            )) action = .{ .source = source, .key = key, .kind = .back };
             const tip = steer_edit_tip(source);
-            if (try IconButton.button(ctx, @src(), .pencil, .{
-                .key = num_key,
-                .tag = "steer_edit",
-                .accessible_label = tip,
-                .tooltip_text = tip,
-                .tooltip_options = .{ .side = .above },
-                .icon_size = .small,
-            })) {
-                q.note_focus(entry_id, .edit);
-                action = .{ .source = source, .key = key, .kind = .edit };
-            }
+            if (try q.draw_icon_action(
+                ctx,
+                @src(),
+                num_key,
+                .pencil,
+                entry_id,
+                .edit,
+                &row_has_focus,
+                .{
+                    .tag = "steer_edit",
+                    .accessible_label = tip,
+                    .tooltip_text = tip,
+                    .tooltip_options = .{ .side = .above },
+                    .icon_size = .small,
+                },
+            )) action = .{ .source = source, .key = key, .kind = .edit };
             if (!waits) _ = try titan.label(ctx, @src(), "Steer", .{
                 .role = .small,
                 .color = .accent_text,
             });
         } else {
             if (show_move) {
-                if (try IconButton.button(ctx, @src(), .chevron_up, .{
-                    .key = num_key,
-                    .tag = "queue_move_up",
-                    .accessible_label = "Move up",
-                    .tooltip_text = "Move up",
+                if (try q.draw_icon_action(
+                    ctx,
+                    @src(),
+                    num_key,
+                    .chevron_up,
+                    entry_id,
+                    .move_up,
+                    &row_has_focus,
+                    .{
+                        .tag = "queue_move_up",
+                        .accessible_label = "Move up",
+                        .tooltip_text = "Move up",
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                        .disabled = bounds.first,
+                    },
+                )) action = .{ .source = source, .key = key, .kind = .move_up };
+                if (try q.draw_icon_action(
+                    ctx,
+                    @src(),
+                    num_key,
+                    .chevron_down,
+                    entry_id,
+                    .move_down,
+                    &row_has_focus,
+                    .{
+                        .tag = "queue_move_down",
+                        .accessible_label = "Move down",
+                        .tooltip_text = "Move down",
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                        .disabled = bounds.last,
+                    },
+                )) action = .{ .source = source, .key = key, .kind = .move_down };
+            }
+            if (try q.draw_control_action(
+                ctx,
+                @src(),
+                num_key,
+                "Send now",
+                entry_id,
+                .send,
+                &row_has_focus,
+                .{ .tag = "queue_send", .icon = .arrow_up, .tip = send_tip(q) },
+            )) action = .{ .source = source, .key = key, .kind = .send };
+            if (try q.draw_icon_action(
+                ctx,
+                @src(),
+                num_key,
+                .pencil,
+                entry_id,
+                .edit,
+                &row_has_focus,
+                .{
+                    .tag = "queue_edit",
+                    .accessible_label = "Edit",
+                    .tooltip_text = "Edit",
                     .tooltip_options = .{ .side = .above },
                     .icon_size = .small,
-                    .disabled = bounds.first,
-                })) {
-                    q.note_focus(entry_id, .move_up);
-                    action = .{ .source = source, .key = key, .kind = .move_up };
-                }
-                if (try IconButton.button(ctx, @src(), .chevron_down, .{
-                    .key = num_key,
-                    .tag = "queue_move_down",
-                    .accessible_label = "Move down",
-                    .tooltip_text = "Move down",
+                },
+            )) action = .{ .source = source, .key = key, .kind = .edit };
+            if (try q.draw_icon_action(
+                ctx,
+                @src(),
+                num_key,
+                .close,
+                entry_id,
+                .remove,
+                &row_has_focus,
+                .{
+                    .tag = "queue_remove",
+                    .accessible_label = "Remove",
+                    .tooltip_text = "Remove",
                     .tooltip_options = .{ .side = .above },
                     .icon_size = .small,
-                    .disabled = bounds.last,
-                })) {
-                    q.note_focus(entry_id, .move_down);
-                    action = .{ .source = source, .key = key, .kind = .move_down };
-                }
-            }
-            if (try draw_control(ctx, @src(), num_key, "Send now", .{
-                .tag = "queue_send",
-                .icon = .arrow_up,
-                .tip = send_tip(q),
-            })) {
-                q.note_focus(entry_id, .send);
-                action = .{ .source = source, .key = key, .kind = .send };
-            }
-            if (try IconButton.button(ctx, @src(), .pencil, .{
-                .key = num_key,
-                .tag = "queue_edit",
-                .accessible_label = "Edit",
-                .tooltip_text = "Edit",
-                .tooltip_options = .{ .side = .above },
-                .icon_size = .small,
-            })) {
-                q.note_focus(entry_id, .edit);
-                action = .{ .source = source, .key = key, .kind = .edit };
-            }
-            if (try IconButton.button(ctx, @src(), .close, .{
-                .key = num_key,
-                .tag = "queue_remove",
-                .accessible_label = "Remove",
-                .tooltip_text = "Remove",
-                .tooltip_options = .{ .side = .above },
-                .icon_size = .small,
-            })) {
-                q.note_focus(entry_id, .remove);
-                action = .{ .source = source, .key = key, .kind = .remove };
-            }
+                },
+            )) action = .{ .source = source, .key = key, .kind = .remove };
         }
-        if (action == null and show_move and q.focused_matches(entry_id)) {
+        if (action == null and show_move and row_has_focus) {
             if (take_alt_arrow(ctx, .up)) {
                 if (!bounds.first) action = .{ .source = source, .key = key, .kind = .move_up };
             } else if (take_alt_arrow(ctx, .down)) {

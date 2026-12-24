@@ -916,40 +916,111 @@ pub const App = struct {
     }
 
     pub const RemoteEdit = struct {
+        pub const OwnedImage = struct {
+            mime_type: []u8,
+            base64: []u8,
+            name: []u8,
+
+            pub fn deinit(img: OwnedImage, gpa: Allocator) void {
+                gpa.free(img.mime_type);
+                gpa.free(img.base64);
+                gpa.free(img.name);
+            }
+        };
+
         active: bool = false,
         mode: wire.TurnMode = .queue,
-        before_id: [128]u8 = undefined,
-        before_len: u8 = 0,
+        before_id: std.ArrayList(u8) = .empty,
         original: std.ArrayList(u8) = .empty,
+        images: std.ArrayList(OwnedImage) = .empty,
 
         pub fn before_slice(edit: *const RemoteEdit) ?[]const u8 {
-            return if (edit.before_len > 0) edit.before_id[0..edit.before_len] else null;
+            return if (edit.before_id.items.len > 0) edit.before_id.items else null;
         }
 
-        pub fn begin(
+        pub fn reserve(
             edit: *RemoteEdit,
             gpa: Allocator,
+            before_len: usize,
+            original_len: usize,
+        ) Allocator.Error!void {
+            try edit.before_id.ensureTotalCapacity(gpa, before_len);
+            try edit.original.ensureTotalCapacity(gpa, original_len);
+        }
+
+        pub fn begin_reserved(
+            edit: *RemoteEdit,
             mode: wire.TurnMode,
             before: []const u8,
             original: []const u8,
-        ) Allocator.Error!void {
+        ) void {
             edit.original.clearRetainingCapacity();
-            try edit.original.appendSlice(gpa, original);
-            const n = @min(before.len, edit.before_id.len);
-            @memcpy(edit.before_id[0..n], before[0..n]);
-            edit.before_len = @intCast(n);
+            edit.original.appendSliceAssumeCapacity(original);
+            edit.before_id.clearRetainingCapacity();
+            edit.before_id.appendSliceAssumeCapacity(before);
             edit.mode = mode;
             edit.active = true;
         }
 
-        pub fn clear(edit: *RemoteEdit) void {
+        pub fn set_images(
+            edit: *RemoteEdit,
+            gpa: Allocator,
+            imgs: []const wire.Image,
+        ) Allocator.Error!void {
+            edit.clear_images(gpa);
+            if (imgs.len == 0) return;
+            try edit.images.ensureTotalCapacity(gpa, imgs.len);
+            for (imgs) |img| {
+                const mime = try gpa.dupe(u8, img.mime_type);
+                errdefer gpa.free(mime);
+                const b64 = try gpa.dupe(u8, img.base64);
+                errdefer gpa.free(b64);
+                const name = try gpa.dupe(u8, img.name);
+                errdefer gpa.free(name);
+                edit.images.appendAssumeCapacity(.{
+                    .mime_type = mime,
+                    .base64 = b64,
+                    .name = name,
+                });
+            }
+        }
+
+        pub fn merge_images(
+            edit: *const RemoteEdit,
+            arena: Allocator,
+            existing: ?[]const wire.Image,
+        ) Allocator.Error!?[]const wire.Image {
+            if (edit.images.items.len == 0) return existing;
+            const prev = existing orelse &.{};
+            const out = try arena.alloc(wire.Image, edit.images.items.len + prev.len);
+            for (edit.images.items, 0..) |img, idx| {
+                out[idx] = .{
+                    .mime_type = try arena.dupe(u8, img.mime_type),
+                    .base64 = try arena.dupe(u8, img.base64),
+                    .name = try arena.dupe(u8, img.name),
+                };
+            }
+            @memcpy(out[edit.images.items.len..], prev);
+            return out;
+        }
+
+        fn clear_images(edit: *RemoteEdit, gpa: Allocator) void {
+            for (edit.images.items) |img| img.deinit(gpa);
+            edit.images.clearRetainingCapacity();
+        }
+
+        pub fn clear(edit: *RemoteEdit, gpa: Allocator) void {
             edit.active = false;
-            edit.before_len = 0;
+            edit.before_id.clearRetainingCapacity();
             edit.original.clearRetainingCapacity();
+            edit.clear_images(gpa);
         }
 
         pub fn deinit(edit: *RemoteEdit, gpa: Allocator) void {
+            edit.before_id.deinit(gpa);
             edit.original.deinit(gpa);
+            edit.clear_images(gpa);
+            edit.images.deinit(gpa);
         }
     };
 
@@ -7021,12 +7092,41 @@ pub const App = struct {
         const available = room / 2;
         const late = app.late_prompt();
         const recover_lines: u16 = @intFromBool(restore and late == null and available > 0);
+        const pending_in_timeline = pixels and app.queue_update;
+        const bottom_pending = if (pending_in_timeline and app.pending.queued_count() == 0)
+            0
+        else
+            steers;
         const budget = available - recover_lines;
-        const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
+        const steer_cap = if (rows == 0) budget else budget / 2;
+        const steer_lines: u16 = @intCast(@min(bottom_pending, steer_cap));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
         const steer_gap = app.spacing.pixels(&ctx.metrics, .queue);
-        const steer_room = app.pending.gap_room(steer_lines, steer_gap);
+        const steer_room = if (pending_in_timeline)
+            0
+        else
+            app.pending.gap_room(steer_lines, steer_gap);
         const timeline_lines = room - steer_lines - queue_lines - recover_lines;
+        const flow_recover_h = @as(
+            f32,
+            @floatFromInt(center.timeline_lines - room + recover_lines),
+        ) * ctx.metrics.line;
+        const pending_max_h = @max(0, center.timeline_height - flow_recover_h);
+        const pixel_pending_h: f32 = if (!pixels)
+            0
+        else if (pending_in_timeline)
+            if (app.pending.queued_count() > 0)
+                app.pending.pixel_view_height_filtered(
+                    ctx,
+                    queue_editing,
+                    &app.composer.images,
+                    pending_max_h,
+                    .queue,
+                )
+            else
+                0
+        else
+            @as(f32, @floatFromInt(steer_lines)) * ctx.metrics.line + steer_room;
         const finding = app.view.find.shown;
         if (finding and (popup == .card or popup == .palette or popup == .skills or
             (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
@@ -7105,10 +7205,7 @@ pub const App = struct {
                     revisions[saved.index] = saved.revision;
                 }
             };
-            const pixel_other_h = @as(
-                f32,
-                @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
-            ) * ctx.metrics.line + steer_room;
+            const pixel_other_h = flow_recover_h + pixel_pending_h;
             const queue_max_h = @max(0, center.timeline_height - pixel_other_h);
             const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
                 local.?.pixel_view_height(ctx, queue_editing, &app.composer.images, queue_max_h)
@@ -7118,6 +7215,7 @@ pub const App = struct {
                 app.timeline.rows.len == 0 and app.active_subagent_tab() == null and
                 !app.timeline.busy() and app.status.model().len == 0 and
                 app.palette.providers.providers_none();
+            app.pending.focus_seen = false;
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height - pixel_queue_h - pixel_other_h) else null,
@@ -7247,19 +7345,21 @@ pub const App = struct {
             @src(),
             session,
             .remote,
-            steers,
+            bottom_pending,
             steer_lines,
             steer_gap,
             queue_editing,
             images,
             preview,
             thumbs,
-            null,
+            if (pending_in_timeline) pending_max_h else null,
             .{
-                .mode_filter = if (pixels and app.queue_update) .queue else null,
+                .mode_filter = if (pending_in_timeline) .queue else null,
                 .queue_update = app.queue_update,
             },
         );
+        if (app.pending.take_focus_lost_to_composer()) app.focus = .composer;
+        if (!app.pending.focus_seen and !app.pending.refocus_pending) app.pending.clear_focus();
         if (steer) |action| {
             if (action.kind == .cancel_edit and !app.remote_edit.active) {
                 app.composer.end_edit();
@@ -7271,10 +7371,7 @@ pub const App = struct {
                 .none => .none,
                 .queue, .steer => |key| key,
             };
-            const local_other_h = @as(
-                f32,
-                @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
-            ) * ctx.metrics.line + steer_room;
+            const local_other_h = flow_recover_h + pixel_pending_h;
             const local_max_h = @max(0, center.timeline_height - local_other_h);
             const action = try q.draw(
                 ctx,

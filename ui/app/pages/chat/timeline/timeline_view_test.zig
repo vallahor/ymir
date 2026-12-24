@@ -10500,7 +10500,7 @@ test "timeline scroll: a view scrolled up stays on its line when the rows above 
     }
 }
 
-test "user_fold: bubble width caps at 0.8 column at 360, 700, 1200 px and aligns fold links to bubble right edge" {
+test "user_fold: bubble width caps at 0.8 column and aligns fold links to right edge" {
     const widths = [_]f32{ 360, 700, 1200 };
     for (widths) |col_w| {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
@@ -10577,34 +10577,33 @@ test "user_fold: single fold link when only one step remains hidden" {
 
 test "steer: pending steer tail states and equal rect at delivery" {
     const queue_mod = @import("../composer/queue.zig");
-    var q: queue_mod.Queue = .{};
-    defer q.deinit(gpa);
-
-    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 20 };
-    defer f.deinit();
-    f.renderer.frame_metrics = .pixels(.{ .width = 700, .height = 420 }, 1);
-    const snap =
-        "{\"snapshot_seq\":1," ++
-        "\"session\":{\"id\":\"s\",\"status\":\"running\",\"last_seq\":1}," ++
-        "\"items\":[" ++
-        "{\"id\":\"u0\",\"turn\":\"t1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Use the old parser\"}}," ++
-        "{\"id\":\"a1\",\"turn\":\"t1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Working on the parser now.\"}" ++
-        "}]}";
-    try f.load(snap);
-
-    // State 1: pending steer not read yet (2 steers -> Move chevrons shown).
-    try q.load(gpa, &.{
-        .{ .id = "st_1", .text = "Use the old parser", .mode = .steer },
-        .{ .id = "st_2", .text = "Keep tests green", .mode = .steer },
-    });
+    const densities = [_]f32{ 1, 2 };
+    const long_steer =
+        "Line 01 of a long pending steer that wraps across the timeline bubble width.\n" ++
+        "Line 02\nLine 03\nLine 04\nLine 05\nLine 06\nLine 07\nLine 08\n" ++
+        "Line 09\nLine 10\nLine 11\nLine 12\nLine 13\nLine 14\nLine 15\nLine 16";
+    const cases = [_]struct {
+        text: []const u8,
+        json_text: []const u8,
+    }{
+        .{ .text = "Use the old parser", .json_text = "Use the old parser" },
+        .{
+            .text = long_steer,
+            .json_text = "Line 01 of a long pending steer that wraps across the " ++
+                "timeline bubble width.\\n" ++
+                "Line 02\\nLine 03\\nLine 04\\nLine 05\\nLine 06\\nLine 07\\nLine 08\\n" ++
+                "Line 09\\nLine 10\\nLine 11\\nLine 12\\nLine 13\\nLine 14\\nLine 15\\nLine 16",
+        },
+    };
     const TailProbe = struct {
         f: *MarkdownFrame,
         q: ?*queue_mod.Queue,
         queue_update: bool,
-        pub fn run(self: @This(), ctx: *Context) !void {
-            if (self.q) |pq| _ = try pq.prepare(gpa, ctx, ctx.metrics.size.width);
+        pub fn run(
+            self: @This(),
+            ctx: *Context,
+        ) @import("../../../app.zig").Error!void {
+            if (self.q) |pq| _ = try pq.prepare(gpa, ctx, 420);
             try timeline_view.draw(&self.f.view, gpa, &self.f.timeline, ctx, .{
                 .lines = self.f.lines,
                 .focused = false,
@@ -10615,50 +10614,82 @@ test "steer: pending steer tail states and equal rect at delivery" {
             });
         }
     };
-    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = &q, .queue_update = true });
-    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = &q, .queue_update = true });
-    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · not read yet") != null);
-    try testing.expect(f.ctx.find_tag("pending_steer_back") != null);
-    try testing.expect(f.ctx.find_tag("pending_steer_edit") != null);
-    try testing.expect(f.ctx.find_tag("pending_steer_up") != null);
-    try testing.expect(f.ctx.find_tag("pending_steer_down") != null);
+    for (densities) |density| {
+        for (cases, 0..) |case, case_idx| {
+            var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 36 };
+            defer f.deinit();
+            f.renderer.frame_metrics = .pixels(.{ .width = 760, .height = 720 }, density);
+            var q: queue_mod.Queue = .{};
+            defer q.deinit(gpa);
 
-    // State 2: single pending steer marked sent -> "Steer · sent to the agent", no actions.
-    try q.load(gpa, &.{
-        .{ .id = "st_1", .text = "Use the old parser", .mode = .steer },
-    });
-    q.set_handoff(0, .sent);
-    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = &q, .queue_update = true });
-    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · sent to the agent") != null);
-    try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
-    try testing.expect(f.ctx.find_tag("pending_steer_edit") == null);
-    try testing.expect(f.ctx.find_tag("pending_steer_up") == null);
+            const snap =
+                "{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"running\"," ++
+                "\"last_seq\":1},\"items\":[" ++
+                "{\"id\":\"a1\",\"turn\":\"t1\",\"kind\":\"agent_message\"," ++
+                "\"status\":\"completed\",\"data\":{\"text\":\"Working on the parser now.\"}}" ++
+                "]}";
+            try f.load(snap);
 
-    // Measure pending steer bubble rect before delivery.
-    const pending_id = f.ctx.find_tag("pending_steer_bubble") orelse return error.NoPendingBubble;
-    const pending_box = f.ctx.box_of(pending_id) orelse return error.NoPendingBubble;
+            if (case_idx == 0 and density == 1) {
+                // State 1: pending steer not read yet (2 steers -> Move chevrons shown).
+                try q.load(gpa, &.{
+                    .{ .id = "st_1", .text = case.text, .mode = .steer },
+                    .{ .id = "st_2", .text = "Keep tests green", .mode = .steer },
+                });
+                const probe1: TailProbe = .{ .f = &f, .q = &q, .queue_update = true };
+                _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe1);
+                _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe1);
+                const rec1 = f.renderer.recorded();
+                try testing.expect(std.mem.find(u8, rec1, "Steer · not read yet") != null);
+                try testing.expect(f.ctx.find_tag("pending_steer_back") != null);
+                try testing.expect(f.ctx.find_tag("pending_steer_edit") != null);
+                try testing.expect(f.ctx.find_tag("pending_steer_up") != null);
+                try testing.expect(f.ctx.find_tag("pending_steer_down") != null);
+            }
 
-    // State 3: delivered as user_message with steer: true -> equal bubble width & right edge, "Steer" only.
-    try apply(
-        &f.timeline,
-        f.arena.allocator(),
-        "{\"seq\":2,\"session\":\"s\",\"turn\":\"t1\",\"type\":\"item.completed\",\"item\":\"st_1\"," ++
-            "\"data\":{\"id\":\"st_1\",\"turn\":\"t1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-            "\"data\":{\"text\":\"Use the old parser\",\"mode\":\"steer\"}}}",
-    );
-    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = null, .queue_update = true });
-    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = null, .queue_update = true });
-    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · not read yet") == null);
-    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · sent to the agent") == null);
-    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer") != null);
-    try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
-    const delivered_id = f.ctx.find_tag("user_bubble") orelse return error.NoDeliveredBubble;
-    const delivered_box = f.ctx.box_of(delivered_id) orelse return error.NoDeliveredBubble;
-    try testing.expectApproxEqAbs(pending_box.width, delivered_box.width, 1.0);
-    try testing.expectApproxEqAbs(pending_box.height, delivered_box.height, 1.0);
-    try testing.expectApproxEqAbs(
-        pending_box.x + pending_box.width,
-        delivered_box.x + delivered_box.width,
-        1.0,
-    );
+            // State 2: single pending steer marked sent via wire handoff -> no actions.
+            try q.load(gpa, &.{
+                .{ .id = "st_1", .text = case.text, .mode = .steer, .handoff = "sent" },
+            });
+            const probe2: TailProbe = .{ .f = &f, .q = &q, .queue_update = true };
+            _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
+            _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
+            const rec2 = f.renderer.recorded();
+            try testing.expect(std.mem.find(u8, rec2, "Steer · sent to the agent") != null);
+            try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
+            try testing.expect(f.ctx.find_tag("pending_steer_edit") == null);
+            try testing.expect(f.ctx.find_tag("pending_steer_up") == null);
+
+            const pending_id = f.ctx.find_tag("pending_steer_bubble") orelse
+                return error.NoPendingBubble;
+            const pending_box = f.ctx.box_of(pending_id) orelse return error.NoPendingBubble;
+
+            // State 3: delivered as user_message with steer: true -> equal x, y, width, height.
+            const ev = try std.fmt.allocPrint(
+                f.arena.allocator(),
+                "{{\"seq\":2,\"session\":\"s\",\"turn\":\"t1\",\"type\":\"item.completed\"," ++
+                    "\"item\":\"st_1\",\"data\":{{\"id\":\"st_1\",\"turn\":\"t1\"," ++
+                    "\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                    "\"data\":{{\"text\":\"{s}\",\"mode\":\"steer\"}}}}}}",
+                .{case.json_text},
+            );
+            try apply(&f.timeline, f.arena.allocator(), ev);
+            const probe3: TailProbe = .{ .f = &f, .q = null, .queue_update = true };
+            _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe3);
+            _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe3);
+            const rec3 = f.renderer.recorded();
+            try testing.expect(std.mem.find(u8, rec3, "Steer · not read yet") == null);
+            try testing.expect(std.mem.find(u8, rec3, "Steer · sent to the agent") == null);
+            try testing.expect(std.mem.find(u8, rec3, "Steer") != null);
+            try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
+            const delivered_id = f.ctx.find_tag("user_bubble") orelse
+                return error.NoDeliveredBubble;
+            const delivered_box = f.ctx.box_of(delivered_id) orelse
+                return error.NoDeliveredBubble;
+            try testing.expectApproxEqAbs(pending_box.x, delivered_box.x, 1.0);
+            try testing.expectApproxEqAbs(pending_box.y, delivered_box.y, 1.0);
+            try testing.expectApproxEqAbs(pending_box.width, delivered_box.width, 1.0);
+            try testing.expectApproxEqAbs(pending_box.height, delivered_box.height, 1.0);
+        }
+    }
 }

@@ -63,6 +63,11 @@ test "queue controls: a real host delivers the steer in this turn and keeps the 
     for (0..MESSAGES_MAX) |_| {
         const message = try client.next_message(arena);
         try testing.expect(try link.apply(&app, arena, message) != .resync);
+        _ = try link.drain_async(&app, &client, arena, project);
+        if (app.local_queue()) |q| if (q.due) {
+            _ = try screen.settle(ctx, &app);
+            try link.perform(&app, &client, arena, project);
+        };
         if (message != .event) continue;
         const event = message.event;
         if (event.type == .@"turn.completed") break;
@@ -90,11 +95,10 @@ test "queue controls: a real host delivers the steer in this turn and keeps the 
         }
     }
     try testing.expect(delivered);
-    const queued_text = if (app.queue_update)
-        app.pending.text(0)
-    else
-        app.local_queue().?.text(0);
-    try testing.expectEqualStrings("follow-up", queued_text);
+    try testing.expect(app.queue_update);
+    try testing.expectEqual(@as(u32, 1), app.pending.count);
+    try testing.expectEqual(ymir_client.wire.TurnMode.queue, app.pending.modes[0]);
+    try testing.expectEqualStrings("follow-up", app.pending.text(0));
 }
 
 // The host gives its runners YMIR_STATE_DB (server/src/host/serve.zig state_db_entry), so the
