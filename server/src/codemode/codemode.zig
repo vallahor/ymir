@@ -18727,7 +18727,8 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                 try run_dispatch.format_pre_run_refusal(ev.arena, .{ .ymir_env_lock = env_hit }),
             );
         }
-        const plan = try run_dispatch.classify_in_root(ev.arena, input, root_opt);
+        const judged = try run_dispatch.judged_input(ev.arena, input, root_opt);
+        const plan = try run_dispatch.classify_in_root(ev.arena, judged, root_opt);
         const has_root = runner.options.root.len > 0 and runner.options.io != null;
         switch (plan) {
             .native => |fast| {
@@ -18743,7 +18744,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                     const started_ms = runner.clock.mark();
                     if (try execute_native_fast_path(ev, runner, fast)) |body| {
                         const elapsed_ms: i64 = @intCast(runner.clock.since(started_ms));
-                        const hint = try run_dispatch.format_native_hint(ev.arena, fast);
+                        const hint = try run_dispatch.format_native_hint(ev.arena, judged, fast);
                         const full = if (body.len > 0)
                             try ev.arena.print("{s}\n{s}", .{ body, hint })
                         else
@@ -21513,6 +21514,7 @@ test {
     _ = @import("unified_grep.zig");
     _ = @import("unified_read.zig");
     _ = @import("run_dispatch.zig");
+    _ = @import("run_call.zig");
     _ = @import("capability.zig");
     _ = @import("capability_search.zig");
     _ = @import("http_egress.zig");

@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const shell_redirect = @import("../policy/shell_redirect.zig");
+const run_call = @import("run_call.zig");
 
 pub const ShellCommand = shell_redirect.ShellCommand;
 pub const RedirectTarget = shell_redirect.RedirectTarget;
@@ -233,15 +234,15 @@ const DF_FLAGS = std.StaticStringMap(DfFlag).initComptime(.{
     .{ "--", .end_opts },
 });
 
-const FindFlag = enum { name, maxdepth, entry_type };
+pub const FindFlag = enum { name, maxdepth, entry_type };
 
-const FIND_FLAGS = std.StaticStringMap(FindFlag).initComptime(.{
+pub const FIND_FLAGS = std.StaticStringMap(FindFlag).initComptime(.{
     .{ "-name", .name },
     .{ "-maxdepth", .maxdepth },
     .{ "-type", .entry_type },
 });
 
-const FindTypeWord = enum { f, d };
+pub const FindTypeWord = enum { f, d };
 
 const RgLongFlag = enum {
     fixed_strings,
@@ -378,6 +379,32 @@ pub fn classify_in_root(
     };
 }
 
+/// The input to judge for `input`: `sh -c '<one simple command>'` is judged as that command. A
+/// script with a pipe, a list, a loop, a substitution or a variable is itself.
+pub fn judged_input(
+    arena: Allocator,
+    input: RunInput,
+    root: ?[]const u8,
+) Allocator.Error!RunInput {
+    const words = try simple_words(arena, input) orelse return input;
+    if (words.len != 3 or !std.mem.eql(u8, words[1], "-c")) return input;
+    if (!shell_redirect.is_shell(words[0]) or names_project_file(words[0], root)) return input;
+    const inner: RunInput = .{ .command = words[2] };
+    const inner_words = try simple_words(arena, inner) orelse return input;
+    return if (is_env_assignment(inner_words[0])) input else inner;
+}
+
+/// The words of one simple command, null for any other input.
+fn simple_words(arena: Allocator, input: RunInput) Allocator.Error!?[]const []const u8 {
+    return switch (input) {
+        .command => |command| switch (try parse_strict_words(arena, command)) {
+            .words => |words| words,
+            .fallback => null,
+        },
+        .argv => |argv| if (argv.len > 0) argv else null,
+    };
+}
+
 /// A program given by a path in the project (`./target/debug/rg`): only its name is a system
 /// tool's, so no native helper stands in for it.
 fn names_project_file(word: []const u8, root: ?[]const u8) bool {
@@ -408,7 +435,19 @@ pub fn check_shell_redirect(
 ) Allocator.Error!?RedirectHit {
     if (fallback.reason == .outside_root) return null;
     const command = try input_to_command(arena, fallback.input);
-    return shell_redirect.check_redirect(arena, command, ctx);
+    var hit = try shell_redirect.check_redirect(arena, command, ctx) orelse return null;
+    if (try simple_words(arena, fallback.input)) |words| {
+        const folder = folder_in_root(ctx);
+        hit.call = try run_call.ready_call(arena, words, folder) orelse "";
+    }
+    return hit;
+}
+
+/// The folder of the command as the helpers take it: relative to the project when it is inside.
+fn folder_in_root(ctx: GuardContext) []const u8 {
+    if (ctx.root.len == 0 or std.mem.eql(u8, ctx.cwd, ctx.root)) return "";
+    const below = std.mem.cutPrefix(u8, ctx.cwd, ctx.root) orelse return ctx.cwd;
+    return if (below[0] == '/') below[1..] else ctx.cwd;
 }
 
 /// Combined pre-run guard: checks the always-on `~/.ymir/env*` floor lock first, then the
@@ -446,119 +485,31 @@ fn input_to_command(arena: Allocator, input: RunInput) Allocator.Error![]const u
     };
 }
 
-/// Formats a compact 1-line hint telling the model which native bare-global call to use next.
-pub fn format_native_hint(arena: Allocator, path: NativeFastPath) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    write_native_hint(&out.writer, path) catch return error.OutOfMemory;
-    return out.written();
-}
-
-/// Writes the compact 1-line native fast-path hint directly into `w`.
-pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.Error!void {
-    try w.writeAll("hint: ran natively; next time use ");
-    switch (path) {
-        .read_file => |r| try w.print("read{{path={f}}}", .{std.json.fmt(r.path, .{})}),
-        .read_head => |r| try w.print(
-            "read{{path={f}, limit={d}}}",
-            .{ std.json.fmt(r.path, .{}), r.lines orelse 10 },
-        ),
-        .read_tail => |r| try w.print(
-            "read{{path={f}, tail={d}}}",
-            .{ std.json.fmt(r.path, .{}), r.lines orelse 10 },
-        ),
-        .line_count => |r| try w.print(
-            "read{{path={f}, limit=1}}.total",
-            .{std.json.fmt(r.path, .{})},
-        ),
-        .stat => |s| try w.print("stat{{path={f}}}", .{std.json.fmt(s.path, .{})}),
-        .disk_free => |d| if (d.path) |p|
-            try w.print("disk_free{{path={f}}}", .{std.json.fmt(p, .{})})
-        else
-            try w.writeAll("disk_free{}"),
-        .list_dir => |f| try w.print(
-            "files{{path={f}, depth=1}}",
-            .{std.json.fmt(f.path, .{})},
-        ),
-        .grep => |g| {
-            try w.print(
-                "grep{{pattern={f}, path={f}",
-                .{ std.json.fmt(g.pattern, .{}), std.json.fmt(g.path, .{}) },
-            );
-            if (g.glob) |glob| {
-                try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
-            }
-            if (g.fixed_strings) try w.writeAll(", literal=true");
-            if (g.ignore_case) try w.writeAll(", case=\"insensitive\"");
-            if (g.files_with_matches) try w.writeAll(", count=true");
-            try w.writeByte('}');
+/// The 1-line hint of a command that ran natively: the call to write next time, or only the
+/// helper when an option of the command has no form in it.
+pub fn format_native_hint(
+    arena: Allocator,
+    input: RunInput,
+    path: NativeFastPath,
+) Allocator.Error![]const u8 {
+    // The plan of `ls` has its folder relative to the project.
+    var list_dir_words: [2][]const u8 = .{ "ls", "" };
+    const words: []const []const u8 = switch (path) {
+        .list_dir => |folder| blk: {
+            list_dir_words[1] = folder.path;
+            break :blk &list_dir_words;
         },
-        .find_files => |f| {
-            if (f.entry_type == .dir) {
-                try w.print("files{{path={f}", .{std.json.fmt(f.path, .{})});
-                if (f.glob) |glob| {
-                    try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
-                }
-                if (f.max_depth) |depth| {
-                    try w.print(", depth={d}, where={{kind=\"dir\"}}", .{depth});
-                } else {
-                    try w.writeAll(", where={kind=\"dir\"}");
-                }
-                try w.writeByte('}');
-            } else {
-                try w.print("grep{{path={f}", .{std.json.fmt(f.path, .{})});
-                if (f.glob) |glob| {
-                    try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
-                }
-                if (f.max_depth) |depth| {
-                    try w.print(", depth={d}", .{depth});
-                }
-                try w.writeByte('}');
-            }
-        },
-        .git_read => |g| switch (g.op) {
-            .status => try w.writeAll("git{}"),
-            .diff => {
-                try w.writeAll("git{");
-                if (g.staged) try w.writeAll("staged=true, ");
-                try w.writeAll("hunks=true");
-                if (g.path) |p| {
-                    try w.print(", paths={{{f}}}", .{std.json.fmt(p, .{})});
-                }
-                try w.writeByte('}');
-            },
-            .log => try w.print("git{{log={d}}}", .{g.limit orelse 10}),
-            .show => {
-                try w.writeAll("git{show=");
-                if (g.rev) |rev| {
-                    if (g.path) |p| {
-                        try w.writeByte('"');
-                        try write_json_escaped(w, rev);
-                        try w.writeByte(':');
-                        try write_json_escaped(w, p);
-                        try w.writeByte('"');
-                    } else {
-                        try w.print("{f}", .{std.json.fmt(rev, .{})});
-                    }
-                } else {
-                    try w.writeAll("\"HEAD\"");
-                }
-                try w.writeByte('}');
-            },
-        },
-    }
-}
-
-fn write_json_escaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    for (text) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => try w.writeByte(c),
-        }
-    }
+        else => try simple_words(arena, input) orelse &.{},
+    };
+    const call = try run_call.ready_call(arena, words, "") orelse switch (path) {
+        .read_file, .read_head, .read_tail => "read{}",
+        .line_count, .list_dir, .find_files => "files{}",
+        .stat => "stat{}",
+        .disk_free => "disk_free{}",
+        .grep => "grep{}",
+        .git_read => "git{}",
+    };
+    return arena.print("hint: ran natively; next time use {s}", .{call});
 }
 
 /// Strictly tokenizes a single simple shell command string. Rejects any shell metacharacters,
@@ -1246,10 +1197,6 @@ test "run_dispatch: file read fast paths (cat, head, tail, wc -l)" {
     try testing.expectEqual(std.meta.Tag(DispatchPlan).native, std.meta.activeTag(cat_plan));
     try testing.expectEqualStrings("src/main.zig", cat_plan.native.read_file.path);
     try testing.expectEqual(@as(?u32, null), cat_plan.native.read_file.lines);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use read{path=\"src/main.zig\"}",
-        try format_native_hint(arena, cat_plan.native),
-    );
 
     // head default and explicit -n N / -N
     const head_default = try classify(arena, .{ .command = "head README.md" });
@@ -1259,28 +1206,15 @@ test "run_dispatch: file read fast paths (cat, head, tail, wc -l)" {
     const head_n = try classify(arena, .{ .command = "head -n 25 src/a.zig" });
     try testing.expectEqualStrings("src/a.zig", head_n.native.read_head.path);
     try testing.expectEqual(@as(?u32, 25), head_n.native.read_head.lines);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use read{path=\"src/a.zig\", limit=25}",
-        try format_native_hint(arena, head_n.native),
-    );
 
     // tail default and -n N
     const tail_n = try classify(arena, .{ .command = "tail -n 40 logs/run.log" });
     try testing.expectEqualStrings("logs/run.log", tail_n.native.read_tail.path);
     try testing.expectEqual(@as(?u32, 40), tail_n.native.read_tail.lines);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use read{path=\"logs/run.log\", tail=40}",
-        try format_native_hint(arena, tail_n.native),
-    );
 
     // wc -l <path>
     const wc_plan = try classify(arena, .{ .command = "wc -l server/src/root.zig" });
     try testing.expectEqualStrings("server/src/root.zig", wc_plan.native.line_count.path);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use " ++
-            "read{path=\"server/src/root.zig\", limit=1}.total",
-        try format_native_hint(arena, wc_plan.native),
-    );
 }
 
 test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
@@ -1291,44 +1225,23 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     // stat
     const stat_plan = try classify(arena, .{ .command = "stat build.zig" });
     try testing.expectEqualStrings("build.zig", stat_plan.native.stat.path);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use stat{path=\"build.zig\"}",
-        try format_native_hint(arena, stat_plan.native),
-    );
 
     // df [-h] [path]
     const df_bare = try classify(arena, .{ .command = "df" });
     try testing.expectEqual(@as(?[]const u8, null), df_bare.native.disk_free.path);
     try testing.expect(!df_bare.native.disk_free.human_readable);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use disk_free{}",
-        try format_native_hint(arena, df_bare.native),
-    );
 
     const df_h = try classify(arena, .{ .command = "df -h /tmp" });
     try testing.expectEqualStrings("/tmp", df_h.native.disk_free.path.?);
     try testing.expect(df_h.native.disk_free.human_readable);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use disk_free{path=\"/tmp\"}",
-        try format_native_hint(arena, df_h.native),
-    );
 
     // ls [path]
     const ls_root = try classify(arena, .{ .command = "ls" });
     try testing.expectEqualStrings(".", ls_root.native.list_dir.path);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use files{path=\".\", depth=1}",
-        try format_native_hint(arena, ls_root.native),
-    );
     const ls_dir = try classify(arena, .{ .command = "ls server/src" });
     try testing.expectEqualStrings("server/src", ls_dir.native.list_dir.path);
     try testing.expect(!ls_dir.native.list_dir.show_hidden);
     try testing.expect(!ls_dir.native.list_dir.dirs_only);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use " ++
-            "files{path=\"server/src\", depth=1}",
-        try format_native_hint(arena, ls_dir.native),
-    );
     const ls_la = try classify(arena, .{ .command = "ls -la server/src" });
     try testing.expectEqualStrings("server/src", ls_la.native.list_dir.path);
     try testing.expect(ls_la.native.list_dir.show_hidden);
@@ -1347,50 +1260,27 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     try testing.expectEqualStrings("server/src", rg_plan.native.grep.path);
     try testing.expectEqualStrings("*.zig", rg_plan.native.grep.glob.?);
     try testing.expect(rg_plan.native.grep.ignore_case);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use " ++
-            "grep{pattern=\"classify\", path=\"server/src\", glob=\"*.zig\", " ++
-            "case=\"insensitive\"}",
-        try format_native_hint(arena, rg_plan.native),
-    );
 
     const grep_plan = try classify(arena, .{ .command = "grep -rnFl TODO src" });
     try testing.expectEqualStrings("TODO", grep_plan.native.grep.pattern);
     try testing.expectEqualStrings("src", grep_plan.native.grep.path);
     try testing.expect(grep_plan.native.grep.fixed_strings);
     try testing.expect(grep_plan.native.grep.files_with_matches);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use " ++
-            "grep{pattern=\"TODO\", path=\"src\", literal=true, count=true}",
-        try format_native_hint(arena, grep_plan.native),
-    );
 
     // find <path> -name <glob> [-maxdepth N] [-type d]
     const find_plan = try classify(arena, .{ .command = "find server/src -name '*.zig'" });
     try testing.expectEqualStrings("server/src", find_plan.native.find_files.path);
     try testing.expectEqualStrings("*.zig", find_plan.native.find_files.glob.?);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use grep{path=\"server/src\", glob=\"*.zig\"}",
-        try format_native_hint(arena, find_plan.native),
-    );
     const find_depth = try classify(
         arena,
         .{ .command = "find server/src -maxdepth 2 -name '*.zig'" },
     );
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use grep{path=\"server/src\", glob=\"*.zig\", depth=2}",
-        try format_native_hint(arena, find_depth.native),
-    );
+    try testing.expectEqual(2, find_depth.native.find_files.max_depth);
     const find_dirs = try classify(
         arena,
         .{ .command = "find server/src -maxdepth 1 -type d -name 'code*'" },
     );
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use " ++
-            "files{path=\"server/src\", glob=\"code*\", " ++
-            "depth=1, where={kind=\"dir\"}}",
-        try format_native_hint(arena, find_dirs.native),
-    );
+    try testing.expectEqual(.dir, find_dirs.native.find_files.entry_type);
 }
 
 test "run_dispatch: git read fast paths (status, diff, log, show)" {
@@ -1400,19 +1290,11 @@ test "run_dispatch: git read fast paths (status, diff, log, show)" {
 
     const st = try classify(arena, .{ .command = "git status" });
     try testing.expectEqual(FastGitRead.GitOp.status, st.native.git_read.op);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use git{}",
-        try format_native_hint(arena, st.native),
-    );
 
     const diff_staged = try classify(arena, .{ .command = "git diff --cached -- src/a.zig" });
     try testing.expectEqual(FastGitRead.GitOp.diff, diff_staged.native.git_read.op);
     try testing.expect(diff_staged.native.git_read.staged);
     try testing.expectEqualStrings("src/a.zig", diff_staged.native.git_read.path.?);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use git{staged=true, hunks=true, paths={\"src/a.zig\"}}",
-        try format_native_hint(arena, diff_staged.native),
-    );
 
     const diff_staged_alt = try classify(arena, .{ .command = "git diff --staged" });
     try testing.expect(diff_staged_alt.native.git_read.staged);
@@ -1422,23 +1304,65 @@ test "run_dispatch: git read fast paths (status, diff, log, show)" {
     try testing.expectEqual(FastGitRead.GitOp.log, log_plan.native.git_read.op);
     try testing.expectEqual(@as(?u32, 5), log_plan.native.git_read.limit);
     try testing.expect(log_plan.native.git_read.compact);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use git{log=5}",
-        try format_native_hint(arena, log_plan.native),
-    );
 
     const show_file = try classify(arena, .{ .command = "git show HEAD:build.zig" });
     try testing.expectEqual(FastGitRead.GitOp.show, show_file.native.git_read.op);
     try testing.expectEqualStrings("HEAD", show_file.native.git_read.rev.?);
     try testing.expectEqualStrings("build.zig", show_file.native.git_read.path.?);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use git{show=\"HEAD:build.zig\"}",
-        try format_native_hint(arena, show_file.native),
-    );
 
     const show_rev = try classify(arena, .{ .command = "git show d0ce26e6a" });
     try testing.expectEqualStrings("d0ce26e6a", show_rev.native.git_read.rev.?);
     try testing.expectEqual(@as(?[]const u8, null), show_rev.native.git_read.path);
+}
+
+test "run_dispatch: the hint of a native run is the call that does the same" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "cat src/main.zig", "read{path=\"src/main.zig\"}" },
+        .{ "head -n 25 src/a.zig", "read{path=\"src/a.zig\", lines={1, 25}}" },
+        .{ "tail -n 40 logs/run.log", "read{path=\"logs/run.log\", tail=40}" },
+        .{ "wc -l a.zig", "files{path=\"a.zig\"}:select{\"path\", \"lines\", \"bytes\"}" },
+        .{ "stat build.zig", "stat{path=\"build.zig\"}" },
+        .{ "df", "disk_free{}" },
+        .{ "df -h /tmp", "disk_free{path=\"/tmp\"}" },
+        .{ "ls", "files{path=\".\", depth=1}" },
+        .{ "ls server/src", "files{path=\"server/src\", depth=1}" },
+        .{ "ls /workspace/repo", "files{path=\".\", depth=1}" },
+        .{ "ls /workspace/repo/server/src", "files{path=\"server/src\", depth=1}" },
+        .{
+            "rg -i -g '*.zig' classify server/src",
+            "grep{pattern=\"classify\", path=\"server/src\", glob=\"*.zig\", icase=true}",
+        },
+        .{ "grep -rnFl TODO src", "grep{pattern=\"TODO\", path=\"src\", regex=false}.paths" },
+        .{ "rg --fixed-strings TODO src", "grep{}" },
+        .{
+            "find server/src -maxdepth 2 -name '*.zig'",
+            "files{path=\"server/src\", glob=\"*.zig\", depth=2}",
+        },
+        .{
+            "find server/src -maxdepth 1 -type d -name 'code*'",
+            "files{path=\"server/src\", glob=\"code*\", depth=1}:where{kind=\"dir\"}",
+        },
+        .{ "git status", "git{args={\"status\"}}" },
+        .{
+            "git diff --cached -- src/a.zig",
+            "git{args={\"diff\", \"--cached\", \"--\", \"src/a.zig\"}}",
+        },
+        .{ "git --no-pager log -n 5 --oneline", "git{}" },
+        .{ "git show HEAD:build.zig", "git{args={\"show\", \"HEAD:build.zig\"}}" },
+    }) |case| {
+        const command, const call = case;
+        errdefer std.debug.print("{s}\n", .{command});
+        const input: RunInput = .{ .command = command };
+        const plan = try classify_in_root(arena, input, "/workspace/repo");
+        try testing.expectEqual(.native, std.meta.activeTag(plan));
+        try testing.expectEqualStrings(
+            try arena.print("hint: ran natively; next time use {s}", .{call}),
+            try format_native_hint(arena, input, plan.native),
+        );
+    }
 }
 
 test "run_dispatch: argv mode and cross-platform Windows and Unix paths" {
@@ -1585,10 +1509,6 @@ test "run_dispatch: ls outside project root falls back to shell while inside-roo
         "/workspace/repo",
     );
     try testing.expectEqualStrings(".", at_root.native.list_dir.path);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use files{path=\".\", depth=1}",
-        try format_native_hint(arena, at_root.native),
-    );
 
     const inside = try classify_in_root(
         arena,
@@ -1596,11 +1516,6 @@ test "run_dispatch: ls outside project root falls back to shell while inside-roo
         "/workspace/repo",
     );
     try testing.expectEqualStrings("server/src", inside.native.list_dir.path);
-    try testing.expectEqualStrings(
-        "hint: ran natively; next time use " ++
-            "files{path=\"server/src\", depth=1}",
-        try format_native_hint(arena, inside.native),
-    );
 }
 
 test "run_dispatch: pre-run guard locks ~/.ymir/env in top-level and unwrapped shells" {

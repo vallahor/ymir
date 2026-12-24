@@ -14656,7 +14656,7 @@ test "codemode run_dispatch: pre-run ~/.ymir/env lock and unwrapped redirects re
     // 3. Unwrapped `sh -c 'curl -s https://example.com'` refuses pre-run with http{}.
     try r.go("run{cmd=\"sh -c 'curl -s https://example.com'\"}", r.opts());
     try testing.expect(r.result.failed);
-    try expect_has(r.result.text, "http{}");
+    try expect_has(r.result.text, "http{url=\"https://example.com\"}");
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 
     // 4. Legitimate build/test/script commands run without false positives.
@@ -20091,4 +20091,90 @@ test "codemode stream: a regex with a Lua class and no match has one note" {
     try testing.expect(!many.failed);
     try testing.expectEqual(16, std.mem.count(u8, many.text, note));
     try expect_has(many.text, "only the first 16 were checked");
+}
+
+test "codemode stream: sh -c with one simple command is judged as the command" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "three\n" });
+    try tree.tmp.dir.createDirPath(io, "docs/titan");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "docs/titan/c.md", .data = "four\n" });
+    const arena = tree.memory.allocator();
+    for ([_][]const u8{
+        "cat a.txt",       "head -n 1 a.txt",   "grep two a.txt",      "ls",
+        "cat a.txt b.txt", "grep -v one a.txt", "git branch -a",       "ls -R",
+        "lsof -i :80",     "echo one",          "sed -n '1,2p' a.txt", "sleep 3",
+        "ls /tmp",         "make check",
+    }) |command| {
+        const bare = try tree.stream(try arena.print("return run{{cmd=\"{s}\"}}.text", .{command}));
+        for ([_][]const u8{
+            "cmd=[[sh -c \"{s}\"]]",
+            "cmd=[[bash -c \"{s}\"]]",
+            "cmd=[[/bin/zsh -c \"{s}\"]]",
+            "cmd={\"sh\", \"-c\", \"{s}\"}",
+        }) |form| {
+            const field = try std.mem.replaceOwned(u8, arena, form, "{s}", command);
+            const got = try tree.stream(try arena.print("return run{{{s}}}.text", .{field}));
+            errdefer std.debug.print("{s}\n-> {s}\nbare: {s}\n", .{ field, got.text, bare.text });
+            try testing.expectEqual(bare.failed, got.failed);
+            // A command that runs in the shell keeps its own text.
+            if (std.mem.find(u8, bare.text, "bash-ran:") != null) {
+                try expect_has(got.text, "bash-ran:");
+            } else try testing.expectEqualStrings(bare.text, got.text);
+        }
+    }
+    // A script with a pipe, a variable or a loop is not one simple command.
+    try tree.expect_stream("bash-ran:",
+        \\return run{cmd="sh -c 'for f in a b; do echo $f; done'"}.text
+    );
+    const pipe = try tree.stream("run{cmd=\"sh -c 'cat a.txt | grep one'\"}");
+    try testing.expect(pipe.failed);
+    // The call in a refusal works.
+    for ([_][2][]const u8{
+        .{ "cat a.txt b.txt", "read{path={\"a.txt\", \"b.txt\"}}" },
+        .{ "cat -n a.txt", "read{path=\"a.txt\"}" },
+        .{ "sed -n 1,2p a.txt", "read{path=\"a.txt\", lines={1, 2}}" },
+        .{ "grep -C2 two a.txt", "grep{pattern=\"two\", path=\"a.txt\", context=2}" },
+        .{ "stat -f %z a.txt", "stat{path=\"a.txt\"}" },
+        .{ "find -name titan", "files{path=\".\", glob=\"titan\", depth=128}" },
+        .{ "find -name titan -type d", "files{path=\".\", glob=\"titan\", depth=128}" ++
+            ":where{kind=\"dir\"}" },
+        .{ "find -name a.txt -type f", "files{path=\".\", glob=\"a.txt\"}" },
+    }) |case| {
+        const command, const call = case;
+        const got = try tree.stream(try arena.print("run{{cmd=[[sh -c \"{s}\"]]}}", .{command}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ command, got.text });
+        try testing.expect(got.failed);
+        try expect_has(got.text, try arena.print("Use {s} instead of run", .{call}));
+        const result = try tree.stream(try arena.print("return {s}", .{call}));
+        try testing.expect(!result.failed);
+        if (std.mem.find(u8, command, "titan") != null) try expect_has(result.text, "docs/titan");
+    }
+    // The call in the hint of a command that ran natively works too.
+    for ([_][2][]const u8{
+        .{ "head -n 1 a.txt", "one" },
+        .{ "tail -n 1 a.txt", "two" },
+        .{ "wc -l a.txt", "a.txt" },
+        .{ "grep -i TWO a.txt", "two" },
+        .{ "grep -lF two a.txt", "a.txt" },
+        .{ "find . -name titan", "titan" },
+        .{ "find . -name a.txt -maxdepth 1", "a.txt" },
+        .{ "ls", "a.txt" },
+    }) |case| {
+        const command, const want = case;
+        const ran = try tree.stream(try arena.print("return run{{cmd=[[sh -c \"{s}\"]]}}.hint", .{
+            command,
+        }));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ command, ran.text });
+        try testing.expect(!ran.failed);
+        _, const rest = std.mem.cut(u8, ran.text, "next time use ") orelse return error.NoHint;
+        const call = std.mem.sliceTo(rest, '\n');
+        const result = try tree.stream(try arena.print("return {s}", .{call}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ call, result.text });
+        try testing.expect(!result.failed);
+        try expect_has(result.text, want);
+    }
 }
