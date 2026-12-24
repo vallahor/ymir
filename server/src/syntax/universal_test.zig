@@ -1217,3 +1217,101 @@ test "universal: runtime ImportConfig overrides import rule and prefilter" {
     try std.testing.expect(!universal.has_possible_imports(.odin, "import \"core:fmt\"\n", &cfg));
     try std.testing.expect(universal.has_possible_imports(.odin, "custom_tok\n", &cfg));
 }
+
+test "universal: generic AST alias expansion resolves Lua, Python, JS/TS, Go, and Zig aliases" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Lua: chained and direct local aliases.
+    {
+        const src =
+            \\local api = vim.api
+            \\local hl = vim.api.nvim_set_hl
+            \\api.nvim_buf_set_lines(0, 0, -1)
+            \\hl(0, "Normal", {})
+            \\
+        ;
+        const tree = universal.parse_tree(.lua, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "init.lua", src, tree, &.{}, .{});
+        var saw_buf = false;
+        var saw_hl = false;
+        for (calls) |c| {
+            if (std.mem.eql(u8, c.resolved_callee, "vim.api.nvim_buf_set_lines")) saw_buf = true;
+            if (std.mem.eql(u8, c.resolved_callee, "vim.api.nvim_set_hl")) saw_hl = true;
+        }
+        try std.testing.expect(saw_buf and saw_hl);
+    }
+
+    // Python: plain assignment alias.
+    {
+        const src =
+            \\api = mod.api
+            \\api.run()
+            \\
+        ;
+        const tree = universal.parse_tree(.python, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "app.py", src, tree, &.{}, .{});
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("mod.api.run", calls[0].resolved_callee);
+    }
+
+    // JS/TS: const and let aliases.
+    {
+        const src =
+            \\const fn = mod.fn;
+            \\let f2 = api.run;
+            \\fn();
+            \\f2();
+            \\
+        ;
+        const tree = universal.parse_tree(.typescript, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "app.ts", src, tree, &.{}, .{});
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("mod.fn", calls[0].resolved_callee);
+        try std.testing.expectEqualStrings("api.run", calls[1].resolved_callee);
+    }
+
+    // Go: short variable declaration alias.
+    {
+        const src =
+            \\package main
+            \\func main() {
+            \\    fn := mod.Run
+            \\    fn()
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.go, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "main.go", src, tree, &.{}, .{});
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("mod.Run", calls[0].resolved_callee);
+    }
+
+    // Zig: @import alias with resolved_path.
+    {
+        const src =
+            \\const m = @import("m.zig");
+            \\pub fn run() void {
+            \\    m.work();
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "kit/app.zig", src, tree, &.{}, .{});
+        var saw_work = false;
+        for (calls) |c| {
+            if (std.mem.eql(u8, c.callee, "m.work")) {
+                try std.testing.expectEqualStrings("kit/m.work", c.resolved_callee);
+                try std.testing.expectEqualStrings("kit/m.zig", c.resolved_path);
+                saw_work = true;
+            }
+        }
+        try std.testing.expect(saw_work);
+    }
+}

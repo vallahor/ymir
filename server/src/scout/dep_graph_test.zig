@@ -2130,3 +2130,110 @@ test "dep_graph: into= calls and refs populate enclosing_type" {
     }
     try testing.expect(saw_worker_ref);
 }
+
+test "dep_graph: into= follows proven barrel re-exports and excludes external aliases" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Zig root barrel re-exporting both a type and a function.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/ctx_mod.zig",
+            \\pub const Context = struct {
+            \\    pub fn refresh(_: *Context) void {}
+            \\};
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/elem.zig",
+            \\pub fn draw() void {}
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/root.zig",
+            \\pub const ctx_mod = @import("ctx_mod.zig");
+            \\const elem = @import("elem.zig");
+            \\pub const Context = ctx_mod.Context;
+            \\pub const draw = elem.draw;
+            \\
+        );
+        try write_file(io, tmp.dir, "app.zig",
+            \\const kit = @import("kit/root.zig");
+            \\pub fn run(ctx: *kit.Context) void {
+            \\    ctx.refresh();
+            \\    kit.draw();
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.zig\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "type Context.refresh\n") != null);
+        try testing.expect(std.mem.find(u8, res.rows_text, "import kit/elem.draw\n") != null);
+    }
+
+    // 2. TS named barrel `export { Box, pack } from "./box"` and wildcard `export * from "./box"`.
+    for ([_][]const u8{
+        "export { Box, pack } from \"./box\";\n",
+        "export * from \"./box\";\n",
+    }) |barrel_src| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/box.ts",
+            \\export class Box {
+            \\  pack() {}
+            \\}
+            \\export function pack() {}
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/other.ts",
+            \\export function secret() {}
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/index.ts", barrel_src);
+        try write_file(io, tmp.dir, "app.ts",
+            \\import { Box, pack, secret } from "./kit/index";
+            \\export function run(b: Box) {
+            \\  b.pack();
+            \\  pack();
+            \\  secret();
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "type Box.pack\n") != null);
+        try testing.expect(std.mem.find(u8, res.rows_text, "import kit/box.pack\n") != null);
+        try testing.expect(std.mem.find(u8, res.rows_text, "secret") == null);
+    }
+
+    // 3. External alias exclusion: `const assert = std.debug.assert;` is not a target of `into`.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/ctx.zig",
+            \\const std = @import("std");
+            \\const assert = std.debug.assert;
+            \\pub fn work(ok: bool) void {
+            \\    assert(ok);
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"kit\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "kit/ctx.assert") == null);
+        try testing.expectEqual(@as(usize, 0), res.rows.len);
+    }
+}

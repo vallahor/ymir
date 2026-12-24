@@ -618,17 +618,185 @@ fn into_path_error(arena: Allocator, into: []const u8) Allocator.Error!QueryResu
 /// The definitions of the repository, as `symbols{into=...}` needs them.
 const IntoIndex = struct {
     const Place = struct { path: []const u8, owner: []const u8, kind: Finder.DefKind };
+    const ReexportEdge = struct {
+        /// Exported symbol name in the barrel file; `""` is a wildcard (`export * from "..."`).
+        name: []const u8,
+        /// Target symbol name in `target`; `""` is a wildcard or namespace re-export.
+        original: []const u8,
+        target: ResolvedImport,
+    };
+    const REEXPORT_DEPTH_MAX: usize = 8;
 
     into: []const u8,
     /// The definitions under `into`, by name.
     inside: std.hash_map.String(std.ArrayList(Place)) = .empty,
     /// The names that a file outside `into` defines.
     outside: std.hash_map.String(void) = .empty,
+    /// Proven AST re-export edges per file inside `into`.
+    reexports: std.hash_map.String(std.ArrayList(ReexportEdge)) = .empty,
     /// All code files of the repository are in the index; without it no name is a proof.
     is_complete: bool = false,
 
     fn covers(index: *const IntoIndex, path: []const u8) bool {
         return path.len > 0 and repo_query.root_covers_path(index.into, path);
+    }
+
+    fn add_reexport(
+        index: *IntoIndex,
+        arena: Allocator,
+        path: []const u8,
+        edge: ReexportEdge,
+    ) Allocator.Error!void {
+        if (!index.covers(edge.target.path)) return;
+        const slot = try index.reexports.getOrPutValue(arena, path, .empty);
+        for (slot.value_ptr.items) |existing| {
+            if (existing.target.is_dir == edge.target.is_dir and
+                std.mem.eql(u8, existing.name, edge.name) and
+                std.mem.eql(u8, existing.original, edge.original) and
+                std.mem.eql(u8, existing.target.path, edge.target.path))
+            {
+                return;
+            }
+        }
+        try slot.value_ptr.append(arena, edge);
+    }
+
+    fn resolve_alias_inside(
+        index: *const IntoIndex,
+        arena: Allocator,
+        path: []const u8,
+        alias: universal.FileAlias,
+        bindings_map: *const std.hash_map.String(universal.Binding),
+        imported: []const ResolvedImport,
+        modules: *repo_query.LazyModules,
+    ) Allocator.Error!?ReexportEdge {
+        if (alias.resolved_path.len > 0) {
+            const mod_path = try modules.file_of(arena, path, alias.resolved_path);
+            if (index.covers(mod_path) and std.fs.path.extension(mod_path).len > 0) {
+                const orig = if (alias.is_module)
+                    ""
+                else
+                    universal.split_callee_parts(alias.resolved).leaf;
+                return .{
+                    .name = alias.name,
+                    .original = orig,
+                    .target = ResolvedImport.file(mod_path),
+                };
+            }
+        }
+        if (bindings_map.get(first_name(alias.resolved))) |binding| {
+            const target = imported[binding.import];
+            if (index.covers(target.path)) {
+                const parts = universal.split_callee_parts(alias.resolved);
+                const orig = if (alias.is_module)
+                    ""
+                else if (parts.receiver.len == 0)
+                    binding.original
+                else
+                    parts.leaf;
+                return .{
+                    .name = alias.name,
+                    .original = orig,
+                    .target = target,
+                };
+            }
+        }
+        return null;
+    }
+
+    fn add_inside(
+        index: *IntoIndex,
+        arena: Allocator,
+        path: []const u8,
+        extracted: CallsFallbackResult,
+        imported: []const ResolvedImport,
+        modules: *repo_query.LazyModules,
+    ) Allocator.Error!void {
+        var bindings_map: std.hash_map.String(universal.Binding) = .empty;
+        for (extracted.facts.bindings) |binding| {
+            if (binding.name.len > 0) {
+                _ = try bindings_map.getOrPutValue(arena, binding.name, binding);
+            }
+            const target = imported[binding.import];
+            if (!index.covers(target.path)) continue;
+            const imp_row = extracted.facts.imports[binding.import];
+            if (binding.name.len == 0) {
+                if (imp_row.kind == .export_from) {
+                    try index.add_reexport(arena, path, .{
+                        .name = "",
+                        .original = "",
+                        .target = target,
+                    });
+                }
+                continue;
+            }
+            if (imp_row.kind == .export_from or imp_row.kind == .use or imp_row.kind == .import) {
+                const is_ns = imp_row.kind == .export_from and
+                    imp_row.alias.len > 0 and
+                    std.mem.eql(u8, binding.name, imp_row.alias) and
+                    std.mem.eql(u8, binding.original, imp_row.alias);
+                try index.add_reexport(arena, path, .{
+                    .name = binding.name,
+                    .original = if (is_ns) "" else binding.original,
+                    .target = target,
+                });
+            }
+        }
+
+        var aliases_map: std.hash_map.String(universal.FileAlias) = .empty;
+        for (extracted.facts.aliases) |alias| {
+            _ = try aliases_map.getOrPutValue(arena, alias.name, alias);
+            if (try index.resolve_alias_inside(
+                arena,
+                path,
+                alias,
+                &bindings_map,
+                imported,
+                modules,
+            )) |edge| {
+                if (!std.mem.eql(u8, edge.target.path, path)) {
+                    try index.add_reexport(arena, path, edge);
+                }
+            }
+        }
+
+        var local_non_alias_defs: std.hash_map.String(void) = .empty;
+        for (extracted.defs) |def| {
+            if (def.name.len == 0 or def.parent.len > 0 or !is_target(def.kind)) continue;
+            const name = universal.split_callee_parts(def.name).leaf;
+            const is_var = def.kind == .variable or def.kind == .constant;
+            if (!is_var or !aliases_map.contains(name)) {
+                try local_non_alias_defs.put(arena, name, {});
+            }
+        }
+
+        for (extracted.defs) |def| {
+            if (def.name.len == 0 or !is_target(def.kind)) continue;
+            // `function M.pack()` defines the name `M.pack`; a call ends in `pack`.
+            const name = universal.split_callee_parts(def.name).leaf;
+            if (def.parent.len == 0 and (def.kind == .variable or def.kind == .constant)) {
+                if (aliases_map.get(name)) |alias| {
+                    if (try index.resolve_alias_inside(
+                        arena,
+                        path,
+                        alias,
+                        &bindings_map,
+                        imported,
+                        modules,
+                    )) |edge| {
+                        if (!std.mem.eql(u8, edge.target.path, path)) continue;
+                    } else if (!local_non_alias_defs.contains(first_name(alias.resolved))) {
+                        continue;
+                    }
+                }
+            }
+            const slot = try index.inside.getOrPutValue(arena, name, .empty);
+            try slot.value_ptr.append(arena, .{
+                .path = path,
+                .owner = def.parent,
+                .kind = def.kind,
+            });
+        }
     }
 
     fn add(
@@ -659,37 +827,120 @@ const IntoIndex = struct {
         index: *IntoIndex,
         io: Io,
         arena: Allocator,
+        root_dir: Io.Dir,
+        tree: tree_module.Tree,
         worker_arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
         files: []const file_query.DiscoveredFile,
+        import_cfg: *const import_config.ImportConfig,
+        modules: *repo_query.LazyModules,
+        resolver: *ImportResolverState,
         stop: ?Stop,
     ) Allocator.Error!void {
         if (files.len == 0) return;
         const read = try extract_calls_parallel(io, arena, worker_arenas, files, &.{}, .{}, .{
             .read = .defs,
+            .facts = true,
+            .import_cfg = import_cfg,
         }, stop);
-        for (files, read) |file, one| try index.add(arena, file.path, one);
+        for (files, read) |file, one| {
+            const imported = try arena.alloc(ResolvedImport, one.facts.imports.len);
+            for (one.facts.imports, imported) |imp, *slot| slot.* = try resolve_import_target(
+                io,
+                arena,
+                root_dir,
+                tree,
+                file.path,
+                imp.target,
+                imp.kind,
+                resolver,
+            );
+            try index.add_inside(arena, file.path, one, imported, modules);
+        }
     }
 
-    /// The definition of `name` declared in `file` (or in the type `owner` declared in `file`).
-    /// Never falls back to another file under `into`.
+    /// The definition of `name` declared in `target` (or in the type `owner` declared in `target`),
+    /// following explicit AST-proven re-export edges inside `into`.
+    /// Never falls back to an unrelated file under `into`.
     fn find(
         index: *const IntoIndex,
         name: []const u8,
         owner: []const u8,
         target: ResolvedImport,
     ) ?Place {
-        const places = index.inside.getPtr(name) orelse return null;
-        if (index.find_method(name, owner, target)) |place| return place;
-        for (places.items) |place| {
-            if (place.owner.len > 0) continue;
-            if (matches_resolved_target(place.path, target)) return place;
+        return index.find_depth(name, owner, target, 0);
+    }
+
+    fn find_depth(
+        index: *const IntoIndex,
+        name: []const u8,
+        owner: []const u8,
+        target: ResolvedImport,
+        depth: usize,
+    ) ?Place {
+        if (index.find_method_direct(name, owner, target)) |place| return place;
+        if (index.inside.getPtr(name)) |places| {
+            for (places.items) |place| {
+                if (place.owner.len > 0) continue;
+                if (matches_resolved_target(place.path, target)) return place;
+            }
+        }
+        if (depth >= REEXPORT_DEPTH_MAX) return null;
+        if (!target.is_dir) {
+            if (index.reexports.getPtr(target.path)) |edges| {
+                return index.follow_find_edges(edges.items, name, owner, depth);
+            }
+            return null;
+        }
+        var it = index.reexports.iterator();
+        while (it.next()) |entry| {
+            if (!matches_resolved_target(entry.key_ptr.*, target)) continue;
+            if (index.follow_find_edges(entry.value_ptr.items, name, owner, depth)) |place| {
+                return place;
+            }
         }
         return null;
     }
 
-    /// The method `name` of the type `owner` declared in `target`, whose stem may equal `owner`.
-    /// Never falls back to another file under `into`.
+    fn follow_find_edges(
+        index: *const IntoIndex,
+        edges: []const ReexportEdge,
+        name: []const u8,
+        owner: []const u8,
+        depth: usize,
+    ) ?Place {
+        for (edges) |edge| {
+            if (edge.name.len == 0) {
+                if (index.find_depth(name, owner, edge.target, depth + 1)) |place| return place;
+            } else if (std.mem.eql(u8, edge.name, name) and edge.original.len > 0) {
+                if (index.find_depth(edge.original, "", edge.target, depth + 1)) |place| {
+                    return place;
+                }
+            } else if (owner.len > 0 and std.mem.eql(u8, edge.name, owner)) {
+                if (edge.original.len == 0) {
+                    if (index.find_depth(name, "", edge.target, depth + 1)) |place| return place;
+                } else {
+                    if (index.find_method_depth(name, edge.original, edge.target, depth + 1)) |place| {
+                        return place;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// The method `name` of the type `owner` declared in `target`, whose stem may equal `owner`,
+    /// following explicit AST-proven re-export edges inside `into`.
+    /// Never falls back to an unrelated file under `into`.
     fn find_method(
+        index: *const IntoIndex,
+        name: []const u8,
+        owner: []const u8,
+        target: ResolvedImport,
+    ) ?Place {
+        return index.find_method_depth(name, owner, target, 0);
+    }
+
+    fn find_method_direct(
         index: *const IntoIndex,
         name: []const u8,
         owner: []const u8,
@@ -704,6 +955,54 @@ const IntoIndex = struct {
             else
                 std.fs.path.stem(place.path);
             if (std.mem.eql(u8, type_name, owner)) return place;
+        }
+        return null;
+    }
+
+    fn find_method_depth(
+        index: *const IntoIndex,
+        name: []const u8,
+        owner: []const u8,
+        target: ResolvedImport,
+        depth: usize,
+    ) ?Place {
+        if (owner.len == 0) return null;
+        if (index.find_method_direct(name, owner, target)) |place| return place;
+        if (depth >= REEXPORT_DEPTH_MAX) return null;
+        if (!target.is_dir) {
+            if (index.reexports.getPtr(target.path)) |edges| {
+                return index.follow_method_edges(edges.items, name, owner, depth);
+            }
+            return null;
+        }
+        var it = index.reexports.iterator();
+        while (it.next()) |entry| {
+            if (!matches_resolved_target(entry.key_ptr.*, target)) continue;
+            if (index.follow_method_edges(entry.value_ptr.items, name, owner, depth)) |place| {
+                return place;
+            }
+        }
+        return null;
+    }
+
+    fn follow_method_edges(
+        index: *const IntoIndex,
+        edges: []const ReexportEdge,
+        name: []const u8,
+        owner: []const u8,
+        depth: usize,
+    ) ?Place {
+        for (edges) |edge| {
+            if (edge.name.len == 0) {
+                if (index.find_method_depth(name, owner, edge.target, depth + 1)) |place| {
+                    return place;
+                }
+            } else if (std.mem.eql(u8, edge.name, owner)) {
+                const next_owner = if (edge.original.len > 0) edge.original else owner;
+                if (index.find_method_depth(name, next_owner, edge.target, depth + 1)) |place| {
+                    return place;
+                }
+            }
         }
         return null;
     }
@@ -1102,6 +1401,15 @@ fn execute_into(
     defer highlighter.deinit();
     var truncated = found.truncated;
 
+    var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
+    const tree = req.tree orelse disk.tree();
+    const import_cfg = try import_config.ImportConfig.load(io, arena, tree, null);
+    var modules: repo_query.LazyModules = .{ .tree = tree };
+    var resolver: ImportResolverState = .{
+        .config = import_cfg,
+        .zig_modules = &modules.roots,
+    };
+
     var index: IntoIndex = .{ .into = into };
     if (req.into_kind == .calls) {
         if (covers_whole_repo(req) and !found.truncated) {
@@ -1110,7 +1418,18 @@ fn execute_into(
             for (found.files) |file| {
                 if (index.covers(file.path)) try inside.append(arena, file);
             }
-            try index.add_files(io, arena, &worker_arenas, inside.items, req.stop);
+            try index.add_files(
+                io,
+                arena,
+                root_dir,
+                tree,
+                &worker_arenas,
+                inside.items,
+                &import_cfg,
+                &modules,
+                &resolver,
+                req.stop,
+            );
         } else {
             const into_found = try discover_path(
                 io,
@@ -1124,13 +1443,21 @@ fn execute_into(
                 return file_query.fail_result(into_found.error_text);
             }
             truncated = truncated or into_found.truncated;
-            try index.add_files(io, arena, &worker_arenas, into_found.files, req.stop);
+            try index.add_files(
+                io,
+                arena,
+                root_dir,
+                tree,
+                &worker_arenas,
+                into_found.files,
+                &import_cfg,
+                &modules,
+                &resolver,
+                req.stop,
+            );
         }
     }
     const files = found.files;
-    var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
-    const tree = req.tree orelse disk.tree();
-    const import_cfg = try import_config.ImportConfig.load(io, arena, tree, null);
     const extracted = try extract_calls_parallel(io, arena, &worker_arenas, files, &.{}, .{}, .{
         .read = if (req.into_kind == .refs) .refs else .calls,
         .highlighter = &highlighter,
@@ -1140,11 +1467,6 @@ fn execute_into(
     for (files, extracted) |file, one| {
         if (!index.covers(file.path)) try index.add(arena, file.path, one);
     }
-    var modules: repo_query.LazyModules = .{ .tree = tree };
-    var resolver: ImportResolverState = .{
-        .config = import_cfg,
-        .zig_modules = &modules.roots,
-    };
     const join: IntoJoin = .{ .arena = arena, .index = &index, .modules = &modules };
     var counts: IntoCounts = .{};
     var rows: std.ArrayList(Row) = .empty;
@@ -1414,6 +1736,8 @@ const CallsFallbackResult = struct {
 /// What `extract_calls_parallel` reads of each file; `into` needs more than the calls.
 const ExtractWant = struct {
     read: enum { defs, calls, refs } = .calls,
+    /// When `.read == .defs`, also extract imports, bindings, and aliases (without types).
+    facts: bool = false,
     /// Set: also the imports, the names that they bind and the declared types.
     highlighter: ?*Highlighter = null,
     /// The declared types are read only in a file with a call to a name in it.
@@ -1648,7 +1972,20 @@ fn extract_calls_with_parser(
                 .used_fallback = false,
                 .defs = defs,
             };
-            if (want.read == .defs) return result;
+            if (want.read == .defs) {
+                if (want.facts) {
+                    result.facts = try universal.extract_into_facts(
+                        arena,
+                        path,
+                        bounded,
+                        tree,
+                        builtin,
+                        &.{},
+                        want.import_cfg,
+                    );
+                }
+                return result;
+            }
             if (want.read == .calls) {
                 const calls = try universal.extract_calls_filtered_status(
                     arena,
