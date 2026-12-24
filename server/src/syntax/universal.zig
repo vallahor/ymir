@@ -1548,11 +1548,33 @@ pub fn extract_refs_filtered_status(
     defs: []const Finder.Def,
     filter: NameFilter,
 ) Allocator.Error!RefsExtract {
+    return extract_refs_filtered_status_with_config(arena, path, source, tree, defs, filter, null);
+}
+
+/// Extracts normalized identifier reference rows using a preloaded `ImportConfig` and reports
+/// whether a per-file cap stopped the walk.
+pub fn extract_refs_filtered_status_with_config(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error!RefsExtract {
     var rows: std.ArrayList(RefRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
     const blocks = try test_blocks_of(arena, path, source, tree);
+    const lang_rule: ?import_config.LangRule = if (language_for_path(path).builtin) |b|
+        if (config) |cfg|
+            cfg.get(@tagName(b))
+        else
+            import_config.ImportConfig.default_rule(@tagName(b))
+    else
+        null;
+    const rule_ptr: ?*const import_config.LangRule = if (lang_rule) |*r| r else null;
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
@@ -1566,11 +1588,11 @@ pub fn extract_refs_filtered_status(
             descend = string_has_interpolation(node);
         } else if (ts.ts_node_child_count(node) == 0 and ts.ts_node_is_named(node)) {
             descend = false;
-            if (is_identifier_node(node, k)) {
+            if (is_identifier_node(node, k, rule_ptr)) {
                 const name = ts.text(node, source);
                 if (name.len > 0 and filter.matches(name)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
-                    const kind: RefKind = classify_ref(node, defs, start_line, name);
+                    const kind: RefKind = classify_ref(node, defs, start_line, name, rule_ptr);
                     const enc_info = enc.lookup_info(start_line);
                     try rows.append(arena, .{
                         .path = path,
@@ -3048,20 +3070,27 @@ const IDENT_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
     .{ "property_identifier", {} },
     .{ "constant", {} },
     .{ "shorthand_field_identifier", {} },
-    .{ "name", {} },
-    .{ "variable_name", {} },
 });
 
 fn is_identifier_kind(kind: []const u8) bool {
     return IDENT_NODE_KINDS.has(kind);
 }
 
-fn is_identifier_node(node: ts.Node, kind: []const u8) bool {
+fn is_identifier_node(
+    node: ts.Node,
+    kind: []const u8,
+    rule: ?*const import_config.LangRule,
+) bool {
     if (IDENT_NODE_KINDS.has(kind)) return true;
-    if (std.mem.eql(u8, kind, "word")) {
-        const parent = ts.ts_node_parent(node);
-        if (!ts.ts_node_is_null(parent) and std.mem.eql(u8, ts.kind(parent), "command_name")) {
-            return true;
+    if (rule) |r| {
+        if (slice_contains(r.ref_ident_nodes, kind)) return true;
+        if (r.ref_ident_parents.len > 0) {
+            const parent = ts.ts_node_parent(node);
+            if (!ts.ts_node_is_null(parent) and
+                slice_contains(r.ref_ident_parents, ts.kind(parent)))
+            {
+                return true;
+            }
         }
     }
     return false;
@@ -3113,23 +3142,6 @@ const BINDING_DECL_KINDS = std.StaticStringMap(void).initComptime(.{
     .{ "function_prototype", {} },
     .{ "function_definition", {} },
     .{ "function_item", {} },
-    .{ "procedure_declaration", {} },
-    .{ "overloaded_procedure_declaration", {} },
-    .{ "struct_declaration", {} },
-    .{ "enum_declaration", {} },
-    .{ "union_declaration", {} },
-    .{ "const_declaration", {} },
-    .{ "const_type_declaration", {} },
-});
-
-const DIRECT_DEF_DECL_KINDS = std.StaticStringMap(void).initComptime(.{
-    .{ "procedure_declaration", {} },
-    .{ "overloaded_procedure_declaration", {} },
-    .{ "struct_declaration", {} },
-    .{ "enum_declaration", {} },
-    .{ "union_declaration", {} },
-    .{ "const_declaration", {} },
-    .{ "const_type_declaration", {} },
 });
 
 const QUALIFIED_DEF_DEPTH_MAX: u8 = 8;
@@ -3168,13 +3180,14 @@ fn is_qualified_def_name(node: ts.Node, parent: ts.Node, parent_kind: []const u8
     return false;
 }
 
-fn is_def_binding_node(node: ts.Node) bool {
+fn is_def_binding_node(node: ts.Node, rule: ?*const import_config.LangRule) bool {
     const parent = ts.ts_node_parent(node);
     if (ts.ts_node_is_null(parent)) return true;
     const pk = ts.kind(parent);
     if (is_qualified_def_name(node, parent, pk)) return true;
     if (NON_DEF_PARENT_KINDS.has(pk)) return false;
-    if (BINDING_DECL_KINDS.has(pk)) {
+    const is_rule_decl = if (rule) |r| slice_contains(r.def_decl_nodes, pk) else false;
+    if (BINDING_DECL_KINDS.has(pk) or is_rule_decl) {
         const name_n = ts.ts_node_child_by_field_name(parent, "name", 4);
         if (!ts.ts_node_is_null(name_n)) return ts.ts_node_eq(name_n, node);
         const decl_n = ts.ts_node_child_by_field_name(parent, "declarator", 10);
@@ -3184,17 +3197,25 @@ fn is_def_binding_node(node: ts.Node) bool {
         const count = ts.ts_node_named_child_count(parent);
         for (0..count) |i| {
             const ch = ts.ts_node_named_child(parent, @intCast(i));
-            if (is_identifier_kind(ts.kind(ch))) return ts.ts_node_eq(ch, node);
+            if (is_identifier_node(ch, ts.kind(ch), rule)) return ts.ts_node_eq(ch, node);
         }
     }
     return true;
 }
 
-fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []const u8) RefKind {
+fn classify_ref(
+    node: ts.Node,
+    defs: []const Finder.Def,
+    line: u32,
+    name: []const u8,
+    rule: ?*const import_config.LangRule,
+) RefKind {
     const parent = ts.ts_node_parent(node);
-    if (is_def_binding_node(node)) {
-        if (!ts.ts_node_is_null(parent) and DIRECT_DEF_DECL_KINDS.has(ts.kind(parent))) {
-            return .definition;
+    if (is_def_binding_node(node, rule)) {
+        if (!ts.ts_node_is_null(parent)) {
+            if (rule) |r| {
+                if (slice_contains(r.def_decl_nodes, ts.kind(parent))) return .definition;
+            }
         }
         for (defs) |def| {
             if (def.first == line and std.mem.eql(u8, def.name, name)) return .definition;
@@ -3219,7 +3240,24 @@ fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []cons
 
 /// Fast byte-level prefilter: returns false only when `extract_import_node` for `builtin`
 /// is guaranteed to return 0 rows on `source`.
-pub fn has_possible_imports(builtin: grammars.Builtin, source: []const u8) bool {
+pub fn has_possible_imports(
+    builtin: grammars.Builtin,
+    source: []const u8,
+    config: ?*const import_config.ImportConfig,
+) bool {
+    const rule: ?import_config.LangRule = if (config) |cfg|
+        cfg.get(@tagName(builtin))
+    else
+        import_config.ImportConfig.default_rule(@tagName(builtin));
+    if (rule) |r| {
+        if (r.import_nodes.len > 0) {
+            if (r.prefilter_tokens.len == 0) return true;
+            for (r.prefilter_tokens) |tok| {
+                if (tok.len > 0 and std.mem.find(u8, source, tok) != null) return true;
+            }
+            return false;
+        }
+    }
     return switch (builtin) {
         .zig => std.mem.find(u8, source, "@import") != null,
         .go, .python, .java => std.mem.find(u8, source, "import") != null,
@@ -3230,23 +3268,21 @@ pub fn has_possible_imports(builtin: grammars.Builtin, source: []const u8) bool 
         .c, .cpp => std.mem.find(u8, source, "include") != null,
         .lua, .ruby => std.mem.find(u8, source, "require") != null,
         .csharp => std.mem.find(u8, source, "using") != null,
-        else => {
-            const rule = import_config.ImportConfig.default_rule(@tagName(builtin)) orelse
-                return false;
-            if (rule.import_nodes.len == 0) return false;
-            if (rule.prefilter_tokens.len == 0) return true;
-            for (rule.prefilter_tokens) |tok| {
-                if (tok.len > 0 and std.mem.find(u8, source, tok) != null) return true;
-            }
-            return false;
-        },
+        else => false,
     };
 }
 
-/// Whether `imports.zon` declares an import rule for `builtin`.
-/// Code grammars without a rule surface an explicit note on `imports` queries.
-pub fn has_import_rule(builtin: grammars.Builtin) bool {
-    return import_config.ImportConfig.default_rule(@tagName(builtin)) != null;
+/// Whether `imports.zon` (or its runtime override) declares an import rule for `builtin`.
+/// Code grammars without an import rule surface an explicit note on `imports` queries.
+pub fn has_import_rule(
+    builtin: grammars.Builtin,
+    config: ?*const import_config.ImportConfig,
+) bool {
+    const rule: ?import_config.LangRule = if (config) |cfg|
+        cfg.get(@tagName(builtin))
+    else
+        import_config.ImportConfig.default_rule(@tagName(builtin));
+    return if (rule) |r| r.has_imports() else false;
 }
 
 /// Amortized O(1) enclosing-definition lookup for monotonically increasing line numbers.

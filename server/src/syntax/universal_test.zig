@@ -3,6 +3,8 @@ const ts = @import("ts.zig");
 const universal = @import("universal.zig");
 const Finder = @import("../scout/finder.zig");
 const TreeFinder = @import("tree_finder.zig");
+const import_config = @import("import_config.zig");
+const grammars = @import("grammars.zig");
 
 test "universal: Zig code entities (calls, strings, comments, imports, refs)" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1181,4 +1183,35 @@ test "universal: D39 classifies Odin declarations as definition and keeps return
         }
         try std.testing.expect(saw_ret_use and saw_build_def);
     }
+}
+
+test "universal: runtime ImportConfig overrides import rule and prefilter" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Default embedded config: bash has refs config but no import rule.
+    try std.testing.expect(!universal.has_import_rule(.bash, null));
+    try std.testing.expect(!universal.has_possible_imports(.bash, "source \"lib.sh\"\n", null));
+
+    // Runtime override adds import_nodes + prefilter_tokens for bash.
+    var cfg = try import_config.ImportConfig.load_default(arena);
+    try cfg.rules.put(arena, "bash", .{
+        .lang = "bash",
+        .import_nodes = &.{"command"},
+        .prefilter_tokens = &.{"source"},
+    });
+    try std.testing.expect(universal.has_import_rule(.bash, &cfg));
+    try std.testing.expect(universal.has_possible_imports(.bash, "source \"lib.sh\"\n", &cfg));
+    try std.testing.expect(!universal.has_possible_imports(.bash, "echo hi\n", &cfg));
+
+    // Runtime override on an existing language prefilter_tokens is respected.
+    const lang_id = @tagName(grammars.Builtin.odin);
+    try cfg.rules.put(arena, lang_id, .{
+        .lang = lang_id,
+        .import_nodes = &.{"import_declaration"},
+        .prefilter_tokens = &.{"custom_tok"},
+    });
+    try std.testing.expect(!universal.has_possible_imports(.odin, "import \"core:fmt\"\n", &cfg));
+    try std.testing.expect(universal.has_possible_imports(.odin, "custom_tok\n", &cfg));
 }

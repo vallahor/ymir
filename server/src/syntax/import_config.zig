@@ -82,6 +82,16 @@ pub const LangRule = struct {
     import_nodes: []const []const u8 = &.{},
     /// Fast byte-level prefilter tokens for `import_nodes` (empty means always parse).
     prefilter_tokens: []const []const u8 = &.{},
+    /// Extra leaf AST node kinds treated as identifier references for this language.
+    ref_ident_nodes: []const []const u8 = &.{},
+    /// Parent AST node kinds whose leaf named child is treated as an identifier reference.
+    ref_ident_parents: []const []const u8 = &.{},
+    /// Declaration AST node kinds whose first binding identifier classifies as `.definition`.
+    def_decl_nodes: []const []const u8 = &.{},
+
+    pub fn has_imports(rule: *const LangRule) bool {
+        return rule.import_nodes.len > 0 or rule.styles.len > 0 or rule.strip_prefixes.len > 0;
+    }
 
     pub fn is_relative_target(rule: *const LangRule, target: []const u8) bool {
         for (rule.relative_prefixes) |prefix| {

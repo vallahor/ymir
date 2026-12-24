@@ -1682,13 +1682,14 @@ fn extract_calls_with_parser(
                 if (result.facts.bindings.len == 0) return result;
                 var names: std.hash_map.String(void) = .empty;
                 for (result.facts.bindings) |binding| try names.put(arena, binding.name, {});
-                const refs = try universal.extract_refs_filtered_status(
+                const refs = try universal.extract_refs_filtered_status_with_config(
                     arena,
                     path,
                     bounded,
                     tree,
                     defs,
                     .{ .names = &.{""}, .name_set = &names },
+                    want.import_cfg,
                 );
                 result.refs = refs.rows;
                 result.truncated = refs.truncated;

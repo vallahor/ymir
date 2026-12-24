@@ -1422,9 +1422,10 @@ const QUERY_TABLE_COLUMNS = std.StaticStringMap(void).initComptime(.{
     .{ "etime", {} },     .{ "rss_kb", {} },   .{ "cmd", {} },       .{ "job", {} },
     .{ "owned", {} },     .{ "source", {} },   .{ "col", {} },       .{ "severity", {} },
     .{ "code", {} },      .{ "message", {} },  .{ "sender", {} },    .{ "recipient", {} },
-    .{ "author", {} },    .{ "status", {} },   .{ "role", {} },      .{ "task", {} },
-    .{ "step", {} },      .{ "run", {} },      .{ "hash", {} },      .{ "subject", {} },
-    .{ "branch", {} },    .{ "caller", {} },   .{ "type", {} },
+    .{ "author", {} },    .{ "status", {} },   .{ "role", {} },      .{ "title", {} },
+    .{ "plan", {} },      .{ "step", {} },     .{ "run", {} },       .{ "hash", {} },
+    .{ "subject", {} },   .{ "date", {} },     .{ "branch", {} },    .{ "caller", {} },
+    .{ "type", {} },
 });
 
 const COLLECTION_OP_HINTS = std.StaticStringMap([]const u8).initComptime(.{

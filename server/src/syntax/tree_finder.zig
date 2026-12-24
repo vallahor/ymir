@@ -73,6 +73,7 @@ const Compiled = struct {
     outline: []const u8,
     query: ?*ts.Query,
     roles: [ROLES_MAX]Role,
+    item_kinds: [ROLES_MAX]?DefKind,
     role_count: u32,
 };
 
@@ -133,6 +134,7 @@ fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
         .outline = grammar.outline,
         .query = null,
         .roles = @splat(.none),
+        .item_kinds = @splat(null),
         .role_count = 0,
     };
     tree_finder.compiled_count += 1;
@@ -152,7 +154,15 @@ fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
     for (compiled.roles[0..compiled.role_count], 0..) |*role, index| {
         var length: u32 = 0;
         const name = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
-        role.* = ROLES.get(name[0..length]) orelse .none;
+        const cap_name = name[0..length];
+        if (std.mem.startsWith(u8, cap_name, "item.")) {
+            if (std.meta.stringToEnum(DefKind, cap_name["item.".len..])) |k| {
+                role.* = .item;
+                compiled.item_kinds[index] = k;
+                continue;
+            }
+        }
+        role.* = ROLES.get(cap_name) orelse .none;
     }
     return compiled;
 }
@@ -222,6 +232,7 @@ fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*W
         .tree = tree,
         .query = compiled.query.?,
         .roles = compiled.roles[0..compiled.role_count],
+        .item_kinds = compiled.item_kinds[0..compiled.role_count],
         .values = value_kinds(grammar.name),
     };
 }
@@ -498,6 +509,7 @@ fn defs_from_tree_impl(
         .tree = tree,
         .query = compiled.query.?,
         .roles = compiled.roles[0..compiled.role_count],
+        .item_kinds = compiled.item_kinds[0..compiled.role_count],
         .values = value_kinds(grammar.name),
     };
     const items = try outline(arena, parsed, data, null, with_metadata) orelse
@@ -1027,11 +1039,16 @@ const Parsed = struct {
     query: *const ts.Query,
     /// The role of each capture id; an id past the end has none.
     roles: []const Role,
+    /// Optional explicit DefKind for `@item.<kind>` captures.
+    item_kinds: []const ?DefKind = &.{},
     /// A constant or a variable takes the kind of its value (`value_kinds`).
     values: bool = false,
 
     fn role(parsed: Parsed, capture: u32) Role {
         return if (capture < parsed.roles.len) parsed.roles[capture] else .none;
+    }
+    fn item_kind(parsed: Parsed, capture: u32) ?DefKind {
+        return if (capture < parsed.item_kinds.len) parsed.item_kinds[capture] else null;
     }
 };
 
@@ -1190,7 +1207,8 @@ fn item_of(
         node = parent;
     }
     const own = if (ts.ts_node_named_child_count(node) == 0) declaration_of(node) else node;
-    const declared = try kind_of(arena, kinds, own, parsed.values);
+    const declared = parsed.item_kind(captures[at].index) orelse
+        try kind_of(arena, kinds, own, parsed.values);
     // A bare name inside an enumeration is one of its members, not the enumeration.
     const member = declared == .@"enum" and !ts.ts_node_eq(own, node);
     const kind: DefKind = if (member) .constant else declared;

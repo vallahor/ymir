@@ -8,6 +8,7 @@ const JsonValue = std.json.Value;
 const assert = std.debug.assert;
 const def_kind = @import("def_kind.zig");
 const universal = @import("../syntax/universal.zig");
+const import_config = @import("../syntax/import_config.zig");
 const TestBlocks = @import("../syntax/test_blocks.zig");
 const ast_query = @import("../syntax/ast_query.zig");
 const ts = @import("../syntax/ts.zig");
@@ -1440,6 +1441,18 @@ fn run_batch_parallel(
     };
     var task_map: std.hash_map.String(usize) = .empty;
     var tasks: std.ArrayList(PrescanTask) = .empty;
+    var need_import_cfg = false;
+    for (specs) |sp| {
+        if (sp.eligible_prescan and (sp.entity == .imports or sp.entity == .refs)) {
+            need_import_cfg = true;
+            break;
+        }
+    }
+    var batch_import_cfg: ?import_config.ImportConfig = if (need_import_cfg)
+        try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
+    else
+        null;
+    const batch_import_cfg_ptr: ?*const import_config.ImportConfig = if (batch_import_cfg) |*c| c else null;
 
     for (cache.entries[0..cache.entry_len]) |entry| {
         if (!entry.loaded_content and !can_zero_read_warm) continue;
@@ -1460,7 +1473,7 @@ fn run_batch_parallel(
                 if (!path_passes_where(sp.where_val, src.path)) continue;
                 if (src.data.len > 0) {
                     if (sp.prefilter.active() and !sp.prefilter.matches(src.data)) continue;
-                    if (sp.entity == .imports and !universal.has_possible_imports(builtin, src.data)) continue;
+                    if (sp.entity == .imports and !universal.has_possible_imports(builtin, src.data, batch_import_cfg_ptr)) continue;
                 }
                 mask |= bit_mask;
             }
@@ -1508,6 +1521,7 @@ fn run_batch_parallel(
 
         const PrescanShared = struct {
             scout: *Scout,
+            import_cfg: ?*const import_config.ImportConfig,
             disk: ?*const tree_module.DiskTree,
             file_bytes_max: u32,
             stop: Stop,
@@ -1669,25 +1683,27 @@ fn run_batch_parallel(
                                 break :blk .{ .calls = res.rows };
                             },
                             .imports => .{
-                                .imports = universal.extract_imports(
+                                .imports = universal.extract_imports_with_config(
                                     w_arena,
                                     t.src.path,
                                     t.src.data,
                                     tree,
                                     t.builtin,
+                                    shared.import_cfg,
                                 ) catch {
                                     shared.oom.store(true, .release);
                                     return;
                                 },
                             },
                             .refs => blk: {
-                                const res = universal.extract_refs_filtered_status(
+                                const res = universal.extract_refs_filtered_status_with_config(
                                     w_arena,
                                     t.src.path,
                                     t.src.data,
                                     tree,
                                     defs,
                                     .{},
+                                    shared.import_cfg,
                                 ) catch {
                                     shared.oom.store(true, .release);
                                     return;
@@ -1744,6 +1760,7 @@ fn run_batch_parallel(
 
         var shared: PrescanShared = .{
             .scout = scout,
+            .import_cfg = batch_import_cfg_ptr,
             .disk = disk_tree,
             .file_bytes_max = scout.effective_bounds().file_limit(false),
             .stop = parse_stop,
@@ -2829,6 +2846,7 @@ const FileScanContext = struct {
     ast_not_inside: []const []const u8,
     name_filter: universal.NameFilter = .{},
     stop: Stop,
+    import_cfg: ?*const import_config.ImportConfig = null,
 };
 
 /// One file the scan parses, with the facts the scan loop decided for it.
@@ -3045,16 +3063,24 @@ fn scan_file(
             .comments = try universal.extract_comments(arena, path, data, tree, defs),
         },
         .imports => .{
-            .imports = try universal.extract_imports(arena, path, data, tree, task.builtin),
+            .imports = try universal.extract_imports_with_config(
+                arena,
+                path,
+                data,
+                tree,
+                task.builtin,
+                context.import_cfg,
+            ),
         },
         .refs => blk: {
-            const res = try universal.extract_refs_filtered_status(
+            const res = try universal.extract_refs_filtered_status_with_config(
                 arena,
                 path,
                 data,
                 tree,
                 defs,
                 context.name_filter,
+                context.import_cfg,
             );
             complete = !res.truncated;
             break :blk .{ .refs = res.rows };
@@ -4271,6 +4297,7 @@ pub const ScanPlanFilter = struct {
     prefilter: LiteralPrefilter,
     compiled_ast: *const std.hash_map.Auto(grammars.Builtin, ast_query.CompiledQuery),
     compile_failed: *const std.hash_map.Auto(grammars.Builtin, void),
+    import_cfg: ?*const import_config.ImportConfig = null,
 
     /// The scope of the query has the file `path`.
     fn has_path(filter: ScanPlanFilter, path: []const u8) bool {
@@ -4474,7 +4501,7 @@ fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?Sca
         return null;
     }
     const builtin = lang_info.builtin orelse return null;
-    if (filter.entity == .imports and !universal.has_possible_imports(builtin, src.data)) {
+    if (filter.entity == .imports and !universal.has_possible_imports(builtin, src.data, filter.import_cfg)) {
         return null;
     }
     if (filter.entity == .pairs and !lang_info.is_zon and
@@ -4793,6 +4820,11 @@ fn scan_entity(
         for (scan_name_filter.leaves) |lf| leaf_filter_set.putAssumeCapacity(lf, {});
         scan_name_filter.leaf_set = &leaf_filter_set;
     }
+    var scan_import_cfg: ?import_config.ImportConfig = if (entity == .imports or entity == .refs)
+        try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
+    else
+        null;
+    const scan_import_cfg_ptr: ?*const import_config.ImportConfig = if (scan_import_cfg) |*c| c else null;
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
@@ -4800,6 +4832,7 @@ fn scan_entity(
         .ast_not_inside = ast_not_inside,
         .name_filter = scan_name_filter,
         .stop = parse_stop,
+        .import_cfg = scan_import_cfg_ptr,
     };
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
     defer prefetch.deinit();
@@ -4822,6 +4855,7 @@ fn scan_entity(
         .prefilter = scan_prefilter,
         .compiled_ast = &compiled_ast,
         .compile_failed = &compile_failed_langs,
+        .import_cfg = scan_import_cfg_ptr,
     };
     const no_content = cache.zero_read_warm and prescan_mask_of(entity) != 0;
     var late: LateFiles = .init(scout.effective_bounds());
@@ -5227,8 +5261,8 @@ fn scan_entity(
         };
 
         // Skip Tree-sitter parse for `imports` when source has no import token for this language.
-        if (entity == .imports and !universal.has_possible_imports(builtin, src.data)) {
-            if (dep_graph.is_code_path(src.path) and !universal.has_import_rule(builtin)) {
+        if (entity == .imports and !universal.has_possible_imports(builtin, src.data, scan_import_cfg_ptr)) {
+            if (dep_graph.is_code_path(src.path) and !universal.has_import_rule(builtin, scan_import_cfg_ptr)) {
                 try record_fallback_note(
                     arena,
                     scout.finder,
