@@ -1330,3 +1330,75 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         );
     }
 }
+
+test "syntax census: the capability line tells the user's parser, outline query and rules" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: RefusedNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .none };
+    var fixture: StoreFixture = undefined;
+    try fixture.init_with(arena, network.network(), compiler.compiler(), false);
+    defer fixture.deinit();
+    const cwd = Io.Dir.cwd();
+    // lua: only the user's outline query, so the built-in parser reads it.
+    const lua = try std.fs.path.join(arena, &.{ fixture.root, "lua", "local" });
+    try cwd.createDirPath(testing.io, try std.fs.path.join(arena, &.{ lua, "queries" }));
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ lua, "queries", "outline.scm" }),
+        .data = "",
+    });
+    // zig: an empty folder, so nothing of the user's reads it.
+    const zig = try std.fs.path.join(arena, &.{ fixture.root, "zig", "local" });
+    try cwd.createDirPath(testing.io, zig);
+    // mylang: the user's parser source and outline query for .myl files.
+    const mylang = try std.fs.path.join(arena, &.{ fixture.root, "mylang", "local" });
+    try cwd.createDirPath(testing.io, try std.fs.path.join(arena, &.{ mylang, "queries" }));
+    try cwd.createDirPath(testing.io, try std.fs.path.join(arena, &.{ mylang, "src" }));
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ mylang, "meta.json" }),
+        .data = "{\"extensions\":[\"myl\"]}",
+    });
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ mylang, "src", "parser.c" }),
+        .data = "",
+    });
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ mylang, "queries", "outline.scm" }),
+        .data = "",
+    });
+    fixture.store.deinit();
+    try fixture.store.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = fixture.root,
+        .network = network.network(),
+        .compiler = compiler.compiler(),
+    });
+    // The project's own import rule names the user's grammar.
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    try project.dir.createDirPath(testing.io, ".ymir/syntax");
+    try project.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/syntax/imports.zon",
+        .data = ".{ .languages = .{ .{ .lang = \"mylang\", .styles = .{.relative_path}, " ++
+            ".separator = \"/\" } } }\n",
+    });
+    const project_root = try project.dir.realPathFileAlloc(testing.io, ".", arena);
+    const taken = try census.count(arena, &.{
+        "a.lua", "b.lua", "c.lua", "d.zig", "e.zig", "f.zig", "g.myl", "h.myl", "i.myl",
+    });
+    census.classify(taken.languages, &fixture.store);
+    const config = try census.import_config_of(arena, testing.io, project_root);
+    try testing.expect(config != null);
+    census.mark_forms(taken.languages, &fixture.store, if (config) |*loaded| loaded else null);
+    var buffer: [census.CAPABILITIES_BYTES_MAX]u8 = undefined;
+    const line = census.format_capabilities(&buffer, taken);
+    try testing.expect(std.mem.find(u8, line, "lua(custom outline)") != null);
+    try testing.expect(std.mem.find(u8, line, "myl(local, custom outline)") != null);
+    try testing.expect(std.mem.find(u8, line, "zig(") == null);
+    try testing.expect(std.mem.find(u8, line, "myl") == std.mem.find(u8, line, "myl(local"));
+    try testing.expect(std.mem.find(u8, line, "no imports") == null);
+    try testing.expect(std.mem.find(u8, line, fixture.root) == null);
+    try testing.expect(std.mem.find(u8, line, project_root) == null);
+}

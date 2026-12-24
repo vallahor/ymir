@@ -1964,12 +1964,6 @@ pub fn run(
             .outcome = outcome,
         });
     }
-    // The drivers open at the first prompt: they start with the texts of this session.
-    try give_bridge_texts(arena, &models, &session_catalog, &.{
-        &claude_driver,
-        &antigravity_driver,
-        &codex_driver,
-    });
     var pin_kv: PinKv = undefined;
     if (global_db) |db| {
         pin_kv = .{ .db = db, .clock = system_clock.clock() };
@@ -2019,6 +2013,21 @@ pub fn run(
 
     var loop = try Loop.init(gpa, io, system_clock.clock(), .{});
     defer loop.deinit();
+    runner.find_wake = .{ .context = &loop, .function = wake_loop };
+    // Before the loop goes: a find, grammar, or offloaded RPC job's thread posts to it at its end.
+    // After `models.halt` (a later defer): the agent's thread reads the census.
+    defer runner.end_jobs();
+    // The project's languages for the grammar offer and the system tail's Syntax line: counted
+    // off the loop from the open on, for a subagent run too.
+    try runner.grammars_census_start();
+    parts_feed.jobs.store(runner.grammar_jobs, .release);
+    // The drivers open at the first prompt: they start with the texts of this session. The first
+    // system text waits a bounded time for the census.
+    try give_bridge_texts(arena, &models, &session_catalog, &.{
+        &claude_driver,
+        &antigravity_driver,
+        &codex_driver,
+    });
     if (subagent_run) |run_row| {
         const loop_wake: agent_module.Wake = .{ .context = &loop, .function = wake_loop };
         models.set_wake(loop_wake);
@@ -2116,14 +2125,7 @@ pub fn run(
     question_card.wake = loop_wake;
     reload_slot.wake = .{ .context = &loop, .function = wake_loop };
     runner.ask_card = &question_card;
-    runner.find_wake = .{ .context = &loop, .function = wake_loop };
     runner.rpc_wake = .{ .context = &loop, .function = wake_loop };
-    // Before the loop goes: a find, grammar, or offloaded RPC job's thread posts to it at its end.
-    defer runner.end_jobs();
-    // The project's languages for the grammar offer: counted off the loop from the open on.
-    try runner.grammars_census_start();
-    // The system tail's Syntax line reads the census; the jobs end after `models.halt`.
-    parts_feed.jobs.store(runner.grammar_jobs, .release);
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
     defer {
@@ -3589,17 +3591,13 @@ const PartsFeed = struct {
     /// The session's grammar jobs, set once the census starts. They live until the runner ends
     /// them, after `models.halt`: the agent's thread and the runner's read them until then.
     jobs: std.atomic.Value(?*GrammarJobs) = .init(null),
-    /// The first prefix waits once for the census: a subagent asks at once.
+    /// The first system text waits once for a running census: a subagent or a bridge asks at
+    /// once.
     census_waited: std.atomic.Value(bool) = .init(false),
-    syntax_state: std.atomic.Value(SyntaxState) = .init(.idle),
-    /// The Syntax line, written once before `syntax_state` is `ready`.
-    syntax_buffer: [census_module.CAPABILITIES_BYTES_MAX]u8 = undefined,
-    syntax_length: u32 = 0,
 
-    const SyntaxState = enum(u8) { idle, writing, ready };
-    /// The first prefix waits at most CENSUS_POLLS_MAX * CENSUS_POLL_MS for the census.
+    /// The first system text waits at most CENSUS_POLLS_MAX * CENSUS_POLL_MS for the census.
     const CENSUS_POLL_MS = 25;
-    const CENSUS_POLLS_MAX: u32 = 40;
+    const CENSUS_POLLS_MAX: u32 = 20;
 
     fn source(feed: *PartsFeed) Native.PartsSource {
         return .{ .context = feed, .fresh_fn = fresh };
@@ -3620,46 +3618,33 @@ const PartsFeed = struct {
         var date_buffer: [24]u8 = undefined;
         const stamp = session.rfc3339_ms(&date_buffer, feed.clock.wall_ms());
         parts.date = try arena.dupe(u8, stamp[0..10]);
-        parts.syntax_capabilities = feed.syntax_line();
+        parts.syntax_capabilities = try feed.syntax_line(arena);
     }
 
-    /// The Syntax line of the census; "": none yet, or the census has no language.
-    fn syntax_line(feed: *PartsFeed) []const u8 {
-        switch (feed.syntax_state.load(.acquire)) {
-            .ready => return feed.syntax_buffer[0..feed.syntax_length],
-            .writing => return "",
-            .idle => {},
-        }
+    /// The Syntax line of the census at each system text, so a fold or a rewind pins the
+    /// statuses of now (an install); "": no census, not ended, or no language.
+    fn syntax_line(feed: *PartsFeed, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
         const jobs = feed.jobs.load(.acquire) orelse return "";
-        if (!feed.census_ended(jobs)) return "";
-        if (feed.syntax_state.cmpxchgStrong(.idle, .writing, .acq_rel, .acquire)) |state| {
-            return switch (state) {
-                .ready => feed.syntax_buffer[0..feed.syntax_length],
-                .idle, .writing => "",
-            };
-        }
-        // The census thread wrote `jobs.census` before its state was `ended`.
-        const line = census_module.format_capabilities(&feed.syntax_buffer, jobs.census);
-        feed.syntax_length = @intCast(line.len);
-        feed.syntax_state.store(.ready, .release);
-        return line;
+        feed.wait_census(jobs);
+        var buffer: [census_module.CAPABILITIES_BYTES_MAX]u8 = undefined;
+        return arena.dupe(u8, jobs.capabilities(&buffer));
     }
 
-    /// Whether the census ended; the first call waits a bounded time for it.
-    fn census_ended(feed: *PartsFeed, jobs: *GrammarJobs) bool {
-        if (jobs.census_state.load(.acquire) == .ended) return true;
-        if (feed.census_waited.swap(true, .acq_rel)) return false;
+    /// The first call waits a bounded time for a running census; a census that did not start
+    /// (busy) or ended is not waited for.
+    fn wait_census(feed: *PartsFeed, jobs: *GrammarJobs) void {
+        if (!jobs.census_running()) return;
+        if (feed.census_waited.swap(true, .acq_rel)) return;
         var polls: u32 = 0;
         while (polls < CENSUS_POLLS_MAX) : (polls += 1) {
             feed.io.sleep(.fromMilliseconds(CENSUS_POLL_MS), .awake) catch |err| switch (err) {
                 error.Canceled => {
                     feed.io.recancel();
-                    return false;
+                    return;
                 },
             };
-            if (jobs.census_state.load(.acquire) == .ended) return true;
+            if (!jobs.census_running()) return;
         }
-        return false;
     }
 };
 
@@ -17666,4 +17651,61 @@ test "runner process: an off sandbox starts no proxy; a swap reloads the profile
     try testing.expectEqual(Profile.NetMode.off, network.proxy_mode);
     const off_verdict = network.verdict(io, .proxy, null, false, "three.example", 443);
     try testing.expectEqual(net.Decision.deny, off_verdict.decision);
+}
+
+test "runner process: the parts feed gives the census's Syntax line to a bridged system text" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var system_clock: SystemClock = .init(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/main.zig", .data = "const a = 1;\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, "root", arena);
+    // A repository of its own: the census counts the tracked files.
+    for ([_][]const []const u8{ &.{ "init", "-q" }, &.{ "add", "-A" } }) |args| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ "git", "-C", root });
+        try argv.appendSlice(arena, args);
+        const result = try std.process.run(arena, testing.io, .{ .argv = argv.items });
+        if (!result.term.eql(.success)) return error.TestGitFailed;
+    }
+    var feed: PartsFeed = .{
+        .io = io,
+        .clock = system_clock.clock(),
+        .launch = root,
+        .home = root,
+    };
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .head = "H",
+        .parts = .{ .cwd = root, .date = "2026-12-24" },
+        .keepwarm = false,
+        .parts_source = feed.source(),
+    });
+    defer models.deinit();
+    // No census: no Syntax line.
+    try testing.expect(std.mem.find(u8, try models.bridge_system(arena), "\nSyntax: ") == null);
+    const jobs = try GrammarJobs.create(gpa, io, null, root, .none);
+    defer jobs.destroy();
+    feed.jobs.store(jobs, .release);
+    // A census that did not start is not waited for, and gives no line.
+    try testing.expect(std.mem.find(u8, try models.bridge_system(arena), "\nSyntax: ") == null);
+    try testing.expect(!feed.census_waited.load(.acquire));
+    try jobs.start_census();
+    var polls: u32 = 0;
+    while (jobs.census_running() and polls < 500) : (polls += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(!jobs.census_running());
+    const system = try models.bridge_system(arena);
+    try testing.expect(std.mem.find(u8, system, "\nSyntax: AST: zig\n") != null);
 }

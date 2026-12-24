@@ -32,6 +32,8 @@ census_thread: ?std.Thread = null,
 census_arena: std.heap.ArenaAllocator,
 /// Written by the census thread before `ended`.
 census: census_module.Census = .{ .languages = &.{}, .files = 0, .truncated = false },
+/// Held by the loop's status writes after `ended` and by a reader on another thread.
+census_mutex: std.Io.Mutex = .init,
 /// The JSON-RPC ids of the status requests that wait for the census; owned by `gpa`.
 waiting: std.ArrayList([]u8) = .empty,
 
@@ -190,9 +192,28 @@ pub fn release_install(jobs: *Jobs) void {
 /// A grammar the install put in the store: the census shows it installed from now on.
 pub fn mark_installed(jobs: *Jobs, name: []const u8) void {
     if (jobs.census_state.load(.acquire) != .ended) return;
+    jobs.census_mutex.lockUncancelable(jobs.io);
+    defer jobs.census_mutex.unlock(jobs.io);
     for (jobs.census.languages) |*language| {
         if (std.mem.eql(u8, language.name, name)) language.status = .installed;
     }
+}
+
+/// Whether the census thread runs now.
+pub fn census_running(jobs: *Jobs) bool {
+    return jobs.census_state.load(.acquire) == .running;
+}
+
+/// The syntax capability line of the ended census (`census.format_capabilities`) in `buffer`;
+/// "": the census did not end. Any thread may call it: it reads the statuses under the lock.
+pub fn capabilities(
+    jobs: *Jobs,
+    buffer: *[census_module.CAPABILITIES_BYTES_MAX]u8,
+) []const u8 {
+    if (jobs.census_state.load(.acquire) != .ended) return "";
+    jobs.census_mutex.lockUncancelable(jobs.io);
+    defer jobs.census_mutex.unlock(jobs.io);
+    return census_module.format_capabilities(buffer, jobs.census);
 }
 
 pub fn step_of(jobs: *const Jobs, index: u32) Step {

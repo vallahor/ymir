@@ -14,6 +14,7 @@ const Io = std.Io;
 const grammars = @import("grammars.zig");
 const Store = @import("installer.zig");
 const ImportConfig = @import("import_config.zig").ImportConfig;
+const DiskTree = @import("../scout/tree.zig").DiskTree;
 const Stop = @import("../search/stop.zig");
 const glob_match = @import("../platform/glob.zig").pattern_match;
 /// The most files one census counts; the rest are not read.
@@ -137,10 +138,14 @@ pub const Language = struct {
     version: []const u8 = "",
     /// A pinned grammar: the bytes an install downloads; else 0.
     bytes: u32 = 0,
-    /// The user's own grammar (`<id>/local/` in the store) reads it.
+    /// The user's own parser (`<id>/local/` in the store) reads it.
     local: bool = false,
     /// The user's own outline query (`<id>/local/queries/outline.scm`) gives its definitions.
     custom_outline: bool = false,
+    /// An outline query (the product's or the user's own) gives its definitions.
+    outline: bool = false,
+    /// An import rule (the merged `imports.zon`) gives its imports.
+    imports: bool = false,
 };
 
 pub const Census = struct {
@@ -168,10 +173,9 @@ pub fn take(
     const listed = try listed_files(arena, io, stop, root);
     var census = try count_files(arena, listed.files);
     if (listed.truncated) census.truncated = true;
-    if (store) |grammar_store| {
-        classify(census.languages, grammar_store);
-        mark_local(census.languages, io, grammar_store.root);
-    }
+    if (store) |grammar_store| classify(census.languages, grammar_store);
+    const config = try import_config_of(arena, io, root);
+    mark_forms(census.languages, store, if (config) |*loaded| loaded else null);
     return census;
 }
 
@@ -544,61 +548,76 @@ pub fn classify(languages: []Language, store: *Store) void {
     }
 }
 
-/// Marks the languages that the user's own grammar in the store at `store_root` reads, and the
-/// ones with the user's own outline query. Only a user grammar with its own outline query
-/// installs an id with no known grammar (`Store.has_installed`).
-pub fn mark_local(languages: []Language, io: Io, store_root: []const u8) void {
+/// The import rules of the project at `root`: the defaults merged with the user's and the
+/// project's `imports.zon`. Null: the folder did not open, so the defaults count.
+pub fn import_config_of(arena: std.mem.Allocator, io: Io, root: []const u8) Error!?ImportConfig {
+    var dir = Io.Dir.cwd().openDir(io, root, .{}) catch return null;
+    defer dir.close(io);
+    var disk: DiskTree = .{ .io = io, .root = dir };
+    return try ImportConfig.load(io, arena, disk.tree(), null);
+}
+
+/// Marks what reads each language: the user's own parser and outline query (the store's
+/// facts), an outline query, and an import rule (`config`; null: the default rules). The
+/// grammar's name is the user's folder when a user grammar has the language, else its id.
+pub fn mark_forms(languages: []Language, store: ?*Store, config: ?*const ImportConfig) void {
     for (languages) |*language| {
-        switch (language.status) {
-            .missing, .unknown => continue,
-            .builtin, .installed => {},
+        var id = language.name;
+        if (store) |grammar_store| {
+            if (extension_of(language.name)) |extension| {
+                if (grammar_store.user_facts(extension)) |facts| {
+                    id = facts.id;
+                    // A built-in id with no parser of the user's reads with the built-in parser.
+                    const builtin_parser = if (grammars.known_of_id(facts.id)) |known|
+                        known == .builtin
+                    else
+                        false;
+                    language.local = facts.parser;
+                    language.custom_outline = facts.custom_outline and
+                        (facts.parser or builtin_parser);
+                }
+            }
         }
-        if (grammars.known_of_id(language.name) == null) {
-            assert(language.status == .installed);
-            language.local = true;
-            language.custom_outline = true;
-            continue;
-        }
-        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-        language.local = store_has(io, &buffer, &.{ store_root, language.name, "local" });
-        if (!language.local) continue;
-        language.custom_outline = store_has(io, &buffer, &.{
-            store_root,
-            language.name,
-            "local",
-            "queries",
-            "outline.scm",
-        });
+        const product_outline = if (grammars.known_of_id(id)) |known|
+            grammars.outline_of(known).len > 0
+        else
+            false;
+        language.outline = language.custom_outline or product_outline;
+        const rule = if (config) |loaded| loaded.get(id) else ImportConfig.default_rule(id);
+        language.imports = if (rule) |found| found.has_imports() else false;
     }
 }
 
-/// Whether the path that `parts` join to is there.
-fn store_has(io: Io, buffer: []u8, parts: []const []const u8) bool {
-    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    // A path longer than the buffer names no file the store made.
-    const path = std.fs.path.join(fixed.allocator(), parts) catch |err| switch (err) {
-        error.OutOfMemory => return false,
-    };
-    Io.Dir.cwd().access(io, path, .{}) catch return false;
-    return true;
+/// The extension a user grammar of the language names: the census name of a language with no
+/// known grammar, else the grammar's first extension; null: the grammar has none.
+fn extension_of(name: []const u8) ?[]const u8 {
+    const known = grammars.known_of_id(name) orelse return name;
+    const extensions = grammars.extensions_of(known);
+    return if (extensions.len > 0) extensions[0] else null;
 }
 
 /// The longest syntax capability line (`format_capabilities`).
 pub const CAPABILITIES_BYTES_MAX: u32 = 320;
-/// The end of the AST list in the line: the approximate list keeps room after it.
-const AST_END_MAX: u32 = 130;
-/// The end of the approximate list in the line: the lists of limited forms keep room after it.
-const APPROXIMATE_END_MAX: u32 = 280;
 /// The bytes of " +NN" kept free at the end of each list: the count of the names left out.
 const MORE_BYTES_MAX: u32 = 4;
+const AST_HEADER = "AST: ";
 const APPROXIMATE_HEADER = "approximate (no grammar; install under " ++
     "~/.ymir/grammars/<id>/local/ or use grep{}): ";
+const NO_OUTLINE_HEADER = "no outline: ";
+const NO_IMPORTS_HEADER = "no imports: ";
+/// The end of each list in the line: each later list keeps room for its header and count.
+const AST_END_MAX: u32 = 130;
+const APPROXIMATE_END_MAX: u32 = 280;
+const NO_OUTLINE_END_MAX: u32 = 302;
 
 comptime {
     assert(LANGUAGES_MAX < 100);
-    assert(AST_END_MAX < APPROXIMATE_END_MAX);
-    assert(APPROXIMATE_END_MAX < CAPABILITIES_BYTES_MAX);
-    assert(AST_END_MAX + 2 + APPROXIMATE_HEADER.len + MORE_BYTES_MAX < APPROXIMATE_END_MAX);
+    assert(AST_HEADER.len + MORE_BYTES_MAX <= AST_END_MAX);
+    assert(AST_END_MAX + 2 + APPROXIMATE_HEADER.len + MORE_BYTES_MAX <= APPROXIMATE_END_MAX);
+    assert(APPROXIMATE_END_MAX + 2 + NO_OUTLINE_HEADER.len + MORE_BYTES_MAX <=
+        NO_OUTLINE_END_MAX);
+    assert(NO_OUTLINE_END_MAX + 2 + NO_IMPORTS_HEADER.len + MORE_BYTES_MAX <=
+        CAPABILITIES_BYTES_MAX);
 }
 
 /// The lists of the capability line, in the order of the line.
@@ -609,15 +628,15 @@ const List = enum {
     approximate,
     /// A grammar reads it, but no outline query gives its definitions.
     no_outline,
-    /// A grammar and an outline read it, but no import rule (`imports.zon`) gives its imports.
+    /// A grammar and an outline read it, but no import rule gives its imports.
     no_imports,
 
     fn header(list: List) []const u8 {
         return switch (list) {
-            .ast => "AST: ",
+            .ast => AST_HEADER,
             .approximate => APPROXIMATE_HEADER,
-            .no_outline => "no outline: ",
-            .no_imports => "no imports: ",
+            .no_outline => NO_OUTLINE_HEADER,
+            .no_imports => NO_IMPORTS_HEADER,
         };
     }
 
@@ -625,7 +644,8 @@ const List = enum {
         return switch (list) {
             .ast => AST_END_MAX,
             .approximate => APPROXIMATE_END_MAX,
-            .no_outline, .no_imports => CAPABILITIES_BYTES_MAX,
+            .no_outline => NO_OUTLINE_END_MAX,
+            .no_imports => CAPABILITIES_BYTES_MAX,
         };
     }
 };
@@ -655,9 +675,6 @@ fn mark_of(language: Language, list: List) ?Mark {
         .builtin, .installed => true,
         .missing, .unknown => false,
     };
-    const known = grammars.known_of_id(language.name);
-    const no_outline = !language.custom_outline and
-        (if (known) |grammar| grammars.outline_of(grammar).len == 0 else false);
     switch (list) {
         .ast => {
             if (!ast) return null;
@@ -671,13 +688,20 @@ fn mark_of(language: Language, list: List) ?Mark {
             .missing => .pinned,
             .unknown => .plain,
         },
-        .no_outline => return if (ast and no_outline) .plain else null,
-        .no_imports => {
-            if (!ast or no_outline) return null;
-            const rule = ImportConfig.default_rule(language.name) orelse return .plain;
-            return if (rule.has_imports()) null else .plain;
-        },
+        .no_outline => return if (ast and !language.outline) .plain else null,
+        .no_imports => return if (ast and language.outline and !language.imports) .plain else null,
     }
+}
+
+/// Whether a name may go in the system tail: an extension from a file name can hold any byte.
+fn plain_name(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |byte| {
+        const plain = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or
+            byte == '+' or byte == '#' or byte == '.';
+        if (!plain) return false;
+    }
+    return true;
 }
 
 fn append(buffer: *[CAPABILITIES_BYTES_MAX]u8, length: *u32, text: []const u8) void {
@@ -687,7 +711,7 @@ fn append(buffer: *[CAPABILITIES_BYTES_MAX]u8, length: *u32, text: []const u8) v
 }
 
 /// One line on the syntax of the project for the system tail: the languages a grammar reads
-/// (with the user's own grammar and outline query marked), the languages read approximately
+/// (with the user's own parser and outline query marked), the languages read approximately
 /// (no grammar installed), and the forms a grammar lacks. In the census order, at most
 /// CAPABILITIES_BYTES_MAX bytes (a list that is cut ends with the count left out), and no path.
 /// "": the census has no language.
@@ -698,6 +722,7 @@ pub fn format_capabilities(buffer: *[CAPABILITIES_BYTES_MAX]u8, census: Census) 
         var shown: u32 = 0;
         var left_out: u32 = 0;
         for (census.languages) |language| {
+            if (!plain_name(language.name)) continue;
             const mark = mark_of(language, list) orelse continue;
             const lead: []const u8 = if (shown > 0) ", " else if (length > 0) "; " else "";
             const header = if (shown > 0) "" else list.header();
@@ -712,9 +737,16 @@ pub fn format_capabilities(buffer: *[CAPABILITIES_BYTES_MAX]u8, census: Census) 
             append(buffer, &length, mark.text());
             shown += 1;
         }
-        if (shown > 0 and left_out > 0) {
+        if (left_out > 0) {
+            // Each list starts with room for its header and the count (the comptime asserts).
+            if (shown == 0) {
+                append(buffer, &length, if (length > 0) "; " else "");
+                append(buffer, &length, list.header());
+            }
             var more: [MORE_BYTES_MAX]u8 = undefined;
-            append(buffer, &length, std.mem.print(&more, " +{d}", .{left_out}) catch unreachable);
+            const lead = if (shown > 0) " +" else "+";
+            const tally = std.mem.print(&more, "{s}{d}", .{ lead, left_out }) catch unreachable;
+            append(buffer, &length, tally);
         }
     }
     assert(length <= CAPABILITIES_BYTES_MAX);
@@ -959,21 +991,46 @@ test "census: at most FILES_MAX files and LANGUAGES_MAX languages are counted" {
 
 test "census capabilities: built in, a local grammar, a custom outline, approximate and limited" {
     var languages = [_]Language{
-        .{ .name = "zig", .status = .builtin, .files = 40 },
-        .{ .name = "lua", .status = .builtin, .files = 9, .local = true, .custom_outline = true },
+        .{ .name = "zig", .status = .builtin, .files = 40, .outline = true, .imports = true },
+        .{
+            .name = "lua",
+            .status = .builtin,
+            .files = 9,
+            .local = true,
+            .custom_outline = true,
+            .outline = true,
+            .imports = true,
+        },
+        .{
+            .name = "c",
+            .status = .builtin,
+            .files = 8,
+            .custom_outline = true,
+            .outline = true,
+            .imports = true,
+        },
         .{ .name = "bash", .status = .builtin, .files = 5 },
-        .{ .name = "json", .status = .builtin, .files = 4 },
-        .{ .name = "hs", .status = .installed, .files = 3, .local = true, .custom_outline = true },
+        .{ .name = "json", .status = .builtin, .files = 4, .outline = true },
+        .{
+            .name = "hs",
+            .status = .installed,
+            .files = 3,
+            .local = true,
+            .custom_outline = true,
+            .outline = true,
+        },
         .{ .name = "swift", .status = .missing, .files = 3 },
         .{ .name = "xyz", .status = .unknown, .files = 7 },
+        .{ .name = "bad\nname", .status = .unknown, .files = 3 },
     };
-    const census: Census = .{ .languages = &languages, .files = 71, .truncated = false };
+    const census: Census = .{ .languages = &languages, .files = 82, .truncated = false };
     var buffer: [CAPABILITIES_BYTES_MAX]u8 = undefined;
     const line = format_capabilities(&buffer, census);
     try testing.expectEqualStrings(
-        "AST: zig, lua(local, custom outline), bash, json, hs(local, custom outline); " ++
-            "approximate (no grammar; install under ~/.ymir/grammars/<id>/local/ or use " ++
-            "grep{}): swift(pinned), xyz; no outline: bash; no imports: json, hs",
+        "AST: zig, lua(local, custom outline), c(custom outline), bash, json, " ++
+            "hs(local, custom outline); approximate (no grammar; install under " ++
+            "~/.ymir/grammars/<id>/local/ or use grep{}): swift(pinned), xyz; " ++
+            "no outline: bash; no imports: json, hs",
         line,
     );
     var again: [CAPABILITIES_BYTES_MAX]u8 = undefined;
@@ -1017,40 +1074,34 @@ test "census capabilities: LANGUAGES_MAX long names stay in the bound with the c
     try testing.expect(std.mem.count(u8, line, " +") >= 2);
 }
 
-test "census capabilities: the user's local grammars and outline queries, and no store path" {
+test "census capabilities: a list with no room keeps its header and the count" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "lua/local/queries");
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "lua/local/queries/outline.scm",
-        .data = "(function_declaration name: (_) @name) @item\n",
-    });
-    try tmp.dir.createDirPath(testing.io, "zig/local");
-    const store_root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    var languages = [_]Language{
-        .{ .name = "zig", .status = .builtin, .files = 9 },
-        .{ .name = "lua", .status = .builtin, .files = 8 },
-        .{ .name = "go", .status = .builtin, .files = 7 },
-        .{ .name = "hs", .status = .installed, .files = 6 },
-        .{ .name = "xyz", .status = .unknown, .files = 5 },
-    };
-    mark_local(&languages, testing.io, store_root);
-    try testing.expect(languages[0].local and !languages[0].custom_outline);
-    try testing.expect(languages[1].local and languages[1].custom_outline);
-    try testing.expect(!languages[2].local and !languages[2].custom_outline);
-    try testing.expect(languages[3].local and languages[3].custom_outline);
-    try testing.expect(!languages[4].local and !languages[4].custom_outline);
-    const census: Census = .{ .languages = &languages, .files = 35, .truncated = false };
+    var languages: [LANGUAGES_MAX]Language = undefined;
+    for (&languages, 0..) |*language, index| {
+        const last = index + 1 == LANGUAGES_MAX;
+        language.* = .{
+            .name = try arena.print("language{d:0>8}", .{index}),
+            .status = .installed,
+            .files = 3,
+            .outline = last,
+        };
+    }
+    const census: Census = .{ .languages = &languages, .files = 96, .truncated = false };
     var buffer: [CAPABILITIES_BYTES_MAX]u8 = undefined;
     const line = format_capabilities(&buffer, census);
-    try testing.expectEqualStrings(
-        "AST: zig(local), lua(local, custom outline), go, hs(local, custom outline); " ++
-            "approximate (no grammar; install under ~/.ymir/grammars/<id>/local/ or use " ++
-            "grep{}): xyz; no imports: hs",
-        line,
-    );
-    try testing.expect(std.mem.find(u8, line, store_root) == null);
+    try testing.expect(line.len <= CAPABILITIES_BYTES_MAX);
+    try testing.expect(std.mem.endsWith(u8, line, " +22; no imports: +1"));
+}
+
+test "census capabilities: the outline and the import rules come from the data" {
+    var languages = [_]Language{
+        .{ .name = "zig", .status = .builtin, .files = 9 },
+        .{ .name = "xyz", .status = .unknown, .files = 5 },
+    };
+    mark_forms(&languages, null, null);
+    try testing.expect(languages[0].outline and languages[0].imports);
+    try testing.expect(!languages[0].local and !languages[0].custom_outline);
+    try testing.expect(!languages[1].outline and !languages[1].imports);
 }

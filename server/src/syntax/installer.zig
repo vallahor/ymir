@@ -444,6 +444,50 @@ pub fn has_installed(store: *Store, extension: []const u8) bool {
     return store.exists(library_path);
 }
 
+/// What the user's own grammar for an extension (`<id>/local/`) gives.
+pub const UserFacts = struct {
+    /// The folder name: the grammar's name in the import rules. It lives as long as the store.
+    id: []const u8,
+    /// The user's own parser reads the files: a library, or a `src/parser.c` to compile.
+    parser: bool,
+    /// The user's own outline query is there, and no load found it invalid.
+    custom_outline: bool,
+};
+
+/// The facts of the user's own grammar for `extension`; null: no user grammar has it.
+pub fn user_facts(store: *Store, extension: []const u8) ?UserFacts {
+    if (extension.len == 0) return null;
+    var buffer: [4096]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const scratch = fixed.allocator();
+    store.mutex.lockUncancelable(store.io);
+    defer store.mutex.unlock(store.io);
+    const index = store.find_user(extension) orelse return null;
+    const slot = store.slots[index];
+    // A path longer than the buffer names no file the store made.
+    const local = std.fs.path.join(scratch, &.{ store.root, slot.id, "local" }) catch |err|
+        switch (err) {
+            error.OutOfMemory => return null,
+        };
+    const library = std.fs.path.join(scratch, &.{ local, library_name(store.os) }) catch |err|
+        switch (err) {
+            error.OutOfMemory => return null,
+        };
+    const source = std.fs.path.join(scratch, &.{ local, "src", "parser.c" }) catch |err|
+        switch (err) {
+            error.OutOfMemory => return null,
+        };
+    const query = std.fs.path.join(scratch, &.{ local, "queries", "outline.scm" }) catch |err|
+        switch (err) {
+            error.OutOfMemory => return null,
+        };
+    return .{
+        .id = slot.id,
+        .parser = store.exists(library) or store.exists(source),
+        .custom_outline = !slot.invalid_custom_outline and store.exists(query),
+    };
+}
+
 /// Whether the library of a pinned grammar's current version is in the store, with an outline
 /// query or not. Nothing is loaded.
 pub fn has_library(store: *Store, download: Download) bool {
