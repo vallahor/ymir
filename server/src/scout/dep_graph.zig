@@ -818,6 +818,21 @@ const IntoFile = struct {
         if (index.inside.contains(leaf) or file.bindings.contains(leaf)) return true;
         return index.inside.contains(universal.split_callee_parts(call.resolved_callee).leaf);
     }
+    /// False when an import binds the first name of `text`, the resolver has no file for it, and
+    /// its text does not name a folder or file of `path`: `std.mem.find`, `react.memo`.
+    fn may_reach(file: *const IntoFile, text: []const u8, path: []const u8) bool {
+        const binding = file.bindings.get(first_name(text)) orelse return true;
+        if (file.imported[binding.import].len > 0) return true;
+        const target = file.extracted.facts.imports[binding.import].target;
+        var words = std.mem.tokenizeAny(u8, target, "/.:\\{}, ;\"'@");
+        while (words.next()) |word| {
+            var parts = std.mem.tokenizeScalar(u8, path, '/');
+            while (parts.next()) |part| {
+                if (std.mem.eql(u8, std.fs.path.stem(part), word)) return true;
+            }
+        }
+        return false;
+    }
 };
 
 const Proof = struct { via: Via, place: IntoIndex.Place, name: []const u8 };
@@ -908,7 +923,7 @@ const IntoJoin = struct {
                 .chain, .name, .text => {},
             };
         }
-        return null;
+        return join.name_proof(file, call, receiver, leaf);
     }
 
     /// The proof of a call whose callee has only names: `f`, `kit.f`, `ctx.f`.
@@ -961,6 +976,38 @@ const IntoJoin = struct {
         };
         return .{ .via = .type, .place = place, .name = leaf };
     }
+    /// The proof by the name: nothing outside `into` defines it, and no type or import of the call
+    /// names another place. A method of the language or of a library can have the same name, so a
+    /// receiver must have the type or name the type or the module, and `f()` is no method.
+    fn name_proof(
+        join: IntoJoin,
+        file: *const IntoFile,
+        call: universal.CallRow,
+        receiver: []const u8,
+        leaf: []const u8,
+    ) ?Proof {
+        const index = join.index;
+        if (!index.is_complete or index.outside.contains(leaf)) return null;
+        const places = index.inside.getPtr(leaf) orelse return null;
+        var place = places.items[0];
+        if (file.type_of(receiver, call.line)) |typed| {
+            const owner = universal.split_callee_parts(typed.type_name).leaf;
+            place = index.find_method(leaf, owner, file.path) orelse return null;
+            if (!file.may_reach(typed.type_name, place.path)) return null;
+        } else if (receiver.len == 0) {
+            // A global of the language can have the name too: an import or the folder tells.
+            const is_near = std.mem.eql(u8, dir_name(file.path), dir_name(place.path));
+            if (place.owner.len > 0) return null;
+            if (!is_near and !file.bindings.contains(leaf)) return null;
+        } else if (!file.names_place(receiver, place)) return null;
+        if (!file.may_reach(if (receiver.len > 0) receiver else leaf, place.path)) return null;
+        for (places.items) |other| {
+            const same = std.mem.eql(u8, other.owner, place.owner) and
+                (place.owner.len > 0 or std.mem.eql(u8, other.path, place.path));
+            if (!same) return null;
+        }
+        return .{ .via = .name, .place = place, .name = leaf };
+    }
 };
 
 fn covers_whole_repo(req: QueryRequest) bool {
@@ -992,16 +1039,22 @@ fn execute_into(
     var truncated = found.truncated;
 
     var index: IntoIndex = .{ .into = into };
+    var rest: std.ArrayList(file_query.DiscoveredFile) = .empty;
     if (req.into_kind == .calls) {
+        // A name is only in `into` when no file of the repository, read or not, defines it.
         const all = if (covers_whole_repo(req))
             found
         else
             try discover_path(io, arena, root_dir, .{ .table = req.table }, ".", bounds);
         truncated = truncated or all.truncated;
         index.is_complete = !all.truncated;
+        var seen: std.hash_map.String(void) = .empty;
+        for (found.files) |file| try seen.put(arena, file.path, {});
         var inside: std.ArrayList(file_query.DiscoveredFile) = .empty;
         for (all.files) |file| {
-            if (index.covers(file.path)) try inside.append(arena, file);
+            if (index.covers(file.path)) {
+                try inside.append(arena, file);
+            } else if (!seen.contains(file.path)) try rest.append(arena, file);
         }
         try index.add_files(io, arena, &worker_arenas, inside.items, req.stop);
     }
@@ -1011,6 +1064,10 @@ fn execute_into(
         .highlighter = &highlighter,
         .index = &index,
     }, req.stop);
+    for (files, extracted) |file, one| {
+        if (!index.covers(file.path)) try index.add(arena, file.path, one);
+    }
+    try index.add_files(io, arena, &worker_arenas, rest.items, req.stop);
 
     var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
     const tree = req.tree orelse disk.tree();
@@ -1054,16 +1111,43 @@ fn execute_into(
         }
         for (one.rows, 0..) |call, at| {
             if (!file.may_hit(&index, call)) continue;
-            if (one.used_fallback) continue;
-            const proof = (try join.proof_of(&file, source_file.content, at)) orelse continue;
-            const target = try target_of(arena, proof.place, proof.name);
-            const row = try call_into_row(join, file.path, call, target, proof.via);
+            const leaf = universal.split_callee_parts(call.callee).leaf;
+            const places = index.inside.getPtr(leaf);
+            var via: Via = .text;
+            var target: ?[]const u8 = null;
+            if (one.used_fallback) {
+                const known = places orelse continue;
+                if (known.items.len == 1 and !index.outside.contains(leaf)) {
+                    target = try target_of(arena, known.items[0], leaf);
+                }
+            } else if (try join.proof_of(&file, source_file.content, at)) |proof| {
+                via = proof.via;
+                target = try target_of(arena, proof.place, proof.name);
+            } else {
+                if (places == null) continue;
+                const receiver = receiver_text(source_file.content, call, leaf);
+                // The file, or a module outside the repository, defines another one.
+                const is_own = file.defined.contains(leaf) and !index.covers(file.path);
+                if (receiver.len == 0 and is_own) continue;
+                const head = if (receiver.len > 0) receiver else leaf;
+                if (!file.may_reach(head, places.?.items[0].path)) continue;
+                const slot = try counts.unproved.getOrPutValue(arena, language, .{});
+                slot.value_ptr.count += 1;
+                const names = &slot.value_ptr.names;
+                if (names.items.len >= INTO_NAMES_SHOWN_MAX) continue;
+                for (names.items) |name| {
+                    if (std.mem.eql(u8, name, leaf)) break;
+                } else try names.append(arena, try arena.dupe(u8, leaf));
+                continue;
+            }
+            const row = try call_into_row(join, file.path, call, target, via);
             if (!file_query.matches_where_precheck(row, req.where)) continue;
             if (rows.items.len >= INTO_ROWS_MAX) {
                 truncated = true;
                 break :scan;
             }
             try rows.append(arena, row);
+            if (via == .text) try IntoCounts.add(arena, &counts.text, language);
         }
     }
     const is_refs = req.into_kind == .refs;
