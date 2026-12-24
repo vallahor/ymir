@@ -1412,17 +1412,20 @@ pub fn is_files_top_filter(key: []const u8) bool {
 
 /// Known query table columns that models commonly misplace at top-level instead of inside `where`.
 const QUERY_TABLE_COLUMNS = std.StaticStringMap(void).initComptime(.{
-    .{ "name", {} },      .{ "dir", {} },       .{ "kind", {} },      .{ "depth", {} },     .{ "line", {} },
-    .{ "end_line", {} },  .{ "enclosing", {} }, .{ "signature", {} }, .{ "text", {} },      .{ "bytes", {} },
-    .{ "lines", {} },     .{ "ext", {} },       .{ "mtime", {} },     .{ "frecency", {} },  .{ "ignored", {} },
-    .{ "tree_size", {} }, .{ "target", {} },    .{ "key", {} },       .{ "key_path", {} },  .{ "node_kind", {} },
-    .{ "level", {} },     .{ "heading", {} },   .{ "parent", {} },    .{ "pid", {} },       .{ "ppid", {} },
-    .{ "pgid", {} },      .{ "state", {} },     .{ "etime", {} },     .{ "rss_kb", {} },    .{ "cmd", {} },
-    .{ "job", {} },       .{ "owned", {} },     .{ "source", {} },    .{ "col", {} },       .{ "severity", {} },
-    .{ "code", {} },      .{ "message", {} },   .{ "sender", {} },    .{ "recipient", {} }, .{ "author", {} },
-    .{ "status", {} },    .{ "role", {} },      .{ "title", {} },     .{ "plan", {} },      .{ "step", {} },
-    .{ "run", {} },       .{ "hash", {} },      .{ "subject", {} },   .{ "date", {} },      .{ "branch", {} },
-    .{ "caller", {} },    .{ "type", {} },
+    .{ "name", {} },      .{ "dir", {} },      .{ "kind", {} },      .{ "depth", {} },
+    .{ "line", {} },      .{ "end_line", {} }, .{ "enclosing", {} }, .{ "enclosing_type", {} },
+    .{ "signature", {} }, .{ "text", {} },     .{ "bytes", {} },     .{ "lines", {} },
+    .{ "ext", {} },       .{ "mtime", {} },    .{ "frecency", {} },  .{ "ignored", {} },
+    .{ "tree_size", {} }, .{ "target", {} },   .{ "key", {} },       .{ "key_path", {} },
+    .{ "node_kind", {} }, .{ "level", {} },    .{ "heading", {} },   .{ "parent", {} },
+    .{ "pid", {} },       .{ "ppid", {} },     .{ "pgid", {} },      .{ "state", {} },
+    .{ "etime", {} },     .{ "rss_kb", {} },   .{ "cmd", {} },       .{ "job", {} },
+    .{ "owned", {} },     .{ "source", {} },   .{ "col", {} },       .{ "severity", {} },
+    .{ "code", {} },      .{ "message", {} },  .{ "sender", {} },    .{ "recipient", {} },
+    .{ "author", {} },    .{ "status", {} },   .{ "role", {} },      .{ "title", {} },
+    .{ "plan", {} },      .{ "step", {} },     .{ "run", {} },       .{ "hash", {} },
+    .{ "subject", {} },   .{ "date", {} },     .{ "branch", {} },    .{ "caller", {} },
+    .{ "type", {} },
 });
 
 const COLLECTION_OP_HINTS = std.StaticStringMap([]const u8).initComptime(.{

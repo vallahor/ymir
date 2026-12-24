@@ -55,7 +55,7 @@
 (mod_item
   (visibility_modifier)? @context
   "mod" @context
-  name: (_) @name) @item
+  name: (_) @name) @item.module
 
 (type_item
   (visibility_modifier)? @context

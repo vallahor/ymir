@@ -120,6 +120,7 @@
             .alias_fields = .{"alias"},
             .alias_stop_nodes = .{"namespace_use_group"},
             .unwrap_alias_target = true,
+            .ref_ident_nodes = .{ "name", "variable_name" },
         },
         .{
             .lang = "c",
@@ -147,6 +148,31 @@
         .{
             .lang = "csharp",
             .styles = .{},
+            .strip_prefixes = .{ "using static ", "using " },
+        },
+        .{
+            .lang = "odin",
+            .styles = .{ .relative_path, .rooted_path },
+            .separator = "/",
+            .allow_dir = true,
+            .alias_fields = .{"alias"},
+            .import_nodes = .{"import_declaration"},
+            .prefilter_tokens = .{"import"},
+            .def_decl_nodes = .{
+                "procedure_declaration",
+                "overloaded_procedure_declaration",
+                "struct_declaration",
+                "enum_declaration",
+                "union_declaration",
+                "const_declaration",
+                "const_type_declaration",
+            },
+        },
+        .{
+            .lang = "bash",
+            .styles = .{},
+            .ref_ident_nodes = .{"variable_name"},
+            .ref_ident_parents = .{"command_name"},
         },
     },
 }

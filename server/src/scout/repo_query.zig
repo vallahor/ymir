@@ -8,6 +8,7 @@ const JsonValue = std.json.Value;
 const assert = std.debug.assert;
 const def_kind = @import("def_kind.zig");
 const universal = @import("../syntax/universal.zig");
+const import_config = @import("../syntax/import_config.zig");
 const TestBlocks = @import("../syntax/test_blocks.zig");
 const ast_query = @import("../syntax/ast_query.zig");
 const ts = @import("../syntax/ts.zig");
@@ -1440,6 +1441,18 @@ fn run_batch_parallel(
     };
     var task_map: std.hash_map.String(usize) = .empty;
     var tasks: std.ArrayList(PrescanTask) = .empty;
+    var need_import_cfg = false;
+    for (specs) |sp| {
+        if (sp.eligible_prescan and (sp.entity == .imports or sp.entity == .refs)) {
+            need_import_cfg = true;
+            break;
+        }
+    }
+    var batch_import_cfg: ?import_config.ImportConfig = if (need_import_cfg)
+        try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
+    else
+        null;
+    const batch_import_cfg_ptr: ?*const import_config.ImportConfig = if (batch_import_cfg) |*c| c else null;
 
     for (cache.entries[0..cache.entry_len]) |entry| {
         if (!entry.loaded_content and !can_zero_read_warm) continue;
@@ -1460,7 +1473,7 @@ fn run_batch_parallel(
                 if (!path_passes_where(sp.where_val, src.path)) continue;
                 if (src.data.len > 0) {
                     if (sp.prefilter.active() and !sp.prefilter.matches(src.data)) continue;
-                    if (sp.entity == .imports and !universal.has_possible_imports(builtin, src.data)) continue;
+                    if (sp.entity == .imports and !universal.has_possible_imports(builtin, src.data, batch_import_cfg_ptr)) continue;
                 }
                 mask |= bit_mask;
             }
@@ -1508,6 +1521,7 @@ fn run_batch_parallel(
 
         const PrescanShared = struct {
             scout: *Scout,
+            import_cfg: ?*const import_config.ImportConfig,
             disk: ?*const tree_module.DiskTree,
             file_bytes_max: u32,
             stop: Stop,
@@ -1669,25 +1683,27 @@ fn run_batch_parallel(
                                 break :blk .{ .calls = res.rows };
                             },
                             .imports => .{
-                                .imports = universal.extract_imports(
+                                .imports = universal.extract_imports_with_config(
                                     w_arena,
                                     t.src.path,
                                     t.src.data,
                                     tree,
                                     t.builtin,
+                                    shared.import_cfg,
                                 ) catch {
                                     shared.oom.store(true, .release);
                                     return;
                                 },
                             },
                             .refs => blk: {
-                                const res = universal.extract_refs_filtered_status(
+                                const res = universal.extract_refs_filtered_status_with_config(
                                     w_arena,
                                     t.src.path,
                                     t.src.data,
                                     tree,
                                     defs,
                                     .{},
+                                    shared.import_cfg,
                                 ) catch {
                                     shared.oom.store(true, .release);
                                     return;
@@ -1744,6 +1760,7 @@ fn run_batch_parallel(
 
         var shared: PrescanShared = .{
             .scout = scout,
+            .import_cfg = batch_import_cfg_ptr,
             .disk = disk_tree,
             .file_bytes_max = scout.effective_bounds().file_limit(false),
             .stop = parse_stop,
@@ -2829,6 +2846,7 @@ const FileScanContext = struct {
     ast_not_inside: []const []const u8,
     name_filter: universal.NameFilter = .{},
     stop: Stop,
+    import_cfg: ?*const import_config.ImportConfig = null,
 };
 
 /// One file the scan parses, with the facts the scan loop decided for it.
@@ -3045,16 +3063,24 @@ fn scan_file(
             .comments = try universal.extract_comments(arena, path, data, tree, defs),
         },
         .imports => .{
-            .imports = try universal.extract_imports(arena, path, data, tree, task.builtin),
+            .imports = try universal.extract_imports_with_config(
+                arena,
+                path,
+                data,
+                tree,
+                task.builtin,
+                context.import_cfg,
+            ),
         },
         .refs => blk: {
-            const res = try universal.extract_refs_filtered_status(
+            const res = try universal.extract_refs_filtered_status_with_config(
                 arena,
                 path,
                 data,
                 tree,
                 defs,
                 context.name_filter,
+                context.import_cfg,
             );
             complete = !res.truncated;
             break :blk .{ .refs = res.rows };
@@ -3543,11 +3569,14 @@ fn entity_slot_names(entity: RepoEntity) ?[]const []const u8 {
             "kind", "enclosing", "signature", "text",  "test_block",
         },
         .calls => &.{
-            "path",            "line",       "callee",    "receiver", "leaf",
-            "resolved_callee", "test_block", "enclosing", "text",     "resolved_path",
+            "path",            "line",       "callee",    "receiver",       "leaf",
+            "resolved_callee", "test_block", "enclosing", "enclosing_type", "text",
+            "resolved_path",
         },
         .imports => &.{ "path", "line", "target", "alias", "text", "test_block" },
-        .refs => &.{ "path", "line", "name", "enclosing", "kind", "text", "test_block" },
+        .refs => &.{
+            "path", "line", "name", "enclosing", "enclosing_type", "kind", "text", "test_block",
+        },
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
         .comments => &.{ "path", "line", "text", "enclosing", "kind" },
         else => null,
@@ -3976,6 +4005,7 @@ fn append_scan_rows(
                         .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee },
                         block_cell(c.test_block),
                         .{ .string = c.enclosing },
+                        .{ .string = c.enclosing_type },
                         .{ .string = c.text },
                         .{ .string = try modules.file_of(arena, c.path, c.resolved_path) },
                     };
@@ -3988,7 +4018,7 @@ fn append_scan_rows(
                 return;
             }
             scratch.clearRetainingCapacity();
-            try scratch.ensureTotalCapacity(arena, 10);
+            try scratch.ensureTotalCapacity(arena, 11);
             scratch.putAssumeCapacity("path", .{ .string = "" });
             scratch.putAssumeCapacity("line", .{ .int = 0 });
             scratch.putAssumeCapacity("callee", .{ .string = "" });
@@ -3997,6 +4027,7 @@ fn append_scan_rows(
             scratch.putAssumeCapacity("resolved_callee", .{ .string = "" });
             scratch.putAssumeCapacity(HIDDEN_BLOCK_KEY, .null);
             scratch.putAssumeCapacity("enclosing", .{ .string = "" });
+            scratch.putAssumeCapacity("enclosing_type", .{ .string = "" });
             scratch.putAssumeCapacity("text", .{ .string = "" });
             scratch.putAssumeCapacity(HIDDEN_PATH_KEY, .{ .string = "" });
             const vals = scratch.entries.items(.value);
@@ -4010,8 +4041,9 @@ fn append_scan_rows(
                 vals[5] = .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee };
                 vals[6] = block_cell(c.test_block);
                 vals[7] = .{ .string = c.enclosing };
-                vals[8] = .{ .string = c.text };
-                vals[9] = .{ .string = try modules.file_of(arena, c.path, c.resolved_path) };
+                vals[8] = .{ .string = c.enclosing_type };
+                vals[9] = .{ .string = c.text };
+                vals[10] = .{ .string = try modules.file_of(arena, c.path, c.resolved_path) };
                 try keep_row_vals(arena, rows, scratch, vals, gate, copy);
             }
         },
@@ -4143,6 +4175,7 @@ fn append_scan_rows(
                         .{ .int = rf.line },
                         .{ .string = rf.name },
                         .{ .string = rf.enclosing },
+                        .{ .string = rf.enclosing_type },
                         .{ .string = @tagName(rf.kind) },
                         .{ .string = rf.text },
                         block_cell(rf.test_block),
@@ -4156,11 +4189,12 @@ fn append_scan_rows(
                 return;
             }
             scratch.clearRetainingCapacity();
-            try scratch.ensureTotalCapacity(arena, 7);
+            try scratch.ensureTotalCapacity(arena, 8);
             scratch.putAssumeCapacity("path", .{ .string = "" });
             scratch.putAssumeCapacity("line", .{ .int = 0 });
             scratch.putAssumeCapacity("name", .{ .string = "" });
             scratch.putAssumeCapacity("enclosing", .{ .string = "" });
+            scratch.putAssumeCapacity("enclosing_type", .{ .string = "" });
             scratch.putAssumeCapacity("kind", .{ .string = "" });
             scratch.putAssumeCapacity("text", .{ .string = "" });
             scratch.putAssumeCapacity(HIDDEN_BLOCK_KEY, .null);
@@ -4170,9 +4204,10 @@ fn append_scan_rows(
                 vals[1] = .{ .int = rf.line };
                 vals[2] = .{ .string = rf.name };
                 vals[3] = .{ .string = rf.enclosing };
-                vals[4] = .{ .string = @tagName(rf.kind) };
-                vals[5] = .{ .string = rf.text };
-                vals[6] = block_cell(rf.test_block);
+                vals[4] = .{ .string = rf.enclosing_type };
+                vals[5] = .{ .string = @tagName(rf.kind) };
+                vals[6] = .{ .string = rf.text };
+                vals[7] = block_cell(rf.test_block);
                 try keep_row_vals(arena, rows, scratch, vals, gate, copy);
             }
         },
@@ -4262,6 +4297,7 @@ pub const ScanPlanFilter = struct {
     prefilter: LiteralPrefilter,
     compiled_ast: *const std.hash_map.Auto(grammars.Builtin, ast_query.CompiledQuery),
     compile_failed: *const std.hash_map.Auto(grammars.Builtin, void),
+    import_cfg: ?*const import_config.ImportConfig = null,
 
     /// The scope of the query has the file `path`.
     fn has_path(filter: ScanPlanFilter, path: []const u8) bool {
@@ -4324,11 +4360,13 @@ pub const LateFiles = struct {
         scout: *Scout,
         entity: RepoEntity,
         source: scout_query.Source,
+        prefiltered: bool,
     ) ?Store.AstCache.StampKey {
         if (prescan_mask_of(entity) == 0) return null;
         const disk = scout.access_tree().disk_copy() orelse return null;
         const stamp = disk.stat_stamp(source.path) orelse return null;
-        if (stamp.size > scout.effective_bounds().file_limit(source.alone)) return null;
+        const limit = scout.effective_bounds().file_limit(source.alone or prefiltered);
+        if (stamp.size > limit) return null;
         return Store.AstCache.make_stamp_key(
             entity,
             Store.AstCache.make_path_hash(source.path),
@@ -4345,7 +4383,7 @@ pub const LateFiles = struct {
         name_filter: universal.NameFilter,
     ) Allocator.Error!?FileScan {
         if (scout.store == null) return null;
-        const key = stamp_key(scout, entity, source) orelse return null;
+        const key = stamp_key(scout, entity, source, name_filter.active()) orelse return null;
         const hit = try ast_cache_lookup_by_stamp(scout, arena, entity, key, name_filter);
         return if (hit) |held| try filter_cached_scan(arena, held.scan, name_filter) else null;
     }
@@ -4367,12 +4405,12 @@ pub const LateFiles = struct {
         if (source.data.len > 0 or source.source_limit or source.refused) return source.*;
         // The batch left out a file with stored rows, and those rows went away since.
         const room = late.room;
-        const used = try late.read(scout, source, filter.entity, room);
+        const prefiltered = filter.name_filter.active() or filter.prefilter.active();
+        const used = try late.read(scout, source, filter.entity, room, prefiltered);
         if (!source.source_limit) {
             late.room -|= used;
             late.bytes_left -|= used;
-        } else if (room < scout.effective_bounds().file_limit(source.alone)) {
-            // No room beside the rest of the batch: a new batch starts here.
+        } else if (room < scout.effective_bounds().file_limit(source.alone or prefiltered)) {
             prefetch.discard();
             try late.load(scout, arena, listed, index, filter, no_content);
         }
@@ -4399,8 +4437,14 @@ pub const LateFiles = struct {
         while (late.end < listed.len) : (late.end += 1) {
             const source = &late.sources[late.end];
             if (!is_late(source.*, no_content) or !filter.has_path(source.path)) continue;
+            const prefiltered = filter.name_filter.active() or filter.prefilter.active();
             if (late.end > index and !filter.prefilter.active()) {
-                if (scout.store) |store| if (stamp_key(scout, filter.entity, source.*)) |key| {
+                if (scout.store) |store| if (stamp_key(
+                    scout,
+                    filter.entity,
+                    source.*,
+                    prefiltered,
+                )) |key| {
                     if (store.ast_cache.stamp_complete(scout.io, key)) |complete| {
                         if (entry_answers(filter.entity, complete, filter.name_filter)) {
                             source.source_limit = false;
@@ -4409,10 +4453,10 @@ pub const LateFiles = struct {
                     }
                 };
             }
-            const used = try late.read(scout, source, filter.entity, room);
+            const used = try late.read(scout, source, filter.entity, room, prefiltered);
             // The next batch starts at the first file that this one has no room for.
             if (source.source_limit and room < batch_max and
-                room < bounds.file_limit(source.alone)) break;
+                room < bounds.file_limit(source.alone or prefiltered)) break;
             room -|= used;
         }
         late.bytes_left -= batch_max - room;
@@ -4426,8 +4470,9 @@ pub const LateFiles = struct {
         source: *scout_query.Source,
         entity: RepoEntity,
         room: u64,
+        prefiltered: bool,
     ) Allocator.Error!u64 {
-        const file_max = scout.effective_bounds().file_limit(source.alone);
+        const file_max = scout.effective_bounds().file_limit(source.alone or prefiltered);
         const found = try scout.access_tree().read_text(
             late.arena.allocator(),
             source.path,
@@ -4456,7 +4501,7 @@ fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?Sca
         return null;
     }
     const builtin = lang_info.builtin orelse return null;
-    if (filter.entity == .imports and !universal.has_possible_imports(builtin, src.data)) {
+    if (filter.entity == .imports and !universal.has_possible_imports(builtin, src.data, filter.import_cfg)) {
         return null;
     }
     if (filter.entity == .pairs and !lang_info.is_zon and
@@ -4775,6 +4820,11 @@ fn scan_entity(
         for (scan_name_filter.leaves) |lf| leaf_filter_set.putAssumeCapacity(lf, {});
         scan_name_filter.leaf_set = &leaf_filter_set;
     }
+    var scan_import_cfg: ?import_config.ImportConfig = if (entity == .imports or entity == .refs)
+        try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
+    else
+        null;
+    const scan_import_cfg_ptr: ?*const import_config.ImportConfig = if (scan_import_cfg) |*c| c else null;
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
@@ -4782,6 +4832,7 @@ fn scan_entity(
         .ast_not_inside = ast_not_inside,
         .name_filter = scan_name_filter,
         .stop = parse_stop,
+        .import_cfg = scan_import_cfg_ptr,
     };
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
     defer prefetch.deinit();
@@ -4804,6 +4855,7 @@ fn scan_entity(
         .prefilter = scan_prefilter,
         .compiled_ast = &compiled_ast,
         .compile_failed = &compile_failed_langs,
+        .import_cfg = scan_import_cfg_ptr,
     };
     const no_content = cache.zero_read_warm and prescan_mask_of(entity) != 0;
     var late: LateFiles = .init(scout.effective_bounds());
@@ -5209,7 +5261,16 @@ fn scan_entity(
         };
 
         // Skip Tree-sitter parse for `imports` when source has no import token for this language.
-        if (entity == .imports and !universal.has_possible_imports(builtin, src.data)) {
+        if (entity == .imports and !universal.has_possible_imports(builtin, src.data, scan_import_cfg_ptr)) {
+            if (dep_graph.is_code_path(src.path) and !universal.has_import_rule(builtin, scan_import_cfg_ptr)) {
+                try record_fallback_note(
+                    arena,
+                    scout.finder,
+                    &fallback_notes,
+                    src.path,
+                    "no import extraction for grammar",
+                );
+            }
             syntax_files += 1;
             files_skipped_prefilter += 1;
             continue;
@@ -5594,6 +5655,7 @@ fn append_fallback_rows(
             try r.put(arena, "leaf", .{ .string = parts.leaf });
             try r.put(arena, "resolved_callee", .{ .string = if (c.resolved_callee.len > 0) c.resolved_callee else c.callee });
             try r.put(arena, "enclosing", .{ .string = c.enclosing });
+            try r.put(arena, "enclosing_type", .{ .string = c.enclosing_type });
             try r.put(arena, "text", .{ .string = c.text });
             const import = try modules.file_of(arena, c.path, c.resolved_path);
             try r.put(arena, HIDDEN_PATH_KEY, .{ .string = import });
@@ -5637,6 +5699,7 @@ fn append_fallback_rows(
             try r.put(arena, "line", .{ .int = rf.line });
             try r.put(arena, "name", .{ .string = rf.name });
             try r.put(arena, "enclosing", .{ .string = rf.enclosing });
+            try r.put(arena, "enclosing_type", .{ .string = rf.enclosing_type });
             try r.put(arena, "kind", .{ .string = @tagName(rf.kind) });
             try r.put(arena, "text", .{ .string = rf.text });
             try rows.append(arena, r);
@@ -8167,7 +8230,10 @@ pub fn entity_columns(entity: RepoEntity) []const []const u8 {
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
         .comments => &.{ "path", "line", "text", "enclosing", "kind" },
         .imports => &.{ "path", "line", "target", "alias", "text", "test_block" },
-        .refs => &.{ "path", "line", "name", "enclosing", "kind", "text", "test_block", "dir" },
+        .refs => &.{
+            "path", "line", "name",       "enclosing", "enclosing_type",
+            "kind", "text", "test_block", "dir",
+        },
         .headings => &.{ "path", "line", "level", "text", "parent" },
         .code_blocks => &.{ "path", "line", "end_line", "lang", "text", "heading" },
         .links => &.{ "path", "line", "text", "target", "heading" },
@@ -8186,7 +8252,7 @@ const SYMBOLS_COLUMNS = [_][]const u8{
 const CALLS_COLUMNS = [_][]const u8{
     "path",        "line",          "callee",          "enclosing",  "text",
     "leaf",        "receiver",      "resolved_callee", "test_block", "dir",
-    "is_external", "resolved_path",
+    "is_external", "resolved_path", "enclosing_type",
 };
 
 /// `target`, `name`, and `dir` are trailing derived columns so default `from="files"` columns
@@ -8200,7 +8266,7 @@ const FILES_COLUMNS = [_][]const u8{
 fn default_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
         .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 3],
-        .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 7],
+        .calls => CALLS_COLUMNS[0 .. CALLS_COLUMNS.len - 8],
         .symbols => SYMBOLS_COLUMNS[0 .. SYMBOLS_COLUMNS.len - 3],
         .imports => &.{ "path", "line", "target", "alias", "text" },
         .refs => &.{ "path", "line", "name", "enclosing", "kind", "text" },
@@ -10185,7 +10251,7 @@ fn try_fff_prefilter_sources(
         if ((try tree.denied(arena, cand.rel_path)).len > 0) continue;
         if (tree.kind(cand.rel_path) != .file) continue;
         if (sources.items.len >= bounds.entries_max) return .fallback;
-        const read = try tree.read(arena, cand.rel_path, bounds.file_bytes_max);
+        const read = try tree.read(arena, cand.rel_path, bounds.file_limit(true));
         // The native walk reports a file over the limit; a skip here would lose it silently.
         if (read.too_big) return .fallback;
         if (read.missing or read.refused) continue;

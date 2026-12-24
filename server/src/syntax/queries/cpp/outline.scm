@@ -59,7 +59,31 @@
     ; The declaration may define multiple variables, using @item on the
     ; declarator so that they get distinct ranges.
     (init_declarator
-      declarator: (_) @item @name)
+      declarator: [
+        (identifier) @name
+        (qualified_identifier) @name
+        (pointer_declarator
+          declarator: [
+            (identifier) @name
+            (qualified_identifier) @name
+          ])
+        (pointer_declarator
+          declarator: (pointer_declarator
+            declarator: [
+              (identifier) @name
+              (qualified_identifier) @name
+            ]))
+        (reference_declarator
+          [
+            (identifier) @name
+            (qualified_identifier) @name
+          ])
+        (array_declarator
+          declarator: [
+            (identifier) @name
+            (qualified_identifier) @name
+          ])
+      ]) @item
     (identifier) @item @name
   ] @item)
 
@@ -104,12 +128,23 @@
   ]
   (type_qualifier)? @context) @item
 
+(field_declaration_list
+  (declaration
+    [
+      (storage_class_specifier)
+      (type_qualifier)
+    ]* @context
+    declarator: (function_declarator
+      declarator: (_) @name
+      parameters: (parameter_list
+        "(" @context
+        ")" @context))) @item)
 (declaration
   [
     (storage_class_specifier)
     (type_qualifier)
   ]* @context
-  type: (_)? @context
+  type: (_) @context
   declarator: [
     (field_identifier) @name
     (pointer_declarator

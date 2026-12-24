@@ -2,6 +2,9 @@ const std = @import("std");
 const ts = @import("ts.zig");
 const universal = @import("universal.zig");
 const Finder = @import("../scout/finder.zig");
+const TreeFinder = @import("tree_finder.zig");
+const import_config = @import("import_config.zig");
+const grammars = @import("grammars.zig");
 
 test "universal: Zig code entities (calls, strings, comments, imports, refs)" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -861,4 +864,354 @@ test "universal: extract_imports populates alias across Rust, Python, TS/JS, Go,
         try std.testing.expect(std.mem.find(u8, rows[1].target, "App\\Http") != null);
         try std.testing.expectEqualStrings("", rows[1].alias);
     }
+}
+fn test_defs_of(arena: std.mem.Allocator, path: []const u8, src: []const u8) ![]const Finder.Def {
+    var tf: TreeFinder = .{ .io = std.testing.io };
+    defer tf.deinit();
+    return (try tf.finder().defs(arena, path, src)) orelse &.{};
+}
+
+test "universal: enclosing_type on calls and refs for struct/impl/receiver methods and top-level" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Zig struct method + top-level function
+    {
+        const src =
+            \\const Frame = struct {
+            \\    pub fn draw(self: *Frame) void {
+            \\        render(self);
+            \\    }
+            \\};
+            \\pub fn helper() void {
+            \\    render(null);
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const defs = try test_defs_of(arena, "src/frame.zig", src);
+        const calls = try universal.extract_calls(arena, "src/frame.zig", src, tree, defs);
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("draw", calls[0].enclosing);
+        try std.testing.expectEqualStrings("Frame", calls[0].enclosing_type);
+        try std.testing.expectEqualStrings("helper", calls[1].enclosing);
+        try std.testing.expectEqualStrings("", calls[1].enclosing_type);
+
+        const refs = try universal.extract_refs(arena, "src/frame.zig", src, tree, defs);
+        var found_draw = false;
+        var found_helper = false;
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, "render") and std.mem.eql(u8, r.enclosing, "draw")) {
+                try std.testing.expectEqualStrings("Frame", r.enclosing_type);
+                found_draw = true;
+            }
+            if (std.mem.eql(u8, r.name, "render") and std.mem.eql(u8, r.enclosing, "helper")) {
+                try std.testing.expectEqualStrings("", r.enclosing_type);
+                found_helper = true;
+            }
+        }
+        try std.testing.expect(found_draw and found_helper);
+    }
+
+    // Go receiver method (struct does not lexically span the method)
+    {
+        const src =
+            \\package main
+            \\type Box struct{}
+            \\func (b *Box) Size() int {
+            \\    return calc()
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.go, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const defs = try test_defs_of(arena, "box.go", src);
+        const calls = try universal.extract_calls(arena, "box.go", src, tree, defs);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("Size", calls[0].enclosing);
+        try std.testing.expectEqualStrings("Box", calls[0].enclosing_type);
+    }
+}
+
+test "universal: D9/D53 strips import keywords and semicolons for Java, PHP, and C#" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const java_rows = try universal.extract_imports_with_fallback(
+        arena,
+        "App.java",
+        "import java.util.List;\nimport static java.lang.Math.max;\n",
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 2), java_rows.len);
+    try std.testing.expectEqualStrings("java.util.List", java_rows[0].target);
+    try std.testing.expectEqualStrings("java.lang.Math.max", java_rows[1].target);
+
+    const php_rows = try universal.extract_imports_with_fallback(
+        arena,
+        "app.php",
+        "<?php\nuse App\\Models\\User;\n",
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 1), php_rows.len);
+    try std.testing.expectEqualStrings("App\\Models\\User", php_rows[0].target);
+
+    const cs_rows = try universal.extract_imports_with_fallback(
+        arena,
+        "App.cs",
+        "using System.Collections.Generic;\nusing static System.Math;\n",
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 2), cs_rows.len);
+    try std.testing.expectEqualStrings("System.Collections.Generic", cs_rows[0].target);
+    try std.testing.expectEqualStrings("System.Math", cs_rows[1].target);
+}
+
+test "universal: D10/D52 preserves receiver on PHP, Java, Odin, and Ruby calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // PHP member and scoped calls
+    {
+        const src = "<?php\nfunction f($u) { $u->save(); Auth::check(); }\n";
+        const tree = universal.parse_tree(.php, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls(arena, "a.php", src, tree, &.{});
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        const p0 = universal.split_callee_parts(calls[0].callee);
+        try std.testing.expectEqualStrings("$u", p0.receiver);
+        try std.testing.expectEqualStrings("save", p0.leaf);
+        const p1 = universal.split_callee_parts(calls[1].callee);
+        try std.testing.expectEqualStrings("Auth", p1.receiver);
+        try std.testing.expectEqualStrings("check", p1.leaf);
+    }
+
+    // Java method invocation
+    {
+        const src = "class A { void f() { svc.run(); } }\n";
+        const tree = universal.parse_tree(.java, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls(arena, "A.java", src, tree, &.{});
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        const p0 = universal.split_callee_parts(calls[0].callee);
+        try std.testing.expectEqualStrings("svc", p0.receiver);
+        try std.testing.expectEqualStrings("run", p0.leaf);
+    }
+
+    // Member-wrapped scoped call
+    {
+        const src = "package main\nmain :: proc() { fmt.println(1) }\n";
+        const tree = universal.parse_tree(.odin, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls(arena, "main.odin", src, tree, &.{});
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        const p0 = universal.split_callee_parts(calls[0].callee);
+        try std.testing.expectEqualStrings("fmt", p0.receiver);
+        try std.testing.expectEqualStrings("println", p0.leaf);
+    }
+
+    // Ruby receiver call
+    {
+        const src = "def f\n  client.fetch(1)\nend\n";
+        const tree = universal.parse_tree(.ruby, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls(arena, "a.rb", src, tree, &.{});
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        const p0 = universal.split_callee_parts(calls[0].callee);
+        try std.testing.expectEqualStrings("client", p0.receiver);
+        try std.testing.expectEqualStrings("fetch", p0.leaf);
+    }
+}
+
+test "universal: D15 multi-call lines keep all nested, sibling, and chained calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const odin_src =
+        \\package main
+        \\main :: proc() {
+        \\    fmt.println(get_a(), get_b())
+        \\    x := f(1) + g(2)
+        \\    make().finish()
+        \\}
+        \\
+    ;
+    const tree = universal.parse_tree(.odin, odin_src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+    const calls = try universal.extract_calls(arena, "main.odin", odin_src, tree, &.{});
+    try std.testing.expectEqual(@as(usize, 7), calls.len);
+    try std.testing.expectEqualStrings("fmt.println", calls[0].callee);
+    try std.testing.expectEqualStrings("get_a", calls[1].callee);
+    try std.testing.expectEqualStrings("get_b", calls[2].callee);
+    try std.testing.expectEqualStrings("f", calls[3].callee);
+    try std.testing.expectEqualStrings("g", calls[4].callee);
+    try std.testing.expectEqualStrings("make", calls[5].callee);
+    try std.testing.expectEqualStrings(".finish", calls[6].callee);
+}
+
+test "universal: D17 extracts Odin imports and PHP/Bash refs" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Import declarations with optional alias
+    const odin_imp = try universal.extract_imports_with_fallback(
+        arena,
+        "main.odin",
+        "package main\nimport \"core:fmt\"\nimport s \"core:strings\"\n",
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 2), odin_imp.len);
+    try std.testing.expectEqualStrings("core:fmt", odin_imp[0].target);
+    try std.testing.expectEqualStrings("", odin_imp[0].alias);
+    try std.testing.expectEqualStrings("core:strings", odin_imp[1].target);
+    try std.testing.expectEqualStrings("s", odin_imp[1].alias);
+
+    // PHP refs
+    {
+        const php_src = "<?php\nfunction greet($name) { return helper($name); }\n";
+        const tree = universal.parse_tree(.php, php_src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const refs = try universal.extract_refs(arena, "a.php", php_src, tree, &.{});
+        try std.testing.expect(refs.len > 0);
+        var saw_helper = false;
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, "helper")) saw_helper = true;
+        }
+        try std.testing.expect(saw_helper);
+    }
+
+    // Bash refs
+    {
+        const sh_src = "FOO=1\necho $FOO\n";
+        const tree = universal.parse_tree(.bash, sh_src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const refs = try universal.extract_refs(arena, "run.sh", sh_src, tree, &.{});
+        try std.testing.expect(refs.len > 0);
+        var saw_foo = false;
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, "FOO")) saw_foo = true;
+        }
+        try std.testing.expect(saw_foo);
+    }
+}
+
+test "universal: D39 classifies Odin declarations as definition and keeps return/rhs types as use" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Declared names are .definition; return type (`-> Point`) and RHS (`ALIAS :: MAX`) stay .use.
+    {
+        const src =
+            \\package main
+            \\Point :: struct { x: int }
+            \\MAX :: 10
+            \\ALIAS :: MAX
+            \\make_point :: proc() -> Point {
+            \\    return Point{x = ALIAS}
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.odin, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const defs = try test_defs_of(arena, "point.odin", src);
+        const refs = try universal.extract_refs(arena, "point.odin", src, tree, defs);
+        var saw_point_def = false;
+        var saw_max_def = false;
+        var saw_alias_def = false;
+        var saw_max_rhs_use = false;
+        var saw_proc_def = false;
+        var saw_return_type_use = false;
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, "Point") and r.line == 2) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_point_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "MAX") and r.line == 3) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_max_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "ALIAS") and r.line == 4) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_alias_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "MAX") and r.line == 4) {
+                try std.testing.expectEqual(universal.RefKind.use, r.kind);
+                saw_max_rhs_use = true;
+            }
+            if (std.mem.eql(u8, r.name, "make_point") and r.line == 5) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_proc_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "Point") and r.line == 5) {
+                try std.testing.expectEqual(universal.RefKind.use, r.kind);
+                saw_return_type_use = true;
+            }
+        }
+        try std.testing.expect(saw_point_def and saw_max_def and saw_alias_def);
+        try std.testing.expect(saw_max_rhs_use and saw_proc_def and saw_return_type_use);
+    }
+
+    // C++: return type on function_definition stays .use while function name is .definition.
+    {
+        const cpp_src =
+            \\struct Widget {};
+            \\Widget build() { return Widget{}; }
+            \\
+        ;
+        const tree = universal.parse_tree(.cpp, cpp_src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const defs = try test_defs_of(arena, "w.cpp", cpp_src);
+        const refs = try universal.extract_refs(arena, "w.cpp", cpp_src, tree, defs);
+        var saw_ret_use = false;
+        var saw_build_def = false;
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, "Widget") and r.line == 2) {
+                try std.testing.expectEqual(universal.RefKind.use, r.kind);
+                saw_ret_use = true;
+            }
+            if (std.mem.eql(u8, r.name, "build") and r.line == 2) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_build_def = true;
+            }
+        }
+        try std.testing.expect(saw_ret_use and saw_build_def);
+    }
+}
+
+test "universal: runtime ImportConfig overrides import rule and prefilter" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Default embedded config: bash has refs config but no import rule.
+    try std.testing.expect(!universal.has_import_rule(.bash, null));
+    try std.testing.expect(!universal.has_possible_imports(.bash, "source \"lib.sh\"\n", null));
+
+    // Runtime override adds import_nodes + prefilter_tokens for bash.
+    var cfg = try import_config.ImportConfig.load_default(arena);
+    try cfg.rules.put(arena, "bash", .{
+        .lang = "bash",
+        .import_nodes = &.{"command"},
+        .prefilter_tokens = &.{"source"},
+    });
+    try std.testing.expect(universal.has_import_rule(.bash, &cfg));
+    try std.testing.expect(universal.has_possible_imports(.bash, "source \"lib.sh\"\n", &cfg));
+    try std.testing.expect(!universal.has_possible_imports(.bash, "echo hi\n", &cfg));
+
+    // Runtime override on an existing language prefilter_tokens is respected.
+    const lang_id = @tagName(grammars.Builtin.odin);
+    try cfg.rules.put(arena, lang_id, .{
+        .lang = lang_id,
+        .import_nodes = &.{"import_declaration"},
+        .prefilter_tokens = &.{"custom_tok"},
+    });
+    try std.testing.expect(!universal.has_possible_imports(.odin, "import \"core:fmt\"\n", &cfg));
+    try std.testing.expect(universal.has_possible_imports(.odin, "custom_tok\n", &cfg));
 }

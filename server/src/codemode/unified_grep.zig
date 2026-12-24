@@ -534,6 +534,7 @@ pub const ContentRow = struct {
     /// The pattern of the match, an index into `GrepResult.names`.
     pattern_index: u32 = 0,
     symbol: ?[]const u8 = null,
+    enclosing_type: ?[]const u8 = null,
     kind: ?[]const u8 = null,
     /// The tag of the whole line when `text` is an excerpt of it.
     tag: ?[2]u8 = null,
@@ -544,7 +545,7 @@ pub const ContentRow = struct {
     /// The text fields of a row under the names a script reads. `role` and `enclosing` are the
     /// columns of the printed row `{line,role,enclosing,text}` (docs/architecture/model-text.md),
     /// so a script reads a row by the names it sees; `symbol` and `kind` keep their meaning.
-    pub const Field = enum { symbol, kind, role, enclosing };
+    pub const Field = enum { symbol, kind, role, enclosing, enclosing_type };
 
     /// The text of `field`; null for `symbol` and `kind` when no definition encloses the hit.
     /// `enclosing` is `symbol` or "", as the printed column.
@@ -554,6 +555,7 @@ pub const ContentRow = struct {
             .kind => row.kind,
             .role => @tagName(row.role),
             .enclosing => row.symbol orelse "",
+            .enclosing_type => row.enclosing_type orelse "",
         };
     }
 };
@@ -611,6 +613,7 @@ const RowColumn = enum {
     kind,
     role,
     enclosing,
+    enclosing_type,
     before,
     after,
 };
@@ -3043,10 +3046,14 @@ fn run_content_mode_parallel(
                     break;
                 }
                 var sym_name: ?[]const u8 = null;
+                var enc_type: ?[]const u8 = null;
                 var sym_kind: ?[]const u8 = null;
                 if (read_defs.innermost(entries, h.line, false)) |enc| {
                     sym_name = try arena.dupe(u8, enc.name);
                     sym_kind = @tagName(enc.kind);
+                    if (enclosing_type_of(entries, h.line, enc)) |et| {
+                        enc_type = try arena.dupe(u8, et);
+                    }
                 }
                 assert(h.col >= 1);
                 const role = hit_role.of(
@@ -3068,6 +3075,7 @@ fn run_content_mode_parallel(
                     .match = dup_text[m_start..m_end],
                     .tag = h.tag,
                     .symbol = sym_name,
+                    .enclosing_type = enc_type,
                     .kind = sym_kind,
                     .role = role,
                     .before = try dupe_context_lines(arena, h.before),
@@ -3203,11 +3211,15 @@ fn run_content_mode(
                     entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
                 }
                 var sym_name: ?[]const u8 = null;
+                var enc_type: ?[]const u8 = null;
                 var sym_kind: ?[]const u8 = null;
                 const entries = entries_opt orelse &.{};
                 if (read_defs.innermost(entries, line_num, false)) |enc| {
                     sym_name = try arena.dupe(u8, enc.name);
                     sym_kind = @tagName(enc.kind);
+                    if (enclosing_type_of(entries, line_num, enc)) |et| {
+                        enc_type = try arena.dupe(u8, et);
+                    }
                 }
                 assert(hit.col >= 1);
                 const role = hit_role.of(
@@ -3251,6 +3263,7 @@ fn run_content_mode(
                     .match = kept.match,
                     .tag = kept.tag,
                     .symbol = sym_name,
+                    .enclosing_type = enc_type,
                     .kind = sym_kind,
                     .role = role,
                     .before = before,
@@ -3305,11 +3318,15 @@ fn run_content_mode(
                     entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
                 }
                 var sym_name: ?[]const u8 = null;
+                var enc_type: ?[]const u8 = null;
                 var sym_kind: ?[]const u8 = null;
                 const entries = entries_opt orelse &.{};
                 if (read_defs.innermost(entries, line_num, false)) |enc| {
                     sym_name = try arena.dupe(u8, enc.name);
                     sym_kind = @tagName(enc.kind);
+                    if (enclosing_type_of(entries, line_num, enc)) |et| {
+                        enc_type = try arena.dupe(u8, et);
+                    }
                 }
                 assert(lm.col >= 1);
                 const role = hit_role.of(
@@ -3354,6 +3371,7 @@ fn run_content_mode(
                     .tag = kept.tag,
                     .captures = dup_caps,
                     .symbol = sym_name,
+                    .enclosing_type = enc_type,
                     .kind = sym_kind,
                     .role = role,
                     .before = before,
@@ -5785,11 +5803,15 @@ fn run_multiline_mode(
                 entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
             }
             var sym_name: ?[]const u8 = null;
+            var enc_type: ?[]const u8 = null;
             var sym_kind: ?[]const u8 = null;
             const entries = entries_opt orelse &.{};
             if (read_defs.innermost(entries, start_line, false)) |enc| {
                 sym_name = try arena.dupe(u8, enc.name);
                 sym_kind = @tagName(enc.kind);
+                if (enclosing_type_of(entries, start_line, enc)) |et| {
+                    enc_type = try arena.dupe(u8, et);
+                }
             }
             const role = hit_role.of(
                 cand.rel_path,
@@ -5864,6 +5886,7 @@ fn run_multiline_mode(
                 .match = try arena.dupe(u8, bytes[au..bu]),
                 .captures = caps,
                 .symbol = sym_name,
+                .enclosing_type = enc_type,
                 .kind = sym_kind,
                 .role = role,
                 .before = before,
@@ -5895,6 +5918,28 @@ fn run_multiline_mode(
     };
 }
 
+fn enclosing_type_of(
+    entries: []const read_defs.Entry,
+    line: u32,
+    enc: read_defs.Entry,
+) ?[]const u8 {
+    var best_name: ?[]const u8 = null;
+    var best_span: u32 = std.math.maxInt(u32);
+    for (entries) |entry| {
+        if (entry.first <= line and line <= entry.last and
+            universal.is_enclosing_type_kind(entry.kind))
+        {
+            const span = entry.last - entry.first;
+            if (span <= best_span) {
+                best_span = span;
+                best_name = entry.name;
+            }
+        }
+    }
+    if (best_name) |name| return name;
+    if (enc.kind == .method and enc.parent.len > 0) return enc.parent;
+    return null;
+}
 fn extract_entries(
     arena: Allocator,
     finder_opt: ?Finder,
@@ -6384,6 +6429,36 @@ test "unified_grep: a content row has role and enclosing next to kind and symbol
     try testing.expectEqual(@as(?[]const u8, null), bare.field_text(.kind));
     try testing.expectEqualStrings("ref", bare.field_text(.role).?);
     try testing.expectEqualStrings("", bare.field_text(.enclosing).?);
+}
+
+test "unified_grep: enclosing_type populates parent type on content rows" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write("src/box.zig",
+        \\const Box = struct {
+        \\    pub fn resize(self: *Box) void {
+        \\        const tag_hit = self;
+        \\        _ = tag_hit;
+        \\    }
+        \\};
+        \\pub fn top_fn() void {
+        \\    const tag_hit = 1;
+        \\    _ = tag_hit;
+        \\}
+        \\
+    );
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    const res = try execute(arena, &c, .{ .pattern = "tag_hit" });
+    try testing.expectEqual(@as(usize, 4), res.rows.content.len);
+    try testing.expectEqualStrings("resize", res.rows.content[0].field_text(.enclosing).?);
+    try testing.expectEqualStrings("Box", res.rows.content[0].field_text(.enclosing_type).?);
+    try testing.expectEqualStrings("top_fn", res.rows.content[2].field_text(.enclosing).?);
+    try testing.expectEqualStrings("", res.rows.content[2].field_text(.enclosing_type).?);
 }
 
 test "unified_grep: file-list mode absorbs find and ls with depth, glob, and ext" {
