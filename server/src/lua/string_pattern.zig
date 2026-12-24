@@ -48,6 +48,12 @@ const ReCall = struct {
     s: Value,
 };
 
+/// Tells the embedder the outcome of a regex that has a Lua class. Every regex helper calls it.
+pub fn regex_used(ev: *Eval, pattern: []const u8, matched: bool) Error!void {
+    const hook = ev.on_lua_class orelse return;
+    if (call.has_lua_class(pattern)) try hook(ev, pattern, matched);
+}
+
 /// The regex request; the result as a list of values. repl: a string value
 /// or nil.
 fn re_call(
@@ -122,6 +128,7 @@ fn re_call(
             try call.describe_with_pattern(ev.arena, e, diagnostics, p),
         ),
     };
+    if (kind != .lua and op != 'l') try regex_used(ev, p, res.count > 0 or res.ints.items.len > 0);
     if (op == 's' or op == 'l') {
         const out = try ev.arena.alloc(Value, 3);
         out[0] = try value.str_copy(&ev.o, ev.arena, res.out);

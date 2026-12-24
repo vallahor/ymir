@@ -1316,7 +1316,9 @@ fn eval_compiled_regex(ev: *Eval, s: []const u8, op: *MatchOp) Error!bool {
             return regex_compile_error(ev, pat, err);
         };
     }
-    return op.matcher.?.is_match(s) catch |err| regex_compile_error(ev, pat, err);
+    const matched = op.matcher.?.is_match(s) catch |err| return regex_compile_error(ev, pat, err);
+    try string_pattern.regex_used(ev, pat, matched);
+    return matched;
 }
 
 fn regex_compile_error(
@@ -5211,7 +5213,9 @@ fn lib_extract(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             &cache,
             .{ .hash_comments = false, .dotall = false },
         ) catch |err| return regex_compile_error(ev, pat, err);
-        if (cap_buf.items.len < 2 or cap_buf.items[0] < 0) {
+        const matched = cap_buf.items.len >= 2 and cap_buf.items[0] >= 0;
+        try string_pattern.regex_used(ev, pat, matched);
+        if (!matched) {
             if (keep) try push(ev, &out, "extract", item);
             continue;
         }

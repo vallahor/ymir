@@ -36,6 +36,7 @@ const capability = @import("capability.zig");
 const lua_load = @import("../lua/load.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
+const regex_call = @import("../regex/call.zig");
 const regex_mod = @import("../regex/regex.zig");
 const policy_layers = @import("../policy/layers.zig");
 const help = @import("help.zig");
@@ -57,6 +58,7 @@ const unified_grep = @import("unified_grep.zig");
 const unified_read = @import("unified_read.zig");
 const huge_edit = @import("huge_edit.zig");
 const run_dispatch = @import("run_dispatch.zig");
+const string_pattern = @import("../lua/string_pattern.zig");
 const capability_search = @import("capability_search.zig");
 const http_egress = @import("http_egress.zig");
 const wait_loop = @import("wait_loop.zig");
@@ -953,6 +955,8 @@ const Runner = struct {
     data_notes: std.ArrayList([]const u8) = .empty,
     /// The reads of line windows, at most WINDOW_READS_MAX: their text can grow where it shows.
     window_reads: std.ArrayList(WindowRead) = .empty,
+    /// The regexes with a Lua class (`%w`); one that never matched has a footer note.
+    lua_class_uses: std.ArrayList(LuaClassUse) = .empty,
     /// Soft-nil method (`nil:helper()` outside pcall) footer notes collected during this run.
     soft_nil_notes: std.ArrayList(eval.SoftNilNote) = .empty,
     soft_nil_count: u32 = 0,
@@ -3581,6 +3585,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_nil_method = data_helpers.nil_method;
     ev.on_value_method = data_helpers.value_method;
     ev.on_soft_nil = record_soft_nil;
+    ev.on_lua_class = record_lua_class;
     ev.on_try_error = try_error;
     ev.on_try_value = try_value;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -6328,6 +6333,30 @@ fn add_data_note(runner: *Runner, note: []const u8) Allocator.Error!void {
     for (runner.data_notes.items) |shown| if (std.mem.eql(u8, shown, note)) return;
     try runner.data_notes.append(runner.arena, note);
 }
+const LuaClassUse = struct { pattern: []const u8, matched: bool };
+/// Regexes with a Lua class that one run follows at most.
+const LUA_CLASS_USES_MAX: u32 = 16;
+const LUA_CLASS_LIMIT_NOTE = std.fmt.comptimePrint(
+    "note: more than {d} regexes have % and a letter (%w, %d); only the first {d} were checked " ++
+        "for a match",
+    .{ LUA_CLASS_USES_MAX, LUA_CLASS_USES_MAX },
+);
+
+fn record_lua_class(ev: *Eval, pattern: []const u8, matched: bool) LuaFailure!void {
+    const runner = runner_of(ev);
+    for (runner.lua_class_uses.items) |*use| if (std.mem.eql(u8, use.pattern, pattern)) {
+        use.matched = use.matched or matched;
+        return;
+    };
+    if (runner.lua_class_uses.items.len == LUA_CLASS_USES_MAX) {
+        return if (matched) {} else add_data_note(runner, LUA_CLASS_LIMIT_NOTE);
+    }
+    try runner.lua_class_uses.append(runner.arena, .{
+        .pattern = try runner.arena.dupe(u8, pattern),
+        .matched = matched,
+    });
+}
+
 fn record_soft_concat(ev: *Eval, note: eval.SoftConcatNote) LuaFailure!void {
     const runner = runner_of(ev);
     runner.soft_concat_count = note.num;
@@ -12172,6 +12201,10 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         if (std.mem.find(u8, texts, note) != null) continue;
         if (std.mem.find(u8, runner.returned, note) != null) continue;
         try data_notes.append(arena, note);
+    }
+    for (runner.lua_class_uses.items) |use| {
+        if (use.matched) continue;
+        try data_notes.append(arena, try regex_call.lua_class_note(arena, use.pattern));
     }
     try part(&w, arena, "", try std.mem.join(arena, "\n", data_notes.items));
     if (runner.soft_concat_notes.items.len > 0) {
@@ -18133,6 +18166,15 @@ fn execute_unified_grep(
                 },
             };
         try record_native_read_call(runner, ev, gate_tool, err_path, false);
+        if (req.regex) {
+            if (req.pattern) |pattern| {
+                try string_pattern.regex_used(ev, pattern, res.total > 0);
+            }
+            for (req.patterns, 0..) |pattern, i| {
+                const total = if (i < res.groups.len) res.groups[i].total else res.total;
+                try string_pattern.regex_used(ev, pattern, total > 0);
+            }
+        }
         if (unified_grep.case_note(req, res)) |note|
             try add_data_note(runner, note);
         if (res.total == 0) if (req.glob) |glob| {
@@ -18685,7 +18727,8 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                 try run_dispatch.format_pre_run_refusal(ev.arena, .{ .ymir_env_lock = env_hit }),
             );
         }
-        const plan = try run_dispatch.classify_in_root(ev.arena, input, root_opt);
+        const judged = try run_dispatch.judged_input(ev.arena, input, root_opt);
+        const plan = try run_dispatch.classify_in_root(ev.arena, judged, root_opt);
         const has_root = runner.options.root.len > 0 and runner.options.io != null;
         switch (plan) {
             .native => |fast| {
@@ -18701,7 +18744,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                     const started_ms = runner.clock.mark();
                     if (try execute_native_fast_path(ev, runner, fast)) |body| {
                         const elapsed_ms: i64 = @intCast(runner.clock.since(started_ms));
-                        const hint = try run_dispatch.format_native_hint(ev.arena, fast);
+                        const hint = try run_dispatch.format_native_hint(ev.arena, judged, fast);
                         const full = if (body.len > 0)
                             try ev.arena.print("{s}\n{s}", .{ body, hint })
                         else
@@ -21471,6 +21514,7 @@ test {
     _ = @import("unified_grep.zig");
     _ = @import("unified_read.zig");
     _ = @import("run_dispatch.zig");
+    _ = @import("run_call.zig");
     _ = @import("capability.zig");
     _ = @import("capability_search.zig");
     _ = @import("http_egress.zig");

@@ -248,6 +248,8 @@ pub const RedirectHit = struct {
     targets: [TARGETS_MAX]RedirectTarget,
     target_len: u8,
     unwrapped: bool,
+    /// The whole call that does the work of the command, "" when only the helper is known.
+    call: []const u8 = "",
 
     pub fn target_slice(self: *const RedirectHit) []const RedirectTarget {
         return self.targets[0..self.target_len];
@@ -263,6 +265,9 @@ pub const RedirectHit = struct {
     /// Formats a crisp pre-run refusal naming the exact native codemode helper(s).
     pub fn format_refusal(self: *const RedirectHit, arena: Allocator) Allocator.Error![]const u8 {
         assert(self.target_len > 0 and self.target_len <= TARGETS_MAX);
+        if (self.call.len > 0) {
+            return arena.print("Refused pre-run: Use {s} instead of run{{}}.", .{self.call});
+        }
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, "Refused pre-run: Use ");
         var shown: u32 = 0;
@@ -346,6 +351,11 @@ const Source = struct {
     unwrapped: bool,
     dir: []const u8 = "",
 };
+
+/// `sh`, `bash` or another shell that takes a script after `-c`, by name or by path.
+pub fn is_shell(word: []const u8) bool {
+    return SHELL_BINS.has(command_basename(word));
+}
 
 const ShellBin = enum { sh, bash, zsh, dash, ksh };
 const SHELL_BINS = std.StaticStringMap(ShellBin).initComptime(.{

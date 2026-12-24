@@ -254,6 +254,8 @@ pub const Eval = struct {
     soft_nil_notes: std.ArrayList(SoftNilNote) = .empty,
     /// Optional embedder hook called for each soft-nil method coercion.
     on_soft_nil: ?*const fn (ev: *Eval, note: SoftNilNote) Error!void = null,
+    /// Optional embedder hook for each use of a regex that has a Lua class (`%w`).
+    on_lua_class: ?*const fn (ev: *Eval, pattern: []const u8, matched: bool) Error!void = null,
     /// Number of unguarded soft-failed read results created in this run.
     soft_read_count: u32 = 0,
     /// True when an eager top-level read failed softly and `return` may still emit partial data.
@@ -685,8 +687,11 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
             const v = value.raw_get(&ev.o, t.u.t, k);
             if (v.kind != .nil) return v;
             if (k.kind == .int and ev.o.tables.items(.meta)[@backingInt(t.u.t)] == .text) {
-                const items = value.raw_get_str(&ev.o, t.u.t, "items");
-                if (items.kind == .table) return value.raw_get(&ev.o, items.u.t, k);
+                // The list of a tool result: `xs[N]` of a collection is `xs.rows[N]`.
+                inline for (.{ "items", "rows" }) |key| {
+                    const list = value.raw_get_str(&ev.o, t.u.t, key);
+                    if (list.kind == .table) return value.raw_get(&ev.o, list.u.t, k);
+                }
             }
             if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(
                 ev,

@@ -8546,6 +8546,37 @@ const GlobTree = struct {
             code,
         );
     }
+
+    /// The report of a streamed script, the default mode, over the files of the tree.
+    fn stream(tree: *GlobTree, code: []const u8) !codemode.Result {
+        var r: Run = .init();
+        defer r.deinit();
+        const arena = tree.memory.allocator();
+        var disk: Stage2aDiskCatalog = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .root = try tree.tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+        };
+        defer disk.deinit();
+        var options = r.opts();
+        options.io = testing.io;
+        options.root = disk.root;
+        options.coordination = tree.coordination.helpers();
+        var pieces: Pieces = .{ .text = code, .ends = &.{}, .fake = &r.fake };
+        const source = pieces.source();
+        var s: codemode.Streamed = undefined;
+        const catalog = disk.catalog();
+        try codemode.stream_run(testing.allocator, arena, catalog, source, options, null, &s);
+        return codemode.stream_report(&s, arena, code);
+    }
+
+    /// The streamed script ends with success and its report holds `want`.
+    fn expect_stream(tree: *GlobTree, want: []const u8, code: []const u8) !void {
+        const got = try tree.stream(code);
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ code, got.text });
+        try testing.expect(!got.failed);
+        try expect_has(got.text, want);
+    }
 };
 
 test "codemode glob: files, grep, symbols, edit and read select the same files" {
@@ -14625,7 +14656,7 @@ test "codemode run_dispatch: pre-run ~/.ymir/env lock and unwrapped redirects re
     // 3. Unwrapped `sh -c 'curl -s https://example.com'` refuses pre-run with http{}.
     try r.go("run{cmd=\"sh -c 'curl -s https://example.com'\"}", r.opts());
     try testing.expect(r.result.failed);
-    try expect_has(r.result.text, "http{}");
+    try expect_has(r.result.text, "http{url=\"https://example.com\"}");
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 
     // 4. Legitimate build/test/script commands run without false positives.
@@ -19927,4 +19958,223 @@ test "codemode parse_files: 24 MiB of files are read, and a file outside the roo
         \\text(n:count(), n:sum("n"))
         \\text(({{{{path="{s}"}}}}):parse_files({{jsonl=true}}):count())
     , .{outside}));
+}
+
+test "codemode stream: xs[N] of a lazy collection is the row xs.rows[N]" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    for ([_][]const u8{ "a.zig", "b.zig", "c.zig" }) |path| {
+        try tree.tmp.dir.writeFile(testing.io, .{
+            .sub_path = path,
+            .data = "fn one() void {}\nfn two() void {}\n",
+        });
+    }
+    const sources = [_][]const u8{
+        "files{path=\".\", glob=\"*.zig\"}",
+        "symbols{path=\".\", glob=\"*.zig\"}",
+        "grep{pattern=\"fn\", path=\".\", glob=\"*.zig\"}",
+        "db{target=\"project\", sql=\"select 'a' as path union select 'b' union select 'c'\"}",
+    };
+    for (sources) |source| for ([_][]const u8{
+        "",
+        ":where{path={ne=\"zz\"}}",
+        ":where(function(r) return r.path ~= \"zz\" end)",
+        ":select{\"path\"}",
+        ":limit(2)",
+        ":order_by(\"-path\"):limit(2)",
+    }) |chain| {
+        const code = try tree.memory.allocator().print(
+            \\local xs = {s}{s}
+            \\local first = xs[1]
+            \\local rows = xs.rows
+            \\local same = first ~= nil and first == rows[1] and xs[2] == rows[2]
+            \\local past = xs[#rows + 1] == nil and xs[0] == nil and xs[-1] == nil
+            \\return "same " .. same .. " past " .. past .. " path " .. first.path:sub(1, 1)
+        , .{ source, chain });
+        const want = if (std.mem.find(u8, chain, "-path") != null) "path c" else "path a";
+        try tree.expect_stream("same true past true", code);
+        try tree.expect_stream(want, code);
+    };
+    // `#` counts the rows and ipairs reads only a list, as before xs[N]; `.rows` is the list.
+    try tree.expect_stream("length 3 ipairs 0 rows 3 items 2",
+        \\local xs = files{path=".", glob="*.zig"}
+        \\local n, rows, items = 0, 0, 0
+        \\for _ in ipairs(xs) do n = n + 1 end
+        \\for _ in ipairs(xs.rows) do rows = rows + 1 end
+        \\for _ in ipairs(read{path={"a.zig", "b.zig"}}) do items = items + 1 end
+        \\return "length " .. #xs .. " ipairs " .. n .. " rows " .. rows .. " items " .. items
+    );
+    // The other reads of the collection stay as they are, and the rows are not scanned again.
+    try tree.expect_stream("3 3 3 3 nil",
+        \\local xs = files{path=".", glob="*.zig"}
+        \\local first = xs[1]
+        \\write{path="d.zig", content="fn d() void {}\n"}
+        \\return xs:count() .. " " .. #xs.rows .. " " .. xs.count .. " " .. xs.total .. " "
+        \\  .. (xs[4] == nil and "nil" or "row")
+    );
+    try tree.expect_stream("more true rows 2",
+        \\local xs = grep{pattern="fn", path="."}:limit(2)
+        \\local past = xs[3]
+        \\return "more " .. xs.more .. " rows " .. #xs.rows
+    );
+    // The step after a failed read refuses in the same way.
+    const field = try tree.stream(
+        \\local xs = files{path="none"}
+        \\write{path="out.txt", content=xs.rows[1].path}
+    );
+    const index = try tree.stream(
+        \\local xs = files{path="none"}
+        \\write{path="out.txt", content=xs[1].path}
+    );
+    try testing.expect(field.failed and index.failed);
+}
+
+test "codemode stream: a regex with a Lua class and no match has one note" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.go",
+        .data = "var a = \"%w\"\nvar b = 12\n",
+    });
+    const note = "% is a literal character in a regex";
+    for ([_][]const u8{
+        "grep{pattern=[=r[%d+]=r], path=\".\"}:count()",
+        "grep{pattern=[=r[%d+]=r], path=\".\"}:limit(3)",
+        "grep{pattern={\"%a+\", \"%d+\"}, path=\".\"}:count()",
+        "({{t=\"ab 1\"}}):extract(\"t\", [=r[(?<n>%d+)]=r])",
+        "({{t=\"ab 1\"}}):where{t={match=[=r[^%a+]=r]}}",
+        "({{t=\"ab 1\"}}):where{t={not_match=[=r[^%a+]=r]}}",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}:count()",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}:agg(nil, {n=\"count\"})",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}:pluck(\"path\")",
+        "grep{pattern=\"var\", path=\".\"}:where{text={match=[=r[%s]=r]}}:count()",
+        "(\"ab 1\"):re_match([=r[%d+]=r]) or \"none\"",
+        "(\"ab 1\"):re_find([=r[%d+]=r]) or \"none\"",
+        "(\"ab 1\"):re_find_all([=r[%d+]=r])",
+        "(\"ab 1\"):re_gsub([=r[%s+]=r], \"-\")",
+        "re.find_all(\"ab 1\", [=r[%d+]=r])",
+        "({1, 2, 3}):map(function(n) return (\"ab \" .. n):re_match([=r[%d+]=r]) or n end)",
+    }) |form| {
+        const got = try tree.stream(try tree.memory.allocator().print("return {s}", .{form}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ form, got.text });
+        try testing.expect(!got.failed);
+        const per_pattern: usize = if (std.mem.find(u8, form, "{\"%a+\"") != null) 2 else 1;
+        try testing.expectEqual(per_pattern, std.mem.count(u8, got.text, note));
+        try expect_has(got.text, "\\w");
+    }
+    // A match, a right literal, plain text or a Lua pattern function has no note.
+    for ([_][]const u8{
+        "grep{pattern=[=r[\"%w\"]=r], path=\".\"}:count()",
+        "grep{pattern=\"%d\", regex=false, path=\".\"}:count()",
+        "grep{pattern=\"100%\", path=\".\"}:count()",
+        "grep{pattern=\"absent\", path=\".\"}:count()",
+        "({{t=\"%w\"}, {t=\"b\"}}):where{t={match=\"%w\"}}",
+        "({\"b\", \"%w\", \"c\"}):map(function(s) return s:re_match(\"%w\") or s end)",
+        "(\"ab 1\"):match(\"%u+\") or \"none\"",
+        "(\"ab 1\"):gsub(\"%u+\", \"-\")",
+    }) |form| {
+        const got = try tree.stream(try tree.memory.allocator().print("return {s}", .{form}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ form, got.text });
+        try testing.expect(!got.failed);
+        try testing.expect(std.mem.find(u8, got.text, note) == null);
+    }
+    // A regex past the limit that a run follows is told too.
+    const many = try tree.stream(
+        \\local list = {}
+        \\for n = 1, 17 do list[n] = "%d" .. n end
+        \\return list:map(function(p) return ("ab"):re_match(p) or p end)
+    );
+    errdefer std.debug.print("{s}\n", .{many.text});
+    try testing.expect(!many.failed);
+    try testing.expectEqual(16, std.mem.count(u8, many.text, note));
+    try expect_has(many.text, "only the first 16 were checked");
+}
+
+test "codemode stream: sh -c with one simple command is judged as the command" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "three\n" });
+    try tree.tmp.dir.createDirPath(io, "docs/titan");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "docs/titan/c.md", .data = "four\n" });
+    const arena = tree.memory.allocator();
+    for ([_][]const u8{
+        "cat a.txt",       "head -n 1 a.txt",   "grep two a.txt",      "ls",
+        "cat a.txt b.txt", "grep -v one a.txt", "git branch -a",       "ls -R",
+        "lsof -i :80",     "echo one",          "sed -n '1,2p' a.txt", "sleep 3",
+        "ls /tmp",         "make check",
+    }) |command| {
+        const bare = try tree.stream(try arena.print("return run{{cmd=\"{s}\"}}.text", .{command}));
+        for ([_][]const u8{
+            "cmd=[[sh -c \"{s}\"]]",
+            "cmd=[[bash -c \"{s}\"]]",
+            "cmd=[[/bin/zsh -c \"{s}\"]]",
+            "cmd={\"sh\", \"-c\", \"{s}\"}",
+        }) |form| {
+            const field = try std.mem.replaceOwned(u8, arena, form, "{s}", command);
+            const got = try tree.stream(try arena.print("return run{{{s}}}.text", .{field}));
+            errdefer std.debug.print("{s}\n-> {s}\nbare: {s}\n", .{ field, got.text, bare.text });
+            try testing.expectEqual(bare.failed, got.failed);
+            // A command that runs in the shell keeps its own text.
+            if (std.mem.find(u8, bare.text, "bash-ran:") != null) {
+                try expect_has(got.text, "bash-ran:");
+            } else try testing.expectEqualStrings(bare.text, got.text);
+        }
+    }
+    // A script with a pipe, a variable or a loop is not one simple command.
+    try tree.expect_stream("bash-ran:",
+        \\return run{cmd="sh -c 'for f in a b; do echo $f; done'"}.text
+    );
+    const pipe = try tree.stream("run{cmd=\"sh -c 'cat a.txt | grep one'\"}");
+    try testing.expect(pipe.failed);
+    // The call in a refusal works.
+    for ([_][2][]const u8{
+        .{ "cat a.txt b.txt", "read{path={\"a.txt\", \"b.txt\"}}" },
+        .{ "cat -n a.txt", "read{path=\"a.txt\"}" },
+        .{ "sed -n 1,2p a.txt", "read{path=\"a.txt\", lines={1, 2}}" },
+        .{ "grep -C2 two a.txt", "grep{pattern=\"two\", path=\"a.txt\", context=2}" },
+        .{ "stat -f %z a.txt", "stat{path=\"a.txt\"}" },
+        .{ "find -name titan", "files{path=\".\", glob=\"titan\", depth=128}" },
+        .{ "find -name titan -type d", "files{path=\".\", glob=\"titan\", depth=128}" ++
+            ":where{kind=\"dir\"}" },
+        .{ "find -name a.txt -type f", "files{path=\".\", glob=\"a.txt\"}" },
+    }) |case| {
+        const command, const call = case;
+        const got = try tree.stream(try arena.print("run{{cmd=[[sh -c \"{s}\"]]}}", .{command}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ command, got.text });
+        try testing.expect(got.failed);
+        try expect_has(got.text, try arena.print("Use {s} instead of run", .{call}));
+        const result = try tree.stream(try arena.print("return {s}", .{call}));
+        try testing.expect(!result.failed);
+        if (std.mem.find(u8, command, "titan") != null) try expect_has(result.text, "docs/titan");
+    }
+    // The call in the hint of a command that ran natively works too.
+    for ([_][2][]const u8{
+        .{ "head -n 1 a.txt", "one" },
+        .{ "tail -n 1 a.txt", "two" },
+        .{ "wc -l a.txt", "a.txt" },
+        .{ "grep -i TWO a.txt", "two" },
+        .{ "grep -lF two a.txt", "a.txt" },
+        .{ "find . -name titan", "titan" },
+        .{ "find . -name a.txt -maxdepth 1", "a.txt" },
+        .{ "ls", "a.txt" },
+    }) |case| {
+        const command, const want = case;
+        const ran = try tree.stream(try arena.print("return run{{cmd=[[sh -c \"{s}\"]]}}.hint", .{
+            command,
+        }));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ command, ran.text });
+        try testing.expect(!ran.failed);
+        _, const rest = std.mem.cut(u8, ran.text, "next time use ") orelse return error.NoHint;
+        const call = std.mem.sliceTo(rest, '\n');
+        const result = try tree.stream(try arena.print("return {s}", .{call}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ call, result.text });
+        try testing.expect(!result.failed);
+        try expect_has(result.text, want);
+    }
 }

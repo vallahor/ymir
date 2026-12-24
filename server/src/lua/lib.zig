@@ -409,13 +409,22 @@ fn lib_pairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret3(ev, ev.next_fn, args[0], NIL);
 }
 
+/// Whether `t[i]` is a row of a collection. `xs[N]` reads it; ipairs reads only a list, which is
+/// `xs.rows`.
+fn is_row(ev: *Eval, t: Value, i: i64) bool {
+    if (t.kind != .table or ev.o.tables.items(.meta)[@backingInt(t.u.t)] != .text) return false;
+    return value.raw_get(&ev.o, t.u.t, value.int_value(i)).kind == .nil and
+        value.raw_get_str(&ev.o, t.u.t, "items").kind != .table and
+        value.raw_get_str(&ev.o, t.u.t, "rows").kind == .table;
+}
+
 /// T[i + 1] through __index.
 fn ipairs_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const t = arg(args, 0);
     const i = (eval.to_integer_strict(&ev.o, arg(args, 1)) orelse 0) +% 1;
     const v = try eval.index_value(ev, t, value.int_value(i), null);
-    if (v.kind == .nil) return ret1(ev, NIL);
+    if (v.kind == .nil or is_row(ev, t, i)) return ret1(ev, NIL);
     return ret2(ev, value.int_value(i), v);
 }
 
