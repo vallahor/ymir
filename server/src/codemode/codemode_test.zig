@@ -15425,7 +15425,7 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("0|false", r.result.text);
 
-    // 4. symbols{kind="callers", glob="*.zig"} keeps path and glob; kind="calls" maps name->callee.
+    // 4. symbols{kind="callers", glob="*.zig"} keeps path and glob; kind="calls" maps bare name->leaf, qualified->callee.
     try r.go("symbols{kind='callers', name='parse', path='src', glob='*.zig'}", o);
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"path\":\"src\"") != null);
@@ -15433,7 +15433,10 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
 
     try r.go("symbols{kind='calls', name='parse', path='src'}", o);
     try testing.expect(!r.result.failed);
-    try testing.expect(std.mem.find(u8, coord.last_args(), "\"callee\":\"parse\"") != null);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"leaf\":\"parse\"") != null);
+    try r.go("symbols{kind='calls', name='store.parse', path='src'}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, coord.last_args(), "\"callee\":\"store.parse\"") != null);
     // 5. callers without name/names/match throws clear error; defs where={kind="fn"} expands.
     try r.go("symbols{kind='callers', path='src'}", o);
     try testing.expect(r.result.failed);
@@ -15605,7 +15608,7 @@ test "codemode symbols: names={} routing and body=true with N#tag freshness" {
     try testing.expect(!r.result.failed);
     const args3 = coord.last_args();
     try testing.expect(
-        std.mem.find(u8, args3, "\"callee\":{\"one_of\":[\"alpha\",\"beta\"]}") != null,
+        std.mem.find(u8, args3, "\"leaf\":{\"one_of\":[\"alpha\",\"beta\"]}") != null,
     );
     // 1b. match="a|b" -> where.<col>.icontains routing.
     try r.go("symbols{path='src', match='retry|backoff'}", o);

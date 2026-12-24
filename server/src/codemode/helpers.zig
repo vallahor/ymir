@@ -1733,6 +1733,24 @@ fn normalize_files_args(ev: *Eval, t: TableId) LuaFailure!void {
     }
 }
 
+fn calls_name_col_val(ev: *Eval, v: Value) []const u8 {
+    if (v.kind == .string) {
+        if (std.mem.findAny(u8, value.as_str(&ev.o, v), ".:") != null) return "callee";
+    }
+    return "leaf";
+}
+
+fn calls_name_col_list(ev: *Eval, list: TableId) []const u8 {
+    const n = value.raw_len(&ev.o, list);
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        const item = value.raw_get(&ev.o, list, value.int_value(i));
+        if (item.kind == .string and std.mem.findAny(u8, value.as_str(&ev.o, item), ".:") != null) {
+            return "callee";
+        }
+    }
+    return "leaf";
+}
 fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
     // A definition kind, such as `fn` or `struct`, can only mean the definitions of that kind.
     const def_kind_val = get(ev, t, "kind");
@@ -1843,7 +1861,12 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                     try put(ev, t, "callees", value.table_value(clean_names));
                 },
                 .imports => try merge_where_one_of(ev, t, "target", clean_names),
-                .calls => try merge_where_one_of(ev, t, "callee", clean_names),
+                .calls => try merge_where_one_of(
+                    ev,
+                    t,
+                    calls_name_col_list(ev, clean_names),
+                    clean_names,
+                ),
                 .defs, .refs => try merge_where_one_of(ev, t, "name", clean_names),
             }
         } else {
@@ -1852,7 +1875,7 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                     if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", name_val);
                 },
                 .imports => try merge_where_field(ev, t, "target", name_val),
-                .calls => try merge_where_field(ev, t, "callee", name_val),
+                .calls => try merge_where_field(ev, t, calls_name_col_val(ev, name_val), name_val),
                 .defs, .refs => try merge_where_field(ev, t, "name", name_val),
             }
         }
@@ -1864,7 +1887,7 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                     if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", names_val);
                 },
                 .imports => try merge_where_field(ev, t, "target", names_val),
-                .calls => try merge_where_field(ev, t, "callee", names_val),
+                .calls => try merge_where_field(ev, t, calls_name_col_val(ev, names_val), names_val),
                 .defs, .refs => try merge_where_field(ev, t, "name", names_val),
             }
         } else {
@@ -1880,7 +1903,12 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                     try put(ev, t, "callees", value.table_value(clean_names));
                 },
                 .imports => try merge_where_one_of(ev, t, "target", clean_names),
-                .calls => try merge_where_one_of(ev, t, "callee", clean_names),
+                .calls => try merge_where_one_of(
+                    ev,
+                    t,
+                    calls_name_col_list(ev, clean_names),
+                    clean_names,
+                ),
                 .defs, .refs => try merge_where_one_of(ev, t, "name", clean_names),
             }
         }

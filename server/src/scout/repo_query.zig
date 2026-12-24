@@ -9087,8 +9087,8 @@ fn build_zero_hit_fallback(
         const search_cols = [_][]const u8{
             "name", "callee", "path", "value", "key", "target", "text", "signature",
         };
+        var total_matched: usize = 0;
         for (pool) |row| {
-            if (matched.items.len >= FALLBACK_HITS_MAX) break;
             var hit = false;
             for (search_cols) |col| {
                 const cell = row_cell(row, col);
@@ -9102,16 +9102,28 @@ fn build_zero_hit_fallback(
                 }
                 if (hit) break;
             }
-            if (hit) try matched.append(arena, row);
+            if (hit) {
+                total_matched += 1;
+                if (matched.items.len < FALLBACK_HITS_MAX) {
+                    try matched.append(arena, row);
+                }
+            }
         }
-    }
-    if (matched.items.len > 0) {
-        const note = try std.fmt.allocPrint(
-            arena,
-            "0 exact hits; showing {d} case-insensitive match(es) in scope",
-            .{matched.items.len},
-        );
-        return .{ .rows = matched.items, .note = note };
+        if (matched.items.len > 0) {
+            const note = if (total_matched > matched.items.len)
+                try std.fmt.allocPrint(
+                    arena,
+                    "0 exact hits; showing {d} of {d} case-insensitive match(es) in scope (partial sample)",
+                    .{ matched.items.len, total_matched },
+                )
+            else
+                try std.fmt.allocPrint(
+                    arena,
+                    "0 exact hits; showing {d} case-insensitive match(es) in scope",
+                    .{matched.items.len},
+                );
+            return .{ .rows = matched.items, .note = note };
+        }
     }
 
     return .{ .rows = &.{}, .note = "" };
