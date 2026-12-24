@@ -87,6 +87,14 @@ trees_arena: std.heap.ArenaAllocator,
 plans_at_ms: i64 = 0,
 /// How long the connection waits for a held project.db lock, except in the writes of a tick.
 busy_ms: u31 = store.BUSY_TIMEOUT_MS,
+/// Depth of active `TICK_BUSY_MS` overrides so nested calls restore `busy_ms` only at the top.
+tick_busy_depth: u32 = 0,
+/// Bounded FIFO queue of ended runs whose project.db writes hit SQLITE_BUSY under `TICK_BUSY_MS`.
+pending_ends: std.ArrayList(PendingEnd) = .empty,
+/// Run index whose `.persist` effect just failed with `error.Busy` in the current effect batch.
+persist_busy_run: ?u32 = null,
+/// True during `send(.tick)` after `flush_pending_ends(.due)` has already attempted this tick.
+tick_flushed_pending: bool = false,
 /// Active yielded inline stages keyed by workflow run id. Owned by `gpa`.
 inline_stages: std.ArrayList(ActiveInlineStage) = .empty,
 /// Solo actor bindings for `inline_background` workflows. Owned by `gpa`.
@@ -773,7 +781,16 @@ pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: 
 /// A row or answer that still waits for its write gets one last try; one that fails again
 /// is lost, with a log line. project.db must still be open.
 pub fn deinit(scheduler: *Scheduler) void {
-    scheduler.save_unsaved(.all);
+    _ = scheduler.save_unsaved(.all);
+    scheduler.flush_pending_ends(.all);
+    for (scheduler.pending_ends.items) |item| {
+        const run = scheduler.actor.get(item.run);
+        std.log.warn(
+            "subagents: end of run {s} did not reach project.db before the close ({t} lost)",
+            .{ run.id, item.stage },
+        );
+    }
+    scheduler.pending_ends.deinit(scheduler.gpa);
     for (scheduler.actor.entries.items) |entry| {
         if (!entry.unsaved and entry.answer_unsaved == null) continue;
         const what = if (entry.answer_unsaved != null)
@@ -867,11 +884,16 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     }
     if (msg == .tick or !scheduler.limits_loaded) scheduler.limits_step();
     if (msg == .tick) {
-        scheduler.save_unsaved(.due);
+        const busy = scheduler.save_unsaved(.due);
+        if (!busy) scheduler.flush_pending_ends(.due);
+        scheduler.tick_flushed_pending = true;
         scheduler.adopt_due();
         scheduler.check_typed_waits();
         try scheduler.long_samples();
     }
+    defer if (msg == .tick) {
+        scheduler.tick_flushed_pending = false;
+    };
     // The full last answer goes on the row before the end notice reads it.
     // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
     // the message.
@@ -948,14 +970,38 @@ fn long_samples(scheduler: *Scheduler) Error!void {
 /// The rows that `save_unsaved` writes: those whose save interval passed, or all of them.
 const SaveScope = enum { due, all };
 
+/// Causal stage of an ended run's durable writes to project.db:
+/// run row -> end event -> parent/monitor mail -> claim release.
+const EndStage = enum {
+    run_row,
+    event,
+    mail,
+    claims,
+};
+
+/// Durable retry state for one ended run whose project.db writes hit SQLITE_BUSY under
+/// `TICK_BUSY_MS`. Retried in FIFO order on subsequent ticks and flushed on `deinit`.
+const PendingEnd = struct {
+    run: u32,
+    ended_ms: i64,
+    at_ms: i64,
+    stage: EndStage,
+    warned: bool = false,
+};
+
+const PENDING_ENDS_MAX: usize = actor_module.RUNS_MAX;
+
+const PendingOutcome = enum { done, busy, failed };
+
 /// Writes again each run whose last row write or answer write failed, and each running run
 /// whose change waits for its save interval (`scope`). A write that fails again keeps the
 /// mark and the answer (and logs nothing more): the next tick tries again. A tick stops at a
 /// held lock: each later row would wait for the same lock while no client gets a reply.
-fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) void {
+/// Returns `true` when `.due` stopped early on `error.Busy`.
+fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) bool {
     // The last save of a closing host waits the full time for each row: no later tick comes.
-    if (scope == .due) scheduler.busy_wait_set(TICK_BUSY_MS);
-    defer if (scope == .due) scheduler.busy_wait_set(scheduler.busy_ms);
+    if (scope == .due) scheduler.tick_busy_enter();
+    defer if (scope == .due) scheduler.tick_busy_leave();
     const now_ms = scheduler.clock.wall_ms();
     for (0..scheduler.actor.entries.items.len) |i| {
         const entry = &scheduler.actor.entries.items[i];
@@ -965,15 +1011,207 @@ fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) void {
         };
         if (!entry.unsaved and entry.answer_unsaved == null and !waits) continue;
         scheduler.persist(@intCast(i)) catch |err| switch (err) {
-            error.Busy => if (scope == .due) return,
+            error.Busy => if (scope == .due) return true,
             else => {},
         };
     }
+    return false;
+}
+
+fn tick_busy_enter(scheduler: *Scheduler) void {
+    if (scheduler.tick_busy_depth == 0) scheduler.busy_wait_set(TICK_BUSY_MS);
+    scheduler.tick_busy_depth += 1;
+}
+
+fn tick_busy_leave(scheduler: *Scheduler) void {
+    assert(scheduler.tick_busy_depth > 0);
+    scheduler.tick_busy_depth -= 1;
+    if (scheduler.tick_busy_depth == 0) scheduler.busy_wait_set(scheduler.busy_ms);
 }
 
 fn busy_wait_set(scheduler: *Scheduler, timeout_ms: u31) void {
     scheduler.db.busy_timeout(timeout_ms) catch |err|
         std.log.warn("subagents: the busy timeout of project.db was not set: {t}", .{err});
+}
+
+fn find_pending_end(scheduler: *const Scheduler, index: u32) ?usize {
+    for (scheduler.pending_ends.items, 0..) |item, i| {
+        if (item.run == index) return i;
+    }
+    return null;
+}
+
+fn enqueue_pending_end(scheduler: *Scheduler, state: PendingEnd) void {
+    var item = state;
+    if (!item.warned) {
+        item.warned = true;
+        std.log.warn(
+            "subagents: end write ({t}) of {s} hit project.db lock; retrying on later tick",
+            .{ item.stage, scheduler.actor.get(item.run).id },
+        );
+    }
+    if (scheduler.find_pending_end(item.run)) |existing| {
+        scheduler.pending_ends.items[existing] = item;
+        return;
+    }
+    if (scheduler.pending_ends.items.len >= PENDING_ENDS_MAX) {
+        std.log.warn(
+            "subagents: pending end queue full ({d}); dropping {t} of {s}",
+            .{ PENDING_ENDS_MAX, item.stage, scheduler.actor.get(item.run).id },
+        );
+        return;
+    }
+    scheduler.pending_ends.append(scheduler.gpa, item) catch |err| {
+        std.log.warn(
+            "subagents: pending end write ({t}) of {s} could not be queued: {t}",
+            .{ item.stage, scheduler.actor.get(item.run).id, err },
+        );
+    };
+}
+
+/// Runs the remaining causal stages of an ended run (`run_row -> event -> mail -> claims`).
+/// Updates `state.stage` in place as each stage commits so a retry after `error.Busy` never
+/// repeats an already-committed write.
+fn run_end_steps(scheduler: *Scheduler, state: *PendingEnd) PendingOutcome {
+    const index = state.run;
+    const entry = &scheduler.actor.entries.items[index];
+    if (entry.gone) return .done;
+    const run = &entry.run;
+    if (state.stage != .claims and (!run.state.terminal() or run.ended_ms != state.ended_ms)) {
+        return .done;
+    }
+
+    if (state.stage == .run_row) {
+        if (entry.unsaved or entry.answer_unsaved != null) {
+            scheduler.persist(index) catch |err| switch (err) {
+                error.Busy => return .busy,
+                else => {},
+            };
+        }
+        state.stage = .event;
+    }
+
+    if (state.stage == .event) {
+        scheduler.end_event_at(index, state.at_ms) catch |err| switch (err) {
+            error.Busy => return .busy,
+            else => std.log.warn(
+                "subagents: the end event of {s} was not written: {t}",
+                .{ run.id, err },
+            ),
+        };
+        scheduler.record_branch_end(index);
+        scheduler.record_review_verdict(index);
+        scheduler.close_ended_plan_steps(index);
+        state.stage = .mail;
+    }
+
+    if (state.stage == .mail) {
+        if (!scheduler.actor.get(index).told) {
+            scheduler.tell(index) catch |err| switch (err) {
+                error.Busy => return .busy,
+                else => {
+                    std.log.warn(
+                        "subagents: the end notice of {s} failed: {t}",
+                        .{ scheduler.actor.get(index).id, err },
+                    );
+                    return .failed;
+                },
+            };
+        }
+        state.stage = .claims;
+    }
+
+    if (state.stage == .claims) {
+        scheduler.release_claims(index) catch |err| switch (err) {
+            error.Busy => return .busy,
+            else => {
+                std.log.warn(
+                    "subagents: releasing claims of {s} failed: {t}",
+                    .{ scheduler.actor.get(index).id, err },
+                );
+                return .failed;
+            },
+        };
+    }
+
+    return .done;
+}
+
+/// Handles an `.end_notice` effect under `TICK_BUSY_MS`. If the preceding `.persist` failed
+/// with `error.Busy` (`row_busy`), defers from `.run_row` without stalling further; otherwise
+/// runs `event -> mail -> claims` and enqueues the remaining stage on `error.Busy`.
+fn handle_end_notice(scheduler: *Scheduler, index: u32, row_busy: bool) void {
+    const run = scheduler.actor.get(index);
+    const ended_ms = run.ended_ms;
+    if (scheduler.find_pending_end(index)) |existing_idx| {
+        if (scheduler.pending_ends.items[existing_idx].ended_ms == ended_ms) {
+            if (scheduler.tick_flushed_pending) return;
+            var state = scheduler.pending_ends.items[existing_idx];
+            scheduler.tick_busy_enter();
+            defer scheduler.tick_busy_leave();
+            switch (scheduler.run_end_steps(&state)) {
+                .done, .failed => {
+                    if (scheduler.find_pending_end(index)) |cur| {
+                        _ = scheduler.pending_ends.orderedRemove(cur);
+                    }
+                },
+                .busy => {
+                    if (scheduler.find_pending_end(index)) |cur| {
+                        scheduler.pending_ends.items[cur] = state;
+                    }
+                },
+            }
+            return;
+        }
+        _ = scheduler.pending_ends.orderedRemove(existing_idx);
+    }
+
+    var state: PendingEnd = .{
+        .run = index,
+        .ended_ms = ended_ms,
+        .at_ms = scheduler.clock.wall_ms(),
+        .stage = if (row_busy) .run_row else .event,
+    };
+    if (row_busy) {
+        scheduler.enqueue_pending_end(state);
+        return;
+    }
+
+    scheduler.tick_busy_enter();
+    defer scheduler.tick_busy_leave();
+    switch (scheduler.run_end_steps(&state)) {
+        .done, .failed => {},
+        .busy => scheduler.enqueue_pending_end(state),
+    }
+}
+
+/// Flushes deferred run-end writes in FIFO order. Under `.due` (tick), uses `TICK_BUSY_MS`
+/// and stops at the first `error.Busy` so one tick never stalls per queued run. Under `.all`
+/// (shutdown/drain), uses the full `busy_ms` to flush everything before close.
+fn flush_pending_ends(scheduler: *Scheduler, scope: SaveScope) void {
+    if (scheduler.pending_ends.items.len == 0) return;
+    if (scope == .due) scheduler.tick_busy_enter();
+    defer if (scope == .due) scheduler.tick_busy_leave();
+    var idx: usize = 0;
+    while (idx < scheduler.pending_ends.items.len) {
+        const target_run = scheduler.pending_ends.items[idx].run;
+        var state = scheduler.pending_ends.items[idx];
+        switch (scheduler.run_end_steps(&state)) {
+            .done, .failed => {
+                if (scheduler.find_pending_end(target_run)) |cur| {
+                    _ = scheduler.pending_ends.orderedRemove(cur);
+                    if (cur < idx) idx -= 1;
+                }
+            },
+            .busy => {
+                if (scheduler.find_pending_end(target_run)) |cur| {
+                    scheduler.pending_ends.items[cur] = state;
+                }
+                if (scope == .due) return;
+                idx += 1;
+            },
+        }
+    }
 }
 
 /// Whether a row write of `entry` waits: the run was running at its last write and is
@@ -1060,17 +1298,21 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
     const entry = &scheduler.actor.entries.items[index];
     const logged = entry.answer_unsaved != null or entry.unsaved;
     // A row that waits for its write may not exist yet: an update would write nothing.
-    const written = if (entry.unsaved) false else if (db_module.run_answer_put(
-        scheduler.db,
-        entry.run.id,
-        answer,
-    )) |_| true else |err| written: {
-        if (!logged) std.log.warn(
-            "subagents: the answer of run {s} did not reach project.db: {t}; " ++
-                "it is written again on a later tick",
-            .{ entry.run.id, err },
-        );
-        break :written false;
+    const written = if (entry.unsaved) false else written_blk: {
+        scheduler.tick_busy_enter();
+        defer scheduler.tick_busy_leave();
+        break :written_blk if (db_module.run_answer_put(
+            scheduler.db,
+            entry.run.id,
+            answer,
+        )) |_| true else |err| written: {
+            if (!logged) std.log.warn(
+                "subagents: the answer of run {s} did not reach project.db: {t}; " ++
+                    "it is written again on a later tick",
+                .{ entry.run.id, err },
+            );
+            break :written false;
+        };
     };
     // A kept older answer must not overwrite the newer one.
     if (entry.answer_unsaved) |old| gpa.free(old);
@@ -1422,7 +1664,11 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
                 if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
                 return;
             }
-            try scheduler.persist(index);
+            if (scheduler.persist_busy_run == index) scheduler.persist_busy_run = null;
+            scheduler.persist(index) catch |err| {
+                if (err == error.Busy) scheduler.persist_busy_run = index;
+                return err;
+            };
             if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
         },
         .prepare => |index| {
@@ -1455,13 +1701,9 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
             scheduler.options.runners.kill(scheduler.actor.get(index));
         },
         .end_notice => |index| {
-            scheduler.end_event(index);
-            scheduler.record_branch_end(index);
-            scheduler.record_review_verdict(index);
-            scheduler.close_ended_plan_steps(index);
-            // First: every end lets its claims go, so the next in line gets them.
-            try scheduler.release_claims(index);
-            try scheduler.tell(index);
+            const row_busy = scheduler.persist_busy_run == index;
+            if (row_busy) scheduler.persist_busy_run = null;
+            scheduler.handle_end_notice(index, row_busy);
         },
         .nudge_notice => |index| try scheduler.tell_nudge(index),
         .idle_notice => |idle| try scheduler.tell_idle(idle.run, idle.minutes),
@@ -1689,7 +1931,7 @@ const STATUS_EVENT_BYTES_MAX = 256;
 
 /// Records the end of run `index`: its state's name, with its error, or its result when it
 /// ended done.
-fn end_event(scheduler: *Scheduler, index: u32) void {
+fn end_event_at(scheduler: *Scheduler, index: u32, at_ms: i64) Error!void {
     const run = scheduler.actor.get(index);
     const kind: db_module.EventKind = switch (run.state) {
         .done => .done,
@@ -1699,8 +1941,7 @@ fn end_event(scheduler: *Scheduler, index: u32) void {
         .queued, .running, .sleeping => return,
     };
     const text = if (run.state == .done) run.result else run.@"error";
-    db_module.event_add(scheduler.db, scheduler.clock.wall_ms(), run.id, kind, text) catch |err|
-        std.log.warn("subagents: the end event of {s} was not written: {t}", .{ run.id, err });
+    try db_module.event_add(scheduler.db, at_ms, run.id, kind, text);
 }
 
 /// What planner.db adds to an end notice: the plan progress (empty: none) and whether a
