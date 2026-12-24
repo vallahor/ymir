@@ -210,6 +210,7 @@ pub fn lower_rows(
             encoded,
             &patches,
             &into_ok,
+            true,
         );
     };
     if (!exact) {
@@ -233,6 +234,8 @@ pub fn lower_rows(
         encoded,
         &again,
         &into_again,
+        // A failed `into=` check of pass 1 made the facts unknown: no need to check again.
+        meta.flags.into_known,
     );
     if (!still or again.items.len > 0 or (meta.flags.into_known and !into_again)) {
         gpa.free(second);
@@ -443,6 +446,7 @@ fn collect_patches(
     encoded: Encoded,
     patches: *std.ArrayList(Patch),
     into_ok: *bool,
+    check_into: bool,
 ) Error!bool {
     const view: CodeIr.View = .init(buffer);
     const source: materialize.SourceView = .{ .path = input.path, .content = input.content };
@@ -478,6 +482,7 @@ fn collect_patches(
     if (!try sink.rows(S.CommentRow, &context, M.comment_row, comments, encoded.comments, rank)) {
         return false;
     }
+    if (!check_into) return true;
     if (legacy.into) |into| {
         into_ok.* = try into_matches(arena, &sink, &context, view, source, into, encoded, rank);
     }
@@ -698,15 +703,30 @@ pub fn grammar_hash(grammar: grammars.Grammar) u64 {
         const name = ts_language_field_name_for_id(language, @intCast(field_index)) orelse "";
         hash_bytes(&hasher, std.mem.span(name));
     }
-    if (builtin_of(grammar)) |_| {
-        const package_prefix = "grammar_";
+    if (builtin_of(grammar)) |builtin| {
         for (grammars.MANIFEST) |entry| {
-            if (!std.mem.startsWith(u8, entry.package, package_prefix)) continue;
-            if (!std.mem.eql(u8, entry.package[package_prefix.len..], grammar.name)) continue;
+            if (manifest_builtin(entry.package, entry.path) != builtin) continue;
             hash_bytes(&hasher, entry.sha256);
         }
     }
     return hasher.final();
+}
+
+/// The built-in grammar of a manifest source: the folder before `src/` when it names a
+/// grammar (`tsx/src/parser.c` in the TypeScript package), else the package's last path
+/// part without the `grammar_` prefix (`grammar_lua`, the vendor folder `.../c`).
+fn manifest_builtin(package: []const u8, path: []const u8) ?grammars.Builtin {
+    if (std.mem.find(u8, path, "/src/")) |end| {
+        if (std.meta.stringToEnum(grammars.Builtin, path[0..end])) |builtin| return builtin;
+    }
+    const start = if (std.mem.findScalarLast(u8, package, '/')) |slash| slash + 1 else 0;
+    const base = package[start..];
+    const package_prefix = "grammar_";
+    const name = if (std.mem.startsWith(u8, base, package_prefix))
+        base[package_prefix.len..]
+    else
+        base;
+    return std.meta.stringToEnum(grammars.Builtin, name);
 }
 
 /// The built-in grammar that `grammar` is: the same id and the same compiled language. A user

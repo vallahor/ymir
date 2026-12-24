@@ -3054,7 +3054,14 @@ const CodeIrPlan = struct {
     /// The hashes of a built-in grammar that the finder reads as built; 0: not computed yet.
     grammar_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
     schema_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
+    /// The hashes of a user grammar or query, by `custom_key`: computed once per scan, not once
+    /// per file. A scan with more distinct grammars than the table holds hashes the rest again.
+    custom_mutex: std.Io.Mutex = .init,
+    custom_keys: [CUSTOM_IDENTITIES_MAX]u64 = @splat(0),
+    custom_identities: [CUSTOM_IDENTITIES_MAX]Identity = undefined,
+    custom_count: u32 = 0,
 
+    const CUSTOM_IDENTITIES_MAX = 32;
     const Identity = struct { grammar_hash: u64, schema_hash: u64 };
 
     /// The grammar and schema hashes of a file. They hash the grammar that the finder reads
@@ -3070,19 +3077,11 @@ const CodeIrPlan = struct {
         const tree_grammar = grammars.builtin_grammar(builtin);
         const active = active_grammar(scout, path, tree_grammar);
         if (!same_grammar(active, tree_grammar)) {
-            // The tree comes from the built-in parser; the defs come from the active grammar.
-            // The import rules and the test blocks still come from the built-in grammar.
-            var grammar_hasher: std.hash.Wyhash = .init(lower_v0.grammar_hash(active));
-            const tree_hash = lower_v0.grammar_hash(tree_grammar);
-            grammar_hasher.update(std.mem.asBytes(&tree_hash));
-            const active_schema = lower_v0.schema_hash(active, plan.import_cfg, options);
-            var schema_hasher: std.hash.Wyhash = .init(active_schema);
-            const tree_schema = lower_v0.schema_hash(tree_grammar, plan.import_cfg, options);
-            schema_hasher.update(std.mem.asBytes(&tree_schema));
-            return .{
-                .grammar_hash = grammar_hasher.final(),
-                .schema_hash = schema_hasher.final(),
-            };
+            const key = custom_key(active, builtin);
+            if (plan.custom_get(scout.io, key)) |known| return known;
+            const computed = custom_identity(plan, active, tree_grammar, options);
+            plan.custom_put(scout.io, key, computed);
+            return computed;
         }
         const slot = @backingInt(builtin);
         var grammar_hash = plan.grammar_hashes[slot].load(.monotonic);
@@ -3096,6 +3095,69 @@ const CodeIrPlan = struct {
             plan.schema_hashes[slot].store(schema_hash, .monotonic);
         }
         return .{ .grammar_hash = grammar_hash, .schema_hash = schema_hash };
+    }
+
+    /// The tree comes from the built-in parser; the defs come from the active grammar. The
+    /// import rules and the test blocks still come from the built-in grammar.
+    fn custom_identity(
+        plan: *const CodeIrPlan,
+        active: grammars.Grammar,
+        tree_grammar: grammars.Grammar,
+        options: code_ir.lower_v0.SchemaOptions,
+    ) Identity {
+        const lower_v0 = code_ir.lower_v0;
+        {
+            var grammar_hasher: std.hash.Wyhash = .init(lower_v0.grammar_hash(active));
+            const tree_hash = lower_v0.grammar_hash(tree_grammar);
+            grammar_hasher.update(std.mem.asBytes(&tree_hash));
+            const active_schema = lower_v0.schema_hash(active, plan.import_cfg, options);
+            var schema_hasher: std.hash.Wyhash = .init(active_schema);
+            const tree_schema = lower_v0.schema_hash(tree_grammar, plan.import_cfg, options);
+            schema_hasher.update(std.mem.asBytes(&tree_schema));
+            return .{
+                .grammar_hash = grammar_hasher.final(),
+                .schema_hash = schema_hasher.final(),
+            };
+        }
+    }
+
+    /// The key of an active grammar: the same fields that `same_grammar` compares. Its
+    /// pointers stay fixed while the scan runs.
+    fn custom_key(active: grammars.Grammar, builtin: grammars.Builtin) u64 {
+        var hasher: std.hash.Wyhash = .init(0x63_75_73_74);
+        hasher.update(std.mem.asBytes(&active.language));
+        hasher.update(active.name);
+        const spans = [4]usize{
+            @intFromPtr(active.outline.ptr),    active.outline.len,
+            @intFromPtr(active.highlights.ptr), active.highlights.len,
+        };
+        hasher.update(std.mem.asBytes(&spans));
+        hasher.update(&.{ @intFromBool(active.invalid_custom_outline), @backingInt(builtin) });
+        const key = hasher.final();
+        return if (key == 0) 1 else key;
+    }
+
+    fn custom_get(plan: *CodeIrPlan, io: std.Io, key: u64) ?Identity {
+        assert(key != 0);
+        plan.custom_mutex.lockUncancelable(io);
+        defer plan.custom_mutex.unlock(io);
+        for (plan.custom_keys[0..plan.custom_count], 0..) |known, index| {
+            if (known == key) return plan.custom_identities[index];
+        }
+        return null;
+    }
+
+    fn custom_put(plan: *CodeIrPlan, io: std.Io, key: u64, identity_value: Identity) void {
+        assert(key != 0);
+        plan.custom_mutex.lockUncancelable(io);
+        defer plan.custom_mutex.unlock(io);
+        for (plan.custom_keys[0..plan.custom_count]) |known| {
+            if (known == key) return;
+        }
+        if (plan.custom_count >= CUSTOM_IDENTITIES_MAX) return;
+        plan.custom_keys[plan.custom_count] = key;
+        plan.custom_identities[plan.custom_count] = identity_value;
+        plan.custom_count += 1;
     }
 
     /// The grammar that the syntax finder reads for `path`: a user grammar or query, or the
@@ -3208,6 +3270,48 @@ fn code_ir_buffer(
     builtin: grammars.Builtin,
     stop: Stop,
 ) Allocator.Error!?[]align(8) const u8 {
+    const fetched = (try code_ir_fetch(scout, arena, plan, parser, src, builtin, stop)) orelse
+        return null;
+    return fetched.buffer;
+}
+
+const CodeIrOrigin = enum { memory, disk, lowered };
+const CodeIrFetched = struct { buffer: []align(8) const u8, origin: CodeIrOrigin };
+
+/// The disk record of a file: by its stamp (no hash of the content), then by its content.
+/// The disk cache checks a record before it gives it.
+fn code_ir_disk_get(
+    cache: *code_ir.disk_cache.DiskCache,
+    arena: Allocator,
+    path_hash: u64,
+    src: scout_query.Source,
+    identity: CodeIrPlan.Identity,
+) Allocator.Error!?[]align(8) const u8 {
+    const DiskCache = code_ir.disk_cache.DiskCache;
+    const key: DiskCache.Key = .{
+        .path_hash = path_hash,
+        .schema_hash = identity.schema_hash,
+        .grammar_hash = identity.grammar_hash,
+    };
+    if (src.stamp) |stamp| {
+        if (try cache.get_by_stamp(arena, key, DiskCache.pack_stamp(stamp))) |hit| return hit;
+    }
+    if (src.data.len > std.math.maxInt(u32)) return null;
+    const content_hash = DiskCache.content_hash_of(src.data);
+    return cache.get_by_content(arena, key, content_hash, @intCast(src.data.len));
+}
+
+/// As `code_ir_buffer`, and tells where the buffer came from: the memory cache, the disk
+/// cache, or a new lowering (queued for the disk cache).
+fn code_ir_fetch(
+    scout: *Scout,
+    arena: Allocator,
+    plan: *CodeIrPlan,
+    parser: *universal.ReusedParser,
+    src: scout_query.Source,
+    builtin: grammars.Builtin,
+    stop: Stop,
+) Allocator.Error!?CodeIrFetched {
     const store = scout.store orelse return null;
     const identity = plan.identity(scout, src.path, builtin);
     const file_hash = Store.AstCache.make_file_hash(src.path, src.data);
@@ -3218,9 +3322,21 @@ fn code_ir_buffer(
             .code_ir => |ir| {
                 const same = ir.grammar_hash == identity.grammar_hash and
                     ir.schema_hash == identity.schema_hash;
-                if (same) return ir.buffer;
+                if (same) return .{ .buffer = ir.buffer, .origin = .memory };
             },
             else => {},
+        }
+    }
+    if (store.disk_cache) |cache| {
+        const path_hash = file_hash.path_hash;
+        if (try code_ir_disk_get(cache, arena, path_hash, src, identity)) |buffer| {
+            try store.ast_cache.put(scout.io, key, .{ .code_ir = .{
+                .buffer = buffer,
+                .grammar_hash = identity.grammar_hash,
+                .schema_hash = identity.schema_hash,
+            } }, true);
+            store.ast_cache.note_disk_hit();
+            return .{ .buffer = buffer, .origin = .disk };
         }
     }
     const tree = parser.parse(builtin, src.data, stop) orelse return null;
@@ -3230,15 +3346,88 @@ fn code_ir_buffer(
         return null;
     };
     defer plan.gpa.free(owned);
+    store.ast_cache.note_lowering();
     try store.ast_cache.put(scout.io, key, .{ .code_ir = .{
         .buffer = owned,
         .grammar_hash = identity.grammar_hash,
         .schema_hash = identity.schema_hash,
     } }, true);
+    if (store.disk_cache) |cache| {
+        const DiskCache = code_ir.disk_cache.DiskCache;
+        // Best effort: a full queue drops the record, and the next process lowers it again.
+        const stamp_hash = if (src.stamp) |stamp|
+            DiskCache.pack_stamp(stamp)
+        else
+            DiskCache.NO_STAMP;
+        _ = cache.enqueue(.{
+            .path_hash = file_hash.path_hash,
+            .stamp_hash = stamp_hash,
+            .buffer = owned,
+        });
+    }
     const buffer = try arena.alignedAlloc(u8, .@"8", owned.len);
     @memcpy(buffer, owned);
-    return buffer;
+    return .{ .buffer = buffer, .origin = .lowered };
 }
+
+/// Lowers workspace files into the CodeIr caches, for `code_ir.prewarm` (its `Warmer`). The
+/// plan lives in the arena that `init` takes; the warmer must not outlive it or the scout.
+pub const CodeIrWarmer = struct {
+    scout: *Scout,
+    plan: *CodeIrPlan,
+
+    /// A file over this size is not warmed (the scans bound their reads too).
+    pub const FILE_BYTES_MAX: u32 = 4 * 1024 * 1024;
+
+    const VTABLE: code_ir.prewarm.Warmer.VTable = .{ .warm = warm };
+
+    /// Null: CodeIr is `.off` or the scout has no store; nothing to warm.
+    pub fn init(scout: *Scout, arena: Allocator) Allocator.Error!?CodeIrWarmer {
+        const plan = (try code_ir_plan(scout, arena, null)) orelse return null;
+        return .{ .scout = scout, .plan = plan };
+    }
+
+    pub fn warmer(self: *CodeIrWarmer) code_ir.prewarm.Warmer {
+        return .{ .context = self, .vtable = &VTABLE };
+    }
+
+    fn warm(
+        context: *anyopaque,
+        path: []const u8,
+        canceled: *const std.atomic.Value(bool),
+    ) code_ir.prewarm.Outcome {
+        const self: *CodeIrWarmer = @ptrCast(@alignCast(context));
+        const language = universal.language_for_path(path);
+        const builtin = language.builtin orelse return .skipped;
+        var file_arena: std.heap.ArenaAllocator = .init(self.plan.gpa);
+        defer file_arena.deinit();
+        const arena = file_arena.allocator();
+        const got = self.scout.access_tree().read_text(arena, path, FILE_BYTES_MAX) catch
+            return .failed;
+        if (got.missing or got.refused or got.too_big or got.binary) return .skipped;
+        const src: scout_query.Source = .{
+            .path = path,
+            .kind = .file,
+            .language = null,
+            .root = path,
+            .alone = true,
+            .data = got.data,
+            .stamp = got.stamp,
+            .measured = true,
+        };
+        var parser: universal.ReusedParser = .{};
+        defer parser.deinit();
+        const stop: Stop = .{ .io = self.scout.io, .flag = canceled };
+        const scout = self.scout;
+        const fetched = code_ir_fetch(scout, arena, self.plan, &parser, src, builtin, stop) catch
+            return .failed;
+        const result = fetched orelse return .skipped;
+        return switch (result.origin) {
+            .memory, .disk => .cached,
+            .lowered => .lowered,
+        };
+    }
+};
 
 /// The rows of one entity, read from a CodeIr buffer of `src`. Null: the buffer is of other
 /// content, or its rows are truncated and cannot answer `name_filter` (checked before the

@@ -28,6 +28,7 @@ pub const Error = Allocator.Error || error{
     BadTree,
     BadExtra,
     BadFilter,
+    BadReserved,
 };
 
 pub fn validate(scratch: Allocator, bytes: []const u8) Error!void {
@@ -39,6 +40,8 @@ pub fn validate(scratch: Allocator, bytes: []const u8) Error!void {
     if (!std.mem.eql(u8, &header.magic, &CodeIr.MAGIC)) return error.BadMagic;
     if (header.version != CodeIr.FORMAT_VERSION) return error.BadVersion;
     if (header.endian != CodeIr.ENDIAN_LITTLE) return error.BadEndian;
+    // A reserved byte is zero in this version: a set byte is a newer writer or damage.
+    if (!std.mem.allEqual(u8, &header._reserved, 0)) return error.BadReserved;
     _ = std.enums.fromInt(CodeIr.Frontend, header.frontend) orelse return error.BadFrontend;
     if (header.total_len != bytes.len) return error.BadLength;
     if (header.node_count == 0 or header.node_count > CodeIr.NODES_MAX) return error.BadLength;
@@ -100,6 +103,12 @@ fn check_strings(view: CodeIr.View) Error!void {
         if (current < previous) return error.BadStrings;
     }
     if (offsets[offsets.len - 1] != view.string_bytes.len) return error.BadStrings;
+    // The filter and the lookups trust these hashes: a stale hash would hide a name.
+    if (view.string_hashes.len + 1 != offsets.len) return error.BadStrings;
+    for (view.string_hashes, 0..) |hash, index| {
+        const bytes = view.string_bytes[offsets[index]..offsets[index + 1]];
+        if (binary_fuse.hash_key(bytes) != hash) return error.BadStrings;
+    }
 }
 
 fn check_lines(view: CodeIr.View) Error!void {
