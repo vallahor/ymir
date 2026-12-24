@@ -1559,13 +1559,60 @@ pub fn extract_into_facts(
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
         }
     }
-    var typed: std.ArrayList(TypedName) = .empty;
-    var declared: std.hash_map.Auto(u32, void) = .empty;
     const alias_rules = if (config) |cfg|
         &cfg.alias_rules
     else
         &import_config.DEFAULT_CONFIG.alias_rules;
     const aliases = try extract_file_aliases(arena, path, source, tree, alias_rules);
+    const typed = try extract_declared_types_with_map(arena, source, type_nodes, &aliases);
+    var file_aliases: std.ArrayList(FileAlias) = .empty;
+    var alias_it = aliases.entries.iterator();
+    while (alias_it.next()) |entry| {
+        if (entry.value_ptr.name.len == 0) continue;
+        const resolved = try aliases.resolve(arena, entry.key_ptr.*);
+        try file_aliases.append(arena, .{
+            .name = entry.key_ptr.*,
+            .raw = entry.value_ptr.name,
+            .resolved = resolved.name,
+            .resolved_path = resolved.path,
+            .is_module = resolved.is_module,
+        });
+    }
+    return .{
+        .imports = imports.items,
+        .bindings = bindings.items,
+        .typed = typed,
+        .aliases = file_aliases.items,
+    };
+}
+/// Extracts declared-type bindings from highlight `@type` nodes using pre-extracted file aliases.
+pub fn extract_declared_types(
+    arena: Allocator,
+    source: []const u8,
+    type_nodes: []const ts.Node,
+    file_aliases: []const FileAlias,
+) Allocator.Error![]const TypedName {
+    if (type_nodes.len == 0) return &.{};
+    var aliases: FileAliasMap = .{};
+    for (file_aliases) |fa| {
+        try aliases.entries.put(arena, fa.name, .{
+            .name = fa.resolved,
+            .path = fa.resolved_path,
+            .is_module = fa.is_module,
+        });
+    }
+    return extract_declared_types_with_map(arena, source, type_nodes, &aliases);
+}
+
+fn extract_declared_types_with_map(
+    arena: Allocator,
+    source: []const u8,
+    type_nodes: []const ts.Node,
+    aliases: *const FileAliasMap,
+) Allocator.Error![]const TypedName {
+    if (type_nodes.len == 0) return &.{};
+    var typed: std.ArrayList(TypedName) = .empty;
+    var declared: std.hash_map.Auto(u32, void) = .empty;
     var type_starts: std.hash_map.Auto(u32, void) = .empty;
     var type_spans: std.hash_map.Auto(u64, void) = .empty;
     for (type_nodes) |node| {
@@ -1594,25 +1641,7 @@ pub fn extract_into_facts(
             .scope_end_byte = scope.end_byte,
         });
     }
-    var file_aliases: std.ArrayList(FileAlias) = .empty;
-    var alias_it = aliases.entries.iterator();
-    while (alias_it.next()) |entry| {
-        if (entry.value_ptr.name.len == 0) continue;
-        const resolved = try aliases.resolve(arena, entry.key_ptr.*);
-        try file_aliases.append(arena, .{
-            .name = entry.key_ptr.*,
-            .raw = entry.value_ptr.name,
-            .resolved = resolved.name,
-            .resolved_path = resolved.path,
-            .is_module = resolved.is_module,
-        });
-    }
-    return .{
-        .imports = imports.items,
-        .bindings = bindings.items,
-        .typed = typed.items,
-        .aliases = file_aliases.items,
-    };
+    return typed.items;
 }
 
 /// Adds the names that the import `node` binds.

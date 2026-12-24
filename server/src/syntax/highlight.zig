@@ -179,6 +179,8 @@ const Compiled = struct {
     highlights: []const u8,
     precedence: grammars.Precedence,
     query: ?*ts.Query,
+    type_query: ?*ts.Query = null,
+    type_query_ready: bool = false,
     pattern_count: u32,
     /// The role of each capture id.
     roles: []const Role,
@@ -274,6 +276,7 @@ pub const Highlighter = struct {
     pub fn deinit(highlighter: *Highlighter) void {
         for (highlighter.compiled[0..highlighter.compiled_count]) |compiled| {
             if (compiled.query) |query| ts.ts_query_delete(query);
+            if (compiled.type_query) |type_query| ts.ts_query_delete(type_query);
         }
         highlighter.cache.deinit(highlighter.arena.child_allocator);
         highlighter.arena.deinit();
@@ -404,6 +407,81 @@ pub const Highlighter = struct {
         };
         return @as(SpanCache.QueryId, @fromBackingInt(query_index));
     }
+    /// Compiles a type-only copy of `grammar`'s highlight query with non-type patterns disabled.
+    fn type_query_of(
+        highlighter: *Highlighter,
+        grammar: Grammar,
+    ) Allocator.Error!?struct { compiled: *const Compiled, query: *const ts.Query } {
+        const id = (try highlighter.query_of(grammar)) orelse return null;
+        highlighter.mutex.lockUncancelable(highlighter.io);
+        defer highlighter.mutex.unlock(highlighter.io);
+        const compiled = &highlighter.compiled[@backingInt(id)];
+        if (!compiled.type_query_ready) {
+            compiled.type_query_ready = true;
+            if (std.mem.findScalar(Role, compiled.roles, .type) != null) {
+                var error_offset: u32 = 0;
+                var error_type: ts.QueryError = .none;
+                if (ts.ts_query_new(
+                    grammar.language,
+                    compiled.highlights.ptr,
+                    @intCast(compiled.highlights.len),
+                    &error_offset,
+                    &error_type,
+                )) |tq| {
+                    disable_non_type_patterns(tq, compiled.highlights, compiled.pattern_count);
+                    compiled.type_query = tq;
+                }
+            }
+        }
+        const tq = compiled.type_query orelse return null;
+        return .{ .compiled = compiled, .query = tq };
+    }
+
+    fn disable_non_type_patterns(query: *ts.Query, source: []const u8, pattern_count: u32) void {
+        const capture_count = ts.ts_query_capture_count(query);
+        var type_names_buf: [64][]const u8 = undefined;
+        var type_names_len: usize = 0;
+        for (0..capture_count) |index| {
+            var length: u32 = 0;
+            const raw = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
+            const name = raw[0..length];
+            if (role_of_capture(name) != .type) continue;
+            if (type_names_len >= type_names_buf.len) return;
+            type_names_buf[type_names_len] = name;
+            type_names_len += 1;
+        }
+        const type_names = type_names_buf[0..type_names_len];
+        for (0..pattern_count) |pattern| {
+            const p: u32 = @intCast(pattern);
+            const start = ts.ts_query_start_byte_for_pattern(query, p);
+            const end = if (p + 1 < pattern_count)
+                ts.ts_query_start_byte_for_pattern(query, p + 1)
+            else
+                @as(u32, @intCast(source.len));
+            if (start >= end or end > source.len) continue;
+            if (!slice_mentions_any_capture(source[start..end], type_names)) {
+                ts.ts_query_disable_pattern(query, p);
+            }
+        }
+    }
+
+    fn slice_mentions_any_capture(slice: []const u8, names: []const []const u8) bool {
+        var pos: usize = 0;
+        while (std.mem.findScalarPos(u8, slice, pos, '@')) |at| {
+            const rest = slice[at + 1 ..];
+            for (names) |name| {
+                if (!std.mem.startsWith(u8, rest, name)) continue;
+                if (rest.len == name.len) return true;
+                const next = rest[name.len];
+                const is_cap_char = std.ascii.isAlphanumeric(next) or
+                    next == '_' or next == '.' or next == '-';
+                if (!is_cap_char) return true;
+            }
+            pos = at + 1;
+        }
+        return false;
+    }
+
     /// The nodes of `tree` that the highlight query of `grammar` names a type. Empty: no query.
     pub fn type_nodes(
         highlighter: *Highlighter,
@@ -412,12 +490,11 @@ pub const Highlighter = struct {
         source: []const u8,
         tree: *const ts.Tree,
     ) Allocator.Error![]const ts.Node {
-        const id = (try highlighter.query_of(grammar)) orelse return &.{};
-        const compiled = &highlighter.compiled[@backingInt(id)];
-        if (std.mem.findScalar(Role, compiled.roles, .type) == null) return &.{};
+        const entry = (try highlighter.type_query_of(grammar)) orelse return &.{};
+        const compiled = entry.compiled;
         const cursor = ts.ts_query_cursor_new() orelse return &.{};
         defer ts.ts_query_cursor_delete(cursor);
-        ts.ts_query_cursor_exec(cursor, compiled.query.?, ts.ts_tree_root_node(tree));
+        ts.ts_query_cursor_exec(cursor, entry.query, ts.ts_tree_root_node(tree));
         var machines = try arena.alloc(?pike.Machine, compiled.programs.len);
         @memset(machines, null);
         var nodes: std.ArrayList(ts.Node) = .empty;

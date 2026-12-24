@@ -2810,3 +2810,209 @@ test "dep_graph: refs into= AST return types, comment periods, nested guards, tr
         try testing.expect(std.mem.find(u8, res.text, "no definitions of") == null);
     }
 }
+
+test "dep_graph: IntoCache reuses exact/superset scans and narrows refs by where.name" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "kit/ctx.zig",
+        \\pub const Context = struct {
+        \\    pub fn refresh(self: *Context) void {
+        \\        _ = self;
+        \\    }
+        \\};
+        \\pub const Rect = struct { w: u32 };
+        \\
+    );
+    try write_file(io, tmp.dir, "app.zig",
+        \\const kit = @import("kit/ctx.zig");
+        \\pub fn use_both(ctx: *kit.Context, r: kit.Rect) void {
+        \\    ctx.refresh();
+        \\    _ = r;
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "other.zig",
+        \\pub fn outside_only() void {}
+        \\
+    );
+
+    var cache: dep_graph.IntoCache = .init(gpa);
+    defer cache.deinit();
+
+    // 1. Unfiltered refs scan populates cache; typed member `ctx.refresh` still resolves lazily.
+    const all_req = try parse_json(
+        arena,
+        "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"}",
+    );
+    const all_res = try dep_graph.execute_json_cached(
+        io,
+        arena,
+        tmp.dir,
+        null,
+        all_req,
+        .{},
+        &cache,
+    );
+    try testing.expect(!all_res.failed);
+    try testing.expectEqual(@as(usize, 1), cache.count);
+    var saw_refresh = false;
+    var saw_context = false;
+    for (all_res.rows) |row| {
+        const name = if (row.get("name")) |v| (if (v == .string) v.string else "") else "";
+        const target = if (row.get("target")) |v| (if (v == .string) v.string else "") else "";
+        const via = if (row.get("via")) |v| (if (v == .string) v.string else "") else "";
+        if (std.mem.eql(u8, name, "refresh") and
+            std.mem.eql(u8, target, "Context.refresh") and
+            std.mem.eql(u8, via, "type"))
+        {
+            saw_refresh = true;
+        }
+        if (std.mem.eql(u8, name, "Context")) saw_context = true;
+    }
+    try testing.expect(saw_refresh);
+    try testing.expect(saw_context);
+
+    // 2. Filtered branch (`where.name` one_of) hits the unfiltered superset cache (count stays 1).
+    const filtered_req = try parse_json(
+        arena,
+        "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"where\":{\"name\":{\"one_of\":[\"Context\",\"Rect\"]}}}",
+    );
+    const filtered_res = try dep_graph.execute_json_cached(
+        io,
+        arena,
+        tmp.dir,
+        null,
+        filtered_req,
+        .{},
+        &cache,
+    );
+    try testing.expect(!filtered_res.failed);
+    try testing.expectEqual(@as(usize, 1), cache.count);
+    try testing.expect(filtered_res.rows.len > 0);
+    for (filtered_res.rows) |row| {
+        const name = if (row.get("name")) |v| (if (v == .string) v.string else "") else "";
+        try testing.expect(std.mem.eql(u8, name, "Context") or std.mem.eql(u8, name, "Rect"));
+    }
+
+    // 3. Clearing cache and running name-filtered query first caches the exact name-filter key,
+    //    and a second agg branch over the same `one_of` hits it without growing cache.count.
+    cache.clear();
+    try testing.expectEqual(@as(usize, 0), cache.count);
+    const agg1_req = try parse_json(
+        arena,
+        "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"where\":{\"name\":{\"one_of\":[\"Context\",\"Rect\"]}}," ++
+            "\"group\":[\"name\"],\"agg\":{\"uses\":\"count\"}}",
+    );
+    const agg1 = try dep_graph.execute_json_cached(io, arena, tmp.dir, null, agg1_req, .{}, &cache);
+    try testing.expect(!agg1.failed);
+    try testing.expectEqual(@as(usize, 1), cache.count);
+    try testing.expectEqual(@as(usize, 2), agg1.rows.len);
+
+    const agg2_req = try parse_json(
+        arena,
+        "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"where\":{\"name\":{\"one_of\":[\"Rect\",\"Context\"]}}," ++
+            "\"group\":[\"via\"],\"agg\":{\"n\":\"count\"}}",
+    );
+    const agg2 = try dep_graph.execute_json_cached(io, arena, tmp.dir, null, agg2_req, .{}, &cache);
+    try testing.expect(!agg2.failed);
+    try testing.expectEqual(@as(usize, 1), cache.count);
+    try testing.expect(agg2.rows.len > 0);
+
+    // 4. Zero-target hint still triggers with `where.name` needles prefilter for outside-only sym.
+    const outside_req = try parse_json(
+        arena,
+        "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"where\":{\"name\":\"outside_only\"}}",
+    );
+    const outside_res = try dep_graph.execute_json_cached(
+        io,
+        arena,
+        tmp.dir,
+        null,
+        outside_req,
+        .{},
+        &cache,
+    );
+    try testing.expect(!outside_res.failed);
+    try testing.expectEqual(@as(usize, 0), outside_res.rows.len);
+    try testing.expect(
+        std.mem.find(u8, outside_res.text, "no definitions of \"outside_only\"") != null,
+    );
+
+    // 5. Duplicate needles in `one_of` must not cancel out or collide with another pair.
+    cache.clear();
+    const dup_ctx = try parse_json(
+        arena,
+        "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"where\":{\"name\":{\"one_of\":[\"Context\",\"Context\"]}}}",
+    );
+    const dup_ctx_res = try dep_graph.execute_json_cached(
+        io,
+        arena,
+        tmp.dir,
+        null,
+        dup_ctx,
+        .{},
+        &cache,
+    );
+    try testing.expect(!dup_ctx_res.failed);
+    try testing.expect(dup_ctx_res.rows.len > 0);
+    const dup_rect = try parse_json(
+        arena,
+        "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"where\":{\"name\":{\"one_of\":[\"Rect\",\"Rect\"]}}}",
+    );
+    const dup_rect_res = try dep_graph.execute_json_cached(
+        io,
+        arena,
+        tmp.dir,
+        null,
+        dup_rect,
+        .{},
+        &cache,
+    );
+    try testing.expect(!dup_rect_res.failed);
+    try testing.expectEqual(@as(usize, 2), cache.count);
+    try testing.expect(dup_rect_res.rows.len > 0);
+    for (dup_rect_res.rows) |row| {
+        const name = if (row.get("name")) |v| (if (v == .string) v.string else "") else "";
+        try testing.expectEqualStrings("Rect", name);
+    }
+
+    // 6. Zero-target hints on callers must never leak across different missing symbols.
+    cache.clear();
+    try write_file(io, tmp.dir, "other2.zig", "pub fn second_outside() void {}\n");
+    const c1 = try parse_json(
+        arena,
+        "{\"from\":\"callers\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"callee\":\"outside_only\"}",
+    );
+    const c1_res = try dep_graph.execute_json_cached(io, arena, tmp.dir, null, c1, .{}, &cache);
+    try testing.expect(!c1_res.failed);
+    try testing.expect(
+        std.mem.find(u8, c1_res.text, "no definitions of \"outside_only\"") != null,
+    );
+    const c2 = try parse_json(
+        arena,
+        "{\"from\":\"callers\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"callee\":\"second_outside\"}",
+    );
+    const c2_res = try dep_graph.execute_json_cached(io, arena, tmp.dir, null, c2, .{}, &cache);
+    try testing.expect(!c2_res.failed);
+    try testing.expect(
+        std.mem.find(u8, c2_res.text, "no definitions of \"outside_only\"") == null,
+    );
+    try testing.expect(
+        std.mem.find(u8, c2_res.text, "no definitions of \"second_outside\"") != null,
+    );
+}

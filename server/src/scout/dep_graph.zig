@@ -48,6 +48,223 @@ pub const IntoKind = enum {
     imports,
     refs,
 };
+/// Script-scoped cache for `symbols{into=...}` scans so multiple branches over the same
+/// `into=` root (e.g. several `:agg(...)` / `:count()` calls in one script) scan once.
+pub const IntoCache = struct {
+    const ENTRIES_MAX: usize = 8;
+
+    const Entry = struct {
+        into: []const u8,
+        into_kind: IntoKind,
+        scope_hash: u64,
+        name_filter_hash: u64,
+        name_filter: []const []const u8,
+        rows: []const Row,
+        files_scanned: usize,
+        truncated: bool,
+        note: []const u8,
+        zero_computed: bool,
+        zero_sym: []const u8,
+        zero_hint: []const u8,
+    };
+
+    arena: std.heap.ArenaAllocator,
+    entries: [ENTRIES_MAX]Entry = undefined,
+    count: usize = 0,
+
+    pub fn init(gpa: Allocator) IntoCache {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *IntoCache) void {
+        self.arena.deinit();
+        self.count = 0;
+    }
+
+    pub fn clear(self: *IntoCache) void {
+        _ = self.arena.reset(.free_all);
+        self.count = 0;
+    }
+
+    fn lookup(
+        self: *const IntoCache,
+        into: []const u8,
+        into_kind: IntoKind,
+        scope_hash: u64,
+        name_filter_hash: u64,
+        name_filter: []const []const u8,
+    ) ?*const Entry {
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.into_kind == into_kind and
+                entry.scope_hash == scope_hash and
+                entry.name_filter_hash == name_filter_hash and
+                std.mem.eql(u8, entry.into, into) and
+                string_slices_eql(entry.name_filter, name_filter))
+            {
+                return entry;
+            }
+        }
+        if (name_filter.len > 0) {
+            for (self.entries[0..self.count]) |*entry| {
+                if (entry.into_kind == into_kind and
+                    entry.scope_hash == scope_hash and
+                    entry.name_filter.len == 0 and
+                    !entry.truncated and
+                    std.mem.eql(u8, entry.into, into))
+                {
+                    return entry;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn put(
+        self: *IntoCache,
+        into: []const u8,
+        into_kind: IntoKind,
+        scope_hash: u64,
+        name_filter_hash: u64,
+        name_filter: []const []const u8,
+        rows: []const Row,
+        files_scanned: usize,
+        truncated: bool,
+        note: []const u8,
+        zero_computed: bool,
+        zero_sym: []const u8,
+        zero_hint: []const u8,
+    ) Allocator.Error!void {
+        if (self.count >= ENTRIES_MAX) self.clear();
+        const alloc = self.arena.allocator();
+        const cloned_rows = try clone_rows(alloc, rows);
+        const cloned_filter = try alloc.alloc([]const u8, name_filter.len);
+        for (name_filter, cloned_filter) |n, *slot| slot.* = try alloc.dupe(u8, n);
+        self.entries[self.count] = .{
+            .into = try alloc.dupe(u8, into),
+            .into_kind = into_kind,
+            .scope_hash = scope_hash,
+            .name_filter_hash = name_filter_hash,
+            .name_filter = cloned_filter,
+            .rows = cloned_rows,
+            .files_scanned = files_scanned,
+            .truncated = truncated,
+            .note = try alloc.dupe(u8, note),
+            .zero_computed = zero_computed,
+            .zero_sym = try alloc.dupe(u8, zero_sym),
+            .zero_hint = try alloc.dupe(u8, zero_hint),
+        };
+        self.count += 1;
+    }
+};
+
+fn clone_cell(alloc: Allocator, val: CellValue) Allocator.Error!CellValue {
+    return switch (val) {
+        .null => .null,
+        .int => |i| .{ .int = i },
+        .float => |f| .{ .float = f },
+        .boolean => |b| .{ .boolean = b },
+        .string => |s| .{ .string = try alloc.dupe(u8, s) },
+        .list => |items| blk: {
+            const dup = try alloc.alloc(CellValue, items.len);
+            for (items, dup) |item, *slot| slot.* = try clone_cell(alloc, item);
+            break :blk .{ .list = dup };
+        },
+    };
+}
+
+fn clone_rows(alloc: Allocator, rows: []const Row) Allocator.Error![]const Row {
+    const out = try alloc.alloc(Row, rows.len);
+    for (rows, out) |src, *dst| {
+        var row: Row = .empty;
+        try row.ensureTotalCapacity(alloc, src.count());
+        var it = src.iterator();
+        while (it.next()) |entry| {
+            row.putAssumeCapacity(
+                try alloc.dupe(u8, entry.key_ptr.*),
+                try clone_cell(alloc, entry.value_ptr.*),
+            );
+        }
+        dst.* = row;
+    }
+    return out;
+}
+
+fn compute_into_scope_hash(req: QueryRequest) u64 {
+    var h = std.hash.Wyhash.init(0x796d_6972_696e_746f);
+    h.update(&.{ @backingInt(req.table), @backingInt(req.into_kind), @backingInt(req.test_use) });
+    h.update(&.{@intFromBool(req.full)});
+    if (req.tree) |t| {
+        h.update(t.checkout);
+        h.update(&.{0});
+    }
+    h.update(req.path);
+    h.update(&.{0});
+    for (req.roots) |r| {
+        h.update(r);
+        h.update(&.{0});
+    }
+    h.update(&.{1});
+    for (req.files) |f| {
+        h.update(f);
+        h.update(&.{0});
+    }
+    h.update(&.{2});
+    h.update(req.glob);
+    h.update(&.{0});
+    h.update(req.lang);
+    h.update(&.{0});
+    h.update(req.callee);
+    h.update(&.{0});
+    for (req.callees) |c| {
+        h.update(c);
+        h.update(&.{0});
+    }
+    return h.final();
+}
+
+const CanonicalNameFilter = struct {
+    names: []const []const u8 = &.{},
+    hash: u64 = 0,
+};
+
+fn string_slices_eql(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |sa, sb| {
+        if (!std.mem.eql(u8, sa, sb)) return false;
+    }
+    return true;
+}
+
+fn str_less_than(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn canonicalize_name_filter(
+    arena: Allocator,
+    pf: CalleePrefilter,
+) Allocator.Error!CanonicalNameFilter {
+    if (!pf.exact_for_ast or pf.needles.len == 0) return .{};
+    const sorted = try arena.dupe([]const u8, pf.needles);
+    std.mem.sort([]const u8, sorted, {}, str_less_than);
+    var unique_len: usize = 0;
+    for (sorted) |item| {
+        if (unique_len > 0 and std.mem.eql(u8, sorted[unique_len - 1], item)) continue;
+        sorted[unique_len] = item;
+        unique_len += 1;
+    }
+    const unique = sorted[0..unique_len];
+    var h = std.hash.Wyhash.init(0x6e61_6d65_6669_6c74);
+    h.update(std.mem.asBytes(&unique.len));
+    for (unique) |n| {
+        h.update(n);
+        h.update(&.{0});
+    }
+    const digest = h.final();
+    return .{
+        .names = unique,
+        .hash = if (digest == 0) 1 else digest,
+    };
+}
 
 /// What proves that a call goes into the folder or file of `into`.
 pub const Via = enum {
@@ -112,6 +329,8 @@ pub const QueryRequest = struct {
     stop: ?Stop = null,
     /// Holds the caller's read scope for `build.zig`; null: the project is `root_dir`, no scope.
     tree: ?tree_module.Tree = null,
+    /// Optional script-scoped cache shared across branched `into=` queries.
+    into_cache: ?*IntoCache = null,
 };
 
 /// Executes a module dependency or call graph query from a JSON request object.
@@ -122,6 +341,18 @@ pub fn execute_json(
     tree: ?tree_module.Tree,
     request: JsonValue,
     bounds: Bounds,
+) Allocator.Error!QueryResult {
+    return execute_json_cached(io, arena, root_dir, tree, request, bounds, null);
+}
+
+pub fn execute_json_cached(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    tree: ?tree_module.Tree,
+    request: JsonValue,
+    bounds: Bounds,
+    into_cache: ?*IntoCache,
 ) Allocator.Error!QueryResult {
     if (request != .object) {
         return file_query.fail_result(
@@ -249,6 +480,7 @@ pub fn execute_json(
         .offset = offset,
         .grouped_output = grouped_output,
         .tree = tree,
+        .into_cache = into_cache,
     }, bounds);
 }
 
@@ -292,6 +524,77 @@ pub fn execute(
     } else if (prefilter.needles.len > 1) {
         disc_bounds.contains_any = prefilter.needles;
     }
+    if (req.into.len > 0 and req.into_cache != null) switch (req.into_kind) {
+        .calls, .callers, .refs => {
+            const into = try into_path(io, arena, root_dir, req.into) orelse
+                return into_path_error(arena, req.into);
+            const name_pf: CalleePrefilter = if (req.into_kind == .refs)
+                try extract_where_column_prefilter(arena, req.where, "name")
+            else
+                .{};
+            const scope_hash = compute_into_scope_hash(req);
+            const canon_name = try canonicalize_name_filter(arena, name_pf);
+            if (req.into_cache.?.lookup(
+                into,
+                req.into_kind,
+                scope_hash,
+                canon_name.hash,
+                canon_name.names,
+            )) |cached| {
+                const cols: []const []const u8 = switch (req.into_kind) {
+                    .refs => &REFS_INTO_COLUMNS,
+                    .callers => &CALLERS_INTO_COLUMNS,
+                    else => &CALLS_INTO_COLUMNS,
+                };
+                const source_name: []const u8 = switch (req.into_kind) {
+                    .refs => "refs",
+                    .callers => "callers",
+                    else => "calls",
+                };
+                const cached_copy = try arena.dupe(Row, cached.rows);
+                const result = try file_query.run_pipeline(
+                    arena,
+                    cached_copy,
+                    cols,
+                    source_name,
+                    cached.files_scanned,
+                    cached.truncated,
+                    .{
+                        .where = req.where,
+                        .select = req.select,
+                        .group = req.group,
+                        .agg = req.agg,
+                        .order = req.order,
+                        .limit = req.limit,
+                        .text_limit = req.text_limit,
+                        .offset = req.offset,
+                        .grouped_output = req.grouped_output orelse (req.group.len == 0),
+                        .raw_tail_col = null,
+                    },
+                    disc_bounds,
+                );
+                const wanted_sym = wanted_into_symbol(req);
+                const reuse_zero = wanted_sym != null and
+                    cached.zero_computed and
+                    std.mem.eql(u8, cached.zero_sym, wanted_sym.?);
+                const need_zero_scan = result.rows.len == 0 and
+                    !cached.truncated and
+                    wanted_sym != null and
+                    !reuse_zero;
+                if (!need_zero_scan) {
+                    const note = if (result.rows.len == 0 and
+                        !cached.truncated and
+                        reuse_zero and
+                        cached.zero_hint.len > 0)
+                        try join_notes(arena, cached.note, cached.zero_hint)
+                    else
+                        cached.note;
+                    return append_notes(arena, result, 0, .none, note);
+                }
+            }
+        },
+        .imports, .none => {},
+    };
     disc_bounds.code_only = req.into.len > 0;
     const discovered = if (req.files.len == 0 and req.roots.len > 0)
         try discover_roots(io, arena, root_dir, req, disc_bounds)
@@ -1759,112 +2062,174 @@ fn execute_into(
         );
     }
     truncated = truncated or index.truncated;
+    const name_pf: CalleePrefilter = if (req.into_kind == .refs)
+        try extract_where_column_prefilter(arena, req.where, "name")
+    else
+        .{};
+    var want_name_set: std.hash_map.String(void) = .empty;
+    const has_exact_name_filter = req.into_kind == .refs and
+        name_pf.exact_for_ast and
+        name_pf.needles.len > 0;
+    if (has_exact_name_filter) {
+        for (name_pf.needles) |n| try want_name_set.put(arena, n, {});
+    }
     var ref_names: std.hash_map.String(void) = .empty;
     if (req.into_kind == .refs) {
         var inside_it = index.inside.keyIterator();
-        while (inside_it.next()) |k| try ref_names.put(arena, k.*, {});
+        while (inside_it.next()) |k| {
+            if (!has_exact_name_filter or want_name_set.contains(k.*)) {
+                try ref_names.put(arena, k.*, {});
+            }
+        }
         var reexp_it = index.reexport_names.keyIterator();
-        while (reexp_it.next()) |k| try ref_names.put(arena, k.*, {});
+        while (reexp_it.next()) |k| {
+            if (!has_exact_name_filter or want_name_set.contains(k.*)) {
+                try ref_names.put(arena, k.*, {});
+            }
+        }
     }
+    const canon_name = try canonicalize_name_filter(arena, name_pf);
+    const ref_needles: []const []const u8 = if (has_exact_name_filter and
+        canon_name.names.len <= 32)
+        canon_name.names
+    else
+        &.{};
     const files = found.files;
-    const extracted = try extract_calls_parallel(io, arena, &worker_arenas, files, &.{}, .{}, .{
-        .read = if (req.into_kind == .refs) .refs else .calls,
-        .highlighter = &highlighter,
-        .index = &index,
-        .ref_names = if (req.into_kind == .refs) &ref_names else null,
-        .import_cfg = &import_cfg,
-    }, req.stop);
+    const extracted = try extract_calls_parallel(
+        io,
+        arena,
+        &worker_arenas,
+        files,
+        ref_needles,
+        .{},
+        .{
+            .read = if (req.into_kind == .refs) .refs else .calls,
+            .highlighter = &highlighter,
+            .index = &index,
+            .ref_names = if (req.into_kind == .refs) &ref_names else null,
+            .name_filter = if (has_exact_name_filter) &want_name_set else null,
+            .import_cfg = &import_cfg,
+        },
+        req.stop,
+    );
     for (files, extracted) |file, one| {
         if (!index.covers(file.path)) try index.add(arena, file.path, one);
     }
     const join: IntoJoin = .{ .arena = arena, .index = &index, .modules = &modules };
+    const resolved_files = try arena.alloc(IntoFile, found.files.len);
+    for (found.files, extracted, resolved_files) |source_file, one, *slot| {
+        const imported = try arena.alloc(ResolvedImport, one.facts.imports.len);
+        for (one.facts.imports, imported) |import, *imp_slot| {
+            imp_slot.* = try resolve_import_target(
+                io,
+                arena,
+                root_dir,
+                tree,
+                source_file.path,
+                import.target,
+                import.kind,
+                &resolver,
+            );
+        }
+        slot.* = try .init(arena, source_file.path, one, imported);
+    }
+    const base_truncated = truncated;
+    var use_precheck = req.into_cache == null;
     var counts: IntoCounts = .{};
     var rows: std.ArrayList(Row) = .empty;
-    scan: for (found.files, extracted) |source_file, one| {
-        truncated = truncated or one.truncated;
-        const imported = try arena.alloc(ResolvedImport, one.facts.imports.len);
-        for (one.facts.imports, imported) |import, *slot| slot.* = try resolve_import_target(
-            io,
-            arena,
-            root_dir,
-            tree,
-            source_file.path,
-            import.target,
-            import.kind,
-            &resolver,
-        );
-        const file: IntoFile = try .init(arena, source_file.path, one, imported);
-        const language = universal.language_for_path(file.path).id;
-        for (imported) |imp| {
-            if (imp.path.len == 0) try IntoCounts.add(arena, &counts.no_file, language);
-        }
-        for (one.refs) |ref| {
-            const proof = try join.ref_proof(&file, ref) orelse continue;
-            const row = try ref_into_row(arena, file.path, ref, proof.target, proof.via);
-            if (!file_query.matches_where_precheck(row, req.where)) continue;
-            if (rows.items.len >= INTO_ROWS_MAX) {
-                truncated = true;
-                break :scan;
+    while (true) {
+        truncated = base_truncated;
+        counts = .{};
+        rows.clearRetainingCapacity();
+        var hit_row_cap = false;
+        scan: for (found.files, resolved_files, extracted) |source_file, file, one| {
+            truncated = truncated or one.truncated;
+            const language = universal.language_for_path(file.path).id;
+            for (file.imported) |imp| {
+                if (imp.path.len == 0) try IntoCounts.add(arena, &counts.no_file, language);
             }
-            try rows.append(arena, row);
-        }
-        for (one.rows, 0..) |call, at| {
-            if (!file.may_hit(&index, call)) continue;
-            const leaf = universal.split_callee_parts(call.callee).leaf;
-            const places = index.inside.getPtr(leaf);
-            var via: Via = .text;
-            var target: ?[]const u8 = null;
-            if (one.used_fallback) {
-                const known = places orelse continue;
-                if (index.is_complete and known.items.len == 1 and !index.outside.contains(leaf)) {
-                    target = try target_of(arena, known.items[0], leaf);
+            for (one.refs) |ref| {
+                const proof = try join.ref_proof(&file, ref) orelse continue;
+                const row = try ref_into_row(arena, file.path, ref, proof.target, proof.via);
+                if (use_precheck and !file_query.matches_where_precheck(row, req.where)) continue;
+                if (rows.items.len >= INTO_ROWS_MAX) {
+                    truncated = true;
+                    hit_row_cap = true;
+                    break :scan;
                 }
-            } else if (try join.proof_of(&file, source_file.content, at)) |proof| {
-                via = proof.via;
-                target = try target_of(arena, proof.place, proof.name);
-            } else {
-                if (places == null) continue;
+                try rows.append(arena, row);
+            }
+            for (one.rows, 0..) |call, at| {
+                if (!file.may_hit(&index, call)) continue;
+                const leaf = universal.split_callee_parts(call.callee).leaf;
+                const places = index.inside.getPtr(leaf);
+                var via: Via = .text;
+                var target: ?[]const u8 = null;
+                if (one.used_fallback) {
+                    const known = places orelse continue;
+                    if (index.is_complete and
+                        known.items.len == 1 and
+                        !index.outside.contains(leaf))
+                    {
+                        target = try target_of(arena, known.items[0], leaf);
+                    }
+                } else if (try join.proof_of(&file, source_file.content, at)) |proof| {
+                    via = proof.via;
+                    target = try target_of(arena, proof.place, proof.name);
+                } else {
+                    if (places == null) continue;
+                    if (req.into_kind == .callers and
+                        !callers_into_matches(call.callee, leaf, null, req.callee, req.callees))
+                    {
+                        continue;
+                    }
+                    const receiver = receiver_text(source_file.content, call, leaf);
+                    // The file, or a module outside the repository, defines another one.
+                    const is_own = file.defined.contains(leaf) and !index.covers(file.path);
+                    if (receiver.len == 0 and is_own) continue;
+                    const head = if (receiver.len > 0) receiver else leaf;
+                    const resolved_inside = if (file.bindings.get(first_name(head))) |b|
+                        index.covers(file.imported[b.import].path)
+                    else
+                        false;
+                    if (!resolved_inside and
+                        !file.may_reach(head, places.?.items[0].path))
+                    {
+                        continue;
+                    }
+                    const slot = try counts.unproved.getOrPutValue(arena, language, .{});
+                    slot.value_ptr.count += 1;
+                    const names = &slot.value_ptr.names;
+                    if (names.items.len >= INTO_NAMES_SHOWN_MAX) continue;
+                    for (names.items) |name| {
+                        if (std.mem.eql(u8, name, leaf)) break;
+                    } else try names.append(arena, try arena.dupe(u8, leaf));
+                    continue;
+                }
                 if (req.into_kind == .callers and
-                    !callers_into_matches(call.callee, leaf, null, req.callee, req.callees))
+                    !callers_into_matches(call.callee, leaf, target, req.callee, req.callees))
                 {
                     continue;
                 }
-                const receiver = receiver_text(source_file.content, call, leaf);
-                // The file, or a module outside the repository, defines another one.
-                const is_own = file.defined.contains(leaf) and !index.covers(file.path);
-                if (receiver.len == 0 and is_own) continue;
-                const head = if (receiver.len > 0) receiver else leaf;
-                const resolved_inside = if (file.bindings.get(first_name(head))) |b|
-                    index.covers(file.imported[b.import].path)
+                const row = if (req.into_kind == .callers)
+                    try caller_into_row(arena, file.path, call, target, via)
                 else
-                    false;
-                if (!resolved_inside and !file.may_reach(head, places.?.items[0].path)) continue;
-                const slot = try counts.unproved.getOrPutValue(arena, language, .{});
-                slot.value_ptr.count += 1;
-                const names = &slot.value_ptr.names;
-                if (names.items.len >= INTO_NAMES_SHOWN_MAX) continue;
-                for (names.items) |name| {
-                    if (std.mem.eql(u8, name, leaf)) break;
-                } else try names.append(arena, try arena.dupe(u8, leaf));
-                continue;
+                    try call_into_row(join, file.path, call, target, via);
+                if (use_precheck and !file_query.matches_where_precheck(row, req.where)) continue;
+                if (rows.items.len >= INTO_ROWS_MAX) {
+                    truncated = true;
+                    hit_row_cap = true;
+                    break :scan;
+                }
+                try rows.append(arena, row);
+                if (via == .text) try IntoCounts.add(arena, &counts.text, language);
             }
-            if (req.into_kind == .callers and
-                !callers_into_matches(call.callee, leaf, target, req.callee, req.callees))
-            {
-                continue;
-            }
-            const row = if (req.into_kind == .callers)
-                try caller_into_row(arena, file.path, call, target, via)
-            else
-                try call_into_row(join, file.path, call, target, via);
-            if (!file_query.matches_where_precheck(row, req.where)) continue;
-            if (rows.items.len >= INTO_ROWS_MAX) {
-                truncated = true;
-                break :scan;
-            }
-            try rows.append(arena, row);
-            if (via == .text) try IntoCounts.add(arena, &counts.text, language);
         }
+        if (hit_row_cap and !use_precheck and req.where != null) {
+            use_precheck = true;
+            continue;
+        }
+        break;
     }
     const cols: []const []const u8 = switch (req.into_kind) {
         .refs => &REFS_INTO_COLUMNS,
@@ -1912,11 +2277,32 @@ fn execute_into(
         }
         break :blk "";
     } else "";
-    const note = try join_notes(
+    const base_note = try join_notes(
         arena,
-        try join_notes(arena, try into_note(arena, counts, test_note), zero_hint),
+        try into_note(arena, counts, test_note),
         try import_cfg.fault_note(arena),
     );
+    const wanted_sym = wanted_into_symbol(req);
+    const zero_computed = result.rows.len == 0 and !truncated and wanted_sym != null;
+    if (req.into_cache) |cache| {
+        if (!use_precheck and (!truncated or canon_name.hash != 0)) {
+            try cache.put(
+                into,
+                req.into_kind,
+                compute_into_scope_hash(req),
+                canon_name.hash,
+                canon_name.names,
+                rows.items,
+                found.files.len,
+                truncated,
+                base_note,
+                zero_computed,
+                if (zero_computed) wanted_sym.? else "",
+                zero_hint,
+            );
+        }
+    }
+    const note = try join_notes(arena, base_note, zero_hint);
     return append_notes(arena, result, 0, .none, note);
 }
 
@@ -2156,11 +2542,13 @@ const ExtractWant = struct {
     index: ?*const IntoIndex = null,
     /// Precomputed candidate ref names from `index` when `.read == .refs`.
     ref_names: ?*const std.hash_map.String(void) = null,
+    /// Optional exact `where.name` filter set for `.refs` so local bindings/aliases narrow too.
+    name_filter: ?*const std.hash_map.String(void) = null,
     /// Preloaded import config for runtime-overridable alias extraction.
     import_cfg: ?*const import_config.ImportConfig = null,
     fn needs_types(want: ExtractWant, calls: []const universal.CallRow) bool {
         const index = want.index orelse return false;
-        if (want.read == .refs) return index.inside.count() > 0;
+        if (want.read == .refs) return false;
         for (calls) |call| {
             const parts = universal.split_callee_parts(call.callee);
             if (parts.receiver.len > 0 and index.inside.contains(parts.leaf)) return true;
@@ -2433,9 +2821,11 @@ fn extract_calls_with_parser(
             }
             if (want.read == .refs) {
                 const base_names = want.ref_names;
+                const name_filter = want.name_filter;
                 var extra_names: std.hash_map.String(void) = .empty;
                 for (result.facts.bindings) |b| {
                     if (b.name.len > 0 and
+                        (name_filter == null or name_filter.?.contains(b.name)) and
                         (base_names == null or !base_names.?.contains(b.name)))
                     {
                         try extra_names.put(arena, b.name, {});
@@ -2443,6 +2833,7 @@ fn extract_calls_with_parser(
                 }
                 for (result.facts.aliases) |a| {
                     if (a.name.len > 0 and
+                        (name_filter == null or name_filter.?.contains(a.name)) and
                         (base_names == null or !base_names.?.contains(a.name)))
                     {
                         try extra_names.put(arena, a.name, {});
@@ -2465,6 +2856,22 @@ fn extract_calls_with_parser(
                 );
                 result.refs = refs.rows;
                 result.truncated = refs.truncated;
+                if (want.highlighter) |highlighter| {
+                    if (refs_need_types(result.refs, result.facts, want.index)) {
+                        const type_nodes = try highlighter.type_nodes(
+                            arena,
+                            grammars.builtin_grammar(builtin),
+                            bounded,
+                            tree,
+                        );
+                        result.facts.typed = try universal.extract_declared_types(
+                            arena,
+                            bounded,
+                            type_nodes,
+                            result.facts.aliases,
+                        );
+                    }
+                }
             }
             return result;
         }
@@ -2491,6 +2898,31 @@ fn extract_calls_with_parser(
         .used_fallback = true,
         .parse_failed = parse_failed,
     };
+}
+fn refs_need_types(
+    refs: []const universal.RefRow,
+    facts: universal.IntoFacts,
+    index: ?*const IntoIndex,
+) bool {
+    const idx = index orelse return false;
+    if (idx.inside.count() == 0) return false;
+    for (refs) |ref| {
+        if (!ref.is_member or ref.qualifier.len == 0) continue;
+        const places = idx.inside.getPtr(ref.name) orelse continue;
+        const head = first_name(ref.qualifier);
+        var bound_import = false;
+        for (facts.bindings) |b| {
+            if (std.mem.eql(u8, b.name, head)) {
+                bound_import = true;
+                break;
+            }
+        }
+        if (!bound_import) return true;
+        for (places.items) |place| {
+            if (place.owner.len > 0) return true;
+        }
+    }
+    return false;
 }
 
 fn content_has_any(haystack: []const u8, needles: []const []const u8) bool {

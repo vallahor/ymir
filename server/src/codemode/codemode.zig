@@ -1298,7 +1298,13 @@ fn rollback_failed_reads(runner: *Runner, result: Result) void {
         store.discovery.invalidate_generation(runner.discovery_generation);
     }
 }
+fn clear_into_cache(runner: *Runner) void {
+    if (runner.options.coordination) |c| {
+        if (c.clear_into_cache) |clr| clr(c.context);
+    }
+}
 fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!void {
+    clear_into_cache(runner);
     if (raw_path.len == 0) return;
     const store = runner.options.session_store orelse return;
     const io = runner.options.io orelse return;
@@ -1482,6 +1488,7 @@ fn note_snippet_reads(ev: *Eval, text: []const u8) Allocator.Error!void {
     return record_failure_snippet_reads(runner_of(ev), text);
 }
 fn invalidate_all_reads(runner: *Runner) void {
+    clear_into_cache(runner);
     const store = runner.options.session_store orelse return;
     const io = runner.options.io orelse return;
     store.mutex.lockUncancelable(io);
@@ -5026,7 +5033,11 @@ fn lua_pipe_rename(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const
     if (first_row.kind != .table) return lib.ret1(ev, try pipe_empty_edit(ev, self_v.u.t, "rename"));
     const old_v = value.raw_get_str(&ev.o, first_row.u.t, "name");
     if (old_v.kind != .string or value.as_str(&ev.o, old_v).len == 0) {
-        return eval.throw_at_caller(ev, "r:rename(): receiver must be a symbols{kind=\"refs\", name=\"...\"} result");
+        return eval.throw_at_caller(
+            ev,
+            "r:rename(): receiver must be a symbols{kind=\"refs\", name=\"...\"} result " ++
+                "(keep \"name\" and \"path\" in :select{} or call :rename() before :select{})",
+        );
     }
     const old_name = try ev.arena.dupe(u8, value.as_str(&ev.o, old_v));
     const escaped = try escape_regex_ident(ev.arena, old_name);
@@ -5052,7 +5063,11 @@ fn lua_pipe_rename(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const
     } else if (try pipe_extract_paths(ev, self_v.u.t)) |paths_t| {
         try set_val(ev, call_tbl, "paths", value.table_value(paths_t));
     } else {
-        return lib.ret1(ev, try pipe_empty_edit(ev, self_v.u.t, "rename"));
+        return eval.throw_at_caller(
+            ev,
+            "r:rename(): rows have no \"path\" column and no qid " ++
+                "(keep \"path\" in :select{} or call :rename() before :select{})",
+        );
     }
     try set_str(ev, call_tbl, "find", pat);
     var escaped_with: std.ArrayList(u8) = .empty;
@@ -7231,6 +7246,13 @@ fn record_nested(
         .mcp => false,
     };
     if (searched and !result.failed) try explore_first(runner, target, args_json);
+    const PureReadOther = enum { query, files, symbols, db };
+    const is_pure_read = switch (target) {
+        .builtin => |kind| kind == .read or kind == .grep,
+        .other => |other_name| std.meta.stringToEnum(PureReadOther, other_name) != null,
+        .mcp => false,
+    };
+    if (!is_pure_read) clear_into_cache(runner);
     const is_write = switch (target) {
         .builtin => |kind| kind == .write,
         else => false,
@@ -16898,6 +16920,7 @@ fn record_single_file_edit_map(
     raw_path: []const u8,
     prep: PreparedEdit,
 ) Allocator.Error!void {
+    clear_into_cache(runner);
     const store = runner.options.session_store orelse return;
     const store_gpa = runner.options.store_allocator orelse return;
     const io = runner.options.io orelse return;
@@ -17023,7 +17046,13 @@ fn find_items_as_steps(ev: *Eval, tbl: TableId) LuaFailure!?Value {
     var i: i64 = 1;
     while (i <= n) : (i += 1) {
         const item = value.raw_get(&ev.o, edits_v.u.t, value.int_value(i));
-        if (item.kind != .table or !lua_has_key(ev, item.u.t, "find")) return null;
+        if (item.kind != .table) return null;
+        if (!lua_has_key(ev, item.u.t, "find") and
+            !lua_has_key(ev, item.u.t, "insert") and
+            !lua_has_key(ev, item.u.t, "delete"))
+        {
+            return null;
+        }
     }
     const call = try value.new_table(&ev.o, ev.arena, 0, .object);
     var k = NIL;
@@ -17242,6 +17271,7 @@ fn execute_unified_edit(
     if (edit_out.note.len > 0) try add_data_note(runner, try runner.arena.dupe(u8, edit_out.note));
     if (edit_out.written_files.len > 0) {
         if (runner.options.io) |io| runner.file_lease.clear(io);
+        clear_into_cache(runner);
     }
     try update_unified_edit_reads(
         runner,

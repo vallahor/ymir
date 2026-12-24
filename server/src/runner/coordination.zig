@@ -109,6 +109,7 @@ coord: Coordinator.CoordCatalog = undefined,
 coord_ready: bool = false,
 /// Session-scoped state (QID pagination/refinement and cached SQLite schemas) for `query{}`.
 query_state: query_session.Session,
+into_cache: dep_graph.IntoCache,
 /// Session scout for unified `query{}` repository/AST queries; null without a catalog.
 scout: ?*scout_tool.Scout = null,
 /// The user's question card of ask_user{}; null: this run has none (a subagent).
@@ -228,6 +229,7 @@ pub fn open(
         .settings_stack = options.settings_stack,
         .db_notes = .{ .project_path = options.project_db, .planner_path = options.planner_db },
         .query_state = .init(gpa),
+        .into_cache = .init(gpa),
         .coordinator = .{
             .db = db,
             .planner_db = planner_db,
@@ -279,6 +281,7 @@ pub fn deinit(coordination: *Coordination) void {
     coordination.script_wait_request_bytes.deinit(coordination.gpa);
     coordination.script_wait_reply_bytes.deinit(coordination.gpa);
     coordination.query_state.deinit();
+    coordination.into_cache.deinit();
     coordination.planner_db.close();
     coordination.db.close();
     coordination.* = undefined;
@@ -386,7 +389,12 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .claims = claims_of_caller,
         .base = base_of_caller,
         .tree_state = tree_state_of_caller,
+        .clear_into_cache = clear_into_cache_cb,
     };
+}
+fn clear_into_cache_cb(context: *anyopaque) void {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    coordination.into_cache.clear();
 }
 
 pub fn open_inline_stage(
@@ -4283,13 +4291,14 @@ fn run_virtual_query(
             var tree = disk.tree();
             tree.checkout = root_path;
             if (coordination.active_scout()) |s| tree.read_scope = s.access_tree().read_scope;
-            break :blk try dep_graph.execute_json(
+            break :blk try dep_graph.execute_json_cached(
                 coordination.io,
                 arena,
                 root_dir,
                 tree,
                 effective_val,
                 vbounds,
+                &coordination.into_cache,
             );
         },
         .git => try git_query.execute_json(

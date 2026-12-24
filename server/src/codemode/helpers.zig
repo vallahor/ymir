@@ -517,6 +517,8 @@ pub const Coordination = struct {
     base: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
     /// Current git tree state fingerprint for the caller's checkout; empty when unavailable.
     tree_state: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
+    /// Clears the script-scoped `symbols{into=...}` cache; called around scripts and on edits.
+    clear_into_cache: ?*const fn (*anyopaque) void = null,
 };
 
 // ---- the native helpers

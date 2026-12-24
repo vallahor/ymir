@@ -263,6 +263,8 @@ pub fn run_context(
         .{ .context = &gate, .call = ContextGate.call }
     else
         null;
+    if (tool.coordination) |c| if (c.clear_into_cache) |clr| clr(c.context);
+    defer if (tool.coordination) |c| if (c.clear_into_cache) |clr| clr(c.context);
     const guarded = try std.mem.concat(arena, u8, &.{ CONTEXT_ENV, code });
     return codemode.run(tool.gpa, arena, tool.catalog, guarded, .{
         .params = params_json,
@@ -1145,6 +1147,8 @@ fn run_script(
         .stop = stop,
         .approval = call.approval,
     };
+    if (tool.coordination) |c| if (c.clear_into_cache) |clr| clr(c.context);
+    defer if (tool.coordination) |c| if (c.clear_into_cache) |clr| clr(c.context);
     const started = std.Io.Timestamp.now(tool.io, .awake);
     const result = codemode.run(tool.gpa, arena, catalog, args.code, .{
         .params = params,

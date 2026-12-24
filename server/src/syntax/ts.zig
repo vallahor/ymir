@@ -165,6 +165,8 @@ pub extern fn ts_query_predicates_for_pattern(
     pattern_index: u32,
     step_count: *u32,
 ) [*]const PredicateStep;
+pub extern fn ts_query_start_byte_for_pattern(self: *const Query, pattern_index: u32) u32;
+pub extern fn ts_query_disable_pattern(self: *Query, pattern_index: u32) void;
 pub extern fn ts_query_cursor_new() ?*QueryCursor;
 pub extern fn ts_query_cursor_delete(self: *QueryCursor) void;
 pub extern fn ts_query_cursor_exec(self: *QueryCursor, query: *const Query, node: Node) void;

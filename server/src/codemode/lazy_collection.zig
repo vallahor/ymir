@@ -678,6 +678,31 @@ pub const Store = struct {
             }
         }
 
+        // Schedule unfiltered `symbols{into=...}` targets before name-filtered ones so the
+        // first execution populates the script-scoped `IntoCache` superset for all branches.
+        if (single_indices.items.len >= 2) {
+            var ordered: std.ArrayList(usize) = .empty;
+            try ordered.ensureTotalCapacity(ev.arena, single_indices.items.len);
+            for (single_indices.items) |idx| {
+                const t = &targets.items[idx];
+                const is_into = t.source.helper == .symbols and
+                    value.raw_get_str(&ev.o, t.source.fields_table, "into").kind != .nil;
+                if (is_into and std.mem.find(u8, t.args_json, "\"name\":") == null) {
+                    ordered.appendAssumeCapacity(idx);
+                }
+            }
+            if (ordered.items.len > 0 and ordered.items.len < single_indices.items.len) {
+                for (single_indices.items) |idx| {
+                    const t = &targets.items[idx];
+                    const is_into = t.source.helper == .symbols and
+                        value.raw_get_str(&ev.o, t.source.fields_table, "into").kind != .nil;
+                    if (!(is_into and std.mem.find(u8, t.args_json, "\"name\":") == null)) {
+                        ordered.appendAssumeCapacity(idx);
+                    }
+                }
+                single_indices = ordered;
+            }
+        }
         for (single_indices.items) |idx| {
             try self.exec_single_target(ev, cbs, &targets.items[idx]);
         }
