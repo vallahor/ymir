@@ -1443,7 +1443,9 @@ fn run_batch_parallel(
     var tasks: std.ArrayList(PrescanTask) = .empty;
     var need_import_cfg = false;
     for (specs) |sp| {
-        if (sp.eligible_prescan and (sp.entity == .imports or sp.entity == .refs)) {
+        if (sp.eligible_prescan and
+            (sp.entity == .imports or sp.entity == .refs or sp.entity == .calls))
+        {
             need_import_cfg = true;
             break;
         }
@@ -1675,13 +1677,14 @@ fn run_batch_parallel(
                                 },
                             },
                             .calls => blk: {
-                                const res = universal.extract_calls_filtered_status(
+                                const res = universal.extract_calls_with_config(
                                     w_arena,
                                     t.src.path,
                                     t.src.data,
                                     tree,
                                     defs,
                                     .{},
+                                    shared.import_cfg,
                                 ) catch {
                                     shared.oom.store(true, .release);
                                     return;
@@ -3054,13 +3057,14 @@ fn scan_file(
             ),
         },
         .calls => blk: {
-            const res = try universal.extract_calls_filtered_status(
+            const res = try universal.extract_calls_with_config(
                 arena,
                 path,
                 data,
                 tree,
                 defs,
                 context.name_filter,
+                context.import_cfg,
             );
             complete = !res.truncated;
             break :blk .{ .calls = res.rows };
@@ -4831,7 +4835,9 @@ fn scan_entity(
         for (scan_name_filter.leaves) |lf| leaf_filter_set.putAssumeCapacity(lf, {});
         scan_name_filter.leaf_set = &leaf_filter_set;
     }
-    var scan_import_cfg: ?import_config.ImportConfig = if (entity == .imports or entity == .refs)
+    var scan_import_cfg: ?import_config.ImportConfig = if (entity == .imports or
+        entity == .refs or
+        entity == .calls)
         try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
     else
         null;
@@ -5258,6 +5264,7 @@ fn scan_entity(
                     src.data,
                     scan_name_filter,
                     &modules,
+                    scan_import_cfg_ptr,
                     &fb_rows,
                 );
                 for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, is_late);
@@ -5450,6 +5457,7 @@ fn scan_entity(
                     src.data,
                     scan_name_filter,
                     &modules,
+                    scan_import_cfg_ptr,
                     &fb_rows,
                 );
                 for (fb_rows.items) |*r| try keep_row(arena, &rows, r, &gate, is_late);
@@ -5657,14 +5665,16 @@ fn append_fallback_rows(
     data: []const u8,
     name_filter: universal.NameFilter,
     modules: *LazyModules,
+    import_cfg: ?*const import_config.ImportConfig,
     rows: *std.ArrayList(Row),
 ) Allocator.Error!void {
     switch (entity) {
-        .calls => for (try universal.fallback_extract_calls_filtered(
+        .calls => for (try universal.fallback_extract_calls_with_config(
             arena,
             path,
             data,
             name_filter,
+            import_cfg,
         )) |c| {
             const parts = split_callee_parts(c.callee);
             var r: Row = .empty;

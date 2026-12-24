@@ -2378,3 +2378,55 @@ test "dep_graph: into= follows require aliases, renamed re-exports, and wildcard
         try testing.expect(std.mem.find(u8, res.rows_text, "import src/kit/elem.draw\n") != null);
     }
 }
+
+test "dep_graph: into= rejects multi-level and hopped dotted aliases without guessing" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/root.zig",
+        \\pub const Box = struct {
+        \\    pub fn init() void {}
+        \\};
+        \\pub const Options = struct {
+        \\    pub fn parse() void {}
+        \\};
+        \\pub const sub = struct {
+        \\    pub const Box = struct {
+        \\        pub fn init() void {}
+        \\    };
+        \\};
+        \\pub const net = struct {
+        \\    pub const Options = struct {
+        \\        pub fn parse() void {}
+        \\    };
+        \\};
+        \\
+    );
+    try write_file(io, tmp.dir, "kit/api.zig",
+        \\const root = @import("root.zig");
+        \\pub const Box = root.sub.Box;
+        \\const net = root.net;
+        \\pub const Options = net.Options;
+        \\
+    );
+    try write_file(io, tmp.dir, "app.zig",
+        \\const api = @import("kit/api.zig");
+        \\pub fn run() void {
+        \\    api.Box.init();
+        \\    api.Options.parse();
+        \\}
+        \\
+    );
+    const res = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"calls\",\"path\":\"app.zig\",\"into\":\"kit\"}",
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.rows_text, "kit/root.Box") == null);
+    try testing.expect(std.mem.find(u8, res.rows_text, "kit/root.Options") == null);
+}

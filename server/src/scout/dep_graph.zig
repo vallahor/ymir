@@ -687,30 +687,32 @@ const IntoIndex = struct {
             }
         }
         const raw_expr = if (alias.raw.len > 0) alias.raw else alias.resolved;
+        if (!alias.is_module and has_nested_member(raw_expr)) return null;
+        const raw_parts = universal.split_callee_parts(raw_expr);
         var head = first_name(raw_expr);
         for (0..REEXPORT_DEPTH_MAX) |_| {
             if (head.len == 0) break;
             if (bindings_map.get(head)) |binding| {
                 const target = imported[binding.import];
                 if (index.covers(target.path)) {
-                    const parts = universal.split_callee_parts(raw_expr);
-                    if (std.mem.findAny(u8, parts.receiver, ".:") != null) break;
                     const orig = if (alias.is_module)
                         ""
-                    else if (parts.receiver.len == 0)
+                    else if (raw_parts.receiver.len == 0)
                         binding.original
                     else
-                        parts.leaf;
+                        raw_parts.leaf;
                     return .{
                         .name = alias.name,
                         .original = orig,
                         .target = target,
                     };
                 }
-                break;
+                return null;
             }
             const next_alias = aliases_map.get(head) orelse break;
             const next_raw = if (next_alias.raw.len > 0) next_alias.raw else next_alias.resolved;
+            // Reject hopped aliases carrying a member path (`net = root.net; Opt = net.Opt`).
+            if (universal.split_callee_parts(next_raw).receiver.len > 0) return null;
             const next_head = first_name(next_raw);
             if (std.mem.eql(u8, next_head, head)) break;
             head = next_head;
@@ -747,6 +749,16 @@ const IntoIndex = struct {
             }
         }
         return null;
+    }
+
+    fn has_nested_member(expr: []const u8) bool {
+        const parts = universal.split_callee_parts(expr);
+        if (parts.receiver.len == 0) return false;
+        const tail = if (std.mem.findScalarLast(u8, parts.receiver, '/')) |slash|
+            parts.receiver[slash + 1 ..]
+        else
+            parts.receiver;
+        return std.mem.findAny(u8, tail, ".:") != null;
     }
 
     fn add_inside(
@@ -2120,13 +2132,14 @@ fn extract_calls_with_parser(
                 return result;
             }
             if (want.read == .calls) {
-                const calls = try universal.extract_calls_filtered_status(
+                const calls = try universal.extract_calls_with_config(
                     arena,
                     path,
                     bounded,
                     tree,
                     defs,
                     filter,
+                    want.import_cfg,
                 );
                 result.rows = calls.rows;
                 result.truncated = calls.truncated;

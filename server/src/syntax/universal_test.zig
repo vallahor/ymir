@@ -1409,3 +1409,37 @@ test "universal: destructuring and range clauses are not recorded as whole-rhs a
         try std.testing.expect(saw_visit and saw_go);
     }
 }
+
+test "universal: extract_calls_with_config applies runtime alias_rules override" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cfg = try import_config.ImportConfig.load_default(arena);
+    cfg.alias_rules.import_calls = &.{"load_mod"};
+    const src =
+        \\local util = load_mod("kit/util")
+        \\util.run()
+        \\
+    ;
+    const tree = universal.parse_tree(.lua, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+    const calls = try universal.extract_calls_with_config(
+        arena,
+        "app.lua",
+        src,
+        tree,
+        &.{},
+        .{},
+        &cfg,
+    );
+    var saw_run = false;
+    for (calls.rows) |c| {
+        if (std.mem.eql(u8, c.callee, "util.run")) {
+            try std.testing.expectEqualStrings("kit/util.run", c.resolved_callee);
+            try std.testing.expectEqualStrings("kit/util", c.resolved_path);
+            saw_run = true;
+        }
+    }
+    try std.testing.expect(saw_run);
+}

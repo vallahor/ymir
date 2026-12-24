@@ -1185,18 +1185,29 @@ pub fn extract_calls_filtered_status(
     defs: []const Finder.Def,
     filter: NameFilter,
 ) Allocator.Error!CallsExtract {
+    return extract_calls_with_config(arena, path, source, tree, defs, filter, null);
+}
+
+/// Extracts normalized function/method call rows using optional runtime alias rules from `config`.
+pub fn extract_calls_with_config(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error!CallsExtract {
     var rows: std.ArrayList(CallRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
     const blocks = try test_blocks_of(arena, path, source, tree);
-    const aliases = try extract_file_aliases(
-        arena,
-        path,
-        source,
-        tree,
-        &import_config.DEFAULT_CONFIG.alias_rules,
-    );
+    const alias_rules = if (config) |cfg|
+        &cfg.alias_rules
+    else
+        &import_config.DEFAULT_CONFIG.alias_rules;
+    const aliases = try extract_file_aliases(arena, path, source, tree, alias_rules);
     const file_mod = try file_module_name(arena, path);
     var local_top_fns: std.hash_map.String(void) = .empty;
     if (file_mod.len > 0 and defs.len > 0) {
@@ -4368,15 +4379,23 @@ pub fn fallback_extract_calls_filtered(
     source: []const u8,
     filter: NameFilter,
 ) Allocator.Error![]const CallRow {
+    return fallback_extract_calls_with_config(arena, path, source, filter, null);
+}
+
+pub fn fallback_extract_calls_with_config(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    filter: NameFilter,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error![]const CallRow {
     const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
     const allow_bq = style.allows_bang_question();
-    const aliases = try extract_file_aliases(
-        arena,
-        path,
-        source,
-        null,
-        &import_config.DEFAULT_CONFIG.alias_rules,
-    );
+    const alias_rules = if (config) |cfg|
+        &cfg.alias_rules
+    else
+        &import_config.DEFAULT_CONFIG.alias_rules;
+    const aliases = try extract_file_aliases(arena, path, source, null, alias_rules);
     var rows: std.ArrayList(CallRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;
