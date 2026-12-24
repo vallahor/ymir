@@ -6530,20 +6530,27 @@ fn finish_palette_async_slot(
             if (client.take_async(stage_alloc, view.id, .@"commands/list")) |listed| {
                 app.palette_load.commands = listed;
                 app.palette_load.core_any_ok = true;
+                app.palette_load.commands_failed = false;
             } else |err| switch (err) {
-                error.Remote => app.composer.refused(&client.last_error),
+                error.Remote => {
+                    app.palette_load.commands_failed = true;
+                    app.composer.refused(&client.last_error);
+                },
                 error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
                     app.palette_load.cancel();
                     return fatal;
                 },
-                else => try report_with(
-                    app,
-                    client,
-                    .background,
-                    .main,
-                    .{ .method = .@"commands/list" },
-                    err,
-                ),
+                else => {
+                    app.palette_load.commands_failed = true;
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"commands/list" },
+                        err,
+                    );
+                },
             }
             if (!app.palette_load.core_pending.any() and !app.palette_load.core_applied) {
                 try finish_palette_core(app, client, tag, gen);

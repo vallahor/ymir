@@ -116,7 +116,6 @@ pub const Folds = struct {
     output_full: []const u16 = &.{},
     output_wrap: []const u16 = &.{},
     output_wrap_set: []const u16 = &.{},
-    input_executed: []const u16 = &.{},
     diff_full: []const u16 = &.{},
     notice_details_open: []const u16 = &.{},
 };

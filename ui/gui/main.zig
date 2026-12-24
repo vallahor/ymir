@@ -127,9 +127,7 @@ fn run_gui(init: std.process.Init, err_out: *std.Io.Writer) !u8 {
             defer arena_state.deinit();
             const app = try App.create(gpa);
             defer app.destroy();
-            // The window starts with the keys in the prompt; its skills have their own menu.
-            app.focus = .composer;
-            app.palette.skill_rows = false;
+            configure_window_app(app);
             load_fixture(app, init.io, arena_state.allocator(), options.fixture) catch |err|
                 return fail(err_out, "ymir: {s}: {t}\n", .{ options.fixture, err });
             return show(gpa, init.io, err_out, out, app, options, &memory);
@@ -733,7 +731,7 @@ fn app_screen(
         const offline = try App.create(gpa);
         defer offline.destroy();
         try offline.window_themes.start(gpa, io, init.environ_map.get("HOME"));
-        offline.focus = .composer;
+        configure_window_app(offline);
         offline.composer.set_notice(.failure, "No state folder. Offline; state not saved.", .{});
         return show(gpa, io, err_out, out, offline, options, memory);
     };
@@ -777,7 +775,7 @@ fn app_screen(
     )) |scratch| {
         app.set_no_project_root(scratch);
     } else |err| std.log.debug("Scratch folder path skipped: {t}", .{err});
-    // The window starts with the keys in the prompt; its skills have their own menu.
+    configure_window_app(app);
     app.system_reduce_motion = gui.settings.system_reduce_motion();
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     // The About page shows this path; with no path it shows "ymir".
@@ -862,6 +860,12 @@ fn app_screen(
     persistence.save_on_exit(io, gpa, app, app.project_root());
     try report.finish();
     return 0;
+}
+/// Shared window defaults: keys start in the prompt, and skills live in their own menu instead of
+/// the `/` command list.
+pub fn configure_window_app(app: *App) void {
+    app.focus = .composer;
+    app.palette.skill_rows = false;
 }
 
 /// Rebuild & reload's folder: YMIR_SRC, else the checkout this binary was built from
@@ -1493,4 +1497,11 @@ fn load_system_font_catalog(app: *App, arena: std.mem.Allocator) bool {
     }
     app.fonts.set_catalog(app.gpa, items[0..filled]) catch return false;
     return true;
+}
+test "configure_window_app: focuses composer and enables Skills menu" {
+    const app = try App.create(std.testing.allocator);
+    defer app.destroy();
+    configure_window_app(app);
+    try std.testing.expectEqual(.composer, app.focus);
+    try std.testing.expect(!app.palette.skill_rows);
 }

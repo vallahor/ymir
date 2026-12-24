@@ -1051,7 +1051,7 @@ pub fn draw_fence_header(
             .tooltip_text = "Copy code",
             .copied_tooltip = "",
             .feedback = .beside_before,
-            .gap = .none,
+            .gap = .xs,
         });
     }
     try Gap.put_w(ctx, @src(), pad_x);

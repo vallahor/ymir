@@ -241,19 +241,35 @@ pub fn draw_inline(
         .disabled = options.disabled,
         .tab_index = options.tab_index,
     });
+    const pixel = ctx.metrics.unit == .pixel;
+    const active_hover = pixel and hit.hovered and !options.disabled;
+    const fg: command.ColorToken = if (options.disabled)
+        .faint
+    else if (hit.hovered) .text else .faint_text;
+    const has_icon = pixel and options.icon != .none;
     try element.box_open(ctx, hit.id, .{
         .tag = options.tag,
         .semantic = .button,
         .accessible_label = text,
         .height = .grow,
-        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
+        .padding_x = if (pixel) .sm else .none,
+        .gap = if (has_icon) .xs else .none,
         .align_y = .center,
+        .fill = if (active_hover) .hover else .none,
+        .radius = if (active_hover) .inner else .none,
     });
+    if (has_icon) {
+        _ = try element.label(ctx, src, options.icon.glyph(), .{
+            .key = .{ .text = "icon" },
+            .color = fg,
+            .icon = options.icon,
+            .icon_size = .small,
+            .wrap = .none,
+        });
+    }
     _ = try element.label(ctx, src, text, .{
         .role = .small,
-        .color = if (options.disabled)
-            .faint
-        else if (hit.hovered) .text else .faint_text,
+        .color = fg,
         .wrap = .none,
     });
     ctx.close();

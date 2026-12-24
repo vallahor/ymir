@@ -1455,7 +1455,7 @@ test "subagents requests: main resuming orphaned grandchild reparents it to main
     try testing.expectEqualStrings("yw_o2_done", s.actor.get(1).parent);
 }
 
-test "subagents requests: serve_with isolates per-row dispatch errors without dropping later replies" {
+test "subagents requests: serve_with isolates dispatch errors per row" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -1470,8 +1470,8 @@ test "subagents requests: serve_with isolates per-row dispatch errors without dr
     });
     defer s.deinit();
 
-    // Create a broken workflow_run_meta object (wrong schema) so row 1 fails with BadRow in handle(.start),
-    // while row 2 is a normal cancel request that must still receive a reply instead of timing out with NoReply.
+    // Broken workflow_run_meta causes BadRow on row 1; row 2 must still receive
+    // its reply instead of timing out with NoReply.
     try t.db.exec("CREATE TABLE workflow_run_meta(broken INT)");
     const bad_wf = try send(t.db, gpa, "sup:s1", .{
         .kind = .start,

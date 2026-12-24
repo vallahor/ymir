@@ -123,7 +123,6 @@ const CopyRequest = struct { row: u32, part: CopyPart };
 
 /// The actions in the title rows of an open script, from left to right.
 const ScriptAction = enum {
-    executed,
     wrap,
     copy,
     all,
@@ -131,16 +130,22 @@ const ScriptAction = enum {
     /// The label; `on`: the action is in effect, and its label names the way back.
     fn caption(action: ScriptAction, on: bool) []const u8 {
         return switch (action) {
-            .executed => if (on) "Show formatted" else "Show as executed",
             .wrap => if (on) "No wrap" else "Wrap",
             .copy => if (on) "Copied" else "Copy",
             .all => if (on) "Show less" else "Show all",
         };
     }
 
+    fn icon(action: ScriptAction, on: bool) titan.command.Icon {
+        return switch (action) {
+            .wrap => .wrap,
+            .copy => if (on) .check else .copy,
+            .all => if (on) .chevron_up else .chevron_down,
+        };
+    }
+
     fn key_text(action: ScriptAction, section: Section) []const u8 {
         return switch (action) {
-            .executed => "E",
             .wrap => "W",
             .copy => if (section == .code) "S" else "C",
             .all => "A",
@@ -151,7 +156,6 @@ const ScriptAction = enum {
     fn name(action: ScriptAction, section: Section, on: bool) []const u8 {
         const code = section == .code;
         return switch (action) {
-            .executed => action.caption(on),
             .wrap => if (on) "Do not wrap code and output" else "Wrap code and output",
             .copy => if (code) "Copy code" else "Copy output",
             .all => if (on)
@@ -163,7 +167,6 @@ const ScriptAction = enum {
 
     fn tag(action: ScriptAction, section: Section) []const u8 {
         return switch (action) {
-            .executed => "tool_executed",
             .wrap => "output_wrap",
             .copy => if (section == .code) "code_copy" else "output_copy",
             .all => if (section == .code) "code_all" else "output_all",
@@ -651,13 +654,12 @@ const RowFlags = bitpack struct(u16) {
     output_full: bool = false,
     output_wrap: bool = false,
     output_wrap_set: bool = false,
-    input_executed: bool = false,
     diff_full: bool = false,
     notice_details_open: bool = false,
     code_closed: bool = false,
     code_full: bool = false,
     calls_full: bool = false,
-    _pad: u2 = 0,
+    _pad: u3 = 0,
 
     fn is_empty(flags: RowFlags) bool {
         return @as(u16, @bitCast(flags)) == 0;
@@ -704,7 +706,6 @@ pub const Choices = struct {
     output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_wrap: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_wrap_set: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     diff_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     dismissed_notices: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -915,8 +916,6 @@ pub const View = struct {
     output_wrap: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Per-row wrap override was explicitly toggled; unset rows use `wrap_lines` default.
     output_wrap_set: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    /// Native codemode rows currently showing their executed form instead of the script.
-    input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The displays of open codemode scripts that the server sent, by row; at most
     /// `LUA_DISPLAYS_MAX`.
     lua_displays: std.hash_map.Auto(u32, LuaShown) = .empty,
@@ -1248,7 +1247,6 @@ pub const View = struct {
     }
 
     pub fn input_source(view: *const View, row: RowView) Selection.Source {
-        if (view.input_executed.isSet(row.index)) return .input;
         const shown = view.lua_displays.getPtr(row.index) orelse return .input;
         return if (shown.script.has_layout(is_live(row))) .display else .input;
     }
@@ -1775,7 +1773,6 @@ pub const View = struct {
         view.output_full = .empty;
         view.output_wrap = .empty;
         view.output_wrap_set = .empty;
-        view.input_executed = .empty;
         view.diff_full = .empty;
         view.tool_outs_reset = true;
         view.user_folds.clear();
@@ -1853,11 +1850,11 @@ pub const View = struct {
         view.last_row_ids.clearRetainingCapacity();
         view.last_turn_ids.clearRetainingCapacity();
         const sets = [_]*RowSet{
-            &view.open,        &view.groups_open,         &view.groups_touched,
-            &view.calls_open,  &view.output_closed,       &view.output_full,
-            &view.code_closed, &view.code_full,           &view.calls_full,
-            &view.output_wrap, &view.output_wrap_set,     &view.input_executed,
-            &view.diff_full,   &view.notice_details_open, &view.dismissed_notices,
+            &view.open,                &view.groups_open,       &view.groups_touched,
+            &view.calls_open,          &view.output_closed,     &view.output_full,
+            &view.code_closed,         &view.code_full,         &view.calls_full,
+            &view.output_wrap,         &view.output_wrap_set,   &view.diff_full,
+            &view.notice_details_open, &view.dismissed_notices,
         };
         for (sets) |set| shift_set(set, added);
         view.turn_folds_open = .empty;
@@ -2241,7 +2238,6 @@ pub const View = struct {
             .output_full = view.output_full.isSet(row),
             .output_wrap = view.output_wrap.isSet(row),
             .output_wrap_set = view.output_wrap_set.isSet(row),
-            .input_executed = view.input_executed.isSet(row),
             .diff_full = view.diff_full.isSet(row),
             .notice_details_open = view.notice_details_open.isSet(row),
         };
@@ -2261,7 +2257,6 @@ pub const View = struct {
         view.output_full.setValue(row, flags.output_full);
         view.output_wrap.setValue(row, flags.output_wrap);
         view.output_wrap_set.setValue(row, flags.output_wrap_set);
-        view.input_executed.setValue(row, flags.input_executed);
         view.diff_full.setValue(row, flags.diff_full);
         view.notice_details_open.setValue(row, flags.notice_details_open);
         if (before.groups_open != flags.groups_open or
@@ -2356,11 +2351,11 @@ pub const View = struct {
             }
         }
         const sets = [_]*const RowSet{
-            &view.open,        &view.groups_open,         &view.groups_touched,
-            &view.calls_open,  &view.output_closed,       &view.output_full,
-            &view.code_closed, &view.code_full,           &view.calls_full,
-            &view.output_wrap, &view.output_wrap_set,     &view.input_executed,
-            &view.diff_full,   &view.notice_details_open,
+            &view.open,                &view.groups_open,     &view.groups_touched,
+            &view.calls_open,          &view.output_closed,   &view.output_full,
+            &view.code_closed,         &view.code_full,       &view.calls_full,
+            &view.output_wrap,         &view.output_wrap_set, &view.diff_full,
+            &view.notice_details_open,
         };
         for (sets) |set| {
             var it = set.iterator(.{});
@@ -2545,7 +2540,6 @@ pub const View = struct {
         output_closed,
         output_full,
         output_wrap,
-        input_executed,
     };
 
     /// Opens or closes a section of script `row`, shows all or less of a tool's output, or
@@ -2560,7 +2554,6 @@ pub const View = struct {
             .output_closed => view.output_closed.toggle(row),
             .output_full => view.output_full.toggle(row),
             .output_wrap => view.output_wrap.toggle(row),
-            .input_executed => view.input_executed.toggle(row),
         }
         view.flags_toggled.set(row);
         view.check_from = @min(view.check_from, row);
@@ -2708,7 +2701,7 @@ pub const View = struct {
         view.check_from = @min(view.check_from, row);
     }
 
-    fn script_flags(view: *const View, row: u32) [9]u8 {
+    fn script_flags(view: *const View, row: u32) [8]u8 {
         return .{
             @intFromBool(view.out_wraps(row, true)),
             @intFromBool(view.open.isSet(row)),
@@ -2718,7 +2711,6 @@ pub const View = struct {
             @intFromBool(view.code_full.isSet(row)),
             @intFromBool(view.output_closed.isSet(row)),
             @intFromBool(view.output_full.isSet(row)),
-            @intFromBool(view.input_executed.isSet(row)),
         };
     }
 
@@ -2783,7 +2775,6 @@ pub const View = struct {
         const script = view.cursor_script(timeline) orelse return;
         if (!view.open.isSet(script)) return;
         switch (action) {
-            .executed => view.toggle_script(script, .input_executed),
             .wrap => view.toggle_output_wrap(script, true),
             .copy => view.copy_pending = .{ .row = script, .part = .code },
             .all => view.toggle_script_full(timeline, script),
@@ -2826,13 +2817,12 @@ pub const View = struct {
         if (ctx.pointer_match(area.target) == .yes) view.hot_script_next = area.script;
     }
 
-    /// The Show all, Wrap, executed-input and whole-diff flags of tool `row`, as bits.
+    /// The Show all, Wrap and whole-diff flags of tool `row`, as bits.
     fn output_flags(view: *const View, row: u32, default_wrap: bool) u8 {
         const full: u8 = @intFromBool(view.output_full.isSet(row));
         const wrap: u8 = @intFromBool(view.out_wraps(row, default_wrap));
-        const exec: u8 = @intFromBool(view.input_executed.isSet(row));
         const diff: u8 = @intFromBool(view.diff_full.isSet(row));
-        return full | (wrap << 1) | (exec << 2) | (diff << 3);
+        return full | (wrap << 1) | (diff << 2);
     }
 
     /// Whether call `index` of script `script` shows its line: always when it changed a file;
@@ -2935,7 +2925,6 @@ pub const View = struct {
             .copy => if (view.cursor) |row| {
                 view.copy_pending = .{ .row = row, .part = .row };
             },
-            .as_executed => view.script_key_down(timeline, .executed),
             .wrap => view.script_key_down(timeline, .wrap),
             .show_all => view.script_key_down(timeline, .all),
             .copy_code => view.script_key_down(timeline, .copy),
@@ -4175,7 +4164,7 @@ pub const View = struct {
         if (source.len == 0) return true;
         const drawn = try view.lua_shown_of(gpa, row);
         const has_layout = drawn.script.has_layout(is_live(row));
-        const display = has_layout and !view.input_executed.isSet(row.index);
+        const display = has_layout;
         const text = if (display) drawn.script.text else source;
         const failed = drawn.failed.get(if (display) .formatted else .executed);
         var total: u32 = 0;
@@ -5261,8 +5250,7 @@ pub const View = struct {
         assert(is_script(row));
         if (script_card.error_line_of(row) == 0 or input_of(row).len == 0) return true;
         const shown = try view.lua_shown_of(gpa, row);
-        const display = shown.script.has_layout(is_live(row)) and
-            !view.input_executed.isSet(row.index);
+        const display = shown.script.has_layout(is_live(row));
         const failed = shown.failed.get(if (display) .formatted else .executed) orelse return true;
         const text = if (display) shown.script.text else input_of(row);
         var lines: markdown.Lines = .init(text, false);
@@ -8798,8 +8786,6 @@ const SCRIPT_COUNT_LINES_MIN: f32 = 20;
 const SCRIPT_ACTION_H: f32 = 24;
 /// The gap between the title of a script's code and its box, logical pixels.
 const SCRIPT_BOX_GAP: f32 = 4;
-/// The inset of an action's label and the gap before its key, logical pixels.
-const SCRIPT_ACTION_INSET: f32 = 4;
 const SCRIPT_TIME_LINES_MIN: f32 = 14;
 const rich = titan.metrics.RichText;
 
@@ -11167,14 +11153,20 @@ fn draw_section_title(ctx: *Context, closed: bool, title: []const u8) Error!bool
     const id = try ctx.make_id(@src(), .none);
     const title_id = try ctx.make_id(@src(), .none);
     const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
-    const gap = if (ctx.metrics.unit == .pixel) 2 * rich_scale(ctx) else 1;
+    const pixel = ctx.metrics.unit == .pixel;
+    const hovered = hit.hovered;
+    const fg: ColorToken = if (hovered) .text else .muted;
     var fit_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
     const shown = fit_room(ctx, title_id, 0, .ui, title, &fit_buffer);
-    try tree.lower(ctx, div().with_id(id).tag("script_section").semantic(.button)
+    const chevron = kit.Chevron.new(!closed).icon_size(.small).text_color(fg);
+    var box = div().with_id(id).tag("script_section").semantic(.button)
         .accessible_label(title).w(.grow).h(.grow).items_center()
-        .child(muted_text(if (closed) "▸" else "▾"))
-        .child(kit.Gap.w(gap))
-        .child(div().with_id(title_id).w(.grow).overflow_x_hidden().child(muted_text(shown))));
+        .gap(if (pixel) .xs else .sm);
+    if (pixel and hovered) box = box.bg(.hover).rounded(.inner);
+    try tree.lower(ctx, box
+        .child(chevron)
+        .child(div().with_id(title_id).w(.grow).overflow_x_hidden()
+        .child(elements.text(shown).text_color(fg).whitespace_nowrap())));
     return hit.fired();
 }
 
@@ -11238,40 +11230,65 @@ fn draw_script_section(
 
     const section = line.section;
     var shown: std.EnumSet(ScriptAction) = .initMany(&.{ .wrap, .copy });
-    if (section == .code and line.display) shown.insert(.executed);
     if (line.more) shown.insert(.all);
-    var room = view.wrap_width - ctx.text_size(.ui, lead).width -
-        ctx.text_size(.ui, if (section == .code) "▾ Code…" else "▾ Output…").width;
-    var widths = shown.iterator();
-    while (widths.next()) |action| room -= action_width(ctx, action, section);
-    // In a narrow card the switch of the layout goes first: its key still works.
-    if (room < 0) shown.remove(.executed);
 
     const keyboard = if (draw_options.focused) view.cursor_script(timeline) else null;
     const has_keys = keyboard == row.index;
     const active = (view.hot_script orelse keyboard) == row.index;
+    const btn_gap = ctx.metrics.gap(.sm);
+    var first_action = true;
     var actions = shown.iterator();
     while (actions.next()) |action| {
+        if (!first_action) try tree.lower(ctx, kit.Gap.w(btn_gap));
+        first_action = false;
+        const on = action_on(view, ctx, row, section, action);
         if (!active and action != .all) {
-            try tree.lower(ctx, kit.Gap.w(action_width(ctx, action, section)));
+            try tree.lower(ctx, kit.Gap.w(action_width(ctx, action, section, on, false)));
             continue;
         }
-        try draw_script_action(view, ctx, row, section, action, active and has_keys);
+        try draw_script_action(view, ctx, row, section, action, on, active and has_keys);
     }
 }
 
-fn action_inset(ctx: *const Context) f32 {
-    return if (ctx.metrics.unit == .pixel) SCRIPT_ACTION_INSET * rich_scale(ctx) else 1;
+fn action_on(
+    view: *const View,
+    ctx: *const Context,
+    row: RowView,
+    section: Section,
+    action: ScriptAction,
+) bool {
+    const part: CopyPart = if (section == .code) .code else .output;
+    return switch (action) {
+        .wrap => view.out_wraps(row.index, true),
+        .copy => if (view.copied) |copied|
+            copied.row == row.index and copied.part == part and ctx.now_ms < copied.until_ms
+        else
+            false,
+        .all => (if (section == .code) view.code_full else view.output_full).isSet(row.index),
+    };
 }
 
-/// The place of `action`: its longest label with its key and the insets.
-fn action_width(ctx: *Context, action: ScriptAction, section: Section) f32 {
-    const label = @max(
-        ctx.text_size(.small, action.caption(false)).width,
-        ctx.text_size(.small, action.caption(true)).width,
-    );
-    const inset = action_inset(ctx);
-    return label + ctx.text_size(.small, action.key_text(section)).width + 3 * inset;
+/// Exact content width of `action` so hidden hover actions keep the section header stable.
+fn action_width(
+    ctx: *Context,
+    action: ScriptAction,
+    section: Section,
+    on: bool,
+    has_key: bool,
+) f32 {
+    const pixel = ctx.metrics.unit == .pixel;
+    const pad_x: f32 = if (pixel) ctx.metrics.gap(.sm) else 1;
+    const item_gap: f32 = if (pixel) ctx.metrics.gap(.xs) else 1;
+    const icon_w: f32 = if (pixel)
+        titan.command.IconSize.small.pixels(action.icon(on)) * rich_scale(ctx) + item_gap
+    else
+        0;
+    const label_w = ctx.text_size(.small, action.caption(on)).width;
+    const key_w: f32 = if (has_key)
+        item_gap + ctx.text_size(.small, action.key_text(section)).width
+    else
+        0;
+    return 2 * pad_x + icon_w + label_w + key_w;
 }
 
 fn draw_script_action(
@@ -11280,33 +11297,36 @@ fn draw_script_action(
     row: RowView,
     section: Section,
     action: ScriptAction,
+    on: bool,
     has_key: bool,
 ) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
     const part: CopyPart = if (section == .code) .code else .output;
-    const on = switch (action) {
-        .executed => view.input_executed.isSet(row.index),
-        .wrap => view.out_wraps(row.index, true),
-        .copy => if (view.copied) |copied|
-            copied.row == row.index and copied.part == part and ctx.now_ms < copied.until_ms
-        else
-            false,
-        .all => (if (section == .code) view.code_full else view.output_full).isSet(row.index),
-    };
     if (action == .copy and on) ctx.wake_at(view.copied.?.until_ms, @src());
     const id = try ctx.make_id(@src(), .{ .number = @backingInt(action) });
     const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
-    const hovered = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    const inset = action_inset(ctx);
+    const hovered = hit.hovered;
+    const pixel = ctx.metrics.unit == .pixel;
     const name = action.name(section, on and action != .copy);
+    const fg: ColorToken = if (action == .copy and on)
+        .success
+    else if (hovered)
+        .text
+    else
+        .muted;
+    const icon = action.icon(on);
     var box = div().with_id(id).tag(action.tag(section)).semantic(.button)
-        .accessible_label(name).w(.{ .fixed = action_width(ctx, action, section) }).h(.grow)
-        .items_center().bg(if (hovered) .hover else .none)
-        .child(kit.Gap.w(inset))
-        .child(small_text(elements.text(action.caption(on)), .text))
-        .child(kit.Gap.w(inset));
-    if (has_key) box = box.child(small_text(elements.text(action.key_text(section)), .muted));
+        .accessible_label(name).h(.grow).items_center()
+        .px(if (pixel) .sm else .xs)
+        .gap(if (pixel) .xs else .sm);
+    if (pixel and hovered) box = box.bg(.hover).rounded(.inner);
+    if (pixel) {
+        box = box.child(elements.text(icon.glyph()).icon(icon).icon_size(.small)
+            .text_color(fg).whitespace_nowrap());
+    }
+    box = box.child(small_text(elements.text(action.caption(on)), fg));
+    if (has_key) box = box.child(small_text(elements.text(action.key_text(section)), .faint_text));
     try tree.lower(ctx, box);
     var tip_buffer: [64]u8 = undefined;
     const tip = std.mem.print(&tip_buffer, "{s} ({s})", .{ name, action.key_text(section) }) catch
@@ -11314,7 +11334,6 @@ fn draw_script_action(
     try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     if (!hit.fired()) return;
     switch (action) {
-        .executed => view.toggle_script(row.index, .input_executed),
         .wrap => view.toggle_output_wrap(row.index, true),
         .copy => view.copy_pending = .{ .row = row.index, .part = part },
         .all => view.toggle_script(
@@ -12251,22 +12270,26 @@ fn draw_line(
             const wrap = view.out_wraps(line.row, draw_options.wrap_lines);
             if (try titan.Button.draw_inline(ctx, @src(), if (wrap) "No wrap" else "Wrap", .{
                 .tag = "output_wrap",
+                .icon = .wrap,
                 .tab = false,
             })) {
                 view.toggle_output_wrap(line.row, draw_options.wrap_lines);
                 ctx.refresh(@src());
             }
             if (line.len > 0) {
+                try tree.lower(ctx, kit.Gap.w(ctx.metrics.gap(.xs)));
                 const full = view.tool_out_full(line.row);
                 const caption = if (full) "Show less" else "Show all";
                 if (try titan.Button.draw_inline(ctx, @src(), caption, .{
                     .tag = "output_all",
+                    .icon = if (full) .chevron_up else .chevron_down,
                     .tab = false,
                 })) {
                     view.toggle_script(line.row, .output_full);
                     ctx.refresh(@src());
                 }
             }
+            try tree.lower(ctx, kit.Gap.w(ctx.metrics.gap(.xs)));
             _ = try titan.Clipboard.draw(ctx, @src(), view.out_text(line.row, row), .{
                 .key = .{ .number = line.row },
                 .tag = "output_copy",
@@ -12304,6 +12327,7 @@ fn draw_line(
                     unreachable;
             if (try titan.Button.draw_inline(ctx, @src(), caption, .{
                 .tag = if (code) "code_rest" else "calls_all",
+                .icon = if (full.isSet(line.row)) .chevron_up else .chevron_down,
                 .tab = false,
             })) {
                 view.toggle_script(line.row, if (code) .code_full else .calls_full);

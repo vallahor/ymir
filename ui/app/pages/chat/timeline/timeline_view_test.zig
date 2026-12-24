@@ -2509,12 +2509,7 @@ test "timeline selection: copy the displayed script and its output separately" {
     // Only the interior bytes of the green span: neither ANSI escapes nor script bytes.
     try expect_tool_selection(&f, "result", 1, 5, true);
     try show_actions(&f);
-    try click(&f, try label_center(&try f.frame(), "Show as executed"));
-    try expect_tool_selection(&f, "y=2", 0, 3, false);
-    // A mode switch without a pointer press must not reuse the old byte offsets.
-    f.view.input_executed.unset(0);
-    const sources = f.view.selection_sources(&f.timeline);
-    try testing.expect(f.view.selection.ordered(sources) == null);
+    try testing.expect(std.mem.find(u8, try f.record(), "Show as executed") == null);
 }
 
 test "timeline selection: a raw input range may extend past the output" {
@@ -2658,8 +2653,8 @@ fn show_actions(f: *MarkdownFrame) !void {
     for (0..2) |_| _ = try f.record();
 }
 
-// The default view is the layout of the script; the switch and Copy give the source that ran.
-test "script card: the layout shows first, the switch and Copy give the exact source" {
+// The formatted layout shows in the card; Copy gives the exact source that ran.
+test "script card: the layout shows and Copy gives the exact source" {
     const code = "local a={1,b=[=x[ k  ]=x]}  -- c\n\n\ttext(a)\n";
     var f = try MarkdownFrame.init_tool(
         "codemode",
@@ -2671,30 +2666,24 @@ test "script card: the layout shows first, the switch and Copy give the exact so
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
-    for ([_]bool{ false, true, false }) |executed| {
-        _ = try f.record();
-        var shown: std.ArrayList(u8) = .empty;
-        defer shown.deinit(gpa);
-        const source = f.view.input_source(f.timeline.row(0));
-        const text = f.view.selection_text(f.timeline.row(0), source).?;
-        for (f.view.row_lines(0)) |line| {
-            if (line.kind != .code or !line.input) continue;
-            if (shown.items.len > 0) try shown.append(gpa, '\n');
-            try shown.appendSlice(gpa, text[line.start..][0..line.len]);
-        }
-        const expected = if (executed)
-            code
-        else
-            "local a = {1, b = [=x[ k  ]=x]} -- c\ntext(a)";
-        // The end of the last line has no line of its own.
-        try testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), shown.items);
-        try show_actions(&f);
-        try click(&f, try Testing.center_of(f.ctx, "code_copy"));
-        _ = try f.record();
-        try testing.expectEqualStrings(code, f.renderer.clipboard_text());
-        const label = if (executed) "Show formatted" else "Show as executed";
-        try click(&f, try label_center(&try f.frame(), label));
+    _ = try f.record();
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(gpa);
+    const source = f.view.input_source(f.timeline.row(0));
+    const text = f.view.selection_text(f.timeline.row(0), source).?;
+    for (f.view.row_lines(0)) |line| {
+        if (line.kind != .code or !line.input) continue;
+        if (shown.items.len > 0) try shown.append(gpa, '\n');
+        try shown.appendSlice(gpa, text[line.start..][0..line.len]);
     }
+    const expected = "local a = {1, b = [=x[ k  ]=x]} -- c\ntext(a)";
+    // The end of the last line has no line of its own.
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), shown.items);
+    try show_actions(&f);
+    try testing.expect(std.mem.find(u8, try f.record(), "Show as executed") == null);
+    try click(&f, try Testing.center_of(f.ctx, "code_copy"));
+    _ = try f.record();
+    try testing.expectEqualStrings(code, f.renderer.clipboard_text());
 }
 
 test "script card: a source with a syntax error shows as executed, with no switch" {
@@ -2740,8 +2729,6 @@ test "script card: the failed statement has its mark in both views, on all of it
     try show_actions(&f);
     // text(git{x = 1, y = 2})
     try testing.expectEqual(1, try failed_lines(&f));
-    try click(&f, try label_center(&try f.frame(), "Show as executed"));
-    try testing.expectEqual(2, try failed_lines(&f));
     // No line is known: no mark.
     var g = try MarkdownFrame.init_tool(
         "codemode",
@@ -3296,8 +3283,10 @@ test "script card: the actions show in the one card that has the pointer or the 
     for (0..2) |_| _ = try f.record();
     try testing.expectEqual(0, try count_text(&f, "Copy", heads[0], heads[1]));
     try testing.expectEqual(2, try count_text(&f, "Copy", heads[1], end));
-    try testing.expectEqual(1, try count_text(&f, "Show as executed", heads[1], end));
+    try testing.expectEqual(0, try count_text(&f, "Show as executed", heads[1], end));
     try testing.expectEqual(0, try count_text(&f, "S", heads[1], end));
+    // Hovering a card keeps the section title stable.
+    try testing.expectEqual(title, try tag_box(&f, "script_section"));
 
     // The pointer leaves, and the cursor is on the first card.
     try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1390 } } });
@@ -3306,11 +3295,10 @@ test "script card: the actions show in the one card that has the pointer or the 
     for (0..2) |_| _ = try f.record();
     try testing.expectEqual(2, try count_text(&f, "Copy", heads[0], heads[1]));
     try testing.expectEqual(0, try count_text(&f, "Copy", heads[1], end));
-    for ([_][]const u8{ "E", "S", "C" }) |key| {
+    for ([_][]const u8{ "S", "C" }) |key| {
         try testing.expectEqual(1, try count_text(&f, key, heads[0], heads[1]));
     }
-    // No action moves the title, and each target is 24 px high.
-    try testing.expectEqual(title, try tag_box(&f, "script_section"));
+    // Each target is at least 24 px high and wide.
     try testing.expect((try tag_box(&f, "code_copy")).height >= 24);
     try testing.expect((try tag_box(&f, "code_copy")).width >= 24);
 }
@@ -3471,27 +3459,20 @@ test "script card: after a repair both views show, mark and copy the code of tha
     f.view.cursor = 0;
     f.view.set_open(0, true);
     try show_actions(&f);
-    for ([_][]const u8{ "Show as executed", "Show formatted" }, [_][]const u8{ raw, ran }) |
-        action,
-        copied,
-    | {
-        errdefer std.debug.print("before {s}\n{s}\n", .{ action, f.renderer.recorded() });
-        try testing.expectEqual(1, try failed_lines(&f));
-        const card = try tag_box(&f, "markdown_fence");
-        const drawn = try f.frame();
-        const failed = try label_box(&drawn, "fail");
-        for (drawn.commands) |cmd| {
-            if (cmd.kind == .text or cmd.box.width != 3 or cmd.box.height < 8) continue;
-            if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
-            try testing.expect(cmd.box.y <= failed.center().y);
-            try testing.expect(cmd.box.y + cmd.box.height >= failed.center().y);
-        }
-        try testing.expect(std.mem.find(u8, try f.record(), "a\\\\nb") != null);
-        f.view.key(&f.timeline, .copy_code);
-        _ = try f.record();
-        try testing.expectEqualStrings(copied, f.renderer.clipboard_text());
-        try click(&f, try label_center(&try f.frame(), action));
+    try testing.expectEqual(1, try failed_lines(&f));
+    const card = try tag_box(&f, "markdown_fence");
+    const drawn = try f.frame();
+    const failed = try label_box(&drawn, "fail");
+    for (drawn.commands) |cmd| {
+        if (cmd.kind == .text or cmd.box.width != 3 or cmd.box.height < 8) continue;
+        if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+        try testing.expect(cmd.box.y <= failed.center().y);
+        try testing.expect(cmd.box.y + cmd.box.height >= failed.center().y);
     }
+    try testing.expect(std.mem.find(u8, try f.record(), "a\\\\nb") != null);
+    f.view.key(&f.timeline, .copy_code);
+    _ = try f.record();
+    try testing.expectEqualStrings(raw, f.renderer.clipboard_text());
 }
 
 test "script card: a failed resume call marks no line, its error is of the kept script" {
@@ -3504,8 +3485,6 @@ test "script card: a failed resume call marks no line, its error is of the kept 
     defer f.deinit();
     f.view.set_open(0, true);
     try show_actions(&f);
-    try testing.expectEqual(0, try failed_lines(&f));
-    try click(&f, try label_center(&try f.frame(), "Show as executed"));
     try testing.expectEqual(0, try failed_lines(&f));
 }
 test "script card: a repair that an older server saved with no source marks no line" {
@@ -4947,11 +4926,9 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
     f.view.set_open(0, true);
     try show_actions(&f);
     const first = try f.frame();
-    _ = try label_box(&first, "Show as executed");
+    _ = try label_box(&first, "No wrap");
     _ = try label_box(&first, "ok");
-    try click(&f, try label_center(&first, "Show as executed"));
-    const second = try f.frame();
-    _ = try label_box(&second, "Show formatted");
+    try testing.expect(std.mem.find(u8, try f.record(), "Show as executed") == null);
 }
 
 // reference: src/gui/app_turn_md.odin:14-88, app_msg_actions.odin:84 (Copy turn as Markdown)
@@ -8267,7 +8244,6 @@ test "timeline scroll: Choices.exchange keeps script flags and folds across shif
     f.view.output_full.set(4);
     f.view.calls_open.set(4);
     f.view.output_closed.set(4);
-    f.view.input_executed.set(4);
     const script_sets = .{ "calls_full", "code_closed", "code_full" };
     inline for (script_sets) |name| @field(f.view, name).set(4);
 
@@ -8296,12 +8272,10 @@ test "timeline scroll: Choices.exchange keeps script flags and folds across shif
     try testing.expect(f.view.output_full.isSet(1));
     try testing.expect(f.view.calls_open.isSet(1));
     try testing.expect(f.view.output_closed.isSet(1));
-    try testing.expect(f.view.input_executed.isSet(1));
     try testing.expect(!f.view.open.isSet(4));
     try testing.expect(!f.view.output_full.isSet(4));
     try testing.expect(!f.view.calls_open.isSet(4));
     try testing.expect(!f.view.output_closed.isSet(4));
-    try testing.expect(!f.view.input_executed.isSet(4));
     inline for (script_sets) |name| {
         errdefer std.debug.print("{s}\n", .{name});
         try testing.expect(@field(f.view, name).isSet(1));

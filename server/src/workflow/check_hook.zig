@@ -269,7 +269,11 @@ fn collect_changed_files(
             arena,
             opts,
             real_dir,
-            &.{ "git", "diff-tree", "--no-commit-id", "--name-only", "--diff-filter=d", "-r", "-z", "HEAD", "--", "." },
+            &.{
+                "git",             "diff-tree", "--no-commit-id", "--name-only",
+                "--diff-filter=d", "-r",        "-z",             "HEAD",
+                "--",              ".",
+            },
         ) catch return;
         if (diff_out) |txt| {
             var entries = std.mem.splitScalar(u8, txt, 0);
@@ -431,7 +435,11 @@ fn root_of(io: Io, cwd: []const u8, start: []const u8, markers: []const []const 
     }
 }
 
-fn join_output(arena: Allocator, stdout: []const u8, stderr: []const u8) Allocator.Error![]const u8 {
+fn join_output(
+    arena: Allocator,
+    stdout: []const u8,
+    stderr: []const u8,
+) Allocator.Error![]const u8 {
     const trim_out = std.mem.trim(u8, stdout, "\r\n");
     const trim_err = std.mem.trim(u8, stderr, "\r\n");
     if (trim_out.len == 0) return trim_err;

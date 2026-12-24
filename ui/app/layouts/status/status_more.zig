@@ -158,7 +158,12 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                 const activate = key.code == .enter or (key.code == .codepoint and
                     key.codepoint == ' ');
                 if (menu.usage_open) {
-                    if (key.code == .escape) {
+                    if (key.code == .left) {
+                        menu.usage_open = false;
+                        menu.payload_open = true;
+                        menu.list = .none;
+                        ctx.refresh(@src());
+                    } else if (key.code == .escape) {
                         menu.usage_open = false;
                         menu.list = .none;
                         ctx.focus_from_keyboard(menu.opener, @src());
@@ -167,7 +172,17 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                     continue;
                 }
                 if (menu.payload_open) {
-                    if (key.code == .escape) {
+                    if (key.code == .right) {
+                        menu.payload_open = false;
+                        menu.usage_open = true;
+                        menu.list = .none;
+                        ctx.refresh(@src());
+                    } else if (key.code == .left) {
+                        menu.payload_open = false;
+                        menu.plugins_open = true;
+                        menu.list = .none;
+                        ctx.refresh(@src());
+                    } else if (key.code == .escape) {
                         menu.payload_open = false;
                         menu.list = .none;
                         ctx.focus_from_keyboard(menu.opener, @src());
@@ -180,7 +195,12 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                         ctx.drop_presses(@src());
                         return .subscription;
                     }
-                    if (key.code == .escape or key.code == .left) {
+                    if (key.code == .right) {
+                        menu.plugins_open = false;
+                        menu.payload_open = true;
+                        menu.list = .none;
+                        ctx.refresh(@src());
+                    } else if (key.code == .escape or key.code == .left) {
                         menu.plugins_open = false;
                         menu.list = .none;
                         ctx.focus_from_keyboard(menu.opener, @src());
@@ -190,6 +210,7 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                 }
                 if (key.code == .right and !list_open) {
                     menu.plugins_open = true;
+                    ctx.refresh(@src());
                     continue;
                 }
                 if (key.code != .escape and !(ready and activate)) continue;
@@ -577,7 +598,7 @@ pub fn draw_bar(
     const skills = std.mem.print(&buffer, "Skills ({d})", .{loaded}) catch unreachable;
     const labels = [_][]const u8{ skills, "Plugins", "Payload", "Usage", "Profiler" };
     var widths: [labels.len]f32 = undefined;
-    var width = 6 * scale;
+    var width = 2 * ctx.metrics.gap(.tab_gap);
     for (labels, &widths) |label, *extent| {
         extent.* = ctx.text_size(.small, label).width + 24 * scale;
         width += extent.*;
@@ -929,13 +950,19 @@ fn draw_usage(
                             div().at(@src()).key(at).flex_row().w(.grow).items_center().gap(.sm),
                         );
                         defer item_row.end(ctx);
-                        _ = try titan.label(ctx, @src(), model.name.get(), .{
-                            .key = key,
-                            .role = .small,
-                            .color = .text,
-                            .wrap = .none,
-                        });
-                        try titan.spacer(ctx, @src(), key);
+                        {
+                            const name_box = try elements.open(ctx).begin_and_close(
+                                ctx,
+                                div().at(@src()).key(at).w(.grow).overflow_x_hidden(),
+                            );
+                            defer name_box.end(ctx);
+                            _ = try titan.label(ctx, @src(), model.name.get(), .{
+                                .key = key,
+                                .role = .small,
+                                .color = .text,
+                                .wrap = .none,
+                            });
+                        }
                         _ = try titan.label(ctx, @src(), val_buf.get(), .{
                             .key = key,
                             .role = .small,
@@ -1016,6 +1043,7 @@ fn draw_payload(
             .role = .bold,
             .color = .strong,
         });
+        try titan.spacer(ctx, @src(), .none);
         if (menu.payload_ready and menu.payload_data.raw_preview.len > 0) {
             _ = try titan.Clipboard.draw(ctx, @src(), menu.payload_data.raw_preview.get(), .{
                 .tag = "status_payload_copy",
@@ -1048,12 +1076,19 @@ fn draw_payload(
         } else {
             meta.set(d.model.get());
         }
-        _ = try titan.label(ctx, @src(), meta.get(), .{
-            .tag = "status_payload_model",
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
+        {
+            const model_box = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().at(@src()).w(.grow).overflow_x_hidden(),
+            );
+            defer model_box.end(ctx);
+            _ = try titan.label(ctx, @src(), meta.get(), .{
+                .tag = "status_payload_model",
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        }
     }
     var bytes_buf: Text(48) = .{};
     format_payload_bytes(&bytes_buf, d.total_bytes);

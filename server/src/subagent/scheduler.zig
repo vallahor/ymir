@@ -5134,7 +5134,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 .body = body,
                 .created_at = now_ms,
             }) catch |err| {
-                std.log.warn("subagents: workflow handoff_put for {s} failed: {t}", .{ owner, err });
+                std.log.warn(
+                    "subagents: workflow handoff_put for {s} failed: {t}",
+                    .{ owner, err },
+                );
             };
         }
     }
@@ -5172,7 +5175,7 @@ fn workflow_handoff_status(gpa: std.mem.Allocator, full_text: []const u8) run_mo
     }) catch return .pass;
     defer parsed.deinit();
     if (parsed.value.status) |s| {
-        if (std.mem.eql(u8, s, "blocked")) return .blocked;
+        if (std.meta.stringToEnum(run_module.Report, s) == .blocked) return .blocked;
     }
     if (parsed.value.ok == false) return .issues;
     return .pass;

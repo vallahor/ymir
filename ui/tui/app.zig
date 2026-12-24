@@ -338,8 +338,6 @@ page_rows: u32 = 1,
 session_serial: u32 = 0,
 theme_preset: theme.Preset = .targino,
 tools_expanded: bool = false,
-/// Alt+E: the script cards show the source that ran, not its layout.
-script_executed: bool = false,
 /// Alt+W: a long line of a script card goes on in the next row.
 script_wrap: bool = false,
 /// Alt+A: the open script cards show all their code, calls and output.
@@ -867,7 +865,6 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.subagents.reset();
         app.command_popup.set_served(client.served);
         app.tools_expanded = false;
-        app.script_executed = false;
         app.script_wrap = false;
         app.scripts_full = false;
         app.thinking_shown = false;
@@ -2295,8 +2292,7 @@ pub fn last_reply(app: *const App) ?[]const u8 {
     return null;
 }
 
-/// The code of the newest script in the chat; null when there is none. In the view as executed
-/// it is the code that ran, and in the formatted view the code as the model wrote it.
+/// The code of the newest script in the chat; null when there is none.
 pub fn last_script(app: *const App) ?[]const u8 {
     const source = app.chat_timeline();
     var index = source.row_count();
@@ -2310,10 +2306,8 @@ pub fn last_script(app: *const App) ?[]const u8 {
     return null;
 }
 
-/// Whether the card of script `row` shows its code as it ran: by the switch, or because the
-/// code has no layout.
+/// Whether the card of script `row` shows its raw code because the code has no formatted layout.
 fn shows_executed(app: *const App, row: RowView) bool {
-    if (app.script_executed) return true;
     // With no repair the two views copy the same bytes.
     if (row.source.len == 0) return false;
     var script = lua_format.Script.init(app.gpa, row.source, &.{}) catch return true;
@@ -3043,10 +3037,6 @@ pub fn input(
     if (key.code == .codepoint and key.mods.alt and !key.mods.ctrl and !key.mods.super) {
         const pressed = key.action == .press;
         switch (key.codepoint) {
-            'e' => {
-                if (pressed) app.script_executed = !app.script_executed;
-                return .stay;
-            },
             'w' => {
                 if (pressed) app.script_wrap = !app.script_wrap;
                 return .stay;

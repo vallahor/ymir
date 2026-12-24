@@ -7617,7 +7617,7 @@ test "workflow audit: verb msg rings recipient bell" {
     try testing.expect(rung_parent);
 }
 
-test "workflow audit: zon before callback return string overrides _task and stale feedback clears on pass" {
+test "workflow audit: zon before return overrides _task and feedback clears" {
     const gpa = testing.allocator;
     var rig = try Rig.init();
     defer rig.deinit();
@@ -7692,7 +7692,7 @@ test "workflow audit: zon before callback return string overrides _task and stal
     try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "STALE_BLOCKER_TEXT") == null);
 }
 
-test "workflow audit: loop validate receives ctx/result/ok/res once per iteration without post-loop error" {
+test "workflow audit: loop validate receives ctx/result/ok/res once per iter" {
     const gpa = testing.allocator;
     var rig = try Rig.init();
     defer rig.deinit();

@@ -259,6 +259,7 @@ fn draw_button(
         .inline_text => return Button.draw_inline(ctx, src, label, .{
             .key = BUTTON_KEY,
             .tag = options.tag,
+            .icon = if (copied) .check else .copy,
             .disabled = options.disabled,
             .tab = options.tab,
             .tab_index = options.tab_index,

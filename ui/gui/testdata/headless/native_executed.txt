@@ -13,19 +13,10 @@ agent {"type":"tool_execution_end","toolCallId":"nat1","toolName":"codemode","re
 call end_turn
 click "1 tool"
 click "local a = read"
-# the script, as the model wrote it
-wait "=Show as executed"
+# the formatted script shows with Wrap and Copy actions, and no "Show as executed" toggle
+wait "=No wrap"
 expect "=text"
+expect-not "Show as executed"
 expect-not "parallel:"
-dump "Show as executed"
-click "=Show as executed"
-# the executed structure: plain top-level Lua, a parallel comment before the group of the two reads
-wait "=Show the script"
-expect "parallel: read a.odin, read b.odin"
-# Scroll the unwrapped comment to its timing note.
-wheel "-- a group:" 0 2000
-expect "approximate"
-dump "parallel"
-click "=Show the script"
-wait "=Show as executed"
-expect-not "parallel:"
+dump "No wrap"
+dump "Copy"

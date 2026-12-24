@@ -239,7 +239,6 @@ pub const KeyCommand = enum(u8) {
     left,
     right,
     /// The actions of the open script that has the timeline's cursor.
-    as_executed,
     wrap,
     show_all,
     copy_code,
@@ -370,6 +369,7 @@ pub const PaletteLoad = struct {
     extra_pending: ExtraPending = .{},
     core_applied: bool = false,
     core_any_ok: bool = false,
+    commands_failed: bool = false,
     stage_arena: ?std.heap.ArenaAllocator = null,
     commands: wire.CommandsListResult = .{},
     models: wire.ModelListResult = .{},
@@ -397,6 +397,7 @@ pub const PaletteLoad = struct {
         self.extra_pending = .{};
         self.core_applied = false;
         self.core_any_ok = false;
+        self.commands_failed = false;
         self.clear_stage();
     }
 
@@ -7472,6 +7473,11 @@ pub const App = struct {
             .opened => {
                 app.skills.close();
                 app.focus = .composer;
+                if (app.current() != null and app.palette_load.commands_failed and
+                    !app.palette_load.in_flight())
+                {
+                    app.ask(.palette_load);
+                }
             },
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
@@ -9520,7 +9526,6 @@ pub const App = struct {
                 .copy,
                 .left,
                 .right,
-                .as_executed,
                 .wrap,
                 .show_all,
                 .copy_code,
@@ -9597,7 +9602,6 @@ pub const App = struct {
             .copy,
             .left,
             .right,
-            .as_executed,
             .wrap,
             .show_all,
             .copy_code,
@@ -9652,7 +9656,6 @@ pub fn command_of(key: titan.event.Key, pane: Pane) ?KeyCommand {
             .sidebar => if (key.codepoint == 'n') .new_session else null,
             .timeline => switch (key.codepoint) {
                 'c' => .copy,
-                'e' => .as_executed,
                 'w' => .wrap,
                 'a' => .show_all,
                 's' => .copy_code,

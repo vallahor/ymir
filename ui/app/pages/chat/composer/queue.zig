@@ -1281,6 +1281,7 @@ pub const Queue = struct {
             const back_tip = steer_back_tip(.local, waits);
             if (try draw_control(ctx, @src(), .none, "Back to queue", .{
                 .tag = "steer_back",
+                .icon = .arrow_down,
                 .tip = back_tip,
             })) action = .{ .source = .local, .key = key, .kind = .back };
             const tip = steer_edit_tip(.local);

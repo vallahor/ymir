@@ -3587,7 +3587,7 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
             "    [script error]\n" ++
             "    no x\n" ++
             "    boom one two three four five six seven one two three four five six seven E…\n" ++
-            "                              Alt+E as executed · Alt+W wrap · Alt+C copy code\n",
+            "                                                  Alt+W wrap · Alt+C copy code\n",
         try rig.card_rows(head.y, head.y + 12),
     );
     for (3..6) |row| {
@@ -3596,14 +3596,13 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
     try vt_expect_fg_rgb(terminal, 4, head.y + 1, 171, 131, 134);
     try vt_expect_fg_rgb(terminal, 4, head.y + 11, 171, 131, 134);
 
-    // The source as it ran, with the same statement marked, and a long line on two rows.
-    try write_all(rig.pty.master, "\x1be\x1bw");
-    try rig.wait_for("Alt+E formatted · Alt+W no wrap · Alt+C copy code");
+    // Toggle wrap: a long line wraps onto two rows.
+    try write_all(rig.pty.master, "\x1bw");
+    try rig.wait_for("Alt+W no wrap · Alt+C copy code");
     try testing.expectEqualStrings(
         "  Code\n" ++
             "    local a = 1\n" ++
-            "  ▌ text(git{x=1,\n" ++
-            "  ▌     y=2})\n" ++
+            "  ▌ text(git{x = 1, y = 2})\n" ++
             "    b()\n" ++
             "  Executed calls (1)\n" ++
             "  └─ • read a.zig\n" ++
@@ -3612,18 +3611,17 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
             "    no x\n" ++
             "    boom one two three four five six seven one two three four five six seven EN\n" ++
             "    D\n" ++
-            "                             Alt+E formatted · Alt+W no wrap · Alt+C copy code\n",
-        try rig.card_rows(head.y + 2, head.y + 14),
+            "                                               Alt+W no wrap · Alt+C copy code\n",
+        try rig.card_rows(head.y + 2, head.y + 13),
     );
 
-    // Copy gives the bytes that ran, in either view: the server repaired nothing.
+    // Copy gives the bytes that ran: the server repaired nothing.
     const source = "local a = 1\ntext(git{x=1,\n\ty=2})\nb()";
     var buffer: [128]u8 = undefined;
     const encoded = std.base64.standard.Encoder.encode(&buffer, source);
-    try write_all(rig.pty.master, "\x1be\x1bc");
+    try write_all(rig.pty.master, "\x1bc");
     try rig.wait_for("Copied the last script");
     try testing.expect(std.mem.find(u8, rig.screen.clipboard(), encoded) != null);
-    try rig.wait_for("Alt+E as executed");
     try rig.quit();
 }
 
@@ -3644,29 +3642,21 @@ test "tui script card: after a repair both views show, mark and copy the code of
     try rig.wait_for("failed ✗ ▸");
     try write_all(rig.pty.master, "\x0f");
     const terminal = &rig.screen.terminal;
-    const views = [_]struct { hint: []const u8, copied: []const u8 }{
-        .{ .hint = "Alt+E as executed", .copied = raw },
-        .{ .hint = "Alt+E formatted", .copied = ran },
-    };
-    for (views, 0..) |view, index| {
-        errdefer std.debug.print("{s}\n", .{view.hint});
-        if (index > 0) try write_all(rig.pty.master, "\x1be");
-        try rig.wait_for(view.hint);
-        _ = vt_find_ascii(terminal, "local s = \"a\\nb\"") orelse return error.NotTheCodeThatRan;
-        try testing.expectEqual(null, vt_find_ascii(terminal, "c()  ▌"));
-        const failed = vt_find_ascii(terminal, "fail(s)") orelse return error.NoFailedLine;
-        try expect_tinted_row(&rig, failed.y, true);
-        try expect_tinted_row(&rig, failed.y - 1, false);
-        try expect_tinted_row(&rig, failed.y + 1, false);
-        var buffer: [128]u8 = undefined;
-        const encoded = std.base64.standard.Encoder.encode(&buffer, view.copied);
-        try write_all(rig.pty.master, "\x1bc");
-        for (0..200) |_| {
-            if (std.mem.find(u8, rig.screen.clipboard(), encoded) != null) break;
-            try rig.wait_for(view.hint);
-            try testing.io.sleep(.fromMilliseconds(10), .awake);
-        } else return error.NotCopied;
-    }
+    try rig.wait_for("Alt+W wrap · Alt+C copy code");
+    _ = vt_find_ascii(terminal, "local s = \"a\\nb\"") orelse return error.NotTheCodeThatRan;
+    try testing.expectEqual(null, vt_find_ascii(terminal, "c()  ▌"));
+    const failed = vt_find_ascii(terminal, "fail(s)") orelse return error.NoFailedLine;
+    try expect_tinted_row(&rig, failed.y, true);
+    try expect_tinted_row(&rig, failed.y - 1, false);
+    try expect_tinted_row(&rig, failed.y + 1, false);
+    var buffer: [128]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&buffer, raw);
+    try write_all(rig.pty.master, "\x1bc");
+    for (0..200) |_| {
+        if (std.mem.find(u8, rig.screen.clipboard(), encoded) != null) break;
+        try rig.wait_for("Alt+W wrap · Alt+C copy code");
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.NotCopied;
     try rig.quit();
 }
 test "tui script card: a stop is quiet, a time limit or a run limit is a failure" {

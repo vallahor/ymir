@@ -884,7 +884,6 @@ pub const CacheContext = struct {
     depth: diff.Depth = .truecolor,
     theme_preset: theme.Preset = .targino,
     tools_expanded: bool = false,
-    script_executed: bool = false,
     script_wrap: bool = false,
     scripts_full: bool = false,
     thinking_shown: bool = false,
@@ -1091,7 +1090,6 @@ const ChatCacheKey = struct {
     depth: diff.Depth = .truecolor,
     theme_preset: theme.Preset = .targino,
     tools_expanded: bool = false,
-    script_executed: bool = false,
     script_wrap: bool = false,
     scripts_full: bool = false,
     thinking_shown: bool = false,
@@ -1515,7 +1513,6 @@ fn layout_chat(
         .depth = lines.depth,
         .theme_preset = app.theme_preset,
         .tools_expanded = app.tools_expanded,
-        .script_executed = app.script_executed,
         .script_wrap = app.script_wrap,
         .scripts_full = app.scripts_full,
         .thinking_shown = app.thinking_shown,
@@ -2485,7 +2482,7 @@ fn draw_codemode_card(
     if (code_source.len > 0 and (open or phase.is_failure())) {
         const shown = try scripts.get(app.gpa, row);
         code.has_layout = shown.has_layout(phase == .running);
-        const executed = !code.has_layout or (open and app.script_executed);
+        const executed = !code.has_layout;
         const form: lua_format.Form = if (executed) .executed else .formatted;
         code.text = trim_trailing_newline(if (executed) code_source else shown.text);
         code.spans = if (executed) shown.source_spans else shown.text_spans;
@@ -2544,7 +2541,7 @@ fn draw_codemode_card(
         is_cut = is_cut or is_output_cut;
     }
     if (row.subject.len > 0 and row.index == children_index.newest_script) {
-        try draw_script_hints(lines, app, is_cut, code.has_layout);
+        try draw_script_hints(lines, app, is_cut);
     }
 }
 
@@ -2757,16 +2754,12 @@ fn draw_script_output(
 
 /// The keys of the open script cards, under the newest one. The first hints stay when the row is
 /// narrow.
-fn draw_script_hints(lines: *Lines, app: *const App, is_cut: bool, has_layout: bool) !void {
+fn draw_script_hints(lines: *Lines, app: *const App, is_cut: bool) !void {
     const separator = " · ";
     const all_hints = [_][]const u8{
         if (!is_cut) "" else if (app.scripts_full) "Alt+A show less" else "Alt+A show all",
         "Alt+C copy code",
         if (app.script_wrap) "Alt+W no wrap" else "Alt+W wrap",
-        if (!has_layout) "" else if (app.script_executed)
-            "Alt+E formatted"
-        else
-            "Alt+E as executed",
     };
     const right_pad: u16 = if (lines.width > 6) 1 else 0;
     var shown: usize = 0;
@@ -6566,7 +6559,6 @@ pub fn draw(
             .depth = depth,
             .theme_preset = app.theme_preset,
             .tools_expanded = app.tools_expanded,
-            .script_executed = app.script_executed,
             .script_wrap = app.script_wrap,
             .scripts_full = app.scripts_full,
             .thinking_shown = app.thinking_shown,
