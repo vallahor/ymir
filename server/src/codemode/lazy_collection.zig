@@ -114,6 +114,8 @@ pub const Callbacks = struct {
     enrich: EnrichFn,
     exec_grep: ?GrepExecFn = null,
     note_partial: ?NotePartialFn = null,
+    /// Tells why a scan with no row could not find what its `glob` names.
+    note_scope: ?*const fn (ev: *Eval, tbl: TableId, fields: TableId) LuaFailure!void = null,
     on_soft_error: ?SoftErrorFn = null,
     /// Adds a footer note on what the rows do not say.
     note: ?*const fn (ev: *Eval, text: []const u8) LuaFailure!void = null,
@@ -1394,6 +1396,8 @@ pub const Store = struct {
             }
             try refuse_cut_input(ev, target, decoded.u.t);
             try check_test_scope(ev, cbs, target, decoded.u.t);
+            if (cbs.note_scope) |note_fn| if (!target.source.is_grep)
+                try note_fn(ev, decoded.u.t, target.source.fields_table);
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
