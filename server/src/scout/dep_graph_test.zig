@@ -1271,6 +1271,10 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
             \\  items.forEach((x: Box) => {
             \\    x.pack();
             \\  });
+            \\  items.forEach(item => {
+            \\    const x: Box = item.box;
+            \\    x.pack();
+            \\  });
             \\  x.pack();
             \\}
             \\
@@ -1281,9 +1285,9 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
             "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
         );
         try testing.expect(!res.failed);
-        // Only the two inner typed calls (`inner` and arrow callback) resolve;
-        // outer `x.pack()` stays unproved.
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, res.rows_text, "type Box.pack\n"));
+        // Only the three inner typed calls (`inner`, parenthesized arrow, and
+        // bare-parameter arrow callback) resolve; outer `x.pack()` stays unproved.
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, res.rows_text, "type Box.pack\n"));
         try testing.expect(std.mem.find(u8, res.note, "pack") != null);
     }
     // Class field type must not leak to an untyped same-name method parameter.
