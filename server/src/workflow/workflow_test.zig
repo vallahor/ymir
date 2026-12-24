@@ -2,6 +2,7 @@
 //! host auto-resume, resume by name, live name uniqueness, and purge retention.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const clock_module = @import("../clock.zig");
 const subagents_db = @import("../subagent/db.zig");
@@ -7887,6 +7888,7 @@ test "workflow.targets: fail closed on unknown target, transport kind, and auth_
 }
 
 test "workflow.remote: local mock-command dispatch updates project.db and wakes workflow" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -8267,7 +8269,7 @@ test "workflow.remote: silent HTTP server times out within timeout_ms" {
     try testing.expect(std.mem.find(u8, loaded.@"error", "timed out") != null);
 }
 
-test "workflow.remote: oversized HTTP response is capped while streaming" {
+test "workflow.remote: oversized HTTP response fails closed with truncation diagnostic" {
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -8299,7 +8301,10 @@ test "workflow.remote: oversized HTTP response is capped while streaming" {
             var wbuf: [4096]u8 = undefined;
             var writer = stream.writer(self.io, &wbuf);
             writer.interface.print(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: text/plain\r\n" ++
+                    "Content-Length: {d}\r\n" ++
+                    "Connection: close\r\n\r\n",
                 .{total_len},
             ) catch return;
             var chunk: [4096]u8 = @splat('A');
@@ -8308,7 +8313,7 @@ test "workflow.remote: oversized HTTP response is capped while streaming" {
                 writer.interface.writeAll(&chunk) catch return;
                 sent += chunk.len;
             }
-            writer.interface.flush() catch {};
+            writer.interface.flush() catch return;
         }
     };
     var srv_state: BigServer = .{ .io = io, .server = &server };
@@ -8378,26 +8383,205 @@ test "workflow.remote: oversized HTTP response is capped while streaming" {
 
     var loaded = (try subagents_db.run_get(rig.t.db, gpa, "yw_http_big000001")).?;
     defer loaded.deinit(gpa);
-    try testing.expectEqual(run_module.State.done, loaded.state);
-    try testing.expect(loaded.result.len > 0);
-    try testing.expect(loaded.result.len <= remote_dispatch.OUTPUT_BYTES_MAX);
+    try testing.expectEqual(run_module.State.failed, loaded.state);
+    try testing.expect(std.mem.find(u8, loaded.@"error", "truncated") != null);
+    try testing.expectEqual(@as(usize, 0), dispatcher.workers.items.len);
 }
 
-test "workflow.remote: silent Unix socket server times out cleanly within timeout_ms" {
+test "workflow.remote: HTTP non-JSON fails closed and >64 KiB JSON result truncates with suffix" {
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var rand_bytes: [6]u8 = undefined;
-    io.random(&rand_bytes);
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const TestServer = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+
+        fn run(self: *@This()) void {
+            // Request 1: non-JSON 200 OK -> must fail closed.
+            {
+                const stream = self.server.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var reader = stream.reader(self.io, &rbuf);
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+                }
+                const body = "plain text not json";
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                writer.interface.print(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: text/plain\r\n" ++
+                        "Content-Length: {d}\r\n" ++
+                        "Connection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch return;
+                writer.interface.flush() catch return;
+            }
+            // Request 2: valid JSON with 70 KiB result string -> done with ...[truncated] suffix.
+            {
+                const stream = self.server.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var reader = stream.reader(self.io, &rbuf);
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+                }
+                const prefix = "{\"ok\":true,\"result\":\"";
+                const suffix = "\"}";
+                const payload_len: usize = 70 * 1024;
+                const total_len: usize = prefix.len + payload_len + suffix.len;
+                var wbuf: [4096]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                writer.interface.print(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Content-Length: {d}\r\n" ++
+                        "Connection: close\r\n\r\n{s}",
+                    .{ total_len, prefix },
+                ) catch return;
+                var chunk: [4096]u8 = @splat('B');
+                var sent: usize = 0;
+                while (sent < payload_len) {
+                    const n = @min(chunk.len, payload_len - sent);
+                    writer.interface.writeAll(chunk[0..n]) catch return;
+                    sent += n;
+                }
+                writer.interface.writeAll(suffix) catch return;
+                writer.interface.flush() catch return;
+            }
+        }
+    };
+    var srv_state: TestServer = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, TestServer.run, .{&srv_state});
+    defer srv_thread.join();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "strict-http",
+        \\            .kind = .http,
+        \\            .url = "http://127.0.0.1:{d}/strict",
+        \\            .timeout_ms = 5_000,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Notify = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn on_done(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+    };
+    var notify: Notify = .{};
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    var dispatcher = remote_dispatch.Dispatcher.init(
+        gpa,
+        io,
+        sys_clock.clock(),
+        Notify.on_done,
+        &notify,
+    );
+    defer dispatcher.deinit(rig.t.db);
+
+    // 1. Non-JSON response must fail closed.
+    const s1 = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_strict_par1",
+        .session = "s_strict",
+    }, "strict-http", .{ .child = .{
+        .id = "yw_strict_nonjson",
+        .task = "non json",
+    } });
+    try testing.expect(s1 == .ok);
+
+    var spins: u32 = 0;
+    while (notify.count.load(.acquire) < 1 and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(@as(u32, 1), notify.count.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), dispatcher.drain(rig.t.db, null));
+    try testing.expectEqual(@as(usize, 0), dispatcher.workers.items.len);
+
+    var r1 = (try subagents_db.run_get(rig.t.db, gpa, "yw_strict_nonjson")).?;
+    defer r1.deinit(gpa);
+    try testing.expectEqual(run_module.State.failed, r1.state);
+    try testing.expect(std.mem.find(u8, r1.@"error", "JSON") != null);
+
+    // 2. Valid JSON with >64 KiB result must succeed with ...[truncated] suffix.
+    const s2 = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_strict_par2",
+        .session = "s_strict",
+    }, "strict-http", .{ .child = .{
+        .id = "yw_strict_trunc64",
+        .task = "70 KiB result",
+    } });
+    try testing.expect(s2 == .ok);
+
+    spins = 0;
+    while (notify.count.load(.acquire) < 2 and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(@as(u32, 2), notify.count.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), dispatcher.drain(rig.t.db, null));
+    try testing.expectEqual(@as(usize, 0), dispatcher.workers.items.len);
+
+    var r2 = (try subagents_db.run_get(rig.t.db, gpa, "yw_strict_trunc64")).?;
+    defer r2.deinit(gpa);
+    try testing.expectEqual(run_module.State.done, r2.state);
+    try testing.expectEqual(remote_dispatch.RESULT_BYTES_MAX, r2.result.len);
+    try testing.expect(std.mem.endsWith(u8, r2.result, "...[truncated]"));
+}
+
+test "workflow.remote: silent Unix socket server times out cleanly within timeout_ms" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+
     const sock_path = try std.fmt.allocPrint(
         arena,
-        "/tmp/ymir-wf-unix-{x}.sock",
-        .{rand_bytes},
+        ".zig-cache/tmp/{s}/w.sock",
+        .{&tmp.sub_path},
     );
-    defer std.Io.Dir.cwd().deleteFile(io, sock_path) catch {};
+    if (sock_path.len >= std.Io.net.UnixAddress.max_len) return error.SkipZigTest;
+    defer tmp.dir.deleteFile(io, "w.sock") catch |err| {
+        std.log.debug("workflow_test: unix socket cleanup: {t}", .{err});
+    };
 
     const unix_addr = try std.Io.net.UnixAddress.init(sock_path);
     var server = try unix_addr.listen(io, .{});
@@ -8422,10 +8606,6 @@ test "workflow.remote: silent Unix socket server times out cleanly within timeou
         srv_state.release.store(true, .release);
         srv_thread.join();
     }
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, ".ymir");
     const targets_zon = try std.fmt.allocPrint(
         arena,
         \\.{{
@@ -8615,7 +8795,9 @@ test "workflow.remote: concurrency cap refuses excess dispatches fail-closed" {
                 }
             }
             var accepted: usize = 0;
-            while (accepted < remote_dispatch.MAX_CONCURRENT_REMOTE and !self.release.load(.acquire)) {
+            while (accepted < remote_dispatch.MAX_CONCURRENT_REMOTE and
+                !self.release.load(.acquire))
+            {
                 conns[accepted] = self.server.accept(self.io) catch break;
                 accepted += 1;
             }
