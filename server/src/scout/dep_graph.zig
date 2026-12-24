@@ -324,6 +324,9 @@ pub fn execute(
 
     switch (req.table) {
         .imports => {
+            var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
+            const tree = req.tree orelse disk.tree();
+            const import_cfg = try import_config.ImportConfig.load(io, arena, tree, null);
             var worker_arenas: [GRAPH_WORKERS_MAX]std.heap.ArenaAllocator = @splat(.init(std.heap.smp_allocator));
             defer for (&worker_arenas) |*a| a.deinit();
             const extracted = try extract_imports_parallel(
@@ -331,12 +334,14 @@ pub fn execute(
                 arena,
                 &worker_arenas,
                 filtered_files,
+                &import_cfg,
                 req.stop,
             );
-            var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
-            const tree = req.tree orelse disk.tree();
             var modules: ?ModuleRoots = null;
-            var resolver: ImportResolverState = .{ .zig_modules = &modules };
+            var resolver: ImportResolverState = .{
+                .config = import_cfg,
+                .zig_modules = &modules,
+            };
             const into = if (req.into.len == 0)
                 ""
             else
@@ -426,12 +431,17 @@ pub fn execute(
                 },
                 disc_bounds,
             );
+            const note = try join_notes(
+                arena,
+                try into_note(arena, into_counts, test_note),
+                try import_cfg.fault_note(arena),
+            );
             return append_notes(
                 arena,
                 result,
                 fallback_files,
                 fallback_kind,
-                try into_note(arena, into_counts, test_note),
+                note,
             );
         },
         .callers => {
@@ -1118,18 +1128,23 @@ fn execute_into(
         }
     }
     const files = found.files;
+    var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
+    const tree = req.tree orelse disk.tree();
+    const import_cfg = try import_config.ImportConfig.load(io, arena, tree, null);
     const extracted = try extract_calls_parallel(io, arena, &worker_arenas, files, &.{}, .{}, .{
         .read = if (req.into_kind == .refs) .refs else .calls,
         .highlighter = &highlighter,
         .index = &index,
+        .import_cfg = &import_cfg,
     }, req.stop);
     for (files, extracted) |file, one| {
         if (!index.covers(file.path)) try index.add(arena, file.path, one);
     }
-    var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
-    const tree = req.tree orelse disk.tree();
     var modules: repo_query.LazyModules = .{ .tree = tree };
-    var resolver: ImportResolverState = .{ .zig_modules = &modules.roots };
+    var resolver: ImportResolverState = .{
+        .config = import_cfg,
+        .zig_modules = &modules.roots,
+    };
     const join: IntoJoin = .{ .arena = arena, .index = &index, .modules = &modules };
     var counts: IntoCounts = .{};
     var rows: std.ArrayList(Row) = .empty;
@@ -1232,7 +1247,18 @@ fn execute_into(
         },
         bounds,
     );
-    return append_notes(arena, result, 0, .none, try into_note(arena, counts, test_note));
+    const note = try join_notes(
+        arena,
+        try into_note(arena, counts, test_note),
+        try import_cfg.fault_note(arena),
+    );
+    return append_notes(arena, result, 0, .none, note);
+}
+
+fn join_notes(arena: Allocator, a: []const u8, b: []const u8) Allocator.Error![]const u8 {
+    if (a.len == 0) return b;
+    if (b.len == 0) return a;
+    return arena.print("{s}\n{s}", .{ a, b });
 }
 
 fn ref_into_row(arena: Allocator, path: []const u8, ref: universal.RefRow) Allocator.Error!Row {
@@ -1390,7 +1416,8 @@ const ExtractWant = struct {
     highlighter: ?*Highlighter = null,
     /// The declared types are read only in a file with a call to a name in it.
     index: ?*const IntoIndex = null,
-
+    /// Preloaded import config for runtime-overridable alias extraction.
+    import_cfg: ?*const import_config.ImportConfig = null,
     fn needs_types(want: ExtractWant, calls: []const universal.CallRow) bool {
         const index = want.index orelse return false;
         for (calls) |call| {
@@ -1431,6 +1458,7 @@ fn extract_imports_parallel(
     arena: Allocator,
     worker_arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
     files: []const file_query.DiscoveredFile,
+    config: ?*const import_config.ImportConfig,
     stop: ?Stop,
 ) Allocator.Error![]universal.ImportsFallbackResult {
     const results = try arena.alloc(universal.ImportsFallbackResult, files.len);
@@ -1445,6 +1473,7 @@ fn extract_imports_parallel(
                 &parser,
                 file.path,
                 file.content,
+                config,
                 stop,
             );
         }
@@ -1456,6 +1485,7 @@ fn extract_imports_parallel(
         results: []universal.ImportsFallbackResult,
         arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
         next: *std.atomic.Value(usize),
+        config: ?*const import_config.ImportConfig,
         stop: ?Stop,
 
         fn work(ctx: *@This(), worker: usize) void {
@@ -1471,6 +1501,7 @@ fn extract_imports_parallel(
                     &parser,
                     f.path,
                     f.content,
+                    ctx.config,
                     ctx.stop,
                 ) catch continue;
             }
@@ -1481,6 +1512,7 @@ fn extract_imports_parallel(
         .results = results,
         .arenas = worker_arenas,
         .next = &next,
+        .config = config,
         .stop = stop,
     };
     var group: std.Io.Group = .init;
@@ -1641,6 +1673,7 @@ fn extract_calls_with_parser(
                     tree,
                     builtin,
                     type_nodes,
+                    want.import_cfg,
                 );
             }
             if (want.read == .refs) {
@@ -2831,21 +2864,8 @@ fn probe_target(
     rel_target: []const u8,
 ) Allocator.Error!?ResolvedImport {
     const cand = try join_confined_rel(arena, base_dir, rel_target) orelse return null;
-    if (stat_kind(io, root_dir, cand)) |kind| {
-        if (kind == .file) return ResolvedImport.file(cand);
-        if (kind == .directory) {
-            for (rule.index_files) |idx| {
-                if (!import_config.is_safe_path_token(idx)) continue;
-                const idx_path = try join_confined_rel(arena, cand, idx) orelse continue;
-                if (is_regular_file(io, root_dir, idx_path)) {
-                    return ResolvedImport.file(idx_path);
-                }
-            }
-            if (rule.allow_dir) {
-                return .{ .path = cand, .is_dir = true, .is_external = false };
-            }
-        }
-    }
+    const cand_kind = stat_kind(io, root_dir, cand);
+    if (cand_kind == .file) return ResolvedImport.file(cand);
     for (rule.extensions) |ext| {
         if (!import_config.is_safe_path_token(ext)) continue;
         const raw_ext = try std.fmt.allocPrint(arena, "{s}{s}", .{ cand, ext });
@@ -2868,6 +2888,18 @@ fn probe_target(
                 }
             }
             break;
+        }
+    }
+    if (cand_kind == .directory) {
+        for (rule.index_files) |idx| {
+            if (!import_config.is_safe_path_token(idx)) continue;
+            const idx_path = try join_confined_rel(arena, cand, idx) orelse continue;
+            if (is_regular_file(io, root_dir, idx_path)) {
+                return ResolvedImport.file(idx_path);
+            }
+        }
+        if (rule.allow_dir) {
+            return .{ .path = cand, .is_dir = true, .is_external = false };
         }
     }
     return null;

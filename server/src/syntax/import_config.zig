@@ -107,17 +107,39 @@ pub const ConfigFile = struct {
     languages: []const LangRule = &.{},
 };
 
+pub const Fault = struct {
+    path: []const u8,
+    message: []const u8,
+};
+
 pub const ImportConfig = struct {
     rules: std.hash_map.String(LangRule) = .empty,
+    faults: []const Fault = &.{},
 
     pub fn get(config: *const ImportConfig, lang_id: []const u8) ?LangRule {
         return config.rules.get(lang_id);
     }
 
+    pub fn fault_note(config: *const ImportConfig, arena: Allocator) Allocator.Error![]const u8 {
+        if (config.faults.len == 0) return "";
+        var out: std.ArrayList(u8) = .empty;
+        for (config.faults, 0..) |fault, i| {
+            if (i > 0) try out.append(arena, '\n');
+            try out.print(
+                arena,
+                "imports.zon: ignored invalid override {s}: {s}",
+                .{ fault.path, fault.message },
+            );
+        }
+        return out.items;
+    }
+
     /// Loads only the embedded default config (no filesystem I/O).
     pub fn load_default(arena: Allocator) Allocator.Error!ImportConfig {
         var config: ImportConfig = .{};
-        try config.merge_zon(arena, DEFAULT_ZON);
+        var faults: std.ArrayList(Fault) = .empty;
+        try config.merge_zon(arena, "imports.zon", DEFAULT_ZON, &faults);
+        config.faults = faults.items;
         return config;
     }
 
@@ -130,7 +152,8 @@ pub const ImportConfig = struct {
         user_home_override: ?[]const u8,
     ) Allocator.Error!ImportConfig {
         var config: ImportConfig = .{};
-        try config.merge_zon(arena, DEFAULT_ZON);
+        var faults: std.ArrayList(Fault) = .empty;
+        try config.merge_zon(arena, "imports.zon", DEFAULT_ZON, &faults);
 
         const home: ?[]const u8 = user_home_override orelse if (!builtin.is_test)
             paths.account_home(arena) catch null
@@ -138,26 +161,39 @@ pub const ImportConfig = struct {
             null;
         if (home) |home_dir| {
             if (try read_confined_override(io, arena, home_dir)) |user_bytes| {
+                const user_path = try std.fs.path.join(arena, &.{ home_dir, OVERRIDE_REL_PATH });
                 const user_z = try arena.dupeSentinel(u8, user_bytes, 0);
-                try config.merge_zon(arena, user_z);
+                try config.merge_zon(arena, user_path, user_z, &faults);
             }
         }
 
         const proj_read = try tree.read_text(arena, OVERRIDE_REL_PATH, FILE_BYTES_MAX);
-        const proj_ok = !proj_read.missing and !proj_read.refused and
-            !proj_read.too_big and !proj_read.binary and proj_read.data.len > 0;
-        if (proj_ok) {
+        if (proj_read.too_big) {
+            try faults.append(arena, .{
+                .path = OVERRIDE_REL_PATH,
+                .message = try std.fmt.allocPrint(
+                    arena,
+                    "override file exceeds {d} bytes",
+                    .{FILE_BYTES_MAX},
+                ),
+            });
+        } else if (!proj_read.missing and !proj_read.refused and
+            !proj_read.binary and proj_read.data.len > 0)
+        {
             const proj_z = try arena.dupeSentinel(u8, proj_read.data, 0);
-            try config.merge_zon(arena, proj_z);
+            try config.merge_zon(arena, OVERRIDE_REL_PATH, proj_z, &faults);
         }
 
+        config.faults = faults.items;
         return config;
     }
 
     fn merge_zon(
         config: *ImportConfig,
         arena: Allocator,
+        source_path: []const u8,
         source_z: [:0]const u8,
+        faults: *std.ArrayList(Fault),
     ) Allocator.Error!void {
         var diag: std.zon.parse.Diagnostics = undefined;
         const parsed = std.zon.parse.fromSlice(ConfigFile, .{
@@ -168,7 +204,13 @@ pub const ImportConfig = struct {
             .ignore_unknown_fields = false,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.ParseZon => return,
+            error.ParseZon => {
+                try faults.append(arena, .{
+                    .path = source_path,
+                    .message = try std.fmt.allocPrint(arena, "{f}", .{diag.fmt(source_path)}),
+                });
+                return;
+            },
         };
         for (parsed.languages) |rule| {
             if (rule.lang.len == 0) continue;

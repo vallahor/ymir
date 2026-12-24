@@ -1901,3 +1901,134 @@ test "dep_graph: negative import guards (relative, confinement, workspace, baseU
         try testing.expectEqualStrings("project_lua", lua_proj.search_roots[0]);
     }
 }
+test "dep_graph: runtime alias override, file-first resolution, and malformed override note" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Runtime-overridable alias rules via <repo>/.ymir/syntax/imports.zon
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "src/lib.ts", "export const x = 1;\n");
+        try write_file(io, tmp.dir, "src/app.ts", "import * as ns from \"./lib\";\n");
+
+        // Disable alias_nodes via project override: alias should become empty at runtime.
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .styles = .{ .relative_path },
+            \\            .separator = "/",
+            \\            .extensions = .{ ".ts" },
+            \\            .relative_prefixes = .{ "./", "../" },
+            \\            .alias_nodes = .{},
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+        const disabled = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!disabled.failed);
+        try testing.expectEqual(@as(usize, 1), disabled.total);
+        try testing.expectEqualStrings("", disabled.rows[0].get("alias").?.string);
+        try testing.expectEqualStrings(
+            "src/lib.ts",
+            disabled.rows[0].get("resolved_path").?.string,
+        );
+
+        // Re-enable namespace_import via project override: alias should be "ns".
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .styles = .{ .relative_path },
+            \\            .separator = "/",
+            \\            .extensions = .{ ".ts" },
+            \\            .relative_prefixes = .{ "./", "../" },
+            \\            .alias_nodes = .{ "namespace_import" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+        const enabled = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!enabled.failed);
+        try testing.expectEqual(@as(usize, 1), enabled.total);
+        try testing.expectEqualStrings("ns", enabled.rows[0].get("alias").?.string);
+    }
+
+    // 2. File-first resolution: file+extension wins over directory index (TS and Lua)
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "src/utils.ts", "export const a = 1;\n");
+        try write_file(io, tmp.dir, "src/utils/index.ts", "export const b = 2;\n");
+        try write_file(io, tmp.dir, "src/app.ts", "import { a } from \"./utils\";\n");
+        try write_file(io, tmp.dir, "lua/mod.lua", "return 1\n");
+        try write_file(io, tmp.dir, "lua/mod/init.lua", "return 2\n");
+        try write_file(io, tmp.dir, "main.lua", "local m = require(\"mod\")\n");
+
+        const ts_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!ts_res.failed);
+        try testing.expectEqual(@as(usize, 1), ts_res.total);
+        try testing.expectEqualStrings(
+            "src/utils.ts",
+            ts_res.rows[0].get("resolved_path").?.string,
+        );
+
+        const lua_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "main.lua",
+        }, .{});
+        try testing.expect(!lua_res.failed);
+        try testing.expectEqual(@as(usize, 1), lua_res.total);
+        try testing.expectEqualStrings(
+            "lua/mod.lua",
+            lua_res.rows[0].get("resolved_path").?.string,
+        );
+    }
+
+    // 3. Malformed project imports.zon surfaces fault in result note while defaults still apply
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .bogus_field = true,
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+        try write_file(io, tmp.dir, "src/lib.ts", "export const x = 1;\n");
+        try write_file(io, tmp.dir, "src/app.ts", "import { x } from \"./lib\";\n");
+
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), res.total);
+        try testing.expectEqualStrings("src/lib.ts", res.rows[0].get("resolved_path").?.string);
+        const expected_note =
+            "imports.zon: ignored invalid override .ymir/syntax/imports.zon:";
+        try testing.expect(std.mem.find(u8, res.text, expected_note) != null);
+        try testing.expect(std.mem.find(u8, res.test_note, "bogus_field") != null);
+    }
+}

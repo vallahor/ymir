@@ -1008,12 +1008,28 @@ pub fn extract_imports(
     tree: *const ts.Tree,
     builtin: grammars.Builtin,
 ) Allocator.Error![]const ImportRow {
+    return extract_imports_with_config(arena, path, source, tree, builtin, null);
+}
+
+/// Extracts normalized import rows using a preloaded `ImportConfig` (for runtime-overridable
+/// alias rules without per-file ZON parsing).
+pub fn extract_imports_with_config(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    builtin: grammars.Builtin,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error![]const ImportRow {
     var rows: std.ArrayList(ImportRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     const blocks: TestBlocks = try .find(arena, builtin, tree, source);
-    var alias_rule_loaded = false;
-    var alias_rule: ?import_config.LangRule = null;
+    var alias_rule_loaded = config != null;
+    var alias_rule: ?import_config.LangRule = if (config) |cfg|
+        cfg.get(@tagName(builtin))
+    else
+        null;
 
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
@@ -1057,7 +1073,7 @@ pub fn extract_imports_with_fallback_info(
 ) Allocator.Error!ImportsFallbackResult {
     var parser: ReusedParser = .{};
     defer parser.deinit();
-    return extract_imports_with_parser(arena, &parser, path, source, stop);
+    return extract_imports_with_parser(arena, &parser, path, source, null, stop);
 }
 
 pub fn extract_imports_with_parser(
@@ -1065,6 +1081,7 @@ pub fn extract_imports_with_parser(
     parser: *ReusedParser,
     path: []const u8,
     source: []const u8,
+    config: ?*const import_config.ImportConfig,
     stop: ?Stop,
 ) Allocator.Error!ImportsFallbackResult {
     const bounded = if (source.len > SOURCE_BYTES_MAX) source[0..SOURCE_BYTES_MAX] else source;
@@ -1074,7 +1091,14 @@ pub fn extract_imports_with_parser(
         if (parser.parse(builtin, bounded, stop)) |tree| {
             defer ts.ts_tree_delete(tree);
             return .{
-                .rows = try extract_imports(arena, path, bounded, tree, builtin),
+                .rows = try extract_imports_with_config(
+                    arena,
+                    path,
+                    bounded,
+                    tree,
+                    builtin,
+                    config,
+                ),
                 .used_fallback = false,
                 .parse_failed = false,
             };
@@ -1138,13 +1162,17 @@ pub fn extract_into_facts(
     tree: *const ts.Tree,
     builtin: grammars.Builtin,
     type_nodes: []const ts.Node,
+    config: ?*const import_config.ImportConfig,
 ) Allocator.Error!IntoFacts {
     var imports: std.ArrayList(ImportRow) = .empty;
     var bindings: std.ArrayList(Binding) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
-    var alias_rule_loaded = false;
-    var alias_rule: ?import_config.LangRule = null;
+    var alias_rule_loaded = config != null;
+    var alias_rule: ?import_config.LangRule = if (config) |cfg|
+        cfg.get(@tagName(builtin))
+    else
+        null;
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and imports.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
