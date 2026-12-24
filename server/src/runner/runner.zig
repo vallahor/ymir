@@ -4400,10 +4400,12 @@ fn open_backlog_db(runner: *Runner, arena: std.mem.Allocator) error{OutOfMemory}
     return runner.backlog_db;
 }
 
-/// The host-written open user requests ledger block from planner.db; "" when none or unavailable.
+/// The host-written open user requests ledger block of this session, from planner.db; "" when
+/// none or unavailable. What the user said in another session is not in it.
 pub fn ledger_block(runner: *Runner, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
     const db = try runner.open_backlog_db(arena) orelse return "";
-    return backlog_module.block_lines(db, arena, runner.backlog_project()) catch |err|
+    const project = runner.backlog_project();
+    return backlog_module.block_lines_for_session(db, arena, project, runner.session_id) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {

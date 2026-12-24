@@ -17263,6 +17263,14 @@ test "user request S2 A5: subagent resume note and restart prompt hold ledger bl
     effects = .{};
     try actor.receive(.{ .exited = .{ .run = 0, .code = 9 } }, 1_001, &effects);
     const row = actor.get(0);
+    // What the user said in another session does not go to this agent.
+    const db = runner.backlog_db orelse return error.MissingBacklogDb;
+    _ = try backlog.add(db, runner.backlog_project(), .{
+        .kind = .said,
+        .text = "Words of another session",
+        .session = "s_other",
+        .actor = .user,
+    }, 5);
 
     const ledger = try runner.ledger_block(arena);
     const note = try resume_note.text(arena, io, row, .none, ledger);
@@ -17271,6 +17279,7 @@ test "user request S2 A5: subagent resume note and restart prompt hold ledger bl
     try std.testing.expect(
         std.mem.find(u8, note, "Keep subagent request on resume") != null,
     );
+    try std.testing.expect(std.mem.find(u8, note, "Words of another session") == null);
     try std.testing.expect(std.mem.find(u8, prompt_text, backlog.BLOCK_HEAD) != null);
     try std.testing.expect(
         std.mem.find(u8, prompt_text, "Keep subagent request on resume") != null,
