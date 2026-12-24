@@ -80,6 +80,8 @@ pub const CallRow = struct {
     resolved_path: []const u8 = "",
     /// In a test inside the file (`TestBlocks`); null: no syntax tree gave the row.
     test_block: ?bool = null,
+    /// The first byte of the call in its source: `a().b()` and its `a()` have the same.
+    start_byte: u32 = 0,
 };
 
 pub const StringRow = struct {
@@ -116,6 +118,8 @@ pub const RefRow = struct {
     kind: RefKind,
     text: []const u8,
     test_block: ?bool = null,
+    /// The first byte of the name in its source.
+    start_byte: u32 = 0,
 };
 
 pub const HeadingRow = struct {
@@ -901,6 +905,7 @@ pub fn extract_calls_filtered_status(
                         .resolved_callee = resolved,
                         .resolved_path = target.path,
                         .test_block = blocks.at(start_line),
+                        .start_byte = ts.ts_node_start_byte(node),
                     });
                 }
             }
@@ -1082,6 +1087,362 @@ pub fn extract_imports_with_fallback(
 ) Allocator.Error![]const ImportRow {
     return (try extract_imports_with_fallback_info(arena, path, source, stop)).rows;
 }
+/// A name that an import binds in its file: `import { other as o }` gives the name `o` with
+/// the original `other`. The name "" stands for all names of the file: `#include "kit.h"`.
+pub const Binding = struct {
+    name: []const u8,
+    original: []const u8,
+    /// The index of the import in `IntoFacts.imports`.
+    import: u32,
+};
+
+/// A name that a declaration gives a type: `ctx` of `ctx: *const kit.Context`.
+pub const TypedName = struct {
+    name: []const u8,
+    /// The type as written, and as the aliases of the file resolve it (`CallRow.resolved_*`).
+    type_name: []const u8,
+    resolved_type: []const u8,
+    resolved_path: []const u8,
+    line: u32,
+};
+
+/// What `symbols{into=...}` reads of one file besides its rows.
+pub const IntoFacts = struct {
+    imports: []const ImportRow = &.{},
+    bindings: []const Binding = &.{},
+    typed: []const TypedName = &.{},
+};
+
+const DECLARATION_DEPTH_MAX: u32 = 8;
+/// A node with more children is a list of declarations, not one.
+const DECLARATION_CHILDREN_MAX: u32 = 12;
+
+/// The imports of a file with the names that they bind, and the names that `type_nodes` (the
+/// `@type` captures of its highlight query) give a type.
+pub fn extract_into_facts(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    builtin: grammars.Builtin,
+    type_nodes: []const ts.Node,
+) Allocator.Error!IntoFacts {
+    var imports: std.ArrayList(ImportRow) = .empty;
+    var bindings: std.ArrayList(Binding) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and imports.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        if (try extract_import_node(arena, path, source, node, ts.kind(node), builtin)) |row| {
+            const index: u32 = @intCast(imports.items.len);
+            try imports.append(arena, row);
+            try bind_import(arena, source, node, row, index, &bindings);
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    var typed: std.ArrayList(TypedName) = .empty;
+    var declared: std.hash_map.Auto(u32, void) = .empty;
+    const aliases = try extract_file_aliases(arena, path, source);
+    var type_starts: std.hash_map.Auto(u32, void) = .empty;
+    for (type_nodes) |node| try type_starts.put(arena, ts.ts_node_start_byte(node), {});
+    for (type_nodes) |type_node| {
+        const found = declaration_of_type(type_node, source) orelse continue;
+        // The `Box` of `List<Box>` is an argument of a type, not the type of a name `List`.
+        if (type_starts.contains(ts.ts_node_start_byte(found.name))) continue;
+        // The first type of a declaration is the outer one: `List` of `x: List(Context)`.
+        const slot = try declared.getOrPut(arena, ts.ts_node_start_byte(found.name));
+        if (slot.found_existing) continue;
+        const type_name = found.type_name;
+        const target = try aliases.resolve(arena, type_name);
+        try typed.append(arena, .{
+            .name = ts.text(found.name, source),
+            .type_name = type_name,
+            .resolved_type = target.name,
+            .resolved_path = target.path,
+            .line = ts.ts_node_start_point(found.name).row + 1,
+        });
+    }
+    return .{ .imports = imports.items, .bindings = bindings.items, .typed = typed.items };
+}
+
+/// Adds the names that the import `node` binds.
+fn bind_import(
+    arena: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    row: ImportRow,
+    index: u32,
+    bindings: *std.ArrayList(Binding),
+) Allocator.Error!void {
+    if (row.alias.len > 0) {
+        return bindings.append(arena, .{
+            .name = row.alias,
+            .original = row.alias,
+            .import = index,
+        });
+    }
+    const before = bindings.items.len;
+    switch (row.kind) {
+        .zig_import => return,
+        .require, .dynamic => {
+            // `const { a } = require("x")`: the declaration whose value starts with the import.
+            const start = ts.ts_node_start_byte(node);
+            var cur = node;
+            for (0..DECLARATION_DEPTH_MAX) |_| {
+                const parent = ts.ts_node_parent(cur);
+                if (ts.ts_node_is_null(parent)) break;
+                const name = ts.ts_node_child_by_field_name(parent, "name", 4);
+                if (!ts.ts_node_is_null(name) and ts.ts_node_end_byte(name) <= start) {
+                    return bind_names(arena, source, name, "", index, bindings);
+                }
+                if (ts.ts_node_start_byte(parent) != start) break;
+                cur = parent;
+            }
+            return;
+        },
+        .import, .export_from, .use, .include, .using => {
+            try bind_names(arena, source, node, row.target, index, bindings);
+            if (bindings.items.len > before) return;
+            // The target holds every name: `use kit::{a, b}`, `import kit.Context`.
+            try bind_names(arena, source, node, "", index, bindings);
+            if (bindings.items.len > before) return;
+        },
+    }
+    if (row.kind == .include) {
+        try bindings.append(arena, .{ .name = "", .original = "", .import = index });
+        return;
+    }
+    const slash = if (std.mem.findScalarLast(u8, row.target, '/')) |at| at + 1 else 0;
+    const last = row.target[slash..];
+    try bindings.append(arena, .{ .name = last, .original = last, .import = index });
+}
+
+/// Adds the identifiers below `node` that are not in `target`, a slice of `source`.
+fn bind_names(
+    arena: Allocator,
+    source: []const u8,
+    node: ts.Node,
+    target: []const u8,
+    index: u32,
+    bindings: *std.ArrayList(Binding),
+) Allocator.Error!void {
+    var cursor = ts.ts_tree_cursor_new(node);
+    defer ts.ts_tree_cursor_delete(&cursor);
+    walk: while (bindings.items.len < ROWS_PER_FILE_MAX) {
+        const leaf = ts.ts_tree_cursor_current_node(&cursor);
+        if (is_name_leaf(leaf)) {
+            const name = ts.text(leaf, source);
+            const in_target = @intFromPtr(name.ptr) >= @intFromPtr(target.ptr) and
+                @intFromPtr(name.ptr) < @intFromPtr(target.ptr) + target.len;
+            const original = original_name(leaf, source);
+            if (!in_target) if (original) |from| {
+                try bindings.append(arena, .{ .name = name, .original = from, .import = index });
+            };
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+}
+
+/// The name that `leaf` has in its module: `other` for the `o` of `other as o`. Null for
+/// `other`, which the file does not bind.
+fn original_name(leaf: ts.Node, source: []const u8) ?[]const u8 {
+    const parent = ts.ts_node_parent(leaf);
+    if (ts.ts_node_is_null(parent)) return ts.text(leaf, source);
+    const pairs = [_][2][]const u8{
+        .{ "alias", "name" },
+        .{ "alias", "path" },
+        .{ "value", "key" },
+    };
+    for (pairs) |pair| {
+        const alias = ts.ts_node_child_by_field_name(parent, pair[0].ptr, @intCast(pair[0].len));
+        const from = ts.ts_node_child_by_field_name(parent, pair[1].ptr, @intCast(pair[1].len));
+        if (ts.ts_node_is_null(alias) or ts.ts_node_is_null(from)) continue;
+        if (ts.ts_node_start_byte(alias) != ts.ts_node_start_byte(leaf)) return null;
+        return split_callee_parts(ts.text(from, source)).leaf;
+    }
+    return ts.text(leaf, source);
+}
+
+fn is_name_leaf(node: ts.Node) bool {
+    if (ts.ts_node_child_count(node) > 0 or !ts.ts_node_is_named(node)) return false;
+    const kind = ts.kind(node);
+    return is_identifier_kind(kind) or std.mem.find(u8, kind, "identifier") != null;
+}
+/// True when `text` contains only whitespace, pointer/optional/colon marks, lifetimes, or
+/// type qualifiers (no container brackets, call parens, operators, or assignment).
+fn is_type_affix(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        const ch = text[i];
+        if (std.ascii.isWhitespace(ch) or ch == ':' or ch == '*' or ch == '&' or ch == '?') {
+            i += 1;
+            continue;
+        }
+        if (ch == '\'') {
+            i += 1;
+            if (i >= text.len or (!std.ascii.isAlphabetic(text[i]) and text[i] != '_')) return false;
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+            continue;
+        }
+        if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            const start = i;
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+            const word = text[start..i];
+            const is_qual = std.mem.eql(u8, word, "const") or
+                std.mem.eql(u8, word, "mut") or
+                std.mem.eql(u8, word, "struct") or
+                std.mem.eql(u8, word, "class") or
+                std.mem.eql(u8, word, "enum") or
+                std.mem.eql(u8, word, "union") or
+                std.mem.eql(u8, word, "readonly") or
+                std.mem.eql(u8, word, "volatile") or
+                std.mem.eql(u8, word, "restrict") or
+                std.mem.eql(u8, word, "final") or
+                std.mem.eql(u8, word, "ref") or
+                std.mem.eql(u8, word, "in") or
+                std.mem.eql(u8, word, "out") or
+                std.mem.eql(u8, word, "dyn") or
+                std.mem.eql(u8, word, "impl");
+            if (!is_qual) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn is_plain_type_wrapper(parent: ts.Node, cur: ts.Node, source: []const u8) bool {
+    const p_start = ts.ts_node_start_byte(parent);
+    const p_end = ts.ts_node_end_byte(parent);
+    const c_start = ts.ts_node_start_byte(cur);
+    const c_end = ts.ts_node_end_byte(cur);
+    if (c_start < p_start or c_end > p_end) return false;
+    return is_type_affix(source[p_start..c_start]) and is_type_affix(source[c_end..p_end]);
+}
+
+/// If `text` is `[type_affix] + dotted_expr` ending with `whole` (e.g. `*const kit.Box` when
+/// the grammar attaches `*const` to the left of `.`), returns the `dotted_expr` slice (`kit.Box`).
+fn prefixed_dotted_type(text: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (is_dotted_expr(text[i..]) and is_type_affix(text[0..i])) return text[i..];
+        const ch = text[i];
+        if (std.ascii.isWhitespace(ch) or ch == ':' or ch == '*' or ch == '&' or ch == '?') {
+            i += 1;
+        } else if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+        } else {
+            return null;
+        }
+    }
+    return null;
+}
+
+fn is_declaration_node(parent: ts.Node) bool {
+    const kind = ts.kind(parent);
+    if (std.mem.find(u8, kind, "expr") != null or
+        std.mem.find(u8, kind, "call") != null or
+        std.mem.find(u8, kind, "arg") != null or
+        std.mem.find(u8, kind, "cast") != null or
+        std.mem.find(u8, kind, "assert") != null or
+        ((std.mem.find(u8, kind, "function") != null or
+            std.mem.find(u8, kind, "method") != null) and
+            std.mem.find(u8, kind, "param") == null) or
+        std.mem.find(u8, kind, "return") != null or
+        std.mem.find(u8, kind, "generic") != null or
+        std.mem.find(u8, kind, "union") != null or
+        std.mem.find(u8, kind, "array") != null or
+        std.mem.find(u8, kind, "slice") != null or
+        std.mem.find(u8, kind, "map") != null or
+        std.mem.find(u8, kind, "tuple") != null)
+    {
+        return false;
+    }
+    return true;
+}
+
+/// The name that is in the same declaration as `type_node`, and the whole type as written.
+/// Accepts only direct type annotations (with optional pointer/reference/optional/qualifier
+/// wrappers), rejecting container types (`Box[]`, `[]Box`, `map[K]Box`, `Vec<Box>`) and
+/// non-declaration positions (`f(x, Box)`, `x as Box`).
+fn declaration_of_type(
+    type_node: ts.Node,
+    source: []const u8,
+) ?struct { name: ts.Node, type_name: []const u8 } {
+    var whole = type_node;
+    var type_name = ts.text(type_node, source);
+    var cur = type_node;
+    for (0..DECLARATION_DEPTH_MAX) |_| {
+        const parent = ts.ts_node_parent(cur);
+        if (ts.ts_node_is_null(parent)) return null;
+        const same_end = ts.ts_node_end_byte(parent) == ts.ts_node_end_byte(whole);
+        if (same_end) {
+            const ptext = ts.text(parent, source);
+            if (is_dotted_expr(ptext)) {
+                whole = parent;
+                type_name = ptext;
+                cur = parent;
+                continue;
+            }
+            if (prefixed_dotted_type(ptext)) |dotted| {
+                whole = parent;
+                type_name = dotted;
+                cur = parent;
+                continue;
+            }
+        }
+        if (is_plain_type_wrapper(parent, cur, source)) {
+            cur = parent;
+            continue;
+        }
+        if (!is_declaration_node(parent)) return null;
+        const count = ts.ts_node_named_child_count(parent);
+        if (count > DECLARATION_CHILDREN_MAX) return null;
+        const cur_start = ts.ts_node_start_byte(cur);
+        const cur_end = ts.ts_node_end_byte(cur);
+        for (0..count) |i| {
+            const child = ts.ts_node_named_child(parent, @intCast(i));
+            if (ts.ts_node_start_byte(child) == cur_start) continue;
+            const name = declared_leaf(child) orelse continue;
+            const n_start = ts.ts_node_start_byte(name);
+            const n_end = ts.ts_node_end_byte(name);
+            const between = if (n_end <= cur_start)
+                source[n_end..cur_start]
+            else if (cur_end <= n_start)
+                source[cur_end..n_start]
+            else
+                continue;
+            if (!is_type_affix(between)) continue;
+            return .{ .name = name, .type_name = type_name };
+        }
+        return null;
+    }
+    return null;
+}
+
+/// The name of a declarator: `ctx` of the `*ctx` in `Context *ctx`.
+fn declared_leaf(node: ts.Node) ?ts.Node {
+    var cur = node;
+    for (0..DECLARATION_DEPTH_MAX) |_| {
+        if (is_name_leaf(cur)) return cur;
+        if (std.mem.find(u8, ts.kind(cur), "function") != null) return null;
+        const declarator = ts.ts_node_child_by_field_name(cur, "declarator", 10);
+        const next = if (ts.ts_node_is_null(declarator))
+            ts.ts_node_child_by_field_name(cur, "name", 4)
+        else
+            declarator;
+        if (ts.ts_node_is_null(next)) return null;
+        cur = next;
+    }
+    return null;
+}
 
 /// Extracts normalized identifier reference rows across built-in code grammars.
 pub fn extract_refs(
@@ -1151,6 +1512,7 @@ pub fn extract_refs_filtered_status(
                         .kind = kind,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                         .test_block = blocks.at(start_line),
+                        .start_byte = ts.ts_node_start_byte(node),
                     });
                 }
             }

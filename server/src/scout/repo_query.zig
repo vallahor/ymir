@@ -742,7 +742,7 @@ const ScanCache = struct {
     }
 };
 
-fn root_covers_path(root: []const u8, path: []const u8) bool {
+pub fn root_covers_path(root: []const u8, path: []const u8) bool {
     const clean = std.mem.trimEnd(u8, root, "/");
     if (clean.len == 0 or std.mem.eql(u8, clean, ".")) return true;
     if (std.mem.eql(u8, path, clean)) return true;
@@ -3868,13 +3868,13 @@ fn keep_row(
 }
 
 /// The module names of `build.zig`, read when the first call through one needs them.
-const LazyModules = struct {
+pub const LazyModules = struct {
     tree: tree_module.Tree,
     roots: ?ModuleRoots = null,
 
     /// The file of a `CallRow.resolved_path` in the file `importer`: a module name becomes its
     /// root file, or "". A path that leaves the project is "".
-    fn file_of(
+    pub fn file_of(
         modules: *LazyModules,
         arena: Allocator,
         importer: []const u8,

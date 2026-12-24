@@ -404,6 +404,38 @@ pub const Highlighter = struct {
         };
         return @as(SpanCache.QueryId, @fromBackingInt(query_index));
     }
+    /// The nodes of `tree` that the highlight query of `grammar` names a type. Empty: no query.
+    pub fn type_nodes(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        grammar: Grammar,
+        source: []const u8,
+        tree: *const ts.Tree,
+    ) Allocator.Error![]const ts.Node {
+        const id = (try highlighter.query_of(grammar)) orelse return &.{};
+        const compiled = &highlighter.compiled[@backingInt(id)];
+        if (std.mem.findScalar(Role, compiled.roles, .type) == null) return &.{};
+        const cursor = ts.ts_query_cursor_new() orelse return &.{};
+        defer ts.ts_query_cursor_delete(cursor);
+        ts.ts_query_cursor_exec(cursor, compiled.query.?, ts.ts_tree_root_node(tree));
+        var machines = try arena.alloc(?pike.Machine, compiled.programs.len);
+        @memset(machines, null);
+        var nodes: std.ArrayList(ts.Node) = .empty;
+        var match: ts.QueryMatch = undefined;
+        while (nodes.items.len < CAPTURES_MAX) {
+            if (!ts.ts_query_cursor_next_match(cursor, &match)) break;
+            const captures = match.captures[0..match.capture_count];
+            const has_type = for (captures) |capture| {
+                if (compiled.roles[capture.index] == .type) break true;
+            } else false;
+            if (!has_type) continue;
+            if (!try predicates_pass(arena, compiled, &machines, match, source)) continue;
+            for (captures) |capture| {
+                if (compiled.roles[capture.index] == .type) try nodes.append(arena, capture.node);
+            }
+        }
+        return nodes.items;
+    }
 
     /// The spans of `source` with `grammar`, sorted by start, none overlapping. Only a prefix
     /// of whole lines within the budget is read; the spans past the budget are left out.

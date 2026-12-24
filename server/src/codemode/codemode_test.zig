@@ -20178,3 +20178,77 @@ test "codemode stream: sh -c with one simple command is judged as the command" {
         try expect_has(result.text, want);
     }
 }
+test "codemode: symbols{into=...} pushdown vs Lua parity, schema_check, and validation errors" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.createDirPath(io, "kit");
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "kit/box.ts",
+        .data =
+        \\export class Box {
+        \\  static make(): Box { return new Box(); }
+        \\  pack() {}
+        \\}
+        \\export function helper() {}
+        \\
+        ,
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "app.ts",
+        .data =
+        \\import { helper, Box } from "./kit/box";
+        \\export function run(box: Box) {
+        \\  helper();
+        \\  Box.make().pack();
+        \\  box.pack();
+        \\}
+        \\
+        ,
+    });
+
+    // Pushdown :where{via=...} and :where{target=...} match Lua :where(fn).
+    const parity = try tree.stream(
+        \\local q = symbols{kind="calls", path="app.ts", into="kit"}
+        \\local cols = {"line", "via", "target"}
+        \\local p_via = q:where{via="type"}:select(cols)
+        \\local l_via = q:where(function(r) return r.via == "type" end):select(cols)
+        \\local p_tgt = q:where{target="kit/box.helper"}:select(cols)
+        \\local l_tgt = q:where(function(r) return r.target == "kit/box.helper" end):select(cols)
+        \\local p_agg = q:agg("target", {n="count"}, "-n")
+        \\local l_agg = q:where(function() return true end):agg("target", {n="count"}, "-n")
+        \\return {
+        \\  via_eq = json.encode(p_via.rows) == json.encode(l_via.rows),
+        \\  tgt_eq = json.encode(p_tgt.rows) == json.encode(l_tgt.rows),
+        \\  agg_eq = json.encode(p_agg.rows) == json.encode(l_agg.rows),
+        \\  via_n = p_via:count(),
+        \\  tgt_n = p_tgt:count(),
+        \\  agg_n = p_agg:count(),
+        \\}
+    );
+    errdefer std.debug.print("{s}\n", .{parity.text});
+    try testing.expect(!parity.failed);
+    try expect_has(parity.text, "via_eq: true");
+    try expect_has(parity.text, "tgt_eq: true");
+    try expect_has(parity.text, "agg_eq: true");
+    try expect_has(parity.text, "via_n: 1");
+    try expect_has(parity.text, "tgt_n: 1");
+    try expect_has(parity.text, "agg_n: 3");
+    try testing.expect(std.mem.find(u8, parity.text, "false") == null);
+
+    // Validation error on wrong kind names the right form.
+    const bad_kind = try tree.stream("return symbols{kind=\"defs\", into=\"kit\"}");
+    try testing.expect(bad_kind.failed);
+    try expect_has(bad_kind.text, "kind=\"calls\"");
+
+    // Validation error on unknown path names the path.
+    const bad_path = try tree.stream("return symbols{kind=\"calls\", into=\"missing_dir\"}");
+    try testing.expect(bad_path.failed);
+    try expect_has(bad_path.text, "missing_dir");
+
+    // schema_check rejects `via` without `into=`.
+    const bad_col = try tree.stream("return symbols{kind=\"calls\"}:where{via=\"import\"}");
+    try testing.expect(bad_col.failed);
+    try expect_has(bad_col.text, "via");
+}

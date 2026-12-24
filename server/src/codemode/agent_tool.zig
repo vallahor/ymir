@@ -399,6 +399,14 @@ const ContextGate = struct {
         stop: *const std.atomic.Value(bool),
         deadline_ms: ?i64,
     ) Allocator.Error![]const u8 {
+        if (query.get("into")) |into| {
+            // No glob goes to the files of `into`: this agent must be able to read all of them.
+            var scope: std.json.ObjectMap = .empty;
+            try scope.put(arena, "path", into);
+            const refused = try gate.narrow(arena, &scope, stop, deadline_ms);
+            if (refused.len > 0) return refused;
+            if (scope.contains("glob")) return UNCHECKED;
+        }
         const given = .{
             .path = query.get("path") orelse .null,
             .paths = query.get("paths") orelse .null,

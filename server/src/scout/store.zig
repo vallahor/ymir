@@ -379,7 +379,7 @@ pub const AstCache = struct {
             },
             .calls => |items| {
                 const call_info = @typeInfo(universal.CallRow).@"struct";
-                comptime std.debug.assert(call_info.field_names.len == 8);
+                comptime std.debug.assert(call_info.field_names.len == 9);
                 const shared = if (items.len > 0) items[0].path else "";
                 n += shared.len;
                 for (items) |c| {
@@ -473,7 +473,7 @@ pub const AstCache = struct {
             },
             .calls => |items| {
                 const call_info = @typeInfo(universal.CallRow).@"struct";
-                comptime std.debug.assert(call_info.field_names.len == 8);
+                comptime std.debug.assert(call_info.field_names.len == 9);
                 const out = try dst.alloc(universal.CallRow, items.len);
                 const shared_src = if (items.len > 0) items[0].path else "";
                 var n: usize = shared_src.len;

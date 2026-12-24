@@ -2106,6 +2106,8 @@ fn is_repo_batchable_source(ev: *const Eval, helper: helpers.Helper, fields: Tab
     const from_v = value.raw_get_str(&ev.o, fields, "from");
     if (from_v.kind != .string) return true;
     const from_s = value.as_str(&ev.o, from_v);
+    // A query with `into` is a graph query.
+    if (value.raw_get_str(&ev.o, fields, "into").kind != .nil) return false;
     return std.mem.eql(u8, from_s, "symbols") or
         std.mem.eql(u8, from_s, "calls") or
         std.mem.eql(u8, from_s, "refs");

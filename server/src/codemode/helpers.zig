@@ -115,7 +115,7 @@ const FILES_FIELDS = [_][]const u8{
     "path", "glob", "depth",
 };
 const SYMBOLS_FIELDS = [_][]const u8{
-    "kind", "path", "glob", "name", "match", "body", "context", "lang",
+    "kind", "path", "glob", "name", "match", "body", "context", "lang", "into",
 };
 const DB_FIELDS = [_][]const u8{
     "target", "from", "sql", "args", "of", "schema",
@@ -1758,6 +1758,23 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
         );
     };
     try put(ev, t, "kind", NIL);
+    const into_val = get(ev, t, "into");
+    if (into_val.kind != .nil) {
+        if (into_val.kind != .string or value.as_str(&ev.o, into_val).len == 0) {
+            return eval.throw_at_caller(
+                ev,
+                "symbols{}: into must be one folder or file (a string)",
+            );
+        }
+        switch (kind) {
+            .calls, .imports, .refs => {},
+            else => return eval.throw_at_caller(ev, try ev.arena.print(
+                "symbols{{}}: into= does not go with kind=\"{t}\"; use " ++
+                    "symbols{{kind=\"calls\", into=\"{s}\"}}, or kind=\"imports\" or \"refs\"",
+                .{ kind, value.as_str(&ev.o, into_val) },
+            )),
+        }
+    }
     const body_val = get(ev, t, "body");
     if (body_val.kind != .nil) {
         if (body_val.kind != .bool) {

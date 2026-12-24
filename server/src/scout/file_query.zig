@@ -12,6 +12,7 @@ const Ignore = @import("../search/ignore.zig");
 const tree_module = @import("tree.zig");
 const model_text = @import("../harness/model_text.zig");
 const context_budget = @import("../codemode/context_budget.zig");
+const dep_graph = @import("dep_graph.zig");
 const db_read = @import("../runner/db_read.zig");
 const repo_query = @import("repo_query.zig");
 const query_next = @import("query_next.zig");
@@ -117,6 +118,8 @@ pub const Bounds = struct {
     contains_filter: []const u8 = "",
     /// Optional multi-literal prefilter (OR): file passes if any needle is present.
     contains_any: []const []const u8 = &.{},
+    /// A folder walk leaves out the files that are not code, before it reads them.
+    code_only: bool = false,
 
     pub fn active_budget() context_budget.ContextBudget {
         return context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);
@@ -992,6 +995,7 @@ fn walk_directory(
             if (file_table) |t| {
                 if (!table_reads(t, name)) continue;
             }
+            if (bounds.code_only and !dep_graph.is_code_path(name)) continue;
             const data = read_regular_file(
                 io,
                 arena,
