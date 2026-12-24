@@ -43,6 +43,8 @@ pub const spend = struct {
     pub const usage_summary = @import("spend/usage_summary.zig");
 };
 pub const clock = @import("clock.zig");
+/// The lowered syntax facts of one file (docs/architecture/code-ir-design.md).
+pub const code_ir = @import("code_ir/root.zig");
 /// The bench telemetry files (YMIR_RUN_STATS, YMIR_CALL_BODY, YMIR_HTTP_LOG).
 pub const telemetry = @import("telemetry.zig");
 pub const loop = @import("loop/root.zig");
@@ -174,6 +176,7 @@ pub const cli = struct {
 
 test {
     _ = workflow;
+    _ = code_ir;
     _ = @import("catalog/model_catalog.zig");
     _ = sqlite;
     _ = store;

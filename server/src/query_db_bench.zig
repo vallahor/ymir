@@ -116,6 +116,7 @@ fn run_suite(
     root_path: []const u8,
     cases: []const Case,
     reps: u32,
+    code_ir: Store.CodeIrMode,
 ) !void {
     var dir = try Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true });
     defer dir.close(io);
@@ -124,6 +125,7 @@ fn run_suite(
     defer tf.deinit();
     var store = Store.init(gpa, "qb".*);
     defer store.deinit();
+    store.ast_cache.code_ir_mode = code_ir;
     const real_root = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(real_root);
     store.root = real_root;
@@ -484,7 +486,14 @@ const EmptyCatalog = struct {
         return .{ .context = @ptrCast(&S.dummy), .vtable = &VTABLE };
     }
 };
-fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
+/// Returns the rows that differ between the CodeIr and the extractor rows (`.shadow`).
+fn bench_orm_scripts(
+    io: Io,
+    gpa: Allocator,
+    out: *std.Io.Writer,
+    reps: u32,
+    code_ir: Store.CodeIrMode,
+) !u32 {
     var dir = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
     var disk: tree_module.DiskTree = .{ .io = io, .root = dir };
@@ -492,6 +501,7 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
     defer tf.deinit();
     var store = Store.init(gpa, "ob".*);
     defer store.deinit();
+    store.ast_cache.code_ir_mode = code_ir;
     const real_root = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(real_root);
     store.root = real_root;
@@ -663,11 +673,30 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
             " rotations={d}\n", .{
             cs.entries, cs.stamp_entries, cs.bytes / (1024 * 1024), cs.rotations,
         });
+        if (code_ir != .off) {
+            try out.print("    code_ir={t}: shadow_files={d} shadow_diffs={d}" ++
+                " fallbacks={d}\n", .{
+                code_ir,
+                cs.shadow_files,
+                cs.shadow_diffs,
+                cs.shadow_fallbacks,
+            });
+        }
         if (r0.failed or partial) {
             const clip = r0.text[0..@min(r0.text.len, 600)];
             try out.print("  DIAG: {s}\n", .{clip});
         }
     }
+    const final = store.ast_cache.stats(io);
+    try out.print("ast_cache: bytes_MiB={d:.1} code_ir={t} shadow_files={d} shadow_diffs={d}" ++
+        " fallbacks={d}\n", .{
+        @as(f64, @floatFromInt(final.bytes)) / (1024.0 * 1024.0),
+        code_ir,
+        final.shadow_files,
+        final.shadow_diffs,
+        final.shadow_fallbacks,
+    });
+    return final.shadow_diffs;
 }
 fn bench_dep_graph_into(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
     try out.print("\n=== DEP_GRAPH INTO= ({d} reps, best-of-N) ===\n", .{reps});
@@ -723,6 +752,21 @@ pub fn main(init: std.process.Init) !u8 {
     });
     const mode: BenchMode = if (args.len > 2) mode_map.get(args[2]) orelse .all else .all;
     const only_db = mode == .db_only;
+    // `--code-ir=off|shadow|on` picks where the scans read their rows; `--code-ir-diff` is
+    // `shadow` that fails when a CodeIr row differs from the extractor row.
+    var code_ir: Store.CodeIrMode = .off;
+    var code_ir_diff = false;
+    for (args[@min(args.len, 2)..]) |arg| {
+        if (std.mem.eql(u8, arg, "--code-ir-diff")) {
+            code_ir = .shadow;
+            code_ir_diff = true;
+        } else if (std.mem.startsWith(u8, arg, "--code-ir=")) {
+            code_ir = std.meta.stringToEnum(Store.CodeIrMode, arg["--code-ir=".len..]) orelse {
+                std.debug.print("unknown --code-ir value: {s} (off, shadow, on)\n", .{arg});
+                return 2;
+            };
+        }
+    }
 
     var stdout_buf: [8192]u8 = undefined;
     var stdout_file = Io.File.stdout().writer(io, &stdout_buf);
@@ -731,7 +775,12 @@ pub fn main(init: std.process.Init) !u8 {
 
     switch (mode) {
         .orm_only => {
-            try bench_orm_scripts(io, gpa, out, reps);
+            const diffs = try bench_orm_scripts(io, gpa, out, reps, code_ir);
+            if (code_ir_diff and diffs > 0) {
+                try out.print("code-ir-diff: FAIL ({d} differing rows)\n", .{diffs});
+                return 1;
+            }
+            if (code_ir_diff) try out.print("code-ir-diff: ok (0 differing rows)\n", .{});
             return 0;
         },
         .into_only => {
@@ -742,12 +791,16 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (!only_db) {
-        try bench_orm_scripts(io, gpa, out, reps);
-        try run_suite(io, gpa, out, "YMIR REPO", ".", &REPO_CASES, reps);
+        const diffs = try bench_orm_scripts(io, gpa, out, reps, code_ir);
+        if (code_ir_diff and diffs > 0) {
+            try out.print("code-ir-diff: FAIL ({d} differing rows)\n", .{diffs});
+            return 1;
+        }
+        try run_suite(io, gpa, out, "YMIR REPO", ".", &REPO_CASES, reps, code_ir);
         if (init.environ_map.get("HOME")) |home| {
             const nvim_dir = try std.fs.path.join(init.arena.allocator(), &.{ home, ".config", "nvim" });
             if (Io.Dir.cwd().access(io, nvim_dir, .{})) |_| {
-                try run_suite(io, gpa, out, "NVIM CONFIG", nvim_dir, &NVIM_CASES, reps);
+                try run_suite(io, gpa, out, "NVIM CONFIG", nvim_dir, &NVIM_CASES, reps, code_ir);
             } else |_| {}
         }
     }
