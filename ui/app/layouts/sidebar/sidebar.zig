@@ -3661,12 +3661,13 @@ fn side_name(
         .child(elements.text(shown_name).text_role(.bold).text_color(name_color)
         .whitespace_nowrap());
     var place_buffer: [TEXT_BYTES_MAX]u8 = undefined;
+    var shown_place: []const u8 = "";
     if (place.len > 0) {
         // The row's width of the frame before; the first frame shows the whole place.
         const row_width = if (ctx.box_of(row_id)) |box| box.width else 0;
         const room = row_width - ctx.text_size(.bold, shown_name).width -
             ctx.metrics.gap(.label_gap);
-        const shown_place = if (row_width > 0)
+        shown_place = if (row_width > 0)
             fit_text(ctx, .small, place, @max(0, room), &place_buffer)
         else
             place;
@@ -3679,12 +3680,49 @@ fn side_name(
     }
     try tree.lower(ctx, row);
     if (ctx.box_of(row_id)) |box| {
-        const needed = ctx.text_size(.bold, shown_name).width +
-            (if (branch.len > 0) ctx.text_size(.small, branch).width + 8 else 0);
-        if (needed > box.width and box.width > 0) {
-            try titan.Tooltip.new(row_id).text(shown_name).side(.above).show(ctx);
+        if (box.width > 0) {
+            const gap = ctx.metrics.gap(.label_gap);
+            const name_w = ctx.text_size(.bold, shown_name).width;
+            const name_clipped = name_w > box.width;
+            const place_w = if (place.len > 0) ctx.text_size(.small, shown_place).width else 0;
+            const place_end = if (place.len > 0) name_w + gap + place_w else name_w;
+            const place_clipped = place.len > 0 and
+                (!std.mem.eql(u8, shown_place, place) or place_end > box.width);
+            const branch_clipped = branch.len > 0 and
+                place_end + gap + ctx.text_size(.small, branch).width > box.width;
+            var tip_buf: [3 * TEXT_BYTES_MAX + 4]u8 = undefined;
+            const tip = format_project_tooltip(
+                &tip_buf,
+                if (name_clipped) shown_name else "",
+                if (place_clipped) place else "",
+                if (branch_clipped) branch else "",
+            );
+            if (tip.len > 0) {
+                try titan.Tooltip.new(row_id).text(tip).side(.above).show(ctx);
+            }
         }
     }
+}
+
+fn format_project_tooltip(
+    buf: []u8,
+    name: []const u8,
+    place: []const u8,
+    branch: []const u8,
+) []const u8 {
+    var len: usize = 0;
+    for ([_][]const u8{ name, place, branch }) |part| {
+        if (part.len == 0) continue;
+        if (len > 0) {
+            if (len >= buf.len) break;
+            buf[len] = '\n';
+            len += 1;
+        }
+        const take = @min(part.len, buf.len - len);
+        @memcpy(buf[len..][0..take], part[0..take]);
+        len += take;
+    }
+    return buf[0..len];
 }
 
 /// A project's header: its folder, name and branch; folded: the dot of its most urgent hidden
@@ -3899,6 +3937,7 @@ fn draw_session(
         var assoc_chip_buf: [sidebar_card.CHIP_BYTES_MAX]u8 = undefined;
         const assoc_chip = assoc.format_chip(&assoc_chip_buf);
         const is_current = app.is_current(index);
+        const parent_active = is_current and app.active_subagent_tab() != null;
         const current = is_current and app.active_subagent_tab() == null and
             !app.btw_active();
         const selected = app.selected == index and !app.btw_active();
@@ -3936,6 +3975,7 @@ fn draw_session(
         hasher.update(std.mem.asBytes(&status));
         hasher.update(std.mem.asBytes(&raw_status));
         hasher.update(std.mem.asBytes(&is_current));
+        hasher.update(std.mem.asBytes(&parent_active));
         hasher.update(std.mem.asBytes(&current));
         hasher.update(std.mem.asBytes(&selected));
         hasher.update(std.mem.asBytes(&cursor));
@@ -4078,6 +4118,7 @@ fn draw_session_body(
     const cursor = index == app.selected and frame.focused;
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
+    const parent_active = current and app.active_subagent_tab() != null;
     const selected = current and app.active_subagent_tab() == null and !app.btw_active();
     const look: kit.SideRow.Look = .{
         .height = sizes.row + (if (session.has_reason) sizes.reason else 0),
@@ -4087,8 +4128,21 @@ fn draw_session_body(
     };
     var tree = elements.open(ctx);
     defer tree.close();
-    var row = try tree.begin(ctx, kit.SideRow.new(id, hit, look).tag(tag)
-        .gap(if (ctx.metrics.unit == .pixel) .none else .md));
+    var row_el = kit.SideRow.new(id, hit, look).tag(tag)
+        .gap(if (ctx.metrics.unit == .pixel) .none else .md);
+    if (parent_active and !look.hot and !look.cursor) {
+        row_el = row_el.bg(.hover);
+        if (ctx.metrics.unit == .pixel) {
+            const theme = &ctx.options.theme;
+            const base_tok: titan.command.ColorToken = if (card) side_card_color(ctx) else .surface;
+            row_el = row_el.fill_override(titan.themes.mix(
+                theme.rgba(base_tok),
+                theme.rgba(.selection),
+                40,
+            ));
+        }
+    }
+    var row = try tree.begin(ctx, row_el);
     if (session.tree_children and sizes.tree_line > 0) {
         // The tree's first line leaves the pyramid's bottom (lesson 205) and runs on through
         // the row gap to the first child.
@@ -4215,6 +4269,7 @@ fn draw_session_body(
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
 
+    const title_box_id = try ctx.make_id(@src(), .{ .text = session_id });
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
     } else {
@@ -4225,11 +4280,17 @@ fn draw_session_body(
         if (reason.len > 0) {
             const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
             const shown_reason = fit_text(ctx, .small, reason[0..first_nl], room, &reason_fit_buf);
-            try inner.lower(ctx, div().flex_col().w(.grow).overflow_x_hidden().child(title)
-                .child(elements.text(shown_reason).text_role(.small).text_color(.muted)
-                .whitespace_nowrap()));
+            try inner.lower(
+                ctx,
+                div().with_id(title_box_id).flex_col().w(.grow).overflow_x_hidden().child(title)
+                    .child(elements.text(shown_reason).text_role(.small).text_color(.muted)
+                    .whitespace_nowrap()),
+            );
         } else {
-            try inner.lower(ctx, div().w(.grow).overflow_x_hidden().child(title));
+            try inner.lower(
+                ctx,
+                div().with_id(title_box_id).w(.grow).overflow_x_hidden().child(title),
+            );
         }
     }
     if (show_branch) {
@@ -4308,7 +4369,11 @@ fn draw_session_body(
     inner.end(ctx);
     try row.lower(ctx, kit.Gap.w(sizes.row_right - pin_overhang));
     if (hit.hovered and !renaming) {
-        const cut = !std.mem.eql(u8, shown, title_or_id);
+        const title_clipped = if (ctx.box_of(title_box_id)) |tb|
+            tb.width > 0 and ctx.text_size(.medium, title_or_id).width > tb.width
+        else
+            false;
+        const cut = !std.mem.eql(u8, shown, title_or_id) or title_clipped;
         const state = if (status == .idle)
             ""
         else if (reason.len > 0)

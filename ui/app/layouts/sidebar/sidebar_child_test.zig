@@ -82,6 +82,16 @@ const Screen = struct {
         }
         return false;
     }
+    fn row_fill(s: *Screen, tag: []const u8) !?titan.command.Rgba {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        const box = s.ctx.box_of(id) orelse return error.TagNotFound;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .rectangle or c.data == .none) continue;
+            if (!std.meta.eql(c.box, box)) continue;
+            return c.kind.rectangle.color;
+        }
+        return null;
+    }
 
     /// The data of the one icon drawn inside the row `tag`.
     fn row_icon(s: *Screen, tag: []const u8) !titan.command.UserData {
@@ -3490,4 +3500,132 @@ test "held mail: the row tooltip names the waiting mail beside the status of the
     const text = s.ctx.event_text(tip.text);
     try T.expect(std.mem.endsWith(u8, text, "\n2 messages wait"));
     try T.expect(text.len > "\n2 messages wait".len);
+}
+
+test "sidebar hierarchy: active subagent gets full selection while parent keeps subtle tint" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .idle },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    try s.app.set_current("root");
+    try s.frame();
+    // Move pointer off all rows so hover fill does not mask row backgrounds.
+    try s.t.push(.{ .motion = .{ .position = .{ .x = 700, .y = 650 } } });
+    try s.frame();
+
+    const sel_rgba = s.ctx.options.theme.rgba(.selection);
+    try T.expect(try s.selected("session_0"));
+    try T.expectEqual(sel_rgba, (try s.row_fill("session_0")).?);
+    try T.expect(!(try s.selected("child_0_0")));
+    try T.expectEqual(null, try s.row_fill("child_0_0"));
+    try T.expectEqual(null, try s.row_fill("session_1"));
+
+    // Activating a subagent gives it the full selection fill while the parent keeps a subtle tint.
+    try s.click("child_0_0");
+    try s.t.push(.{ .motion = .{ .position = .{ .x = 700, .y = 650 } } });
+    try s.frame();
+    try T.expect(s.app.active_subagent_tab() != null);
+    try T.expect(try s.selected("child_0_0"));
+    try T.expectEqual(sel_rgba, (try s.row_fill("child_0_0")).?);
+    try T.expect(!(try s.selected("session_0")));
+    const parent_tint = (try s.row_fill("session_0")) orelse return error.MissingParentTint;
+    const expected_tint = titan.themes.mix(
+        s.ctx.options.theme.rgba(.surface),
+        sel_rgba,
+        40,
+    );
+    try T.expectEqual(expected_tint, parent_tint);
+    try T.expect(!std.meta.eql(sel_rgba, parent_tint));
+    try T.expectEqual(null, try s.row_fill("session_1"));
+
+    // Clicking the parent session returns to the main session with full selection fill.
+    try s.click("session_0");
+    try s.t.push(.{ .motion = .{ .position = .{ .x = 700, .y = 650 } } });
+    try s.frame();
+    try T.expectEqual(null, s.app.active_subagent_tab());
+    try T.expect(try s.selected("session_0"));
+    try T.expectEqual(sel_rgba, (try s.row_fill("session_0")).?);
+    try T.expect(!(try s.selected("child_0_0")));
+    try T.expectEqual(null, try s.row_fill("child_0_0"));
+}
+
+test "sidebar tooltips: project row shows title only when truncated and keeps clipped metadata" {
+    var s = try Screen.init();
+    defer s.deinit();
+    const long_name = "extremely-long-project-name-that-exceeds-sidebar-width";
+    const long_branch = "feature/very-long-branch-name-that-clips-in-sidebar";
+    const p_branch = try add_project_group(&s.app, "/work/app");
+    const p_long = try add_project_group(&s.app, "/work/" ++ long_name);
+    const p_short = try add_project_group(&s.app, "/work/ok");
+    s.app.side.projects[p_branch].branch.set(long_branch);
+    try s.app.set_project_sessions(&.{.{ .id = "s_b", .title = "B", .status = .idle }}, p_branch);
+    try s.app.set_project_sessions(&.{.{ .id = "s_l", .title = "L", .status = .idle }}, p_long);
+    try s.app.set_project_sessions(&.{.{ .id = "s_s", .title = "S", .status = .idle }}, p_short);
+    try s.frame();
+
+    // Short project name with no clipped metadata: no redundant tooltip.
+    try s.t.move_to(s.ctx, "project_2");
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+    try T.expectEqual(null, s.ctx.tooltip_request);
+
+    // Short project name that fits + clipped branch: tooltip shows branch without repeating name.
+    try s.t.move_to(s.ctx, "project_0");
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+    const branch_tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
+    const branch_text = s.ctx.event_text(branch_tip.text);
+    try T.expectEqualStrings(long_branch, branch_text);
+
+    // Truncated project title: tooltip shows the full project name.
+    try s.t.move_to(s.ctx, "project_1");
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+    const long_tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
+    try T.expectEqualStrings(long_name, s.ctx.event_text(long_tip.text));
+}
+
+test "sidebar tooltips: session row shows title only when truncated and keeps status reason" {
+    var s = try Screen.init();
+    defer s.deinit();
+    const long_title =
+        "A very long session title that definitely exceeds the available sidebar width";
+    try s.app.set_sessions(&.{
+        .{ .id = "s_short", .title = "Short", .status = .idle },
+        .{ .id = "s_status", .title = "Brief", .status = .running },
+        .{ .id = "s_long", .title = long_title, .status = .idle },
+    });
+    try s.app.set_current("s_short");
+    try s.frame();
+
+    // Short idle session title fits cleanly: no redundant tooltip.
+    try s.t.move_to(s.ctx, "session_0");
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+    try T.expectEqual(null, s.ctx.tooltip_request);
+
+    // Short waiting session title fits cleanly: tooltip keeps status metadata without title.
+    try s.t.move_to(s.ctx, "session_1");
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+    const status_tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
+    const status_text = s.ctx.event_text(status_tip.text);
+    try T.expect(status_text.len > 0);
+    try T.expect(std.mem.indexOf(u8, status_text, "Brief") == null);
+
+    // Truncated session title: tooltip shows the full title.
+    try s.t.move_to(s.ctx, "session_2");
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+    const long_tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
+    try T.expectEqualStrings(long_title, s.ctx.event_text(long_tip.text));
 }
