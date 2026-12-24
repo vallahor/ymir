@@ -23,6 +23,7 @@ const Harness = @import("../harness/harness.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
+const DiskCache = @import("../code_ir/disk_cache.zig");
 const SpecTests = @import("../codemode/SpecTests.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const description = @import("../codemode/description.zig");
@@ -200,6 +201,15 @@ pub const SessionCatalog = struct {
         session.recalls.root = inputs.root;
         session.watches = .{ .gpa = gpa, .io = io };
         errdefer session.recalls.deinit();
+        if (session.recalls.ast_cache.code_ir_mode != .off) {
+            // A read-only, locked or broken checkout cache is not fatal: the scans lower again.
+            session.recalls.disk_cache = DiskCache.open_checkout(gpa, io, session.root_dir, .{}) catch
+                |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+        }
+        errdefer session.close_disk_cache();
         inputs.harness.library_roots.scope = if (inputs.policy) |gate| .{
             .context = gate,
             .check = library_read_refusal,
@@ -308,6 +318,7 @@ pub const SessionCatalog = struct {
             .test_harness = inputs.harness,
         };
         inputs.harness.test_reuse.configure(io, inputs.test_reuse);
+        session.codemode.session_store.scout_store = &session.recalls;
         session.codemode.explore.finder = session.trees.finder();
         session.codemode.explore.searcher = &inputs.harness.search;
         if (inputs.coordination) |coordination| {
@@ -377,6 +388,13 @@ pub const SessionCatalog = struct {
         }
     }
 
+    /// Writes the queued CodeIr records and closes the checkout cache; no scan may run.
+    fn close_disk_cache(session: *SessionCatalog) void {
+        const cache = session.recalls.disk_cache orelse return;
+        session.recalls.disk_cache = null;
+        cache.close();
+    }
+
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
         session.stop_tooling_census();
@@ -397,6 +415,7 @@ pub const SessionCatalog = struct {
         session.check_catalog.deinit();
         session.harness_view.deinit(session.gpa);
         session.watches.clear();
+        session.close_disk_cache();
         session.recalls.deinit();
         session.root_dir.close(session.io);
         session.trees.deinit();

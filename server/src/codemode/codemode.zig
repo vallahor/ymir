@@ -106,6 +106,7 @@ const checks_context = @import("../checks/context.zig");
 const tree_print = @import("../agent/tree_print.zig");
 const Finder = @import("../scout/finder.zig");
 const repo_query = @import("../scout/repo_query.zig");
+const ScoutStore = @import("../scout/store.zig");
 const TestScope = @import("../scout/test_scope.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
@@ -1201,6 +1202,9 @@ const STORE_BYTES_MAX: usize = 4 << 20;
 pub const SessionStore = struct {
     parsers: Parser.Pool = .{},
     mutex: std.Io.Mutex = .init,
+    /// The session's scout store (owned by the session, set once at start): an edit or a
+    /// write drops the path's cached rows, CodeIr stamps and postings. Null: no scout cache.
+    scout_store: ?*ScoutStore = null,
     values: std.hash_map.String([]const u8) = .empty,
     /// The loop brake of the session's codemode calls (loop_brake.zig).
     brake: loop_brake.Brake = .{},
@@ -1314,9 +1318,28 @@ fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!v
         runner.options.root,
         raw_path,
     );
-    store.mutex.lockUncancelable(io);
-    defer store.mutex.unlock(io);
-    store.read_history.invalidate(canonical);
+    {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        store.read_history.invalidate(canonical);
+    }
+    const scout_store = store.scout_store orelse return;
+    // The scout caches key a path relative to the checkout root.
+    const relative = repo_relative(runner.options.root, canonical) orelse return;
+    scout_store.invalidate_path(io, relative);
+}
+
+/// `path` relative to `root` ("" root: `path`); null: `path` is outside `root`.
+fn repo_relative(root: []const u8, path: []const u8) ?[]const u8 {
+    if (root.len == 0) return path;
+    if (!std.mem.startsWith(u8, path, root)) {
+        if (std.fs.path.isAbsolute(path)) return null;
+        return path;
+    }
+    const rest = path[root.len..];
+    if (rest.len == 0) return null;
+    if (rest[0] != '/') return null;
+    return rest[1..];
 }
 
 const WriteMode = enum { whole, append, other };
