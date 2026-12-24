@@ -1,5 +1,5 @@
 //! Turns the `context` table of workflow.start into items that a run row can hold. A value whose
-//! whole query is in the lazy plan store becomes its Lua text; any other value becomes its JSON.
+//! whole query is in the lazy plan store becomes that query as data; any other value becomes its JSON.
 
 const std = @import("std");
 const eval = @import("../lua/eval.zig");
@@ -7,13 +7,17 @@ const value = @import("../lua/value.zig");
 const json = @import("../lua/json.zig");
 const data_helpers = @import("data_helpers.zig");
 const lazy_collection = @import("lazy_collection.zig");
+const trim = @import("trim.zig");
 const workflow_context = @import("../subagent/workflow_context.zig");
+const workflow_query = @import("../subagent/workflow_query.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
 const TableId = value.TableId;
 const LuaFailure = value.Error;
 const Item = workflow_context.Item;
+const Query = workflow_query.Query;
+const Literal = workflow_query.Literal;
 const NIL = value.NIL;
 
 const USAGE = "workflow.start: context is a table of named values, as context={wake=symbols{...}}";
@@ -22,6 +26,9 @@ const SOURCE_BYTES_MAX: u32 = 8 << 10;
 /// The longest JSON text of one value.
 const VALUE_BYTES_MAX: u32 = 32 << 10;
 const DEPTH_MAX: u32 = 16;
+/// Kept free for the lines of the items that are not sent, so that the whole always fits.
+const LINES_BYTES_MAX: u32 = workflow_context.ITEMS_MAX * (1 << 10);
+const ITEMS_BYTES_MAX: u32 = workflow_context.DATA_BYTES_MAX - LINES_BYTES_MAX;
 
 pub const Captured = struct {
     items: []const Item,
@@ -48,8 +55,11 @@ pub fn capture(ev: *Eval, context: Value, root: []const u8) LuaFailure!Captured 
     try receipt.appendSlice(ev.arena, "context:");
     var used: usize = 0;
     for (entries.items) |entry| {
-        try receipt.print(ev.arena, "\n  {s}: ", .{entry.key});
-        var item = try capture_item(ev, entry.key, entry.val, root, &receipt);
+        const named = try workflow_context.cut_key(ev.arena, .{ .key = entry.key });
+        try receipt.print(ev.arena, "\n  {s}: ", .{named.key});
+        if (named.note.len > 0) try receipt.print(ev.arena, "{s}; ", .{named.note});
+        const captured = try capture_item(ev, entry.key, entry.val, root, &receipt);
+        var item = try workflow_context.cut_key(ev.arena, captured);
         const size = (try workflow_context.encode(ev.arena, &.{item})).len;
         if (items.items.len == workflow_context.ITEMS_MAX) {
             // The text of the item ends its line: the limit goes after it.
@@ -58,13 +68,14 @@ pub fn capture(ev: *Eval, context: Value, root: []const u8) LuaFailure!Captured 
             });
             continue;
         }
-        if (used + size > workflow_context.DATA_BYTES_MAX) {
+        if (used + size > ITEMS_BYTES_MAX) {
             try receipt.print(ev.arena, "; not sent: the context is over {d} bytes", .{
-                workflow_context.DATA_BYTES_MAX,
+                ITEMS_BYTES_MAX,
             });
-            item = .{ .key = entry.key, .note = "not sent: the context was too large" };
+            item = .{ .key = named.key, .note = "not sent: the context was too large" };
+        } else {
+            used += size;
         }
-        used += size;
         try items.append(ev.arena, item);
     }
     return .{ .items = items.items, .receipt = receipt.items };
@@ -78,11 +89,11 @@ fn capture_item(
     receipt: *std.ArrayList(u8),
 ) LuaFailure!Item {
     const arena = ev.arena;
-    // The text comes first: a run fills the table of the value with rows.
-    const source = try source_of(ev, v, root);
+    // The query comes first: a run fills the table of the value with rows.
+    const query = try query_of(ev, v, root);
     if (try force(ev, v)) |failure| {
         try receipt.print(arena, "failed: {s}", .{failure});
-        if (source) |text| return .{ .key = key, .source = text };
+        if (query != null) return .{ .key = key, .query = query };
         return .{ .key = key, .note = try arena.print("failed at the call: {s}", .{failure}) };
     }
     if (rows_of(ev, v)) |rows| {
@@ -92,9 +103,9 @@ fn capture_item(
             try receipt.print(arena, "{d} rows, ", .{rows.len});
         }
     }
-    if (source) |text| {
+    if (query != null) {
         try receipt.appendSlice(arena, "runs again in each agent");
-        return .{ .key = key, .source = text };
+        return .{ .key = key, .query = query };
     }
     const kept = try value_text(ev, v);
     try receipt.appendSlice(arena, if (kept.text.len > 0) "as it is now" else "failed");
@@ -244,16 +255,22 @@ fn encode(ev: *Eval, v: Value) LuaFailure!?[]const u8 {
     return try ev.arena.dupe(u8, text);
 }
 
-/// The Lua expression that makes `v` again, or null when the script holds a part of it.
-fn source_of(ev: *Eval, v: Value, root: []const u8) LuaFailure!?[]const u8 {
+/// The query that makes `v` again, or null when the script holds a part of it.
+fn query_of(ev: *Eval, v: Value, root: []const u8) LuaFailure!?Query {
     if (v.kind != .table) return null;
-    var writer: SourceWriter = .{ .ev = ev, .store = store_of(ev), .root = root };
-    const whole = if (writer.plan_of(v.u.t)) |plan|
-        try writer.query(plan, 0)
+    var reader: QueryReader = .{ .ev = ev, .store = store_of(ev), .root = root };
+    const found = if (reader.plan_of(v.u.t)) |plan|
+        try reader.query(plan, 0)
     else
-        try writer.file_read(v.u.t);
-    if (!whole or writer.out.items.len > SOURCE_BYTES_MAX) return null;
-    return writer.out.items;
+        try reader.file_read(v.u.t);
+    const query = found orelse return null;
+    const text = workflow_query.lua_text(ev.arena, query) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidContext => return null,
+    };
+    if (text.len > SOURCE_BYTES_MAX) return null;
+    const stored = try workflow_context.encode(ev.arena, &.{.{ .key = "", .query = query }});
+    return if (trim.depth_within(stored)) query else null;
 }
 
 /// The fields that the plan of a query can hold: those of a script, and the names that symbols{}
@@ -282,24 +299,26 @@ const StoredField = enum {
     huge,
 };
 
-const SourceWriter = struct {
+/// Null from a method: the value has no form as data, as a function.
+const QueryReader = struct {
     ev: *Eval,
     store: ?*lazy_collection.Store,
     root: []const u8,
-    out: std.ArrayList(u8) = .empty,
+    literals: u32 = 0,
 
     /// The plan of a table, also after the table got its rows.
-    fn plan_of(w: *const SourceWriter, table: TableId) ?u32 {
-        const store = w.store orelse return null;
+    fn plan_of(r: *const QueryReader, table: TableId) ?u32 {
+        const store = r.store orelse return null;
         for (store.plans.items, 1..) |plan, id| {
             if (plan.table_id == table) return @intCast(id);
         }
         return null;
     }
 
-    fn query(w: *SourceWriter, plan_id: u32, depth: u32) LuaFailure!bool {
-        if (depth == DEPTH_MAX) return false;
-        const store = w.store.?;
+    fn query(r: *QueryReader, plan_id: u32, depth: u32) LuaFailure!?Query {
+        if (depth == DEPTH_MAX) return null;
+        const arena = r.ev.arena;
+        const store = r.store.?;
         var steps: [lazy_collection.MAX_CHAIN_DEPTH]u32 = undefined;
         var count: u32 = 0;
         var id = plan_id;
@@ -307,139 +326,131 @@ const SourceWriter = struct {
             switch (store.get(id).?.kind) {
                 .source => |source| break source,
                 .chain => |step| {
-                    if (count == steps.len) return false;
+                    if (count == steps.len) return null;
                     steps[count] = id;
                     count += 1;
                     id = step.parent_id;
                 },
             }
         };
-        if (source.is_sql) return false;
-        const helper: []const u8 = if (source.is_grep) "grep" else switch (source.helper) {
-            .files => "files",
-            .symbols => "symbols",
-            else => return false,
+        // A script gives an offset only with the qid of a page, which another session cannot read.
+        if (source.is_sql or source.symbols_offset > 0) return null;
+        const tool: workflow_query.Tool = if (source.is_grep) .grep else switch (source.helper) {
+            .files => .files,
+            .symbols => .symbols,
+            else => return null,
         };
-        try w.text(helper);
-        try w.text("{");
-        var more = false;
-        var where = NIL;
+        var fields: std.ArrayList(workflow_query.Field) = .empty;
+        var chain: std.ArrayList(workflow_query.Step) = .empty;
         if (source.fields_table != .none) {
             var it: json.Entries = .{};
-            while (it.next(&w.ev.o, source.fields_table)) |entry| {
-                if (entry.k.kind != .string) return false;
-                const key = value.as_str(&w.ev.o, entry.k);
-                const field = std.meta.stringToEnum(StoredField, key) orelse return false;
-                const public: []const u8 = switch (field) {
+            while (it.next(&r.ev.o, source.fields_table)) |entry| {
+                if (entry.k.kind != .string) return null;
+                const key = value.as_str(&r.ev.o, entry.k);
+                const field = std.meta.stringToEnum(StoredField, key) orelse return null;
+                const name: workflow_query.Name = switch (field) {
                     .offset => continue,
                     .where => {
-                        where = entry.v;
+                        const args = try arena.alloc(Literal, 1);
+                        args[0] = try r.literal(entry.v, depth + 1) orelse return null;
+                        try chain.append(arena, .{ .method = .where, .args = args });
                         continue;
                     },
                     .from => blk: {
-                        if (source.is_grep) return false;
+                        if (source.is_grep) return null;
                         if (source.helper == .files) continue;
-                        if (entry.v.kind != .string) return false;
+                        if (entry.v.kind != .string) return null;
                         // The definitions are the default kind.
-                        if (std.mem.eql(u8, value.as_str(&w.ev.o, entry.v), "symbols")) continue;
-                        break :blk "kind";
+                        if (std.mem.eql(u8, value.as_str(&r.ev.o, entry.v), "symbols")) continue;
+                        break :blk .kind;
                     },
-                    .callee, .callees => "name",
-                    .paths => "path",
-                    .patterns => "pattern",
-                    else => key,
+                    .callee, .callees => .name,
+                    .paths => .path,
+                    .patterns => .pattern,
+                    inline else => |tag| @field(workflow_query.Name, @tagName(tag)),
                 };
-                if (more) try w.text(", ");
-                more = true;
-                try w.name(public);
-                const written = switch (field) {
-                    .path, .paths => try w.path_literal(entry.v, depth + 1),
-                    else => try w.literal(entry.v, depth + 1),
+                const given = switch (field) {
+                    .path, .paths => try r.path_literal(entry.v, depth + 1),
+                    else => try r.literal(entry.v, depth + 1),
                 };
-                if (!written) return false;
+                try fields.append(arena, .{ .name = name, .value = given orelse return null });
             }
         }
         if (source.symbols_body) {
-            try w.text(if (more) ", body=true" else "body=true");
-            more = true;
+            try fields.append(arena, .{ .name = .body, .value = .{ .bool = true } });
         }
         if (source.symbols_context > 0) {
-            if (more) try w.text(", ");
-            try w.out.print(w.ev.arena, "context={d}", .{source.symbols_context});
-        }
-        try w.text("}");
-        // A script gives an offset only with the qid of a page, which another session cannot read.
-        if (source.symbols_offset > 0) return false;
-        if (where.kind != .nil) {
-            try w.text(":where(");
-            if (!try w.literal(where, depth + 1)) return false;
-            try w.text(")");
+            const lines: i64 = @intCast(source.symbols_context);
+            try fields.append(arena, .{ .name = .context, .value = .{ .int = lines } });
         }
         while (count > 0) {
             count -= 1;
             const step = store.get(steps[count]).?.kind.chain;
-            try w.out.print(w.ev.arena, ":{t}(", .{step.method});
-            for (step.args, 0..) |arg, i| {
-                if (i > 0) try w.text(", ");
-                if (!try w.literal(arg, depth + 1)) return false;
+            const args = try arena.alloc(Literal, step.args.len);
+            for (step.args, args) |arg, *out| {
+                out.* = try r.literal(arg, depth + 1) orelse return null;
             }
-            try w.text(")");
+            try chain.append(arena, .{ .method = step.method, .args = args });
         }
-        return true;
+        return .{ .tool = tool, .fields = fields.items, .steps = chain.items };
     }
 
     /// read{} runs at once and has no plan: its result names the file and the lines.
-    fn file_read(w: *SourceWriter, table: TableId) LuaFailure!bool {
-        const o = &w.ev.o;
+    fn file_read(r: *QueryReader, table: TableId) LuaFailure!?Query {
+        const o = &r.ev.o;
         const path = value.raw_get_str(o, table, "path");
         if (path.kind == .string) {
-            const lines = read_lines(o, table) orelse return w.file_ranges(table, path);
-            try w.text("read{path=");
-            try w.file_path(value.as_str(o, path));
-            if (lines.first > 1 or lines.last < lines.total) {
-                try w.out.print(w.ev.arena, ", lines={{{d}, {d}}}", .{ lines.first, lines.last });
-            }
-            try w.text("}");
-            return true;
+            const file = try r.file_path(value.as_str(o, path));
+            const lines = read_lines(o, table) orelse {
+                return try r.read_of(file, try r.file_ranges(table) orelse return null);
+            };
+            const whole = lines.first <= 1 and lines.last >= lines.total;
+            return try r.read_of(file, if (whole) null else try r.range(lines.first, lines.last));
         }
         const items = value.raw_get_str(o, table, "items");
-        if (items.kind != .table) return false;
+        if (items.kind != .table) return null;
         const rows = o.tables.items(.arr)[@backingInt(items.u.t)].items;
-        if (rows.len == 0) return false;
-        try w.text("read{path={");
-        for (rows, 0..) |row, i| {
-            if (row.kind != .table) return false;
-            const lines = read_lines(o, row.u.t) orelse return false;
-            if (lines.first > 1 or lines.last < lines.total) return false;
+        if (rows.len == 0) return null;
+        const paths = try r.ev.arena.alloc(Literal, rows.len);
+        for (rows, paths) |row, *out| {
+            if (row.kind != .table) return null;
+            const lines = read_lines(o, row.u.t) orelse return null;
+            if (lines.first > 1 or lines.last < lines.total) return null;
             const item_path = value.raw_get_str(o, row.u.t, "path");
-            if (item_path.kind != .string) return false;
-            if (i > 0) try w.text(", ");
-            try w.file_path(value.as_str(o, item_path));
+            if (item_path.kind != .string) return null;
+            out.* = try r.file_path(value.as_str(o, item_path));
         }
-        try w.text("}}");
-        return true;
+        return try r.read_of(.{ .list = paths }, null);
+    }
+
+    fn read_of(r: *QueryReader, path: Literal, lines: ?Literal) std.mem.Allocator.Error!Query {
+        var fields: std.ArrayList(workflow_query.Field) = .empty;
+        try fields.append(r.ev.arena, .{ .name = .path, .value = path });
+        if (lines) |given| try fields.append(r.ev.arena, .{ .name = .lines, .value = given });
+        return .{ .tool = .read, .fields = fields.items };
+    }
+
+    fn range(r: *QueryReader, first: i64, last: i64) std.mem.Allocator.Error!Literal {
+        const pair = [_]Literal{ .{ .int = first }, .{ .int = last } };
+        return .{ .list = try r.ev.arena.dupe(Literal, &pair) };
     }
 
     /// read{path=, lines={{1, 2}, {4, 5}}}: the result has an entry for each range.
-    fn file_ranges(w: *SourceWriter, table: TableId, path: Value) LuaFailure!bool {
-        const o = &w.ev.o;
+    fn file_ranges(r: *QueryReader, table: TableId) LuaFailure!?Literal {
+        const o = &r.ev.o;
         const entries = value.raw_get_str(o, table, "entries");
-        if (entries.kind != .table) return false;
+        if (entries.kind != .table) return null;
         const rows = o.tables.items(.arr)[@backingInt(entries.u.t)].items;
-        if (rows.len == 0) return false;
-        try w.text("read{path=");
-        try w.file_path(value.as_str(o, path));
-        try w.text(", lines={");
-        for (rows, 0..) |row, i| {
-            if (row.kind != .table) return false;
+        if (rows.len == 0) return null;
+        const ranges = try r.ev.arena.alloc(Literal, rows.len);
+        for (rows, ranges) |row, *out| {
+            if (row.kind != .table) return null;
             const first = value.raw_get_str(o, row.u.t, "first");
             const last = value.raw_get_str(o, row.u.t, "last");
-            if (first.kind != .int or last.kind != .int or first.u.i < 1) return false;
-            if (i > 0) try w.text(", ");
-            try w.out.print(w.ev.arena, "{{{d}, {d}}}", .{ first.u.i, last.u.i });
+            if (first.kind != .int or last.kind != .int or first.u.i < 1) return null;
+            out.* = try r.range(first.u.i, last.u.i);
         }
-        try w.text("}}");
-        return true;
+        return .{ .list = ranges };
     }
 
     const Lines = struct { first: i64, last: i64, total: i64 };
@@ -454,96 +465,61 @@ const SourceWriter = struct {
     }
 
     /// The path or the list of paths of a query.
-    fn path_literal(w: *SourceWriter, v: Value, depth: u32) LuaFailure!bool {
-        if (v.kind == .string) {
-            try w.file_path(value.as_str(&w.ev.o, v));
-            return true;
-        }
-        if (v.kind != .table or w.plan_of(v.u.t) != null) return w.literal(v, depth);
-        const rows = w.ev.o.tables.items(.arr)[@backingInt(v.u.t)].items;
-        for (rows) |row| if (row.kind != .string) return w.literal(v, depth);
-        try w.text("{");
-        for (rows, 0..) |row, i| {
-            if (i > 0) try w.text(", ");
-            try w.file_path(value.as_str(&w.ev.o, row));
-        }
-        try w.text("}");
-        return true;
+    fn path_literal(r: *QueryReader, v: Value, depth: u32) LuaFailure!?Literal {
+        if (v.kind == .string) return try r.file_path(value.as_str(&r.ev.o, v));
+        if (v.kind != .table or r.plan_of(v.u.t) != null) return r.literal(v, depth);
+        const rows = r.ev.o.tables.items(.arr)[@backingInt(v.u.t)].items;
+        for (rows) |row| if (row.kind != .string) return r.literal(v, depth);
+        const paths = try r.ev.arena.alloc(Literal, rows.len);
+        for (rows, paths) |row, *out| out.* = try r.file_path(value.as_str(&r.ev.o, row));
+        return .{ .list = paths };
     }
 
-    fn file_path(w: *SourceWriter, path: []const u8) std.mem.Allocator.Error!void {
-        try w.string(try relative(w.ev.arena, path, w.root));
+    fn file_path(r: *QueryReader, path: []const u8) std.mem.Allocator.Error!Literal {
+        const own = try relative(r.ev.arena, path, r.root);
+        return .{ .text = try r.ev.arena.dupe(u8, own) };
     }
 
-    /// False when the value has no Lua text, as a function.
-    fn literal(w: *SourceWriter, v: Value, depth: u32) LuaFailure!bool {
-        if (depth == DEPTH_MAX or w.out.items.len > SOURCE_BYTES_MAX) return false;
+    fn literal(r: *QueryReader, v: Value, depth: u32) LuaFailure!?Literal {
+        // Each literal takes a byte of the text or more.
+        if (depth == DEPTH_MAX or r.literals == SOURCE_BYTES_MAX) return null;
+        r.literals += 1;
+        const arena = r.ev.arena;
         switch (v.kind) {
-            .nil => try w.text("nil"),
-            .bool => try w.text(if (v.u.b) "true" else "false"),
-            .int => try w.out.print(w.ev.arena, "{d}", .{v.u.i}),
-            .float => {
-                if (!std.math.isFinite(v.u.f)) return false;
-                try w.out.print(w.ev.arena, "{e}", .{v.u.f});
-            },
-            .string => try w.string(value.as_str(&w.ev.o, v)),
+            .nil => return .nil,
+            .bool => return .{ .bool = v.u.b },
+            .int => return .{ .int = v.u.i },
+            .float => return .{ .float = v.u.f },
+            .string => return .{ .text = try arena.dupe(u8, value.as_str(&r.ev.o, v)) },
             .table => {
-                if (w.plan_of(v.u.t)) |plan| return w.query(plan, depth + 1);
-                if (value.is_soft_error(&w.ev.o, v)) return false;
-                try w.text("{");
-                var next: i64 = 1;
-                var more = false;
-                var it: json.Entries = .{};
-                while (it.next(&w.ev.o, v.u.t)) |entry| {
-                    if (more) try w.text(", ");
-                    more = true;
-                    switch (entry.k.kind) {
-                        .string => try w.name(value.as_str(&w.ev.o, entry.k)),
-                        .int => {
-                            if (entry.k.u.i == next) {
-                                next += 1;
-                            } else {
-                                try w.out.print(w.ev.arena, "[{d}]=", .{entry.k.u.i});
-                            }
-                        },
-                        else => return false,
-                    }
-                    if (!try w.literal(entry.v, depth + 1)) return false;
+                if (r.plan_of(v.u.t)) |plan| {
+                    const inner = try arena.create(Query);
+                    inner.* = try r.query(plan, depth + 1) orelse return null;
+                    return .{ .query = inner };
                 }
-                try w.text("}");
+                if (value.is_soft_error(&r.ev.o, v)) return null;
+                var entries: std.ArrayList(workflow_query.Entry) = .empty;
+                var in_order = true;
+                var it: json.Entries = .{};
+                while (it.next(&r.ev.o, v.u.t)) |entry| {
+                    const key: workflow_query.Key = switch (entry.k.kind) {
+                        .string => .{
+                            .name = try arena.dupe(u8, value.as_str(&r.ev.o, entry.k)),
+                        },
+                        .int => .{ .at = entry.k.u.i },
+                        else => return null,
+                    };
+                    if (key != .at or key.at != entries.items.len + 1) in_order = false;
+                    const held = try r.literal(entry.v, depth + 1) orelse return null;
+                    try entries.append(arena, .{ .key = key, .value = held });
+                }
+                if (!in_order) return .{ .table = entries.items };
+                const list = try arena.alloc(Literal, entries.items.len);
+                for (entries.items, list) |entry, *out| out.* = entry.value;
+                return .{ .list = list };
             },
-            else => return false,
+            else => return null,
         }
-        return true;
-    }
-
-    fn text(w: *SourceWriter, bytes: []const u8) std.mem.Allocator.Error!void {
-        try w.out.appendSlice(w.ev.arena, bytes);
-    }
-
-    /// `key=`, or `["key"]=` for a key that is not a Lua name.
-    fn name(w: *SourceWriter, key: []const u8) std.mem.Allocator.Error!void {
-        if (is_name(key)) {
-            try w.text(key);
-        } else {
-            try w.text("[");
-            try w.string(key);
-            try w.text("]");
-        }
-        try w.text("=");
-    }
-
-    fn string(w: *SourceWriter, bytes: []const u8) std.mem.Allocator.Error!void {
-        const arena = w.ev.arena;
-        // Bytes of the Lua string store: the list below has its own storage.
-        try w.out.append(arena, '"');
-        for (bytes) |byte| switch (byte) {
-            '"', '\\' => try w.out.appendSlice(arena, &.{ '\\', byte }),
-            '\n' => try w.out.appendSlice(arena, "\\n"),
-            0...9, 11...31, 127 => try w.out.print(arena, "\\{d:0>3}", .{byte}),
-            else => try w.out.append(arena, byte),
-        };
-        try w.out.append(arena, '"');
     }
 };
 
@@ -567,17 +543,4 @@ fn relative(
     if (std.mem.startsWith(u8, rest, SHARED_FOLDER) and
         (rest.len == SHARED_FOLDER.len or std.fs.path.isSep(rest[SHARED_FOLDER.len]))) return path;
     return rest;
-}
-
-const KEYWORDS: std.StaticStringMap(void) = .initComptime(.{
-    .{"and"},   .{"break"},    .{"do"},     .{"else"},   .{"elseif"}, .{"end"},   .{"false"},
-    .{"for"},   .{"function"}, .{"goto"},   .{"if"},     .{"in"},     .{"local"}, .{"nil"},
-    .{"not"},   .{"or"},       .{"repeat"}, .{"return"}, .{"then"},   .{"true"},  .{"until"},
-    .{"while"},
-});
-
-fn is_name(key: []const u8) bool {
-    if (key.len == 0 or std.ascii.isDigit(key[0])) return false;
-    for (key) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
-    return !KEYWORDS.has(key);
 }

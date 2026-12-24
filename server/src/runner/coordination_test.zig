@@ -1866,6 +1866,15 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
     const one = try main_coord.workflow_call(arena, "{\"action\":\"catalog\",\"match\":\"solo\"}");
     try testing.expect(std.mem.find(u8, one.text, call_text) != null);
 
+    // Lua text of a caller is no query.
+    const with_text = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"solo\",\"args\":{\"task\":\"x\"}," ++
+            "\"context\":\"[{\\\"key\\\":\\\"n\\\",\\\"source\\\":\\\"msg{}\\\"}]\"}",
+    );
+    try testing.expect(with_text.failed);
+    try testing.expectEqual(0, host.scheduler.actor.entries.items.len);
+
     const r_start = try call_with_host(
         &host,
         &main_coord,

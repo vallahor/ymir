@@ -16,6 +16,7 @@ const agent_tools = @import("../agent/tools.zig");
 const seam = @import("../runner/agent.zig");
 const codemode = @import("codemode.zig");
 const helpers = @import("helpers.zig");
+const capability = @import("capability.zig");
 const catalog_module = @import("catalog.zig");
 const Stream = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
@@ -89,6 +90,8 @@ spec: SpecTests = .{},
 test_harness: ?*@import("../harness/harness.zig") = null,
 /// The caller is a consultant run: it never speculates.
 consultant: bool = false,
+/// The limit of one item of the workflow `context`.
+context_timeout_ms: u32 = CONTEXT_TIMEOUT_MS,
 
 /// The initial preference and the last setting published during the session.
 bash_preferred: bool = true,
@@ -249,18 +252,24 @@ pub fn run_context(
         .stop = stop,
         .approval = null,
     };
-    var symbols_gate: SymbolsGate = undefined;
-    const link: ?helpers.Coordination = if (tool.coordination) |inner| link: {
-        symbols_gate = .{ .policy = &policy, .inner = inner };
-        break :link .{ .context = &symbols_gate, .call = SymbolsGate.call };
-    } else null;
-    return codemode.run(tool.gpa, arena, tool.catalog, code, .{
+    var gate: ContextGate = .{
+        .policy = &policy,
+        .inner = tool.coordination,
+        .catalog = tool.catalog,
+        .root = tool.root(),
+    };
+    const link: ?helpers.Coordination = if (tool.coordination != null)
+        .{ .context = &gate, .call = ContextGate.call }
+    else
+        null;
+    const guarded = try std.mem.concat(arena, u8, &.{ CONTEXT_ENV, code });
+    return codemode.run(tool.gpa, arena, tool.catalog, guarded, .{
         .params = params_json,
         .stop = stop,
         .parent_call_id = id,
         .io = tool.io,
-        .timeout_ms = CONTEXT_TIMEOUT_MS,
-        .gate = policy.evaluator_gate(),
+        .timeout_ms = tool.context_timeout_ms,
+        .gate = gate.evaluator_gate(),
         .coordination = link,
         .virtual_handles = tool.virtual_handles,
         .env = tool.env,
@@ -272,11 +281,59 @@ pub fn run_context(
     });
 }
 
-/// The evaluator has no policy check for symbols{}, which gives source text: here its paths pass
-/// the check of a grep{} of the same paths.
-const SymbolsGate = struct {
+const READ_ONLY = "workflow context: only files, symbols, grep and read run here";
+const OUTSIDE = "workflow context: the path is outside the checkout of this agent";
+const UNREADABLE = "workflow context: the policy check could not read the arguments";
+const UNCHECKED = "workflow context: files that this agent may not read are in the scope, or " ++
+    "the scope is too large to check; give a narrower path=";
+/// The files of one scope that the gate checks.
+const FILES_MAX: u32 = 1 << 16;
+/// The files that the gate leaves out of one query.
+const DENIED_MAX: u32 = 64;
+/// The only globals of an item.
+const CONTEXT_ENV = "local _ENV = {files=files, symbols=symbols, grep=grep, read=read, " ++
+    "params=params}\n";
+
+/// The calls of the workflow `context`: the read tools, on paths in the checkout. The evaluator
+/// has no policy check for files{} and symbols{}, which give names and source text: here their
+/// paths pass the check of a grep{} of the same paths, and a denied file is out of the query.
+const ContextGate = struct {
     policy: *NestedPolicy,
-    inner: helpers.Coordination,
+    inner: ?helpers.Coordination,
+    catalog: catalog_module.Catalog,
+    /// The checkout of the agent.
+    root: []const u8,
+
+    fn evaluator_gate(gate: *ContextGate) codemode.Gate {
+        return .{
+            .context = gate,
+            .check = check,
+            .ended = ended,
+            .bound_mode = gate.policy.gate.bound_mode(),
+        };
+    }
+
+    fn check(
+        context: *anyopaque,
+        arena: Allocator,
+        name: []const u8,
+        args_json: []const u8,
+        number: u32,
+    ) Allocator.Error!codemode.GateCheck {
+        const gate: *ContextGate = @ptrCast(@alignCast(context));
+        const tool = std.meta.stringToEnum(enum { read, grep }, name);
+        if (tool == null) return .{ .refused = READ_ONLY };
+        const paths = try paths_of(arena, args_json) orelse return .{ .refused = UNREADABLE };
+        for (paths) |path| {
+            if (!try gate.inside(arena, path)) return .{ .refused = OUTSIDE };
+        }
+        return NestedPolicy.check(gate.policy, arena, name, args_json, number);
+    }
+
+    fn ended(context: *anyopaque, name: []const u8, args_json: []const u8, text: []const u8) void {
+        const gate: *ContextGate = @ptrCast(@alignCast(context));
+        NestedPolicy.ended(gate.policy, name, args_json, text);
+    }
 
     fn call(
         context: *anyopaque,
@@ -286,48 +343,204 @@ const SymbolsGate = struct {
         stop: *const std.atomic.Value(bool),
         deadline_ms: ?i64,
     ) Allocator.Error!catalog_module.Result {
-        const gate: *SymbolsGate = @ptrCast(@alignCast(context));
-        if (helper == .symbols) {
-            const refused = try gate.refusal(arena, args_json);
-            if (refused.len > 0) return .{ .text = refused, .failed = true };
-        }
-        return gate.inner.call(gate.inner.context, arena, helper, args_json, stop, deadline_ms);
+        const gate: *ContextGate = @ptrCast(@alignCast(context));
+        const scoped: Scoped = switch (helper) {
+            .files, .symbols => try gate.scoped_args(arena, args_json, stop, deadline_ms),
+            else => .{ .refused = READ_ONLY },
+        };
+        const inner = gate.inner.?;
+        return switch (scoped) {
+            .refused => |text| .{ .text = text, .failed = true },
+            .args => |args| inner.call(inner.context, arena, helper, args, stop, deadline_ms),
+        };
     }
 
-    fn refusal(
-        gate: *SymbolsGate,
+    const Scoped = union(enum) { args: []const u8, refused: []const u8 };
+
+    /// The arguments with the files that this agent may not read out of each query, also of a
+    /// query in a field: a name can come back in any column or group, so the rows are too late.
+    fn scoped_args(
+        gate: *ContextGate,
         arena: Allocator,
         args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+        deadline_ms: ?i64,
+    ) Allocator.Error!Scoped {
+        const Json = std.json.Value;
+        var top = std.json.parseFromSliceLeaky(Json, arena, args_json, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .refused = UNREADABLE },
+            };
+        if (top != .object or !top.object.contains("from")) return .{ .refused = UNREADABLE };
+        // The arguments have a limited size, and each value is taken once.
+        var left: std.ArrayList(*Json) = .empty;
+        try left.append(arena, &top);
+        while (left.pop()) |value| switch (value.*) {
+            .object => |*object| {
+                if (object.contains("from")) {
+                    const refused = try gate.narrow(arena, object, stop, deadline_ms);
+                    if (refused.len > 0) return .{ .refused = refused };
+                }
+                for (object.values()) |*held| try left.append(arena, held);
+            },
+            .array => |array| for (array.items) |*held| try left.append(arena, held),
+            else => {},
+        };
+        return .{ .args = try std.json.Stringify.valueAlloc(arena, top, .{}) };
+    }
+
+    /// Takes the denied files out of the `glob` of one query; the text of a refusal, or "".
+    fn narrow(
+        gate: *ContextGate,
+        arena: Allocator,
+        query: *std.json.ObjectMap,
+        stop: *const std.atomic.Value(bool),
+        deadline_ms: ?i64,
     ) Allocator.Error![]const u8 {
+        const given = .{
+            .path = query.get("path") orelse .null,
+            .paths = query.get("paths") orelse .null,
+        };
+        const scope_json = try std.json.Stringify.valueAlloc(arena, given, .{});
+        const paths = try paths_of(arena, scope_json) orelse return UNREADABLE;
+        for (paths) |one| {
+            const args = try std.json.Stringify.valueAlloc(arena, .{
+                .pattern = ".",
+                .path = one,
+            }, .{});
+            const checked = try check(gate, arena, "grep", args, 0);
+            if (checked.refused.len > 0) return checked.refused;
+        }
+        const access = try gate.catalog.access(arena) orelse return "";
+        const filter: capability.ReadFilter = try .init(arena, access.profile, access.policy);
+        const depth = query.get("depth");
+        const all = try gate.denied_files(arena, &filter, .{
+            .path = paths,
+            .depth = depth,
+        }, stop, deadline_ms) orelse return UNCHECKED;
+        if (all.len == 0) return "";
+        // A folder row of `depth` has no glob.
+        if (depth != null or all.len > DENIED_MAX) return UNCHECKED;
+        var without: std.ArrayList(u8) = .empty;
+        for (all) |path| {
+            // A mark in the name makes a pattern.
+            if (std.mem.findAny(u8, path, "*?[]{},!\\") != null) return UNCHECKED;
+            try without.print(arena, ",!{s}", .{path});
+        }
+        const given_glob = query.get("glob") orelse .null;
+        const glob = switch (given_glob) {
+            .string => |text| try std.mem.concat(arena, u8, &.{ text, without.items }),
+            // The scan reads only a text here: a list selects each file.
+            .null, .array => without.items[1..],
+            else => return UNREADABLE,
+        };
+        // The scan can put the folder of `path` before a glob: prove that no denied file is left.
+        const rest = try gate.denied_files(arena, &filter, .{
+            .path = paths,
+            .glob = glob,
+        }, stop, deadline_ms) orelse return UNCHECKED;
+        if (rest.len > 0) return UNCHECKED;
+        try query.put(arena, "glob", .{ .string = glob });
+        return "";
+    }
+
+    /// The arguments of the list call; a null field is left out, as a null `depth` matches none.
+    const ListArgs = struct {
+        from: []const u8 = "files",
+        path: []const []const u8,
+        glob: ?[]const u8 = null,
+        depth: ?std.json.Value = null,
+        select: []const []const u8 = &.{"path"},
+        _rows_limit: u32 = FILES_MAX,
+    };
+
+    /// The files of a scope that this agent may not read; null: the list is not complete.
+    fn denied_files(
+        gate: *ContextGate,
+        arena: Allocator,
+        filter: *const capability.ReadFilter,
+        list_args: ListArgs,
+        stop: *const std.atomic.Value(bool),
+        deadline_ms: ?i64,
+    ) Allocator.Error!?[]const []const u8 {
+        const inner = gate.inner.?;
+        const args = try std.json.Stringify.valueAlloc(arena, list_args, .{
+            .emit_null_optional_fields = false,
+        });
+        const listed = try inner.call(inner.context, arena, .files, args, stop, deadline_ms);
+        const List = struct {
+            total: u64,
+            partial: bool,
+            rows: []const struct { path: []const u8 },
+        };
+        if (listed.failed) return null;
+        const list = std.json.parseFromSliceLeaky(List, arena, listed.details_json, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (list.partial or list.rows.len != list.total) return null;
+        var denied: std.ArrayList([]const u8) = .empty;
+        for (list.rows) |row| {
+            const full = try std.fs.path.resolveAlloc(arena, &.{ gate.root, row.path });
+            if (!try filter.allows(arena, full)) try denied.append(arena, row.path);
+        }
+        return denied.items;
+    }
+
+    /// The paths of a call, or the whole checkout; null: they have no known form.
+    fn paths_of(arena: Allocator, args_json: []const u8) Allocator.Error!?[]const []const u8 {
         const Scope = struct { path: std.json.Value = .null, paths: std.json.Value = .null };
         const scope = std.json.parseFromSliceLeaky(Scope, arena, args_json, .{
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return "symbols: the policy check could not read the arguments",
+            else => return null,
         };
-        const whole = scope.path == .null and scope.paths == .null;
-        const given = [_]std.json.Value{
-            if (whole) .{ .string = "." } else scope.path,
-            scope.paths,
+        var paths: std.ArrayList([]const u8) = .empty;
+        for ([_]std.json.Value{ scope.path, scope.paths }) |value| switch (value) {
+            .null => {},
+            .string => |path| try paths.append(arena, path),
+            .array => |array| for (array.items) |item| {
+                if (item != .string) return null;
+                try paths.append(arena, item.string);
+            },
+            else => return null,
         };
-        for (given) |value| {
-            const one = [_]std.json.Value{value};
-            const list: []const std.json.Value = switch (value) {
-                .null => continue,
-                .array => |array| array.items,
-                else => &one,
-            };
-            for (list) |path| {
-                const args = try std.json.Stringify.valueAlloc(arena, .{
-                    .pattern = ".",
-                    .path = path,
-                }, .{});
-                const checked = try NestedPolicy.check(gate.policy, arena, "grep", args, 0);
-                if (checked.refused.len > 0) return checked.refused;
-            }
-        }
-        return "";
+        if (paths.items.len == 0) try paths.append(arena, ".");
+        return paths.items;
+    }
+
+    /// `path` is in the checkout, by its text and by the file that its links reach.
+    fn inside(gate: *const ContextGate, arena: Allocator, path: []const u8) Allocator.Error!bool {
+        if (gate.root.len == 0 or std.mem.startsWith(u8, path, "~")) return false;
+        const io = gate.policy.io.?;
+        const cwd = std.Io.Dir.cwd();
+        const top = try std.fs.path.resolveAlloc(arena, &.{gate.root});
+        const real_top = cwd.realPathFileAlloc(io, top, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        const full = try std.fs.path.resolveAlloc(arena, &.{ top, path });
+        if (!is_below(full, top) and !is_below(full, real_top)) return false;
+        const joined = if (std.fs.path.isAbsolute(path))
+            path
+        else
+            try std.fs.path.join(arena, &.{ top, path });
+        const real = cwd.realPathFileAlloc(io, joined, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The tool says that the path is missing; any other fault proves nothing.
+            error.FileNotFound => return true,
+            else => return false,
+        };
+        return is_below(real, real_top);
+    }
+
+    fn is_below(path: []const u8, top: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, top)) return false;
+        return path.len == top.len or std.fs.path.isSep(path[top.len]);
     }
 };
 

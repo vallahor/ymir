@@ -634,10 +634,17 @@ fn workflow_context_notice(
     arena: std.mem.Allocator,
     db: @import("../store/sqlite.zig").Db,
     run_row: SubagentRun,
+    message_log: *MessageLog,
     tool: *AgentTool,
 ) std.mem.Allocator.Error![]const u8 {
     const data = workflow_context.of_run(arena, db, run_row) catch |err|
         return arena.print("workflow context: not available ({t})", .{err});
+    if (data.len == 0) return "";
+    const stored_at = message_log.notice_at(workflow_context.HEAD) catch |err| at: {
+        std.log.warn("workflow context: sent again, the transcript is not readable: {t}", .{err});
+        break :at null;
+    };
+    if (!workflow_context.due(run_row, stored_at)) return "";
     const stop: std.atomic.Value(bool) = .init(false);
     return workflow_context.packet(arena, tool, data, handoff_bytes_max(), &stop);
 }
@@ -2118,11 +2125,12 @@ pub fn run(
             );
             if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
         }
-        if (coordinated and workflow_context.due(run_row)) {
+        if (coordinated) {
             const notice = try workflow_context_notice(
                 arena,
                 coordination.db,
                 run_row,
+                &message_log,
                 &session_catalog.codemode,
             );
             if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });

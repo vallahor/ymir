@@ -614,7 +614,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try run.set(actor.gpa, "report_git", "");
                     try run.set(actor.gpa, "report_red_green", "");
                     actor.requeue(r.run);
-                    run.context_due = r.rework;
+                    if (r.rework) run.context_due_ms = now_ms;
                     try out.add(.{ .persist = r.run });
                 },
                 .queued => if (run.wait_kind == .limit) {
@@ -1434,7 +1434,6 @@ fn requeue(actor: *Actor, index: u32) void {
     const entry = &actor.entries.items[index];
     const run = &entry.run;
     run.state = .queued;
-    run.context_due = false;
     run.retry_at = 0;
     run.wait_kind = .none;
     run.pause_cause = .manual;

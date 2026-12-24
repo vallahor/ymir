@@ -2849,7 +2849,6 @@ fn try_failover(
             run.nudged = false;
             run.no_done_nudged = false;
             run.resume_task = false;
-            run.context_due = false;
             run.state = .queued;
             run.retry_at = 0;
             run.wait_kind = .none;
