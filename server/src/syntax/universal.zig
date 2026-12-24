@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const TestBlocks = @import("test_blocks.zig");
+const import_config = @import("import_config.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const Stop = @import("../search/stop.zig");
@@ -1007,10 +1008,28 @@ pub fn extract_imports(
     tree: *const ts.Tree,
     builtin: grammars.Builtin,
 ) Allocator.Error![]const ImportRow {
+    return extract_imports_with_config(arena, path, source, tree, builtin, null);
+}
+
+/// Extracts normalized import rows using a preloaded `ImportConfig` (for runtime-overridable
+/// alias rules without per-file ZON parsing).
+pub fn extract_imports_with_config(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    builtin: grammars.Builtin,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error![]const ImportRow {
     var rows: std.ArrayList(ImportRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     const blocks: TestBlocks = try .find(arena, builtin, tree, source);
+    var alias_rule_loaded = config != null;
+    var alias_rule: ?import_config.LangRule = if (config) |cfg|
+        cfg.get(@tagName(builtin))
+    else
+        null;
 
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
@@ -1018,6 +1037,14 @@ pub fn extract_imports(
         const k = ts.kind(node);
         if (try extract_import_node(arena, path, source, node, k, builtin)) |found| {
             var row = found;
+            if (row.alias.len == 0) {
+                if (!alias_rule_loaded) {
+                    alias_rule_loaded = true;
+                    const cfg = try import_config.ImportConfig.load_default(arena);
+                    alias_rule = cfg.get(@tagName(builtin));
+                }
+                if (alias_rule) |*rule| apply_import_alias_rule(node, source, &row, rule);
+            }
             row.test_block = blocks.at(row.line);
             try rows.append(arena, row);
         }
@@ -1046,7 +1073,7 @@ pub fn extract_imports_with_fallback_info(
 ) Allocator.Error!ImportsFallbackResult {
     var parser: ReusedParser = .{};
     defer parser.deinit();
-    return extract_imports_with_parser(arena, &parser, path, source, stop);
+    return extract_imports_with_parser(arena, &parser, path, source, null, stop);
 }
 
 pub fn extract_imports_with_parser(
@@ -1054,6 +1081,7 @@ pub fn extract_imports_with_parser(
     parser: *ReusedParser,
     path: []const u8,
     source: []const u8,
+    config: ?*const import_config.ImportConfig,
     stop: ?Stop,
 ) Allocator.Error!ImportsFallbackResult {
     const bounded = if (source.len > SOURCE_BYTES_MAX) source[0..SOURCE_BYTES_MAX] else source;
@@ -1063,7 +1091,14 @@ pub fn extract_imports_with_parser(
         if (parser.parse(builtin, bounded, stop)) |tree| {
             defer ts.ts_tree_delete(tree);
             return .{
-                .rows = try extract_imports(arena, path, bounded, tree, builtin),
+                .rows = try extract_imports_with_config(
+                    arena,
+                    path,
+                    bounded,
+                    tree,
+                    builtin,
+                    config,
+                ),
                 .used_fallback = false,
                 .parse_failed = false,
             };
@@ -1127,15 +1162,30 @@ pub fn extract_into_facts(
     tree: *const ts.Tree,
     builtin: grammars.Builtin,
     type_nodes: []const ts.Node,
+    config: ?*const import_config.ImportConfig,
 ) Allocator.Error!IntoFacts {
     var imports: std.ArrayList(ImportRow) = .empty;
     var bindings: std.ArrayList(Binding) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
+    var alias_rule_loaded = config != null;
+    var alias_rule: ?import_config.LangRule = if (config) |cfg|
+        cfg.get(@tagName(builtin))
+    else
+        null;
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and imports.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
-        if (try extract_import_node(arena, path, source, node, ts.kind(node), builtin)) |row| {
+        if (try extract_import_node(arena, path, source, node, ts.kind(node), builtin)) |found| {
+            var row = found;
+            if (row.alias.len == 0) {
+                if (!alias_rule_loaded) {
+                    alias_rule_loaded = true;
+                    const cfg = try import_config.ImportConfig.load_default(arena);
+                    alias_rule = cfg.get(@tagName(builtin));
+                }
+                if (alias_rule) |*rule| apply_import_alias_rule(node, source, &row, rule);
+            }
             const index: u32 = @intCast(imports.items.len);
             try imports.append(arena, row);
             try bind_import(arena, source, node, row, index, &bindings);
@@ -1188,7 +1238,7 @@ fn bind_import(
     index: u32,
     bindings: *std.ArrayList(Binding),
 ) Allocator.Error!void {
-    if (row.alias.len > 0) {
+    if (row.kind == .zig_import and row.alias.len > 0) {
         return bindings.append(arena, .{
             .name = row.alias,
             .original = row.alias,
@@ -2751,6 +2801,87 @@ fn extract_import_node(
         },
         else => return null,
     }
+}
+
+fn apply_import_alias_rule(
+    node: ts.Node,
+    source: []const u8,
+    row: *ImportRow,
+    rule: *const import_config.LangRule,
+) void {
+    if (row.alias.len > 0) return;
+    if (rule.alias_fields.len == 0 and rule.alias_nodes.len == 0) return;
+
+    var cursor = ts.ts_tree_cursor_new(node);
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    walk: while (visited < 32) : (visited += 1) {
+        const cur = ts.ts_tree_cursor_current_node(&cursor);
+        const cur_kind = ts.kind(cur);
+        const is_stop = slice_contains(rule.alias_stop_nodes, cur_kind);
+        if (is_stop and ts.ts_node_eq(cur, node)) return;
+        if (!is_stop) {
+            for (rule.alias_fields) |field| {
+                const alias_n = ts.ts_node_child_by_field_name(cur, field.ptr, @intCast(field.len));
+                if (!ts.ts_node_is_null(alias_n)) {
+                    row.alias = std.mem.trim(u8, ts.text(alias_n, source), " \t\r\n");
+                    if (rule.unwrap_alias_target) {
+                        if (unwrap_target_node(cur, alias_n, rule.target_fields)) |target_n| {
+                            row.target = std.mem.trim(u8, ts.text(target_n, source), " \t\r\n;");
+                        }
+                    }
+                    return;
+                }
+            }
+            if (slice_contains(rule.alias_nodes, cur_kind)) {
+                if (first_named_child(cur, null)) |id_n| {
+                    row.alias = std.mem.trim(u8, ts.text(id_n, source), " \t\r\n");
+                    return;
+                }
+            }
+            if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        }
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+            if (ts.ts_node_eq(ts.ts_tree_cursor_current_node(&cursor), node)) break :walk;
+        }
+    }
+}
+
+fn unwrap_target_node(
+    cur: ts.Node,
+    alias_n: ts.Node,
+    target_fields: []const []const u8,
+) ?ts.Node {
+    for (target_fields) |field| {
+        const target_n = ts.ts_node_child_by_field_name(cur, field.ptr, @intCast(field.len));
+        if (!ts.ts_node_is_null(target_n)) return target_n;
+    }
+    if (target_fields.len == 0) {
+        return first_named_child(cur, alias_n);
+    }
+    return null;
+}
+
+fn first_named_child(node: ts.Node, skip: ?ts.Node) ?ts.Node {
+    const count = ts.ts_node_named_child_count(node);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const child = ts.ts_node_named_child(node, i);
+        if (ts.ts_node_is_null(child)) continue;
+        if (skip) |s| {
+            if (ts.ts_node_eq(child, s)) continue;
+        }
+        return child;
+    }
+    return null;
+}
+
+fn slice_contains(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
 }
 
 fn first_string_child(

@@ -1,6 +1,8 @@
 const std = @import("std");
 const testing = std.testing;
 const dep_graph = @import("dep_graph.zig");
+const import_config = @import("../syntax/import_config.zig");
+const tree_module = @import("tree.zig");
 
 fn write_file(io: std.Io, dir: std.Io.Dir, rel: []const u8, content: []const u8) !void {
     if (std.mem.lastIndexOfScalar(u8, rel, '/')) |slash| {
@@ -1355,5 +1357,678 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
         try testing.expect(!whole.failed);
         try testing.expectEqual(@as(usize, 0), whole.rows_text.len);
         try testing.expect(std.mem.find(u8, whole.note, "ping") != null);
+    }
+}
+
+test "dep_graph: cross-language imports, D8 is_external, folders, and dynamic zon overrides" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Go: go.mod module prefix -> package folder, resolved_dir == resolved_path, into=
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "go.mod", "module example.com/app\n\ngo 1.22\n");
+        try write_file(io, tmp.dir, "pkg/kit/pack.go",
+            \\package kit
+            \\func Pack() int { return 1 }
+            \\
+        );
+        try write_file(io, tmp.dir, "pkg/kit/sub/other.go",
+            \\package sub
+            \\func Pack() int { return 2 }
+            \\
+        );
+        try write_file(io, tmp.dir, "cmd/main.go",
+            \\package main
+            \\import (
+            \\    "fmt"
+            \\    k "example.com/app/pkg/kit"
+            \\)
+            \\func main() { fmt.Println(k.Pack()) }
+            \\
+        );
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "cmd/main.go",
+        }, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 2), res.total);
+        var saw_kit = false;
+        var saw_fmt = false;
+        for (res.rows) |r| {
+            const target = r.get("target").?.string;
+            if (std.mem.eql(u8, target, "example.com/app/pkg/kit")) {
+                try testing.expectEqualStrings("pkg/kit", r.get("resolved_path").?.string);
+                try testing.expectEqualStrings("pkg/kit", r.get("resolved_dir").?.string);
+                try testing.expectEqualStrings("k", r.get("alias").?.string);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_kit = true;
+            } else if (std.mem.eql(u8, target, "fmt")) {
+                try testing.expectEqualStrings("", r.get("resolved_path").?.string);
+                try testing.expect(r.get("is_external").?.boolean);
+                saw_fmt = true;
+            }
+        }
+        try testing.expect(saw_kit and saw_fmt);
+
+        const into_res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"cmd/main.go\",\"into\":\"pkg/kit\"}",
+        );
+        try testing.expect(!into_res.failed);
+        const hit_pack = std.mem.find(u8, into_res.rows_text, "import pkg/kit/pack.Pack\n");
+        try testing.expect(hit_pack != null);
+        try testing.expect(std.mem.find(u8, into_res.rows_text, "sub/other") == null);
+    }
+
+    // 2. Rust: Cargo.toml + crate::/super::/self:: + use ... as alias + D8 + into=
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "Cargo.toml",
+            \\[package]
+            \\name = "demo-app"
+            \\version = "0.1.0"
+            \\
+        );
+        try write_file(io, tmp.dir, "src/lib.rs", "pub mod kit;\npub mod sub;\n");
+        try write_file(io, tmp.dir, "src/kit.rs", "pub fn pack() -> i32 { 1 }\n");
+        try write_file(io, tmp.dir, "src/sub/mod.rs",
+            \\pub mod child;
+            \\use crate::kit::pack as p;
+            \\use self::child::work;
+            \\use crate::missing::nope;
+            \\pub fn entry() { p(); work(); }
+            \\
+        );
+        try write_file(io, tmp.dir, "src/sub/child.rs",
+            \\use super::entry;
+            \\use demo_app::kit::pack;
+            \\pub fn work() { entry(); pack(); }
+            \\
+        );
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/sub",
+        }, .{});
+        try testing.expect(!res.failed);
+        var saw_crate = false;
+        var saw_self = false;
+        var saw_super = false;
+        var saw_pkg = false;
+        var saw_missing = false;
+        for (res.rows) |r| {
+            const target = r.get("target").?.string;
+            const resolved = r.get("resolved_path").?.string;
+            const is_ext = r.get("is_external").?.boolean;
+            if (std.mem.eql(u8, target, "crate::kit::pack")) {
+                try testing.expectEqualStrings("src/kit.rs", resolved);
+                try testing.expectEqualStrings("p", r.get("alias").?.string);
+                try testing.expect(!is_ext);
+                saw_crate = true;
+            } else if (std.mem.eql(u8, target, "self::child::work")) {
+                try testing.expectEqualStrings("src/sub/child.rs", resolved);
+                try testing.expect(!is_ext);
+                saw_self = true;
+            } else if (std.mem.eql(u8, target, "super::entry")) {
+                try testing.expectEqualStrings("src/sub/mod.rs", resolved);
+                try testing.expect(!is_ext);
+                saw_super = true;
+            } else if (std.mem.eql(u8, target, "demo_app::kit::pack")) {
+                try testing.expectEqualStrings("src/kit.rs", resolved);
+                try testing.expect(!is_ext);
+                saw_pkg = true;
+            } else if (std.mem.eql(u8, target, "crate::missing::nope")) {
+                try testing.expectEqualStrings("", resolved);
+                try testing.expect(!is_ext);
+                saw_missing = true;
+            }
+        }
+        try testing.expect(saw_crate and saw_self and saw_super and saw_pkg and saw_missing);
+
+        const into_res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"src/sub/mod.rs\",\"into\":\"src/kit.rs\"}",
+        );
+        try testing.expect(!into_res.failed);
+        try testing.expect(std.mem.find(u8, into_res.rows_text, "import src/kit.pack\n") != null);
+    }
+
+    // 3. Python: absolute dotted module + import x as y + missing relative import D8
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "pkg/__init__.py", "");
+        try write_file(io, tmp.dir, "pkg/util.py", "def run(): pass\n");
+        try write_file(io, tmp.dir, "pkg/app.py",
+            \\import os
+            \\import pkg.util as u
+            \\from .missing import nope
+            \\
+        );
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "pkg/app.py",
+        }, .{});
+        try testing.expect(!res.failed);
+        var saw_os = false;
+        var saw_util = false;
+        var saw_missing = false;
+        for (res.rows) |r| {
+            const target = r.get("target").?.string;
+            if (std.mem.eql(u8, target, "os")) {
+                try testing.expectEqualStrings("", r.get("resolved_path").?.string);
+                try testing.expect(r.get("is_external").?.boolean);
+                saw_os = true;
+            } else if (std.mem.eql(u8, target, "pkg.util")) {
+                try testing.expectEqualStrings("pkg/util.py", r.get("resolved_path").?.string);
+                try testing.expectEqualStrings("u", r.get("alias").?.string);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_util = true;
+            } else if (std.mem.eql(u8, target, ".missing")) {
+                try testing.expectEqualStrings("", r.get("resolved_path").?.string);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_missing = true;
+            }
+        }
+        try testing.expect(saw_os and saw_util and saw_missing);
+    }
+
+    // 4. TS/JS: D8 missing relative + tsconfig.json paths + package.json imports + import * as x
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "tsconfig.json",
+            \\{
+            \\  "compilerOptions": {
+            \\    "baseUrl": ".",
+            \\    "paths": {
+            \\      "@/*": ["src/*"]
+            \\    }
+            \\  }
+            \\}
+            \\
+        );
+        try write_file(io, tmp.dir, "package.json",
+            \\{
+            \\  "name": "web-demo",
+            \\  "imports": {
+            \\    "#cfg": "./src/cfg.js"
+            \\  }
+            \\}
+            \\
+        );
+        try write_file(io, tmp.dir, "src/kit.ts", "export function go() {}\n");
+        try write_file(io, tmp.dir, "src/cfg.js", "export const PORT = 8080;\n");
+        try write_file(io, tmp.dir, "src/app.ts",
+            \\import * as kit from "@/kit";
+            \\import { PORT } from "#cfg";
+            \\import { nope } from "./missing";
+            \\import fs from "node:fs";
+            \\
+        );
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!res.failed);
+        var saw_kit = false;
+        var saw_cfg = false;
+        var saw_missing = false;
+        var saw_fs = false;
+        for (res.rows) |r| {
+            const target = r.get("target").?.string;
+            if (std.mem.eql(u8, target, "@/kit")) {
+                try testing.expectEqualStrings("src/kit.ts", r.get("resolved_path").?.string);
+                try testing.expectEqualStrings("kit", r.get("alias").?.string);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_kit = true;
+            } else if (std.mem.eql(u8, target, "#cfg")) {
+                try testing.expectEqualStrings("src/cfg.js", r.get("resolved_path").?.string);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_cfg = true;
+            } else if (std.mem.eql(u8, target, "./missing")) {
+                try testing.expectEqualStrings("", r.get("resolved_path").?.string);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_missing = true;
+            } else if (std.mem.eql(u8, target, "node:fs")) {
+                try testing.expectEqualStrings("", r.get("resolved_path").?.string);
+                try testing.expect(r.get("is_external").?.boolean);
+                saw_fs = true;
+            }
+        }
+        try testing.expect(saw_kit and saw_cfg and saw_missing and saw_fs);
+    }
+
+    // 5. Lua, Java, PHP, C#
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "a/b.lua", "return {}\n");
+        try write_file(io, tmp.dir, "lua/c/d/init.lua", "return {}\n");
+        try write_file(io, tmp.dir, "main.lua",
+            \\local b = require("a.b")
+            \\local d = require("c.d")
+            \\
+        );
+        try write_file(io, tmp.dir, "src/main/java/com/example/Service.java",
+            \\package com.example;
+            \\public class Service {}
+            \\
+        );
+        try write_file(io, tmp.dir, "src/main/java/com/example/App.java",
+            \\package com.example;
+            \\import com.example.Service;
+            \\public class App {}
+            \\
+        );
+        try write_file(io, tmp.dir, "composer.json",
+            \\{
+            \\  "autoload": {
+            \\    "psr-4": {
+            \\      "App\\": "src/"
+            \\    }
+            \\  }
+            \\}
+            \\
+        );
+        try write_file(
+            io,
+            tmp.dir,
+            "src/Http/Controller.php",
+            "<?php\nnamespace App\\Http;\nclass Controller {}\n",
+        );
+        try write_file(io, tmp.dir, "index.php", "<?php\nuse App\\Http\\Controller as Ctrl;\n");
+        try write_file(io, tmp.dir, "Core.cs", "namespace MyApp.Core { public class X {} }\n");
+        try write_file(io, tmp.dir, "Program.cs", "using MyApp.Core;\nclass Program {}\n");
+
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = ".",
+        }, .{});
+        try testing.expect(!res.failed);
+        var saw_lua_b = false;
+        var saw_lua_d = false;
+        var saw_java = false;
+        var saw_php = false;
+        var saw_cs = false;
+        for (res.rows) |r| {
+            const path = r.get("path").?.string;
+            const target = r.get("target").?.string;
+            const resolved = r.get("resolved_path").?.string;
+            if (std.mem.eql(u8, path, "main.lua") and std.mem.eql(u8, target, "a.b")) {
+                try testing.expectEqualStrings("a/b.lua", resolved);
+                saw_lua_b = true;
+            } else if (std.mem.eql(u8, path, "main.lua") and std.mem.eql(u8, target, "c.d")) {
+                try testing.expectEqualStrings("lua/c/d/init.lua", resolved);
+                saw_lua_d = true;
+            } else if (std.mem.eql(u8, path, "src/main/java/com/example/App.java")) {
+                try testing.expectEqualStrings("src/main/java/com/example/Service.java", resolved);
+                saw_java = true;
+            } else if (std.mem.eql(u8, path, "index.php")) {
+                try testing.expectEqualStrings("src/Http/Controller.php", resolved);
+                try testing.expectEqualStrings("Ctrl", r.get("alias").?.string);
+                saw_php = true;
+            } else if (std.mem.eql(u8, path, "Program.cs")) {
+                try testing.expectEqualStrings("", resolved);
+                saw_cs = true;
+            }
+        }
+        try testing.expect(saw_lua_b and saw_lua_d and saw_java and saw_php and saw_cs);
+    }
+
+    // 6. Dynamic .zon override: <repo>/.ymir/syntax/imports.zon changes resolution at runtime
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "vendor_lua/custom/mod.lua", "return {}\n");
+        try write_file(io, tmp.dir, "app.lua", "local m = require(\"custom.mod\")\n");
+
+        // Without override, vendor_lua/ is not in default search_roots.
+        const before = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "app.lua",
+        }, .{});
+        try testing.expect(!before.failed);
+        try testing.expectEqual(@as(usize, 1), before.total);
+        try testing.expectEqualStrings("", before.rows[0].get("resolved_path").?.string);
+
+        // Add project override .ymir/syntax/imports.zon without recompiling.
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "lua",
+            \\            .styles = .{ .rooted_path },
+            \\            .separator = ".",
+            \\            .extensions = .{ ".lua" },
+            \\            .search_roots = .{ "vendor_lua" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+        const after = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "app.lua",
+        }, .{});
+        try testing.expect(!after.failed);
+        try testing.expectEqual(@as(usize, 1), after.total);
+        const after_rp = after.rows[0].get("resolved_path").?.string;
+        try testing.expectEqualStrings("vendor_lua/custom/mod.lua", after_rp);
+        try testing.expect(!after.rows[0].get("is_external").?.boolean);
+    }
+}
+test "dep_graph: negative import guards (relative, confinement, workspace, baseUrl, user tier)" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Blocker 1: relative imports never fall back to non-relative styles
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "missing.py", "X = 1\n");
+        try write_file(io, tmp.dir, "pkg/a.py", "from .missing import X\n");
+        try write_file(io, tmp.dir, "tsconfig.json",
+            \\{ "compilerOptions": { "baseUrl": ".", "paths": { "*": ["src/*"] } } }
+            \\
+        );
+        try write_file(io, tmp.dir, "src/missing.ts", "export const x = 1;\n");
+        try write_file(io, tmp.dir, "rootmod.ts", "export const r = 2;\n");
+        try write_file(io, tmp.dir, "src/sub/a.ts",
+            \\import "./missing";
+            \\import "rootmod";
+            \\
+        );
+
+        const py_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "pkg/a.py",
+        }, .{});
+        try testing.expect(!py_res.failed);
+        try testing.expectEqual(@as(usize, 1), py_res.total);
+        try testing.expectEqualStrings("", py_res.rows[0].get("resolved_path").?.string);
+        try testing.expect(!py_res.rows[0].get("is_external").?.boolean);
+
+        const ts_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/sub/a.ts",
+        }, .{});
+        try testing.expect(!ts_res.failed);
+        try testing.expectEqual(@as(usize, 2), ts_res.total);
+        var saw_missing = false;
+        var saw_rootmod = false;
+        for (ts_res.rows) |r| {
+            const t = r.get("target").?.string;
+            const rp = r.get("resolved_path").?.string;
+            if (std.mem.eql(u8, t, "./missing")) {
+                try testing.expectEqualStrings("", rp);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_missing = true;
+            } else if (std.mem.eql(u8, t, "rootmod")) {
+                // baseUrl "." resolves root-level module
+                try testing.expectEqualStrings("rootmod.ts", rp);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_rootmod = true;
+            }
+        }
+        try testing.expect(saw_missing and saw_rootmod);
+    }
+
+    // 2. Blocker 2: malicious index_files/extensions in imports.zon cannot escape repo root
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "sub/keep.txt", "ok\n");
+        try write_file(io, tmp.dir, "app.ts",
+            \\import "./sub";
+            \\import "./nope";
+            \\
+        );
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .styles = .{ .relative_path },
+            \\            .separator = "/",
+            \\            .extensions = .{ "/../../../../etc/hosts", "../sub/keep.txt" },
+            \\            .index_files = .{ "../../../../etc/hosts", "../app.ts" },
+            \\            .relative_prefixes = .{ "./", "../" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "app.ts",
+        }, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 2), res.total);
+        for (res.rows) |r| {
+            try testing.expectEqualStrings("", r.get("resolved_path").?.string);
+        }
+    }
+
+    // 3. Blocker 4: Cargo workspace member crate::x does not fall back to repo-root src/x.rs
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "Cargo.toml",
+            \\[workspace]
+            \\members = ["crates/a"]
+            \\
+        );
+        try write_file(io, tmp.dir, "src/shared.rs", "pub fn wrong() {}\n");
+        try write_file(io, tmp.dir, "crates/a/Cargo.toml",
+            \\[package]
+            \\name = "crate_a"
+            \\version = "0.1.0"
+            \\
+        );
+        try write_file(io, tmp.dir, "crates/a/src/lib.rs", "use crate::shared::wrong;\n");
+
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "crates/a/src/lib.rs",
+        }, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), res.total);
+        try testing.expectEqualStrings("", res.rows[0].get("resolved_path").?.string);
+        try testing.expect(!res.rows[0].get("is_external").?.boolean);
+    }
+
+    // 4. User-tier override (~/.ymir/syntax/imports.zon) applies and project-tier wins over it
+    {
+        var home_tmp = testing.tmpDir(.{});
+        defer home_tmp.cleanup();
+        var repo_tmp = testing.tmpDir(.{});
+        defer repo_tmp.cleanup();
+
+        try write_file(io, home_tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "lua",
+            \\            .styles = .{ .rooted_path },
+            \\            .separator = ".",
+            \\            .extensions = .{ ".lua" },
+            \\            .search_roots = .{ "user_lua" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+
+        var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const home_len = try home_tmp.dir.realPath(io, &home_buf);
+        const home_path = home_buf[0..home_len];
+        var disk: tree_module.DiskTree = .{ .io = io, .root = repo_tmp.dir };
+        const tree = disk.tree();
+
+        const user_only = try import_config.ImportConfig.load(io, arena, tree, home_path);
+        const lua_user = user_only.get("lua").?;
+        try testing.expectEqual(@as(usize, 1), lua_user.search_roots.len);
+        try testing.expectEqualStrings("user_lua", lua_user.search_roots[0]);
+
+        try write_file(io, repo_tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "lua",
+            \\            .styles = .{ .rooted_path },
+            \\            .separator = ".",
+            \\            .extensions = .{ ".lua" },
+            \\            .search_roots = .{ "project_lua" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+
+        const both = try import_config.ImportConfig.load(io, arena, tree, home_path);
+        const lua_proj = both.get("lua").?;
+        try testing.expectEqual(@as(usize, 1), lua_proj.search_roots.len);
+        try testing.expectEqualStrings("project_lua", lua_proj.search_roots[0]);
+    }
+}
+test "dep_graph: runtime alias override, file-first resolution, and malformed override note" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Runtime-overridable alias rules via <repo>/.ymir/syntax/imports.zon
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "src/lib.ts", "export const x = 1;\n");
+        try write_file(io, tmp.dir, "src/app.ts", "import * as ns from \"./lib\";\n");
+
+        // Disable alias_nodes via project override: alias should become empty at runtime.
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .styles = .{ .relative_path },
+            \\            .separator = "/",
+            \\            .extensions = .{ ".ts" },
+            \\            .relative_prefixes = .{ "./", "../" },
+            \\            .alias_nodes = .{},
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+        const disabled = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!disabled.failed);
+        try testing.expectEqual(@as(usize, 1), disabled.total);
+        try testing.expectEqualStrings("", disabled.rows[0].get("alias").?.string);
+        try testing.expectEqualStrings(
+            "src/lib.ts",
+            disabled.rows[0].get("resolved_path").?.string,
+        );
+
+        // Re-enable namespace_import via project override: alias should be "ns".
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .styles = .{ .relative_path },
+            \\            .separator = "/",
+            \\            .extensions = .{ ".ts" },
+            \\            .relative_prefixes = .{ "./", "../" },
+            \\            .alias_nodes = .{ "namespace_import" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+        const enabled = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!enabled.failed);
+        try testing.expectEqual(@as(usize, 1), enabled.total);
+        try testing.expectEqualStrings("ns", enabled.rows[0].get("alias").?.string);
+    }
+
+    // 2. File-first resolution: file+extension wins over directory index (TS and Lua)
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "src/utils.ts", "export const a = 1;\n");
+        try write_file(io, tmp.dir, "src/utils/index.ts", "export const b = 2;\n");
+        try write_file(io, tmp.dir, "src/app.ts", "import { a } from \"./utils\";\n");
+        try write_file(io, tmp.dir, "lua/mod.lua", "return 1\n");
+        try write_file(io, tmp.dir, "lua/mod/init.lua", "return 2\n");
+        try write_file(io, tmp.dir, "main.lua", "local m = require(\"mod\")\n");
+
+        const ts_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!ts_res.failed);
+        try testing.expectEqual(@as(usize, 1), ts_res.total);
+        try testing.expectEqualStrings(
+            "src/utils.ts",
+            ts_res.rows[0].get("resolved_path").?.string,
+        );
+
+        const lua_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "main.lua",
+        }, .{});
+        try testing.expect(!lua_res.failed);
+        try testing.expectEqual(@as(usize, 1), lua_res.total);
+        try testing.expectEqualStrings(
+            "lua/mod.lua",
+            lua_res.rows[0].get("resolved_path").?.string,
+        );
+    }
+
+    // 3. Malformed project imports.zon surfaces fault in result note while defaults still apply
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .bogus_field = true,
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+        try write_file(io, tmp.dir, "src/lib.ts", "export const x = 1;\n");
+        try write_file(io, tmp.dir, "src/app.ts", "import { x } from \"./lib\";\n");
+
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/app.ts",
+        }, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), res.total);
+        try testing.expectEqualStrings("src/lib.ts", res.rows[0].get("resolved_path").?.string);
+        const expected_note =
+            "imports.zon: ignored invalid override .ymir/syntax/imports.zon:";
+        try testing.expect(std.mem.find(u8, res.text, expected_note) != null);
+        try testing.expect(std.mem.find(u8, res.test_note, "bogus_field") != null);
     }
 }
