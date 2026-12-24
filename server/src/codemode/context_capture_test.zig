@@ -315,6 +315,33 @@ test "workflow context: a grep of more than one pattern runs again on the change
     try testing.expectEqual(null, std.mem.find(u8, text, "return 1;"));
 }
 
+test "workflow context: a grep filtered by test_block runs again and keeps the code rows" {
+    var caller: Checkout = undefined;
+    try caller.init(null);
+    defer caller.deinit();
+    var agent: Checkout = undefined;
+    try agent.init(null);
+    defer agent.deinit();
+    const path = "src/tested.zig";
+    try caller.write(path, "fn go() u32 {\n    return wake_me(1);\n}\n" ++
+        "test \"go\" {\n    _ = wake_me(2);\n}\n");
+    // The test is where the caller has the code.
+    try agent.write(path, "test \"go\" {\n    _ = wake_me(3);\n}\n" ++
+        "fn go() u32 {\n    return wake_me(4);\n}\n");
+    const receipt = try caller.run(
+        \\return workflow.start{name="solo", context={
+        \\  code=grep{pattern="wake_me[(]", path="src"}:where{test_block=false},
+        \\}}.text
+    );
+    try expect_part(receipt, "code: 1 rows, runs again in each agent");
+    const text = try agent.packet(caller.context, 16 << 10);
+    errdefer std.debug.print("{s}\n", .{text});
+    try expect_part(text, "return wake_me(4);");
+    for ([_][]const u8{ "wake_me(1)", "wake_me(2)", "wake_me(3)" }) |other| {
+        try testing.expectEqual(null, std.mem.find(u8, text, other));
+    }
+}
+
 test "workflow context: a read of more than one range runs again on the changed code" {
     var caller: Checkout = undefined;
     try caller.init(null);
