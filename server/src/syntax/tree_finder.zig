@@ -1207,6 +1207,18 @@ fn item_of(
         node = parent;
     }
     const own = if (ts.ts_node_named_child_count(node) == 0) declaration_of(node) else node;
+    // A typeless `function_definition` inside a `compound_statement` is a block macro
+    // invocation (e.g. `for_each(i, xs) { ... }`), never a function or constructor definition.
+    if (std.mem.eql(u8, ts.kind(own), "function_definition") and
+        ts.ts_node_is_null(ts.ts_node_child_by_field_name(own, "type", 4)))
+    {
+        const parent = ts.ts_node_parent(own);
+        if (!ts.ts_node_is_null(parent) and
+            std.mem.eql(u8, ts.kind(parent), "compound_statement"))
+        {
+            return null;
+        }
+    }
     const declared = parsed.item_kind(captures[at].index) orelse
         try kind_of(arena, kinds, own, parsed.values);
     // A bare name inside an enumeration is one of its members, not the enumeration.
@@ -1956,7 +1968,12 @@ test "syntax finder: D24 cpp pointer declarator name and macro invocation filter
         \\int Counter::total = 0;
         \\Node *t = nullptr;
         \\MY_MACRO(x);
-        \\int run(Node *p) { return p->v; }
+        \\int run(Node *p) {
+        \\    for_each_item(i, p) {
+        \\        p->v += i;
+        \\    }
+        \\    return p->v;
+        \\}
         \\
     ;
     const defs = (try source_finder.defs(arena, "a.cpp", cpp_src)) orelse
@@ -1969,6 +1986,7 @@ test "syntax finder: D24 cpp pointer declarator name and macro invocation filter
     for (defs) |d| {
         try testing.expect(!std.mem.startsWith(u8, d.name, "*"));
         try testing.expect(!std.mem.eql(u8, d.name, "MY_MACRO"));
+        try testing.expect(!std.mem.eql(u8, d.name, "for_each_item"));
         if (std.mem.eql(u8, d.name, "t")) saw_t = true;
         if (std.mem.eql(u8, d.name, "run")) saw_run = true;
         if (std.mem.eql(u8, d.name, "Widget") and d.first == 4) saw_ctor = true;

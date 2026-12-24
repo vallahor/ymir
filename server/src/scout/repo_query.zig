@@ -1452,7 +1452,10 @@ fn run_batch_parallel(
         try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
     else
         null;
-    const batch_import_cfg_ptr: ?*const import_config.ImportConfig = if (batch_import_cfg) |*c| c else null;
+    const batch_import_cfg_ptr: ?*const import_config.ImportConfig = if (batch_import_cfg) |*c|
+        c
+    else
+        null;
 
     for (cache.entries[0..cache.entry_len]) |entry| {
         if (!entry.loaded_content and !can_zero_read_warm) continue;
@@ -1473,7 +1476,11 @@ fn run_batch_parallel(
                 if (!path_passes_where(sp.where_val, src.path)) continue;
                 if (src.data.len > 0) {
                     if (sp.prefilter.active() and !sp.prefilter.matches(src.data)) continue;
-                    if (sp.entity == .imports and !universal.has_possible_imports(builtin, src.data, batch_import_cfg_ptr)) continue;
+                    if (sp.entity == .imports and !universal.has_possible_imports(
+                        builtin,
+                        src.data,
+                        batch_import_cfg_ptr,
+                    )) continue;
                 }
                 mask |= bit_mask;
             }
@@ -4501,7 +4508,11 @@ fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?Sca
         return null;
     }
     const builtin = lang_info.builtin orelse return null;
-    if (filter.entity == .imports and !universal.has_possible_imports(builtin, src.data, filter.import_cfg)) {
+    if (filter.entity == .imports and !universal.has_possible_imports(
+        builtin,
+        src.data,
+        filter.import_cfg,
+    )) {
         return null;
     }
     if (filter.entity == .pairs and !lang_info.is_zon and
@@ -4824,7 +4835,10 @@ fn scan_entity(
         try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
     else
         null;
-    const scan_import_cfg_ptr: ?*const import_config.ImportConfig = if (scan_import_cfg) |*c| c else null;
+    const scan_import_cfg_ptr: ?*const import_config.ImportConfig = if (scan_import_cfg) |*c|
+        c
+    else
+        null;
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
@@ -5261,8 +5275,14 @@ fn scan_entity(
         };
 
         // Skip Tree-sitter parse for `imports` when source has no import token for this language.
-        if (entity == .imports and !universal.has_possible_imports(builtin, src.data, scan_import_cfg_ptr)) {
-            if (dep_graph.is_code_path(src.path) and !universal.has_import_rule(builtin, scan_import_cfg_ptr)) {
+        if (entity == .imports and !universal.has_possible_imports(
+            builtin,
+            src.data,
+            scan_import_cfg_ptr,
+        )) {
+            if (dep_graph.is_code_path(src.path) and
+                !universal.has_import_rule(builtin, scan_import_cfg_ptr))
+            {
                 try record_fallback_note(
                     arena,
                     scout.finder,

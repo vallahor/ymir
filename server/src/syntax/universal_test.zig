@@ -1037,6 +1037,7 @@ test "universal: D15 multi-call lines keep all nested, sibling, and chained call
         \\main :: proc() {
         \\    fmt.println(get_a(), get_b())
         \\    x := f(1) + g(2)
+        \\    a, b, ok := multi_ret(1, 2)
         \\    make().finish()
         \\}
         \\
@@ -1044,14 +1045,15 @@ test "universal: D15 multi-call lines keep all nested, sibling, and chained call
     const tree = universal.parse_tree(.odin, odin_src) orelse return error.TestUnexpectedResult;
     defer ts.ts_tree_delete(tree);
     const calls = try universal.extract_calls(arena, "main.odin", odin_src, tree, &.{});
-    try std.testing.expectEqual(@as(usize, 7), calls.len);
+    try std.testing.expectEqual(@as(usize, 8), calls.len);
     try std.testing.expectEqualStrings("fmt.println", calls[0].callee);
     try std.testing.expectEqualStrings("get_a", calls[1].callee);
     try std.testing.expectEqualStrings("get_b", calls[2].callee);
     try std.testing.expectEqualStrings("f", calls[3].callee);
     try std.testing.expectEqualStrings("g", calls[4].callee);
-    try std.testing.expectEqualStrings("make", calls[5].callee);
-    try std.testing.expectEqualStrings(".finish", calls[6].callee);
+    try std.testing.expectEqualStrings("multi_ret", calls[5].callee);
+    try std.testing.expectEqualStrings("make", calls[6].callee);
+    try std.testing.expectEqualStrings(".finish", calls[7].callee);
 }
 
 test "universal: D17 extracts Odin imports and PHP/Bash refs" {
