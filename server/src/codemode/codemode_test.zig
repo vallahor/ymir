@@ -8825,6 +8825,85 @@ test "codemode streamed text: entries{leaves=true} gives the leaf paths of neste
     );
 }
 
+const STEPS = std.mem.asBytes(&@as([98][12]u8, @splat("    step();\n".*)));
+
+/// Lines 3-8 of the file are one small definition with its comment; `large` has 100 lines.
+const WINDOW_ZIG = "const a = 1;\n\n/// Doc.\nfn small() void {\n    one();\n    two();\n" ++
+    "    three();\n}\n\nfn large() void {\n" ++ STEPS ++ "}\n";
+
+test "codemode streamed text: a shown window grows to the end of a small definition" {
+    const files = [_]StreamedFile{
+        .{ .path = "w.zig", .data = WINDOW_ZIG },
+        .{ .path = "w.lua", .data = "local a = 1\nlocal function f()\n  one()\n  two()\nend\n" },
+        .{ .path = "w.txt", .data = "fn small() {\n  one\n  two\n}\n" },
+    };
+    // The shown text has the whole definition; the values have the lines asked for.
+    try expect_streamed_text(&files, "true true true 2 5 6 false",
+        \\local r = read{path="w.zig", lines={5, 6}}
+        \\local asked = r.content == "    one();\n    two();"
+        \\local e = r.lines[1] == "    one();"
+        \\local own = r.text:contains("lines: 5-6 of ")
+        \\local n = #r.lines .. " " .. r.first .. " " .. r.last
+        \\local grown = r.text:contains("three") and "true" or "false"
+        \\local function b(v) return v and "true" or "false" end
+        \\return b(asked) .. " " .. b(e) .. " " .. b(own) .. " " .. n .. " " .. grown
+    );
+    const lua_whole = "path: w.lua\nlines: 2-5 of 5\ntext[4\t]{line\ttext:raw}:\n" ++
+        "  2#XX\tlocal function f()\n  3#XX\t  one()\n  4#XX\t  two()\n  5#XX\tend\n";
+    try expect_window(&files, lua_whole, "return read{path='w.lua', lines={3, 4}}");
+    try expect_window(&files, lua_whole, "text(read{path='w.lua', lines={{3, 4}}})");
+    try expect_window(
+        &files,
+        lua_whole,
+        "local r = read{path='w.lua', lines={2, 3}}\nreturn r.text",
+    );
+    const zig_whole = "path: w.zig\nlines: 3-8 of 109\ntext[6\t]{line\ttext:raw}:\n" ++
+        "  3#XX\t/// Doc.\n  4#XX\tfn small() void {\n  5#XX\t    one();\n" ++
+        "  6#XX\t    two();\n  7#XX\t    three();\n  8#XX\t}\n";
+    try expect_window(&files, zig_whole, "return read{path='w.zig', lines={5, 6}}");
+    // Two windows in one definition show it one time.
+    try expect_window(&files, zig_whole, "return read{path='w.zig', lines={{4, 5}, {6, 7}}}");
+    // One line, a whole definition and a file with no grammar: the lines asked for.
+    try expect_window(
+        &files,
+        "path: w.zig\nlines: 6-6 of 109\ntext[1\t]{line\ttext:raw}:\n  6#XX\t    two();\n",
+        "return read{path='w.zig', lines={6, 6}}",
+    );
+    try expect_window(
+        &files,
+        "path: w.txt\nlines: 2-3 of 4\ntext[2\t]{line\ttext:raw}:\n  2#XX\t  one\n  3#XX\t  two\n",
+        "return read{path='w.txt', lines={2, 3}}",
+    );
+    // A large definition is named with the call for the lines that the window does not have.
+    try expect_window(
+        &files,
+        "path: w.zig\nlines: 9-11 of 109\ntext[3\t]{line\ttext:raw}:\n  9#XX\t\n" ++
+            "  10#XX\tfn large() void {\n  11#XX\t    step();\n" ++
+            "[cut] function large is lines 10-109; the rest: " ++
+            "read{path=\"w.zig\", lines={12, 109}}\n",
+        "return read{path='w.zig', lines={9, 11}}",
+    );
+}
+
+/// As expect_streamed_text; `#XX` in `want` stands for each line tag.
+fn expect_window(files: []const StreamedFile, want: []const u8, script: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const model_text = @import("../harness/model_text.zig");
+    var tagged: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, want, '\n');
+    while (lines.next()) |line| {
+        if (tagged.items.len > 0) try tagged.append(arena_state.allocator(), '\n');
+        const head, const rest = std.mem.cut(u8, line, "#XX\t") orelse {
+            try tagged.appendSlice(arena_state.allocator(), line);
+            continue;
+        };
+        const tag = model_text.line_tag(rest);
+        try tagged.print(arena_state.allocator(), "{s}#{s}\t{s}", .{ head, &tag, rest });
+    }
+    try expect_streamed_text(files, tagged.items, script);
+}
+
 test "codemode stream: only a read of test_block looks for the tests of grep rows, one time" {
     try expect_streamed_marks("rows 3", 0,
         \\local g = grep{pattern="mark", path="."}

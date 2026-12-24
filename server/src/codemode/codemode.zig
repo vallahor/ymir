@@ -951,6 +951,8 @@ const Runner = struct {
     soft_concat_count: u32 = 0,
     /// Footer notes: a grep that ignored case, a read whose content is cut.
     data_notes: std.ArrayList([]const u8) = .empty,
+    /// The reads of line windows, at most WINDOW_READS_MAX: their text can grow where it shows.
+    window_reads: std.ArrayList(WindowRead) = .empty,
     /// Soft-nil method (`nil:helper()` outside pcall) footer notes collected during this run.
     soft_nil_notes: std.ArrayList(eval.SoftNilNote) = .empty,
     soft_nil_count: u32 = 0,
@@ -3039,13 +3041,86 @@ fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.W
     };
 }
 
+/// A `read{path=, lines=}` whose text can cut a definition.
+const WindowRead = struct {
+    path: []const u8,
+    ranges: []const unified_read.LineRange,
+    text: []const u8,
+    bytes_max: usize,
+};
+
+/// The window reads that one run remembers; the text of a later one shows as it is.
+const WINDOW_READS_MAX = 64;
+
+fn record_window_read(
+    runner: *Runner,
+    req: unified_read.ReadRequest,
+    text: []const u8,
+) Allocator.Error!void {
+    const path = req.path orelse return;
+    if (runner.window_reads.items.len >= WINDOW_READS_MAX) return;
+    for (runner.window_reads.items) |known| if (std.mem.eql(u8, known.text, text)) return;
+    try runner.window_reads.append(runner.arena, .{
+        .path = try runner.arena.dupe(u8, path),
+        .ranges = try runner.arena.dupe(unified_read.LineRange, req.ranges),
+        .text = try runner.arena.dupe(u8, text),
+        .bytes_max = req.max_bytes orelse unified_read.DEFAULT_OUTPUT_BYTES,
+    });
+}
+
+/// `shown` with the text of each window read grown to the definitions that the window cuts. The
+/// values that the script has keep the lines it asked for; output that shows no whole read text
+/// stays as it is.
+fn grow_shown_windows(runner: *Runner, shown: []const u8) Allocator.Error![]const u8 {
+    const io = runner.options.io orelse return shown;
+    const explore = runner.options.explore orelse return shown;
+    const finder = explore.finder orelse return shown;
+    var text = shown;
+    for (runner.window_reads.items) |window| {
+        const plain = std.mem.trimEnd(u8, window.text, "\n");
+        if (std.mem.find(u8, text, plain) == null) continue;
+        var scratch_arena: std.heap.ArenaAllocator = .init(runner.gpa orelse runner.arena);
+        defer scratch_arena.deinit();
+        const scratch = scratch_arena.allocator();
+        const file = try unified_read.load_file_identity(
+            scratch,
+            io,
+            runner.options.root,
+            window.path,
+        ) orelse continue;
+        const out_bytes = runner.texts.items.len + runner.console.items.len + text.len;
+        const room = unified_read.DEFAULT_OUTPUT_BYTES -| (out_bytes - plain.len);
+        const grown = try unified_read.grow_windows(
+            scratch,
+            finder,
+            file,
+            window.ranges,
+            window.text,
+            @min(window.bytes_max, room),
+        ) orelse continue;
+        const whole = std.mem.trimEnd(u8, grown.text, "\n");
+        text = try std.mem.replaceOwned(u8, runner.arena, text, plain, whole);
+        const entries = try scratch.alloc(unified_read.ReadEntry, grown.ranges.len);
+        for (entries, grown.ranges) |*entry, range| entry.* = .{
+            .path = window.path,
+            .first = range.first,
+            .last = range.last,
+            .total = @intCast(file.lines.len),
+            .payload = .{ .lines = &.{} },
+        };
+        try record_unified_read_entries(runner, scratch, window.path, entries);
+    }
+    return text;
+}
+
 fn keep_out(runner: *Runner, kind: lua_host.Kind, raw: []const u8) Allocator.Error!void {
     // The text goes to the model as JSON text: bytes that are not UTF-8 become U+FFFD here,
     // once. The error stays raw until the report: a tool's error is compared whole.
-    const text = if (kind == .err) raw else try support_json.valid_utf8(
+    const valid = if (kind == .err) raw else try support_json.valid_utf8(
         runner.arena,
         raw,
     ) orelse raw;
+    const text = if (kind == .err) raw else try grow_shown_windows(runner, valid);
     switch (kind) {
         // Printed values join with one newline; a value's own final newline stays.
         .text => {
@@ -12089,7 +12164,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     if (end == .done and !has_explicit_output and !runner.silent_tool_ran and
         runner.mail.items.len == 0 and runner.last_call_text.len > 0)
     {
-        try part(&w, arena, "", runner.last_call_text);
+        try part(&w, arena, "", try grow_shown_windows(runner, runner.last_call_text));
     }
     var data_notes: std.ArrayList([]const u8) = .empty;
     for (runner.data_notes.items) |note| {
@@ -14669,6 +14744,9 @@ fn execute_unified_read(
                     res.text,
                     req.max_bytes,
                 );
+            }
+            if (res.mode == .ranges and !res.truncated) {
+                try record_window_read(runner, req, res.text);
             }
         }
         const enc = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));

@@ -2951,6 +2951,167 @@ fn run_ranges(
     };
 }
 
+/// The lines of a definition that a shown window shows whole when the window cuts it.
+const DEFINITION_LINES_SMALL: u32 = 80;
+
+/// The text of windows that go to the end of the definitions they cut.
+pub const GrownWindows = struct {
+    text: []const u8,
+    ranges: []const LineRange,
+};
+
+/// The text that takes the place of `plain`, the text of a read of the windows `asked`: a window
+/// that cuts a small definition shows all of it, and a note names a large one with the call for
+/// the other lines. Null when `plain` stays: no definition is cut, the file has no grammar, the
+/// file changed after the read, or `plain` does not hold each line asked for.
+pub fn grow_windows(
+    arena: Allocator,
+    finder: Finder,
+    file: FileIdentity,
+    asked: []const LineRange,
+    plain: []const u8,
+    budget: usize,
+) Allocator.Error!?GrownWindows {
+    if (finder.language(file.display_path) == null) return null;
+    const total: u32 = @intCast(file.lines.len);
+    const windows = try arena.dupe(LineRange, asked);
+    for (windows) |*window| {
+        if (window.first == 0 or window.first > total) return null;
+        window.last = @min(window.last, total);
+    }
+    if (!std.mem.eql(u8, plain, try windows_text(arena, file, windows))) return null;
+    const defs = try TreeFinder.cached_defs(
+        finder,
+        arena,
+        file.display_path,
+        file.bytes,
+        null,
+    ) orelse return null;
+    // Without room for the definitions, the notes alone can fit.
+    for ([_]u32{ DEFINITION_LINES_SMALL, 0 }) |lines_small| {
+        const grown = try arena.dupe(LineRange, windows);
+        for (grown, windows) |*wide, window| for (defs) |def| {
+            const first = def_first(def);
+            if (!cuts(def, window) or def.last - first + 1 > lines_small) continue;
+            wide.first = @min(wide.first, first);
+            wide.last = @max(wide.last, def.last);
+        };
+        const notes = try cut_notes(arena, file.display_path, defs, grown);
+        const changed = for (grown, windows) |wide, window| {
+            if (wide.first != window.first or wide.last != window.last) break true;
+        } else false;
+        if (!changed and notes.len == 0) return null;
+        const ranges = if (changed) try merged_ranges(arena, grown) else grown;
+        const text = try std.mem.concat(
+            arena,
+            u8,
+            &.{ try windows_text(arena, file, ranges), notes },
+        );
+        if (text.len <= budget) return .{ .text = text, .ranges = ranges };
+    }
+    return null;
+}
+
+fn windows_text(
+    arena: Allocator,
+    file: FileIdentity,
+    windows: []const LineRange,
+) Allocator.Error![]const u8 {
+    const rendered = try arena.alloc(model_text.ReadRange, windows.len);
+    for (rendered, windows) |*range, window| range.* = .{
+        .first = window.first,
+        .lines = file.lines[window.first - 1 .. window.last],
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    model_text.read_ranges(
+        &out.writer,
+        file.display_path,
+        @intCast(file.lines.len),
+        rendered,
+    ) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// The first line of the comment of a definition, or of the definition.
+fn def_first(def: Finder.Def) u32 {
+    return @max(def.first -| def.doc, 1);
+}
+
+fn cuts_start(def: Finder.Def, window: LineRange) bool {
+    return def.first < window.first and window.first <= def.last;
+}
+
+fn cuts_end(def: Finder.Def, window: LineRange) bool {
+    return def.first <= window.last and window.last < def.last;
+}
+
+/// True when the window has a part of the definition. A window of one line asks for that line.
+fn cuts(def: Finder.Def, window: LineRange) bool {
+    return window.first < window.last and (cuts_start(def, window) or cuts_end(def, window));
+}
+
+/// True for a type, a module or a section that holds other definitions: a window between two of
+/// them cuts none.
+fn is_container(defs: []const Finder.Def, def: Finder.Def) bool {
+    switch (def.kind) {
+        .function, .method, .procedure, .macro, .@"test" => return false,
+        else => {},
+    }
+    for (defs) |inner| {
+        if (inner.first > def.first and inner.last <= def.last) return true;
+    }
+    return false;
+}
+
+/// One line for the smallest definition that each window still cuts.
+fn cut_notes(
+    arena: Allocator,
+    path: []const u8,
+    defs: []const Finder.Def,
+    windows: []const LineRange,
+) Allocator.Error![]const u8 {
+    var notes: std.ArrayList(u8) = .empty;
+    for (windows) |window| {
+        var smallest: ?Finder.Def = null;
+        for (defs) |def| {
+            if (!cuts(def, window)) continue;
+            if (smallest) |found| if (def.last - def.first >= found.last - found.first) continue;
+            if (!is_container(defs, def)) smallest = def;
+        }
+        const def = smallest orelse continue;
+        const first = def_first(def);
+        const rest: LineRange = if (!cuts_start(def, window))
+            .{ .first = window.last + 1, .last = def.last }
+        else if (!cuts_end(def, window))
+            .{ .first = first, .last = window.first - 1 }
+        else
+            .{ .first = first, .last = def.last };
+        const what = if (cuts_start(def, window) and cuts_end(def, window)) "all" else "the rest";
+        try notes.print(
+            arena,
+            "[cut] {t} {s} is lines {d}-{d}; {s}: read{{path=\"{s}\", lines={{{d}, {d}}}}}\n",
+            .{ def.kind, def.name, first, def.last, what, path, rest.first, rest.last },
+        );
+    }
+    return notes.items;
+}
+
+/// The ranges, with each one that starts in the range before it joined to that range.
+fn merged_ranges(arena: Allocator, ranges: []const LineRange) Allocator.Error![]const LineRange {
+    var merged: std.ArrayList(LineRange) = try .initCapacity(arena, ranges.len);
+    for (ranges) |range| {
+        if (merged.items.len > 0) {
+            const before = &merged.items[merged.items.len - 1];
+            if (before.first <= range.first and range.first <= before.last) {
+                before.last = @max(before.last, range.last);
+                continue;
+            }
+        }
+        merged.appendAssumeCapacity(range);
+    }
+    return merged.items;
+}
+
 fn run_json(
     arena: Allocator,
     loaded: LoadedFile,
