@@ -75,7 +75,7 @@ Use `symbols{}` FIRST for any structured code search on any language (AST + text
 skips comment/string noise); reserve `grep{}` for string literals, comments, TODOs, logs, or non-code.
 Return `symbols{...}` results **directly** (NOT `.rows`) so `body=true`, `callers`, and `refs`
 render `N#tag` lines authorized for immediate `edit{}` without a follow-up `read{}`:
-- `name="fn"|{"fn","Type"}` (exact match; `names` also accepted as alias), `match="a|b"` (case-insensitive substring/OR on symbol names), `context=N` (`0..10` surrounding `N#tag` lines for multi-line calls or insertion context)
+- `name="fn"|{"fn","Type"}` (exact match; `names` also accepted as alias), `match="a|b"` (case-insensitive substring/OR on symbol names; with regex syntax such as `^New` it is a regex with letter case, `(?i)` ignores it), `context=N` (`0..10` surrounding `N#tag` lines for multi-line calls or insertion context)
 - `defs` (default): `path, line, end_line, name, kind, enclosing, signature, text, body?` (omit `name`/`match` for file outline; `body=true` emits `N#tag` bodies)
 - `callers`: call sites (`path, line, enclosing, callee, test_block, snippet`, emits `N#tag` lines; pass `context=3` for multi-line calls)
 - `refs`: all code identifiers — `kind="definition"|"call"|"use"` (`path, line, name, enclosing, kind, text`, emits `N#tag` lines; for unused/dead symbols anti-join `defs` against `refs:where{kind={ne="definition"}}` so callbacks and function values count as used)

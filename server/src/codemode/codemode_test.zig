@@ -16242,9 +16242,9 @@ test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim,
     try testing.expect(std.mem.find(u8, coord.last(), "\"bytes\":\"sum(bytes)\"") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "zig: 5") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "all: 9") != null);
-    // A match= that only a regular expression can mean is one, without its letter case.
+    // A match= that only a regular expression can mean is one, as in :where{name={match=}}.
     try r.go("return symbols{path='src', match='^New'}", o);
-    try expect_has(coord.last(), "\"name\":{\"match\":\"(?i)^New\"}");
+    try expect_has(coord.last(), "\"name\":{\"match\":\"^New\"}");
     try r.go("return symbols{path='src', match='new|old'}", o);
     try expect_has(coord.last(), "\"name\":{\"icontains\":[\"new\",\"old\"]}");
     // One that does not compile is an error, not a result with no rows.

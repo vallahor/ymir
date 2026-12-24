@@ -1875,9 +1875,8 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             is_name_regex(value.as_str(&ev.o, match_val));
         const ic_val: Value = if (is_regex) blk: {
             const raw = value.as_str(&ev.o, match_val);
-            const pattern = try ev.arena.print("(?i){s}", .{raw});
             // The scan matches nothing with a pattern that does not compile.
-            _ = Matcher.compile(ev.arena, pattern, .{
+            _ = Matcher.compile(ev.arena, raw, .{
                 .hash_comments = false,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1887,7 +1886,7 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                     .{raw},
                 )),
             };
-            break :blk try value.str_copy(&ev.o, ev.arena, pattern);
+            break :blk match_val;
         } else if (match_val.kind == .string) blk: {
             const raw = value.as_str(&ev.o, match_val);
             if (raw.len == 0) {
