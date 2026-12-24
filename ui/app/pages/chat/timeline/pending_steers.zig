@@ -214,7 +214,7 @@ pub fn draw(
                     .variant = .subtle,
                     .size = .compact,
                 })) action = .{ .source = .remote, .key = key, .kind = .cancel_edit };
-            } else if (handoff != .sent) {
+            } else if (handoff != .offered) {
                 if (try q.draw_button_action(
                     ctx,
                     @src(),
@@ -290,7 +290,7 @@ pub fn draw(
                 defer sp_tree.close();
                 try sp_tree.lower(ctx, div().with_id(sp_id).w(.grow));
             }
-            const tag_text = if (handoff == .sent)
+            const tag_text = if (handoff == .offered)
                 "Steer · sent to the agent"
             else
                 "Steer · not read yet";
@@ -311,7 +311,7 @@ pub fn draw(
             hdr.end(ctx);
         }
 
-        if (action == null and opts.queue_update and handoff != .sent and !edited and
+        if (action == null and opts.queue_update and handoff != .offered and !edited and
             bounds.count >= 2 and row_has_focus)
         {
             if (queue_file.Queue.take_alt_arrow(ctx, .up)) {

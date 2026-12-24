@@ -262,6 +262,9 @@ pub const Request = struct {
     @"x-ymir/timeout_ms": ?i64 = null,
 };
 
+/// `offered`: the agent has a copy of the steer and did not read it yet.
+pub const QueueHandoff = enum { offered };
+
 pub const QueueEntry = struct {
     id: []const u8,
     author: ?Author = null,
@@ -269,7 +272,7 @@ pub const QueueEntry = struct {
     mode: TurnMode,
     at: []const u8 = "",
     image_count: u8 = 0,
-    handoff: ?[]const u8 = null,
+    handoff: ?QueueHandoff = null,
 };
 
 /// A session id. `session/create` and `session/fork` reply with the id, or with an object

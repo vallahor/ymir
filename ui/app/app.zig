@@ -2974,6 +2974,24 @@ pub const App = struct {
             .none => return,
             .queue, .steer => |value| value,
         };
+        if (app.remote_edit.active) {
+            const session = app.current() orelse {
+                app.remote_edit.clear(app.gpa);
+                app.composer.end_edit();
+                return;
+            };
+            const q = try app.queues.get(app.gpa, session);
+            const raw = app.composer.text();
+            const body = if (raw.len != 0) raw else app.remote_edit.original.items;
+            if (body.len != 0) {
+                try q.reserve_prompt(app.gpa, body);
+                _ = q.push(body);
+                q.modes[q.count - 1] = app.remote_edit.mode;
+            }
+            app.remote_edit.clear(app.gpa);
+            app.composer.end_edit();
+            return;
+        }
         const q = app.local_queue() orelse return error.InvalidQueue;
         const i = q.find(key) orelse return error.InvalidQueue;
         try q.replace(app.gpa, i, app.composer.text());
@@ -3391,6 +3409,7 @@ pub const App = struct {
         app.draft_mode = null;
         if (app.intent == .queue_action) app.intent = .none;
         try app.keep_queue_edit();
+        if (app.remote_edit.active) app.remote_edit.clear(app.gpa);
         if (app.current()) |old| {
             const in_flight = app.has_pending_turn_start(old);
             if (app.pending.count != 0 or in_flight) _ = try app.queues.get(app.gpa, old);
@@ -7216,6 +7235,7 @@ pub const App = struct {
                 !app.timeline.busy() and app.status.model().len == 0 and
                 app.palette.providers.providers_none();
             app.pending.focus_seen = false;
+            if (local) |q| q.focus_seen = false;
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height - pixel_queue_h - pixel_other_h) else null,
@@ -7393,6 +7413,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 } else app.ask(.{ .queue_action = picked });
             }
+            if (!q.focus_seen and !q.refocus_pending) q.clear_focus();
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
@@ -7517,12 +7538,14 @@ pub const App = struct {
             null;
         const renaming = app.side.rename.take_drawn();
         app.composer.wall_ms = app.wall_ms;
+        const queue_row_focused = app.pending.focus_seen or app.pending.refocus_pending or
+            (local != null and (local.?.focus_seen or local.?.refocus_pending));
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
-            .focused = app.focus == .composer and !app.dialog_open() and !renaming and
-                !app.view.find.shown and !app.diff.body.comment_open and
+            .focused = app.focus == .composer and !queue_row_focused and !app.dialog_open() and
+                !renaming and !app.view.find.shown and !app.diff.body.comment_open and
                 !app.files.body.comment_open and
                 (popup == .none or (above and popup != .palette) or
                     (popup == .card and !app.card.armed and !app.card.ask.active() and
@@ -9499,7 +9522,15 @@ pub const App = struct {
             // edit must not make Esc stop the run (src/gui/app_center.odin:272).
             if (app.composer.editing != .none) {
                 ctx.handle(event, @src());
-                app.composer.end_edit();
+                if (app.remote_edit.active) {
+                    app.ask(.{ .queue_action = .{
+                        .source = .remote,
+                        .key = .none,
+                        .kind = .cancel_edit,
+                    } });
+                } else {
+                    app.composer.end_edit();
+                }
                 ctx.refresh(@src());
                 continue;
             }

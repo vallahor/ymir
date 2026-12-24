@@ -30,7 +30,7 @@ fn expect_golden(comptime name: []const u8, actual: []const u8) !void {
     try std.testing.expectEqualStrings(@embedFile("../testdata/" ++ name), actual);
 }
 
-test "queue controls: a real host delivers the steer in this turn and keeps the follow-up local" {
+test "queue controls: a real host delivers the steer in this turn and queues the follow-up" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

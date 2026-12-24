@@ -756,6 +756,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                         else
                             .{ .queue = .none };
                         app.composer.begin_edit(app.gpa, editor, restored);
+                        q.clear_focus();
                         app.focus = .composer;
                         q.floor_seq = reply.seq;
                         q.remove(i, .remote);

@@ -10647,9 +10647,9 @@ test "steer: pending steer tail states and equal rect at delivery" {
                 try testing.expect(f.ctx.find_tag("pending_steer_down") != null);
             }
 
-            // State 2: single pending steer marked sent via wire handoff -> no actions.
+            // State 2: single pending steer marked offered via wire handoff -> no actions.
             try q.load(gpa, &.{
-                .{ .id = "st_1", .text = case.text, .mode = .steer, .handoff = "sent" },
+                .{ .id = "st_1", .text = case.text, .mode = .steer, .handoff = .offered },
             });
             const probe2: TailProbe = .{ .f = &f, .q = &q, .queue_update = true };
             _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);

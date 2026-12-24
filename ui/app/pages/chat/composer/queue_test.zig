@@ -101,6 +101,15 @@ const Screen = struct {
         }
         return error.TestUnexpectedResult;
     }
+    fn row_tag_id(s: *Screen, tag: []const u8, ordinal: u32) !titan.Id {
+        var index: u32 = 0;
+        for (s.ctx.tags.items) |entry| {
+            if (!std.mem.eql(u8, s.ctx.event_text(entry.tag), tag)) continue;
+            if (index == ordinal) return entry.id;
+            index += 1;
+        }
+        return error.TestUnexpectedResult;
+    }
 
     fn key(s: *Screen, code: titan.event.KeyCode, mods: titan.event.Modifiers) !void {
         try s.view.press_key(code, mods);
@@ -1940,9 +1949,9 @@ test "queue: delivery_order, wire_next_id, handoff shift, and focus tracking" {
 
     try q.load(gpa, &.{
         .{ .id = "q_1", .text = "queued one", .mode = .queue },
-        .{ .id = "s_1", .text = "steer one", .mode = .steer, .handoff = "offered" },
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
         .{ .id = "q_2", .text = "queued two", .mode = .queue },
-        .{ .id = "s_2", .text = "steer two", .mode = .steer, .handoff = "sent" },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer, .handoff = .offered },
     });
     // Steers first, then queued, preserving relative order within each mode.
     try t.expectEqual(@as(u32, 4), q.count);
@@ -1950,8 +1959,8 @@ test "queue: delivery_order, wire_next_id, handoff shift, and focus tracking" {
     try t.expectEqualStrings("s_2", q.id(1));
     try t.expectEqualStrings("q_1", q.id(2));
     try t.expectEqualStrings("q_2", q.id(3));
-    try t.expectEqual(queue.Handoff.offered, q.handoffs[0]);
-    try t.expectEqual(queue.Handoff.sent, q.handoffs[1]);
+    try t.expectEqual(queue.Handoff.waiting, q.handoffs[0]);
+    try t.expectEqual(queue.Handoff.offered, q.handoffs[1]);
     // wire_next_id follows server/wire order (q_1 -> s_1 -> q_2 -> s_2 -> null), not display order.
     try t.expectEqualStrings("q_2", q.wire_next_id(0).?);
     try t.expectEqual(@as(?[]const u8, null), q.wire_next_id(1));
@@ -1960,9 +1969,8 @@ test "queue: delivery_order, wire_next_id, handoff shift, and focus tracking" {
     // remove() shifts handoffs and wire_pos alongside parallel arrays.
     q.remove(0, .remote);
     try t.expectEqualStrings("s_2", q.id(0));
-    try t.expectEqual(queue.Handoff.sent, q.handoffs[0]);
+    try t.expectEqual(queue.Handoff.offered, q.handoffs[0]);
     try t.expectEqualStrings("q_2", q.wire_next_id(1).?);
-
     // Focus q_2 on move_up, then move q_2 to first queued slot -> flips to move_down.
     q.note_focus("q_2", .move_up);
     try q.load(gpa, &.{
@@ -2040,5 +2048,120 @@ test "queue: queue/update sends mode/move, handles conflict notice, and guards A
         &.{ "queue/update", "s_1", "q_1", "steer" },
         &.{ "queue/update", "s_1", "st_1", "queue" },
         &.{ "queue/update", "s_1", "q_2", "up" },
+    });
+}
+test "queue: focused row keeps focus across composer draw, Alt+Up/Down moves, and focus follows" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    s.app.focus = .composer;
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+    });
+    try s.frame();
+
+    // Simulate Tab focus landing on q_2's Move up button while app.focus == .composer.
+    const up_id = try s.row_tag_id("queue_move_up", 1);
+    s.ctx.focus = up_id;
+    try s.frame();
+    // Composer must NOT steal ctx.focus while a queue row control holds focus.
+    try t.expectEqual(up_id, s.ctx.focus);
+    try t.expect(s.app.pending.focus_seen);
+    try t.expectEqualStrings("q_2", s.app.pending.focused_id_slice());
+
+    // Pressing Alt+Up while q_2's control holds focus triggers queue/update move=up.
+    try s.reply(0, "\"result\":{\"seq\":30,\"changed\":true}");
+    try s.key(.up, .{ .alt = true });
+
+    // Server replies with q_2 now first (Move up disabled) -> focus follows q_2 to Move down
+    // and survives composer.draw.
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try t.expectEqualStrings("q_2", s.app.pending.focused_id_slice());
+    try t.expectEqual(queue.FocusControl.move_down, s.app.pending.focused_control);
+    try t.expect(s.app.pending.refocus_pending);
+    try s.frame();
+    try t.expect(!s.app.pending.refocus_pending);
+    const moved_down_id = try s.row_tag_id("queue_move_down", 0);
+    try t.expectEqual(moved_down_id, s.ctx.focus);
+    try t.expectEqualStrings("q_2", s.app.pending.focused_id_slice());
+    try t.expectEqual(queue.FocusControl.move_down, s.app.pending.focused_control);
+    try s.requests(&.{&.{ "queue/update", "s_1", "q_2", "up" }});
+}
+
+test "queue: remote edit preserves before slot, images, Escape via late_keys, and keep_queue_edit" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try s.frame();
+
+    // 1. Remote Edit on s_1 withdraws via queue/cancel with an image, then Save sends before=q_1.
+    try s.reply(
+        0,
+        "\"result\":{\"seq\":40,\"text\":\"steer one\"," ++
+            "\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"AAAA\",\"name\":\"a.png\"}]}",
+    );
+    try s.click("pending_steer_edit");
+    try t.expect(s.app.remote_edit.active);
+    try t.expectEqualStrings("q_1", s.app.remote_edit.before_slice().?);
+    try t.expectEqual(@as(usize, 1), s.app.remote_edit.images.items.len);
+    s.app.composer.set_text("steer edited");
+    try s.reply(0, "\"result\":{\"item\":\"u_edit\",\"queued\":true,\"seq\":41}");
+    try s.key(.enter, .{});
+    try t.expect(!s.app.remote_edit.active);
+    try t.expectEqual(queue.Editor.none, s.app.composer.editing);
+
+    // 2. Remote Edit + Escape while focus is on timeline (late_keys) must re-send original.
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+    });
+    try s.frame();
+    try s.reply(
+        0,
+        "\"result\":{\"seq\":42,\"text\":\"steer two\"," ++
+            "\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"BBBB\",\"name\":\"b.png\"}]}",
+    );
+    try s.click("pending_steer_edit");
+    try t.expect(s.app.remote_edit.active);
+    s.app.focus = .timeline;
+    try s.reply(0, "\"result\":{\"item\":\"u_cancel\",\"queued\":true,\"seq\":43}");
+    try s.key(.escape, .{});
+    try t.expect(!s.app.remote_edit.active);
+    try t.expectEqual(queue.Editor.none, s.app.composer.editing);
+    // 3. keep_queue_edit during an active remote edit saves text into local queue without error.
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "s_3", .text = "steer three", .mode = .steer },
+    });
+    try s.frame();
+    try s.reply(0, "\"result\":{\"seq\":44,\"text\":\"steer three\"}");
+    try s.click("pending_steer_edit");
+    try t.expect(s.app.remote_edit.active);
+    s.app.composer.set_text("steer three edited");
+    try s.app.keep_queue_edit();
+    try t.expect(!s.app.remote_edit.active);
+    try t.expectEqual(queue.Editor.none, s.app.composer.editing);
+    const local_q = s.app.local_queue().?;
+    try t.expectEqual(@as(u32, 1), local_q.count);
+    try t.expectEqualStrings("steer three edited", local_q.text(0));
+    try t.expectEqual(wire.TurnMode.steer, local_q.modes[0]);
+
+    try s.requests(&.{
+        &.{ "queue/cancel", "s_1", "s_1" },
+        &.{ "turn/start", "s_1", "steer edited", "\"before\":\"q_1\"", "\"base64\":\"AAAA\"" },
+        &.{ "queue/cancel", "s_1", "s_2" },
+        &.{ "turn/start", "s_1", "steer two", "\"before\":\"q_2\"", "\"base64\":\"BBBB\"" },
+        &.{ "queue/cancel", "s_1", "s_3" },
     });
 }

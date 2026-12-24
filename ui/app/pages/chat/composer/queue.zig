@@ -33,7 +33,7 @@ pub const Action = struct {
     /// `send` is a choice of the user; `start` is the queue that starts its first prompt.
     kind: enum { remove, send, start, back, edit, cancel_edit, move_up, move_down },
 };
-pub const Handoff = enum { waiting, offered, sent };
+pub const Handoff = enum { waiting, offered };
 pub const FocusControl = enum { none, send, back, edit, remove, move_up, move_down };
 pub const ModeBounds = struct { count: u32, first: bool, last: bool };
 pub const DrawOpts = struct {
@@ -535,7 +535,9 @@ pub const Queue = struct {
             q.focus_seen = true;
             q.note_focus(entry_id, focus_kind);
         }
-        q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        if (!options.disabled and !q.refocus_pending) {
+            q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        }
         return hit.fired();
     }
 
@@ -566,7 +568,9 @@ pub const Queue = struct {
             q.focus_seen = true;
             q.note_focus(entry_id, focus_kind);
         }
-        q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        if (!options.disabled and !q.refocus_pending) {
+            q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        }
         return fired;
     }
 
@@ -605,7 +609,9 @@ pub const Queue = struct {
             q.focus_seen = true;
             q.note_focus(entry_id, focus_kind);
         }
-        q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        if (!q.refocus_pending) {
+            q.observe_focus(ctx, control_id, entry_id, focus_kind, row_has_focus);
+        }
         return fired;
     }
 
@@ -693,9 +699,9 @@ pub const Queue = struct {
             }
             total += row.id.len + row.text.len;
             if (total > wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
-            if (row.handoff) |h| {
-                handoffs[i] = std.meta.stringToEnum(Handoff, h) orelse .waiting;
-            }
+            handoffs[i] = if (row.handoff) |h| switch (h) {
+                .offered => .offered,
+            } else .waiting;
             for (0..q.count) |j| {
                 if (!std.mem.eql(u8, q.id(@intCast(j)), row.id)) continue;
                 keys[i] = q.keys[j];
@@ -780,6 +786,8 @@ pub const Queue = struct {
         q.texts[i] = q.append(body);
         q.modes[i] = .queue;
         q.image_counts[i] = 0;
+        q.handoffs[i] = .waiting;
+        q.wire_pos[i] = i;
         q.expanded[i] = false;
         q.folded[i] = false;
         q.bubble_scroll[i] = 0;
@@ -811,9 +819,9 @@ pub const Queue = struct {
         @memcpy(q.bytes.items[start..][0..size], body);
         for (q.texts[at..last]) |*span| span.at += size;
         inline for (.{
-            "keys",         "ids",    "texts",         "modes",
-            "expanded",     "folded", "bubble_scroll", "bubble_scroll_rem",
-            "image_counts",
+            "keys",          "ids",               "texts",        "modes",
+            "handoffs",      "wire_pos",          "expanded",     "folded",
+            "bubble_scroll", "bubble_scroll_rem", "image_counts",
         }) |field| {
             const items = @field(q, field)[at..q.count];
             const inserted = items[items.len - 1];
