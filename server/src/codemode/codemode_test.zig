@@ -11593,10 +11593,201 @@ test "codemode read: paths missing file names the missing path" {
     try expect_has(single.text, "Error: file not found: docs/missing.md");
 
     const multi = try tree.run(
-        \\text(read{paths={"a.txt", "docs/missing_second.md"}})
+        \\text(read{paths={"docs/missing.md", "docs/missing_second.md"}})
     );
     try testing.expect(multi.is_error);
-    try expect_has(multi.text, "Error: file not found: docs/missing_second.md");
+    try expect_has(multi.text, "Error: file not found: docs/missing.md");
+}
+
+/// Runs `code` as the model does: the arguments arrive in pieces, then the call runs.
+fn run_streamed(
+    arena: std.mem.Allocator,
+    tools: agent_tools.Tools,
+    stop: *const std.atomic.Value(bool),
+    id: []const u8,
+    code: []const u8,
+) !agent_tools.Result {
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{});
+    stream_in_pieces(tools, id, args);
+    return tools.run(arena, .{ .id = id, .name = "codemode", .args_json = args }, stop);
+}
+
+test "codemode missing path: a list gives the rows of the paths that exist and blocks a write" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const arena = tree.memory.allocator();
+    const tools = tree.session.tools();
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "one.txt", .data = "alpha 1\n" });
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "two.py", .data = "alpha = 2\n" });
+
+    const partial = try run_streamed(arena, tools, &tree.stop, "m1",
+        \\local g = grep{pattern="alpha", path={"one.txt", "no/a.txt", "two.py", "no/b.txt"}}
+        \\local r = read{path={"one.txt", "no/c.txt"}}
+        \\local names = g:map(function(x) return x.path end):join(",")
+        \\return "grep " .. names .. " " .. json.encode(g.partial) .. " read " .. #r.items
+        \\  .. r.items[1].path .. " " .. json.encode(r.partial)
+    );
+    errdefer std.debug.print("partial: {s}\n", .{partial.text});
+    try testing.expect(!partial.is_error);
+    try expect_has(partial.text, "grep one.txt,two.py true read 1one.txt true");
+    try expect_has(partial.text, "note: path not found: no/a.txt, no/b.txt -- grep{}");
+    try expect_has(partial.text, "note: path not found: no/c.txt -- read{}");
+
+    const scripts = [_][]const u8{
+        \\local g = grep{pattern="alpha", path={"one.txt", "no/a.txt"}}
+        \\write{path="out.txt", content=g.rows[1].text}
+        ,
+        \\local r = read{path={"one.txt", "no/a.txt"}}
+        \\write{path="out.txt", content=r.items[1].text}
+        ,
+        \\grep{pattern="alpha", path={"one.txt", "no/a.txt"}}:edit{find="alpha", with="beta"}
+        ,
+    };
+    for (scripts, 0..) |script, index| {
+        const id = try arena.print("w{d}", .{index});
+        const refused = try run_streamed(arena, tools, &tree.stop, id, script);
+        errdefer std.debug.print("write {d}: {s}\n", .{ index, refused.text });
+        try testing.expect(refused.is_error);
+        try expect_has(refused.text, "refused: ");
+        try expect_has(refused.text, "no/a.txt");
+    }
+    try testing.expectError(
+        error.FileNotFound,
+        tree.tmp.dir.access(testing.io, "out.txt", .{}),
+    );
+    const guarded = try run_streamed(arena, tools, &tree.stop, "t1",
+        \\local r = try(read{path={"one.txt", "no/a.txt"}})
+        \\write{path="out.txt", content=json.encode(r.partial)}
+        \\return read{path="out.txt"}.content
+    );
+    errdefer std.debug.print("guarded: {s}\n", .{guarded.text});
+    try testing.expect(!guarded.is_error);
+    try expect_has(guarded.text, "true");
+
+    const failing = [_][]const u8{
+        \\return grep{pattern="alpha", path={"no/a.txt", "no/b.txt"}}:count()
+        ,
+        \\return grep{pattern="alpha", path="no/a.txt"}:count()
+        ,
+        \\return #read{path={"no/a.txt", "no/b.txt"}}.items
+        ,
+        \\return #read{path="no/a.txt"}.content
+        ,
+    };
+    for (failing, 0..) |script, index| {
+        // A listing between the calls: three missed guesses in a row are refused.
+        _ = try run_streamed(arena, tools, &tree.stop, "", "return files{}:count()");
+        const id = try arena.print("f{d}", .{index});
+        const failed = try run_streamed(arena, tools, &tree.stop, id, script);
+        errdefer std.debug.print("failing {d}: {s}\n", .{ index, failed.text });
+        try testing.expect(failed.is_error);
+        const reason = if (index == 3) "cannot read no/a.txt" else "not found: no/a.txt";
+        try expect_has(failed.text, reason);
+    }
+}
+
+test "codemode glob: no row for an ignored, missing or absolute folder gives the call that works" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const arena = tree.memory.allocator();
+    const tools = tree.session.tools();
+    const dir = tree.tmp.dir;
+    try dir.createDirPath(io, ".git");
+    try dir.createDirPath(io, "zig-out/bin");
+    try dir.createDirPath(io, "src");
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "zig-out/\n" });
+    try dir.writeFile(io, .{ .sub_path = "zig-out/bin/tool.py", .data = "alpha\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/kept.py", .data = "alpha\n" });
+    try dir.createDirPath(io, "src/gen");
+    try dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "gen/\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/gen/made.py", .data = "alpha\n" });
+    const root = try dir.realPathFileAlloc(io, ".", arena);
+
+    const ignored = "zig-out/bin/*";
+    const absolute = try arena.print("{s}/src/*.py", .{root});
+    const Case = struct { glob: []const u8, reason: []const u8, works: []const u8 };
+    const cases = [_]Case{
+        .{
+            .glob = ignored,
+            .reason = "the ignore files leave out zig-out",
+            .works = "path=\"zig-out/bin\", glob=\"zig-out/bin/*\"",
+        },
+        .{
+            .glob = "zig-out/bin/tool.py",
+            .reason = "the ignore files leave out zig-out",
+            .works = "path=\"zig-out/bin/tool.py\"",
+        },
+        .{
+            .glob = "src/gen/*.py",
+            .reason = "the ignore files leave out src/gen",
+            .works = "path=\"src/gen\", glob=\"src/gen/*.py\"",
+        },
+        .{
+            .glob = absolute,
+            .reason = "is an absolute path",
+            .works = "path=\"src\", glob=\"src/*.py\"",
+        },
+    };
+    const calls = [_][]const u8{ "files{", "grep{pattern=\"alpha\", ", "symbols{" };
+    for (cases, 0..) |case, at| for (calls, 0..) |call, index| {
+        for ([_][]const u8{ ":count()", "" }, 0..) |sink, form| {
+            const id = try arena.print("g{d}{d}{d}", .{ at, index, form });
+            const code = try arena.print("return {s}glob=\"{s}\"}}{s}", .{ call, case.glob, sink });
+            const none = try run_streamed(arena, tools, &tree.stop, id, code);
+            errdefer std.debug.print("{s}\n{s}\n", .{ code, none.text });
+            try testing.expect(!none.is_error);
+            try expect_has(none.text, case.reason);
+            try expect_has(none.text, case.works);
+        }
+        if (index == 2) continue;
+        const id = try arena.print("h{d}{d}", .{ at, index });
+        const code = try arena.print("return \"rows \" .. {s}{s}}}:count()", .{ call, case.works });
+        const some = try run_streamed(arena, tools, &tree.stop, id, code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, some.text });
+        try expect_has(some.text, "rows 1");
+    };
+    const missing = try run_streamed(arena, tools, &tree.stop, "n1",
+        \\return files{glob="nope/deep/*.py"}:count()
+    );
+    errdefer std.debug.print("missing: {s}\n", .{missing.text});
+    try expect_has(missing.text, "nope/deep does not exist");
+    const honest = try run_streamed(arena, tools, &tree.stop, "n2",
+        \\return files{glob="src/*.go"}:count() + grep{pattern="alpha", glob="src/*.go"}:count()
+    );
+    errdefer std.debug.print("honest: {s}\n", .{honest.text});
+    try testing.expect(std.mem.find(u8, honest.text, "note: ") == null);
+}
+
+test "codemode read: a long line of a home path is whole, and a cut that stays is told" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const arena = tree.memory.allocator();
+    const long: [3000]u8 = @splat('a');
+    const data = "[\"" ++ long ++ "\"]\n";
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "long.json", .data = data });
+    const root = try tree.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const code =
+        \\local list = {"~/long.json"}
+        \\return list:map(function(p)
+        \\  local r = read{path=p}
+        \\  return #r.content .. " " .. #r.lines[1] .. " " .. json.encode(r.truncated)
+        \\end):join(",")
+    ;
+    // Without a home in the environment of the call, the whole line cannot be found.
+    const told = try run_streamed(arena, tree.session.tools(), &tree.stop, "l1", code);
+    errdefer std.debug.print("told: {s}\n", .{told.text});
+    try expect_has(told.text, " true");
+    try expect_has(told.text, "note: read{} cut a long line of ~/long.json");
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", root);
+    tree.session.codemode.env = env;
+    const whole = try run_streamed(arena, tree.session.tools(), &tree.stop, "l2", code);
+    errdefer std.debug.print("whole: {s}\n", .{whole.text});
+    try expect_has(whole.text, "3004 3004 null");
 }
 
 test "codemode edit: mixing positional fields with steps gives actionable mode error" {

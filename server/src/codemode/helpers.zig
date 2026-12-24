@@ -5888,7 +5888,7 @@ fn save_step_log(c: Call, prefix: []const u8, output: []const u8) Allocator.Erro
     return (try spill.write(c.ev.arena, prefix, output)) orelse "";
 }
 
-fn string_list_table(ev: *Eval, items: []const []const u8) LuaFailure!Value {
+pub fn string_list_table(ev: *Eval, items: []const []const u8) LuaFailure!Value {
     const list = try new_list(ev);
     for (items, 1..) |item, idx| {
         try set_at(ev, list, @intCast(idx), try value.str_copy(&ev.o, ev.arena, item));
