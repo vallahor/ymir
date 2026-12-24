@@ -5,6 +5,7 @@ const std = @import("std");
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
 const db_module = @import("db.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const limits_module = @import("limits.zig");
 const sources = @import("../search/sources.zig");
 const progress = @import("progress.zig");
@@ -4222,4 +4223,190 @@ test "subagents scheduler: pending end retries preserve multi-run FIFO order" {
     }
     try testing.expect(!(try stmt.step()));
     try testing.expectEqual(@as(u32, 3), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+test "subagents scheduler: no-op resume preserves PendingEnd and claims" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    var other = try open_other_project_db(&rig.t.tmp);
+    defer other.close();
+
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+    });
+    defer s.deinit();
+    s.busy_ms = 20;
+    try rig.t.db.busy_timeout(20);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const a = try s.start(try new_run("yw_noop", "sup:s1", false));
+    try testing.expect((try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_noop",
+        "/p/hold/",
+        0,
+        1,
+    )).granted);
+
+    try other.exec("BEGIN IMMEDIATE");
+    s.send_end(.{ .turn_ended = .{ .run = a, .end = .{ .done = "done" } } });
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    try other.exec("ROLLBACK");
+
+    // Empty-text resume on a `.done` run is a no-op: keep PendingEnd and claims until `.mail`.
+    try s.send(.{ .@"resume" = .{ .run = a, .text = "" } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(a).state);
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    const bus_mid = try db_module.bus_load(rig.t.db, arena);
+    try testing.expectEqual(@as(usize, 1), bus_mid.holds.items.len);
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
+
+    // Next tick flushes PendingEnd normally: writes row, event, mail, and releases claims.
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+    try testing.expectEqual(run_module.State.done, try row_state(rig.t.db, "yw_noop"));
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_noop", "done"));
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
+    const bus_done = try db_module.bus_load(rig.t.db, arena);
+    try testing.expectEqual(@as(usize, 0), bus_done.holds.items.len);
+}
+
+test "subagents scheduler: branch_end and review_verdict retry after Busy without duplicate event" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    var other = try open_other_project_db(&rig.t.tmp);
+    defer other.close();
+
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+    });
+    defer s.deinit();
+    s.busy_ms = 20;
+    try rig.t.db.busy_timeout(20);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Part 1: branch_end hits Busy after .event has already committed.
+    const lane = try s.start(try new_run("yw_lane", "sup:s1", false));
+    try s.send(.{ .turn_ended = .{ .run = lane, .end = .{ .done = "done" } } });
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_lane", "done"));
+    try testing.expect((try branch_ledger.get(rig.t.db, arena, "yw_lane")) == null);
+
+    s.actor.get(lane).report_git = try testing.allocator.dupe(
+        u8,
+        "{\"branch\":\"feat/x\",\"head\":\"abc123\",\"ahead\":2}",
+    );
+    try s.pending_ends.append(testing.allocator, .{
+        .run = lane,
+        .ended_ms = s.actor.get(lane).ended_ms,
+        .at_ms = rig.fake_clock.wall,
+        .stage = .branch_end,
+    });
+
+    try other.exec("BEGIN IMMEDIATE");
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    try testing.expectEqual(.branch_end, s.pending_ends.items[0].stage);
+    try testing.expect((try branch_ledger.get(rig.t.db, arena, "yw_lane")) == null);
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_lane", "done"));
+
+    try other.exec("ROLLBACK");
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+    const lane_row = (try branch_ledger.get(rig.t.db, arena, "yw_lane")) orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqualStrings("feat/x", lane_row.branch);
+    try testing.expectEqual(@as(u32, 2), lane_row.ahead);
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_lane", "done"));
+
+    // Part 2: review_verdict hits Busy after .event has already committed.
+    var rev_run = try new_run("yw_rev", "sup:s1", false);
+    rev_run.kind = .review;
+    rev_run.report = .blocked;
+    rev_run.of = try testing.allocator.dupe(u8, "yw_lane");
+    const rev = try s.start(rev_run);
+    try s.send(.{ .turn_ended = .{ .run = rev, .end = .{ .done = "finished" } } });
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_rev", "done"));
+    try testing.expect((try branch_ledger.get(rig.t.db, arena, "yw_lane")).?.verdict == null);
+
+    s.actor.get(rev).report = .pass;
+    try s.pending_ends.append(testing.allocator, .{
+        .run = rev,
+        .ended_ms = s.actor.get(rev).ended_ms,
+        .at_ms = rig.fake_clock.wall,
+        .stage = .review_verdict,
+    });
+
+    try other.exec("BEGIN IMMEDIATE");
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    try testing.expectEqual(.review_verdict, s.pending_ends.items[0].stage);
+    try testing.expect((try branch_ledger.get(rig.t.db, arena, "yw_lane")).?.verdict == null);
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_rev", "done"));
+
+    try other.exec("ROLLBACK");
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+    const rev_row = (try branch_ledger.get(rig.t.db, arena, "yw_lane")) orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqual(branch_ledger.Verdict.approve, rev_row.verdict.?);
+    try testing.expectEqualStrings("yw_rev", rev_row.verdict_run);
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_rev", "done"));
+}
+
+test "subagents scheduler: handle_end_notice honors entry.unsaved when row_busy is false" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    var other = try open_other_project_db(&rig.t.tmp);
+    defer other.close();
+
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+    });
+    defer s.deinit();
+    s.busy_ms = 20;
+    try rig.t.db.busy_timeout(20);
+
+    const a = try s.start(try new_run("yw_unsaved", "sup:s1", false));
+
+    try other.exec("BEGIN IMMEDIATE");
+    s.send_end(.{ .turn_ended = .{ .run = a, .end = .{ .done = "done" } } });
+    try testing.expect(s.actor.entries.items[a].unsaved);
+    try testing.expect(s.actor.entries.items[a].end_notice_pending);
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+
+    // Clear PendingEnd so the tick's retry_end_notices re-enters handle_end_notice with
+    // row_busy == false while entry.unsaved is still true.
+    s.pending_ends.clearRetainingCapacity();
+    try testing.expect(s.persist_busy_run == null);
+
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 1), s.pending_ends.items.len);
+    try testing.expectEqual(.run_row, s.pending_ends.items[0].stage);
+    try testing.expectEqual(run_module.State.running, try row_state(rig.t.db, "yw_unsaved"));
+    try testing.expectEqual(@as(i64, 0), try end_event_count(rig.t.db, "yw_unsaved", "done"));
+
+    try other.exec("ROLLBACK");
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), s.pending_ends.items.len);
+    try testing.expectEqual(run_module.State.done, try row_state(rig.t.db, "yw_unsaved"));
+    try testing.expectEqual(@as(i64, 1), try end_event_count(rig.t.db, "yw_unsaved", "done"));
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }

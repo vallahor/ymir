@@ -952,14 +952,16 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     if (msg != .tick) scheduler.actor.count_active(now_ms);
     if (msg == .@"resume") {
         const resumed = msg.@"resume".run;
-        if (scheduler.find_pending_end(resumed)) |pending_idx| {
-            _ = scheduler.pending_ends.orderedRemove(pending_idx);
-            scheduler.release_claims(resumed) catch |err| {
-                std.log.warn(
-                    "subagents: releasing prior claims before resume of {s} failed: {t}",
-                    .{ scheduler.actor.get(resumed).id, err },
-                );
-            };
+        if (!scheduler.actor.get(resumed).state.terminal()) {
+            if (scheduler.find_pending_end(resumed)) |pending_idx| {
+                _ = scheduler.pending_ends.orderedRemove(pending_idx);
+                scheduler.release_claims(resumed) catch |err| {
+                    std.log.warn(
+                        "subagents: releasing prior claims before resume of {s} failed: {t}",
+                        .{ scheduler.actor.get(resumed).id, err },
+                    );
+                };
+            }
         }
     }
     // A report is written at once; it does not wait for the save interval.
@@ -1026,9 +1028,9 @@ const PendingOutcome = enum { done, busy, failed };
 /// whose change waits for its save interval (`scope`). A write that fails again keeps the
 /// mark and the answer (and logs nothing more): the next tick tries again. A tick stops at a
 /// held lock: each later row would wait for the same lock while no client gets a reply.
-/// Returns `true` when `.due` stopped early on `error.Busy`.
+/// Returns `true` when saving stopped early on the first `error.Busy` (`.due` or `.all`).
 fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) bool {
-    // The last save of a closing host waits the full time for each row: no later tick comes.
+    // `.all` uses the full `busy_ms` timeout instead of `TICK_BUSY_MS`, still stopping on busy.
     if (scope == .due) scheduler.tick_busy_enter();
     defer if (scope == .due) scheduler.tick_busy_leave();
     const now_ms = scheduler.clock.wall_ms();
