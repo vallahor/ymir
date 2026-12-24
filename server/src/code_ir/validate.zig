@@ -124,11 +124,6 @@ fn check_string(view: CodeIr.View, id: u32) Error!void {
     if (id >= view.header.string_count) return error.BadNode;
 }
 
-fn check_node_ref(view: CodeIr.View, value: u32, allow_none: bool) Error!void {
-    if (allow_none and value == @backingInt(NodeIndex.none)) return;
-    if (value >= view.node_count()) return error.BadNode;
-}
-
 /// A call or binding names the import node it came from, or `.none`.
 fn check_import_ref(view: CodeIr.View, value: u32) Error!void {
     if (value == @backingInt(NodeIndex.none)) return;

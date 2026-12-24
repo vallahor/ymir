@@ -285,6 +285,59 @@ test "code_ir: validate rejects corrupt buffers" {
     try testing.expectError(error.BadSection, validate.validate(gpa, copy));
 }
 
+/// A buffer with every `into=` node kind: an import, a binding of it, an alias and a typed name.
+fn build_into_sample(gpa: std.mem.Allocator, content: []const u8) ![]align(8) u8 {
+    var b: Builder = .empty;
+    defer b.deinit(gpa);
+    const import_node = try b.leaf(gpa, .{
+        .tag = .import,
+        .name = try b.intern(gpa, "kit"),
+        .start_byte = 0,
+        .end_byte = 4,
+        .data = .{ .a = @backingInt(try b.intern(gpa, "k")) },
+    });
+    const original = try b.intern(gpa, "go");
+    _ = try b.leaf(gpa, .{
+        .tag = .binding,
+        .name = try b.intern(gpa, "k"),
+        .start_byte = 5,
+        .end_byte = 5,
+        .data = .{ .a = @backingInt(original), .b = import_node },
+    });
+    const raw = try b.intern(gpa, "raw");
+    const resolved = try b.intern(gpa, "res");
+    _ = try b.leaf(gpa, .{
+        .tag = .alias,
+        .name = try b.intern(gpa, "m"),
+        .start_byte = 6,
+        .end_byte = 6,
+        .data = .{ .a = @backingInt(raw), .b = @backingInt(resolved) },
+    });
+    const resolved_type = try b.intern(gpa, "T2");
+    const resolved_path = try b.intern(gpa, "p.zig");
+    const typed_extra = try b.add_extra(gpa, &.{
+        @backingInt(resolved_type),
+        @backingInt(resolved_path),
+        3,
+        14,
+    });
+    const type_name = try b.intern(gpa, "T");
+    _ = try b.leaf(gpa, .{
+        .tag = .typed,
+        .name = try b.intern(gpa, "v"),
+        .start_byte = 10,
+        .end_byte = 10,
+        .data = .{ .a = @backingInt(type_name), .b = @backingInt(typed_extra) },
+    });
+    return b.finish(gpa, .{
+        .frontend = .lower_v0,
+        .flags = .{ .proved = true, .test_known = true, .into_known = true },
+        .schema_hash = 3,
+        .grammar_hash = 4,
+        .content = content,
+    });
+}
+
 fn reseal(bytes: []align(8) u8) void {
     const header: *CodeIr.Header = @ptrCast(bytes.ptr);
     header.body_checksum = std.hash.Wyhash.hash(0, bytes[CodeIr.HEADER_BYTES..]);
@@ -293,8 +346,25 @@ fn reseal(bytes: []align(8) u8) void {
 test "code_ir: validate admits no random corruption that reads out of bounds" {
     const gpa = testing.allocator;
     const content = "aaaa\nbbbb\ncccc\n";
-    const buffer = try build_sample(gpa, content);
+    const buffer = try build_into_sample(gpa, content);
     defer gpa.free(buffer);
+    try validate.validate(gpa, buffer);
+    {
+        // The unmutated sample has `into=` facts, so the fuzz loop reaches their guards.
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const source: materialize.SourceView = .{ .path = "a", .content = content };
+        const view: CodeIr.View = .init(buffer);
+        const into = (try materialize.into_facts(arena_state.allocator(), view, source)) orelse
+            return error.TestExpectedInto;
+        try testing.expectEqual(1, into.imports.len);
+        try testing.expectEqual(1, into.bindings.len);
+        try testing.expectEqual(0, into.bindings[0].import);
+        try testing.expectEqual(1, into.aliases.len);
+        try testing.expectEqualStrings("res", into.aliases[0].resolved);
+        try testing.expectEqual(1, into.typed.len);
+        try testing.expectEqualStrings("T2", into.typed[0].resolved_type);
+    }
     const copy = try gpa.alignedAlloc(u8, .@"8", buffer.len);
     defer gpa.free(copy);
     var prng: std.Random.DefaultPrng = .init(0xf022);
@@ -393,14 +463,18 @@ fn check_lowering(case: Case) !void {
     var tree_finder: TreeFinder = .{ .io = testing.io };
     defer tree_finder.deinit();
     const grammar = case.grammar orelse grammars.builtin_grammar(case.builtin);
-    const defs = (try TreeFinder.defs_from_tree_with_metadata(
-        tree_finder.finder(),
-        arena,
-        case.path,
-        case.source,
-        tree,
-        grammar.language,
-    )) orelse &.{};
+    const defs = if (case.grammar) |user_grammar|
+        // A user grammar: the defs come from its own outline query.
+        (try tree_finder.grammar_defs(arena, user_grammar, case.source)) orelse &.{}
+    else
+        (try TreeFinder.defs_from_tree_with_metadata(
+            tree_finder.finder(),
+            arena,
+            case.path,
+            case.source,
+            tree,
+            grammar.language,
+        )) orelse &.{};
     const input: lower_v0.Input = .{
         .path = case.path,
         .content = case.source,
@@ -473,7 +547,25 @@ test "code_ir: lower_v0 lowers a user grammar with its own id and outline query"
     // A grammar that a user installs: an id with no built-in grammar and its own outline.scm.
     var user_grammar = grammars.builtin_grammar(.zig);
     user_grammar.name = "user_lang";
-    user_grammar.outline = "(function_declaration name: (identifier) @name) @definition.function";
+    // Only functions: the built-in outline also gives the `kit` constant.
+    user_grammar.outline = "(function_declaration \"fn\" @context name: (_) @name) @item";
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tree_finder: TreeFinder = .{ .io = testing.io };
+        defer tree_finder.deinit();
+        const user_defs = (try tree_finder.grammar_defs(arena, user_grammar, USER_SOURCE)) orelse
+            return error.TestExpectedDefs;
+        try testing.expectEqual(1, user_defs.len);
+        try testing.expectEqualStrings("run", user_defs[0].name);
+        const zig_defs = (try tree_finder.grammar_defs(
+            arena,
+            grammars.builtin_grammar(.zig),
+            USER_SOURCE,
+        )) orelse return error.TestExpectedDefs;
+        try testing.expect(zig_defs.len > user_defs.len);
+    }
     try check_lowering(.{
         .builtin = .zig,
         .path = "src/user.zig",

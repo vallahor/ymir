@@ -3071,12 +3071,17 @@ const CodeIrPlan = struct {
         const active = active_grammar(scout, path, tree_grammar);
         if (!same_grammar(active, tree_grammar)) {
             // The tree comes from the built-in parser; the defs come from the active grammar.
-            var hasher: std.hash.Wyhash = .init(lower_v0.grammar_hash(active));
+            // The import rules and the test blocks still come from the built-in grammar.
+            var grammar_hasher: std.hash.Wyhash = .init(lower_v0.grammar_hash(active));
             const tree_hash = lower_v0.grammar_hash(tree_grammar);
-            hasher.update(std.mem.asBytes(&tree_hash));
+            grammar_hasher.update(std.mem.asBytes(&tree_hash));
+            const active_schema = lower_v0.schema_hash(active, plan.import_cfg, options);
+            var schema_hasher: std.hash.Wyhash = .init(active_schema);
+            const tree_schema = lower_v0.schema_hash(tree_grammar, plan.import_cfg, options);
+            schema_hasher.update(std.mem.asBytes(&tree_schema));
             return .{
-                .grammar_hash = hasher.final(),
-                .schema_hash = lower_v0.schema_hash(active, plan.import_cfg, options),
+                .grammar_hash = grammar_hasher.final(),
+                .schema_hash = schema_hasher.final(),
             };
         }
         const slot = @backingInt(builtin);
@@ -3110,6 +3115,8 @@ const CodeIrPlan = struct {
 
     fn same_grammar(a: grammars.Grammar, b: grammars.Grammar) bool {
         if (a.language != b.language) return false;
+        // The grammar id is an open set (a user grammar may reuse a language).
+        if (!std.mem.eql(u8, a.name, b.name)) return false;
         if (a.outline.ptr != b.outline.ptr or a.outline.len != b.outline.len) return false;
         if (a.highlights.ptr != b.highlights.ptr) return false;
         if (a.highlights.len != b.highlights.len) return false;
