@@ -111,6 +111,32 @@ fn bounded_pattern(pattern: []const u8) []const u8 {
     return pattern[0..end];
 }
 
+/// Whether `pattern` has `%` and the letter of a Lua class (`%w`, `%A`): a mistake or a right
+/// literal, which only the absence of a match tells apart.
+pub fn has_lua_class(pattern: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < pattern.len) : (i += 1) {
+        if (pattern[i] != '%') continue;
+        switch (std.ascii.toLower(pattern[i + 1])) {
+            'a', 'c', 'd', 'g', 'l', 'p', 's', 'u', 'w', 'x' => return true,
+            '%' => i += 1,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// The note for a pattern with a Lua class that matched nothing.
+pub fn lua_class_note(arena: Allocator, pattern: []const u8) Allocator.Error![]const u8 {
+    assert(has_lua_class(pattern));
+    const snippet = bounded_pattern(pattern);
+    return arena.print(
+        "note: \"{f}{s}\" matched nothing: % is a literal character in a regex; " ++
+            "a class is \\w, \\d, \\s or [A-Za-z]",
+        .{ std.zig.fmtString(snippet), if (snippet.len < pattern.len) "..." else "" },
+    );
+}
+
 /// Formats `describe(err, diagnostics)` with a bounded quoted snippet of `pattern` for regex
 /// compile/syntax failures so dynamic `re.*` callers see the offending pattern string.
 pub fn describe_with_pattern(

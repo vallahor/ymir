@@ -91,6 +91,9 @@ fn pattern_run(ev: *Eval, op: cm_regex.PatternOp, args: []const Value) Error![]c
         if (ev.unsupported) return error.LuaError;
         return if (c.at_caller and from_lua) eval.throw_at_caller(ev, e) else eval.throw(ev, e);
     }
+    if ((op == .re_find or op == .re_match) and a[1].kind == .string) {
+        try string_pattern.regex_used(ev, a[1].s, c.r.n > 1 or c.r.v[0] != .nil);
+    }
     const out = try ev.arena.alloc(Value, c.r.n);
     // A result slice is of the subject: in the byte store (not copied) or the scratch.
     for (c.r.v[0..c.r.n], out) |v, *o| o.* = switch (v) {

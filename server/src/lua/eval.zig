@@ -254,6 +254,8 @@ pub const Eval = struct {
     soft_nil_notes: std.ArrayList(SoftNilNote) = .empty,
     /// Optional embedder hook called for each soft-nil method coercion.
     on_soft_nil: ?*const fn (ev: *Eval, note: SoftNilNote) Error!void = null,
+    /// Optional embedder hook for each use of a regex that has a Lua class (`%w`).
+    on_lua_class: ?*const fn (ev: *Eval, pattern: []const u8, matched: bool) Error!void = null,
     /// Number of unguarded soft-failed read results created in this run.
     soft_read_count: u32 = 0,
     /// True when an eager top-level read failed softly and `return` may still emit partial data.

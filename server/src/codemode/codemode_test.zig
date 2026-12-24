@@ -20029,3 +20029,66 @@ test "codemode stream: xs[N] of a lazy collection is the row xs.rows[N]" {
     );
     try testing.expect(field.failed and index.failed);
 }
+
+test "codemode stream: a regex with a Lua class and no match has one note" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.go",
+        .data = "var a = \"%w\"\nvar b = 12\n",
+    });
+    const note = "% is a literal character in a regex";
+    for ([_][]const u8{
+        "grep{pattern=[=r[%d+]=r], path=\".\"}:count()",
+        "grep{pattern=[=r[%d+]=r], path=\".\"}:limit(3)",
+        "grep{pattern={\"%a+\", \"%d+\"}, path=\".\"}:count()",
+        "({{t=\"ab 1\"}}):extract(\"t\", [=r[(?<n>%d+)]=r])",
+        "({{t=\"ab 1\"}}):where{t={match=[=r[^%a+]=r]}}",
+        "({{t=\"ab 1\"}}):where{t={not_match=[=r[^%a+]=r]}}",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}:count()",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}:agg(nil, {n=\"count\"})",
+        "files{path=\".\"}:where{path={match=[=r[^%w+]=r]}}:pluck(\"path\")",
+        "grep{pattern=\"var\", path=\".\"}:where{text={match=[=r[%s]=r]}}:count()",
+        "(\"ab 1\"):re_match([=r[%d+]=r]) or \"none\"",
+        "(\"ab 1\"):re_find([=r[%d+]=r]) or \"none\"",
+        "(\"ab 1\"):re_find_all([=r[%d+]=r])",
+        "(\"ab 1\"):re_gsub([=r[%s+]=r], \"-\")",
+        "re.find_all(\"ab 1\", [=r[%d+]=r])",
+        "({1, 2, 3}):map(function(n) return (\"ab \" .. n):re_match([=r[%d+]=r]) or n end)",
+    }) |form| {
+        const got = try tree.stream(try tree.memory.allocator().print("return {s}", .{form}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ form, got.text });
+        try testing.expect(!got.failed);
+        const per_pattern: usize = if (std.mem.find(u8, form, "{\"%a+\"") != null) 2 else 1;
+        try testing.expectEqual(per_pattern, std.mem.count(u8, got.text, note));
+        try expect_has(got.text, "\\w");
+    }
+    // A match, a right literal, plain text or a Lua pattern function has no note.
+    for ([_][]const u8{
+        "grep{pattern=[=r[\"%w\"]=r], path=\".\"}:count()",
+        "grep{pattern=\"%d\", regex=false, path=\".\"}:count()",
+        "grep{pattern=\"100%\", path=\".\"}:count()",
+        "grep{pattern=\"absent\", path=\".\"}:count()",
+        "({{t=\"%w\"}, {t=\"b\"}}):where{t={match=\"%w\"}}",
+        "({\"b\", \"%w\", \"c\"}):map(function(s) return s:re_match(\"%w\") or s end)",
+        "(\"ab 1\"):match(\"%u+\") or \"none\"",
+        "(\"ab 1\"):gsub(\"%u+\", \"-\")",
+    }) |form| {
+        const got = try tree.stream(try tree.memory.allocator().print("return {s}", .{form}));
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ form, got.text });
+        try testing.expect(!got.failed);
+        try testing.expect(std.mem.find(u8, got.text, note) == null);
+    }
+    // A regex past the limit that a run follows is told too.
+    const many = try tree.stream(
+        \\local list = {}
+        \\for n = 1, 17 do list[n] = "%d" .. n end
+        \\return list:map(function(p) return ("ab"):re_match(p) or p end)
+    );
+    errdefer std.debug.print("{s}\n", .{many.text});
+    try testing.expect(!many.failed);
+    try testing.expectEqual(16, std.mem.count(u8, many.text, note));
+    try expect_has(many.text, "only the first 16 were checked");
+}

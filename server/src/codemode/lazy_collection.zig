@@ -23,6 +23,7 @@ const eval = @import("../lua/eval.zig");
 const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
 const os_date = @import("../lua/support/os_date.zig");
+const regex_call = @import("../regex/call.zig");
 const helpers = @import("helpers.zig");
 const data_helpers = @import("data_helpers.zig");
 const unified_grep = @import("unified_grep.zig");
@@ -2307,6 +2308,14 @@ fn query_condition(ev: *Eval, condition: Value) LuaFailure!?Value {
     return value.table_value(out);
 }
 
+/// A `match` with a Lua class (`%w`) stays out of the engine: the filter over the rows tells
+/// whether it matched, and the run adds a note when it did not.
+fn has_lua_class_match(ev: *Eval, op: Value, arg: Value) bool {
+    const name = value.as_str(&ev.o, op);
+    if (!std.mem.eql(u8, name, "match") and !std.mem.eql(u8, name, "not_match")) return false;
+    return arg.kind == .string and regex_call.has_lua_class(value.as_str(&ev.o, arg));
+}
+
 fn normalize_where_clause(
     ev: *Eval,
     pred_v: Value,
@@ -2346,6 +2355,7 @@ fn normalize_where_clause(
                         const ok_ne = std.mem.eql(u8, op_name, "ne") and
                             (oe.v.kind == .string or oe.v.kind == .int or oe.v.kind == .bool);
                         if (!ok_ne and negated_where_op(op_name) == null) return null;
+                        if (!relations and has_lua_class_match(ev, oe.k, oe.v)) return null;
                         if (oe.v.kind == .table and value.is_soft_error(&ev.o, oe.v)) return null;
                         op_count += 1;
                         if (op_count > 1) return null;
@@ -2366,6 +2376,7 @@ fn normalize_where_clause(
                         ok_k = oe.k;
                         if (oe.k.kind != .string) return null;
                         if (!is_pushable_where_op(value.as_str(&ev.o, oe.k))) return null;
+                        if (!relations and has_lua_class_match(ev, oe.k, oe.v)) return null;
                         if (oe.v.kind == .table and value.is_soft_error(&ev.o, oe.v)) return null;
                         ok_ops += 1;
                     }
