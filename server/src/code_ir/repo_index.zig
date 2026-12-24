@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const CodeIr = @import("CodeIr.zig");
 const Roaring = @import("roaring.zig");
 const binary_fuse = @import("binary_fuse.zig");
+const universal = @import("../syntax/universal.zig");
 
 const FileId = CodeIr.FileId;
 
@@ -535,25 +536,14 @@ fn keys_of(
         try keys.append(scratch, key);
         if (key.role == .calls) {
             const callee = view.string(name);
-            const leaf = leaf_of(callee);
+            // The leaf as the name filter of the buffer takes it (`builder.build_filter`).
+            const leaf = universal.split_callee_parts(callee).leaf;
             if (leaf.len > 0 and leaf.len < callee.len) {
                 try keys.append(scratch, .{ .name_hash = binary_fuse.hash_key(leaf), .role = .calls });
             }
         }
     }
     return unique_sorted(keys.items);
-}
-
-/// The last identifier of a callee (`a.b.run` gives `run`): the bytes after the last byte
-/// that is not a letter, a digit or `_`.
-pub fn leaf_of(callee: []const u8) []const u8 {
-    var start = callee.len;
-    while (start > 0) {
-        const byte = callee[start - 1];
-        if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80)) break;
-        start -= 1;
-    }
-    return callee[start..];
 }
 
 fn edges_of(scratch: Allocator, view: CodeIr.View, id: FileId) Allocator.Error![]ReexportEdge {

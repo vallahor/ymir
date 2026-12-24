@@ -3467,12 +3467,59 @@ fn code_ir_scan(
         else => true,
     };
     if (!entry_answers(entity, complete, name_filter)) return null;
+    if (code_ir_fuse_excludes(view, entity, name_filter)) {
+        const empty: FileScan = switch (entity) {
+            .calls => .{ .calls = &.{} },
+            .refs => .{ .refs = &.{} },
+            else => unreachable,
+        };
+        return .{ .scan = empty, .complete = complete };
+    }
     const source: code_ir.materialize.SourceView = .{ .path = src.path, .content = src.data };
     const scan = code_ir_rows(arena, view, source, entity) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         error.SourceMismatch => return null,
     };
     return .{ .scan = scan, .complete = complete };
+}
+
+/// Wanted names a file's name filter is probed with at most; more are not probed.
+const CODE_IR_FUSE_PROBES_MAX: usize = 256;
+
+/// True when the name filter of the buffer (design §5.4) proves that no row of `entity`
+/// matches `name_filter`, so no row is made. False: maybe. A call matches by its leaf, which
+/// the filter holds (`split_callee_parts`, as `builder.build_filter`); a ref by its name.
+fn code_ir_fuse_excludes(
+    view: code_ir.CodeIr.View,
+    entity: RepoEntity,
+    name_filter: universal.NameFilter,
+) bool {
+    const binary_fuse = code_ir.binary_fuse;
+    if (view.filter.len == 0) return false;
+    const wanted_names = name_filter.names;
+    switch (entity) {
+        .calls => {
+            const wanted = if (wanted_names.len > 0) wanted_names else name_filter.leaves;
+            if (wanted.len == 0 or wanted.len > CODE_IR_FUSE_PROBES_MAX) return false;
+            for (wanted) |name| {
+                const leaf = universal.split_callee_parts(name).leaf;
+                if (leaf.len == 0) return false;
+                if (binary_fuse.maybe_contains(view.filter, binary_fuse.hash_key(leaf))) return false;
+            }
+            return true;
+        },
+        .refs => {
+            // A suffix match finds `a.name` by `name`, which the filter may not hold.
+            if (name_filter.suffix_match) return false;
+            if (wanted_names.len == 0 or wanted_names.len > CODE_IR_FUSE_PROBES_MAX) return false;
+            for (wanted_names) |name| {
+                if (name.len == 0) return false;
+                if (binary_fuse.maybe_contains(view.filter, binary_fuse.hash_key(name))) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
 }
 
 fn code_ir_rows(
