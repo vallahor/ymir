@@ -19,9 +19,9 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
   backend, default, or wording; also query `lessons{}`).
 
 ## Always-on rules
-- **Skills:** load `zig-lang` before writing Zig; load `titan`, `ymir-ui`, and the pi UI/UX
-  (`~/.pi/agent/resources/ui-ux-guide/skills/`) and QA (`~/.pi/agent/resources/qa-skills/skills/`)
-  skills on every UI task; load `engineering-checks` for lanes, integration, tests, and gates.
+- **Skills:** load `zig-lang` before writing Zig; load `titan` and `ymir-ui` (plus any active UI/UX
+  and QA skills in the user's session) on UI tasks; load `engineering-checks` for lanes and gates.
+- **No personal or absolute paths:** never put absolute or machine-specific paths in tracked files.
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
 - **Single Zig Lua evaluator & codemode contracts:** codemode, scripts, and plugins share one native Zig Lua 5.4 VM; no C Lua VM, `@embedFile` Lua preludes, `require`, or FFI. Never write `tostring()` in prompts, examples, scripts, or new/edited Lua test snippets (lesson 414). Preserve closed-world `->{...}` contracts (correctness > speed > tokens, no bloat cap, lesson 426), method-call-only `:` helpers (no list metatable), `try(expr)`, and sync `.agents/skills/codemode-style/SKILL.md` on contract changes; never use `gemini-4-carbon` in tests/audits (lesson 427).
