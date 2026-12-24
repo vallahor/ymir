@@ -550,6 +550,15 @@ const PendingUsage = struct {
         self.* = undefined;
     }
 };
+const PendingNotice = struct {
+    text: []u8,
+    log_row: ?i64 = null,
+
+    fn deinit(self: *PendingNotice, gpa: Allocator) void {
+        gpa.free(self.text);
+        self.* = undefined;
+    }
+};
 
 const PendingToolCall = struct {
     id: []u8,
@@ -757,6 +766,8 @@ spill_dir_buf: std.ArrayList(u8) = .empty,
 log: transcript.Log = .none,
 /// Highest `agent_message.n` row seen or written by this driver instance.
 last_seen_log_row: i64 = 0,
+/// Notices received while idle/pre-prompt, drained and prepended on the next `vt_prompt`.
+pending_notices: std.ArrayList(PendingNotice) = .empty,
 
 /// The route's cached model list (Claude Code only), under `catalog_mu`. Lock order: `mu`,
 /// then `catalog_mu`.
@@ -1052,6 +1063,8 @@ pub fn deinit(self: *BackendDriver) void {
     self.codemode_details.deinit(self.gpa);
     for (self.pending_usage.items) |*item| item.deinit(self.gpa);
     self.pending_usage.deinit(self.gpa);
+    for (self.pending_notices.items) |*item| item.deinit(self.gpa);
+    self.pending_notices.deinit(self.gpa);
     self.pending_call.deinit(self.gpa);
     if (self.initialized) {
         self.fold_ctrl.deinit();
@@ -1272,6 +1285,7 @@ const vtable: agent_module.Agent.VTable = .{
     .next = vt_next,
     .answer = vt_answer,
     .deny_note = vt_deny_note,
+    .notice = vt_notice,
     .stats = vt_stats,
     .select_model = vt_select_model,
     .models = vt_models,
@@ -1301,13 +1315,14 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
 
     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena_state.deinit();
-    const blocks = try input_to_blocks(arena_state.allocator(), input);
+    const arena = arena_state.allocator();
 
     {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         try self.prepare_handoff_from_log_locked();
         try self.record_user_log_locked(input);
+        const blocks = try self.build_prompt_blocks_locked(arena, input);
         self.disarm_auth_wait_locked();
         self.turn_active = true;
         self.turn_terminal_emitted = false;
@@ -1321,9 +1336,69 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
         var id_buf: [32]u8 = undefined;
         const pid = std.fmt.bufPrint(&id_buf, "p-{d}", .{self.prompt_seq}) catch "p";
         try self.session.prompt(pid, blocks);
+        self.clear_pending_notices_locked();
         _ = try self.drain_session_events_locked();
     }
     self.flush_pending_usage();
+}
+
+fn vt_notice(context: *anyopaque, value: agent_module.Notice) Allocator.Error!void {
+    const self = from(context);
+    if (value.text.len == 0) return;
+
+    var should_wake = false;
+    var delivered_mid_turn = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.initialized and self.turn_active) {
+            _ = try self.record_notice_log_locked(value.text, true);
+            try self.deliver_note_steer_locked(value.text, .queued);
+            should_wake = try self.drain_session_events_locked();
+            delivered_mid_turn = true;
+        } else {
+            const copy = try self.gpa.dupe(u8, value.text);
+            errdefer self.gpa.free(copy);
+            const log_row = try self.record_notice_log_locked(copy, false);
+            try self.pending_notices.append(self.gpa, .{
+                .text = copy,
+                .log_row = log_row,
+            });
+        }
+    }
+    if (delivered_mid_turn) {
+        self.flush_pending_usage();
+        if (should_wake) self.notify_wake();
+    }
+}
+
+fn build_prompt_blocks_locked(
+    self: *BackendDriver,
+    arena: Allocator,
+    input: protocol.Input,
+) Allocator.Error![]const wire.Block {
+    var list: std.ArrayList(wire.Block) = .empty;
+    for (self.pending_notices.items) |pending| {
+        try list.append(arena, .{ .text = try arena.dupe(u8, pending.text) });
+    }
+    if (input.text.len > 0) {
+        try list.append(arena, .{ .text = input.text });
+    }
+    for (input.images) |img| {
+        try list.append(arena, .{ .image = .{
+            .media_type = img.mime_type,
+            .data = img.base64,
+        } });
+    }
+    if (list.items.len == 0) {
+        try list.append(arena, .{ .text = "" });
+    }
+    return list.items;
+}
+
+fn clear_pending_notices_locked(self: *BackendDriver) void {
+    for (self.pending_notices.items) |*item| item.deinit(self.gpa);
+    self.pending_notices.clearRetainingCapacity();
 }
 
 fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
@@ -3685,6 +3760,7 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
         latest_note: ?[]const u8 = null,
         entries: std.ArrayList(Entry) = .empty,
         oom: bool = false,
+        skip_notices: []const PendingNotice = &.{},
 
         fn visit(c: *@This()) transcript.Visit {
             return .{ .context = c, .row_fn = take_row };
@@ -3697,6 +3773,11 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
                 if (n < keep) return false;
             }
             if (n > c.max_row) c.max_row = n;
+            for (c.skip_notices) |pending| {
+                if (pending.log_row) |row_id| {
+                    if (n == row_id) return true;
+                }
+            }
             if (c.entries.items.len >= HANDOFF_TURNS_MAX) return false;
             const row = transcript.parse_row(c.arena, data, null) catch |err| switch (err) {
                 error.OutOfMemory => {
@@ -3749,6 +3830,7 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
         .arena = arena,
         .watermark = self.last_seen_log_row,
         .max_row = self.last_seen_log_row,
+        .skip_notices = self.pending_notices.items,
     };
     newest(self.log.context, collector.visit()) catch |err| switch (err) {
         error.LogFailed => {
@@ -3846,6 +3928,31 @@ fn record_user_log_locked(self: *BackendDriver, input: protocol.Input) Allocator
             if (n > self.last_seen_log_row) self.last_seen_log_row = n;
         }
     }
+}
+fn record_notice_log_locked(
+    self: *BackendDriver,
+    text: []const u8,
+    advance_watermark: bool,
+) Allocator.Error!?i64 {
+    const append = self.log.append_fn orelse return null;
+    if (text.len == 0) return null;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const blocks = [_]types.Block{.{ .text = text }};
+    const msg: types.Message = .{ .role = .user, .blocks = &blocks };
+    const at_ms = self.clock.wall_ms();
+    const rows = try transcript.rows_of(arena, msg, null, .{ .notice = true }, at_ms);
+    var last_row: ?i64 = null;
+    for (rows) |row| {
+        if (append(self.log.context, at_ms, row, 0)) |n| {
+            last_row = n;
+            if (advance_watermark and n > self.last_seen_log_row) {
+                self.last_seen_log_row = n;
+            }
+        }
+    }
+    return last_row;
 }
 
 fn map_message_stop(stop: wire.MessageStop) types.StopReason {
@@ -4817,4 +4924,206 @@ test "backend_driver: read-only streak nudge fires for edit roles and skips read
         ro_drv.record_codemode_read_streak(&ro_ops);
         try testing.expectEqualStrings("", try post_call_envelope_cb(&ro_drv, arena));
     }
+}
+test "backend_driver: send_notice before vt_prompt delivers notices in order, logs ymirNotice, and does not resend" {
+    const testing = std.testing;
+    const FakeClock = @import("../clock.zig").FakeClock;
+    const store = @import("../store/store.zig");
+    const MessageLog = @import("message_log.zig");
+    const workflow_context = @import("../subagent/workflow_context.zig");
+
+    const StubChild = struct {
+        fn ops() Session.ChildOps {
+            return .{
+                .ctx = @ptrFromInt(1),
+                .start_fn = start_fn,
+                .write_line_fn = write_fn,
+                .stop_fn = stop_fn,
+            };
+        }
+        fn start_fn(_: *anyopaque, _: Session.ChildStartOptions) Session.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+
+    var refusal: store.Refusal = .{};
+    var session_db = try store.open(.session, ":memory:", .read_write, &refusal);
+    defer session_db.close();
+    var message_log: MessageLog = .{ .db = session_db };
+
+    var clk: FakeClock = .{ .wall = 123_456 };
+    var drv = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .test_child_ops = StubChild.ops(),
+    });
+    defer drv.deinit();
+    drv.set_log(message_log.log());
+
+    const agent_iface = drv.agent();
+    const start_notice = "[ymir start] git branch main";
+    const wc_notice = workflow_context.HEAD ++ "\nStep 1: implement fix\n</workflow_context>";
+
+    // Empty notices are ignored.
+    try agent_iface.send_notice(.{ .text = "", .literal = true });
+    try testing.expectEqual(@as(usize, 0), drv.pending_notices.items.len);
+
+    // Queue two notices before the first prompt.
+    try agent_iface.send_notice(.{ .text = start_notice, .literal = true });
+    try agent_iface.send_notice(.{ .text = wc_notice, .literal = true });
+    try testing.expectEqual(@as(usize, 2), drv.pending_notices.items.len);
+
+    // MessageLog records the notice with ymirNotice=true so workflow_context.notice_at finds it.
+    const stored_at = try message_log.notice_at(workflow_context.HEAD);
+    try testing.expectEqual(@as(?i64, 123_456), stored_at);
+
+    // First prompt drains pending_notices in order ahead of input blocks and does not duplicate via handoff.
+    try agent_iface.prompt(.{ .text = "Do the task." });
+    try testing.expectEqual(@as(usize, 0), drv.pending_notices.items.len);
+    try testing.expectEqual(@as(usize, 0), drv.session.pending_handoff.len);
+    const held = drv.session.held_prompt orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 3), held.blocks.len);
+    try testing.expectEqualStrings(start_notice, held.blocks[0].text);
+    try testing.expectEqualStrings(wc_notice, held.blocks[1].text);
+    try testing.expectEqualStrings("Do the task.", held.blocks[2].text);
+
+    // Second prompt does NOT re-send already-drained notices.
+    drv.turn_active = false;
+    drv.session.state = .idle;
+    try agent_iface.prompt(.{ .text = "Follow-up." });
+    const held2 = drv.session.held_prompt orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), held2.blocks.len);
+    try testing.expectEqualStrings("Follow-up.", held2.blocks[0].text);
+}
+
+test "backend_driver: send_notice while turn_active queues non-urgent steer and logs notice" {
+    const testing = std.testing;
+    const FakeClock = @import("../clock.zig").FakeClock;
+    const store = @import("../store/store.zig");
+    const MessageLog = @import("message_log.zig");
+    const workflow_context = @import("../subagent/workflow_context.zig");
+
+    const StubChild = struct {
+        fn ops() Session.ChildOps {
+            return .{
+                .ctx = @ptrFromInt(1),
+                .start_fn = start_fn,
+                .write_line_fn = write_fn,
+                .stop_fn = stop_fn,
+            };
+        }
+        fn start_fn(_: *anyopaque, _: Session.ChildStartOptions) Session.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+
+    var refusal: store.Refusal = .{};
+    var session_db = try store.open(.session, ":memory:", .read_write, &refusal);
+    defer session_db.close();
+    var message_log: MessageLog = .{ .db = session_db };
+
+    var clk: FakeClock = .{ .wall = 200_000 };
+    var drv = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .test_child_ops = StubChild.ops(),
+    });
+    defer drv.deinit();
+    drv.set_log(message_log.log());
+
+    const agent_iface = drv.agent();
+    try agent_iface.prompt(.{ .text = "Initial task." });
+    try testing.expect(drv.initialized);
+    try testing.expect(drv.turn_active);
+
+    const mid_notice = workflow_context.HEAD ++ "\nRework instructions\n</workflow_context>";
+    try agent_iface.send_notice(.{ .text = mid_notice, .literal = true });
+
+    try testing.expectEqual(@as(usize, 0), drv.pending_notices.items.len);
+    try testing.expectEqual(@as(usize, 1), drv.session.steer_queue.items.len);
+    const queued = drv.session.steer_queue.items[0];
+    try testing.expectEqual(Session.SteerUrgency.queued, queued.urgency);
+    try testing.expectEqual(@as(usize, 1), queued.blocks.len);
+    try testing.expectEqualStrings(mid_notice, queued.blocks[0].text);
+
+    const stored_at = try message_log.notice_at(workflow_context.HEAD);
+    try testing.expectEqual(@as(?i64, 200_000), stored_at);
+}
+
+test "backend_driver: send_notice before vt_prompt preserves prior log handoff without duplicating notice" {
+    const testing = std.testing;
+    const FakeClock = @import("../clock.zig").FakeClock;
+    const store = @import("../store/store.zig");
+    const MessageLog = @import("message_log.zig");
+
+    const StubChild = struct {
+        fn ops() Session.ChildOps {
+            return .{
+                .ctx = @ptrFromInt(1),
+                .start_fn = start_fn,
+                .write_line_fn = write_fn,
+                .stop_fn = stop_fn,
+            };
+        }
+        fn start_fn(_: *anyopaque, _: Session.ChildStartOptions) Session.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+
+    var refusal: store.Refusal = .{};
+    var session_db = try store.open(.session, ":memory:", .read_write, &refusal);
+    defer session_db.close();
+    var message_log: MessageLog = .{ .db = session_db };
+
+    // Seed an earlier user message in the shared session log before this driver starts.
+    const log = message_log.log();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const prior_blocks = [_]types.Block{.{ .text = "Earlier turn before switch." }};
+    const prior_rows = try transcript.rows_of(
+        arena_state.allocator(),
+        .{ .role = .user, .blocks = &prior_blocks },
+        null,
+        .{},
+        10_000,
+    );
+    for (prior_rows) |row| {
+        try testing.expect(log.append_fn.?(log.context, 10_000, row, 0) != null);
+    }
+
+    var clk: FakeClock = .{ .wall = 50_000 };
+    var drv = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .test_child_ops = StubChild.ops(),
+    });
+    defer drv.deinit();
+    drv.set_log(log);
+
+    const agent_iface = drv.agent();
+    const notice_text = "<workflow_context>\nFresh notice\n</workflow_context>";
+    try agent_iface.send_notice(.{ .text = notice_text, .literal = true });
+    try agent_iface.prompt(.{ .text = "Continue work." });
+
+    // Handoff keeps the prior turn and does NOT duplicate the pending notice.
+    try testing.expect(std.mem.find(u8, drv.session.pending_handoff, "Earlier turn before switch.") != null);
+    try testing.expect(std.mem.find(u8, drv.session.pending_handoff, "Fresh notice") == null);
+
+    // The prompt itself carries the notice ahead of the new input.
+    const held = drv.session.held_prompt orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), held.blocks.len);
+    try testing.expectEqualStrings(notice_text, held.blocks[0].text);
+    try testing.expectEqualStrings("Continue work.", held.blocks[1].text);
 }
