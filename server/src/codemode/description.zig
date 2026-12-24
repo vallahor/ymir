@@ -632,7 +632,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             u8,
             desc,
             "path={\"a\",\"b\"} or r:read(opts?) -> " ++
-                "{items={{path,content,text,total,first,last}},paths,text}",
+                "{items={{path,content,text,total,first,last}},paths,text,more?}",
         ) != null);
         try testing.expect(std.mem.find(u8, desc, "skill{load=\"name\"}->str") != null);
         try testing.expect(std.mem.find(u8, desc, "wait{mail=true,seconds?=30}") != null);
@@ -683,7 +683,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "workflow.start{name|path|code,args?}->{run,text}",
+        "workflow.start{name|path|code,args?,model?,effort?,models?,context?=",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
@@ -895,7 +895,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "workflow.start{name|path|code,args?}",
+        "workflow.start{name|path|code,args?,model?,effort?,models?,context?=",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "cwd?, timeout?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "ALWAYS tagged [=x[...]=x]") != null);
@@ -903,7 +903,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "- Most used functions of module kit") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "- Most used functions/methods of module kit") != null);
     try testing.expect(std.mem.find(u8, main_desc, "- Never used, in the whole ") != null);
     try testing.expect(std.mem.find(u8, main_desc, "NEVER poll") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
@@ -933,12 +933,12 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "workflow.start{name|path|code,args?}->{run,text}",
+        "workflow.start{name|path|code,args?,model?,effort?,models?,context?=",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "workflow.wait{ids={...}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "{path,dir,line,col?,text,match") != null);
     try testing.expect(std.mem.find(u8, main_desc, "extract?, multiline?, kinds?") != null);
-    try testing.expect(std.mem.find(u8, main_desc, ":entries()") != null);
+    try testing.expect(std.mem.find(u8, main_desc, ":entries({leaves=true}?)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "cmd=\"str\"|{...}") != null);
     try testing.expect(std.mem.find(
         u8,
@@ -1057,7 +1057,7 @@ test "codemode description: error forms, result states and the cuts of their rec
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
             for ([_][]const u8{
-                "- Most used functions of module kit, functions and methods in one script",
+                "- Most used functions/methods of module kit (all languages via into=)",
                 "- Never used, in the whole repository; a use is a name in an import list",
             }) |recipe| try testing.expect(std.mem.find(u8, desc, recipe) != null);
         }
@@ -1170,6 +1170,6 @@ test "codemode description: dynamic check and tests projection respects capabili
         both,
         ":slice(first,last?)->str (lines, NOT list; :sub for chars)",
     ) != null);
-    try testing.expect(std.mem.find(u8, both, "use .rows[1]/:first(), NEVER xs[1]") != null);
+    try testing.expect(std.mem.find(u8, both, "xs[N] returns row N like .rows[N]/:first()") != null);
     try testing.expect(std.mem.find(u8, both, "no extract/lookaround/named") != null);
 }
