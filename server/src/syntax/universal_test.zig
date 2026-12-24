@@ -1615,3 +1615,458 @@ test "universal: walk_into_facts + extract_calls_with_aliases matches baseline" 
         try std.testing.expectEqualStrings(expected.resolved_callee, actual.resolved_callee);
     }
 }
+
+const RowFixture = struct { path: []const u8, source: []const u8 };
+
+/// One fixture for each arm of the import rules and each call node kind in `imports.zon`.
+const ROW_FIXTURES = [_]RowFixture{
+    .{ .path = "src/main.zig", .source =
+    \\const std = @import("std");
+    \\const u = @import("./util.zig");
+    \\const markdown = @import("titan").markdown;
+    \\pub fn clip(s: []const u8) []const u8 {
+    \\    const clipped = @import("titan").markdown.clip_utf8(s, 8);
+    \\    return u.cut(clipped);
+    \\}
+    \\
+    },
+    .{ .path = "src/index.ts", .source =
+    \\import { foo } from "./foo";
+    \\export { bar } from "./bar";
+    \\export * from "./baz";
+    \\import * as kit from "./kit";
+    \\import { alpha as beta } from "./alpha";
+    \\export * as ns from "./ns";
+    \\export const z = 1;
+    \\const fs = require("fs");
+    \\const zip = async () => (await import("jszip")).default;
+    \\const box = new Box(fs.read(1));
+    \\
+    },
+    .{ .path = "app.js", .source =
+    \\const a = require("./a");
+    \\import("b");
+    \\require_relative("c");
+    \\a.run();
+    \\
+    },
+    .{ .path = "app.tsx", .source =
+    \\import React from "react";
+    \\export function App() { return render(<div />); }
+    \\
+    },
+    .{ .path = "app.py", .source =
+    \\import os
+    \\from pkg.sub import helper
+    \\import pkg.util as u
+    \\from pkg.mod import fn_a as fa
+    \\from . import sibling
+    \\os.path.join(u.x, helper())
+    \\
+    },
+    .{ .path = "src/lib.rs", .source =
+    \\use std::collections::HashMap;
+    \\pub use crate::engine::Runner;
+    \\use crate::kit::pack as p;
+    \\use crate::kit::{a as b};
+    \\fn f() { println!("x"); let m = HashMap::new(); p::go(m); }
+    \\
+    },
+    .{
+        .path = "main.go",
+        .source = "package main\nimport (\n\t\"fmt\"\n\tm \"math\"\n)\n" ++
+            "import k \"example.com/app/kit\"\nfunc main() { fmt.Println(m.Pi, k.Run()) }\n",
+    },
+    .{ .path = "main.c", .source =
+    \\#include <stdio.h>
+    \\#include "local.h"
+    \\int main() { printf("x"); return run(); }
+    \\
+    },
+    .{ .path = "main.cpp", .source =
+    \\#include <vector>
+    \\#include "kit.hpp"
+    \\int f() { auto p = new Foo(1); return kit::g(p); }
+    \\
+    },
+    .{ .path = "init.lua", .source =
+    \\local m = require("mod.sub")
+    \\local n = require "plain"
+    \\print(m.go(n))
+    \\
+    },
+    .{ .path = "App.java", .source =
+    \\import java.util.List;
+    \\import static java.lang.Math.max;
+    \\class A { void f() { svc.run(); new B(); } }
+    \\
+    },
+    .{ .path = "index.php", .source =
+    \\<?php
+    \\use App\Http\Controller as Ctrl;
+    \\use App\Http\{A, B};
+    \\use function App\helper;
+    \\function g($u) { $u->save(); Auth::check(); helper(); new Ctrl(); }
+    \\
+    },
+    .{ .path = "App.cs", .source =
+    \\using System.Collections.Generic;
+    \\using static System.Math;
+    \\class A { void F() { Console.WriteLine(1); var b = new B(); } }
+    \\
+    },
+    .{ .path = "a.rb", .source =
+    \\require 'json'
+    \\require_relative 'lib/x'
+    \\import 'y'
+    \\def f
+    \\  client.fetch(1)
+    \\end
+    \\
+    },
+    .{ .path = "main.odin", .source =
+    \\package main
+    \\import "core:fmt"
+    \\import s "core:strings"
+    \\main :: proc() { fmt.println(s.trim(" a ")) }
+    \\
+    },
+    .{ .path = "run.sh", .source =
+    \\source ./lib.sh
+    \\echo "$(date)"
+    \\
+    },
+};
+
+fn import_rows_text(arena: std.mem.Allocator, fixture: RowFixture) ![]const u8 {
+    const rows = try universal.extract_imports_with_fallback(
+        arena,
+        fixture.path,
+        fixture.source,
+        null,
+    );
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (rows) |row| {
+        try out.writer.print("{d}|{t}|{s}|{s}\n", .{ row.line, row.kind, row.target, row.alias });
+    }
+    return out.written();
+}
+
+fn call_rows_text(arena: std.mem.Allocator, fixture: RowFixture) ![]const u8 {
+    const builtin = universal.language_for_path(fixture.path).builtin orelse
+        return error.TestUnexpectedResult;
+    const tree = universal.parse_tree(builtin, fixture.source) orelse
+        return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+    const calls = try universal.extract_calls(arena, fixture.path, fixture.source, tree, &.{});
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (calls) |call| try out.writer.print("{d}|{s}\n", .{ call.line, call.callee });
+    return out.written();
+}
+
+/// Rows that the per-language `switch` gave for `ROW_FIXTURES` before the `.zon` rules.
+const ROW_GOLDEN = [_]struct { imports: []const u8, calls: []const u8 }{
+    .{
+        .imports =
+        \\1|zig_import|std|std
+        \\2|zig_import|./util.zig|u
+        \\3|zig_import|titan|markdown
+        \\5|zig_import|titan|
+        \\
+        ,
+        .calls =
+        \\5|.clip_utf8
+        \\6|u.cut
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|import|./foo|
+        \\2|export_from|./bar|
+        \\3|export_from|./baz|
+        \\4|import|./kit|kit
+        \\5|import|./alpha|
+        \\6|export_from|./ns|ns
+        \\8|require|fs|
+        \\9|dynamic|jszip|
+        \\
+        ,
+        .calls =
+        \\8|require
+        \\9|import
+        \\10|Box
+        \\10|fs.read
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|require|./a|
+        \\2|dynamic|b|
+        \\
+        ,
+        .calls =
+        \\1|require
+        \\2|import
+        \\3|require_relative
+        \\4|a.run
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|import|react|
+        \\
+        ,
+        .calls =
+        \\2|render
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|import|os|
+        \\2|import|pkg.sub|
+        \\3|import|pkg.util|u
+        \\4|import|pkg.mod|
+        \\5|import|.|
+        \\
+        ,
+        .calls =
+        \\6|os.path.join
+        \\6|helper
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|use|std::collections::HashMap|
+        \\2|use|crate::engine::Runner|
+        \\3|use|crate::kit::pack|p
+        \\4|use|crate::kit::{a as b}|
+        \\
+        ,
+        .calls =
+        \\5|println
+        \\5|HashMap::new
+        \\5|p::go
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\3|import|fmt|
+        \\4|import|math|m
+        \\6|import|example.com/app/kit|k
+        \\
+        ,
+        .calls =
+        \\7|fmt.Println
+        \\7|k.Run
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|include|stdio.h|
+        \\2|include|local.h|
+        \\
+        ,
+        .calls =
+        \\3|printf
+        \\3|run
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|include|vector|
+        \\2|include|kit.hpp|
+        \\
+        ,
+        .calls =
+        \\3|kit::g
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|require|mod.sub|
+        \\2|require|plain|
+        \\
+        ,
+        .calls =
+        \\1|require
+        \\2|require
+        \\3|print
+        \\3|m.go
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|import|java.util.List|
+        \\2|import|java.lang.Math.max|
+        \\
+        ,
+        .calls =
+        \\3|svc.run
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\2|use|App\Http\Controller|Ctrl
+        \\3|use|App\Http\{A, B}|
+        \\4|use|App\helper|
+        \\
+        ,
+        .calls =
+        \\5|$u->save
+        \\5|Auth::check
+        \\5|helper
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|using|System.Collections.Generic|
+        \\2|using|System.Math|
+        \\
+        ,
+        .calls =
+        \\3|Console.WriteLine
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\1|require|json|
+        \\2|require|lib/x|
+        \\
+        ,
+        .calls =
+        \\1|require
+        \\2|require_relative
+        \\3|import
+        \\5|client.fetch
+        \\
+        ,
+    },
+    .{
+        .imports =
+        \\2|import|core:fmt|
+        \\3|import|core:strings|s
+        \\
+        ,
+        .calls =
+        \\4|fmt.println
+        \\4|s.trim
+        \\
+        ,
+    },
+    .{
+        .imports = "",
+        .calls =
+        \\1|source
+        \\2|echo
+        \\2|date
+        \\
+        ,
+    },
+};
+
+test "universal: import and call rows from imports.zon rules match the rows of the old switch" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    comptime std.debug.assert(ROW_FIXTURES.len == ROW_GOLDEN.len);
+    for (ROW_FIXTURES, ROW_GOLDEN) |fixture, golden| {
+        try std.testing.expectEqualStrings(golden.imports, try import_rows_text(arena, fixture));
+        try std.testing.expectEqualStrings(golden.calls, try call_rows_text(arena, fixture));
+    }
+}
+
+test "universal: imports.zon override of one lower field keeps every other default field" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cfg = try import_config.ImportConfig.load_default(arena);
+    var faults: std.ArrayList(import_config.Fault) = .empty;
+    // A project override: one changed default field, one changed field of `go`, a new language.
+    const override: [:0]const u8 =
+        \\.{
+        \\    .defaults = .{ .call_nodes = .{ "call_expression", "apply" } },
+        \\    .languages = .{
+        \\        .{ .lang = "go", .lower = .{ .import_rules = .{.{
+        \\            .node = "package_clause",
+        \\            .target = .node_text,
+        \\        }} } },
+        \\        .{ .lang = "haskell", .prefilter_tokens = .{"import"}, .lower = .{
+        \\            .import_rules = .{.{ .node = "import", .target = .field, .target_field = "module" }},
+        \\        } },
+        \\    },
+        \\}
+    ;
+    try cfg.merge_zon(arena, import_config.OVERRIDE_REL_PATH, override, &faults);
+    try std.testing.expectEqual(0, faults.items.len);
+
+    const go_default = import_config.ImportConfig.default_rule("go") orelse
+        return error.TestUnexpectedResult;
+    const go = cfg.get("go") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(1, go.lower.import_rules.len);
+    try std.testing.expectEqualStrings("package_clause", go.lower.import_rules[0].node);
+    try std.testing.expectEqualDeep(go_default.styles, go.styles);
+    try std.testing.expectEqualDeep(go_default.manifests, go.manifests);
+    try std.testing.expectEqualDeep(go_default.relative_prefixes, go.relative_prefixes);
+    try std.testing.expectEqualDeep(go_default.prefilter_tokens, go.prefilter_tokens);
+    try std.testing.expectEqual(go_default.allow_dir, go.allow_dir);
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "call_expression", "apply" }),
+        go.lower.call_nodes,
+    );
+    try std.testing.expectEqualDeep(go_default.lower.new_nodes, go.lower.new_nodes);
+
+    const rust_default = import_config.ImportConfig.default_rule("rust") orelse
+        return error.TestUnexpectedResult;
+    const rust = cfg.get("rust") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(rust_default.lower.import_rules, rust.lower.import_rules);
+    try std.testing.expectEqualDeep(rust_default.alias_fields, rust.alias_fields);
+
+    const haskell = cfg.get("haskell") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(haskell.has_imports());
+    try std.testing.expectEqualStrings("module", haskell.lower.import_rules[0].target_field);
+    try std.testing.expectEqual(2, haskell.lower.call_nodes.len);
+
+    // The merged rule drives extraction at run time, with no rebuild.
+    const source = "package main\nimport \"fmt\"\n";
+    const tree = universal.parse_tree(.go, source) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+    const rows = try universal.extract_imports_with_config(arena, "main.go", source, tree, .go, &cfg);
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqual(1, rows[0].line);
+    try std.testing.expectEqual(universal.ImportKind.import, rows[0].kind);
+    try std.testing.expectEqualStrings("package main", rows[0].target);
+}
+
+test "universal: universal.zig has no per-language import switch or call node table" {
+    const source = @embedFile("universal.zig");
+    const forbidden = [_][]const u8{
+        "CALL_NODE_KINDS",
+        "CallNodeKind",
+        "ImportNodeKind",
+        "RequireCallee",
+        "ZIG_ALIAS_NODES",
+    };
+    for (forbidden) |name| try std.testing.expectEqual(null, std.mem.find(u8, source, name));
+    // The one `switch (builtin)` left picks a data format (json, yaml, toml) in `extract_pairs`.
+    try std.testing.expectEqual(1, std.mem.count(u8, source, "switch (builtin)"));
+    const pairs_at = std.mem.find(u8, source, "fn extract_pairs(") orelse
+        return error.TestUnexpectedResult;
+    const pairs_end = std.mem.findPos(u8, source, pairs_at, "\n}\n") orelse
+        return error.TestUnexpectedResult;
+    const switch_at = std.mem.find(u8, source, "switch (builtin)") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(pairs_at < switch_at and switch_at < pairs_end);
+}

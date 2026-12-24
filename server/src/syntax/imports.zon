@@ -24,9 +24,39 @@
             "struct_init",
         },
     },
+    // Lowering rules of every language that does not set the field in its own `.lower`.
+    .defaults = .{
+        .call_nodes = .{
+            "call_expression",
+            "call",
+            "function_call",
+            "method_invocation",
+            "invocation_expression",
+            "function_call_expression",
+            "member_call_expression",
+            "scoped_call_expression",
+            "macro_invocation",
+            "command",
+        },
+        .new_nodes = .{"new_expression"},
+    },
     .languages = .{
         .{
             .lang = "zig",
+            .prefilter_tokens = .{"@import"},
+            .lower = .{ .import_rules = .{.{
+                .node = "builtin_function",
+                .kind = .zig_import,
+                .text_prefix = "@import",
+                .alias = .enclosing_binding,
+                .alias_binding_nodes = .{"variable_declaration"},
+                .alias_stop_nodes = .{
+                    "call_expression",
+                    "arguments",
+                    "parameter",
+                    "function_declaration",
+                },
+            }} },
             .styles = .{ .manifest, .base_dir_path },
             .manifests = .{.zig_build},
             .separator = "/",
@@ -36,6 +66,16 @@
         },
         .{
             .lang = "go",
+            .prefilter_tokens = .{"import"},
+            .lower = .{ .import_rules = .{.{
+                .node = "import_spec",
+                .target = .field,
+                .target_field = "path",
+                .unquote = true,
+                .trim = "",
+                .alias = .field,
+                .alias_field = "name",
+            }} },
             .styles = .{ .relative_path, .manifest },
             .manifests = .{.go_mod},
             .separator = "/",
@@ -44,6 +84,15 @@
         },
         .{
             .lang = "rust",
+            .prefilter_tokens = .{"use"},
+            .lower = .{ .import_rules = .{.{
+                .node = "use_declaration",
+                .kind = .use,
+                .target = .field,
+                .target_field = "argument",
+                .target_fallback_node = true,
+                .trim = " \t\r\n;",
+            }} },
             .styles = .{ .prefixed_module, .manifest },
             .manifests = .{.cargo_toml},
             .separator = "::",
@@ -63,6 +112,21 @@
         },
         .{
             .lang = "python",
+            .prefilter_tokens = .{"import"},
+            .lower = .{ .import_rules = .{
+                .{
+                    .node = "import_statement",
+                    .target = .field,
+                    .target_field = "name",
+                    .target_fallback_node = true,
+                },
+                .{
+                    .node = "import_from_statement",
+                    .target = .field,
+                    .target_field = "module_name",
+                    .target_fallback_node = true,
+                },
+            } },
             .styles = .{ .leading_dots, .rooted_path },
             .separator = ".",
             .extensions = .{".py"},
@@ -76,6 +140,32 @@
         },
         .{
             .lang = "typescript",
+            .prefilter_tokens = .{ "import", "export", "require" },
+            .lower = .{ .import_rules = .{
+                .{
+                    .node = "import_statement",
+                    .target = .field,
+                    .target_field = "source",
+                    .unquote = true,
+                    .trim = "",
+                },
+                .{
+                    .node = "export_statement",
+                    .kind = .export_from,
+                    .target = .field,
+                    .target_field = "source",
+                    .unquote = true,
+                    .trim = "",
+                },
+                .{
+                    .node = "call_expression",
+                    .callee_in = .{
+                        .{ .callee = "import", .kind = .dynamic },
+                        .{ .callee = "require", .kind = .require },
+                        .{ .callee = "require_relative" },
+                    },
+                },
+            } },
             .styles = .{ .relative_path, .manifest },
             .manifests = .{ .tsconfig, .package_json },
             .separator = "/",
@@ -88,6 +178,32 @@
         },
         .{
             .lang = "tsx",
+            .prefilter_tokens = .{ "import", "export", "require" },
+            .lower = .{ .import_rules = .{
+                .{
+                    .node = "import_statement",
+                    .target = .field,
+                    .target_field = "source",
+                    .unquote = true,
+                    .trim = "",
+                },
+                .{
+                    .node = "export_statement",
+                    .kind = .export_from,
+                    .target = .field,
+                    .target_field = "source",
+                    .unquote = true,
+                    .trim = "",
+                },
+                .{
+                    .node = "call_expression",
+                    .callee_in = .{
+                        .{ .callee = "import", .kind = .dynamic },
+                        .{ .callee = "require", .kind = .require },
+                        .{ .callee = "require_relative" },
+                    },
+                },
+            } },
             .styles = .{ .relative_path, .manifest },
             .manifests = .{ .tsconfig, .package_json },
             .separator = "/",
@@ -100,6 +216,32 @@
         },
         .{
             .lang = "javascript",
+            .prefilter_tokens = .{ "import", "export", "require" },
+            .lower = .{ .import_rules = .{
+                .{
+                    .node = "import_statement",
+                    .target = .field,
+                    .target_field = "source",
+                    .unquote = true,
+                    .trim = "",
+                },
+                .{
+                    .node = "export_statement",
+                    .kind = .export_from,
+                    .target = .field,
+                    .target_field = "source",
+                    .unquote = true,
+                    .trim = "",
+                },
+                .{
+                    .node = "call_expression",
+                    .callee_in = .{
+                        .{ .callee = "import", .kind = .dynamic },
+                        .{ .callee = "require", .kind = .require },
+                        .{ .callee = "require_relative" },
+                    },
+                },
+            } },
             .styles = .{ .relative_path, .manifest },
             .manifests = .{ .tsconfig, .package_json },
             .separator = "/",
@@ -112,6 +254,11 @@
         },
         .{
             .lang = "lua",
+            .prefilter_tokens = .{"require"},
+            .lower = .{ .import_rules = .{.{
+                .node = "function_call",
+                .callee_in = .{.{ .callee = "require", .kind = .require }},
+            }} },
             .styles = .{ .relative_path, .rooted_path },
             .separator = ".",
             .alt_separator = "/",
@@ -122,6 +269,12 @@
         },
         .{
             .lang = "java",
+            .prefilter_tokens = .{"import"},
+            .lower = .{ .import_rules = .{.{
+                .node = "import_declaration",
+                .target = .node_text,
+                .trim = " \t\r\n;",
+            }} },
             .styles = .{.rooted_path},
             .separator = ".",
             .extensions = .{".java"},
@@ -132,6 +285,13 @@
         },
         .{
             .lang = "php",
+            .prefilter_tokens = .{"use"},
+            .lower = .{ .import_rules = .{.{
+                .node = "namespace_use_declaration",
+                .kind = .use,
+                .target = .node_text,
+                .trim = " \t\r\n;",
+            }} },
             .styles = .{ .manifest, .rooted_path },
             .manifests = .{.composer_json},
             .separator = "\\",
@@ -147,6 +307,14 @@
         },
         .{
             .lang = "c",
+            .prefilter_tokens = .{"include"},
+            .lower = .{ .import_rules = .{.{
+                .node = "preproc_include",
+                .kind = .include,
+                .target = .field,
+                .target_field = "path",
+                .trim = " \t\"<>",
+            }} },
             .styles = .{ .base_dir_path, .rooted_path },
             .separator = "/",
             .search_roots = .{ "", "include", "src" },
@@ -154,6 +322,14 @@
         },
         .{
             .lang = "cpp",
+            .prefilter_tokens = .{"include"},
+            .lower = .{ .import_rules = .{.{
+                .node = "preproc_include",
+                .kind = .include,
+                .target = .field,
+                .target_field = "path",
+                .trim = " \t\"<>",
+            }} },
             .styles = .{ .base_dir_path, .rooted_path },
             .separator = "/",
             .search_roots = .{ "", "include", "src" },
@@ -161,6 +337,14 @@
         },
         .{
             .lang = "ruby",
+            .prefilter_tokens = .{"require"},
+            .lower = .{ .import_rules = .{.{
+                .node = "call",
+                .callee_in = .{
+                    .{ .callee = "require", .kind = .require },
+                    .{ .callee = "require_relative", .kind = .require },
+                },
+            }} },
             .styles = .{ .relative_path, .base_dir_path, .rooted_path },
             .separator = "/",
             .extensions = .{".rb"},
@@ -170,6 +354,13 @@
         // C# namespaces have no fixed 1:1 file mapping; never guess.
         .{
             .lang = "csharp",
+            .prefilter_tokens = .{"using"},
+            .lower = .{ .import_rules = .{.{
+                .node = "using_directive",
+                .kind = .using,
+                .target = .node_text,
+                .trim = " \t\r\n;",
+            }} },
             .styles = .{},
             .strip_prefixes = .{ "using static ", "using " },
         },
@@ -179,8 +370,8 @@
             .separator = "/",
             .allow_dir = true,
             .alias_fields = .{"alias"},
-            .import_nodes = .{"import_declaration"},
             .prefilter_tokens = .{"import"},
+            .lower = .{ .import_rules = .{.{ .node = "import_declaration" }} },
             .def_decl_nodes = .{
                 "procedure_declaration",
                 "overloaded_procedure_declaration",

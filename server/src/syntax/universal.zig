@@ -45,17 +45,7 @@ pub fn is_repo_entity(name: []const u8) bool {
 pub const CommentKind = enum { doc, block, line };
 pub const RefKind = enum { definition, call, use };
 pub const PairKind = enum { string, number, boolean, null, object, array };
-pub const ImportKind = enum {
-    zig_import,
-    import,
-    export_from,
-    require,
-    /// `import("x")` of JS and TS, where the file is loaded when the call runs.
-    dynamic,
-    use,
-    include,
-    using,
-};
+pub const ImportKind = import_config.ImportKind;
 
 pub const SymbolRow = struct {
     path: []const u8,
@@ -554,6 +544,7 @@ fn extract_ast_import_call(
     rhs_node: ts.Node,
     source: []const u8,
     alias_rules: *const import_config.AliasRules,
+    lower: *const import_config.LowerRule,
 ) Allocator.Error!?AstImportCall {
     const rhs_start = ts.ts_node_start_byte(rhs_node);
     const rhs_end = ts.ts_node_end_byte(rhs_node);
@@ -561,8 +552,8 @@ fn extract_ast_import_call(
     var depth: usize = 0;
     while (depth < ALIAS_HOPS_MAX) : (depth += 1) {
         const k = ts.kind(cur);
-        if (is_call_node(k) or slice_contains(alias_rules.import_call_nodes, k)) {
-            const callee = callee_of(cur, k, source) orelse return null;
+        if (is_call_node(k, lower) or slice_contains(alias_rules.import_call_nodes, k)) {
+            const callee = callee_of(cur, k, source, lower) orelse return null;
             const is_rel = slice_contains(alias_rules.relative_import_calls, callee);
             const is_imp = !is_rel and slice_contains(alias_rules.import_calls, callee);
             if (!is_rel and !is_imp) return null;
@@ -705,10 +696,11 @@ fn collect_file_alias(
     source: []const u8,
     node: ts.Node,
     alias_rules: *const import_config.AliasRules,
+    lower: *const import_config.LowerRule,
     cursor: *ts.TreeCursor,
 ) Allocator.Error!void {
     const binding = extract_alias_binding(node, source, alias_rules, cursor) orelse return;
-    if (try extract_ast_import_call(arena, binding.rhs_node, source, alias_rules)) |imp| {
+    if (try extract_ast_import_call(arena, binding.rhs_node, source, alias_rules, lower)) |imp| {
         try record_import_alias(
             arena,
             map,
@@ -732,6 +724,7 @@ fn extract_file_aliases_from_tree(
     source: []const u8,
     tree: *const ts.Tree,
     alias_rules: *const import_config.AliasRules,
+    lower: *const import_config.LowerRule,
 ) Allocator.Error!FileAliasMap {
     var map: FileAliasMap = .{};
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
@@ -741,7 +734,16 @@ fn extract_file_aliases_from_tree(
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and map.entries.count() < FILE_ALIASES_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
-        try collect_file_alias(arena, &map, file_path, source, node, alias_rules, &child_cursor);
+        try collect_file_alias(
+            arena,
+            &map,
+            file_path,
+            source,
+            node,
+            alias_rules,
+            lower,
+            &child_cursor,
+        );
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
@@ -782,17 +784,6 @@ fn extract_file_aliases_fallback(
         try record_alias_rhs_fallback(arena, &map, file_path, alias, rhs, alias_rules);
     }
     return map;
-}
-
-fn extract_file_aliases(
-    arena: Allocator,
-    file_path: []const u8,
-    source: []const u8,
-    tree: ?*const ts.Tree,
-    alias_rules: *const import_config.AliasRules,
-) Allocator.Error!FileAliasMap {
-    if (tree) |t| return extract_file_aliases_from_tree(arena, file_path, source, t, alias_rules);
-    return extract_file_aliases_fallback(arena, file_path, source, alias_rules);
 }
 
 /// Whether `wanted` names the callee `candidate`: the same text, or a plain name that is the
@@ -1229,7 +1220,9 @@ pub fn extract_calls_with_config(
         &cfg.alias_rules
     else
         &import_config.DEFAULT_CONFIG.alias_rules;
-    const aliases = try extract_file_aliases(arena, path, source, tree, alias_rules);
+    const rule = lang_rule_for_path(path, config);
+    const lower = lower_rule_of(if (rule) |*r| r else null, config);
+    const aliases = try extract_file_aliases_from_tree(arena, path, source, tree, alias_rules, &lower);
     return extract_calls_with_aliases(arena, path, source, tree, defs, filter, &aliases);
 }
 
@@ -1249,6 +1242,8 @@ pub fn extract_calls_with_aliases(
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
     const blocks = try test_blocks_of(arena, path, source, tree);
+    const rule = lang_rule_for_path(path, null);
+    const lower = lower_rule_of(if (rule) |*r| r else null, null);
     const file_mod = try file_module_name(arena, path);
     var local_top_fns: std.hash_map.String(void) = .empty;
     if (file_mod.len > 0 and defs.len > 0) {
@@ -1264,8 +1259,8 @@ pub fn extract_calls_with_aliases(
     walk: while (visited < nodes_limit and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
-        if (is_call_node(k)) {
-            if (callee_of(node, k, source)) |callee| {
+        if (is_call_node(k, &lower)) {
+            if (callee_of(node, k, source, &lower)) |callee| {
                 if (filter.matches(callee)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
                     const target = try aliases.resolve(arena, callee);
@@ -1418,7 +1413,7 @@ pub fn extract_imports_with_config(
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
         const rule_ptr: ?*const import_config.LangRule = if (alias_rule) |*r| r else null;
-        if (try extract_import_node(arena, path, source, node, k, builtin, rule_ptr)) |found| {
+        if (try extract_import_node(arena, path, source, node, k, rule_ptr)) |found| {
             var row = found;
             if (alias_rule) |*rule| {
                 if (row.alias.len == 0) apply_import_alias_rule(node, source, &row, rule);
@@ -1585,6 +1580,7 @@ pub fn walk_into_facts(
         &cfg.alias_rules
     else
         &import_config.DEFAULT_CONFIG.alias_rules;
+    const lower = lower_rule_of(rule_ptr, config);
     // One walk gives the imports and the aliases: the same rows as one walk for each.
     var aliases: FileAliasMap = .{};
     var child_cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
@@ -1602,7 +1598,6 @@ pub fn walk_into_facts(
                 source,
                 node,
                 ts.kind(node),
-                builtin,
                 rule_ptr,
             )) |found| {
                 var row = found;
@@ -1616,7 +1611,16 @@ pub fn walk_into_facts(
             }
         }
         if (aliases_open) {
-            try collect_file_alias(arena, &aliases, path, source, node, alias_rules, &child_cursor);
+            try collect_file_alias(
+                arena,
+                &aliases,
+                path,
+                source,
+                node,
+                alias_rules,
+                &lower,
+                &child_cursor,
+            );
         }
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
@@ -2062,6 +2066,7 @@ pub fn extract_refs_filtered_status_with_config(
     else
         null;
     const rule_ptr: ?*const import_config.LangRule = if (lang_rule) |*r| r else null;
+    const lower = lower_rule_of(rule_ptr, config);
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
@@ -2079,8 +2084,9 @@ pub fn extract_refs_filtered_status_with_config(
                 const name = ts.text(node, source);
                 if (name.len > 0 and filter.matches(name)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
-                    const kind: RefKind = classify_ref(node, defs, start_line, name, rule_ptr);
-                    const member = ref_member_info(node, source, rule_ptr);
+                    const kind: RefKind =
+                        classify_ref(node, defs, start_line, name, rule_ptr, &lower);
+                    const member = ref_member_info(node, source, rule_ptr, &lower);
                     const enc_info = enc.lookup_info(start_line);
                     try rows.append(arena, .{
                         .path = path,
@@ -2865,24 +2871,29 @@ fn extract_inline_links(
 // Code AST classification helpers
 // ---------------------------------------------------------------------------
 
-const CallNodeKind = enum { call, new_expr };
+/// Whether `kind` is a call node of the language: `call_nodes` and `new_nodes` in `imports.zon`.
+fn is_call_node(kind: []const u8, lower: *const import_config.LowerRule) bool {
+    return slice_contains(lower.call_nodes, kind) or slice_contains(lower.new_nodes, kind);
+}
 
-const CALL_NODE_KINDS = std.StaticStringMap(CallNodeKind).initComptime(.{
-    .{ "call_expression", .call },
-    .{ "call", .call },
-    .{ "function_call", .call },
-    .{ "method_invocation", .call },
-    .{ "invocation_expression", .call },
-    .{ "function_call_expression", .call },
-    .{ "member_call_expression", .call },
-    .{ "scoped_call_expression", .call },
-    .{ "macro_invocation", .call },
-    .{ "command", .call },
-    .{ "new_expression", .new_expr },
-});
+/// The lowering rule of a language: `rule.lower` (merged over the defaults), else the defaults.
+fn lower_rule_of(
+    rule: ?*const import_config.LangRule,
+    config: ?*const import_config.ImportConfig,
+) import_config.LowerRule {
+    if (rule) |r| return r.lower;
+    if (config) |cfg| return cfg.defaults;
+    return import_config.DEFAULT_CONFIG.defaults;
+}
 
-fn is_call_node(kind: []const u8) bool {
-    return CALL_NODE_KINDS.has(kind);
+/// The rule of the language of `path` in `config`, else in the embedded default config.
+fn lang_rule_for_path(
+    path: []const u8,
+    config: ?*const import_config.ImportConfig,
+) ?import_config.LangRule {
+    const builtin = language_for_path(path).builtin orelse return null;
+    if (config) |cfg| return cfg.get(@tagName(builtin));
+    return import_config.ImportConfig.default_rule(@tagName(builtin));
 }
 
 const CALLEE_WRAPPER_KINDS = std.StaticStringMap(void).initComptime(.{
@@ -3042,6 +3053,7 @@ fn ref_member_info(
     node: ts.Node,
     source: []const u8,
     rule: ?*const import_config.LangRule,
+    lower: *const import_config.LowerRule,
 ) RefMemberInfo {
     const parent = ts.ts_node_parent(node);
     if (ts.ts_node_is_null(parent)) return .{};
@@ -3074,7 +3086,7 @@ fn ref_member_info(
         };
     }
 
-    if (CALL_NODE_KINDS.has(pk)) {
+    if (is_call_node(pk, lower)) {
         const recv_fields = [_][]const u8{ "object", "scope", "receiver" };
         const method_fields = [_][]const u8{ "name", "method" };
         var is_method = false;
@@ -3195,7 +3207,12 @@ fn member_suffix_from_target(target: ts.Node, text: []const u8, source: []const 
     return text;
 }
 
-fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
+fn callee_of(
+    node: ts.Node,
+    kind: []const u8,
+    source: []const u8,
+    lower: *const import_config.LowerRule,
+) ?[]const u8 {
     const fields = [_][]const u8{ "function", "method", "name", "macro", "constructor" };
     var raw_target: ?ts.Node = null;
     for (fields) |f| {
@@ -3206,7 +3223,7 @@ fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
         }
     }
     if (raw_target == null and ts.ts_node_named_child_count(node) > 0 and
-        CALL_NODE_KINDS.get(kind) != .new_expr)
+        !slice_contains(lower.new_nodes, kind))
     {
         raw_target = ts.ts_node_named_child(node, 0);
     }
@@ -3357,246 +3374,106 @@ fn extract_import_node(
     source: []const u8,
     node: ts.Node,
     kind: []const u8,
-    builtin: grammars.Builtin,
     rule: ?*const import_config.LangRule,
 ) Allocator.Error!?ImportRow {
-    var row = (try import_node_row(arena, path, source, node, kind, builtin, rule)) orelse
+    var row = (try import_node_row(arena, path, source, node, kind, rule)) orelse
         return null;
     row.line = ts.ts_node_start_point(node).row + 1;
     row.text = line_text_at_byte(source, ts.ts_node_start_byte(node));
     return row;
 }
 
+/// The import row of `node` from the `import_rules` of its language in `imports.zon`.
 fn import_node_row(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
     node: ts.Node,
     kind: []const u8,
-    builtin: grammars.Builtin,
     rule: ?*const import_config.LangRule,
 ) Allocator.Error!?ImportRow {
-    if (rule) |r| {
-        if (r.has_import_node(kind)) {
-            const target = (try extract_rule_import_target(arena, node, source, r)) orelse
-                return null;
-            return .{
-                .path = path,
-                .line = 0,
-                .target = target,
-                .alias = "",
-                .text = "",
-                .kind = .import,
-            };
+    const r = rule orelse return null;
+    if (r.has_import_node(kind)) {
+        const target = (try extract_rule_import_target(arena, node, source, r)) orelse
+            return null;
+        return .{
+            .path = path,
+            .line = 0,
+            .target = target,
+            .alias = "",
+            .text = "",
+            .kind = .import,
+        };
+    }
+    for (r.lower.import_rules) |*import_rule| {
+        if (!std.mem.eql(u8, import_rule.node, kind)) continue;
+        if (!std.mem.startsWith(u8, ts.text(node, source), import_rule.text_prefix)) continue;
+        var row_kind = import_rule.kind;
+        if (import_rule.callee_in.len > 0) {
+            const callee = callee_of(node, kind, source, &r.lower) orelse return null;
+            row_kind = callee_import_kind(import_rule.callee_in, callee) orelse return null;
         }
+        const target = (try import_rule_target(arena, node, source, import_rule)) orelse
+            return null;
+        return .{
+            .path = path,
+            .line = 0,
+            .target = target,
+            .alias = import_rule_alias(node, source, import_rule),
+            .text = "",
+            .kind = row_kind,
+        };
     }
-    const ImportNodeKind = enum {
-        builtin_function,
-        import_spec,
-        use_declaration,
-        import_statement,
-        export_statement,
-        call_expression,
-        import_from_statement,
-        preproc_include,
-        function_call,
-        import_declaration,
-        using_directive,
-        namespace_use_declaration,
-        call,
+    return null;
+}
+
+fn callee_import_kind(
+    callee_in: []const import_config.CalleeKind,
+    callee: []const u8,
+) ?ImportKind {
+    for (callee_in) |entry| {
+        if (std.mem.eql(u8, entry.callee, callee)) return entry.kind;
+    }
+    return null;
+}
+
+fn import_rule_target(
+    arena: Allocator,
+    node: ts.Node,
+    source: []const u8,
+    import_rule: *const import_config.ImportRule,
+) Allocator.Error!?[]const u8 {
+    const target_node = switch (import_rule.target) {
+        .first_string => return first_string_child(arena, node, source),
+        .node_text => node,
+        .field => field_child(node, import_rule.target_field) orelse
+            if (import_rule.target_fallback_node) node else return null,
     };
-    const import_kind = std.meta.stringToEnum(ImportNodeKind, kind) orelse return null;
-    const RequireCallee = enum { import, require, require_relative };
-    switch (builtin) {
-        .zig => {
-            if (import_kind != .builtin_function) return null;
-            const raw = ts.text(node, source);
-            if (!std.mem.startsWith(u8, raw, "@import")) return null;
-            const target = try first_string_child(arena, node, source) orelse return null;
-            const alias = zig_import_alias(node, source);
-            return .{
-                .path = path,
-                .line = 0,
-                .target = target,
-                .alias = alias,
-                .text = "",
-                .kind = .zig_import,
-            };
-        },
-        .go => {
-            if (import_kind != .import_spec) return null;
-            const path_node = ts.ts_node_child_by_field_name(node, "path", 4);
-            if (ts.ts_node_is_null(path_node)) return null;
-            const name_node = ts.ts_node_child_by_field_name(node, "name", 4);
-            return .{
-                .path = path,
-                .line = 0,
-                .target = try unquote_string(arena, ts.text(path_node, source)),
-                .alias = if (!ts.ts_node_is_null(name_node)) ts.text(name_node, source) else "",
-                .text = "",
-                .kind = .import,
-            };
-        },
-        .rust => {
-            if (import_kind != .use_declaration) return null;
-            const arg = ts.ts_node_child_by_field_name(node, "argument", 8);
-            const raw = if (!ts.ts_node_is_null(arg))
-                ts.text(arg, source)
-            else
-                ts.text(node, source);
-            return .{
-                .path = path,
-                .line = 0,
-                .target = std.mem.trim(u8, raw, " \t\r\n;"),
-                .alias = "",
-                .text = "",
-                .kind = .use,
-            };
-        },
-        .python => {
-            if (import_kind == .import_statement) {
-                const name_n = ts.ts_node_child_by_field_name(node, "name", 4);
-                const raw = if (!ts.ts_node_is_null(name_n))
-                    ts.text(name_n, source)
-                else
-                    ts.text(node, source);
-                return .{
-                    .path = path,
-                    .line = 0,
-                    .target = std.mem.trim(u8, raw, " \t\r\n"),
-                    .alias = "",
-                    .text = "",
-                    .kind = .import,
-                };
-            }
-            if (import_kind == .import_from_statement) {
-                const mod = ts.ts_node_child_by_field_name(node, "module_name", 11);
-                const raw = if (!ts.ts_node_is_null(mod))
-                    ts.text(mod, source)
-                else
-                    ts.text(node, source);
-                return .{
-                    .path = path,
-                    .line = 0,
-                    .target = std.mem.trim(u8, raw, " \t\r\n"),
-                    .alias = "",
-                    .text = "",
-                    .kind = .import,
-                };
-            }
-            return null;
-        },
-        .javascript, .typescript, .tsx => {
-            if (import_kind == .import_statement or import_kind == .export_statement) {
-                const src_n = ts.ts_node_child_by_field_name(node, "source", 6);
-                if (ts.ts_node_is_null(src_n)) return null;
-                return .{
-                    .path = path,
-                    .line = 0,
-                    .target = try unquote_string(arena, ts.text(src_n, source)),
-                    .alias = "",
-                    .text = "",
-                    .kind = if (import_kind == .export_statement) .export_from else .import,
-                };
-            }
-            if (import_kind == .call_expression) {
-                const callee = callee_of(node, kind, source) orelse return null;
-                const known = std.meta.stringToEnum(RequireCallee, callee) orelse return null;
-                const callee_kind: ImportKind = switch (known) {
-                    .import => .dynamic,
-                    .require => .require,
-                    .require_relative => return null,
-                };
-                const target = try first_string_child(arena, node, source) orelse return null;
-                return .{
-                    .path = path,
-                    .line = 0,
-                    .target = target,
-                    .alias = "",
-                    .text = "",
-                    .kind = callee_kind,
-                };
-            }
-            return null;
-        },
-        .c, .cpp => {
-            if (import_kind != .preproc_include) return null;
-            const path_n = ts.ts_node_child_by_field_name(node, "path", 4);
-            if (ts.ts_node_is_null(path_n)) return null;
-            const raw = std.mem.trim(u8, ts.text(path_n, source), " \t\"<>");
-            return .{
-                .path = path,
-                .line = 0,
-                .target = raw,
-                .alias = "",
-                .text = "",
-                .kind = .include,
-            };
-        },
-        .lua => {
-            if (import_kind != .function_call) return null;
-            const callee = callee_of(node, kind, source) orelse return null;
-            if (std.meta.stringToEnum(RequireCallee, callee) != .require) return null;
-            const target = try first_string_child(arena, node, source) orelse return null;
-            return .{
-                .path = path,
-                .line = 0,
-                .target = target,
-                .alias = "",
-                .text = "",
-                .kind = .require,
-            };
-        },
-        .java => {
-            if (import_kind != .import_declaration) return null;
-            return .{
-                .path = path,
-                .line = 0,
-                .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
-                .alias = "",
-                .text = "",
-                .kind = .import,
-            };
-        },
-        .csharp => {
-            if (import_kind != .using_directive) return null;
-            return .{
-                .path = path,
-                .line = 0,
-                .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
-                .alias = "",
-                .text = "",
-                .kind = .using,
-            };
-        },
-        .php => {
-            if (import_kind != .namespace_use_declaration) return null;
-            return .{
-                .path = path,
-                .line = 0,
-                .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
-                .alias = "",
-                .text = "",
-                .kind = .use,
-            };
-        },
-        .ruby => {
-            if (import_kind != .call) return null;
-            const callee = callee_of(node, kind, source) orelse return null;
-            const callee_kind = std.meta.stringToEnum(RequireCallee, callee) orelse return null;
-            if (callee_kind == .import) return null;
-            const target = try first_string_child(arena, node, source) orelse return null;
-            return .{
-                .path = path,
-                .line = 0,
-                .target = target,
-                .alias = "",
-                .text = "",
-                .kind = .require,
-            };
-        },
-        else => return null,
-    }
+    const raw = std.mem.trim(u8, ts.text(target_node, source), import_rule.trim);
+    if (import_rule.unquote) return try unquote_string(arena, raw);
+    return raw;
+}
+
+fn import_rule_alias(
+    node: ts.Node,
+    source: []const u8,
+    import_rule: *const import_config.ImportRule,
+) []const u8 {
+    return switch (import_rule.alias) {
+        .none => "",
+        .field => if (field_child(node, import_rule.alias_field)) |child|
+            ts.text(child, source)
+        else
+            "",
+        .enclosing_binding => enclosing_binding_alias(node, source, import_rule),
+    };
+}
+
+fn field_child(node: ts.Node, field: []const u8) ?ts.Node {
+    if (field.len == 0) return null;
+    const child = ts.ts_node_child_by_field_name(node, field.ptr, @intCast(field.len));
+    if (ts.ts_node_is_null(child)) return null;
+    return child;
 }
 
 fn extract_rule_import_target(
@@ -3728,37 +3605,28 @@ fn first_string_child(
     return null;
 }
 
-const ZIG_ALIAS_NODES = std.StaticStringMap(enum {
-    variable_declaration,
-    identifier,
-    stop,
-}).initComptime(.{
-    .{ "variable_declaration", .variable_declaration },
-    .{ "identifier", .identifier },
-    .{ "call_expression", .stop },
-    .{ "arguments", .stop },
-    .{ "parameter", .stop },
-    .{ "function_declaration", .stop },
-});
-
-fn zig_import_alias(node: ts.Node, source: []const u8) []const u8 {
+/// The alias of an import that a binding ancestor names: the first `alias_name_nodes` child of
+/// the nearest `alias_binding_nodes` ancestor, unless an `alias_stop_nodes` ancestor comes first.
+fn enclosing_binding_alias(
+    node: ts.Node,
+    source: []const u8,
+    import_rule: *const import_config.ImportRule,
+) []const u8 {
     var cur = ts.ts_node_parent(node);
     var depth: u32 = 0;
-    while (!ts.ts_node_is_null(cur) and depth < 4) : (depth += 1) {
-        if (ZIG_ALIAS_NODES.get(ts.kind(cur))) |kind| switch (kind) {
-            .stop => return "",
-            .variable_declaration => {
-                const count = ts.ts_node_named_child_count(cur);
-                for (0..count) |i| {
-                    const ch = ts.ts_node_named_child(cur, @intCast(i));
-                    if (ZIG_ALIAS_NODES.get(ts.kind(ch)) == .identifier) {
-                        return ts.text(ch, source);
-                    }
+    while (!ts.ts_node_is_null(cur) and depth < import_rule.alias_depth_max) : (depth += 1) {
+        const kind = ts.kind(cur);
+        if (slice_contains(import_rule.alias_stop_nodes, kind)) return "";
+        if (slice_contains(import_rule.alias_binding_nodes, kind)) {
+            const count = ts.ts_node_named_child_count(cur);
+            for (0..count) |i| {
+                const child = ts.ts_node_named_child(cur, @intCast(i));
+                if (slice_contains(import_rule.alias_name_nodes, ts.kind(child))) {
+                    return ts.text(child, source);
                 }
-                return "";
-            },
-            .identifier => {},
-        };
+            }
+            return "";
+        }
         cur = ts.ts_node_parent(cur);
     }
     return "";
@@ -3910,6 +3778,7 @@ fn classify_ref(
     line: u32,
     name: []const u8,
     rule: ?*const import_config.LangRule,
+    lower: *const import_config.LowerRule,
 ) RefKind {
     const parent = ts.ts_node_parent(node);
     if (is_def_binding_node(node, rule)) {
@@ -3924,14 +3793,14 @@ fn classify_ref(
     }
     if (!ts.ts_node_is_null(parent)) {
         const pk = ts.kind(parent);
-        if (is_call_node(pk)) {
+        if (is_call_node(pk, lower)) {
             const fn_n = ts.ts_node_child_by_field_name(parent, "function", 8);
             if (!ts.ts_node_is_null(fn_n) and ts.ts_node_eq(fn_n, node)) return .call;
             if (ts.ts_node_named_child_count(parent) > 0 and
                 ts.ts_node_eq(ts.ts_node_named_child(parent, 0), node)) return .call;
         }
         const gp = ts.ts_node_parent(parent);
-        if (!ts.ts_node_is_null(gp) and is_call_node(ts.kind(gp))) {
+        if (!ts.ts_node_is_null(gp) and is_call_node(ts.kind(gp), lower)) {
             const fn_n = ts.ts_node_child_by_field_name(gp, "function", 8);
             if (!ts.ts_node_is_null(fn_n) and ts.ts_node_eq(fn_n, parent)) return .call;
         }
@@ -3950,27 +3819,13 @@ pub fn has_possible_imports(
         cfg.get(@tagName(builtin))
     else
         import_config.ImportConfig.default_rule(@tagName(builtin));
-    if (rule) |r| {
-        if (r.import_nodes.len > 0) {
-            if (r.prefilter_tokens.len == 0) return true;
-            for (r.prefilter_tokens) |tok| {
-                if (tok.len > 0 and std.mem.find(u8, source, tok) != null) return true;
-            }
-            return false;
-        }
+    const r = rule orelse return false;
+    if (r.import_nodes.len == 0 and r.lower.import_rules.len == 0) return false;
+    if (r.prefilter_tokens.len == 0) return true;
+    for (r.prefilter_tokens) |tok| {
+        if (tok.len > 0 and std.mem.find(u8, source, tok) != null) return true;
     }
-    return switch (builtin) {
-        .zig => std.mem.find(u8, source, "@import") != null,
-        .go, .python, .java => std.mem.find(u8, source, "import") != null,
-        .rust, .php => std.mem.find(u8, source, "use") != null,
-        .javascript, .typescript, .tsx => std.mem.find(u8, source, "import") != null or
-            std.mem.find(u8, source, "export") != null or
-            std.mem.find(u8, source, "require") != null,
-        .c, .cpp => std.mem.find(u8, source, "include") != null,
-        .lua, .ruby => std.mem.find(u8, source, "require") != null,
-        .csharp => std.mem.find(u8, source, "using") != null,
-        else => false,
-    };
+    return false;
 }
 
 /// Whether `imports.zon` (or its runtime override) declares an import rule for `builtin`.
@@ -4720,7 +4575,7 @@ pub fn fallback_extract_calls_with_config(
         &cfg.alias_rules
     else
         &import_config.DEFAULT_CONFIG.alias_rules;
-    const aliases = try extract_file_aliases(arena, path, source, null, alias_rules);
+    const aliases = try extract_file_aliases_fallback(arena, path, source, alias_rules);
     var rows: std.ArrayList(CallRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;

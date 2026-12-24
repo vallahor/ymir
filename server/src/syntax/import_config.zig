@@ -49,6 +49,107 @@ pub const ManifestKind = enum {
     composer_json,
 };
 
+/// The form of a row in `imports`: a stable public value that only `.zon` data selects.
+pub const ImportKind = enum {
+    zig_import,
+    import,
+    export_from,
+    require,
+    /// `import("x")` of JS and TS, where the file is loaded when the call runs.
+    dynamic,
+    use,
+    include,
+    using,
+};
+
+/// Where an import rule reads the module target.
+pub const TargetFrom = enum {
+    /// The first string literal under the node, without its quotes.
+    first_string,
+    /// The child in `target_field`: trimmed with `trim`, unquoted when `unquote` is set.
+    field,
+    /// The text of the whole node: trimmed with `trim`, unquoted when `unquote` is set.
+    node_text,
+};
+
+/// Where an import rule reads the module alias.
+pub const AliasFrom = enum {
+    none,
+    /// The text of the child in `alias_field`.
+    field,
+    /// The first `alias_name_nodes` child of the nearest `alias_binding_nodes` ancestor.
+    enclosing_binding,
+};
+
+/// A callee text of an import call and the row kind that it gives (null: no row).
+pub const CalleeKind = struct {
+    callee: []const u8,
+    kind: ?ImportKind = null,
+};
+
+/// One import form of a language: a node kind and the roles of its children.
+pub const ImportRule = struct {
+    /// Tree-sitter node kind of the import.
+    node: []const u8,
+    /// Row kind; a `callee_in` entry replaces it for import calls.
+    kind: ImportKind = .import,
+    /// The node text must start with it.
+    text_prefix: []const u8 = "",
+    /// Import calls: the callee texts that import a module. Empty: any node of `node` kind.
+    callee_in: []const CalleeKind = &.{},
+    target: TargetFrom = .first_string,
+    target_field: []const u8 = "",
+    /// With `target = .field`: read the whole node when the field is missing.
+    target_fallback_node: bool = false,
+    unquote: bool = false,
+    /// Bytes to trim from the target of `.field` and `.node_text`.
+    trim: []const u8 = " \t\r\n",
+    alias: AliasFrom = .none,
+    alias_field: []const u8 = "",
+    alias_binding_nodes: []const []const u8 = &.{},
+    /// Ancestor kinds that end the `enclosing_binding` search with no alias.
+    alias_stop_nodes: []const []const u8 = &.{},
+    alias_name_nodes: []const []const u8 = &.{"identifier"},
+    /// Ancestors that the `enclosing_binding` search reads.
+    alias_depth_max: u8 = 4,
+};
+
+/// A member or scoped access node and the fields of its object and its property.
+pub const MemberRule = struct {
+    node: []const u8,
+    object_fields: []const []const u8 = &.{"object"},
+    property_fields: []const []const u8 = &.{"property"},
+};
+
+/// A declaration node that gives a name a type.
+pub const TypedRule = struct {
+    node: []const u8,
+    name_field: []const u8 = "name",
+    type_field: []const u8 = "type",
+};
+
+/// Text markers for the approximate reader when no grammar is installed (#1584).
+pub const ApproxRule = struct {
+    line_comments: []const []const u8 = &.{},
+    block_comment_open: []const u8 = "",
+    block_comment_close: []const u8 = "",
+    string_quotes: []const u8 = "",
+};
+
+/// Lowering rules of a language. `ConfigFile.defaults` gives each field that a language
+/// leaves at its default value (see `merge_rule`).
+pub const LowerRule = struct {
+    /// Node kinds that are calls.
+    call_nodes: []const []const u8 = &.{},
+    /// Node kinds that are calls of a constructor: their callee is never the first child.
+    new_nodes: []const []const u8 = &.{},
+    member_nodes: []const MemberRule = &.{},
+    /// Import forms; the first rule whose `node` and `text_prefix` match gives the row.
+    import_rules: []const ImportRule = &.{},
+    typed_rules: []const TypedRule = &.{},
+    approx: ApproxRule = .{},
+};
+
 pub const LangRule = struct {
     lang: []const u8,
     styles: []const PathStyle = &.{},
@@ -88,9 +189,12 @@ pub const LangRule = struct {
     ref_ident_parents: []const []const u8 = &.{},
     /// Declaration AST node kinds whose first binding identifier classifies as `.definition`.
     def_decl_nodes: []const []const u8 = &.{},
+    /// Lowering rules; each field at its default value takes the value of `defaults`.
+    lower: LowerRule = .{},
 
     pub fn has_imports(rule: *const LangRule) bool {
-        return rule.import_nodes.len > 0 or rule.styles.len > 0 or rule.strip_prefixes.len > 0;
+        return rule.import_nodes.len > 0 or rule.lower.import_rules.len > 0 or
+            rule.styles.len > 0 or rule.strip_prefixes.len > 0;
     }
 
     pub fn is_relative_target(rule: *const LangRule, target: []const u8) bool {
@@ -140,6 +244,8 @@ pub const AliasRules = struct {
 
 pub const ConfigFile = struct {
     alias_rules: AliasRules = .{},
+    /// Lowering rules of each language that does not set the field in its own `lower`.
+    defaults: LowerRule = .{},
     languages: []const LangRule = &.{},
 };
 
@@ -150,16 +256,25 @@ pub const Fault = struct {
 
 pub const ImportConfig = struct {
     alias_rules: AliasRules = DEFAULT_CONFIG.alias_rules,
+    defaults: LowerRule = DEFAULT_CONFIG.defaults,
     rules: std.hash_map.String(LangRule) = .empty,
     faults: []const Fault = &.{},
+
+    /// The rule of `lang_id` with its `lower` merged over `defaults`.
     pub fn get(config: *const ImportConfig, lang_id: []const u8) ?LangRule {
-        return config.rules.get(lang_id);
+        var rule = config.rules.get(lang_id) orelse return null;
+        rule.lower = merge_rule(LowerRule, config.defaults, rule.lower);
+        return rule;
     }
 
     /// Zero-allocation lookup in the embedded comptime default config.
     pub fn default_rule(lang_id: []const u8) ?LangRule {
         for (DEFAULT_CONFIG.languages) |rule| {
-            if (std.mem.eql(u8, rule.lang, lang_id)) return rule;
+            if (std.mem.eql(u8, rule.lang, lang_id)) {
+                var merged = rule;
+                merged.lower = merge_rule(LowerRule, DEFAULT_CONFIG.defaults, rule.lower);
+                return merged;
+            }
         }
         return null;
     }
@@ -235,7 +350,9 @@ pub const ImportConfig = struct {
         return config;
     }
 
-    fn merge_zon(
+    /// Merges one `imports.zon` text over `config`; an invalid text adds a fault and changes
+    /// nothing. A language rule merges field by field over the rule of the same `lang`.
+    pub fn merge_zon(
         config: *ImportConfig,
         arena: Allocator,
         source_path: []const u8,
@@ -243,7 +360,7 @@ pub const ImportConfig = struct {
         faults: *std.ArrayList(Fault),
     ) Allocator.Error!void {
         var diag: std.zon.parse.Diagnostics = undefined;
-        const parsed = std.zon.parse.fromSlice(ConfigFile, .{
+        const parsed = std.zon.parse.fromSlice(OverrideFile, .{
             .gpa = arena,
             .arena = arena,
             .source = source_z,
@@ -259,26 +376,103 @@ pub const ImportConfig = struct {
                 return;
             },
         };
-        const ar = parsed.alias_rules;
-        if (ar.import_call_nodes.len > 0) {
-            config.alias_rules.import_call_nodes = ar.import_call_nodes;
-        }
-        if (ar.import_calls.len > 0) config.alias_rules.import_calls = ar.import_calls;
-        if (ar.relative_import_calls.len > 0) {
-            config.alias_rules.relative_import_calls = ar.relative_import_calls;
-        }
-        if (ar.non_alias_node_substrings.len > 0) {
-            config.alias_rules.non_alias_node_substrings = ar.non_alias_node_substrings;
-        }
-        if (ar.non_alias_parent_substrings.len > 0) {
-            config.alias_rules.non_alias_parent_substrings = ar.non_alias_parent_substrings;
-        }
-        for (parsed.languages) |rule| {
-            if (rule.lang.len == 0) continue;
-            try config.rules.put(arena, rule.lang, rule);
+        config.alias_rules = merge_rule(AliasRules, config.alias_rules, parsed.alias_rules);
+        config.defaults = apply_patch(LowerRule, config.defaults, parsed.defaults);
+        for (parsed.languages) |patch| {
+            const lang = patch.lang orelse continue;
+            if (lang.len == 0) continue;
+            const base: LangRule = config.rules.get(lang) orelse .{ .lang = lang };
+            try config.rules.put(arena, lang, apply_patch(LangRule, base, patch));
         }
     }
 };
+
+/// The form of an `imports.zon` override: a language entry and `defaults` give only the
+/// fields that the file sets, so a field set to its default value (`.alias_nodes = .{}`)
+/// replaces the base value and every field that the file does not name keeps it.
+const OverrideFile = struct {
+    alias_rules: AliasRules = .{},
+    defaults: Patch(LowerRule) = .{},
+    languages: []const Patch(LangRule) = &.{},
+};
+
+/// `T` with each field optional and null by default; a struct field is a `Patch` too.
+pub fn Patch(comptime T: type) type {
+    const info = @typeInfo(T).@"struct";
+    var types: [info.field_names.len]type = undefined;
+    var attrs: [info.field_names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (info.field_types, &types, &attrs) |Field, *Optional, *attr| {
+        const Inner = if (@typeInfo(Field) == .@"struct") Patch(Field) else Field;
+        Optional.* = ?Inner;
+        attr.* = .{ .default_value_ptr = &@as(?Inner, null) };
+    }
+    return @Struct(.auto, null, info.field_names, &types, &attrs);
+}
+
+/// `base` with each field that `patch` sets; a struct field merges field by field.
+pub fn apply_patch(comptime T: type, base: T, patch: Patch(T)) T {
+    var out = base;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        if (@field(patch, name)) |value| {
+            const Field = @FieldType(T, name);
+            @field(out, name) = if (@typeInfo(Field) == .@"struct")
+                apply_patch(Field, @field(base, name), value)
+            else
+                value;
+        }
+    }
+    return out;
+}
+
+/// `base` with each field of `over` that differs from the default value of the field.
+/// A field with no default (`LangRule.lang`) comes from `over`; a nested struct field merges
+/// field by field. A language `lower` takes `defaults` this way: each field that the
+/// language leaves at its default value keeps the value of `defaults`.
+pub fn merge_rule(comptime T: type, base: T, over: T) T {
+    const info = @typeInfo(T).@"struct";
+    var out = base;
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+        if (comptime attrs.defaultValue(Field)) |default| {
+            if (@typeInfo(Field) == .@"struct") {
+                @field(out, name) = merge_rule(Field, @field(base, name), @field(over, name));
+            } else if (!values_equal(Field, @field(over, name), default)) {
+                @field(out, name) = @field(over, name);
+            }
+        } else {
+            @field(out, name) = @field(over, name);
+        }
+    }
+    return out;
+}
+
+/// Deep equality of rule values. The recursion follows the type, so its depth is fixed at
+/// compile time.
+fn values_equal(comptime T: type, a: T, b: T) bool {
+    switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => return a == b,
+        .optional => |info| {
+            const a_value = a orelse return b == null;
+            const b_value = b orelse return false;
+            return values_equal(info.child, a_value, b_value);
+        },
+        .pointer => |info| {
+            if (info.size != .slice) @compileError("no equality for " ++ @typeName(T));
+            if (a.len != b.len) return false;
+            for (a, b) |a_item, b_item| {
+                if (!values_equal(info.child, a_item, b_item)) return false;
+            }
+            return true;
+        },
+        .@"struct" => {
+            inline for (@typeInfo(T).@"struct".field_names) |name| {
+                const Field = @FieldType(T, name);
+                if (!values_equal(Field, @field(a, name), @field(b, name))) return false;
+            }
+            return true;
+        },
+        else => @compileError("no equality for " ++ @typeName(T)),
+    }
+}
 
 fn read_confined_override(io: Io, arena: Allocator, root: []const u8) Allocator.Error!?[]const u8 {
     if (root.len == 0) return null;
