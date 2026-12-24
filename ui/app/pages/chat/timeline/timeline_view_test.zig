@@ -10413,3 +10413,68 @@ test "timeline sideways: a click on the cursor row does not take the offset of a
     try testing.expectEqual(null, view.wheel_row);
     try testing.expectEqual(0, view.shift);
 }
+
+/// A running turn `t1`: `notes` short notes with one command each, then a reply `z` of 60 lines.
+fn live_turn_frame(notes: u32) !MarkdownFrame {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    errdefer f.deinit();
+    const arena = f.arena.allocator();
+    var items: std.ArrayList(u8) = .empty;
+    try items.appendSlice(arena, "{\"id\":\"u1\",\"turn\":\"t1\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"Ship it\"}}");
+    for (0..notes) |n| {
+        try items.print(arena, ",{{\"id\":\"a{d}\",\"turn\":\"t1\",\"kind\":\"agent_message\"," ++
+            "\"status\":\"completed\",\"data\":{{\"text\":\"Note {d} here.\"}}}}", .{ n, n });
+        try items.print(arena, ",{{\"id\":\"c{d}\",\"turn\":\"t1\",\"kind\":\"tool_call\"," ++
+            "\"status\":\"{s}\",\"data\":{{\"tool\":\"bash\"," ++
+            "\"args\":{{\"command\":\"ls {d}\"}}}}}}", .{
+            n, if (n == 5) "running" else "completed", n,
+        });
+    }
+    try items.appendSlice(arena, ",{\"id\":\"z\",\"turn\":\"t1\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"");
+    for (0..60) |n| try items.print(arena, "Final part {d}.\\n\\n", .{n});
+    try items.appendSlice(arena, "\"}}");
+    try f.load(try arena.print("{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\"," ++
+        "\"status\":\"running\",\"last_seq\":1}},\"turn\":{{\"id\":\"t1\"," ++
+        "\"status\":\"running\"}},\"items\":[{s}]}}", .{items.items}));
+    _ = try f.frame();
+    _ = try f.frame();
+    return f;
+}
+
+fn top_place(f: *const MarkdownFrame) struct { row: u32, line: u32 } {
+    const line = f.view.last_first;
+    const row = f.view.line_at(line).row;
+    return .{ .row = row, .line = line - f.view.line_starts.items[row] };
+}
+
+// reference: src/gui/app_layout (the row at the top keeps its place)
+test "timeline scroll: a view scrolled up stays on its line when the rows above it change" {
+    const events = [_][]const u8{
+        // A call above the view fails and leaves its group.
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"c5","turn":"t1",
+        \\ "kind":"tool_call","status":"failed","data":{"tool":"bash",
+        \\ "args":{"command":"ls 5"},"output":"x\ny\nz","error":"boom"}}}
+        ,
+        // The turn ends: its work folds away above the view.
+        \\{"seq":2,"session":"s","type":"turn.completed","data":{"turn":"t1","status":"completed"}}
+        ,
+    };
+    for (events) |event| {
+        var f = try live_turn_frame(40);
+        defer f.deinit();
+        try wheel_at(&f, try Testing.center_of(f.ctx, "timeline"), -20);
+        _ = try f.frame();
+        const place = top_place(&f);
+        const lines = f.view.line_count();
+        try testing.expectEqualStrings("z", f.timeline.row(place.row).id);
+
+        try apply(&f.timeline, f.arena.allocator(), event);
+        _ = try f.frame();
+        _ = try f.frame();
+        try testing.expect(f.view.line_count() != lines);
+        try testing.expectEqual(place, top_place(&f));
+        try testing.expect(f.view.away);
+    }
+}

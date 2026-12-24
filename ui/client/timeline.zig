@@ -186,6 +186,8 @@ pub const Tool = struct {
     patch: Span = .{},
     /// The row of the call that runs this one.
     parent: RowIndex = .none,
+    /// The item id of that call; it stays when the row of the call is not loaded.
+    parent_id: Span = .{},
     /// 0: a call of the model; 1: a call of a script that a call of the model runs.
     depth: u8 = 0,
     /// Wall-clock milliseconds when the call started (0: unknown).
@@ -494,7 +496,7 @@ pub const Timeline = struct {
         if (next.len > HISTORY_BYTES_MAX) return error.BadData;
         var older: Timeline = .init(timeline.gpa);
         defer older.deinit();
-        for (page.items) |item| {
+        for (try scripts_first(scratch, page.items)) |item| {
             if (timeline.find(item.id) != null) continue;
             try older.put_item(scratch, item);
         }
@@ -521,12 +523,39 @@ pub const Timeline = struct {
         std.mem.swap(std.MultiArrayList(Row), &timeline.rows, &older.rows);
         std.mem.swap(std.ArrayList(u8), &timeline.store, &older.store);
         std.mem.swap(std.ArrayList(CodeSpan), &timeline.code_spans, &older.code_spans);
+        timeline.link_calls(added);
         timeline.forget_rows();
         @memset(timeline.rows.items(.revision), timeline.revision);
         @memcpy(timeline.history_bytes[0..next.len], next);
         timeline.history_len = @intCast(next.len);
         assert(timeline.rows.len <= ROWS_MAX);
         return added;
+    }
+    /// The calls from row `first` on whose script came with the rows before `first` get its row.
+    fn link_calls(timeline: *Timeline, first: u32) void {
+        const details = timeline.rows.items(.detail);
+        for (details[first..], first..) |*detail, index| {
+            if (detail.* != .tool) continue;
+            const tool = &detail.tool;
+            if (tool.parent != .none or tool.parent_id.len == 0) continue;
+            const parent = timeline.find(timeline.text(tool.parent_id)) orelse continue;
+            if (parent < index) link_call(tool, parent, details[parent]);
+        }
+    }
+
+    fn link_call(tool: *Tool, parent: u32, parent_detail: Detail) void {
+        tool.parent = .of(parent);
+        tool.depth = if (parent_detail == .tool)
+            @min(parent_detail.tool.depth + 1, DEPTH_MAX)
+        else
+            1;
+    }
+
+    /// The first row is a call of a script that is in an older page.
+    pub fn first_script_missing(timeline: *const Timeline) bool {
+        if (timeline.rows.len == 0) return false;
+        const detail = timeline.rows.items(.detail)[0];
+        return detail == .tool and detail.tool.parent == .none and detail.tool.parent_id.len > 0;
     }
 
     /// The rows changed after revision `since` (a reader's last `revision`); null when the
@@ -753,7 +782,8 @@ pub const Timeline = struct {
             try timeline.set(&timeline.turn, turn.id);
             timeline.turn_status = turn.status;
         }
-        for (snapshot.items) |item| try timeline.put_item(scratch, item);
+        const items = try scripts_first(scratch, snapshot.items);
+        for (items) |item| try timeline.put_item(scratch, item);
         for (snapshot.requests) |request| try timeline.put_request(scratch, request, null);
         try timeline.set_history(snapshot.history_cursor);
         timeline.last_seq = snapshot.snapshot_seq;
@@ -993,12 +1023,11 @@ pub const Timeline = struct {
                 try timeline.set(&tool.patch, patch);
                 tool.parent = .none;
                 tool.depth = 0;
+                try timeline.set(&tool.parent_id, fields.parent orelse "");
                 if (fields.parent) |parent_id| {
                     tool.depth = 1;
                     if (timeline.find(parent_id)) |parent| {
-                        tool.parent = .of(parent);
-                        const parent_detail = timeline.rows.items(.detail)[parent];
-                        if (parent_detail == .tool) tool.depth = @min(parent_detail.tool.depth + 1, DEPTH_MAX);
+                        link_call(&tool, parent, timeline.rows.items(.detail)[parent]);
                     }
                 }
                 data.detail = .{ .tool = tool };
@@ -1080,6 +1109,7 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.subject);
             timeline.drop(detail_old.tool.source);
             timeline.drop(detail_old.tool.call_id);
+            timeline.drop(detail_old.tool.parent_id);
             timeline.drop(detail_old.tool.block);
             timeline.drop(detail_old.tool.patch);
             timeline.drop(detail_old.tool.verb_text);
@@ -1335,6 +1365,7 @@ pub const Timeline = struct {
                 move(old, &fresh, &tool.subject);
                 move(old, &fresh, &tool.source);
                 move(old, &fresh, &tool.call_id);
+                move(old, &fresh, &tool.parent_id);
                 move(old, &fresh, &tool.block);
                 move(old, &fresh, &tool.patch);
                 move(old, &fresh, &tool.verb_text);
@@ -1367,8 +1398,9 @@ fn shift_row(row: *Row, bytes: u32, spans: u32, rows: u32) void {
     switch (row.detail) {
         .tool => |*tool| {
             const texts = [_]*Span{
-                &tool.subject,     &tool.call_id, &tool.block, &tool.patch,
-                &tool.status_text, &tool.source,
+                &tool.subject,     &tool.call_id, &tool.block,     &tool.patch,
+                &tool.status_text, &tool.source,  &tool.verb_text, &tool.run,
+                &tool.parent_id,
             };
             for (texts) |span| span.start += bytes;
             if (tool.parent.get()) |parent| tool.parent = .of(parent + rows);
@@ -1669,6 +1701,47 @@ fn inner_string(object: std.json.ObjectMap, outer: []const u8, name: []const u8)
         .object => |inner_object| string_field(inner_object, name),
         else => null,
     };
+}
+
+/// `items` with each script before its calls: an older server gives a script the place of its end.
+fn scripts_first(scratch: Allocator, items: []const wire.Item) Allocator.Error![]const wire.Item {
+    var places: std.StringHashMapUnmanaged(u32) = .empty;
+    var is_ordered = true;
+    for (items, 0..) |item, index| {
+        try places.put(scratch, item.id, @intCast(index));
+        const parent = parent_of(item) orelse continue;
+        if (!places.contains(parent)) is_ordered = false;
+    }
+    if (is_ordered) return items;
+    var ordered: std.ArrayList(wire.Item) = try .initCapacity(scratch, items.len);
+    const placed = try scratch.alloc(bool, items.len);
+    @memset(placed, false);
+    for (items, 0..) |_, index| {
+        var chain: [DEPTH_MAX + 1]u32 = undefined;
+        var depth: u32 = 0;
+        var next: ?u32 = @intCast(index);
+        while (next) |at| {
+            if (placed[at] or depth == chain.len) break;
+            chain[depth] = at;
+            depth += 1;
+            next = if (parent_of(items[at])) |parent| places.get(parent) else null;
+        }
+        while (depth > 0) {
+            depth -= 1;
+            const at = chain[depth];
+            if (placed[at]) continue;
+            placed[at] = true;
+            ordered.appendAssumeCapacity(items[at]);
+        }
+    }
+    assert(ordered.items.len == items.len);
+    return ordered.items;
+}
+
+/// The item id of the script that runs the call `item`.
+fn parent_of(item: wire.Item) ?[]const u8 {
+    if (item.kind != .tool_call or item.data != .object) return null;
+    return string_field(item.data.object, "parent");
 }
 
 fn string_field(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
@@ -1986,6 +2059,50 @@ test "timeline: a full snapshot loads items, a request item and the open request
     );
     try testing.expectEqual(State.completed, timeline.row(3).state);
     try testing.expectEqual(Answer.value, timeline.row(3).detail.request.answer);
+}
+
+// no reference test: git grep -n "history_cursor" a0301b53d -- src/gui (the reference keeps the
+// calls of a script in its item and reads the whole history at once)
+test "timeline: a call keeps its script when the script comes after it or in an older page" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+    // The page starts inside the script `s_1`; the script `s_2` is stored at its end.
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":9,"session":{"id":"s","status":"idle","last_seq":9},"items":[
+        \\  {"id":"c_1","kind":"tool_call","status":"completed",
+        \\   "data":{"tool":"read","args":{"id":"r_1"},"tool_verb":"Read","parent":"s_1"}},
+        \\  {"id":"c_2","kind":"tool_call","status":"completed",
+        \\   "data":{"tool":"read","args":{},"parent":"s_2"}},
+        \\  {"id":"s_2","kind":"tool_call","status":"completed",
+        \\   "data":{"tool":"codemode","args":{"code":"two"}}}
+        \\ ],"history_cursor":"3"}
+    , DECODE));
+    try testing.expectEqualStrings("s_2", timeline.row(1).id);
+    try testing.expectEqualStrings("c_2", timeline.row(2).id);
+    try testing.expectEqual(1, timeline.row(2).detail.tool.parent.get());
+    try testing.expect(timeline.first_script_missing());
+
+    try testing.expectEqual(2, try timeline.prepend(
+        arena,
+        try std.json.parseFromSliceLeaky(wire.ItemsResult, arena,
+            \\{"items":[
+            \\  {"id":"i_0","kind":"user_message","status":"completed","data":{"text":"go"}},
+            \\  {"id":"s_1","kind":"tool_call","status":"completed",
+            \\   "data":{"tool":"codemode","args":{"code":"one"}}}
+            \\ ]}
+        , DECODE),
+    ));
+    try testing.expect(!timeline.first_script_missing());
+    const call = timeline.row(2).detail.tool;
+    try testing.expectEqual(1, call.parent.get());
+    try testing.expectEqual(1, call.depth);
+    // Each text of the row moved with it.
+    try testing.expectEqualStrings("r_1", timeline.text(call.run));
+    try testing.expectEqualStrings("Read", timeline.text(call.verb_text));
+    try testing.expectEqual(3, timeline.row(4).detail.tool.parent.get());
 }
 
 // no reference test: git grep -n "history_cursor" a0301b53d -- src/gui (the reference reads

@@ -403,10 +403,13 @@ pub const Writer = struct {
         return query.column_int(0);
     }
 
+    /// An item keeps the seq of its first event: a script stays before the calls that it runs,
+    /// in the order that a live client shows.
     fn insert_item(writer: *Writer, seq: i64, id: []const u8, kind: protocol.ItemKind) !void {
         const statement = try writer.prepare(
             .item,
-            "INSERT OR REPLACE INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?)",
+            "INSERT INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?) " ++
+                "ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, data = excluded.data",
         );
         defer release(statement);
         try statement.bind_text(1, id);

@@ -1882,6 +1882,7 @@ pub const View = struct {
         const list = view.last_list;
         view.forget();
         view.last_list = list;
+        view.at_top = false;
         view.prepended += added;
     }
 
@@ -2075,6 +2076,42 @@ pub const View = struct {
         else
             @as(u64, anchor.line_offset) * lines / anchor.row_lines;
         return start + @as(u32, @intCast(@min(offset, lines - 1)));
+    }
+
+    /// A row at the top of the view and the line of it that is there.
+    const TopPlace = struct { row: u32, line: u32 };
+
+    /// The place that the last frame showed at the top; null while the view follows the end, or
+    /// when the rows or their folds are not those of that frame.
+    fn held_top(view: *const View, timeline: *const Timeline) ?TopPlace {
+        const is_placed = view.away or (view.key_cursor() and !view.at_tail);
+        if (!is_placed or view.follow_requested or view.restore_top) return null;
+        if (view.prepended > 0 or view.last_list == .none) return null;
+        if (view.starts_valid != view.rows.items.len) return null;
+        if (view.last_first >= view.line_count()) return null;
+        const row = view.row_of_line(view.last_first);
+        if (row >= timeline.row_count()) return null;
+        const line = view.last_first - view.line_starts.items[row];
+        const now = anchor_at(timeline, row);
+        const seen = &view.scroll_anchor;
+        if (now.item_id != seen.item_id or now.row_delta != seen.row_delta) return null;
+        return .{ .row = row, .line = line };
+    }
+
+    /// Moves the list by the lines that rows above `place` got or lost, so that its row stays at
+    /// the top. A row that a fold hides gives the place to the next line that shows.
+    fn hold_top(view: *View, ctx: *Context, place: TopPlace) Error!void {
+        if (place.row + 1 >= view.line_starts.items.len) return;
+        const start = view.line_starts.items[place.row];
+        const lines = view.line_starts.items[place.row + 1] - start;
+        const line = start + @min(place.line, lines -| 1);
+        if (line == view.last_first) return;
+        const saved = try titan.scroll.ScrollBookmark.save_if_present(ctx, view.last_list) orelse
+            return;
+        var bookmark = saved;
+        bookmark.state.offset = bookmark.state.offset -| view.last_first +| line;
+        try bookmark.restore(ctx, view.last_list);
+        view.last_first = line;
     }
 
     /// Asks for older pages until the kept row is loaded; true: this frame has no place to show.
@@ -6602,6 +6639,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         break :blk .{ .row = a_row, .rel = view.last_first - row_start, .total = row_total };
     } else null;
     if (!cells) view.update_pixel_chat(ctx, options.spacing);
+    const held = if (pre_resize == null) view.held_top(timeline) else null;
     // A label cut to its room reads the room from the last layout: after a width change the
     // frame is built again on the new layout.
     const width_changed = view.wrap_width > 0 and @abs(width - view.wrap_width) > 0.5;
@@ -6651,6 +6689,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         view.prepended = 0;
     }
+    if (held) |top_place| try view.hold_top(ctx, top_place);
     const sources = view.selection_sources(timeline);
     view.selected = if (cells) null else view.selection.ordered(sources);
     if (view.cursor) |index| if (index < timeline.row_count()) {
@@ -8160,8 +8199,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             view.scroll_anchor.follow_tail = at_tail and !view.away;
         }
     }
-    // The first line came into view: the page before the first row comes in a later frame.
-    const at_top = window.first == 0 and !view.has_stale_width();
+    // The first line came into view, or the first calls have no script card: the page before the
+    // first row comes in a later frame.
+    const at_top = (window.first == 0 or timeline.first_script_missing()) and
+        !view.has_stale_width();
     if (view.seek != null) {
         // `seek_anchor` asks for the pages and counts the retries.
     } else if (at_top and timeline.history_cursor() != null) {

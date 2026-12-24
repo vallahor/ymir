@@ -1131,6 +1131,39 @@ test "session: items pages back from the snapshot cursor to the first item, by l
     try testing.expectEqual(0, none.next);
 }
 
+test "session: an item keeps the place of its first event when a later event changes it" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    // A script starts, its call runs, then the script ends.
+    for ([_][]const u8{ "script", "call", "script" }, 0..) |id, index| {
+        const is_start = index == 0;
+        var event = raw_event(
+            if (is_start) .@"item.started" else .@"item.completed",
+            "t_1",
+            "{}",
+        );
+        event.item = id;
+        _ = try writer.append(T0, event, protocol.Item{
+            .id = id,
+            .kind = .tool_call,
+            .status = if (is_start) .running else .completed,
+            .at = "A",
+            .data = .{ .json = "{}" },
+        });
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page = (try session.read_items(arena, writer.db, null, 200, &.{}, null)).?;
+    try testing.expectEqual(2, page.items.len);
+    try testing.expectEqualStrings("script", first_id(page));
+    try testing.expect(std.mem.find(u8, page.items[0], "\"completed\"") != null);
+}
+
 test "session: read_subscribe waits out a brief exclusive lock on session.db" {
     var dir: TestDir = try .init();
     defer dir.deinit();
