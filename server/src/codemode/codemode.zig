@@ -18264,8 +18264,7 @@ fn grep_result_to_lua(
         value.table_value(try grep_rows_to_lua(
             ev,
             res.rows,
-            res.group_names,
-            res.has_named_groups,
+            res.names,
             row_mt,
         )),
     );
@@ -18284,7 +18283,12 @@ fn grep_result_to_lua(
                 ev,
                 gt,
                 "rows",
-                value.table_value(try grep_rows_to_lua(ev, grp.rows, @splat(null), false, row_mt)),
+                value.table_value(try grep_rows_to_lua(
+                    ev,
+                    grp.rows,
+                    res.names[gidx..][0..1],
+                    row_mt,
+                )),
             );
             try set_idx(ev, groups_tbl, gidx + 1, value.table_value(gt));
         }
@@ -18307,27 +18311,6 @@ fn grep_context_to_lua(
     return tbl;
 }
 
-fn is_reserved_grep_row_key(name: []const u8) bool {
-    const Reserved = enum {
-        path,
-        line,
-        end_line,
-        test_block,
-        col,
-        text,
-        match,
-        captures,
-        cap1,
-        symbol,
-        kind,
-        role,
-        enclosing,
-        before,
-        after,
-    };
-    return std.meta.stringToEnum(Reserved, name) != null;
-}
-
 /// The columns of the groups of a grep pattern by position. After the first they are set only for a
 /// pattern without named groups, whose groups have no other column.
 const GREP_CAP_COLUMNS = [_][]const u8{
@@ -18336,8 +18319,7 @@ const GREP_CAP_COLUMNS = [_][]const u8{
 fn grep_rows_to_lua(
     ev: *Eval,
     rows: unified_grep.Rows,
-    group_names: @TypeOf(@as(unified_grep.GrepResult, undefined).group_names),
-    has_named: bool,
+    names: []const unified_grep.PatternNames,
     row_mt: TableId,
 ) LuaFailure!TableId {
     const rows_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
@@ -18355,6 +18337,8 @@ fn grep_rows_to_lua(
             try set_str(ev, rt, "text", row.text);
             try set_str(ev, rt, "match", row.match);
             if (row.captures.len > 0) {
+                const group_names = &names[row.pattern_index].by_group;
+                const has_named = names[row.pattern_index].has_named;
                 const caps_tbl = try value.new_table(
                     &ev.o,
                     ev.arena,
@@ -18371,9 +18355,7 @@ fn grep_rows_to_lua(
                         if (has_named and ci + 1 < group_names.len) {
                             if (group_names[ci + 1]) |nm| {
                                 try value.raw_set_str(&ev.o, ev.arena, caps_tbl, nm, cap_val);
-                                if (!is_reserved_grep_row_key(nm)) {
-                                    try value.raw_set_str(&ev.o, ev.arena, rt, nm, cap_val);
-                                }
+                                try value.raw_set_str(&ev.o, ev.arena, rt, nm, cap_val);
                             }
                         }
                     }

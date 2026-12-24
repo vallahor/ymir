@@ -8304,6 +8304,44 @@ test "codemode: grep rejects removed legacy fields and supports collection-first
     try testing.expectEqualStrings("1", r_take.text);
 }
 
+test "codemode grep: the rows of a list of patterns have the named groups of their pattern" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.expect_text("x,-;-,y;z,-",
+        \\local words = {"^alpha (?<low>[xz])", "^Alpha (?<up>\\w)"}
+        \\local g = grep{pattern=words, path={"a.txt", "b.zig"}}
+        \\return g:order_by{"path", "line"}
+        \\  :map(function(r) return (r.low or "-") .. "," .. (r.up or "-") end):join(";")
+    );
+    try tree.expect_text("2",
+        \\return grep{pattern={"^alpha (?<low>[xz])", "^Alpha (?<up>\\w)"}, path="."}
+        \\  :where{low={one_of={"x", "z"}}}:count()
+    );
+}
+
+test "codemode grep: a named group with the name of a row column is refused" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    for ([_][]const u8{ "kind", "after", "text", "cap2" }) |name| {
+        const arena = tree.memory.allocator();
+        for ([_][]const u8{
+            try arena.print("\"alpha (?<{s}>x)\"", .{name}),
+            try arena.print("{{\"deep\", \"alpha (?<{s}>x)\"}}", .{name}),
+        }) |pattern| {
+            const code = try arena.print(
+                "return grep{{pattern={s}, path=\".\"}}:where{{{s}=\"x\"}}:count()",
+                .{ pattern, name },
+            );
+            const result = try tree.run(code);
+            errdefer std.debug.print("{s}\n{s}\n", .{ code, result.text });
+            try testing.expect(result.is_error);
+            try expect_has(result.text, try arena.print("the group (?<{s}>...)", .{name}));
+        }
+    }
+}
+
 /// One small tree for the glob contract. Each source file defines, calls and imports `mark`.
 const GLOB_TREE = [_][]const u8{
     "top.zig",            "top_test.zig",     "tests/root.zig", "src/main.zig",
