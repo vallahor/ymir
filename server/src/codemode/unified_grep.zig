@@ -27,6 +27,7 @@ const hit_role = @import("../harness/hit_role.zig");
 const model_text = @import("../harness/model_text.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const TestBlocks = @import("../syntax/test_blocks.zig");
+const FileStamp = @import("../scout/tree.zig").FileStamp;
 const universal = @import("../syntax/universal.zig");
 const ts = @import("../syntax/ts.zig");
 const context_budget = @import("context_budget.zig");
@@ -279,6 +280,8 @@ pub const GrepContext = struct {
     allows_read: ?ReadGate = null,
     /// Set by `execute` for its own scans.
     skips: ?*SkipLog = null,
+    /// Takes the state of each file at its read; null: no caller compares it later.
+    stamps: ?*StampLog = null,
     walk_dirs_max: u32 = WALK_DIRS_MAX,
     walk_files_max: u32 = WALK_FILES_MAX,
 };
@@ -331,6 +334,36 @@ pub const SkipCounts = struct {
         return counts.binary + counts.too_large + counts.unreadable;
     }
 };
+
+/// The state of each file at its read in one call. The scan workers add to it at the same time.
+/// It holds only files of a language with a test form: `test_block` of the others needs no read.
+pub const StampLog = struct {
+    gpa: Allocator,
+    mutex: Io.Mutex = .init,
+    files: std.hash_map.String(FileStamp) = .empty,
+
+    pub fn deinit(log: *StampLog) void {
+        log.files.deinit(log.gpa);
+    }
+
+    /// `path` must live as long as the log. The first read of a file counts.
+    fn add(log: *StampLog, io: Io, path: []const u8, st: Io.File.Stat) Allocator.Error!void {
+        if (!has_test_form(path)) return;
+        log.mutex.lockUncancelable(io);
+        defer log.mutex.unlock(io);
+        const entry = try log.files.getOrPut(log.gpa, path);
+        if (!entry.found_existing) entry.value_ptr.* = .{
+            .size = st.size,
+            .mtime = st.mtime.nanoseconds,
+            .ctime = st.ctime.nanoseconds,
+            .inode = st.inode,
+        };
+    }
+};
+
+/// A file with rows in one grep{} result: the count of its rows and its stamp at the search.
+pub const RowFile = struct { rows: u32 = 0, stamp: ?FileStamp = null };
+pub const RowFiles = std.array_hash_map.String(RowFile);
 
 /// The files one call left out, each once. The scan workers add to it at the same time. Only
 /// candidates that passed `allows_read` come here, so it names no denied file.
@@ -3685,6 +3718,7 @@ fn read_text(
     defer file.close(io);
 
     const st = file.stat(io) catch return null;
+    if (ctx.stamps) |stamps| try stamps.add(io, rel_path, st);
     if (st.size > FILE_BYTES_MAX) {
         var probe: [BINARY_PROBE_BYTES]u8 = undefined;
         const got = file.readPositionalAll(io, &probe, 0) catch |err| switch (err) {
@@ -3713,23 +3747,34 @@ fn read_text(
     return bytes;
 }
 
-/// The tests inside each file, by its path. A file that no syntax tree describes has no entry.
+/// The tests inside each file, by its path. A file that no syntax tree describes, or that changed
+/// since the search, has no entry.
 pub const BlockMap = std.StringHashMapUnmanaged(TestBlocks);
 
-/// The tests inside the files at `paths`, for the rows of a script that reads `test_block`. Only
-/// a file of a language with a test form inside a source file is parsed.
+/// Whether a file of this language can have a test inside a source file.
+fn has_test_form(path: []const u8) bool {
+    const builtin = universal.language_for_path(path).builtin orelse return false;
+    return TestBlocks.form_of(builtin) != null;
+}
+
+/// The tests inside `files`, for the rows of a script that reads `test_block`. Only a file of a
+/// language with a test form inside a source file is parsed.
 pub fn test_blocks_of(
     arena: Allocator,
-    ctx: *const GrepContext,
-    paths: []const []const u8,
+    given_ctx: *const GrepContext,
+    files: *const RowFiles,
 ) GrepError!BlockMap {
+    const paths = files.keys();
+    var stamps: StampLog = .{ .gpa = given_ctx.scratch_gpa orelse std.heap.smp_allocator };
+    defer stamps.deinit();
+    var read_ctx = given_ctx.*;
+    read_ctx.stamps = &stamps;
+    const ctx: *const GrepContext = &read_ctx;
     var map: BlockMap = .empty;
     try map.ensureTotalCapacity(arena, @intCast(paths.len));
     var parsed: std.ArrayList([]const u8) = .empty;
     for (paths) |path| {
-        const builtin = universal.language_for_path(path).builtin;
-        const has_form = if (builtin) |language| TestBlocks.form_of(language) != null else false;
-        if (has_form) {
+        if (has_test_form(path)) {
             try parsed.append(arena, path);
         } else {
             map.putAssumeCapacity(path, .{ .known = true, .ranges = &.{} });
@@ -3765,6 +3810,9 @@ pub fn test_blocks_of(
     try check_limits(ctx);
     for (parsed.items, results) |path, blocks| {
         if (!blocks.known) continue;
+        // The line numbers of the rows belong to the text that the search read.
+        const searched = files.get(path).?.stamp orelse continue;
+        if (!std.meta.eql(searched, stamps.files.get(path) orelse continue)) continue;
         map.putAssumeCapacity(path, .{
             .known = true,
             .ranges = try arena.dupe(TestBlocks.Range, blocks.ranges),
@@ -6631,13 +6679,13 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
 /// Adds a random pattern to `out`: nested groups, alternations, repeats and zero-width parts.
 fn random_pattern(random: std.Random, out: *std.Io.Writer, depth: u32) std.Io.Writer.Error!void {
     const atoms = [_][]const u8{
-        "host",   "mail",    "re",     "k",    "s",
+        "host",   "mail",    "re",       "k",    "s",
         "é",
-        ".",      "\\w",     "[a-m]",  "[sS]", "\\b",
-        "^",      "$",       "1",      "_",    ".*",
-        "(?=ma)", "(?<!re)", "\\x73k", "[^h]", "\\s",
-        "(?:)",   "[k]",     ".*",     ".*",   "(?i:ma)",
-        "\\Bs",
+        ".",      "\\w",     "[a-m]",    "[sS]", "\\b",
+        "^",      "$",       "1",        "_",    ".*",
+        "(?=ma)", "(?<!re)", "\\x73k",   "[^h]", "\\s",
+        "(?:)",   "[k]",     ".*",       ".*",   "(?i:ma)",
+        "\\Bs",   "HOST",    "(?-i:Ma)",
     };
     const repeats = [_][]const u8{ "*", "+", "?", "{2}", "{0,2}", "{,2}", "{1,}?", "{1,2}", "+?" };
     const branches = 1 + random.uintLessThan(u32, 3);

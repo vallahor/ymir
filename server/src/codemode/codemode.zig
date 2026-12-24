@@ -804,6 +804,8 @@ const Runner = struct {
     names_test_block: bool = false,
     /// The files whose tests a read of `test_block` of a grep row looked for.
     grep_test_files: u32 = 0,
+    /// The results of `Store.grep_tests` whose notes this run has.
+    grep_tests_noted: std.hash_map.Auto(usize, void) = .empty,
     local_prefetched: []Prefetched = &.{},
     file_lease: file_cache.Lease = .none,
     catalog: Catalog,
@@ -3496,6 +3498,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_force_values = lazy_force_values;
     ev.on_force_all_lazy = lazy_force_all;
     ev.on_lazy_distinct_keys = lazy_distinct_keys;
+    ev.on_store = lazy_collection.stored_columns;
     ev.on_soft_concat = record_soft_concat;
     ev.on_nil_method = data_helpers.nil_method;
     ev.on_value_method = data_helpers.value_method;
@@ -17627,7 +17630,8 @@ fn execute_unified_grep(
                 .text = "summary: 0 occurrences in 0 files\nshown: none\n",
             };
             _ = try empty_res.register_handle(store, out_qid, "{}");
-            return lib.ret1(ev, try grep_result_to_lua(ev, empty_res, out_qid));
+            const stamps: unified_grep.StampLog = .{ .gpa = ev.arena };
+            return lib.ret1(ev, try grep_result_to_lua(ev, empty_res, out_qid, &stamps));
         }
         const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
         var k = NIL;
@@ -17667,7 +17671,10 @@ fn execute_unified_grep(
         defer scratch_arena.deinit();
         var read_filter: capability.ReadFilter = undefined;
         const allows_read = try grep_read_gate(runner, scratch_arena.allocator(), &read_filter);
-        const ctx = grep_context(runner, runner.options.io.?, backing, allows_read);
+        var stamps: unified_grep.StampLog = .{ .gpa = backing };
+        defer stamps.deinit();
+        var ctx = grep_context(runner, runner.options.io.?, backing, allows_read);
+        ctx.stamps = &stamps;
         const err_path = if (req.path.len > 0)
             req.path
         else if (req.paths.len > 0)
@@ -17740,7 +17747,7 @@ fn execute_unified_grep(
         const store = runner.handle_store();
         const qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});
         _ = try res.register_handle(store, qid, encoded);
-        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid));
+        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid, &stamps));
     }
 
     // Fallback when running over a fake catalog without a real workspace root.
@@ -17782,17 +17789,21 @@ fn grep_context(
     };
 }
 
-/// The key of the metatable of grep rows with the index of their result in `Store.grep_tests`.
-const GREP_TESTS_KEY = "_tests";
+const GREP_TESTS_KEY = lazy_collection.GREP_TESTS_KEY;
 
 /// The metatable that gives `test_block` to the rows of one result; `.none` when no row has a line.
-fn grep_row_metatable(ev: *Eval, res: unified_grep.GrepResult) LuaFailure!TableId {
+fn grep_row_metatable(
+    ev: *Eval,
+    res: unified_grep.GrepResult,
+    stamps: *const unified_grep.StampLog,
+) LuaFailure!TableId {
     const store = lazy_store_of(ev) orelse return .none;
     if (res.mode != .content or res.rows.len() == 0) return .none;
-    var files: std.array_hash_map.String(u32) = .empty;
+    var files: unified_grep.RowFiles = .empty;
     try count_grep_rows(ev.arena, &files, res.rows, 1);
     // The limit of the result can cut a row that its pattern group has: only its file counts.
     for (res.groups) |group| try count_grep_rows(ev.arena, &files, group.rows, 0);
+    for (files.keys(), files.values()) |path, *file| file.stamp = stamps.files.get(path);
     const index: i64 = @intCast(store.grep_tests.items.len);
     try store.grep_tests.append(ev.arena, .{ .files = files });
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -17803,17 +17814,17 @@ fn grep_row_metatable(ev: *Eval, res: unified_grep.GrepResult) LuaFailure!TableI
 
 fn count_grep_rows(
     arena: Allocator,
-    files: *std.array_hash_map.String(u32),
+    files: *unified_grep.RowFiles,
     rows: unified_grep.Rows,
     weight: u32,
 ) Allocator.Error!void {
     for (rows.content) |row| {
         const entry = try files.getOrPut(arena, row.path);
         if (!entry.found_existing) {
-            entry.value_ptr.* = 0;
+            entry.value_ptr.* = .{};
             entry.key_ptr.* = try arena.dupe(u8, row.path);
         }
-        entry.value_ptr.* += weight;
+        entry.value_ptr.rows += weight;
     }
 }
 
@@ -17835,16 +17846,17 @@ fn grep_row_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const 
     if (index >= store.grep_tests.items.len) return lib.ret1(ev, NIL);
     const tests = &store.grep_tests.items[index];
     if (tests.blocks == null) tests.blocks = try find_grep_tests(ev, &tests.files);
+    try note_grep_tests(runner_of(ev), index, tests);
     const in_file = tests.blocks.?.get(value.as_str(&ev.o, path)) orelse return lib.ret1(ev, NIL);
     const at = std.math.cast(u32, line.u.i) orelse return lib.ret1(ev, NIL);
     const inside = in_file.at(at) orelse return lib.ret1(ev, NIL);
     return lib.ret1(ev, value.bool_value(inside));
 }
 
-/// The tests in the files of one grep{} result, and the notes on what `test_block` cannot say.
+/// The tests in the files of one grep{} result.
 fn find_grep_tests(
     ev: *Eval,
-    files: *const std.array_hash_map.String(u32),
+    files: *const unified_grep.RowFiles,
 ) LuaFailure!unified_grep.BlockMap {
     const runner = runner_of(ev);
     const io = runner.options.io orelse return .empty;
@@ -17854,7 +17866,7 @@ fn find_grep_tests(
     var read_filter: capability.ReadFilter = undefined;
     const allows_read = try grep_read_gate(runner, scratch.allocator(), &read_filter);
     const ctx = grep_context(runner, io, backing, allows_read);
-    const blocks = unified_grep.test_blocks_of(ev.arena, &ctx, files.keys()) catch |err| {
+    const blocks = unified_grep.test_blocks_of(ev.arena, &ctx, files) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         try eval.check_stop(ev, 0);
         return eval.throw_at_caller(
@@ -17863,24 +17875,36 @@ fn find_grep_tests(
         );
     };
     runner.grep_test_files += @intCast(files.count());
+    return blocks;
+}
+
+/// Says one time in a run what `test_block` of the rows of result `index` cannot say. A resumed
+/// run keeps the answers of the run before it, and its reader needs the note again.
+fn note_grep_tests(
+    runner: *Runner,
+    index: usize,
+    tests: *const lazy_collection.GrepTests,
+) Allocator.Error!void {
+    if ((try runner.grep_tests_noted.getOrPut(runner.arena, index)).found_existing) return;
     var scope: TestScope = .{};
     var not_known: u32 = 0;
-    for (files.keys(), files.values()) |path, rows| {
+    for (tests.files.keys(), tests.files.values()) |path, file| {
         scope.add(path);
-        if (!blocks.contains(path)) not_known += rows;
+        if (!tests.blocks.?.contains(path)) not_known += file.rows;
     }
     if (try scope.note(runner.arena)) |note| try add_data_note(runner, note);
     if (not_known > 0) try add_data_note(runner, try runner.arena.print(
-        TestScope.NOT_KNOWN ++ " for {d} rows: no syntax tree describes their files",
+        TestScope.NOT_KNOWN ++ " for {d} rows: no syntax tree describes their files, " ++
+            "or the files changed after the grep",
         .{not_known},
     ));
-    return blocks;
 }
 
 fn grep_result_to_lua(
     ev: *Eval,
     res: unified_grep.GrepResult,
     qid: []const u8,
+    stamps: *const unified_grep.StampLog,
 ) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "mode", @tagName(res.mode));
@@ -17918,7 +17942,7 @@ fn grep_result_to_lua(
     }
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
 
-    const row_mt = try grep_row_metatable(ev, res);
+    const row_mt = try grep_row_metatable(ev, res, stamps);
     try set_val(
         ev,
         out,

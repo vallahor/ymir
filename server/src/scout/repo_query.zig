@@ -2925,16 +2925,18 @@ fn ast_cache_lookup_by_key(
     return ast_cache_finish_hit(entity, hit, name_filter);
 }
 
+/// Filtered calls/refs scans use a larger node budget and cap only matching rows,
+/// so an unfiltered cache entry answers a filtered query only when it was complete.
+fn entry_answers(entity: RepoEntity, complete: bool, name_filter: universal.NameFilter) bool {
+    return complete or !name_filter.active() or (entity != .calls and entity != .refs);
+}
+
 fn ast_cache_finish_hit(
     entity: RepoEntity,
     hit: Store.AstCache.CachedEntry,
     name_filter: universal.NameFilter,
 ) ?ScanCache.BatchScan {
-    // Filtered calls/refs scans use a larger node budget and cap only matching rows,
-    // so only answer a filtered query from an unfiltered cache entry when it was complete.
-    if (name_filter.active() and (entity == .calls or entity == .refs) and !hit.complete) {
-        return null;
-    }
+    if (!entry_answers(entity, hit.complete, name_filter)) return null;
     const scan: FileScan = switch (hit.entry) {
         .symbols => |items| .{ .symbols = items },
         .imports => |items| .{ .imports = items },
@@ -4251,11 +4253,12 @@ const LiteralPrefilter = struct {
 };
 
 /// The filters that decide, before any count changes, which files the scan loop parses.
-const ScanPlanFilter = struct {
+pub const ScanPlanFilter = struct {
     entity: RepoEntity,
     glob_pat: []const u8,
     lang_filter: []const u8,
     where_path: ?JsonValue = null,
+    name_filter: universal.NameFilter = .{},
     prefilter: LiteralPrefilter,
     compiled_ast: *const std.hash_map.Auto(grammars.Builtin, ast_query.CompiledQuery),
     compile_failed: *const std.hash_map.Auto(grammars.Builtin, void),
@@ -4279,7 +4282,7 @@ const ScanPlanFilter = struct {
 
 /// The files that the walk did not read: its byte bound was full, or it read no content. A scan
 /// reads them in batches of `source_bytes_max` bytes, and only one batch is in memory.
-const LateFiles = struct {
+pub const LateFiles = struct {
     arena: std.heap.ArenaAllocator,
     /// The sources with the content of the batch; empty before the first batch.
     sources: []scout_query.Source = &.{},
@@ -4287,20 +4290,22 @@ const LateFiles = struct {
     end: usize = 0,
     /// The bytes that the next batches can read in total.
     bytes_left: u64,
-    /// A file of the walk was gone or refused at the read of its batch.
+    /// The bytes that the batch still has room for.
+    room: u64 = 0,
+    /// A file of the walk was gone at the read of its batch.
     missed: bool = false,
 
     /// All batches of one scan read at most this many times `source_bytes_max`.
     const BATCHES_MAX: u64 = 16;
 
-    fn init(bounds: scout_query.Bounds) LateFiles {
+    pub fn init(bounds: scout_query.Bounds) LateFiles {
         return .{
             .arena = .init(std.heap.smp_allocator),
             .bytes_left = BATCHES_MAX * bounds.source_bytes_max,
         };
     }
 
-    fn deinit(late: *LateFiles) void {
+    pub fn deinit(late: *LateFiles) void {
         late.arena.deinit();
         late.* = undefined;
     }
@@ -4346,7 +4351,7 @@ const LateFiles = struct {
     }
 
     /// The source at `index` with its content. `source_limit` stays set on a file over a bound.
-    fn open(
+    pub fn open(
         late: *LateFiles,
         scout: *Scout,
         arena: Allocator,
@@ -4354,13 +4359,22 @@ const LateFiles = struct {
         index: usize,
         filter: ScanPlanFilter,
         no_content: bool,
+        prefetch: *ScanPrefetch,
     ) Allocator.Error!scout_query.Source {
         if (index >= late.end) try late.load(scout, arena, listed, index, filter, no_content);
         assert(index >= late.first and index < late.end);
         const source = &late.sources[index];
-        // The batch left out a file with stored rows, and those rows were not usable.
-        if (source.data.len == 0 and !source.source_limit) {
-            late.bytes_left -|= try late.read(scout, source, late.bytes_left);
+        if (source.data.len > 0 or source.source_limit or source.refused) return source.*;
+        // The batch left out a file with stored rows, and those rows went away since.
+        const room = late.room;
+        const used = try late.read(scout, source, room);
+        if (!source.source_limit) {
+            late.room -|= used;
+            late.bytes_left -|= used;
+        } else if (room < scout.effective_bounds().file_limit(source.alone)) {
+            // No room beside the rest of the batch: a new batch starts here.
+            prefetch.discard();
+            try late.load(scout, arena, listed, index, filter, no_content);
         }
         return source.*;
     }
@@ -4387,9 +4401,11 @@ const LateFiles = struct {
             if (!is_late(source.*, no_content) or !filter.has_path(source.path)) continue;
             if (late.end > index and !filter.prefilter.active()) {
                 if (scout.store) |store| if (stamp_key(scout, filter.entity, source.*)) |key| {
-                    if (store.ast_cache.contains_stamp(scout.io, key)) {
-                        source.source_limit = false;
-                        continue;
+                    if (store.ast_cache.stamp_complete(scout.io, key)) |complete| {
+                        if (entry_answers(filter.entity, complete, filter.name_filter)) {
+                            source.source_limit = false;
+                            continue;
+                        }
                     }
                 };
             }
@@ -4400,6 +4416,7 @@ const LateFiles = struct {
             room -|= used;
         }
         late.bytes_left -= batch_max - room;
+        late.room = room;
     }
 
     /// Reads `source` when it has at most `room` bytes, and returns the bytes that it used.
@@ -4416,7 +4433,8 @@ const LateFiles = struct {
             @intCast(@min(file_max, room)),
         );
         source.source_limit = found.too_big;
-        if (found.missing or found.refused) late.missed = true;
+        source.refused = found.refused;
+        if (found.missing and !found.refused) late.missed = true;
         if (found.data.len > 0) {
             source.data = found.data;
             source.stamp = found.stamp;
@@ -4463,7 +4481,7 @@ fn scan_worker_count(source: Finder, wanted: ?u32) u32 {
 /// A window of the next files the scan loop parses, scanned ahead by bounded workers. The
 /// loop stays the only owner of counts, limits, stops and row order: it takes each file's
 /// items in source order and scans a file itself when no worker has its items.
-const ScanPrefetch = struct {
+pub const ScanPrefetch = struct {
     worker_count: u32,
     tasks: [SCAN_WINDOW_FILES_MAX]ScanTask = undefined,
     /// Indices into `tasks`/`slots`, sorted largest-file-first (LPT) so giant files start first.
@@ -4481,12 +4499,12 @@ const ScanPrefetch = struct {
 
     const Slot = struct { ready: bool, result: FileScan };
 
-    fn init(worker_count: u32) ScanPrefetch {
+    pub fn init(worker_count: u32) ScanPrefetch {
         assert(worker_count >= 1 and worker_count <= SCAN_THREADS_MAX);
         return .{ .worker_count = worker_count, .arenas = @splat(.init(std.heap.smp_allocator)) };
     }
 
-    fn deinit(prefetch: *ScanPrefetch) void {
+    pub fn deinit(prefetch: *ScanPrefetch) void {
         for (&prefetch.arenas) |*arena| arena.deinit();
         for (&prefetch.parsers) |*parser| parser.deinit();
         prefetch.main_parser.deinit();
@@ -4499,6 +4517,12 @@ const ScanPrefetch = struct {
 
     fn drained(prefetch: *const ScanPrefetch) bool {
         return prefetch.taken == prefetch.task_count;
+    }
+
+    /// Drops the results that the loop did not take: the content that they point into goes away.
+    fn discard(prefetch: *ScanPrefetch) void {
+        prefetch.taken = prefetch.task_count;
+        assert(prefetch.drained());
     }
 
     /// The slot of source `index`; null: the window does not hold it.
@@ -4647,6 +4671,7 @@ fn scan_entity(
     else
         false;
     var unread: std.ArrayList([]const u8) = .empty;
+    var refused: std.ArrayList([]const u8) = .empty;
     var tree_budget: TreeBudget = .{};
     // For `from="ast"`, extract match, inside, not_inside, and match literals upfront.
     var ast_match_src: []const u8 = "";
@@ -4773,6 +4798,7 @@ fn scan_entity(
         .glob_pat = glob_pat,
         .lang_filter = lang_filter,
         .where_path = if (entity == .files) null else where_prefilter,
+        .name_filter = scan_name_filter,
         .prefilter = scan_prefilter,
         .compiled_ast = &compiled_ast,
         .compile_failed = &compile_failed_langs,
@@ -4908,11 +4934,12 @@ fn scan_entity(
             }
 
             if (scan_prefilter.active() and LateFiles.is_late(src, false)) {
-                src = try late.open(scout, arena, sources, idx, plan_filter, false);
+                src = try late.open(scout, arena, sources, idx, plan_filter, false, &prefetch);
             }
-            if (scan_prefilter.active() and src.source_limit) {
+            if (scan_prefilter.active() and (src.source_limit or src.refused)) {
                 files_scanned += 1;
-                try unread.append(arena, src.path);
+                const names = if (src.refused) &refused else &unread;
+                try names.append(arena, src.path);
                 continue;
             }
             if (scan_prefilter.active() and !scan_prefilter.matches(src.data)) {
@@ -4993,7 +5020,7 @@ fn scan_entity(
                 try append_scan_rows(arena, &rows, &scratch_row, &gate, scan, &modules, true);
                 continue;
             };
-            src = try late.open(scout, arena, sources, idx, plan_filter, no_content);
+            src = try late.open(scout, arena, sources, idx, plan_filter, no_content, &prefetch);
         }
         // The content of a late file and its rows end with its batch: the kept rows are copies.
         const work = if (is_late) file_arena.allocator() else arena;
@@ -5001,6 +5028,7 @@ fn scan_entity(
             if (src.source_limit and entity != .files) {
                 try unread.append(arena, src.path);
             }
+            if (src.refused) try refused.append(arena, src.path);
             files_scanned += 1;
             continue;
         }
@@ -5435,11 +5463,18 @@ fn scan_entity(
         );
     }
     if (tree_budget.cut or late.missed) partial = .walk;
+    // The caller cannot read such a file either: the note names it, and the rest is complete.
+    if (refused.items.len > 0) {
+        try issues.append(arena, .{
+            .kind = .files_unread,
+            .message = try unread_message(arena, .refused, refused.items),
+        });
+    }
     if (unread.items.len > 0) {
         partial = .file_bytes_max;
         try issues.append(arena, .{
             .kind = .files_unread,
-            .message = try unread_message(arena, unread.items),
+            .message = try unread_message(arena, .over_bound, unread.items),
         });
     }
     const pre_agg = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;
@@ -9336,13 +9371,26 @@ fn append_ignored_rows(
 /// Files named in an unread note at most.
 const UNREAD_NAMES_MAX: usize = 8;
 
-fn unread_message(arena: Allocator, paths: [][]const u8) Allocator.Error![]const u8 {
+const UnreadCause = enum { over_bound, refused };
+
+fn unread_message(
+    arena: Allocator,
+    cause: UnreadCause,
+    paths: [][]const u8,
+) Allocator.Error![]const u8 {
     std.mem.sort([]const u8, paths, {}, string_less);
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    w.print("contains did not read {d} {s} over the file byte bound: ", .{
-        paths.len,
-        if (paths.len == 1) "file" else "files",
+    const files = if (paths.len == 1) "file" else "files";
+    (switch (cause) {
+        .over_bound => w.print(
+            "contains did not read {d} {s} over the file byte bound: ",
+            .{ paths.len, files },
+        ),
+        .refused => w.print(
+            "{d} {s} not read (the read was refused), so the rows do not cover: ",
+            .{ paths.len, files },
+        ),
     }) catch return error.OutOfMemory;
     for (paths[0..@min(paths.len, UNREAD_NAMES_MAX)], 0..) |path, index| {
         if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;

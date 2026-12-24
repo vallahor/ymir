@@ -13,6 +13,7 @@ const CellValue = repo_query.CellValue;
 const compare_cells = repo_query.compare_cells;
 const ast_query = @import("../syntax/ast_query.zig");
 const Scout = @import("tool.zig").Scout;
+const Source = @import("query.zig").Source;
 const Store = @import("store.zig");
 // ---------------------------------------------------------------------------
 // Comprehensive Unit & Contract Tests
@@ -3903,6 +3904,94 @@ test "repo_query: a warm batch reads files without rows in batches up to its tot
         try std.testing.expectEqual(1, result.object.get("rows").?.array.items.len);
         const unread = result.object.get("files_unread") orelse return error.UnreadNotReported;
         try std.testing.expectEqual(2, unread.integer);
+    }
+}
+
+test "repo_query: files whose stored rows went away stay within the bound of one batch" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const module = "fn run() void {\n    go();\n}\n";
+    const paths = [_][]const u8{ "lib/a.zig", "lib/b.zig", "lib/c.zig" };
+    var listed: [paths.len]Source = undefined;
+    for (paths, &listed) |path, *source| {
+        try TestFixture.write_file(fx.tmp.dir, path, module);
+        source.* = .{
+            .path = path,
+            .kind = .file,
+            .language = null,
+            .root = "lib",
+            .alone = false,
+            .source_limit = true,
+        };
+    }
+    const warm = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"lib"}
+    , true);
+    try std.testing.expect(!warm.failed);
+
+    fx.scout.bounds.source_bytes_max = module.len + module.len / 2;
+    const filter: repo_query.ScanPlanFilter = .{
+        .entity = .calls,
+        .glob_pat = "",
+        .lang_filter = "",
+        .prefilter = .{},
+        .compiled_ast = &.empty,
+        .compile_failed = &.empty,
+    };
+    var late: repo_query.LateFiles = .init(fx.scout.bounds);
+    defer late.deinit();
+    var prefetch: repo_query.ScanPrefetch = .init(1);
+    defer prefetch.deinit();
+    _ = try late.open(&fx.scout, arena, &listed, 0, filter, false, &prefetch);
+    // The stored rows of the other files let the batch leave them out.
+    try std.testing.expectEqual(paths.len, late.end);
+    fx.scout.store = null;
+    for (0..paths.len) |index| {
+        const source = try late.open(&fx.scout, arena, &listed, index, filter, false, &prefetch);
+        try std.testing.expectEqualStrings(module, source.data);
+        var held: usize = 0;
+        for (late.sources[late.first..late.end]) |other| held += other.data.len;
+        try std.testing.expect(held <= fx.scout.bounds.source_bytes_max);
+    }
+}
+
+test "repo_query: a file that refuses the read is named, and the rest is complete" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    const io = std.testing.io;
+    try TestFixture.write_file(fx.tmp.dir, "lib/a.zig", "fn run() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "lib/closed.zig", "fn run() void {}\n");
+    try fx.tmp.dir.setFilePermissions(io, "lib/closed.zig", .fromMode(0), .{});
+    // skip: a privileged process reads the file in spite of its mode.
+    if (fx.tmp.dir.readFileAlloc(io, "lib/closed.zig", arena, .unlimited)) |_|
+        return error.SkipZigTest
+    else |_| {}
+    const default = fx.scout.bounds.source_bytes_max;
+    // The walk reads the files, or its bound is full and a batch reads them.
+    for ([_]u32{ default, 20 }) |bound| {
+        fx.scout.bounds.source_bytes_max = bound;
+        for ([_][]const u8{
+            \\{"from":"symbols","path":"lib"}
+            ,
+            \\{"from":"symbols","path":"lib","contains":"run"}
+            ,
+        }) |text| {
+            const got = try run_repo_query(&fx.scout, arena, text, true);
+            errdefer std.debug.print("{d} {s}\n{s}\n", .{ bound, text, got.details_json });
+            try std.testing.expect(!got.failed);
+            const facts = try std.json.parseFromSliceLeaky(JsonValue, arena, got.details_json, .{});
+            try std.testing.expectEqual(1, facts.object.get("rows").?.array.items.len);
+            if (facts.object.get("partial")) |partial| try std.testing.expect(!partial.bool);
+            try std.testing.expect(std.mem.find(u8, got.details_json, "lib/closed.zig") != null);
+            try std.testing.expect(std.mem.find(u8, got.text, "lib/closed.zig") != null);
+        }
     }
 }
 

@@ -264,8 +264,8 @@ const CompiledTarget = struct {
 
 /// The answer of `test_block` for the rows of one grep{} result.
 pub const GrepTests = struct {
-    /// The number of rows by the path of their file.
-    files: std.array_hash_map.String(u32),
+    /// The files of the rows, by path.
+    files: unified_grep.RowFiles,
     /// Null until a script reads `test_block` of a row.
     blocks: ?unified_grep.BlockMap = null,
 };
@@ -293,6 +293,8 @@ pub const Store = struct {
     partial_plans: std.hash_map.Auto(TableId, u32) = .empty,
     /// One entry for each grep{} result with rows; the metatable of its rows has the index.
     grep_tests: std.ArrayList(GrepTests) = .empty,
+    /// The `__index` of a row that reads columns from other rows; nil until the first one.
+    source_index: Value = NIL,
     failed_roots: std.hash_map.Auto(u32, []const u8) = .empty,
     callbacks: ?Callbacks = null,
     pub fn can_add(self: *const Store) bool {
@@ -3103,6 +3105,175 @@ pub fn accept_defined_column(ev: *Eval, row: TableId) LuaFailure!void {
         break :made made;
     };
     ev.o.tables.items(.mt)[@backingInt(row)] = accepts;
+}
+
+/// The key of the metatable of grep rows with the index of their result in `Store.grep_tests`.
+pub const GREP_TESTS_KEY = "_tests";
+/// In the metatable of a row made from other rows: the row that gives the columns it computes.
+const LEFT_KEY = "_left";
+/// The row of the other side of a join, and the name that its `test_block` has in this row.
+const RIGHT_KEY = "_right";
+const RIGHT_NAME_KEY = "_right_name";
+
+/// Whether `test_block` is a column of `row`, also when its value is not known.
+fn has_test_column(ev: *Eval, row: TableId) bool {
+    var at = row;
+    // Bounded: each step goes to a row that is older than the one before it.
+    while (true) {
+        if (value.raw_get_str(&ev.o, at, TestScope.COLUMN).kind != .nil) return true;
+        const mt = ev.o.tables.items(.mt)[@backingInt(at)];
+        if (mt == .none) return false;
+        for ([_][]const u8{ GREP_TESTS_KEY, repo_query.HIDDEN_BLOCK_KEY }) |key| {
+            if (value.raw_get_str(&ev.o, mt, key).kind != .nil) return true;
+        }
+        // Of the rows with computed columns, only a files{} row has `ext`.
+        if (value.raw_get_str(&ev.o, mt, DEFINED_KEY).kind != .nil)
+            return value.raw_get_str(&ev.o, at, "ext").kind == .nil;
+        const name = value.raw_get_str(&ev.o, mt, RIGHT_NAME_KEY);
+        if (name.kind == .string and
+            std.mem.eql(u8, value.as_str(&ev.o, name), TestScope.COLUMN)) return true;
+        const left = value.raw_get_str(&ev.o, mt, LEFT_KEY);
+        if (left.kind != .table) return false;
+        at = left.u.t;
+    }
+}
+
+/// Gives `row` the columns that `left` computes and `test_block` of `right` under `right_name`.
+/// Nothing is computed before a read.
+fn set_sources(
+    ev: *Eval,
+    row: TableId,
+    left: TableId,
+    right: TableId,
+    right_name: []const u8,
+) LuaFailure!void {
+    const store: *Store = @ptrCast(@alignCast(ev.lazy_store orelse return));
+    if (store.source_index.kind == .nil)
+        store.source_index = try lib.builtin(ev, "__index", source_index);
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", store.source_index);
+    if (left != .none)
+        try value.raw_set_str(&ev.o, ev.arena, mt, LEFT_KEY, value.table_value(left));
+    if (right != .none) {
+        const name = try value.str_copy(&ev.o, ev.arena, right_name);
+        try value.raw_set_str(&ev.o, ev.arena, mt, RIGHT_KEY, value.table_value(right));
+        try value.raw_set_str(&ev.o, ev.arena, mt, RIGHT_NAME_KEY, name);
+    }
+    ev.o.tables.items(.mt)[@backingInt(row)] = mt;
+}
+
+fn source_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const row = lib.arg(args, 0);
+    const key = lib.arg(args, 1);
+    if (row.kind != .table or key.kind != .string) return lib.ret1(ev, NIL);
+    const mt = ev.o.tables.items(.mt)[@backingInt(row.u.t)];
+    // A script can call the metamethod on a table of its own.
+    if (mt == .none) return lib.ret1(ev, NIL);
+    const right_name = value.raw_get_str(&ev.o, mt, RIGHT_NAME_KEY);
+    if (right_name.kind == .string and
+        std.mem.eql(u8, value.as_str(&ev.o, right_name), value.as_str(&ev.o, key)))
+    {
+        const right = value.raw_get_str(&ev.o, mt, RIGHT_KEY);
+        const column = try value.str_copy(&ev.o, ev.arena, TestScope.COLUMN);
+        return lib.ret1(ev, try eval.index_value(ev, right, column, null));
+    }
+    const left = value.raw_get_str(&ev.o, mt, LEFT_KEY);
+    if (left.kind != .table) return lib.ret1(ev, NIL);
+    // A key that the source row holds itself was a key of this row too: the script took it out.
+    if (value.raw_get(&ev.o, left.u.t, key).kind != .nil) return lib.ret1(ev, NIL);
+    return lib.ret1(ev, try eval.index_value(ev, left, key, null));
+}
+
+/// Gives the row of a join the columns that its two rows compute. `right_name` is the name of
+/// `test_block` of the right row in the joined one; null: the join leaves that column out.
+pub fn keep_joined_columns(
+    ev: *Eval,
+    row: TableId,
+    left: ?TableId,
+    right: ?TableId,
+    right_name: ?[]const u8,
+) LuaFailure!void {
+    const left_mt = if (left) |t| ev.o.tables.items(.mt)[@backingInt(t)] else .none;
+    ev.o.tables.items(.mt)[@backingInt(row)] = left_mt;
+    const name = right_name orelse return;
+    const from = right orelse return;
+    // A row with the column as a key of its own gave it to the joined row as each other key.
+    if (ev.o.tables.items(.mt)[@backingInt(from)] == .none or !has_test_column(ev, from)) return;
+    if (value.raw_get_str(&ev.o, row, name).kind != .nil) return;
+    if (std.mem.eql(u8, name, TestScope.COLUMN)) {
+        if (left) |t| if (has_test_column(ev, t)) return;
+    }
+    try set_sources(ev, row, if (left_mt == .none) .none else left.?, from, name);
+}
+
+/// `copy` is a changed copy of `row`. When the change took the file or the line of the row away,
+/// `test_block` of the copy still comes from `row`.
+pub fn keep_test_column(ev: *Eval, copy: TableId, row: TableId) LuaFailure!void {
+    if (ev.o.tables.items(.mt)[@backingInt(row)] == .none or !has_test_column(ev, row)) return;
+    for ([_][]const u8{ "path", "line" }) |key| {
+        const old = value.raw_get_str(&ev.o, row, key);
+        if (value.raw_equal(&ev.o, old, value.raw_get_str(&ev.o, copy, key))) continue;
+        return set_sources(ev, copy, row, .none, "");
+    }
+}
+
+/// Adds to `out` the `test_block` of each row inside `v`: store() keeps keys alone, and a row that
+/// load() gives back has no file or tree to ask.
+pub fn stored_columns(
+    ev: *Eval,
+    v: Value,
+    out: *std.ArrayList(eval.StoredColumn),
+) LuaFailure!void {
+    if (v.kind != .table) return;
+    try eval.force_values_lazy(ev, &.{v});
+    var seen: std.hash_map.Auto(TableId, void) = .empty;
+    var pending: std.ArrayList(TableId) = .empty;
+    try pending.append(ev.arena, v.u.t);
+    try seen.put(ev.arena, v.u.t, {});
+    var not_known: u32 = 0;
+    while (pending.pop()) |table| {
+        // The encoder refuses a value with more tables.
+        if (seen.count() > STORED_TABLES_MAX) return;
+        var entries: json.Entries = .{};
+        while (entries.next(&ev.o, table)) |entry| {
+            if (entry.v.kind != .table) continue;
+            const found = try seen.getOrPut(ev.arena, entry.v.u.t);
+            if (!found.found_existing) try pending.append(ev.arena, entry.v.u.t);
+        }
+        const mt = ev.o.tables.items(.mt)[@backingInt(table)];
+        if (mt == .none) continue;
+        const right_name = value.raw_get_str(&ev.o, mt, RIGHT_NAME_KEY);
+        if (right_name.kind == .string) try add_stored(ev, table, right_name, out);
+        if (!has_test_column(ev, table)) continue;
+        const column = try value.str_copy(&ev.o, ev.arena, TestScope.COLUMN);
+        try add_stored(ev, table, column, out);
+        // The read of a grep row gives its own note.
+        if (value.raw_get_str(&ev.o, mt, DEFINED_KEY).kind != .nil and
+            row_block(ev, table).kind == .nil) not_known += 1;
+    }
+    const store: *Store = @ptrCast(@alignCast(ev.lazy_store orelse return));
+    const note = (store.callbacks orelse return).note orelse return;
+    if (not_known > 0) try note(ev, try ev.arena.print(
+        TestScope.NOT_KNOWN ++ " for {d} rows: no syntax tree describes their files",
+        .{not_known},
+    ));
+}
+
+const STORED_TABLES_MAX: u32 = json.NODES_MAX * 4;
+
+fn add_stored(
+    ev: *Eval,
+    row: TableId,
+    key: Value,
+    out: *std.ArrayList(eval.StoredColumn),
+) LuaFailure!void {
+    if (value.raw_get(&ev.o, row, key).kind != .nil) return;
+    const block = try eval.index_value(ev, value.table_value(row), key, null);
+    if (block.kind == .nil) return;
+    for (out.items[out.items.len -| 1..]) |last| {
+        if (last.row == row and value.raw_equal(&ev.o, last.key, key)) return;
+    }
+    try out.append(ev.arena, .{ .row = row, .key = key, .value = block });
 }
 
 fn derived_index(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]const Value {
