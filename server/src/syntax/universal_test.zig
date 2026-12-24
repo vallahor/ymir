@@ -1380,4 +1380,32 @@ test "universal: destructuring and range clauses are not recorded as whole-rhs a
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("v", calls[0].resolved_callee);
     }
+
+    // Self-referential and mutually cyclic assignments must not corrupt resolved_callee.
+    {
+        const src =
+            \\def walk(cur, a, b):
+            \\    cur = cur.next
+            \\    cur.visit()
+            \\    a = b.x
+            \\    b = a.y
+            \\    a.go()
+            \\
+        ;
+        const tree = universal.parse_tree(.python, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "walk.py", src, tree, &.{}, .{});
+        var saw_visit = false;
+        var saw_go = false;
+        for (calls) |c| {
+            if (std.mem.eql(u8, c.callee, "cur.visit")) {
+                try std.testing.expectEqualStrings("cur.visit", c.resolved_callee);
+                saw_visit = true;
+            } else if (std.mem.eql(u8, c.callee, "a.go")) {
+                try std.testing.expectEqualStrings("a.go", c.resolved_callee);
+                saw_go = true;
+            }
+        }
+        try std.testing.expect(saw_visit and saw_go);
+    }
 }

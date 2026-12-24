@@ -125,7 +125,21 @@ pub const LangRule = struct {
     }
 };
 
+pub const AliasRules = struct {
+    /// Extra AST node kinds (beyond standard call nodes) that represent import calls.
+    import_call_nodes: []const []const u8 = &.{},
+    /// Call target names that import a module from a string literal argument (e.g. `require`).
+    import_calls: []const []const u8 = &.{},
+    /// Import call names whose string literal resolves relative to file dir (e.g. `@import`).
+    relative_import_calls: []const []const u8 = &.{},
+    /// Substrings of AST node kinds that never represent an alias binding.
+    non_alias_node_substrings: []const []const u8 = &.{},
+    /// Substrings of parent AST node kinds whose child binding is never an alias.
+    non_alias_parent_substrings: []const []const u8 = &.{},
+};
+
 pub const ConfigFile = struct {
+    alias_rules: AliasRules = .{},
     languages: []const LangRule = &.{},
 };
 
@@ -135,9 +149,9 @@ pub const Fault = struct {
 };
 
 pub const ImportConfig = struct {
+    alias_rules: AliasRules = DEFAULT_CONFIG.alias_rules,
     rules: std.hash_map.String(LangRule) = .empty,
     faults: []const Fault = &.{},
-
     pub fn get(config: *const ImportConfig, lang_id: []const u8) ?LangRule {
         return config.rules.get(lang_id);
     }
@@ -245,6 +259,20 @@ pub const ImportConfig = struct {
                 return;
             },
         };
+        const ar = parsed.alias_rules;
+        if (ar.import_call_nodes.len > 0) {
+            config.alias_rules.import_call_nodes = ar.import_call_nodes;
+        }
+        if (ar.import_calls.len > 0) config.alias_rules.import_calls = ar.import_calls;
+        if (ar.relative_import_calls.len > 0) {
+            config.alias_rules.relative_import_calls = ar.relative_import_calls;
+        }
+        if (ar.non_alias_node_substrings.len > 0) {
+            config.alias_rules.non_alias_node_substrings = ar.non_alias_node_substrings;
+        }
+        if (ar.non_alias_parent_substrings.len > 0) {
+            config.alias_rules.non_alias_parent_substrings = ar.non_alias_parent_substrings;
+        }
         for (parsed.languages) |rule| {
             if (rule.lang.len == 0) continue;
             try config.rules.put(arena, rule.lang, rule);

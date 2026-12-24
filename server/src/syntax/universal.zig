@@ -241,8 +241,18 @@ const FileAliasMap = struct {
         target: AliasTarget,
     ) Allocator.Error!void {
         if (alias.len == 0 or target.name.len == 0) return;
-        if (target.path.len == 0 and !target.is_module and std.mem.eql(u8, alias, target.name)) {
-            return;
+        if (target.path.len == 0 and !target.is_module) {
+            if (std.mem.eql(u8, alias, target.name)) return;
+            if (find_first_member_sep(target.name)) |sep| {
+                if (std.mem.eql(u8, alias, target.name[0..sep])) {
+                    if (self.entries.getPtr(alias)) |existing| {
+                        existing.* = .{ .name = "" };
+                    } else if (self.entries.count() < FILE_ALIASES_MAX) {
+                        try self.entries.put(arena, alias, .{ .name = "" });
+                    }
+                    return;
+                }
+            }
         }
         if (self.entries.getPtr(alias)) |existing| {
             if (!std.mem.eql(u8, existing.name, target.name)) {
@@ -265,6 +275,8 @@ const FileAliasMap = struct {
     ) Allocator.Error!AliasTarget {
         if (self.entries.count() == 0 or callee.len == 0) return .{ .name = callee };
         var current = callee;
+        var seen_heads: [ALIAS_HOPS_MAX][]const u8 = undefined;
+        var seen_len: usize = 0;
         var hop: usize = 0;
         while (hop < ALIAS_HOPS_MAX) : (hop += 1) {
             if (self.entries.get(current)) |exact| {
@@ -272,6 +284,11 @@ const FileAliasMap = struct {
                     return .{ .name = current, .path = exact.path, .is_module = exact.is_module };
                 }
                 if (exact.path.len > 0) return exact;
+                for (seen_heads[0..seen_len]) |seen| {
+                    if (std.mem.eql(u8, seen, current)) return .{ .name = callee };
+                }
+                seen_heads[seen_len] = current;
+                seen_len += 1;
                 current = exact.name;
                 continue;
             }
@@ -281,6 +298,11 @@ const FileAliasMap = struct {
             if (mapped.name.len == 0 or std.mem.eql(u8, mapped.name, head)) {
                 return .{ .name = current, .path = mapped.path };
             }
+            for (seen_heads[0..seen_len]) |seen| {
+                if (std.mem.eql(u8, seen, head)) return .{ .name = callee };
+            }
+            seen_heads[seen_len] = head;
+            seen_len += 1;
             current = try std.mem.concat(arena, u8, &.{ mapped.name, current[sep_idx..] });
             if (mapped.path.len > 0) return .{ .name = current, .path = mapped.path };
         }
@@ -456,70 +478,111 @@ fn file_module_name(arena: Allocator, file_path: []const u8) Allocator.Error![]c
     return std.mem.join(arena, "/", segs.items);
 }
 
-fn record_alias_rhs(
+fn record_import_alias(
     arena: Allocator,
     map: *FileAliasMap,
     file_path: []const u8,
     alias: []const u8,
-    rhs: []const u8,
+    arg: []const u8,
+    member: []const u8,
+    is_relative: bool,
 ) Allocator.Error!void {
-    if (rhs.len == 0) return;
-    if (extract_quoted_call(rhs, "require")) |call| {
-        const has_folder = std.mem.findScalar(u8, call.arg, '/') != null;
-        const name = if (call.member.len > 0)
-            try std.mem.concat(arena, u8, &.{ call.arg, call.member })
-        else
-            call.arg;
-        try map.put_alias(arena, alias, .{
-            .name = name,
-            .path = if (has_folder) call.arg else "",
-            .is_module = call.member.len == 0,
-        });
-    } else if (extract_quoted_call(rhs, "@import")) |call| {
-        const clean = try resolve_import_module_name(arena, file_path, call.arg);
-        const path = try import_path(arena, file_path, call.arg);
-        const name = if (call.member.len > 0)
-            try std.mem.concat(arena, u8, &.{ clean, call.member })
+    if (is_relative) {
+        const clean = try resolve_import_module_name(arena, file_path, arg);
+        const path = try import_path(arena, file_path, arg);
+        const name = if (member.len > 0)
+            try std.mem.concat(arena, u8, &.{ clean, member })
         else
             clean;
         try map.put_alias(arena, alias, .{
             .name = name,
             .path = path,
-            .is_module = call.member.len == 0,
+            .is_module = member.len == 0,
         });
-    } else if (is_dotted_expr(rhs)) {
+        return;
+    }
+    const has_folder = std.mem.findScalar(u8, arg, '/') != null;
+    const name = if (member.len > 0)
+        try std.mem.concat(arena, u8, &.{ arg, member })
+    else
+        arg;
+    try map.put_alias(arena, alias, .{
+        .name = name,
+        .path = if (has_folder) arg else "",
+        .is_module = member.len == 0,
+    });
+}
+
+fn record_alias_rhs_fallback(
+    arena: Allocator,
+    map: *FileAliasMap,
+    file_path: []const u8,
+    alias: []const u8,
+    rhs: []const u8,
+    alias_rules: *const import_config.AliasRules,
+) Allocator.Error!void {
+    if (rhs.len == 0) return;
+    for (alias_rules.import_calls) |call_name| {
+        if (extract_quoted_call(rhs, call_name)) |call| {
+            return record_import_alias(arena, map, file_path, alias, call.arg, call.member, false);
+        }
+    }
+    for (alias_rules.relative_import_calls) |call_name| {
+        if (extract_quoted_call(rhs, call_name)) |call| {
+            return record_import_alias(arena, map, file_path, alias, call.arg, call.member, true);
+        }
+    }
+    if (is_dotted_expr(rhs)) {
         try map.put_alias(arena, alias, .{ .name = rhs });
     }
 }
 
-fn is_non_alias_node_kind(kind: []const u8) bool {
-    const blocked = [_][]const u8{
-        "argument",
-        "parameter",
-        "field",
-        "attribute",
-        "pair",
-        "initializer",
-        "member",
-        "element",
-        "binary",
-    };
-    for (blocked) |needle| {
-        if (std.mem.find(u8, kind, needle) != null) return true;
+const AstImportCall = struct {
+    arg: []const u8,
+    member: []const u8,
+    is_relative: bool,
+};
+
+fn extract_ast_import_call(
+    arena: Allocator,
+    rhs_node: ts.Node,
+    source: []const u8,
+    alias_rules: *const import_config.AliasRules,
+) Allocator.Error!?AstImportCall {
+    const rhs_start = ts.ts_node_start_byte(rhs_node);
+    const rhs_end = ts.ts_node_end_byte(rhs_node);
+    var cur = rhs_node;
+    var depth: usize = 0;
+    while (depth < ALIAS_HOPS_MAX) : (depth += 1) {
+        const k = ts.kind(cur);
+        if (is_call_node(k) or slice_contains(alias_rules.import_call_nodes, k)) {
+            const callee = callee_of(cur, k, source) orelse return null;
+            const is_rel = slice_contains(alias_rules.relative_import_calls, callee);
+            const is_imp = !is_rel and slice_contains(alias_rules.import_calls, callee);
+            if (!is_rel and !is_imp) return null;
+            const arg = (try first_string_child(arena, cur, source)) orelse return null;
+            if (arg.len == 0) return null;
+            const call_end = ts.ts_node_end_byte(cur);
+            if (call_end > rhs_end or rhs_end > source.len) return null;
+            const member = std.mem.trim(u8, source[call_end..rhs_end], " \t\r\n");
+            if (member.len > 0 and
+                (member[0] != '.' or member.len < 2 or !is_ident_or_dotted(member[1..])))
+            {
+                return null;
+            }
+            return .{ .arg = arg, .member = member, .is_relative = is_rel };
+        }
+        if (ts.ts_node_named_child_count(cur) == 0) break;
+        const first = ts.ts_node_named_child(cur, 0);
+        if (ts.ts_node_start_byte(first) != rhs_start) break;
+        cur = first;
     }
-    return false;
+    return null;
 }
 
-fn is_non_alias_parent_kind(kind: []const u8) bool {
-    const blocked = [_][]const u8{
-        "argument",
-        "parameter",
-        "table",
-        "object",
-        "struct_init",
-    };
-    for (blocked) |needle| {
-        if (std.mem.find(u8, kind, needle) != null) return true;
+fn kind_matches_any_substring(kind: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (needle.len > 0 and std.mem.find(u8, kind, needle) != null) return true;
     }
     return false;
 }
@@ -539,30 +602,66 @@ fn unwrap_single_ident(node: ts.Node, source: []const u8) ?[]const u8 {
     return null;
 }
 
-const AliasBinding = struct { alias: []const u8, rhs: []const u8 };
+const AliasBinding = struct { alias: []const u8, rhs_node: ts.Node };
 
-fn extract_alias_binding(node: ts.Node, source: []const u8) ?AliasBinding {
-    const count = ts.ts_node_child_count(node);
-    if (count < 3) return null;
+fn extract_alias_binding(
+    node: ts.Node,
+    source: []const u8,
+    alias_rules: *const import_config.AliasRules,
+) ?AliasBinding {
+    if (ts.ts_node_child_count(node) < 3) return null;
+
+    var cursor = ts.ts_tree_cursor_new(node);
+    defer ts.ts_tree_cursor_delete(&cursor);
+    if (!ts.ts_tree_cursor_goto_first_child(&cursor)) return null;
 
     var eq_start: u32 = 0;
     var eq_end: u32 = 0;
     var found_eq = false;
-    for (0..count) |i| {
-        const ch = ts.ts_node_child(node, @intCast(i));
-        if (ts.ts_node_is_named(ch)) continue;
-        const tok = ts.text(ch, source);
-        if (std.mem.eql(u8, tok, "=") or std.mem.eql(u8, tok, ":=")) {
-            eq_start = ts.ts_node_start_byte(ch);
-            eq_end = ts.ts_node_end_byte(ch);
-            found_eq = true;
-            break;
+    var fallback_lhs: ?[]const u8 = null;
+    var fallback_rhs: ?ts.Node = null;
+    var has_kw_after_eq = false;
+
+    while (true) {
+        const ch = ts.ts_tree_cursor_current_node(&cursor);
+        const is_named = ts.ts_node_is_named(ch);
+        if (!found_eq) {
+            if (!is_named) {
+                const tok = ts.text(ch, source);
+                if (std.mem.eql(u8, tok, "=") or std.mem.eql(u8, tok, ":=")) {
+                    eq_start = ts.ts_node_start_byte(ch);
+                    eq_end = ts.ts_node_end_byte(ch);
+                    found_eq = true;
+                }
+            } else if (fallback_lhs == null) {
+                fallback_lhs = unwrap_single_ident(ch, source);
+            }
+        } else {
+            if (!is_named) {
+                const tok = ts.text(ch, source);
+                if (tok.len > 0 and is_ident_start(tok[0])) {
+                    has_kw_after_eq = true;
+                    break;
+                }
+            } else {
+                fallback_rhs = ch;
+                break;
+            }
         }
+        if (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) break;
     }
-    if (!found_eq) return null;
-    if (is_non_alias_node_kind(ts.kind(node))) return null;
+
+    if (!found_eq or has_kw_after_eq) return null;
+    if (kind_matches_any_substring(ts.kind(node), alias_rules.non_alias_node_substrings)) {
+        return null;
+    }
     const parent = ts.ts_node_parent(node);
-    if (!ts.ts_node_is_null(parent) and is_non_alias_parent_kind(ts.kind(parent))) return null;
+    if (!ts.ts_node_is_null(parent) and
+        kind_matches_any_substring(ts.kind(parent), alias_rules.non_alias_parent_substrings))
+    {
+        return null;
+    }
+
     const lhs_name = blk: {
         const lhs_fields = [_][]const u8{ "name", "pattern", "declarator", "left" };
         for (lhs_fields) |field| {
@@ -571,13 +670,7 @@ fn extract_alias_binding(node: ts.Node, source: []const u8) ?AliasBinding {
                 break :blk unwrap_single_ident(ch, source);
             }
         }
-        const named_count = ts.ts_node_named_child_count(node);
-        for (0..named_count) |i| {
-            const ch = ts.ts_node_named_child(node, @intCast(i));
-            if (ts.ts_node_end_byte(ch) > eq_start) break;
-            if (unwrap_single_ident(ch, source)) |ident| break :blk ident;
-        }
-        break :blk null;
+        break :blk fallback_lhs;
     } orelse return null;
 
     var rhs_node = blk: {
@@ -588,31 +681,14 @@ fn extract_alias_binding(node: ts.Node, source: []const u8) ?AliasBinding {
                 break :blk ch;
             }
         }
-        const named_count = ts.ts_node_named_child_count(node);
-        for (0..named_count) |i| {
-            const ch = ts.ts_node_named_child(node, @intCast(i));
-            if (ts.ts_node_start_byte(ch) >= eq_end) break :blk ch;
-        }
-        break :blk null;
+        break :blk fallback_rhs;
     } orelse return null;
 
-    const rhs_start = ts.ts_node_start_byte(rhs_node);
-    for (0..count) |i| {
-        const ch = ts.ts_node_child(node, @intCast(i));
-        if (ts.ts_node_is_named(ch)) continue;
-        const start = ts.ts_node_start_byte(ch);
-        if (start >= eq_end and start < rhs_start) {
-            const tok = ts.text(ch, source);
-            if (tok.len > 0 and is_ident_start(tok[0])) return null;
-        }
-    }
     if (std.mem.endsWith(u8, ts.kind(rhs_node), "_list")) {
         if (ts.ts_node_named_child_count(rhs_node) != 1) return null;
         rhs_node = ts.ts_node_named_child(rhs_node, 0);
     }
-    const rhs_text = std.mem.trim(u8, ts.text(rhs_node, source), " \t\r\n");
-    if (rhs_text.len == 0) return null;
-    return .{ .alias = lhs_name, .rhs = rhs_text };
+    return .{ .alias = lhs_name, .rhs_node = rhs_node };
 }
 
 fn extract_file_aliases_from_tree(
@@ -620,6 +696,7 @@ fn extract_file_aliases_from_tree(
     file_path: []const u8,
     source: []const u8,
     tree: *const ts.Tree,
+    alias_rules: *const import_config.AliasRules,
 ) Allocator.Error!FileAliasMap {
     var map: FileAliasMap = .{};
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
@@ -627,8 +704,23 @@ fn extract_file_aliases_from_tree(
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and map.entries.count() < FILE_ALIASES_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
-        if (extract_alias_binding(node, source)) |binding| {
-            try record_alias_rhs(arena, &map, file_path, binding.alias, binding.rhs);
+        if (extract_alias_binding(node, source, alias_rules)) |binding| {
+            if (try extract_ast_import_call(arena, binding.rhs_node, source, alias_rules)) |imp| {
+                try record_import_alias(
+                    arena,
+                    &map,
+                    file_path,
+                    binding.alias,
+                    imp.arg,
+                    imp.member,
+                    imp.is_relative,
+                );
+            } else {
+                const rhs_text = std.mem.trim(u8, ts.text(binding.rhs_node, source), " \t\r\n");
+                if (is_dotted_expr(rhs_text)) {
+                    try map.put_alias(arena, binding.alias, .{ .name = rhs_text });
+                }
+            }
         }
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
@@ -642,6 +734,7 @@ fn extract_file_aliases_fallback(
     arena: Allocator,
     file_path: []const u8,
     source: []const u8,
+    alias_rules: *const import_config.AliasRules,
 ) Allocator.Error!FileAliasMap {
     var map: FileAliasMap = .{};
     var pos: usize = 0;
@@ -666,7 +759,7 @@ fn extract_file_aliases_fallback(
         const after_id = std.mem.trimStart(u8, rest[id_end..], " \t");
         if (after_id.len < 2 or after_id[0] != '=' or after_id[1] == '=') continue;
         const rhs = strip_trailing_comment_and_semi(after_id[1..]);
-        try record_alias_rhs(arena, &map, file_path, alias, rhs);
+        try record_alias_rhs_fallback(arena, &map, file_path, alias, rhs, alias_rules);
     }
     return map;
 }
@@ -676,9 +769,10 @@ fn extract_file_aliases(
     file_path: []const u8,
     source: []const u8,
     tree: ?*const ts.Tree,
+    alias_rules: *const import_config.AliasRules,
 ) Allocator.Error!FileAliasMap {
-    if (tree) |t| return extract_file_aliases_from_tree(arena, file_path, source, t);
-    return extract_file_aliases_fallback(arena, file_path, source);
+    if (tree) |t| return extract_file_aliases_from_tree(arena, file_path, source, t, alias_rules);
+    return extract_file_aliases_fallback(arena, file_path, source, alias_rules);
 }
 
 /// Whether `wanted` names the callee `candidate`: the same text, or a plain name that is the
@@ -1096,7 +1190,13 @@ pub fn extract_calls_filtered_status(
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
     const blocks = try test_blocks_of(arena, path, source, tree);
-    const aliases = try extract_file_aliases(arena, path, source, tree);
+    const aliases = try extract_file_aliases(
+        arena,
+        path,
+        source,
+        tree,
+        &import_config.DEFAULT_CONFIG.alias_rules,
+    );
     const file_mod = try file_module_name(arena, path);
     var local_top_fns: std.hash_map.String(void) = .empty;
     if (file_mod.len > 0 and defs.len > 0) {
@@ -1437,7 +1537,11 @@ pub fn extract_into_facts(
     }
     var typed: std.ArrayList(TypedName) = .empty;
     var declared: std.hash_map.Auto(u32, void) = .empty;
-    const aliases = try extract_file_aliases(arena, path, source, tree);
+    const alias_rules = if (config) |cfg|
+        &cfg.alias_rules
+    else
+        &import_config.DEFAULT_CONFIG.alias_rules;
+    const aliases = try extract_file_aliases(arena, path, source, tree, alias_rules);
     var type_starts: std.hash_map.Auto(u32, void) = .empty;
     var type_spans: std.hash_map.Auto(u64, void) = .empty;
     for (type_nodes) |node| {
@@ -4266,7 +4370,13 @@ pub fn fallback_extract_calls_filtered(
 ) Allocator.Error![]const CallRow {
     const style = FallbackSyntax.from_lang_id(language_for_path(path).id);
     const allow_bq = style.allows_bang_question();
-    const aliases = try extract_file_aliases(arena, path, source, null);
+    const aliases = try extract_file_aliases(
+        arena,
+        path,
+        source,
+        null,
+        &import_config.DEFAULT_CONFIG.alias_rules,
+    );
     var rows: std.ArrayList(CallRow) = .empty;
     var line_num: u32 = 0;
     var pos: usize = 0;

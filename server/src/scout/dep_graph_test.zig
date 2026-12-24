@@ -2354,4 +2354,27 @@ test "dep_graph: into= follows require aliases, renamed re-exports, and wildcard
         try testing.expect(!res.failed);
         try testing.expectEqual(@as(usize, 0), res.rows.len);
     }
+
+    // 5. Local alias call inside `into` keeps its row when path-scoped (is_complete=false).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "other/extra.zig", "pub fn noop() void {}\n");
+        try write_file(io, tmp.dir, "src/kit/elem.zig", "pub fn draw() void {}\n");
+        try write_file(io, tmp.dir, "src/kit/root.zig",
+            \\const elem = @import("elem.zig");
+            \\pub const draw = elem.draw;
+            \\pub fn run() void {
+            \\    draw();
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"src\",\"into\":\"src/kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "import src/kit/elem.draw\n") != null);
+    }
 }

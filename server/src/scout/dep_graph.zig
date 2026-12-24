@@ -694,6 +694,7 @@ const IntoIndex = struct {
                 const target = imported[binding.import];
                 if (index.covers(target.path)) {
                     const parts = universal.split_callee_parts(raw_expr);
+                    if (std.mem.findAny(u8, parts.receiver, ".:") != null) break;
                     const orig = if (alias.is_module)
                         ""
                     else if (parts.receiver.len == 0)
@@ -908,9 +909,6 @@ const IntoIndex = struct {
         }
     }
 
-    /// The definition of `name` declared in `target` (or in the type `owner` declared in `target`),
-    /// following explicit AST-proven re-export edges inside `into`.
-    /// Never falls back to an unrelated file under `into`.
     fn is_visited(visited: []const []const u8, path: []const u8) bool {
         for (visited) |seen| {
             if (std.mem.eql(u8, seen, path)) return true;
@@ -918,6 +916,17 @@ const IntoIndex = struct {
         return false;
     }
 
+    fn has_named_reexport(index: *const IntoIndex, path: []const u8, name: []const u8) bool {
+        const edges = index.reexports.getPtr(path) orelse return false;
+        for (edges.items) |edge| {
+            if (edge.name.len > 0 and std.mem.eql(u8, edge.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// The definition of `name` declared in `target` (or in the type `owner` declared in `target`),
+    /// following explicit AST-proven re-export edges inside `into`.
+    /// Never falls back to an unrelated file under `into`.
     fn find(
         index: *const IntoIndex,
         name: []const u8,
@@ -1346,6 +1355,7 @@ const IntoJoin = struct {
         for (file.extracted.facts.bindings) |binding| {
             const target = file.imported[binding.import];
             if (binding.name.len > 0 or !join.index.covers(target.path)) continue;
+            if (file.extracted.facts.imports[binding.import].kind != .include) continue;
             const place = join.index.find(name, "", target) orelse continue;
             if (matches_resolved_target(place.path, target)) return place;
         }
@@ -1410,8 +1420,12 @@ const IntoJoin = struct {
         if (receiver.len == 0 and !is_bound and file.defined.contains(leaf)) {
             if (!index.covers(file.path)) return null;
             const place = index.find(leaf, "", ResolvedImport.file(file.path)) orelse return null;
-            if (!std.mem.eql(u8, place.path, file.path)) return null;
-            return .{ .via = .import, .place = place, .name = leaf };
+            if (!std.mem.eql(u8, place.path, file.path) and
+                !index.has_named_reexport(file.path, leaf))
+            {
+                return null;
+            }
+            return .{ .via = .import, .place = place, .name = place.name };
         }
         if (try join.reach(file, text, call.resolved_callee, call.resolved_path)) |to| {
             if (index.find(to.name, to.owner, to.target)) |place| {

@@ -1,6 +1,29 @@
 // Default language import resolution rules.
 // Override or extend at runtime via ~/.ymir/syntax/imports.zon or <repo>/.ymir/syntax/imports.zon.
 .{
+    .alias_rules = .{
+        .import_call_nodes = .{"builtin_function"},
+        .import_calls = .{"require"},
+        .relative_import_calls = .{"@import"},
+        .non_alias_node_substrings = .{
+            "argument",
+            "parameter",
+            "field",
+            "attribute",
+            "pair",
+            "initializer",
+            "member",
+            "element",
+            "binary",
+        },
+        .non_alias_parent_substrings = .{
+            "argument",
+            "parameter",
+            "table",
+            "object",
+            "struct_init",
+        },
+    },
     .languages = .{
         .{
             .lang = "zig",
