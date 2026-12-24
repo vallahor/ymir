@@ -9,6 +9,12 @@ description: Plan parallel work, verify lane results, and check commits before a
 
 - Before using a named model, tool or setting, read the latest user decision and lessons.
   Compare the full ID and options with the launch request and the active run. Stop on a mismatch.
+- Before a launch, search the backlog, lessons and run notes for decisions on the subject of the
+  brief, and compare the brief and each specification it names with them. Cite the decisions that
+  apply. Correct an old specification in its own text; do not only add a correction after it.
+- In a brief, keep "the user decided" (with its source) apart from "the coordinator infers". Do
+  not add a prohibition that the user did not give. Take lists (languages, tools, files) from the
+  code, not from memory.
 - Map a quoted approval to every item in the quote, and no others. Record the item IDs and
   artifact versions beside the reply. Ask only about items the reply leaves ambiguous.
 - Before an unattended period, list decisions that block the queue. Send one question with the
