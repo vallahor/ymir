@@ -34,6 +34,9 @@ pub const ROWS_PER_FILE_MAX: u32 = 16_384;
 const GRAMMAR_SEED: u64 = 0x61_70_70_72_6f_78; // "approx"
 const SCHEMA_SEED: u64 = 0x73_63_68_65_6d_61; // "schema"
 const NO_WORD: u32 = std.math.maxInt(u32);
+/// The version of the text scan rules; a change of the scan that changes rows bumps it, so
+/// `schema_hash` drops buffers of the old scan.
+const SCAN_VERSION: u32 = 2;
 
 pub const Input = struct {
     path: []const u8,
@@ -103,6 +106,7 @@ pub fn grammar_hash(lang: []const u8) u64 {
 pub fn schema_hash(config: ?*const ImportConfig, lang: []const u8, path: []const u8) u64 {
     var hasher: Wyhash = .init(SCHEMA_SEED);
     hasher.update(std.mem.asBytes(&CodeIr.FORMAT_VERSION));
+    hasher.update(std.mem.asBytes(&SCAN_VERSION));
     hash_bytes(&hasher, @tagName(CodeIr.Frontend.approximate));
     hash_bytes(&hasher, lang);
     hash_value(&hasher, ?LangRule, lang_rule(config, lang));
@@ -168,6 +172,7 @@ const Span = struct { start: u32, end: u32, kind: SpanKind };
 
 /// One identifier run outside comments and strings. `chain_start` begins the dotted chain
 /// that ends at this word (`M.lookup`); `qualifier_end` ends the chain before the separator.
+/// `call`: `(` follows the word and the word is not a control keyword (`if (`).
 const Word = struct {
     start: u32,
     end: u32,
@@ -180,6 +185,8 @@ const Scan = struct {
     spans: []const Span,
     words: []const Word,
     words_truncated: bool,
+    /// A word past the cap opened a call.
+    calls_truncated: bool,
 };
 
 /// Adds the nodes of `input` to `builder` and returns the header flags.
@@ -214,10 +221,10 @@ fn encode(
 
     const imports = try universal.fallback_extract_imports(arena, input.path, content);
     for (imports) |row| {
-        const start = offset_in(content, row.text) orelse line_start(line_starts, row.line);
-        if (span_at(scanned.spans, start)) |span| {
-            if (span.kind == .block_comment) continue;
-        }
+        const start = offset_in(content, row.text) orelse
+            line_start(line_starts, content.len, row.line);
+        // An import line inside a comment or a string is not code.
+        if (span_at(scanned.spans, start) != null) continue;
         _ = try builder.leaf(gpa, .{
             .tag = .import,
             .sub = @backingInt(row.kind),
@@ -228,31 +235,27 @@ fn encode(
         });
     }
 
-    var flags: CodeIr.HeaderFlags = .{ .refs_truncated = scanned.words_truncated };
-    var call_count: u32 = 0;
+    // The scan caps the words, so the calls (a subset of the words) stay under the cap.
+    const flags: CodeIr.HeaderFlags = .{
+        .refs_truncated = scanned.words_truncated,
+        .calls_truncated = scanned.calls_truncated,
+    };
     for (scanned.words) |word| {
         if (!word.call) continue;
-        if (call_count >= ROWS_PER_FILE_MAX) {
-            flags.calls_truncated = true;
-            break;
-        }
-        call_count += 1;
+        // The name of a def at its own def site (`def foo(x)`) is not a call.
+        if (is_def_site(def_names.items, word.start)) continue;
+        const callee = try builder.intern(gpa, content[word.chain_start..word.end]);
         _ = try builder.leaf(gpa, .{
             .tag = .call,
-            .name = try builder.intern(gpa, content[word.chain_start..word.end]),
+            .name = callee,
             .start_byte = word.chain_start,
             .end_byte = word.chain_start,
-            .data = .{ .b = @backingInt(CodeIr.NodeIndex.none) },
+            // No alias resolution: the resolved callee is the callee text.
+            .data = .{ .a = @backingInt(callee), .b = @backingInt(CodeIr.NodeIndex.none) },
         });
     }
     for (scanned.words) |word| {
-        const is_definition = std.sort.binarySearch(
-            u32,
-            def_names.items,
-            word.start,
-            order_u32,
-        ) != null;
-        const kind: universal.RefKind = if (is_definition)
+        const kind: universal.RefKind = if (is_def_site(def_names.items, word.start))
             .definition
         else if (word.call) .call else .use;
         const qualifier = content[word.chain_start..word.qualifier_end];
@@ -277,6 +280,11 @@ fn order_u32(key: u32, item: u32) std.math.Order {
     return std.math.order(key, item);
 }
 
+/// Whether a def name starts at byte `start`; `def_names` is sorted.
+fn is_def_site(def_names: []const u32, start: u32) bool {
+    return std.sort.binarySearch(u32, def_names, start, order_u32) != null;
+}
+
 fn add_def(
     gpa: Allocator,
     builder: *Builder,
@@ -285,9 +293,9 @@ fn add_def(
     def: Finder.Def,
 ) Error!void {
     assert(def.first >= 1);
-    const start = line_start(line_starts, def.first);
+    const start = line_start(line_starts, content.len, def.first);
     const last = @max(def.first, def.last);
-    const end = @max(start, line_start(line_starts, last + 1));
+    const end = @max(start, line_start(line_starts, content.len, last + 1));
     var record = [CodeIr.DEF_EXTRA_WORDS]u32{ end, 0, 0, 0 };
     if (def.signature.len == 0) {
         // No signature from the finder: the def line is its signature.
@@ -365,6 +373,7 @@ fn scan(arena: Allocator, content: []const u8, rule: ApproxRule) Allocator.Error
     var spans: std.ArrayList(Span) = .empty;
     var words: std.ArrayList(Word) = .empty;
     var words_truncated = false;
+    var calls_truncated = false;
     // A quote with no close before the end of the file reads as code, and so does every
     // later quote of that byte: this keeps the scan linear.
     var unclosed: [256]bool = @splat(false);
@@ -405,16 +414,19 @@ fn scan(arena: Allocator, content: []const u8, rule: ApproxRule) Allocator.Error
             const chained = chain_end != NO_WORD and is_separator(content[chain_end..at]);
             if (!chained) chain_start = at;
             const qualifier_end = if (chained) chain_end else at;
+            const call = opens_call(content, end) and
+                !universal.is_control_keyword(content[at..end]);
             if (words.items.len < ROWS_PER_FILE_MAX) {
                 try words.append(arena, .{
                     .start = at,
                     .end = end,
                     .chain_start = chain_start,
                     .qualifier_end = qualifier_end,
-                    .call = opens_call(content, end),
+                    .call = call,
                 });
             } else {
                 words_truncated = true;
+                if (call) calls_truncated = true;
             }
             chain_end = end;
             at = end;
@@ -427,7 +439,12 @@ fn scan(arena: Allocator, content: []const u8, rule: ApproxRule) Allocator.Error
         at += 1;
     }
     assert(at == len);
-    return .{ .spans = spans.items, .words = words.items, .words_truncated = words_truncated };
+    return .{
+        .spans = spans.items,
+        .words = words.items,
+        .words_truncated = words_truncated,
+        .calls_truncated = calls_truncated,
+    };
 }
 
 fn starts_with_any(text: []const u8, markers: []const []const u8) bool {
@@ -490,10 +507,15 @@ fn word_end(content: []const u8, at: u32) u32 {
     return @intCast(index);
 }
 
-/// A number literal, its suffix and its fraction (`0x1F`, `1.5e3`, `10_000u`).
+/// A number literal, its suffix and its fraction (`0x1F`, `1.5e3`, `10_000u`). A dot is
+/// part of the number only before a digit, so `0..len` and `xs[0].save` keep their words.
 fn number_end(content: []const u8, at: u32) u32 {
     var index: usize = at;
-    while (index < content.len and (is_word_byte(content[index]) or content[index] == '.')) {
+    while (index < content.len) {
+        const byte = content[index];
+        const fraction = byte == '.' and index + 1 < content.len and
+            std.ascii.isDigit(content[index + 1]);
+        if (!is_word_byte(byte) and !fraction) break;
         index += 1;
     }
     assert(index > at);
@@ -537,10 +559,11 @@ fn offset_in(content: []const u8, slice: []const u8) ?u32 {
 }
 
 /// The first byte of 1-based `line`; past the last line: the end of the content.
-fn line_start(line_starts: []const u32, line: u32) u32 {
+fn line_start(line_starts: []const u32, content_len: usize, line: u32) u32 {
     assert(line_starts.len > 0);
+    assert(content_len <= CodeIr.BUFFER_BYTES_MAX);
     if (line == 0) return 0;
-    if (line > line_starts.len) return line_starts[line_starts.len - 1];
+    if (line > line_starts.len) return @intCast(content_len);
     return line_starts[line - 1];
 }
 
@@ -771,6 +794,83 @@ test "lower_approx: the scan stops a quote with no close at the first such quote
     try testing.expectEqual(1, scanned.spans.len);
     try testing.expectEqual(2, scanned.spans[0].start);
     try testing.expectEqual(6, scanned.spans[0].end);
+}
+
+fn lower_rows(arena: Allocator, input: Input) !struct { bytes: []align(8) u8, rows: Rows } {
+    const bytes = try lower(arena, arena, input);
+    return .{ .bytes = bytes, .rows = try rows_of(arena, bytes, input) };
+}
+
+test "lower_approx: def sites and control keywords are not calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const content = "def foo(x)\n  if (x) bar(x)\n  while (y) return (z)\nend\n";
+    const input: Input = .{ .path = "lib.zzunknown", .content = content, .lang = "" };
+    const result = try lower_rows(arena_state.allocator(), input);
+    try testing.expectEqual(1, result.rows.calls.len);
+    try testing.expectEqualStrings("bar", result.rows.calls[0].callee);
+    try testing.expectEqualStrings("bar", result.rows.calls[0].resolved_callee);
+    var foo_definition = false;
+    for (result.rows.refs) |row| {
+        if (std.mem.eql(u8, row.name, "foo")) {
+            try testing.expectEqual(universal.RefKind.definition, row.kind);
+            foo_definition = true;
+        }
+        if (std.mem.eql(u8, row.name, "if")) {
+            try testing.expectEqual(universal.RefKind.use, row.kind);
+        }
+    }
+    try testing.expect(foo_definition);
+}
+
+test "lower_approx: words past the cap set the refs and calls truncation flags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var filler: std.ArrayList(u8) = .empty;
+    for (0..ROWS_PER_FILE_MAX) |_| try filler.appendSlice(arena, "a ");
+
+    const call_past_cap = try std.mem.concat(arena, u8, &.{ filler.items, "f(x)\n" });
+    const past: Input = .{ .path = "a.zzunknown", .content = call_past_cap, .lang = "" };
+    const past_result = try lower_rows(arena, past);
+    try testing.expect(header_of(past_result.bytes).header_flags().refs_truncated);
+    try testing.expect(header_of(past_result.bytes).header_flags().calls_truncated);
+    try testing.expectEqual(ROWS_PER_FILE_MAX, past_result.rows.refs.len);
+    try testing.expectEqual(0, past_result.rows.calls.len);
+
+    const call_first = try std.mem.concat(arena, u8, &.{ "f(x) ", filler.items });
+    const first: Input = .{ .path = "a.zzunknown", .content = call_first, .lang = "" };
+    const first_result = try lower_rows(arena, first);
+    try testing.expect(header_of(first_result.bytes).header_flags().refs_truncated);
+    try testing.expect(!header_of(first_result.bytes).header_flags().calls_truncated);
+    try testing.expectEqual(1, first_result.rows.calls.len);
+}
+
+test "lower_approx: a def on the last line with no newline holds the rows of that line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const content = "module M where\ngreet :: Text -> wrap(Text)";
+    const input: Input = .{ .path = "src/M.hs", .content = content, .lang = "haskell" };
+    const result = try lower_rows(arena_state.allocator(), input);
+    try testing.expect(has_call(result.rows.calls, "wrap"));
+    for (result.rows.calls) |row| {
+        if (std.mem.eql(u8, row.callee, "wrap")) {
+            try testing.expectEqualStrings("greet", row.enclosing);
+        }
+    }
+}
+
+test "lower_approx: a dot after a number keeps the next word" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const content = "xs[0].save()\nfor i in 0..len do\nfor j in 1..=count do\nv = 1.5e3\n";
+    const input: Input = .{ .path = "a.zzunknown", .content = content, .lang = "" };
+    const result = try lower_rows(arena_state.allocator(), input);
+    try testing.expect(has_call(result.rows.calls, "save"));
+    try testing.expect(has_ref(result.rows.refs, "save"));
+    try testing.expect(has_ref(result.rows.refs, "len"));
+    try testing.expect(has_ref(result.rows.refs, "count"));
+    try testing.expect(!has_ref(result.rows.refs, "e3"));
 }
 
 test {

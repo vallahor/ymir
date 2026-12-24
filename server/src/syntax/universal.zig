@@ -4702,7 +4702,7 @@ const CONTROL_KEYWORDS = std.StaticStringMap(void).initComptime(.{
     .{ "fn", {} },
 });
 
-fn is_control_keyword(s: []const u8) bool {
+pub fn is_control_keyword(s: []const u8) bool {
     return CONTROL_KEYWORDS.has(s);
 }
 
