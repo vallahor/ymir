@@ -8605,7 +8605,7 @@ test "codemode symbols: a large key list, `not` in count_if and a definition kin
     try testing.expect(!got.is_error);
     try expect_has(got.text, "fns 2 dead dead live used part 1");
 }
-test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
+test "codemode: test_block of a grep row, and the note where no file can hold a test" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -8629,10 +8629,324 @@ test "codemode: test_block of a grep row, and the refusal where no file can hold
         \\return grep{pattern="mark", path=".", glob="*.go"}:where{test_block=false}:count()
     );
     errdefer std.debug.print("only_go: {s}\n", .{only_go.text});
-    try testing.expect(only_go.is_error);
-    try expect_has(only_go.text, "test_block: Go has no test form inside a source file");
-    try expect_has(only_go.text, "Next step: select by path, glob=\"*_test.go\"");
+    try testing.expect(!only_go.is_error);
+    try testing.expect(std.mem.startsWith(u8, only_go.text, "1"));
+    try expect_has(only_go.text, "test_block is false for each Go row");
+    try expect_has(only_go.text, "select those by path, glob=\"*_test.go\"");
 }
+/// The text of a streamed script over the files `mark.zig` and `mark_test.go`, and the number of
+/// files whose tests it looked for.
+fn expect_streamed_marks(text: []const u8, files: u32, script: []const u8) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mark.zig",
+        .data = "const mark = 1;\ntest \"t\" {\n    _ = mark;\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mark_test.go", .data = "package m // mark\n" });
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var disk: Stage2aDiskCatalog = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .root = try tmp.dir.realPathFileAlloc(io, ".", arena),
+    };
+    defer disk.deinit();
+    var options = r.opts();
+    options.io = io;
+    options.root = disk.root;
+    var pieces: Pieces = .{ .text = script, .ends = &.{}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(
+        testing.allocator,
+        arena,
+        disk.catalog(),
+        pieces.source(),
+        options,
+        null,
+        &s,
+    );
+    const result = try codemode.stream_report(&s, arena, script);
+    errdefer std.debug.print("{s}\n{s}\n", .{ script, result.text });
+    try testing.expect(!result.failed);
+    try expect_has(result.text, text);
+    try testing.expectEqual(files, s.runner.grep_test_files);
+}
+
+test "codemode stream: only a read of test_block looks for the tests of grep rows, one time" {
+    try expect_streamed_marks("rows 3", 0,
+        \\local g = grep{pattern="mark", path="."}
+        \\return "rows " .. g:where{line={ge=1}}:count()
+    );
+    // The word alone, or the column of a symbol, does not read a grep row.
+    try expect_streamed_marks("rows 3 test_block", 0,
+        \\return "rows " .. grep{pattern="mark", path="."}:count() .. " test_block"
+    );
+    try expect_streamed_marks("mark.zig1,mark_test.go1", 2,
+        \\local g = grep{pattern="mark", path="."}:where{test_block=false}
+        \\return g:map(function(r) return r.path .. r.line end):join(",")
+    );
+    try expect_streamed_marks("in 1 out 2 read 1", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\local inside = g:where{test_block=true}:count()
+        \\local outside = g:where{test_block=false}:count()
+        \\local read = g:map(function(r) return r.test_block and 1 or 0 end):sum()
+        \\return "in " .. inside .. " out " .. outside .. " read " .. read
+    );
+    // Only the files of the rows.
+    try expect_streamed_marks("false true", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\return g:map(function(r) return r.test_block and "true" or "false" end):join(" ")
+    );
+    try expect_streamed_marks("test_block is false for each Go row", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\return g:where(function(r) return not r.test_block end):count()
+    );
+    try expect_streamed_marks("test_block is not known for 2 rows", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\local rows = g.rows
+        \\write{path="mark.zig", content="\0\0"}
+        \\return rows[1].test_block == nil
+    );
+}
+
+test "codemode stream: the rows of a join keep the test_block of both sides" {
+    try expect_streamed_marks("joined 2", 0,
+        \\local names = {{path="mark.zig", tag="z"}}
+        \\local g = grep{pattern="mark", path="."}
+        \\return "joined " .. g:inner_join(names, {on="path"}):where{tag="z"}:count()
+    );
+    try expect_streamed_marks("left mark.zig3", 2,
+        \\local names = {{path="mark.zig", tag="z"}}
+        \\local both = grep{pattern="mark", path="."}:inner_join(names, {on="path"})
+        \\local inside = both:where{test_block=true}
+        \\return "left " .. inside:map(function(r) return r.path .. r.line end):join(",")
+    );
+    // The other name of the key takes `path` out of the joined row.
+    try expect_streamed_marks("right 3 out 1 other 1", 2,
+        \\local names = {{file="mark.zig"}, {file="none.zig"}}
+        \\local g = grep{pattern="mark", path="."}
+        \\local both = ({names[1], names[2]}):left_join(g, {on={file="path"}})
+        \\local inside = both:where{test_block=true}:map(function(r) return r.line end):join(",")
+        \\local out = both:where{test_block=false}:count()
+        \\local other = both:where(function(r) return r.test_block == nil end):count()
+        \\return "right " .. inside .. " out " .. out .. " other " .. other
+    );
+    // Each of the two rows of mark.zig meets both: two pairs differ.
+    try expect_streamed_marks("pairs 5 differ 2 inside 2", 4,
+        \\local g = grep{pattern="mark", path="."}
+        \\local h = grep{pattern="mar[k]", path="."}
+        \\local both = g:inner_join(h, {on="path", prefix="r_"})
+        \\local differ = both:where(function(r) return r.test_block ~= r.r_test_block end):count()
+        \\local inside = both:where{r_test_block=true}:count()
+        \\return "pairs " .. both:count() .. " differ " .. differ .. " inside " .. inside
+    );
+    try expect_streamed_marks("absent true", 0,
+        \\local names = {{path="mark.zig"}}
+        \\local g = grep{pattern="mark", path="."}
+        \\local both = names:inner_join(g, {on="path", select={"line"}})
+        \\return "absent " .. (both:first().test_block == nil and "true" or "false")
+    );
+}
+
+test "codemode stream: a join or select that names test_block makes it a key of the row" {
+    try expect_streamed_marks("rows 2 of 2", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\local both = names:inner_join(g, {on="path", select={"test_block"}})
+        \\return "rows " .. both:distinct():count() .. " of " .. both:count()
+    );
+    try expect_streamed_marks("\"r_test_block\":true", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\return json.encode(names:inner_join(g, {on="path", prefix="r_", select={"test_block"}}))
+    );
+    try expect_streamed_marks("test_block", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\return names:inner_join(g, {on="path", select={"test_block"}})
+    );
+    try expect_streamed_marks("rows 2 of 2", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local rows = g:select{"path", "test_block"}
+        \\return "rows " .. rows:distinct():count() .. " of " .. rows:count()
+    );
+    // Both rows are equal when the select leaves the column out.
+    try expect_streamed_marks("rows 1", 0,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\local both = names:inner_join(g, {on="path", select={"path"}})
+        \\return "rows " .. both:distinct():count()
+    );
+}
+
+test "codemode: only symbol and grep rows have test_block, not db and files rows with a path" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark.zig",
+        .data = "fn mark() void {}\ntest \"t\" {\n    mark();\n}\n",
+    });
+    const stored = try tree.run(
+        \\store("db", db{sql="select 'mark.zig' as path"}.rows)
+        \\store("files", files{path="mark.zig"}.rows)
+        \\return "stored"
+    );
+    errdefer std.debug.print("stored: {s}\n", .{stored.text});
+    try testing.expect(!stored.is_error);
+    try testing.expectEqual(null, std.mem.find(u8, stored.text, "test_block"));
+    const joined = try tree.run(
+        \\local g = grep{pattern="mark", path="."}
+        \\local both = db{sql="select 'mark.zig' as path"}:inner_join(g, {on="path"})
+        \\local out = both:where{test_block=false}:count()
+        \\return "in " .. both:where{test_block=true}:count() .. " out " .. out
+    );
+    errdefer std.debug.print("joined: {s}\n", .{joined.text});
+    try testing.expect(!joined.is_error);
+    try expect_has(joined.text, "in 1 out 1");
+}
+
+test "codemode stream: a copy of a grep row with another path or line keeps its test_block" {
+    try expect_streamed_marks("extract 1 of 3", 2,
+        \\local g = grep{pattern="mark", path="."}:extract("text", "(?<word>mark)")
+        \\return "extract " .. g:where{test_block=true}:count() .. " of " .. g:count()
+    );
+    try expect_streamed_marks("line 1 renamed 1 extended 1", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\local line = g:extract("text", "(?<line>mark)"):where{test_block=true}:count()
+        \\local renamed = g:rename({path="file"}):where{test_block=true}:count()
+        \\local moved = g:extend({line=function(r) return r.line + 1 end})
+        \\local extended = moved:where{test_block=true}:count()
+        \\return "line " .. line .. " renamed " .. renamed .. " extended " .. extended
+    );
+}
+
+test "codemode stream: test_block is not known for the rows of a file that changed after the grep" {
+    // The new text has a test at line 1, where the old one had none, and the same size.
+    try expect_streamed_marks("test_block is not known for 2 rows", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\local rows = g.rows
+        \\write{path="mark.zig", content="test \"t\" {\n    _ = mark;\n}\nconst mark = 1;\n"}
+        \\return "in " .. g:where{test_block=true}:count()
+    );
+    try expect_streamed_marks("in 0 out 1", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\local rows = g.rows
+        \\write{path="mark.zig", content="test \"t\" {\n    _ = mark;\n}\nconst mark = 1;\n"}
+        \\local out = g:where{test_block=false}:count()
+        \\return "in " .. g:where{test_block=true}:count() .. " out " .. out
+    );
+}
+
+test "codemode: store() keeps the test_block of grep and symbol rows for a later script" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark.zig",
+        .data = "fn mark() void {}\ntest \"t\" {\n    mark();\n}\n",
+    });
+    const kept = try tree.run(
+        \\local g = grep{pattern="mark", path="."}
+        \\store("grep", g.rows)
+        \\store("calls", {inner=symbols{kind="calls", path="mark.zig"}.rows})
+        \\local keys = g.rows[1]:entries()
+        \\return "shown " .. keys:count(function(e) return e.key == "test_block" end)
+    );
+    errdefer std.debug.print("{s}\n", .{kept.text});
+    try testing.expect(!kept.is_error);
+    try expect_has(kept.text, "shown 0");
+    const later = try tree.run(
+        \\local g = load("grep")
+        \\local calls = load("calls").inner
+        \\local out = g:where{test_block=false}:count()
+        \\return "in " .. g:where{test_block=true}:count() .. " out " .. out ..
+        \\  " calls " .. calls:where{test_block=true}:count()
+    );
+    errdefer std.debug.print("{s}\n", .{later.text});
+    try testing.expect(!later.is_error);
+    try expect_has(later.text, "in 1 out 1 calls 1");
+}
+
+test "codemode resume: a grep row of the kept run still gives test_block" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark.zig",
+        .data = "const mark = 1;\ntest \"t\" {\n    _ = mark;\n}\n",
+    });
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var disk: Stage2aDiskCatalog = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    defer disk.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    var options = r.opts();
+    options.io = testing.io;
+    options.root = disk.root;
+    options.kept = &slot;
+    const script = "local g = grep{pattern=\"mark\", path=\".\"}\nlocal n = #g.rows\n" ++
+        "error(\"boom\")\nprint(n)" ++ PAD;
+    const failed = try codemode.run(testing.allocator, arena, disk.catalog(), script, options);
+    try testing.expect(failed.failed);
+    const resumed = try codemode.run(
+        testing.allocator,
+        arena,
+        disk.catalog(),
+        "resume{run=\"r1\", code=[[print(\"inside \" .. g:where{test_block=true}:count())]]}",
+        options,
+    );
+    errdefer std.debug.print("{s}\n{s}\n", .{ failed.text, resumed.text });
+    try testing.expect(!resumed.failed);
+    try expect_has(resumed.text, "inside 1");
+}
+
+test "codemode resume: each run that reads test_block of a changed file says it is not known" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mark.zig", .data = "const mark = 1;\n" });
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var disk: Stage2aDiskCatalog = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    defer disk.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    var options = r.opts();
+    options.io = testing.io;
+    options.root = disk.root;
+    options.kept = &slot;
+    const script = "local g = grep{pattern=\"mark\", path=\".\"}\nlocal n = #g.rows\n" ++
+        "error(\"boom\")\nprint(n)" ++ PAD;
+    const failed = try codemode.run(testing.allocator, arena, disk.catalog(), script, options);
+    try testing.expect(failed.failed);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mark.zig", .data = "\nconst mark = 1;\n" });
+    // The second run reads the answers that the first one found.
+    for ([_][]const u8{
+        "resume{code=[[print(\"in \" .. g:where{test_block=false}:count())" ++
+            " error(\"again\")]]}",
+        "resume{code=[[print(\"in \" .. g:where{test_block=false}:count())]]}",
+    }) |code| {
+        const resumed =
+            try codemode.run(testing.allocator, arena, disk.catalog(), code, options);
+        errdefer std.debug.print("{s}\n", .{resumed.text});
+        try expect_has(resumed.text, "in 0");
+        try expect_has(resumed.text, "test_block is not known for 1 rows");
+    }
+}
+
 test "codemode: a grep that only smart case matched adds a note, an explicit case does not" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -16095,7 +16409,11 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
                     .text = "summary: calls (1 row)\n",
                     .details_json = try a.dupe(
                         u8,
-                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"build.addArg\",\"calls\":4}],\"count\":1,\"total\":1,\"more\":true,\"partial\":true,\"partial_reason\":\"scan_rows_max\",\"files_scanned\":12}",
+                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"build.addArg\"," ++
+                            "\"calls\":4}],\"count\":1,\"total\":1," ++
+                            "\"more\":true,\"partial\":true," ++
+                            "\"partial_reason\":\"scan_rows_max\",\"files_unread\":30," ++
+                            "\"files_scanned\":12}",
                     ),
                 },
                 .next_file_all => if (std.mem.find(u8, args_json, "\"_start_file\":283") != null) .{
@@ -16155,7 +16473,11 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
     , o);
     errdefer std.debug.print("partial_agg res: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
-    try expect_has(r.result.text, "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, more=true; calls)");
+    try expect_has(
+        r.result.text,
+        "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, " ++
+            "30 not read, more=true; calls)",
+    );
 
     // 3. :all() advances via _start_file when page 1 has next_file (no offset duplication).
     coord.mode = .next_file_all;

@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const match = @import("match.zig");
 const pike = @import("pike.zig");
 pub const prefilter = pike.prefilter;
+pub const required = @import("required.zig");
 pub const PATTERN_MAX = 4096; // REGEX_PATTERN_MAX
 pub const GROUPS_MAX = pike.CAPTURE_GROUPS_MAX - 1;
 pub const DEPTH_MAX = 64; // REGEX_DEPTH_MAX: group nesting
@@ -424,6 +425,29 @@ pub fn hash_comments_enabled(pattern: []const u8, flags: []const u8) bool {
 pub fn requests_dotall(pattern: []const u8) bool {
     const split = split_inline_flags(pattern);
     return split.dotall == true;
+}
+
+/// The literals that a text needs for a match of `pattern`, in `arena`; none when the pattern
+/// has no useful ones or does not compile (the run then reports the error).
+pub fn required_of(
+    arena: Allocator,
+    pattern_in: []const u8,
+    ignore_case: bool,
+    options: ExecOptions,
+) Allocator.Error!required.Required {
+    if (pattern_in.len > PATTERN_MAX) return .{};
+    const split = split_inline_flags(pattern_in);
+    var flags: pike.Flags = .{
+        .hash_comments = options.hash_comments,
+        .dotall = options.dotall,
+        .case_insensitive = ignore_case,
+    };
+    var multiline = false;
+    split.apply(&flags, &multiline);
+    flags.multiline = multiline;
+    if (!flags.unicode or !std.unicode.utf8ValidateSlice(split.pattern)) return .{};
+    check_syntax(split.pattern) catch return .{};
+    return required.of_pattern(arena, split.pattern, flags);
 }
 
 /// Extracts named capture group names (`(?<name>...)` / `(?P<name>...)`) from a pattern.

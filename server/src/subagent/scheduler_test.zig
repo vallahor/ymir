@@ -15,6 +15,7 @@ const backlog = @import("backlog.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
+const workflow_context = @import("workflow_context.zig");
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const requests_module = @import("requests.zig");
@@ -1478,6 +1479,49 @@ test "subagents scheduler: resume a failed subagent from its row after restart" 
     const answer = try row_answer(s.db, source.id);
     defer testing.allocator.free(answer);
     try testing.expectEqualStrings("last turn", answer);
+}
+
+test "subagents scheduler: the workflow context is due until its notice is stored" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const id = "yw_stage";
+    const DueRow = struct {
+        /// What the runner of the run reads from its row at the start.
+        fn read(db: Db, stored_at: ?i64) !bool {
+            var row = try db_module.run_get(db, testing.allocator, id) orelse
+                return error.MissingRun;
+            defer row.deinit(testing.allocator);
+            try testing.expect(row.resume_text.len > 0);
+            return workflow_context.due(row, stored_at);
+        }
+    };
+    {
+        var s = rig.scheduler();
+        defer s.deinit();
+        const index = try s.start(try new_run(id, "sup:s1", false));
+        // A runner that ends in its first start: due with no stored notice, and only then.
+        const lost = try s.start(try new_run("yw_lost", "sup:s1", false));
+        try s.send(.{ .exited = .{ .run = lost, .code = 9 } });
+        try testing.expect(s.actor.get(lost).resume_text.len > 0);
+        try testing.expect(workflow_context.due(s.actor.get(lost).*, null));
+        try testing.expect(!workflow_context.due(s.actor.get(lost).*, 1));
+        try s.send(.{ .report = .{ .run = index, .status = .pass } });
+        try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
+        try testing.expectEqual(run_module.State.done, s.actor.get(index).state);
+        try testing.expect(try s.resume_for_rework("sup:s1", id, "correct the failed check"));
+        try testing.expectEqual(run_module.State.running, s.actor.get(index).state);
+        try testing.expect(try DueRow.read(rig.t.db, 1));
+    }
+    var s = rig.scheduler();
+    defer s.deinit();
+    _ = try s.recover();
+    const index = s.actor.find(id) orelse return error.MissingRun;
+    try testing.expectEqual(run_module.State.running, s.actor.get(index).state);
+    // The restart keeps the need, and a packet that is newer than the rework ends it.
+    try testing.expect(try DueRow.read(rig.t.db, 1));
+    const row_due_ms = s.actor.get(index).context_due_ms;
+    try testing.expect(row_due_ms > 1);
+    try testing.expect(!try DueRow.read(rig.t.db, row_due_ms));
 }
 
 fn adopted_events(db: Db) !i64 {

@@ -204,7 +204,8 @@ pub const Msg = union(enum) {
         cause: run_module.PauseCause = .manual,
     },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
-    @"resume": struct { run: u32, text: []const u8 },
+    /// `rework`: a workflow sends its work back, so the agent gets the workflow context again.
+    @"resume": struct { run: u32, text: []const u8, rework: bool = false },
     /// The run's done{} gave its status.
     /// `git`: the git facts of its checkout as JSON; empty: none.
     report: struct {
@@ -613,6 +614,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try run.set(actor.gpa, "report_git", "");
                     try run.set(actor.gpa, "report_red_green", "");
                     actor.requeue(r.run);
+                    if (r.rework) run.context_due_ms = now_ms;
                     try out.add(.{ .persist = r.run });
                 },
                 .queued => if (run.wait_kind == .limit) {

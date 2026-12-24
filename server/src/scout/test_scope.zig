@@ -11,6 +11,8 @@ const test_blocks = @import("../syntax/test_blocks.zig");
 by_path: std.EnumSet(Language) = .empty,
 /// True when a file can hold a test block.
 has_form: bool = false,
+/// True when a file is no source code, or has no grammar.
+has_other: bool = false,
 
 pub const Language = enum {
     go,
@@ -128,15 +130,20 @@ pub const COLUMN = "test_block";
 const CLAUSE_DEPTH_MAX: u32 = 16;
 /// The end of the footer for files that no syntax tree describes.
 pub const NOT_KNOWN = "test_block is not known";
+/// The end of the footer for files that no grammar reads.
+pub const NO_GRAMMAR = "test_block is false for their rows";
 
 pub fn add(scope: *TestScope, path: []const u8) void {
-    const known = grammars.known_of_path(path) orelse return;
+    const known = grammars.known_of_path(path) orelse {
+        scope.has_other = true;
+        return;
+    };
+    if (known == .builtin and test_blocks.form_of(known.builtin) != null) {
+        scope.has_form = true;
+        return;
+    }
     const language: Language = switch (known) {
         .builtin => |builtin| switch (builtin) {
-            .zig, .rust => {
-                scope.has_form = scope.has_form or test_blocks.form_of(builtin) != null;
-                return;
-            },
             .lua => .lua,
             .go => .go,
             .cpp, .c => .c,
@@ -149,8 +156,15 @@ pub fn add(scope: *TestScope, path: []const u8) void {
             .typescript, .tsx => .typescript,
             .python => .python,
             .bash => .bash,
-            .yaml, .json, .markdown, .toml, .html, .css, .dockerfile, .make => return,
-            .gitignore, .gitattributes, .gitconfig => return,
+            // Zig and Rust have a form, so the lines above took them.
+            .zig, .rust, .yaml, .json, .markdown, .toml, .html, .css, .dockerfile, .make => {
+                scope.has_other = true;
+                return;
+            },
+            .gitignore, .gitattributes, .gitconfig => {
+                scope.has_other = true;
+                return;
+            },
         },
         .download => |download| switch (download) {
             .perl => .perl,
@@ -161,24 +175,13 @@ pub fn add(scope: *TestScope, path: []const u8) void {
     scope.by_path.insert(language);
 }
 
-/// True when no file of the set can hold a test block, and one of them is source code.
-pub fn is_path_only(scope: TestScope) bool {
-    return !scope.has_form and scope.by_path.count() > 0;
-}
-
-/// The refusal of a `test_block` filter on files that never hold one. Asserts `is_path_only`.
-pub fn refusal(scope: TestScope, arena: Allocator) Allocator.Error![]const u8 {
-    std.debug.assert(scope.is_path_only());
-    return arena.print(
-        "test_block: {s} has no test form inside a source file, so test_block selects nothing " ++
-            "here. Next step: select by path, {s}",
-        .{ try scope.names(arena), try scope.glob_forms(arena) },
-    );
-}
-
-/// The footer for a set where only some files can hold a test block; null when all can.
+/// The footer for a set where some files cannot hold a test block; null when a file can hold one
+/// and no other file is source code.
 pub fn note(scope: TestScope, arena: Allocator) Allocator.Error!?[]const u8 {
-    if (scope.by_path.count() == 0) return null;
+    if (scope.by_path.count() == 0) {
+        if (scope.has_form or !scope.has_other) return null;
+        return "test_block is false for each row: no file here has a test form in a syntax tree";
+    }
     return try arena.print(
         "test_block is false for each {s} row, also in a test file: select those by path, {s}",
         .{ try scope.names(arena), try scope.glob_forms(arena) },
@@ -244,19 +247,13 @@ test "a set of files names the glob of each language without a test block" {
     const arena = arena_state.allocator();
     var scope: TestScope = .{};
     scope.add("README.md");
-    try std.testing.expect(!scope.is_path_only());
-    try std.testing.expectEqual(null, try scope.note(arena));
-    scope.add("cmd/main.go");
-    try std.testing.expect(scope.is_path_only());
     try std.testing.expectEqualStrings(
-        "test_block: Go has no test form inside a source file, so test_block selects nothing " ++
-            "here. Next step: select by path, glob=\"*_test.go\" (only tests) or " ++
-            "glob=\"!*_test.go\" (without tests)",
-        try scope.refusal(arena),
+        "test_block is false for each row: no file here has a test form in a syntax tree",
+        (try scope.note(arena)).?,
     );
+    scope.add("cmd/main.go");
     scope.add("src/lib.rs");
     scope.add("django/db/models.py");
-    try std.testing.expect(!scope.is_path_only());
     try std.testing.expectEqualStrings(
         "test_block is false for each Go, Python row, also in a test file: select those by " ++
             "path, glob=\"*_test.go,**/tests/**,test_*.py,*_test.py\" (only tests) or " ++

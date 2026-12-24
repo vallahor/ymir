@@ -256,6 +256,15 @@ pub const AstCache = struct {
         return self.gens[0].stamp_map.count() > 0 or self.gens[1].stamp_map.count() > 0;
     }
 
+    /// `complete` of the entry that `get_copy_by_stamp` gives for `stamp_key`; null: no entry.
+    pub fn stamp_complete(self: *AstCache, io: std.Io, stamp_key: StampKey) ?bool {
+        self.rwlock.lockShared(io) catch return null;
+        defer self.rwlock.unlockShared(io);
+        const hit = self.gens[self.active].stamp_map.get(stamp_key) orelse
+            self.gens[1 - self.active].stamp_map.get(stamp_key) orelse return null;
+        return hit.complete;
+    }
+
     pub fn get_copy(
         self: *AstCache,
         io: std.Io,
