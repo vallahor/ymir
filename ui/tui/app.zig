@@ -106,7 +106,9 @@ const MODELS_MAX = 4096;
 const MESSAGES_MAX = 256;
 const NOTICE_BYTES_MAX = 512;
 /// The queued prompts the client keeps; the host's queue is shorter.
-const QUEUE_ENTRIES_MAX = 64;
+pub const QUEUE_ENTRIES_MAX = 64;
+const QUEUE_ID_BYTES_MAX = 128;
+pub const QueueHandoff = enum { waiting, offered, sent };
 const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
 /// The open approvals and dialogs the TUI keeps; the oldest one shows as a card.
 pub const OPEN_REQUESTS_MAX = 16;
@@ -377,7 +379,17 @@ login_message_len: u16 = 0,
 host_closing: bool = false,
 /// The prompts the host holds for the running turn, oldest first; the arena owns the text.
 queue_arena: std.heap.ArenaAllocator,
-queue: []const wire.QueueEntry = &.{},
+queue: []wire.QueueEntry = &.{},
+queue_handoff: []QueueHandoff = &.{},
+/// Selected entry id in the queue strip (empty when the composer has focus).
+queue_selected_id_buf: [QUEUE_ID_BYTES_MAX]u8 = undefined,
+queue_selected_id_len: u8 = 0,
+/// First visible row in delivery order while the queue strip is selected.
+queue_scroll: usize = 0,
+/// Set when `queue.updated` changes the selected entry under the user; cleared on the next key.
+queue_selection_stale: bool = false,
+/// Whether the connected host supports `queue/update`.
+queue_update_supported: bool = true,
 /// Layout-driven cell hit map populated by `Screen.draw` each frame.
 hit_map: hit.HitMap = .{},
 /// Currently hovered interactive target, or null when off-target.
@@ -415,6 +427,7 @@ pub fn deinit(app: *App) void {
     app.fork_picker.deinit();
     app.settings_overlay.deinit();
     app.models_arena.deinit();
+    app.queue_arena.deinit();
     app.pastes.deinit(app.gpa);
     app.attachments.clear(app.gpa);
     app.draft_attachments.clear(app.gpa);
@@ -863,6 +876,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.settings_overlay.clear_providers();
         app.help_overlay.close();
         app.subagents.reset();
+        app.clear_queue_selection();
         app.command_popup.set_served(client.served);
         app.tools_expanded = false;
         app.script_wrap = false;
@@ -1044,6 +1058,7 @@ fn take_snapshot(
 
 /// The queue of a session that the client did not follow: `queue.updated` keeps it after.
 fn refresh_queue(app: *App, client: *Client, arena: Allocator) Error!void {
+    app.queue_update_supported = client.serves(.@"queue/update");
     if (!client.serves(.@"queue/list")) return app.set_queue(&.{});
     const result = client.call(arena, .@"queue/list", .{
         .session = app.session(),
@@ -1054,48 +1069,316 @@ fn refresh_queue(app: *App, client: *Client, arena: Allocator) Error!void {
     try app.set_queue(result.queue);
 }
 
+pub fn queue_selected(app: *const App) bool {
+    return app.queue_selected_id_len > 0 and app.queue.len > 0;
+}
+
+pub fn queue_selected_id(app: *const App) ?[]const u8 {
+    if (!app.queue_selected()) return null;
+    return app.queue_selected_id_buf[0..app.queue_selected_id_len];
+}
+
+pub fn queue_handoff_of(app: *const App, raw_index: usize) QueueHandoff {
+    if (raw_index < app.queue_handoff.len) return app.queue_handoff[raw_index];
+    return .waiting;
+}
+
+pub fn queue_selected_order_index(app: *const App, order: []const u32) ?usize {
+    const id = app.queue_selected_id() orelse return null;
+    for (order, 0..) |raw, idx| {
+        if (std.mem.eql(u8, app.queue[raw].id, id)) return idx;
+    }
+    return null;
+}
+
+fn select_queue_id(app: *App, id: []const u8) void {
+    if (id.len == 0 or id.len > app.queue_selected_id_buf.len) {
+        app.clear_queue_selection();
+        return;
+    }
+    @memcpy(app.queue_selected_id_buf[0..id.len], id);
+    app.queue_selected_id_len = @intCast(id.len);
+}
+
+pub fn clear_queue_selection(app: *App) void {
+    app.queue_selected_id_len = 0;
+    app.queue_scroll = 0;
+    app.queue_selection_stale = false;
+}
+
 /// Copies the entries the strip shows; the copies of the queue before go.
-fn set_queue(app: *App, entries: []const wire.QueueEntry) Error!void {
+pub fn set_queue(app: *App, entries: []const wire.QueueEntry) Error!void {
+    try app.set_queue_with_handoff(entries, &.{});
+}
+
+/// Copies the entries and their handoff states; selection follows the entry id.
+pub fn set_queue_with_handoff(
+    app: *App,
+    entries: []const wire.QueueEntry,
+    handoffs: []const QueueHandoff,
+) Error!void {
+    var old_order_buf: [QUEUE_ENTRIES_MAX]u32 = undefined;
+    const old_order = client_file.queue_order.delivery_order(app.queue, &old_order_buf);
+    const old_pos = app.queue_selected_order_index(old_order);
+    const had_selection = app.queue_selected_id_len > 0;
+
     _ = app.queue_arena.reset(.retain_capacity);
     const arena = app.queue_arena.allocator();
     const count = @min(entries.len, QUEUE_ENTRIES_MAX);
     const copies = try arena.alloc(wire.QueueEntry, count);
-    for (entries[0..count], copies) |entry, *copy| copy.* = .{
-        .id = try arena.dupe(u8, entry.id),
-        .text = try arena.dupe(u8, entry.text),
-        .mode = entry.mode,
-        .image_count = entry.image_count,
-    };
+    const h_copies = try arena.alloc(QueueHandoff, count);
+    for (entries[0..count], copies, h_copies, 0..) |entry, *copy, *h_copy, idx| {
+        copy.* = .{
+            .id = try arena.dupe(u8, entry.id),
+            .text = try arena.dupe(u8, entry.text),
+            .mode = entry.mode,
+            .image_count = entry.image_count,
+        };
+        h_copy.* = if (idx < handoffs.len) handoffs[idx] else .waiting;
+    }
     app.queue = copies;
+    app.queue_handoff = h_copies;
+
+    if (!had_selection) return;
+    if (app.queue.len == 0) {
+        app.clear_queue_selection();
+        return;
+    }
+    var new_order_buf: [QUEUE_ENTRIES_MAX]u32 = undefined;
+    const new_order = client_file.queue_order.delivery_order(app.queue, &new_order_buf);
+    if (app.queue_selected_order_index(new_order) != null) return;
+    // The selected entry was read or removed under us: move to the next row, then previous,
+    // and guard against stray action keys until the next key press.
+    const next_pos = @min(old_pos orelse 0, new_order.len - 1);
+    app.select_queue_id(app.queue[new_order[next_pos]].id);
+    app.queue_selection_stale = true;
 }
 
-/// Alt+Up: the newest queued prompt leaves the queue and goes back into the editor.
-fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
+fn parse_queue_handoffs(
+    arena: Allocator,
+    data: std.json.Value,
+    count: usize,
+) Error![]const QueueHandoff {
+    const out = try arena.alloc(QueueHandoff, count);
+    @memset(out, .waiting);
+    if (data != .array) return out;
+    const items = data.array.items;
+    for (0..@min(count, items.len)) |i| {
+        if (items[i] != .object) continue;
+        const val = items[i].object.get("handoff") orelse continue;
+        if (val != .string) continue;
+        if (std.meta.stringToEnum(QueueHandoff, val.string)) |handoff| out[i] = handoff;
+    }
+    return out;
+}
+
+fn remove_local_queue_entry(app: *App, raw_index: usize) void {
+    if (raw_index >= app.queue.len) return;
+    var i = raw_index;
+    while (i + 1 < app.queue.len) : (i += 1) {
+        app.queue[i] = app.queue[i + 1];
+        if (i + 1 < app.queue_handoff.len) app.queue_handoff[i] = app.queue_handoff[i + 1];
+    }
+    app.queue = app.queue[0 .. app.queue.len - 1];
+    if (app.queue_handoff.len > app.queue.len) {
+        app.queue_handoff = app.queue_handoff[0..app.queue.len];
+    }
+}
+
+/// Alt+Up from the composer: select the last message in the queue strip.
+pub fn select_queue_strip(app: *App) void {
     if (app.queue.len == 0) return;
+    var order_buf: [QUEUE_ENTRIES_MAX]u32 = undefined;
+    const order = client_file.queue_order.delivery_order(app.queue, &order_buf);
+    app.select_queue_id(app.queue[order[order.len - 1]].id);
+    app.queue_scroll = order.len;
+    app.queue_selection_stale = false;
+}
+
+/// Key handling while a row in the queue strip is selected.
+fn queue_strip_input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    key: event.Key,
+) Error!void {
+    var order_buf: [QUEUE_ENTRIES_MAX]u32 = undefined;
+    const order = client_file.queue_order.delivery_order(app.queue, &order_buf);
+    const sel = app.queue_selected_order_index(order) orelse {
+        app.clear_queue_selection();
+        return;
+    };
+    const raw = order[sel];
+    const entry = app.queue[raw];
+    const handoff = app.queue_handoff_of(raw);
+    const is_sent = entry.mode == .steer and handoff == .sent;
+
+    const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super and !key.mods.shift;
+    const alt_only = key.mods.alt and !key.mods.ctrl and !key.mods.super and !key.mods.shift;
+
+    if (key.code == .escape) {
+        app.clear_queue_selection();
+        return;
+    }
+    if (key.code == .up and plain) {
+        app.queue_selection_stale = false;
+        if (sel > 0) app.select_queue_id(app.queue[order[sel - 1]].id);
+        return;
+    }
+    if (key.code == .down and plain) {
+        app.queue_selection_stale = false;
+        if (sel + 1 < order.len) app.select_queue_id(app.queue[order[sel + 1]].id);
+        return;
+    }
+    // If the list changed under the selection, ignore this action key and disarm the guard.
+    if (app.queue_selection_stale) {
+        app.queue_selection_stale = false;
+        return;
+    }
+    if (is_sent) return;
+
+    if ((key.code == .up or key.code == .down) and alt_only) {
+        const dir: wire.QueueMove = if (key.code == .up) .up else .down;
+        const neighbor_order: usize = switch (dir) {
+            .up => if (sel > 0) sel - 1 else return,
+            .down => if (sel + 1 < order.len) sel + 1 else return,
+        };
+        const neighbor_raw = order[neighbor_order];
+        if (app.queue[neighbor_raw].mode != entry.mode) return;
+        if (entry.mode == .steer and app.queue_handoff_of(neighbor_raw) == .sent) return;
+        if (!client.serves(.@"queue/update")) {
+            app.set_notice("This host does not support moving queued prompts");
+            return;
+        }
+        const id = try arena.dupe(u8, entry.id);
+        const res = client.call(arena, .@"queue/update", .{
+            .session = app.session(),
+            .id = id,
+            .move = dir,
+        }) catch |err| switch (err) {
+            error.Remote => return app.report(client, err),
+            else => |rest| return rest,
+        };
+        if (res.changed and raw < app.queue.len and neighbor_raw < app.queue.len) {
+            std.mem.swap(wire.QueueEntry, &app.queue[raw], &app.queue[neighbor_raw]);
+            if (raw < app.queue_handoff.len and neighbor_raw < app.queue_handoff.len) {
+                std.mem.swap(
+                    QueueHandoff,
+                    &app.queue_handoff[raw],
+                    &app.queue_handoff[neighbor_raw],
+                );
+            }
+        }
+        return;
+    }
+
+    if (key.code == .enter and plain) {
+        try app.edit_queue_entry(client, arena, raw);
+        return;
+    }
+
+    if (key.code == .codepoint and plain) {
+        switch (key.codepoint) {
+            's' => {
+                if (entry.mode != .queue) return;
+                if (!client.serves(.@"queue/update")) {
+                    app.set_notice("This host does not support changing queue mode");
+                    return;
+                }
+                const id = try arena.dupe(u8, entry.id);
+                const res = client.call(arena, .@"queue/update", .{
+                    .session = app.session(),
+                    .id = id,
+                    .mode = .steer,
+                }) catch |err| switch (err) {
+                    error.Remote => return app.report(client, err),
+                    else => |rest| return rest,
+                };
+                if (res.changed and raw < app.queue.len) {
+                    app.queue[raw].mode = .steer;
+                }
+            },
+            'b' => {
+                if (entry.mode != .steer) return;
+                if (!client.serves(.@"queue/update")) {
+                    app.set_notice("This host does not support changing queue mode");
+                    return;
+                }
+                const id = try arena.dupe(u8, entry.id);
+                const res = client.call(arena, .@"queue/update", .{
+                    .session = app.session(),
+                    .id = id,
+                    .mode = .queue,
+                }) catch |err| switch (err) {
+                    error.Remote => return app.report(client, err),
+                    else => |rest| return rest,
+                };
+                if (res.changed and raw < app.queue.len) {
+                    app.queue[raw].mode = .queue;
+                    if (raw < app.queue_handoff.len) app.queue_handoff[raw] = .waiting;
+                }
+            },
+            'x' => {
+                if (!client.serves(.@"queue/cancel")) {
+                    app.set_notice("This host does not support removing a queued prompt");
+                    return;
+                }
+                const id = try arena.dupe(u8, entry.id);
+                _ = client.call(arena, .@"queue/cancel", .{
+                    .session = app.session(),
+                    .id = id,
+                }) catch |err| switch (err) {
+                    error.Remote => return app.report(client, err),
+                    else => |rest| return rest,
+                };
+                app.remove_local_queue_entry(raw);
+                if (app.queue.len == 0) {
+                    app.clear_queue_selection();
+                } else {
+                    var next_order_buf: [QUEUE_ENTRIES_MAX]u32 = undefined;
+                    const next_order = client_file.queue_order.delivery_order(
+                        app.queue,
+                        &next_order_buf,
+                    );
+                    const next_pos = @min(sel, next_order.len - 1);
+                    app.select_queue_id(app.queue[next_order[next_pos]].id);
+                    app.queue_selection_stale = false;
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+/// Takes a queued prompt back into the editor and returns focus to the composer.
+fn edit_queue_entry(app: *App, client: *Client, arena: Allocator, raw_index: usize) Error!void {
+    if (raw_index >= app.queue.len) return;
     if (!client.serves(.@"queue/cancel")) {
         app.set_notice("This host does not support taking back a queued prompt");
         return;
     }
-    const newest = app.queue[app.queue.len - 1];
-    if (newest.image_count > 0 and !client.cancel_returns_images) {
+    const target = app.queue[raw_index];
+    if (target.image_count > 0 and !client.cancel_returns_images) {
         app.set_notice("This older host cannot return images; the prompt stays queued");
         return;
     }
-    if (app.attachments.count + newest.image_count > prompt_image.COUNT_MAX) {
+    if (app.attachments.count + target.image_count > prompt_image.COUNT_MAX) {
         app.set_notice("The images of the queued prompt do not fit; remove images first");
         return;
     }
     // A `queue.updated` during the call replaces the copies.
-    const text = try arena.dupe(u8, newest.text);
-    const image_count = newest.image_count;
+    const id = try arena.dupe(u8, target.id);
+    const text = try arena.dupe(u8, target.text);
+    const image_count = target.image_count;
     const cancelled = client.call(arena, .@"queue/cancel", .{
         .session = app.session(),
-        .id = newest.id,
+        .id = id,
     }) catch |err| switch (err) {
         error.Remote => return app.report(client, err),
         else => |rest| return rest,
     };
-    app.queue = app.queue[0 .. app.queue.len - 1];
+    app.remove_local_queue_entry(raw_index);
+    app.clear_queue_selection();
     app.editor.move_to(app.editor.len);
     app.insert(text, .block);
     for (cancelled.images) |image| try app.restore_image(image.name, image.base64);
@@ -1336,7 +1619,8 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 update.data,
                 options,
             ) catch return error.BadMessage;
-            try app.set_queue(entries);
+            const handoffs = try parse_queue_handoffs(arena, update.data, entries.len);
+            try app.set_queue_with_handoff(entries, handoffs);
         },
         else => {},
     }
@@ -3085,6 +3369,11 @@ pub fn input(
         if (key.action == .press) try app.cycle_thinking(client, arena);
         return .stay;
     }
+    if (app.queue_selected()) {
+        if (is_ctrl(key, 'd') and app.editor.len == 0 and app.attachments.count == 0) return .quit;
+        try app.queue_strip_input(client, arena, key);
+        return .stay;
+    }
     if (key.code == .escape) {
         if (app.running_command()) |item| {
             _ = try client.call(arena, .@"command/interrupt", .{
@@ -3135,7 +3424,7 @@ pub fn input(
         } else return app.submit(client, arena, app.enter_mode()),
         .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),
         .up => if (key.mods.alt) {
-            try app.dequeue(client, arena);
+            app.select_queue_strip();
         } else if (!editor.move_line(.up)) try app.recall(.older),
         .down => if (!editor.move_line(.down)) try app.recall(.newer),
         .page_up => app.page_offset +|= app.page_rows,
