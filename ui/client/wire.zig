@@ -262,8 +262,8 @@ pub const Request = struct {
     @"x-ymir/timeout_ms": ?i64 = null,
 };
 
-/// `offered`: the agent has a copy of the steer and did not read it yet.
-pub const QueueHandoff = enum { offered };
+/// Handoff state of a queued steer (`offered`: offered to the agent, not read yet).
+pub const QueueHandoff = enum { waiting, offered, sent };
 
 pub const QueueEntry = struct {
     id: []const u8,

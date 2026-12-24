@@ -721,7 +721,8 @@ pub const Queue = struct {
             total += row.id.len + row.text.len;
             if (total > wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
             handoffs[i] = if (row.handoff) |h| switch (h) {
-                .offered => .offered,
+                .waiting => .waiting,
+                .offered, .sent => .offered,
             } else .waiting;
             for (0..q.count) |j| {
                 if (!std.mem.eql(u8, q.id(@intCast(j)), row.id)) continue;
