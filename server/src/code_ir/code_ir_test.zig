@@ -1212,3 +1212,33 @@ test "code_ir: repo_query scan with a user grammar reads CodeIr in .on and .shad
     const builtin_round = try repo_cache_round(&tmp, root_path, .on, null);
     try testing.expectEqual(2, builtin_round.prewarm.lowered);
 }
+
+test "code_ir: disk cache invalidation reaches a queued record" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    const content = SAMPLE_CONTENTS[0];
+    const buffer = try build_sample(arena, content);
+    // Earlier records keep the writer busy (a write and a sync per batch), so the record of
+    // path 7 is most likely still queued or in flight at the invalidation.
+    for (0..64) |index| {
+        const filler: DiskCache.Put = .{ .path_hash = 1000 + index, .buffer = buffer };
+        try testing.expectEqual(DiskCache.Enqueued.queued, cache.enqueue(filler));
+    }
+    const put: DiskCache.Put = .{ .path_hash = 7, .stamp_hash = 100, .buffer = buffer };
+    try testing.expectEqual(DiskCache.Enqueued.queued, cache.enqueue(put));
+    // The file changes before the writer indexes the record.
+    cache.invalidate_path(7);
+    cache.flush();
+    try testing.expectEqual(65, cache.stats().records);
+    try testing.expectEqual(null, try cache.get_by_stamp(arena, sample_key(7), 100));
+    const content_hash = DiskCache.content_hash_of(content);
+    const len: u32 = @intCast(content.len);
+    const hit = (try cache.get_by_content(arena, sample_key(7), content_hash, len)) orelse
+        return error.TestExpectedHit;
+    try testing.expectEqualSlices(u8, buffer, hit);
+}

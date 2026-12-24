@@ -3293,18 +3293,21 @@ fn code_ir_disk_get(
         .schema_hash = identity.schema_hash,
         .grammar_hash = identity.grammar_hash,
     };
+    if (src.data.len > std.math.maxInt(u32)) return null;
+    const content_hash = DiskCache.content_hash_of(src.data);
     if (src.stamp) |stamp| {
         if (try cache.get_by_stamp(arena, key, DiskCache.pack_stamp(stamp))) |hit| {
-            // The content is read already: a stamp that names other bytes is a miss.
+            // The content is read already: a stamp that names other bytes (a collision, or an
+            // edit with no invalidation) is a miss, so no stale buffer enters the memory cache.
             const header = std.mem.bytesToValue(
                 code_ir.CodeIr.Header,
                 hit[0..code_ir.CodeIr.HEADER_BYTES],
             );
-            if (header.content_len == src.data.len) return hit;
+            const same = header.content_hash == content_hash and
+                header.content_len == src.data.len;
+            if (same) return hit;
         }
     }
-    if (src.data.len > std.math.maxInt(u32)) return null;
-    const content_hash = DiskCache.content_hash_of(src.data);
     return cache.get_by_content(arena, key, content_hash, @intCast(src.data.len));
 }
 

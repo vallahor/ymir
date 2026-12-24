@@ -203,6 +203,10 @@ idle_cond: Io.Condition = .init,
 pending: std.ArrayList(Pending) = .empty,
 draining: std.ArrayList(Pending) = .empty,
 in_flight: bool = false,
+/// Paths invalidated while a batch was in flight: the writer clears their stamps when it indexes
+/// the batch. Full: every record of the batch loses its stamp (`flight_invalid_all`).
+flight_invalid: std.ArrayList(u64) = .empty,
+flight_invalid_all: bool = false,
 stopping: bool = false,
 thread: ?std.Thread = null,
 
@@ -253,6 +257,7 @@ pub fn open(
     if (cache.mode == .writer) {
         try cache.pending.ensureTotalCapacity(gpa, QUEUE_MAX);
         try cache.draining.ensureTotalCapacity(gpa, QUEUE_MAX);
+        try cache.flight_invalid.ensureTotalCapacity(gpa, QUEUE_MAX);
     }
     try cache.load();
     if (cache.mode == .writer) {
@@ -324,6 +329,21 @@ pub fn get_by_content(
 /// The file of `path_hash` changed: its stamp no longer names its record.
 pub fn invalidate_path(cache: *DiskCache, path_hash: u64) void {
     const io = cache.io;
+    if (cache.mode == .writer) {
+        // A record queued or in flight before the change must not bring the old stamp back.
+        cache.queue_mutex.lockUncancelable(io);
+        for (cache.pending.items) |*item| {
+            if (item.path_hash == path_hash) item.stamp_hash = NO_STAMP;
+        }
+        if (cache.in_flight) {
+            if (cache.flight_invalid.items.len < QUEUE_MAX) {
+                cache.flight_invalid.appendAssumeCapacity(path_hash);
+            } else {
+                cache.flight_invalid_all = true;
+            }
+        }
+        cache.queue_mutex.unlock(io);
+    }
     cache.rwlock.lockSharedUncancelable(io);
     defer cache.rwlock.unlockShared(io);
     const entry = cache.index.getPtr(path_hash) orelse return;
@@ -738,6 +758,8 @@ fn writer_main(cache: *DiskCache) void {
         }
         std.mem.swap(std.ArrayList(Pending), &cache.pending, &cache.draining);
         cache.in_flight = true;
+        cache.flight_invalid.clearRetainingCapacity();
+        cache.flight_invalid_all = false;
         cache.queue_mutex.unlock(io);
 
         cache.append(cache.draining.items) catch |err| {
@@ -796,6 +818,7 @@ fn append(cache: *DiskCache, items: []const Pending) !void {
             cache.insert(offset, header);
             offset += record_span(header.record_len);
         }
+        cache.apply_flight_invalid(headers);
     }
     _ = cache.counters.getPtr(.written).fetchAdd(
         @intCast(items.len),
@@ -807,6 +830,21 @@ fn append(cache: *DiskCache, items: []const Pending) !void {
         cache.dead_bytes.load(.monotonic),
     );
     try file.writePositionalAll(io, std.mem.asBytes(&block)[0..SUPERBLOCK_COUNTERS_BYTES], 0);
+}
+
+/// Clears the stamps of the batch records whose path was invalidated while the batch was in
+/// flight. Writer thread, under the exclusive lock (then the queue mutex).
+fn apply_flight_invalid(cache: *DiskCache, headers: []const RecordHeader) void {
+    const io = cache.io;
+    cache.queue_mutex.lockUncancelable(io);
+    defer cache.queue_mutex.unlock(io);
+    for (headers) |header| {
+        const invalid = cache.flight_invalid_all or
+            std.mem.findScalar(u64, cache.flight_invalid.items, header.path_hash) != null;
+        if (!invalid) continue;
+        const entry = cache.index.getPtr(header.path_hash).?;
+        entry.stamp_valid.store(false, .release);
+    }
 }
 
 fn compact_when_due(cache: *DiskCache) void {
@@ -829,7 +867,17 @@ fn compact(cache: *DiskCache) !void {
     assert(cache.mode == .writer);
     const io = cache.io;
     const gpa = cache.gpa;
-    const tmp = try cache.dir.createFile(io, cache.tmp_name(), .{ .read = true, .truncate = true });
+    // With no map, the records cannot be copied: a compaction would drop them all.
+    if (cache.map == null and cache.index.count() > 0) return error.NoMap;
+    // A new file, never an old one or the target of a link that the checkout holds.
+    cache.dir.deleteFile(io, cache.tmp_name()) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |rest| return rest,
+    };
+    const tmp = try cache.dir.createFile(io, cache.tmp_name(), .{
+        .read = true,
+        .exclusive = true,
+    });
     var swapped = false;
     defer if (!swapped) {
         tmp.close(io);
@@ -902,6 +950,7 @@ fn release_storage(cache: *DiskCache) void {
     for (cache.pending.items) |item| gpa.free(item.buffer);
     cache.pending.deinit(gpa);
     cache.draining.deinit(gpa);
+    cache.flight_invalid.deinit(gpa);
     cache.index.deinit(gpa);
     cache.unmap();
     if (cache.file) |file| file.close(cache.io);
