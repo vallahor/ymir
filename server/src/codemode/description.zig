@@ -903,7 +903,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "- Most used functions/methods of module kit") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "into=\"<dir|file>\"") != null);
     try testing.expect(std.mem.find(u8, main_desc, "- Never used, in the whole ") != null);
     try testing.expect(std.mem.find(u8, main_desc, "NEVER poll") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
@@ -1057,7 +1057,7 @@ test "codemode description: error forms, result states and the cuts of their rec
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
             for ([_][]const u8{
-                "- Most used functions/methods of module kit (all languages via into=)",
+                "- One scan, several answers:",
                 "- Never used, in the whole repository; a use is a name in an import list",
             }) |recipe| try testing.expect(std.mem.find(u8, desc, recipe) != null);
         }
