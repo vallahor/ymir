@@ -2123,3 +2123,66 @@ test "universal: imports.zon override of call_nodes drives the call rows with no
     try std.testing.expectEqual(1, walked.rows.len);
     try std.testing.expectEqual(3, walked.rows[0].line);
 }
+
+test "universal: call_nodes of a language with no built-in grammar drive its call and ref rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cfg = try import_config.ImportConfig.load_default(arena);
+    var faults: std.ArrayList(import_config.Fault) = .empty;
+    // `kotlin` is a downloaded grammar: its rule is keyed by the language id, not a builtin.
+    const override: [:0]const u8 =
+        \\.{ .languages = .{
+        \\    .{ .lang = "kotlin", .lower = .{ .call_nodes = .{"composite_literal"} } },
+        \\} }
+    ;
+    try cfg.merge_zon(arena, import_config.OVERRIDE_REL_PATH, override, &faults);
+    try std.testing.expectEqual(0, faults.items.len);
+    try std.testing.expectEqual(null, universal.language_for_path("Main.kt").builtin);
+
+    // A Go tree stands in for a Kotlin tree: the walk reads only node kinds and the rule.
+    const source = "package main\nfunc f() {\n\t_ = Box{1}\n\tg()\n}\n";
+    const tree = universal.parse_tree(.go, source) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+    const calls = try universal.extract_calls_with_config(
+        arena,
+        "Main.kt",
+        source,
+        tree,
+        &.{},
+        .{},
+        &cfg,
+    );
+    try std.testing.expectEqual(1, calls.rows.len);
+    try std.testing.expectEqual(3, calls.rows[0].line);
+
+    const default_refs = try universal.extract_refs_filtered_status_with_config(
+        arena,
+        "Main.kt",
+        source,
+        tree,
+        &.{},
+        .{},
+        null,
+    );
+    const override_refs = try universal.extract_refs_filtered_status_with_config(
+        arena,
+        "Main.kt",
+        source,
+        tree,
+        &.{},
+        .{},
+        &cfg,
+    );
+    const default_g = find_ref(default_refs.rows, "g") orelse return error.TestUnexpectedResult;
+    const override_g = find_ref(override_refs.rows, "g") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(universal.RefKind.call, default_g.kind);
+    try std.testing.expect(override_g.kind != .call);
+}
+
+fn find_ref(rows: []const universal.RefRow, name: []const u8) ?universal.RefRow {
+    for (rows) |row| {
+        if (std.mem.eql(u8, row.name, name)) return row;
+    }
+    return null;
+}

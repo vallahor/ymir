@@ -2065,13 +2065,8 @@ pub fn extract_refs_filtered_status_with_config(
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
     const blocks = try test_blocks_of(arena, path, source, tree);
-    const lang_rule: ?import_config.LangRule = if (language_for_path(path).builtin) |b|
-        if (config) |cfg|
-            cfg.get(@tagName(b))
-        else
-            import_config.ImportConfig.default_rule(@tagName(b))
-    else
-        null;
+    // The same rule as the call walk, so that the call and ref rows of a file agree.
+    const lang_rule = lang_rule_for_path(path, config);
     const rule_ptr: ?*const import_config.LangRule = if (lang_rule) |*r| r else null;
     const lower = lower_rule_of(rule_ptr, config);
 
