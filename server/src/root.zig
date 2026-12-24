@@ -177,6 +177,7 @@ pub const cli = struct {
 test {
     _ = workflow;
     _ = code_ir;
+    _ = @import("code_ir/lower_approx.zig");
     _ = @import("catalog/model_catalog.zig");
     _ = sqlite;
     _ = store;
