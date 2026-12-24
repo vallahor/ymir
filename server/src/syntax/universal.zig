@@ -1114,14 +1114,18 @@ pub const IntoFacts = struct {
 };
 
 const DECLARATION_DEPTH_MAX: u32 = 8;
+/// A node with more children is a list of declarations, not one.
+const DECLARATION_CHILDREN_MAX: u32 = 12;
 
-/// The imports of a file with the names that they bind.
+/// The imports of a file with the names that they bind, and the names that `type_nodes` (the
+/// `@type` captures of its highlight query) give a type.
 pub fn extract_into_facts(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
     tree: *const ts.Tree,
     builtin: grammars.Builtin,
+    type_nodes: []const ts.Node,
 ) Allocator.Error!IntoFacts {
     var imports: std.ArrayList(ImportRow) = .empty;
     var bindings: std.ArrayList(Binding) = .empty;
@@ -1140,7 +1144,29 @@ pub fn extract_into_facts(
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
         }
     }
-    return .{ .imports = imports.items, .bindings = bindings.items, .typed = &.{} };
+    var typed: std.ArrayList(TypedName) = .empty;
+    var declared: std.hash_map.Auto(u32, void) = .empty;
+    const aliases = try extract_file_aliases(arena, path, source);
+    var type_starts: std.hash_map.Auto(u32, void) = .empty;
+    for (type_nodes) |node| try type_starts.put(arena, ts.ts_node_start_byte(node), {});
+    for (type_nodes) |type_node| {
+        const found = declaration_of_type(type_node, source) orelse continue;
+        // The `Box` of `List<Box>` is an argument of a type, not the type of a name `List`.
+        if (type_starts.contains(ts.ts_node_start_byte(found.name))) continue;
+        // The first type of a declaration is the outer one: `List` of `x: List(Context)`.
+        const slot = try declared.getOrPut(arena, ts.ts_node_start_byte(found.name));
+        if (slot.found_existing) continue;
+        const type_name = ts.text(found.type_node, source);
+        const target = try aliases.resolve(arena, type_name);
+        try typed.append(arena, .{
+            .name = ts.text(found.name, source),
+            .type_name = type_name,
+            .resolved_type = target.name,
+            .resolved_path = target.path,
+            .line = ts.ts_node_start_point(found.name).row + 1,
+        });
+    }
+    return .{ .imports = imports.items, .bindings = bindings.items, .typed = typed.items };
 }
 
 /// Adds the names that the import `node` binds.
@@ -1245,6 +1271,50 @@ fn is_name_leaf(node: ts.Node) bool {
     if (ts.ts_node_child_count(node) > 0 or !ts.ts_node_is_named(node)) return false;
     const kind = ts.kind(node);
     return is_identifier_kind(kind) or std.mem.find(u8, kind, "identifier") != null;
+}
+/// The name that is in the same declaration as `type_node`, and the whole type as written.
+fn declaration_of_type(
+    type_node: ts.Node,
+    source: []const u8,
+) ?struct { name: ts.Node, type_node: ts.Node } {
+    var whole = type_node;
+    var cur = type_node;
+    for (0..DECLARATION_DEPTH_MAX) |_| {
+        const parent = ts.ts_node_parent(cur);
+        if (ts.ts_node_is_null(parent)) return null;
+        const same_end = ts.ts_node_end_byte(parent) == ts.ts_node_end_byte(whole);
+        if (same_end and is_dotted_expr(ts.text(parent, source))) {
+            whole = parent;
+            cur = parent;
+            continue;
+        }
+        const count = ts.ts_node_named_child_count(parent);
+        if (count > DECLARATION_CHILDREN_MAX) return null;
+        for (0..count) |i| {
+            const child = ts.ts_node_named_child(parent, @intCast(i));
+            if (ts.ts_node_start_byte(child) == ts.ts_node_start_byte(cur)) continue;
+            const name = declared_leaf(child) orelse continue;
+            return .{ .name = name, .type_node = whole };
+        }
+        cur = parent;
+    }
+    return null;
+}
+
+/// The name of a declarator: `ctx` of the `*ctx` in `Context *ctx`.
+fn declared_leaf(node: ts.Node) ?ts.Node {
+    var cur = node;
+    for (0..DECLARATION_DEPTH_MAX) |_| {
+        if (is_name_leaf(cur)) return cur;
+        const declarator = ts.ts_node_child_by_field_name(cur, "declarator", 10);
+        const next = if (ts.ts_node_is_null(declarator))
+            ts.ts_node_child_by_field_name(cur, "name", 4)
+        else
+            declarator;
+        if (ts.ts_node_is_null(next)) return null;
+        cur = next;
+    }
+    return null;
 }
 
 /// Extracts normalized identifier reference rows across built-in code grammars.

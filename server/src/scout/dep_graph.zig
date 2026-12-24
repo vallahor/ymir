@@ -19,6 +19,7 @@ const Finder = @import("finder.zig");
 const ModuleRoots = @import("ModuleRoots.zig");
 const tree_module = @import("tree.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
+const Highlighter = @import("../syntax/highlight.zig").Highlighter;
 
 pub const CellValue = file_query.CellValue;
 pub const Row = file_query.Row;
@@ -755,6 +756,11 @@ const IntoFile = struct {
     bindings: std.hash_map.String(universal.Binding) = .empty,
     /// Its definitions by name; a type goes before a variable of the same name.
     defined: std.hash_map.String(Finder.DefKind) = .empty,
+    /// The declarations with a type, by name.
+    typed: std.hash_map.String(std.ArrayList(Typed)) = .empty,
+
+    /// A declaration, visible up to the last line of its function.
+    const Typed = struct { declared: universal.TypedName, last: u32 };
 
     fn init(
         arena: Allocator,
@@ -771,7 +777,38 @@ const IntoFile = struct {
             const slot = try file.defined.getOrPutValue(arena, def.name, def.kind);
             if (is_type(def.kind)) slot.value_ptr.* = def.kind;
         }
+        for (extracted.facts.typed) |typed| {
+            var last: u32 = 0;
+            for (extracted.defs) |def| switch (def.kind) {
+                .function, .method, .procedure, .@"test" => {
+                    if (def.first <= typed.line) last = @max(last, def.last);
+                },
+                else => {},
+            };
+            const slot = try file.typed.getOrPutValue(arena, typed.name, .empty);
+            try slot.value_ptr.append(arena, .{ .declared = typed, .last = last });
+        }
         return file;
+    }
+    /// The type that a declaration before the call, in the same function, gives `name`.
+    fn type_of(file: *const IntoFile, name: []const u8, line: u32) ?universal.TypedName {
+        const declarations = file.typed.getPtr(name) orelse return null;
+        var found: ?universal.TypedName = null;
+        for (declarations.items) |typed| {
+            if (typed.declared.line <= line and line <= typed.last) found = typed.declared;
+        }
+        return found;
+    }
+
+    /// True when `receiver` names the type or the module of `place`: `Box.make`, `kit.helper`.
+    fn names_place(file: *const IntoFile, receiver: []const u8, place: IntoIndex.Place) bool {
+        const binding = file.bindings.get(receiver);
+        const original = if (binding) |b| b.original else last_name(receiver);
+        if (place.owner.len > 0) return std.mem.eql(u8, original, place.owner);
+        if (is_module_name(place.path, original)) return true;
+        const from = binding orelse return false;
+        const target = file.extracted.facts.imports[from.import].target;
+        return is_module_name(place.path, last_name(target));
     }
 
     /// False when no name of the call leads into `into`: neither its last name nor what an import
@@ -838,7 +875,8 @@ const IntoJoin = struct {
         source: []const u8,
         at: usize,
     ) Allocator.Error!?Proof {
-        const call = file.extracted.rows[at];
+        const calls = file.extracted.rows;
+        const call = calls[at];
         const leaf = universal.split_callee_parts(call.callee).leaf;
         const receiver = receiver_text(source, call, leaf);
         // `.init(x)`: the type that has the name is not in the call.
@@ -847,6 +885,28 @@ const IntoJoin = struct {
             const end = receiver_end(source, call, leaf) + leaf.len;
             const text = if (receiver.len == 0) leaf else source[call.start_byte..][0..end];
             if (try join.simple_proof(file, call, text, receiver, leaf)) |proof| return proof;
+        } else if (receiver[receiver.len - 1] == ')') {
+            // The calls of one chain start at the same byte; the last row is its head.
+            var head = at;
+            while (head + 1 < calls.len and calls[head + 1].start_byte == call.start_byte) {
+                head += 1;
+            }
+            if (head > at) if (try join.proof_of(file, source, head)) |proof| switch (proof.via) {
+                .import, .type => {
+                    // `Box().pack()`, or `Box.make().pack()`. The type of another result, as of
+                    // `box.items()`, is not known.
+                    const from = universal.split_callee_parts(calls[head].callee).receiver;
+                    const is_static = proof.place.owner.len > 0 and
+                        file.names_place(from, proof.place);
+                    if (!is_static and !is_type(proof.place.kind)) return null;
+                    const owner = if (is_static) proof.place.owner else proof.name;
+                    const found = join.index.find_method(leaf, owner, proof.place.path) orelse
+                        return null;
+                    if (found.owner.len == 0) return null;
+                    return .{ .via = .chain, .place = found, .name = leaf };
+                },
+                .chain, .name, .text => {},
+            };
         }
         return null;
     }
@@ -878,7 +938,28 @@ const IntoJoin = struct {
             const place = join.visible(file, leaf) orelse return null;
             return .{ .via = .import, .place = place, .name = leaf };
         }
-        return null;
+        // A type of the same file, or a name with a declared type.
+        const typed = file.type_of(receiver, call.line);
+        const type_name = if (typed) |t| t.type_name else receiver;
+        if (index.covers(file.path)) if (file.defined.get(type_name)) |kind| {
+            const own = index.find_method(leaf, type_name, file.path);
+            if (own) |place| {
+                // An object, `const kit = { pack() {} }`, or a name for the type of the file.
+                const is_in_file = std.mem.eql(u8, place.path, file.path);
+                const is_object = kind == .constant or typed != null;
+                if (is_type(kind) or (is_in_file and is_object)) {
+                    return .{ .via = .type, .place = place, .name = leaf };
+                }
+            } else if (is_type(kind)) return null;
+        };
+        const t = typed orelse return null;
+        const place = if (try join.reach(file, t.type_name, t.resolved_type, t.resolved_path)) |to|
+            index.find_method(leaf, to.name, to.file) orelse return null
+        else blk: {
+            const seen = join.visible(file, t.type_name) orelse return null;
+            break :blk index.find_method(leaf, t.type_name, seen.path) orelse return null;
+        };
+        return .{ .via = .type, .place = place, .name = leaf };
     }
 };
 
@@ -906,6 +987,8 @@ fn execute_into(
     var worker_arenas: [GRAPH_WORKERS_MAX]std.heap.ArenaAllocator =
         @splat(.init(std.heap.smp_allocator));
     defer for (&worker_arenas) |*a| a.deinit();
+    var highlighter: Highlighter = .{ .io = io, .arena = .init(std.heap.smp_allocator) };
+    defer highlighter.deinit();
     var truncated = found.truncated;
 
     var index: IntoIndex = .{ .into = into };
@@ -925,7 +1008,8 @@ fn execute_into(
     const files = found.files;
     const extracted = try extract_calls_parallel(io, arena, &worker_arenas, files, &.{}, .{}, .{
         .read = if (req.into_kind == .refs) .refs else .calls,
-        .into_facts = true,
+        .highlighter = &highlighter,
+        .index = &index,
     }, req.stop);
 
     var disk: tree_module.DiskTree = .{ .io = io, .root = root_dir };
@@ -1158,7 +1242,19 @@ const CallsFallbackResult = struct {
 /// What `extract_calls_parallel` reads of each file; `into` needs more than the calls.
 const ExtractWant = struct {
     read: enum { defs, calls, refs } = .calls,
-    into_facts: bool = false,
+    /// Set: also the imports, the names that they bind and the declared types.
+    highlighter: ?*Highlighter = null,
+    /// The declared types are read only in a file with a call to a name in it.
+    index: ?*const IntoIndex = null,
+
+    fn needs_types(want: ExtractWant, calls: []const universal.CallRow) bool {
+        const index = want.index orelse return false;
+        for (calls) |call| {
+            const parts = universal.split_callee_parts(call.callee);
+            if (parts.receiver.len > 0 and index.inside.contains(parts.leaf)) return true;
+        }
+        return false;
+    }
 };
 
 /// True for a file of a language that `calls` reads, with a grammar or without one.
@@ -1387,13 +1483,20 @@ fn extract_calls_with_parser(
                 result.rows = calls.rows;
                 result.truncated = calls.truncated;
             }
-            if (want.into_facts) {
+            if (want.highlighter) |highlighter| {
+                const type_nodes = if (want.needs_types(result.rows)) try highlighter.type_nodes(
+                    arena,
+                    grammars.builtin_grammar(builtin),
+                    bounded,
+                    tree,
+                ) else &.{};
                 result.facts = try universal.extract_into_facts(
                     arena,
                     path,
                     bounded,
                     tree,
                     builtin,
+                    type_nodes,
                 );
             }
             if (want.read == .refs) {
@@ -1416,7 +1519,7 @@ fn extract_calls_with_parser(
         parse_failed = true;
     }
     var defs: std.ArrayList(Finder.Def) = .empty;
-    if (want.read == .defs or want.into_facts) {
+    if (want.read == .defs or want.highlighter != null) {
         for (try universal.fallback_extract_symbols(arena, path, bounded)) |def| {
             try defs.append(arena, .{
                 .name = def.name,
