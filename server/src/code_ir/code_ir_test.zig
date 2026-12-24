@@ -1266,3 +1266,256 @@ test "code_ir: schema_hash tracks runtime defaults.call_nodes for ruleless langu
     const h_over = lower_v0.schema_hash(grammar, &over_cfg, .{});
     try testing.expect(h_base != h_over);
 }
+
+const Roaring = @import("roaring.zig");
+const RepoIrIndex = @import("repo_index.zig");
+
+test "code_ir: Roaring keeps 4096 ids in an array and 4097 in a bitmap" {
+    const gpa = testing.allocator;
+    var set: Roaring = .empty;
+    defer set.deinit(gpa);
+    for (0..Roaring.ARRAY_MAX) |i| _ = try set.add(gpa, @fromBackingInt(@as(u32, @intCast(i))));
+    const first: CodeIr.FileId = @fromBackingInt(0);
+    try testing.expectEqual(.array, set.container_kind(first).?);
+    _ = try set.add(gpa, @fromBackingInt(Roaring.ARRAY_MAX));
+    try testing.expectEqual(.bitmap, set.container_kind(first).?);
+    _ = try set.remove(gpa, first);
+    try testing.expectEqual(.array, set.container_kind(@fromBackingInt(1)).?);
+    try testing.expectEqual(Roaring.ARRAY_MAX, set.count());
+}
+
+const IndexSample = struct {
+    content: []const u8,
+    defs: []const []const u8 = &.{},
+    calls: []const []const u8 = &.{},
+    reexports: []const []const u8 = &.{},
+};
+
+/// One top-level def per name, then the calls and the exported imports, one byte each.
+fn build_index_sample(gpa: std.mem.Allocator, sample: IndexSample) ![]align(8) u8 {
+    var b: Builder = .empty;
+    defer b.deinit(gpa);
+    var at: u32 = 0;
+    for (sample.defs) |name| {
+        const extra = try b.add_extra(gpa, &.{ at + 1, at, 1, 0 });
+        _ = try b.leaf(gpa, .{
+            .tag = .def,
+            .name = try b.intern(gpa, name),
+            .start_byte = at,
+            .end_byte = at + 1,
+            .data = .{ .a = 1, .b = @backingInt(extra) },
+        });
+        at += 2;
+    }
+    for (sample.calls) |name| {
+        _ = try b.leaf(gpa, .{
+            .tag = .call,
+            .name = try b.intern(gpa, name),
+            .start_byte = at,
+            .end_byte = at,
+            .data = .{ .b = @backingInt(CodeIr.NodeIndex.none) },
+        });
+        at += 1;
+    }
+    for (sample.reexports) |target| {
+        _ = try b.leaf(gpa, .{
+            .tag = .import,
+            .flags = .{ .exported = true },
+            .name = try b.intern(gpa, target),
+            .start_byte = at,
+            .end_byte = at,
+        });
+        at += 1;
+    }
+    assert_fits(at, sample.content);
+    return b.finish(gpa, .{
+        .frontend = .lower_v0,
+        .flags = .{ .proved = true, .test_known = true },
+        .schema_hash = 1,
+        .grammar_hash = 2,
+        .content = sample.content,
+    });
+}
+
+fn assert_fits(end: u32, content: []const u8) void {
+    std.debug.assert(end <= content.len);
+}
+
+fn index_sample(
+    gpa: std.mem.Allocator,
+    index: *RepoIrIndex,
+    path: []const u8,
+    sample: IndexSample,
+) !RepoIrIndex.UpdateOutcome {
+    const buffer = try build_index_sample(gpa, sample);
+    defer gpa.free(buffer);
+    return index.update_file(gpa, path, .init(buffer), .{});
+}
+
+fn holds(index: *const RepoIrIndex, name: []const u8, role: RepoIrIndex.Role, path: []const u8) bool {
+    const postings = index.name_postings(name) orelse return false;
+    const id = index.file_id(path) orelse return false;
+    return postings.get(role).contains(id);
+}
+
+test "code_ir: RepoIrIndex updates postings by delta and cuts off on an equal item hash" {
+    const gpa = testing.allocator;
+    var index: RepoIrIndex = .empty;
+    defer index.deinit(gpa);
+    const first = try index_sample(gpa, &index, "src/a.zig", .{
+        .content = "0123456789abcdef",
+        .defs = &.{"foo"},
+        .calls = &.{"bar.run"},
+    });
+    try testing.expectEqual(.added, first);
+    try testing.expect(holds(&index, "foo", .defs, "src/a.zig"));
+    try testing.expect(holds(&index, "bar.run", .calls, "src/a.zig"));
+    try testing.expect(holds(&index, "run", .calls, "src/a.zig"));
+    try testing.expect(!holds(&index, "foo", .calls, "src/a.zig"));
+
+    const same = try index_sample(gpa, &index, "src/a.zig", .{
+        .content = "0123456789abcdef",
+        .defs = &.{"foo"},
+        .calls = &.{"bar.run"},
+    });
+    try testing.expectEqual(.unchanged, same);
+
+    // Same top-level def, other call: only the call postings move.
+    const generation = index.generation;
+    const cut = try index_sample(gpa, &index, "src/a.zig", .{
+        .content = "0123456789abcdeX",
+        .defs = &.{"foo"},
+        .calls = &.{"baz"},
+    });
+    try testing.expectEqual(.cut_off, cut);
+    try testing.expect(index.generation > generation);
+    try testing.expect(holds(&index, "foo", .defs, "src/a.zig"));
+    try testing.expect(holds(&index, "baz", .calls, "src/a.zig"));
+    try testing.expectEqual(null, index.name_postings("run"));
+    try testing.expectEqual(null, index.name_postings("bar.run"));
+
+    const changed = try index_sample(gpa, &index, "src/a.zig", .{
+        .content = "0123456789abcdeY",
+        .defs = &.{"qux"},
+        .calls = &.{"baz"},
+    });
+    try testing.expectEqual(.changed, changed);
+    try testing.expectEqual(null, index.name_postings("foo"));
+    try testing.expect(holds(&index, "qux", .defs, "src/a.zig"));
+
+    _ = try index_sample(gpa, &index, "src/b.zig", .{
+        .content = "0123456789",
+        .calls = &.{"baz"},
+    });
+    try testing.expectEqual(2, index.name_postings("baz").?.calls.count());
+    try testing.expect(try index.remove_file(gpa, "src/a.zig"));
+    try testing.expectEqual(null, index.name_postings("qux"));
+    try testing.expectEqual(1, index.name_postings("baz").?.calls.count());
+    try testing.expect(holds(&index, "baz", .calls, "src/b.zig"));
+}
+
+test "code_ir: RepoIrIndex re-export chain keeps a barrel with no needle" {
+    const gpa = testing.allocator;
+    var index: RepoIrIndex = .empty;
+    defer index.deinit(gpa);
+    _ = try index_sample(gpa, &index, "lib/a.ts", .{ .content = "0123456789", .defs = &.{"foo"} });
+    _ = try index_sample(gpa, &index, "lib/index.ts", .{
+        .content = "0123456789",
+        .reexports = &.{"./a"},
+    });
+    _ = try index_sample(gpa, &index, "app/barrel.ts", .{
+        .content = "0123456789",
+        .reexports = &.{"../lib"},
+    });
+    _ = try index_sample(gpa, &index, "app/other.ts", .{ .content = "0123", .calls = &.{"foo"} });
+    try testing.expectEqual(2, index.reexports.items.len);
+
+    const a = index.file_id("lib/a.ts").?;
+    var seeds: Roaring = .empty;
+    defer seeds.deinit(gpa);
+    _ = try seeds.add(gpa, a);
+    var chain: Roaring = .empty;
+    defer chain.deinit(gpa);
+    const unknown = try index.reexport_chain(gpa, &seeds, &chain);
+    try testing.expectEqual(2, unknown.unresolved);
+    try testing.expectEqual(1, chain.count());
+
+    const lib_index = index.file_id("lib/index.ts").?;
+    const barrel = index.file_id("app/barrel.ts").?;
+    try index.put_resolved(gpa, .{
+        .dir_id = index.dir_of(lib_index),
+        .target_hash = binary_fuse.hash_key("./a"),
+    }, .{ .file = a, .status = .file });
+    try index.put_resolved(gpa, .{
+        .dir_id = index.dir_of(barrel),
+        .target_hash = binary_fuse.hash_key("../lib"),
+    }, .{ .file = lib_index, .status = .file });
+    chain.clear(gpa);
+    const result = try index.reexport_chain(gpa, &seeds, &chain);
+    try testing.expectEqual(0, result.unresolved);
+    try testing.expect(!result.truncated);
+    try testing.expectEqual(3, chain.count());
+    try testing.expect(chain.contains(lib_index));
+    try testing.expect(chain.contains(barrel));
+    try testing.expect(!chain.contains(index.file_id("app/other.ts").?));
+}
+
+test "code_ir: RepoIrIndex re-export chain stops at the depth limit" {
+    const gpa = testing.allocator;
+    var index: RepoIrIndex = .empty;
+    defer index.deinit(gpa);
+    var path_buffer: [32]u8 = undefined;
+    var target_buffer: [32]u8 = undefined;
+    const links = RepoIrIndex.REEXPORT_DEPTH_MAX + 2;
+    _ = try index_sample(gpa, &index, "f0", .{ .content = "0123", .defs = &.{"x"} });
+    for (1..links + 1) |i| {
+        const path = try std.mem.print(&path_buffer, "f{d}", .{i});
+        const target = try std.mem.print(&target_buffer, "f{d}", .{i - 1});
+        _ = try index_sample(gpa, &index, path, .{ .content = "0123", .reexports = &.{target} });
+    }
+    // A new path clears the memo: resolve once every file is indexed.
+    for (1..links + 1) |i| {
+        const path = try std.mem.print(&path_buffer, "f{d}", .{i});
+        const target = try std.mem.print(&target_buffer, "f{d}", .{i - 1});
+        const from = index.file_id(path).?;
+        try index.put_resolved(gpa, .{
+            .dir_id = index.dir_of(from),
+            .target_hash = binary_fuse.hash_key(target),
+        }, .{ .file = index.file_id(target).?, .status = .file });
+    }
+    var seeds: Roaring = .empty;
+    defer seeds.deinit(gpa);
+    _ = try seeds.add(gpa, index.file_id("f0").?);
+    var chain: Roaring = .empty;
+    defer chain.deinit(gpa);
+    const result = try index.reexport_chain(gpa, &seeds, &chain);
+    try testing.expect(result.truncated);
+    try testing.expectEqual(RepoIrIndex.REEXPORT_DEPTH_MAX, result.rounds);
+    try testing.expectEqual(RepoIrIndex.REEXPORT_DEPTH_MAX + 1, chain.count());
+}
+
+test "code_ir: RepoIrIndex clears the resolve memo on a manifest change, not a source edit" {
+    const gpa = testing.allocator;
+    var index: RepoIrIndex = .empty;
+    defer index.deinit(gpa);
+    _ = try index_sample(gpa, &index, "src/a.zig", .{ .content = "0123", .defs = &.{"x"} });
+    const a = index.file_id("src/a.zig").?;
+    const key: RepoIrIndex.ResolveKey = .{ .dir_id = 0, .target_hash = 7 };
+    try index.put_resolved(gpa, key, .{ .file = a, .status = .file });
+
+    try index.invalidate(gpa, "src/a.zig");
+    try testing.expect(index.get_resolved(key) != null);
+    try testing.expect(index.stale.contains(a));
+    try testing.expect(!index.ir_present(a));
+    // The stale file keeps its postings until it is indexed again.
+    try testing.expect(holds(&index, "x", .defs, "src/a.zig"));
+    _ = try index_sample(gpa, &index, "src/a.zig", .{ .content = "0124", .defs = &.{"x"} });
+    try testing.expect(!index.stale.contains(a));
+
+    try index.invalidate(gpa, "build.zig");
+    try testing.expectEqual(null, index.get_resolved(key));
+
+    try index.put_resolved(gpa, key, .{ .file = a, .status = .file });
+    _ = try index_sample(gpa, &index, "src/new.zig", .{ .content = "0123" });
+    try testing.expectEqual(null, index.get_resolved(key));
+}
