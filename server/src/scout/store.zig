@@ -379,12 +379,13 @@ pub const AstCache = struct {
             },
             .calls => |items| {
                 const call_info = @typeInfo(universal.CallRow).@"struct";
-                comptime std.debug.assert(call_info.field_names.len == 9);
+                comptime std.debug.assert(call_info.field_names.len == 10);
                 const shared = if (items.len > 0) items[0].path else "";
                 n += shared.len;
                 for (items) |c| {
                     n += path_bytes(shared, c.path) + c.callee.len + c.enclosing.len +
-                        c.text.len + c.resolved_callee.len + c.resolved_path.len;
+                        c.enclosing_type.len + c.text.len + c.resolved_callee.len +
+                        c.resolved_path.len;
                 }
                 return n + items.len * @sizeOf(universal.CallRow);
             },
@@ -400,7 +401,8 @@ pub const AstCache = struct {
                 const shared = if (items.len > 0) items[0].path else "";
                 n += shared.len;
                 for (items) |r| {
-                    n += path_bytes(shared, r.path) + r.name.len + r.enclosing.len + r.text.len;
+                    n += path_bytes(shared, r.path) + r.name.len + r.enclosing.len +
+                        r.enclosing_type.len + r.text.len;
                 }
                 return n + items.len * @sizeOf(universal.RefRow);
             },
@@ -473,13 +475,14 @@ pub const AstCache = struct {
             },
             .calls => |items| {
                 const call_info = @typeInfo(universal.CallRow).@"struct";
-                comptime std.debug.assert(call_info.field_names.len == 9);
+                comptime std.debug.assert(call_info.field_names.len == 10);
                 const out = try dst.alloc(universal.CallRow, items.len);
                 const shared_src = if (items.len > 0) items[0].path else "";
                 var n: usize = shared_src.len;
                 for (items) |c| {
                     n += path_bytes(shared_src, c.path) + c.callee.len + c.enclosing.len +
-                        c.text.len + c.resolved_callee.len + c.resolved_path.len;
+                        c.enclosing_type.len + c.text.len + c.resolved_callee.len +
+                        c.resolved_path.len;
                 }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
@@ -489,6 +492,7 @@ pub const AstCache = struct {
                     d.path = take_shared_path(slab, &at, shared_src, shared_dst, c.path);
                     d.callee = take_str(slab, &at, c.callee);
                     d.enclosing = take_str(slab, &at, c.enclosing);
+                    d.enclosing_type = take_str(slab, &at, c.enclosing_type);
                     d.text = take_str(slab, &at, c.text);
                     d.resolved_callee = take_str(slab, &at, c.resolved_callee);
                     d.resolved_path = take_str(slab, &at, c.resolved_path);
@@ -521,7 +525,8 @@ pub const AstCache = struct {
                 const shared_src = if (items.len > 0) items[0].path else "";
                 var n: usize = shared_src.len;
                 for (items) |r| {
-                    n += path_bytes(shared_src, r.path) + r.name.len + r.enclosing.len + r.text.len;
+                    n += path_bytes(shared_src, r.path) + r.name.len + r.enclosing.len +
+                        r.enclosing_type.len + r.text.len;
                 }
                 const slab = try copy_slab(dst, n);
                 var at: usize = 0;
@@ -531,6 +536,7 @@ pub const AstCache = struct {
                     d.path = take_shared_path(slab, &at, shared_src, shared_dst, r.path);
                     d.name = take_str(slab, &at, r.name);
                     d.enclosing = take_str(slab, &at, r.enclosing);
+                    d.enclosing_type = take_str(slab, &at, r.enclosing_type);
                     d.text = take_str(slab, &at, r.text);
                 }
                 if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.RefRow);

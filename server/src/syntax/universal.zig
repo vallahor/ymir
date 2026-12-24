@@ -74,6 +74,7 @@ pub const CallRow = struct {
     line: u32,
     callee: []const u8,
     enclosing: []const u8,
+    enclosing_type: []const u8 = "",
     text: []const u8,
     resolved_callee: []const u8 = "",
     /// The import that the callee comes from: the path of its file, or the bare name of a
@@ -116,6 +117,7 @@ pub const RefRow = struct {
     line: u32,
     name: []const u8,
     enclosing: []const u8,
+    enclosing_type: []const u8 = "",
     kind: RefKind,
     text: []const u8,
     test_block: ?bool = null,
@@ -897,11 +899,13 @@ pub fn extract_calls_filtered_status(
                     {
                         resolved = try std.mem.concat(arena, u8, &.{ file_mod, ".", resolved });
                     }
+                    const enc_info = enc.lookup_info(start_line);
                     try rows.append(arena, .{
                         .path = path,
                         .line = start_line,
                         .callee = callee,
-                        .enclosing = enc.lookup(start_line),
+                        .enclosing = enc_info.name,
+                        .enclosing_type = enc_info.enclosing_type,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                         .resolved_callee = resolved,
                         .resolved_path = target.path,
@@ -1036,8 +1040,9 @@ pub fn extract_imports_with_config(
         const k = ts.kind(node);
         if (try extract_import_node(arena, path, source, node, k, builtin)) |found| {
             var row = found;
-            if (row.alias.len == 0) {
-                if (alias_rule) |*rule| apply_import_alias_rule(node, source, &row, rule);
+            if (alias_rule) |*rule| {
+                if (row.alias.len == 0) apply_import_alias_rule(node, source, &row, rule);
+                row.target = normalize_import_target(row.target, rule);
             }
             row.test_block = blocks.at(row.line);
             try rows.append(arena, row);
@@ -1550,16 +1555,18 @@ pub fn extract_refs_filtered_status(
             descend = string_has_interpolation(node);
         } else if (ts.ts_node_child_count(node) == 0 and ts.ts_node_is_named(node)) {
             descend = false;
-            if (is_identifier_kind(k)) {
+            if (is_identifier_node(node, k)) {
                 const name = ts.text(node, source);
                 if (name.len > 0 and filter.matches(name)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
                     const kind: RefKind = classify_ref(node, defs, start_line, name);
+                    const enc_info = enc.lookup_info(start_line);
                     try rows.append(arena, .{
                         .path = path,
                         .line = start_line,
                         .name = name,
-                        .enclosing = enc.lookup(start_line),
+                        .enclosing = enc_info.name,
+                        .enclosing_type = enc_info.enclosing_type,
                         .kind = kind,
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                         .test_block = blocks.at(start_line),
@@ -2455,6 +2462,21 @@ fn member_suffix_of(target: ts.Node, source: []const u8) ?[]const u8 {
     return m_text;
 }
 
+fn member_suffix_from_target(target: ts.Node, text: []const u8, source: []const u8) ?[]const u8 {
+    const t_start = ts.ts_node_start_byte(target);
+    const t_end = ts.ts_node_end_byte(target);
+    if (t_start > 0 and t_end <= source.len) {
+        if (source[t_start - 1] == '.') return source[t_start - 1 .. t_end];
+        if (t_start >= 2 and
+            ((source[t_start - 2] == '-' and source[t_start - 1] == '>') or
+                (source[t_start - 2] == ':' and source[t_start - 1] == ':')))
+        {
+            return source[t_start - 2 .. t_end];
+        }
+    }
+    return text;
+}
+
 fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
     const fields = [_][]const u8{ "function", "method", "name", "macro", "constructor" };
     var raw_target: ?ts.Node = null;
@@ -2473,7 +2495,44 @@ fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
     const target = unwrap_callee_target(raw_target orelse return null);
     const text = strip_leading_callee_ops(ts.text(target, source));
     if (text.len == 0) return null;
-    if (std.mem.findAny(u8, text, "(\r\n") == null) return text;
+
+    // Compose receiver + target generically when the grammar separates them into sibling fields
+    // (e.g. object+name, scope+name, receiver+method).
+    const recv_fields = [_][]const u8{ "object", "scope", "receiver" };
+    for (recv_fields) |rf| {
+        const recv = ts.ts_node_child_by_field_name(node, rf.ptr, @intCast(rf.len));
+        if (!ts.ts_node_is_null(recv)) {
+            const r_start = ts.ts_node_start_byte(recv);
+            const t_end = ts.ts_node_end_byte(target);
+            if (r_start < t_end and t_end <= source.len) {
+                const full = strip_leading_callee_ops(source[r_start..t_end]);
+                if (full.len > 0 and std.mem.findAny(u8, full, "(\r\n") == null) return full;
+                if (std.mem.findAny(u8, text, "(\r\n") == null) {
+                    return member_suffix_from_target(target, text, source);
+                }
+            }
+            break;
+        }
+    }
+
+    // Compose receiver + target when a member expression wraps the call node as a non-first child.
+    if (std.mem.findAny(u8, text, "(\r\n") == null) {
+        const parent = ts.ts_node_parent(node);
+        if (!ts.ts_node_is_null(parent) and
+            MEMBER_EXPR_KINDS.has(ts.kind(parent)) and
+            ts.ts_node_named_child_count(parent) >= 2 and
+            !ts.ts_node_eq(ts.ts_node_named_child(parent, 0), node))
+        {
+            const p_start = ts.ts_node_start_byte(parent);
+            const t_end = ts.ts_node_end_byte(target);
+            if (p_start < t_end and t_end <= source.len) {
+                const full = strip_leading_callee_ops(source[p_start..t_end]);
+                if (full.len > 0 and std.mem.findAny(u8, full, "(\r\n") == null) return full;
+                return member_suffix_from_target(target, text, source);
+            }
+        }
+        return text;
+    }
     return member_suffix_of(target, source);
 }
 
@@ -2787,10 +2846,32 @@ fn extract_import_node(
                 .kind = .require,
             };
         },
+        .odin => {
+            if (import_kind != .import_declaration) return null;
+            const target = try first_string_child(arena, node, source) orelse return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = target,
+                .alias = "",
+                .text = line_txt,
+                .kind = .import,
+            };
+        },
         else => return null,
     }
 }
 
+fn normalize_import_target(raw: []const u8, rule: *const import_config.LangRule) []const u8 {
+    var out = std.mem.trim(u8, raw, " \t\r\n;");
+    for (rule.strip_prefixes) |prefix| {
+        if (prefix.len > 0 and std.mem.startsWith(u8, out, prefix)) {
+            out = std.mem.trim(u8, out[prefix.len..], " \t\r\n;");
+            break;
+        }
+    }
+    return out;
+}
 fn apply_import_alias_rule(
     node: ts.Node,
     source: []const u8,
@@ -2937,10 +3018,23 @@ const IDENT_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
     .{ "property_identifier", {} },
     .{ "constant", {} },
     .{ "shorthand_field_identifier", {} },
+    .{ "name", {} },
+    .{ "variable_name", {} },
 });
 
 fn is_identifier_kind(kind: []const u8) bool {
     return IDENT_NODE_KINDS.has(kind);
+}
+
+fn is_identifier_node(node: ts.Node, kind: []const u8) bool {
+    if (IDENT_NODE_KINDS.has(kind)) return true;
+    if (std.mem.eql(u8, kind, "word")) {
+        const parent = ts.ts_node_parent(node);
+        if (!ts.ts_node_is_null(parent) and std.mem.eql(u8, ts.kind(parent), "command_name")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 const NON_DEF_PARENT_KINDS = std.StaticStringMap(void).initComptime(.{
@@ -2989,6 +3083,26 @@ const BINDING_DECL_KINDS = std.StaticStringMap(void).initComptime(.{
     .{ "function_prototype", {} },
     .{ "function_definition", {} },
     .{ "function_item", {} },
+    .{ "procedure_declaration", {} },
+    .{ "overloaded_procedure_declaration", {} },
+    .{ "struct_declaration", {} },
+    .{ "enum_declaration", {} },
+    .{ "union_declaration", {} },
+    .{ "const_declaration", {} },
+    .{ "const_type_declaration", {} },
+});
+
+const DIRECT_DEF_DECL_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "function_declaration", {} },
+    .{ "function_definition", {} },
+    .{ "function_item", {} },
+    .{ "procedure_declaration", {} },
+    .{ "overloaded_procedure_declaration", {} },
+    .{ "struct_declaration", {} },
+    .{ "enum_declaration", {} },
+    .{ "union_declaration", {} },
+    .{ "const_declaration", {} },
+    .{ "const_type_declaration", {} },
 });
 
 const QUALIFIED_DEF_DEPTH_MAX: u8 = 8;
@@ -3046,12 +3160,15 @@ fn is_def_binding_node(node: ts.Node) bool {
 }
 
 fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []const u8) RefKind {
+    const parent = ts.ts_node_parent(node);
     if (is_def_binding_node(node)) {
+        if (!ts.ts_node_is_null(parent) and DIRECT_DEF_DECL_KINDS.has(ts.kind(parent))) {
+            return .definition;
+        }
         for (defs) |def| {
             if (def.first == line and std.mem.eql(u8, def.name, name)) return .definition;
         }
     }
-    const parent = ts.ts_node_parent(node);
     if (!ts.ts_node_is_null(parent)) {
         const pk = ts.kind(parent);
         if (is_call_node(pk)) {
@@ -3074,7 +3191,7 @@ fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []cons
 pub fn has_possible_imports(builtin: grammars.Builtin, source: []const u8) bool {
     return switch (builtin) {
         .zig => std.mem.find(u8, source, "@import") != null,
-        .go, .python, .java => std.mem.find(u8, source, "import") != null,
+        .go, .python, .java, .odin => std.mem.find(u8, source, "import") != null,
         .rust, .php => std.mem.find(u8, source, "use") != null,
         .javascript, .typescript, .tsx => std.mem.find(u8, source, "import") != null or
             std.mem.find(u8, source, "export") != null or
@@ -3082,6 +3199,39 @@ pub fn has_possible_imports(builtin: grammars.Builtin, source: []const u8) bool 
         .c, .cpp => std.mem.find(u8, source, "include") != null,
         .lua, .ruby => std.mem.find(u8, source, "require") != null,
         .csharp => std.mem.find(u8, source, "using") != null,
+        else => false,
+    };
+}
+/// Whether `extract_import_node` implements import extraction for `builtin`.
+/// Code languages without an import extractor (e.g. bash) return false so callers
+/// can surface an explicit note instead of silently returning 0 rows.
+pub fn supports_imports(builtin: grammars.Builtin) bool {
+    return switch (builtin) {
+        .zig,
+        .go,
+        .python,
+        .java,
+        .odin,
+        .rust,
+        .php,
+        .javascript,
+        .typescript,
+        .tsx,
+        .c,
+        .cpp,
+        .lua,
+        .ruby,
+        .csharp,
+        => true,
+        else => false,
+    };
+}
+
+/// Whether `builtin` is a code language (not a doc/config/markup format) that lacks
+/// import extraction and therefore deserves a non-silent note on `imports` queries.
+pub fn is_code_without_imports(builtin: grammars.Builtin) bool {
+    return switch (builtin) {
+        .bash => true,
         else => false,
     };
 }
@@ -3112,10 +3262,19 @@ const EnclosingCursor = struct {
         return .{ .defs = defs, .sorted = sorted };
     }
 
+    const EnclosingInfo = struct {
+        name: []const u8 = "",
+        enclosing_type: []const u8 = "",
+    };
+
     fn lookup(self: *EnclosingCursor, line: u32) []const u8 {
-        if (self.defs.len == 0) return "";
+        return self.lookup_info(line).name;
+    }
+
+    fn lookup_info(self: *EnclosingCursor, line: u32) EnclosingInfo {
+        if (self.defs.len == 0) return .{};
         if (!self.sorted or self.overflowed or line < self.last_line) {
-            return enclosing_name(self.defs, line);
+            return enclosing_info(self.defs, line);
         }
         self.last_line = line;
         while (self.next_idx < self.defs.len and self.defs[self.next_idx].first <= line) {
@@ -3124,7 +3283,7 @@ const EnclosingCursor = struct {
             if (self.defs[idx].last >= line) {
                 if (self.active_len >= ACTIVE_MAX) {
                     self.overflowed = true;
-                    return enclosing_name(self.defs, line);
+                    return enclosing_info(self.defs, line);
                 }
                 self.active[self.active_len] = idx;
                 self.active_len += 1;
@@ -3140,19 +3299,29 @@ const EnclosingCursor = struct {
             nearest.add(def);
         }
         self.active_len = write;
-        return nearest.name();
+        return nearest.info();
     }
 };
+
+fn is_enclosing_type_kind(kind: Finder.DefKind) bool {
+    return switch (kind) {
+        .class, .@"struct", .interface, .@"enum", .@"union", .module, .type, .section => true,
+        else => false,
+    };
+}
 
 /// The definition that encloses a line. Inside a function, a variable or a constant that spans
 /// the line is a local and encloses nothing; two definitions with the same lines give the function.
 const Nearest = struct {
     scope: Pick = .{},
     any: Pick = .{},
+    type_pick: Pick = .{},
     in_function: bool = false,
 
     const Pick = struct {
         name: []const u8 = "",
+        parent: []const u8 = "",
+        kind: Finder.DefKind = .variable,
         span: u32 = std.math.maxInt(u32),
         function: bool = false,
 
@@ -3160,7 +3329,13 @@ const Nearest = struct {
             const span = def.last - def.first;
             if (span > pick.span) return;
             if (span == pick.span and pick.function and !function) return;
-            pick.* = .{ .name = def.name, .span = span, .function = function };
+            pick.* = .{
+                .name = def.name,
+                .parent = def.parent,
+                .kind = def.kind,
+                .span = span,
+                .function = function,
+            };
         }
     };
 
@@ -3172,19 +3347,27 @@ const Nearest = struct {
         nearest.in_function = nearest.in_function or function;
         nearest.any.offer(def, function);
         if (def.kind != .variable and def.kind != .constant) nearest.scope.offer(def, function);
+        if (is_enclosing_type_kind(def.kind)) nearest.type_pick.offer(def, false);
     }
 
-    fn name(nearest: *const Nearest) []const u8 {
-        return if (nearest.in_function) nearest.scope.name else nearest.any.name;
+    fn info(nearest: *const Nearest) EnclosingCursor.EnclosingInfo {
+        const chosen = if (nearest.in_function) nearest.scope else nearest.any;
+        const enc_type = if (nearest.type_pick.name.len > 0)
+            nearest.type_pick.name
+        else if (chosen.kind == .method and chosen.parent.len > 0)
+            chosen.parent
+        else
+            "";
+        return .{ .name = chosen.name, .enclosing_type = enc_type };
     }
 };
 
-fn enclosing_name(defs: []const Finder.Def, line: u32) []const u8 {
+fn enclosing_info(defs: []const Finder.Def, line: u32) EnclosingCursor.EnclosingInfo {
     var nearest: Nearest = .{};
     for (defs) |def| {
         if (def.first <= line and line <= def.last) nearest.add(def);
     }
-    return nearest.name();
+    return nearest.info();
 }
 
 /// One-pass newline offset index for O(1) `line_text(line_1based)` lookups.

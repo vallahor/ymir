@@ -1917,3 +1917,65 @@ fn strength(kind: RefKind) u8 {
         .call => 2,
     };
 }
+
+test "syntax finder: D24 cpp pointer declarator name and macro invocation filtering" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const source_finder = finder_state.finder();
+
+    const cpp_src =
+        \\struct Node { int v; };
+        \\Node *t = nullptr;
+        \\MY_MACRO(x);
+        \\int run(Node *p) { return p->v; }
+        \\
+    ;
+    const defs = (try source_finder.defs(arena, "a.cpp", cpp_src)) orelse return error.TestUnexpectedResult;
+    var saw_t = false;
+    var saw_run = false;
+    for (defs) |d| {
+        try testing.expect(!std.mem.startsWith(u8, d.name, "*"));
+        try testing.expect(!std.mem.eql(u8, d.name, "MY_MACRO"));
+        if (std.mem.eql(u8, d.name, "t")) saw_t = true;
+        if (std.mem.eql(u8, d.name, "run")) saw_run = true;
+    }
+    try testing.expect(saw_t and saw_run);
+}
+
+test "syntax finder: D29/D54 rust mod maps to module and macro_rules maps to macro" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const source_finder = finder_state.finder();
+
+    const rs_src =
+        \\mod helpers {
+        \\    pub fn ping() {}
+        \\}
+        \\macro_rules! greet {
+        \\    () => {};
+        \\}
+        \\
+    ;
+    const defs = (try source_finder.defs(arena, "lib.rs", rs_src)) orelse return error.TestUnexpectedResult;
+    var saw_mod = false;
+    var saw_macro = false;
+    for (defs) |d| {
+        if (std.mem.eql(u8, d.name, "helpers")) {
+            try testing.expectEqual(DefKind.module, d.kind);
+            saw_mod = true;
+        }
+        if (std.mem.eql(u8, d.name, "greet")) {
+            try testing.expectEqual(DefKind.macro, d.kind);
+            saw_macro = true;
+        }
+    }
+    try testing.expect(saw_mod and saw_macro);
+}

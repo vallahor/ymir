@@ -3832,7 +3832,8 @@ test "repo_query: a batch reads files up to the limit of the scoped budget" {
     try searcher.configure(.{ .order = .fff, .rg = "", .fff = .{ .override = library } });
     const opts: repo_query.RunOptions = .{ .searcher = &searcher };
     // The limit with no budget is 256 KiB: the file is left out, and the result says so.
-    const cut = try run_repo_query_with_options(&fx.scout, arena, defs, true, opts);
+    const unfiltered = "{\"from\":\"symbols\",\"path\":\"lib\"}";
+    const cut = try run_repo_query_with_options(&fx.scout, arena, unfiltered, true, opts);
     errdefer std.debug.print("{s}\n", .{cut.details_json});
     try std.testing.expect(std.mem.find(u8, cut.details_json, "\"files_unread\":1") != null);
     const guard = context_budget.WindowGuard.enter(1_048_576);
@@ -4536,4 +4537,118 @@ test "repo_query match and not_match regex operators in where" {
     const rows = parsed.object.get("rows").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqualStrings("titan.div", rows[0].object.get("resolved_callee").?.string);
+}
+
+test "repo_query enclosing_type on calls and refs with where, agg, and select" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "src/panel.zig",
+        \\const Panel = struct {
+        \\    pub fn paint(self: *Panel) void {
+        \\        draw(self);
+        \\        draw(self);
+        \\    }
+        \\};
+        \\pub fn free_fn() void {
+        \\    draw(null);
+        \\}
+        \\
+    );
+
+    const r_where = try run_repo_query(
+        &fx.scout,
+        a,
+        \\{"from":"calls","where":{"enclosing_type":"Panel"},"select":["enclosing","enclosing_type","callee"]}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_where.failed);
+    const pw = try std.json.parseFromSliceLeaky(JsonValue, a, r_where.details_json, .{});
+    const wrows = pw.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), wrows.len);
+    try std.testing.expectEqualStrings("paint", wrows[0].object.get("enclosing").?.string);
+    try std.testing.expectEqualStrings("Panel", wrows[0].object.get("enclosing_type").?.string);
+
+    const r_agg = try run_repo_query(
+        &fx.scout,
+        a,
+        \\{"from":"calls","path":"src/panel.zig","group":"enclosing_type","agg":{"n":"count"},"order":"-n"}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_agg.failed);
+    const pa = try std.json.parseFromSliceLeaky(JsonValue, a, r_agg.details_json, .{});
+    const arows = pa.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), arows.len);
+    try std.testing.expectEqualStrings("Panel", arows[0].object.get("enclosing_type").?.string);
+    try std.testing.expectEqual(@as(i64, 2), arows[0].object.get("n").?.integer);
+
+    const r_refs = try run_repo_query(
+        &fx.scout,
+        a,
+        \\{"from":"refs","where":{"name":"draw","enclosing_type":"Panel"},"select":["name","enclosing","enclosing_type"]}
+    ,
+        true,
+    );
+    try std.testing.expect(!r_refs.failed);
+    const pr = try std.json.parseFromSliceLeaky(JsonValue, a, r_refs.details_json, .{});
+    const rrows = pr.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rrows.len);
+    try std.testing.expectEqualStrings("Panel", rrows[0].object.get("enclosing_type").?.string);
+}
+
+test "repo_query D25 name prefilter scans files above 256 KiB default file_bytes_max" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+
+    var big: std.ArrayList(u8) = .empty;
+    const line = "// padding comment line for large source file test\n";
+    while (big.items.len < 270 * 1024) {
+        try big.appendSlice(a, line);
+    }
+    try big.appendSlice(a, "pub fn needle_in_big_file() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/big.zig", big.items);
+
+    const r = try run_repo_query(
+        &fx.scout,
+        a,
+        \\{"from":"symbols","where":{"name":"needle_in_big_file"}}
+    ,
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, a, r.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("needle_in_big_file", rows[0].object.get("name").?.string);
+}
+
+test "repo_query D17 bash imports surfaces explicit note instead of silent 0 rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "scripts/run.sh", "source ./env.sh\necho ok\n");
+
+    const r = try run_repo_query(
+        &fx.scout,
+        a,
+        \\{"from":"imports","path":"scripts"}
+    ,
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    try std.testing.expect(std.mem.find(u8, r.text, "no import extraction for grammar") != null);
 }

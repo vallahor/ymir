@@ -566,12 +566,12 @@ pub fn execute(
     }
 }
 const CALLS_INTO_COLUMNS = [_][]const u8{
-    "path",          "line",       "target", "via",         "callee",
-    "enclosing",     "text",       "leaf",   "receiver",    "resolved_callee",
-    "resolved_path", "test_block", "dir",    "is_external",
+    "path",            "line",           "target",     "via",  "callee",
+    "enclosing",       "enclosing_type", "text",       "leaf", "receiver",
+    "resolved_callee", "resolved_path",  "test_block", "dir",  "is_external",
 };
 const REFS_INTO_COLUMNS = [_][]const u8{
-    "path", "line", "name", "enclosing", "kind", "text", "test_block", "dir",
+    "path", "line", "name", "enclosing", "enclosing_type", "kind", "text", "test_block", "dir",
 };
 const INTO_ROWS_MAX: usize = 262_144;
 const INTO_NAMES_SHOWN_MAX: usize = 3;
@@ -1267,6 +1267,7 @@ fn ref_into_row(arena: Allocator, path: []const u8, ref: universal.RefRow) Alloc
     try row.put(arena, "line", .{ .int = ref.line });
     try row.put(arena, "name", .{ .string = try arena.dupe(u8, ref.name) });
     try row.put(arena, "enclosing", .{ .string = try arena.dupe(u8, ref.enclosing) });
+    try row.put(arena, "enclosing_type", .{ .string = try arena.dupe(u8, ref.enclosing_type) });
     try row.put(arena, "kind", .{ .string = @tagName(ref.kind) });
     try row.put(arena, "text", .{ .string = try arena.dupe(u8, ref.text) });
     try row.put(arena, "test_block", repo_query.block_cell(ref.test_block));
@@ -1296,6 +1297,7 @@ fn call_into_row(
     try row.put(arena, "via", .{ .string = @tagName(via) });
     try row.put(arena, "callee", .{ .string = callee });
     try row.put(arena, "enclosing", .{ .string = try arena.dupe(u8, call.enclosing) });
+    try row.put(arena, "enclosing_type", .{ .string = try arena.dupe(u8, call.enclosing_type) });
     try row.put(arena, "text", .{ .string = try arena.dupe(u8, call.text) });
     try row.put(arena, "leaf", .{ .string = parts.leaf });
     try row.put(arena, "receiver", .{ .string = parts.receiver });

@@ -147,6 +147,14 @@
         .{
             .lang = "csharp",
             .styles = .{},
+            .strip_prefixes = .{ "using static ", "using " },
+        },
+        .{
+            .lang = "odin",
+            .styles = .{ .relative_path, .rooted_path },
+            .separator = "/",
+            .allow_dir = true,
+            .alias_fields = .{"alias"},
         },
     },
 }

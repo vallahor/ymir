@@ -3691,6 +3691,7 @@ const OptionalField = enum {
     disposition,
     edits_applied,
     enclosing,
+    enclosing_type,
     entries,
     @"error",
     exit,
@@ -18533,6 +18534,7 @@ fn grep_rows_to_lua(
             if (row.kind) |knd| try set_str(ev, rt, "kind", knd);
             try set_str(ev, rt, "role", @tagName(row.role));
             try set_str(ev, rt, "enclosing", row.symbol orelse "");
+            try set_str(ev, rt, "enclosing_type", row.enclosing_type orelse "");
             if (row.before.len > 0) {
                 const before = try grep_context_to_lua(ev, row.before);
                 try set_val(ev, rt, "before", value.table_value(before));

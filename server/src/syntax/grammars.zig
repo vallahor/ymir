@@ -881,6 +881,7 @@ pub fn kind_of_node_type(node_type: []const u8) DefKind {
         }
     }.f;
     if (std.mem.eql(u8, node_type, "test_declaration")) return .@"test";
+    if (has(node_type, "macro")) return .macro;
     if (has(node_type, "method") or has(node_type, "constructor") or std.mem.eql(
         u8,
         node_type,
@@ -908,7 +909,7 @@ pub fn kind_of_node_type(node_type: []const u8) DefKind {
     if (has(node_type, "module") or has(node_type, "namespace") or has(
         node_type,
         "package",
-    )) return .module;
+    ) or std.mem.eql(u8, node_type, "mod_item")) return .module;
     if (has(node_type, "type") or has(node_type, "opaque")) return .type;
     if (has(node_type, "const")) return .constant;
     if (has(node_type, "field") or has(node_type, "propert") or has(node_type, "variable") or has(
