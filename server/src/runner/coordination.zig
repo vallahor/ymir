@@ -25086,7 +25086,7 @@ test "runner coordination: workflow.start idempotency, revision pin, and cap" {
     try testing.expect(inline_res.text.len <= workflow_return_format.RETURN_CAP_BYTES);
     try testing.expect(std.mem.find(u8, inline_res.text, "truncated") != null);
     try testing.expect(
-        std.mem.find(u8, inline_res.text, "db{from=\"runs\",where={id=\"yw_inline_cap\"}}") !=
+        std.mem.find(u8, inline_res.text, "db{from=\"runs\"}:where{id=\"yw_inline_cap\"}") !=
             null,
     );
     const parsed_done = try std.json.parseFromSliceLeaky(

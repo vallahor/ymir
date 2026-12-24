@@ -646,7 +646,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         m.reply_to == call
                     else |_|
                         false,
-                .children => any_child,
+                .children => any_child and run.role != .workflow,
                 .none, .subagent, .timer, .typed, .paused, .limit => false,
             };
             if (wakes) try actor.wake(

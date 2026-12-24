@@ -671,6 +671,7 @@ const Runtime = struct {
                 }
                 return rt.trigger_divergence(ev, step_n, existing.verb, verb);
             }
+            if (existing.state == .done) rt.stop_checks = 0;
             rt.cursor += 1;
             return .{ .existing = existing };
         }

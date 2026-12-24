@@ -1927,7 +1927,11 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     const now = scheduler.clock.wall_ms();
     // A consultant's answer is its caller's tool result: the notice is read history, and
     // the ring still ends the caller's wait.
-    const read = run.role == .consultant;
+    const recipient_is_workflow = if (scheduler.actor.find(recipient)) |ri|
+        scheduler.actor.get(ri).role == .workflow
+    else
+        false;
+    const read = run.role == .consultant or recipient_is_workflow;
     const urgent = !read and end_urgent(run);
     const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
     defer {
@@ -1951,7 +1955,16 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             .read = read,
             .urgent = urgent,
         };
-        _ = try db_module.mail_send(scheduler.db, notice, now);
+        const mail_id = try db_module.mail_send(scheduler.db, notice, now);
+        if (recipient_is_workflow) {
+            var settle = try scheduler.db.prepare(
+                "UPDATE mail SET delivered = ?2 WHERE id = ?1",
+            );
+            defer settle.finalize();
+            try settle.bind_int(1, mail_id);
+            try settle.bind_int(2, now);
+            _ = try settle.step();
+        }
         for (watchers) |watcher| {
             _ = try db_module.mail_send(scheduler.db, .{
                 .event_kind = .notice,
@@ -2096,7 +2109,7 @@ pub fn check_mail(scheduler: *Scheduler) Error!void {
         if (run.state != .sleeping) continue;
         const reply_to: i64 = switch (run.wait_kind) {
             .message => 0,
-            .children => if (run.wait_any_child) 0 else continue,
+            .children => if (run.wait_any_child and run.role != .workflow) 0 else continue,
             .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
             .none, .subagent, .timer, .typed, .paused, .limit => continue,
         };
@@ -4812,6 +4825,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     std.log.warn("workflow msg wake for {s} failed: {t}", .{ to, err });
                 };
             }
+            if (self.scheduler.options.ring) |r| r.ring_fn(r.context, to);
             const out = try std.json.Stringify.valueAlloc(
                 arena,
                 MsgOk{ .id = mail_id, .to = to },
@@ -5096,36 +5110,38 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         },
     }
 
-    if (outcome == .done and outcome.done.len > 0) {
+    var wf_report: ?run_module.Report = null;
+    if (outcome == .done) {
         const wf_run = scheduler.actor.get(index);
         const now_ms = @max(scheduler.clock.wall_ms(), wf_run.previous_ended_ms + 1);
         const full_text = outcome.done;
-        db_module.result_put(scheduler.db, owner, now_ms, full_text) catch |err| {
-            std.log.warn("subagents: workflow result_put for {s} failed: {t}", .{ owner, err });
-        };
-        var body = full_text;
-        if (body.len > db_module.HANDOFF_BODY_BYTES_MAX) {
-            var cut = db_module.HANDOFF_BODY_BYTES_MAX;
-            while (cut > 0 and (body[cut] & 0xC0) == 0x80) : (cut -= 1) {}
-            body = body[0..cut];
+        const handoff_status = workflow_handoff_status(scheduler.gpa, full_text);
+        wf_report = handoff_status;
+        if (full_text.len > 0) {
+            db_module.result_put(scheduler.db, owner, now_ms, full_text) catch |err| {
+                std.log.warn("subagents: workflow result_put for {s} failed: {t}", .{ owner, err });
+            };
+            var body = full_text;
+            if (body.len > db_module.HANDOFF_BODY_BYTES_MAX) {
+                var cut = db_module.HANDOFF_BODY_BYTES_MAX;
+                while (cut > 0 and (body[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+                body = body[0..cut];
+            }
+            db_module.handoff_put(scheduler.db, .{
+                .run = owner,
+                .status = handoff_status,
+                .summary = run_module.Run.first_line(full_text),
+                .body = body,
+                .created_at = now_ms,
+            }) catch |err| {
+                std.log.warn("subagents: workflow handoff_put for {s} failed: {t}", .{ owner, err });
+            };
         }
-        const handoff_status: run_module.Report = blk: {
-            if (std.mem.find(u8, full_text, "\"status\":\"blocked\"") != null) {
-                break :blk .blocked;
-            }
-            if (std.mem.find(u8, full_text, "\"ok\":false") != null) {
-                break :blk .issues;
-            }
-            break :blk .pass;
-        };
-        db_module.handoff_put(scheduler.db, .{
-            .run = owner,
-            .status = handoff_status,
-            .summary = run_module.Run.first_line(full_text),
-            .body = body,
-            .created_at = now_ms,
-        }) catch |err| {
-            std.log.warn("subagents: workflow handoff_put for {s} failed: {t}", .{ owner, err });
+    }
+
+    if (wf_report) |report_status| {
+        scheduler.send(.{ .report = .{ .run = index, .status = report_status } }) catch |err| {
+            std.log.warn("subagents: workflow report for {s} failed: {t}", .{ owner, err });
         };
     }
 
@@ -5143,6 +5159,23 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
         std.log.warn("subagents: workflow turn_ended for {s} failed: {t}", .{ owner, err });
     };
+}
+
+fn workflow_handoff_status(gpa: std.mem.Allocator, full_text: []const u8) run_module.Report {
+    if (full_text.len == 0) return .pass;
+    const Parsed = struct {
+        ok: ?bool = null,
+        status: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Parsed, gpa, full_text, .{
+        .ignore_unknown_fields = true,
+    }) catch return .pass;
+    defer parsed.deinit();
+    if (parsed.value.status) |s| {
+        if (std.mem.eql(u8, s, "blocked")) return .blocked;
+    }
+    if (parsed.value.ok == false) return .issues;
+    return .pass;
 }
 
 fn fail_inline_stage(

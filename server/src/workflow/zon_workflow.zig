@@ -1178,6 +1178,7 @@ fn compile_spec(
             "  end\n" ++
             "end\n" ++
             "if _cur == \"block\" then _status = \"blocked\" end\n" ++
+            "if _status == \"done\" then _feedback = \"\" end\n" ++
             "return json.encode({\n" ++
             "  ok = (_status == \"done\"),\n" ++
             "  status = _status,\n" ++
@@ -1223,13 +1224,18 @@ fn emit_before_hook(
     stage: StageSpec,
 ) error{OutOfMemory}!void {
     const before_src = stage.before orelse return;
+    try out.appendSlice(gpa, "    local _before_task = ctx.task\n");
     try out.appendSlice(gpa, "    local _before_res = ");
     try emit_callback_call(gpa, out, before_src, "ctx, args, cb", "ctx, args, cb");
     try out.appendSlice(
         gpa,
-        "\n    if type(_before_res) == \"string\" then _task = _before_res end\n",
+        "\n    if type(_before_res) == \"string\" then\n" ++
+            "      _task = _before_res\n" ++
+            "      ctx.task = _before_res\n" ++
+            "    elseif ctx.task ~= _before_task and type(ctx.task) == \"string\" then\n" ++
+            "      _task = ctx.task\n" ++
+            "    end\n",
     );
-    try out.appendSlice(gpa, "    if ctx.task then _task = ctx.task end\n");
 }
 
 fn emit_transition(
@@ -1246,6 +1252,14 @@ fn emit_transition(
         try emit_callback_call(gpa, out, val_src, "ctx, result, ok, cb", call_args);
         try out.appendSlice(gpa, "\n    _stage_ok = (_val == true)\n");
     }
+    try out.appendSlice(
+        gpa,
+        "    if _stage_ok then\n" ++
+            "      _feedback = \"\"\n" ++
+            "    elseif _feedback == \"\" and _prev ~= \"\" then\n" ++
+            "      _feedback = _prev\n" ++
+            "    end\n",
+    );
     if (stage.next) |next_src| {
         try out.appendSlice(gpa, "    local _routed = ");
         const call_args = try std.fmt.allocPrint(gpa, "ctx, {s}, _stage_ok, cb", .{result_var});
@@ -1849,6 +1863,11 @@ fn emit_parallel_stage(
     try out.appendSlice(gpa, "    _outputs[");
     try append_lua_string(gpa, out, stage.id);
     try out.appendSlice(gpa, "] = _joined\n");
+    try out.appendSlice(gpa, "    if _winner then _runs[");
+    try append_lua_string(gpa, out, stage.id);
+    try out.appendSlice(gpa, "] = _winner elseif _last_run and _last_run ~= \"\" then _runs[");
+    try append_lua_string(gpa, out, stage.id);
+    try out.appendSlice(gpa, "] = _last_run end\n");
     try out.appendSlice(gpa, "    _prev = _joined\n");
     try out.appendSlice(
         gpa,
@@ -1906,7 +1925,8 @@ fn emit_loop_stage(
             "    local _until_met = false\n" ++
             "    local _loop_parts = {}\n" ++
             "    local _loop_fails = {}\n" ++
-            "    local _loop_res = {}\n",
+            "    local _loop_res = {}\n" ++
+            "    local _loop_run = nil\n",
     );
     const max_line = try std.fmt.allocPrint(gpa, "    local _max_iter = {d}\n", .{max_iter});
     defer gpa.free(max_line);
@@ -1971,7 +1991,9 @@ fn emit_loop_stage(
         gpa,
         "    if not _stage_ok then _feedback = table.concat(_loop_fails, \"\\n\") end\n",
     );
-    try emit_transition(gpa, out, stage, "_loop_res");
+    var loop_transition_stage = stage;
+    loop_transition_stage.validate = null;
+    try emit_transition(gpa, out, loop_transition_stage, "_loop_res");
 }
 
 fn emit_loop_body(
@@ -2009,9 +2031,11 @@ fn emit_loop_body(
                 "      local _iter_ok = _run_ok(_lr, \"workflow\")\n",
         );
     } else if (stage.role) |role| {
-        try out.appendSlice(gpa, "      local _ls = subagent.");
-        try out.appendSlice(gpa, @tagName(role));
-        try out.appendSlice(gpa, "{ task = _tpl(");
+        const reuse_worktree = stage.foreach == null and
+            (stage.worktree orelse false) and
+            reworks_in_place(role) and
+            is_local_target(eff_target);
+        try out.appendSlice(gpa, "      local _lcall = { task = _tpl(");
         try append_lua_string(gpa, out, stage.task.?);
         try out.appendSlice(
             gpa,
@@ -2034,9 +2058,19 @@ fn emit_loop_body(
             stage.commands,
             stage.skills,
         );
+        try out.appendSlice(gpa, " }\n");
+        if (reuse_worktree) {
+            try out.appendSlice(
+                gpa,
+                "      if _loop_run and _loop_run ~= \"\" then _lcall.rework = _loop_run end\n",
+            );
+        }
+        try out.appendSlice(gpa, "      local _ls = subagent.");
+        try out.appendSlice(gpa, @tagName(role));
         try out.appendSlice(
             gpa,
-            " }\n" ++
+            "(_lcall)\n" ++
+                "      _loop_run = _ls.run\n" ++
                 "      _last_run = _ls.run\n" ++
                 "      local _lw = wait{ runs = { _ls.run } }\n" ++
                 "      local _lr = (_lw and _lw.runs and _lw.runs[1]) or {}\n" ++
@@ -2075,8 +2109,8 @@ fn emit_loop_body(
             gpa,
             out,
             val_src,
-            "res, ok, ctx, args, cb",
-            "_lr, _iter_ok, ctx, args, cb",
+            "ctx, result, ok, cb, res",
+            "ctx, _lr, _iter_ok, cb, _lr",
         );
         try out.appendSlice(
             gpa,

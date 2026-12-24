@@ -18,17 +18,24 @@ Always inspect existing workflows first:
 return { catalog = workflow.catalog{} }
 -- Filter by tag, substring, or tier ("project" | "user" | "bundled"):
 return { review_wfs = workflow.catalog{tag = "review"} }
+-- Inspect one workflow's full input contract & call signature without reading source:
+return { lane = workflow.catalog{match = "lane"} }
 ```
 
 Resolution precedence (first match wins; syntax errors fail closed without silent fallback):
 1. **Project:** `<workspace>/.ymir/workflows/<name>.{zon,lua}`
 2. **User:** `~/.ymir/workflows/<name>.{zon,lua}`
-3. **Bundled Tier-3 `.zon` defaults:** `design`, `docs`, `fanout`, `investigate`,
-   `issue_factory`, `lane`, `review`, `review_panel`, `solo`, `tdd`.
-
+3. **Bundled Tier-3 `.zon` defaults (15):** `adversarial`, `debate`, `design`, `docs`, `fanout`,
+   `investigate`, `issue_factory`, `judge`, `lane`, `pipeline`, `race`, `review`, `review_panel`,
+   `solo`, `tdd`.
 Run any workflow from codemode:
 ```lua
-local w = workflow.start{name = "lane", args = {task = "Implement feature X"}}
+local w = workflow.start{
+  name = "lane",
+  args = {task = "Implement feature X"},
+  -- Optional: pre-load live read-only queries before each stage so children skip discovery:
+  context = {src = read{path = "src/foo.zig", lines = {1, 80}}},
+}
 -- Manage runs under workflow.* (no global subagent in codemode):
 -- workflow.wait{ids = {w.run}}, workflow.status{id = w.run}, workflow.cancel{id = w.run},
 -- workflow.handoff{id = w.run}, workflow.list{}, workflow.cleanup{}, workflow.resume{ref = w.run},
@@ -45,17 +52,17 @@ Unknown fields are rejected at load time.
 - `when`: **skill-like trigger hint** telling models when to route a task to this workflow
 - `tags`: list of short discovery tags (`.{ "code", "review" }`, max 16)
 - `inputs`: declared args `.{ .{ .name = "task", .description = "...", .required = true, .default = "..." } }` (max 16)
+- `agent_defaults`: workflow-wide agent defaults inherited by all `.agent` stages and `.parallel` branches (`.model`, `.effort`, `.specialization`, `.instructions`, `.prompt_mode` [`.append`|`.replace`], `.commands`, `.skills`)
 - `callbacks`: optional relative `.lua` filename in the same `.ymir/workflows/` folder (no `/` or `..`, no symlinks). Its returned table is bound as `cb` in all stage callbacks.
 - `target`: default execution target (`"local"` or remote host/endpoint string)
 - `@"inline"`: `true` to run stages inline in the caller session (default `false`)
 - `max_revisions`: max re-visits to any stage (`0..10`, default `2`)
 - `entry`: starting stage id (defaults to `stages[0].id`)
 - `stages`: non-empty list of stages (max `32`)
-
 ### Stage kinds (`StageKind`)
 1. **`.agent`** — spawn an isolated agent (agent ends with `done{}`):
    - Required: `id`, `kind = .agent`, `role` (`.code`|`.fix`|`.review`|`.investigate`|`.design`|`.docs`|`.eval`|`.summarize`), `task`
-   - Optional: `of` (stage id to review/continue), `model`, `effort` (`.low`|`.medium`|`.high`|`.xhigh`), `worktree`, `target`, `before`, `validate`, `next`, `on_ok` (`"done"`), `on_fail` (`"block"`)
+   - Optional: `of` (stage id to review/continue), `model`, `effort` (`.low`|`.medium`|`.high`|`.xhigh`), `worktree`, `target`, `specialization`, `instructions`, `prompt_mode` (`.append`|`.replace`), `commands`, `skills`, `timeout_ms`, `before`, `validate`, `next`, `on_ok` (`"done"`), `on_fail` (`"block"`)
    - Rework: when an edge goes back to a `.code`, `.fix`, `.design` or `.docs` stage, the stage resumes its earlier run on the same branch with `{feedback}`. If that run cannot resume, a new run starts from its branch; its task names the branch and asks for the feedback only. The stage must end with `done{}` again: the report of the last turn does not count. A `.review` or `.eval` stage always starts a new run.
 2. **`.workflow`** — invoke a **nested workflow** (depth cap 8):
    - Required: `id`, `kind = .workflow`, `workflow = "<name>"`
@@ -70,9 +77,8 @@ Unknown fields are rejected at load time.
    - Required: `question`
    - Optional: `options` (up to 8 strings), `approve` (default: `options[0]` or `"approve"|"yes"|"ok"`), `before`, `validate`, `next`, `on_ok`, `on_fail`
 5. **`.parallel`** — fan-out branches awaited together:
-   - Required: `branches` (up to 16; each branch has `id` + either `role`+`task` OR nested `workflow`+`args`, plus optional `model`, `effort`, `worktree`, `target`)
-   - Optional: `policy` (`.all_ok` default | `.any_ok`), `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
-6. **`.script`** — pure deterministic Lua step (zero LLM cost):
+   - Required: `branches` (up to 16; each branch has `id` + either `role`+`task` OR nested `workflow`+`args`, plus optional `model`, `effort`, `worktree`, `target`, `specialization`, `instructions`, `prompt_mode`, `commands`, `skills`)
+   - Optional: `policy` (`.all_ok` default | `.any_ok`), `cancel_losers` (`true` cancels remaining branches once winner finishes), `timeout_ms`, `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
    - Required: `script` (Lua expression or block; has `ctx`, `args`, `cb`, `json`, `check`, `inspect_tree`, and all codemode data helpers `:filter`, `:map`, `:sort_by`, etc.)
    - Return boolean, `{ ok = bool, output = "..." }`, or any value (`nil` counts as ok)
 7. **`.loop`** — bounded loop (`max_iterations` default 10, max 64):

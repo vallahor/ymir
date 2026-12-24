@@ -47,6 +47,8 @@ const providers_descriptor = @import("../providers/descriptor.zig");
 const subagent_info = @import("../subagent/info.zig");
 const prices = @import("../spend/prices.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
+const workflow_check_hook = @import("../workflow/check_hook.zig");
+const workflow_runtime = @import("../workflow/runtime.zig");
 const Run = run_module.Run;
 
 /// Bell ports one ring reaches at most.
@@ -310,6 +312,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .io = h.io,
         .pricer = if (project.ymir_db != null) project.db_pricer.pricer() else .none,
         .alone = .{ .context = project, .alone_fn = project_is_alone },
+        .workflow_hooks = .{ .ctx = project, .run_check = run_workflow_check },
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
@@ -512,6 +515,43 @@ fn is_alone(h: *Host, project: *const Project) bool {
 fn project_is_alone(context: *const anyopaque) bool {
     const project: *const Project = @ptrCast(@alignCast(context));
     return is_alone(project.h, project);
+}
+fn run_workflow_check(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    target: Scheduler.CheckTarget,
+) workflow_runtime.CallbackError!Scheduler.CheckResult {
+    const project: *Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    var work_dir = project.scheduler.options.project_root;
+    var base_commit: []const u8 = "";
+    if (target.child_id.len > 0) {
+        if (project.scheduler.actor.find(target.child_id)) |ci| {
+            const r = project.scheduler.actor.get(ci);
+            if (r.wt_path.len > 0) {
+                work_dir = r.wt_path;
+            } else if (r.cwd.len > 0) {
+                work_dir = r.cwd;
+            }
+            if (r.wt_base.len > 0) base_commit = r.wt_base;
+        } else if (db_module.run_get(project.db, arena, target.child_id) catch null) |found| {
+            if (found.wt_path.len > 0) {
+                work_dir = found.wt_path;
+            } else if (found.cwd.len > 0) {
+                work_dir = found.cwd;
+            }
+            if (found.wt_base.len > 0) base_commit = found.wt_base;
+        }
+    }
+    return workflow_check_hook.run(arena, .{
+        .io = h.io,
+        .clock = h.config.clock,
+        .project_root = project.scheduler.options.project_root,
+        .work_dir = work_dir,
+        .base_commit = base_commit,
+        .home = h.config.home,
+        .env = h.config.subagent_env,
+    });
 }
 
 /// Whether a `request` row's `sender` or `run` belongs to this host's sessions or subagents.

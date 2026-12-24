@@ -636,6 +636,7 @@ const RACE_ZON =
     \\            .id = "review",
     \\            .kind = .agent,
     \\            .role = .review,
+    \\            .of = "contest",
     \\            .task = "Review race winner for: {task}\n\nWinner:\n{stage.contest}",
     \\            .on_ok = "done",
     \\            .on_fail = "block",

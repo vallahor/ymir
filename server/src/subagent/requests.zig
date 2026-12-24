@@ -262,20 +262,47 @@ pub fn serve_with(scheduler: *Scheduler, housekeeper: ?Housekeeper) Scheduler.Er
                 .id = row.seq,
                 .text = row.body,
             };
-            if (try dispatch(scheduler, arena, call, housekeeper)) |reply| {
-                try answer(scheduler, arena, row.sender, row.seq, reply);
+            const maybe_reply = dispatch(scheduler, arena, call, housekeeper) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                std.log.warn(
+                    "subagents: request seq {d} from {s} failed: {t}",
+                    .{ row.seq, row.sender, err },
+                );
+                const msg = arena.print("request failed: {t}", .{err}) catch "request failed";
+                break :blk Reply{ .ok = false, .@"error" = msg };
+            };
+            if (maybe_reply) |reply| {
+                answer(scheduler, arena, row.sender, row.seq, reply) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    std.log.warn(
+                        "subagents: reply to seq {d} ({s}) failed: {t}",
+                        .{ row.seq, row.sender, err },
+                    );
+                };
             }
             continue;
         }
         const why = if (op == .cleanup_resolve)
-            try handle_cleanup(scheduler, arena, row)
+            handle_cleanup(scheduler, arena, row) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                std.log.warn(
+                    "subagents: cleanup_resolve seq {d} failed: {t}",
+                    .{ row.seq, err },
+                );
+                break :blk arena.print("cleanup request failed: {t}", .{err}) catch
+                    "cleanup request failed";
+            }
         else
             try arena.print("unknown request {s}", .{row.op});
         if (row.reply.len == 0) continue;
-        try db_module.reply_row_put(scheduler.db, row.reply, if (why.len == 0)
+        db_module.reply_row_put(scheduler.db, row.reply, if (why.len == 0)
             "ok"
         else
-            why, scheduler.clock.wall_ms());
+            why, scheduler.clock.wall_ms()) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.log.warn("subagents: cleanup reply {s} failed: {t}", .{ row.reply, err });
+            continue;
+        };
         if (scheduler.options.ring) |r| r.ring_fn(r.context, row.sender);
     }
     return @intCast(rows.len);
@@ -1426,6 +1453,50 @@ test "subagents requests: main resuming orphaned grandchild reparents it to main
     defer reply2.deinit(gpa);
     try testing.expect(std.mem.find(u8, reply2.text, "\"ok\":true") != null);
     try testing.expectEqualStrings("yw_o2_done", s.actor.get(1).parent);
+}
+
+test "subagents requests: serve_with isolates per-row dispatch errors without dropping later replies" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 100 };
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+
+    // Create a broken workflow_run_meta object (wrong schema) so row 1 fails with BadRow in handle(.start),
+    // while row 2 is a normal cancel request that must still receive a reply instead of timing out with NoReply.
+    try t.db.exec("CREATE TABLE workflow_run_meta(broken INT)");
+    const bad_wf = try send(t.db, gpa, "sup:s1", .{
+        .kind = .start,
+        .run = .{
+            .id = "yw_bad_wf",
+            .parent = "sup:s1",
+            .role = .workflow,
+            .workflow_code = "return 'ok'",
+        },
+    }, 100);
+    const second_call = try send(t.db, gpa, "sup:s1", .{
+        .kind = .cancel,
+        .id = "yw_missing",
+    }, 101);
+
+    try testing.expectEqual(@as(u32, 2), try serve(&s));
+
+    var r1 = (try db_module.reply_take(t.db, gpa, bad_wf)).?;
+    defer r1.deinit(gpa);
+    try testing.expect(std.mem.find(u8, r1.text, "\"ok\":false") != null);
+    try testing.expect(std.mem.find(u8, r1.text, "request failed:") != null);
+
+    var r2 = (try db_module.reply_take(t.db, gpa, second_call)).?;
+    defer r2.deinit(gpa);
+    try testing.expect(std.mem.find(u8, r2.text, "\"ok\":false") != null);
 }
 
 fn run_rows(db: Db, id: []const u8) !i64 {

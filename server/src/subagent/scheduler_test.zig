@@ -3041,7 +3041,7 @@ test "subagents scheduler: workflow tell formats TOON and caps parent mail at 4 
     );
     try testing.expect(std.mem.find(u8, mail_text, "truncated") != null);
     try testing.expect(
-        std.mem.find(u8, mail_text, "db{from=\"runs\",where={id=\"yw_big_out\"}}") != null,
+        std.mem.find(u8, mail_text, "db{from=\"runs\"}:where{id=\"yw_big_out\"}") != null,
     );
 }
 

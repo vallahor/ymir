@@ -7443,3 +7443,292 @@ test "project_workflows: is_template_path_for_name and is_template_name cover al
     try testing.expect(!try is_tpl(gpa, io, ws_path, home_path, "ad_hoc_inline"));
     try testing.expect(!try is_tpl(gpa, io, ws_path, home_path, "sub/zig_lane"));
 }
+
+test "workflow audit: replay resets instruction budget across completed steps" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    // 8 sequential steps with a tiny per-step budget (2000): would exceed 2000 cumulatively
+    // without per-replayed-step budget reset, while an infinite loop still trips BUDGET_TEXT.
+    const multi_code =
+        \\local sum = 0
+        \\for i = 1, 8 do
+        \\  local s = subagent.code{ task = "step " .. i, worktree = false }
+        \\  local w = wait{ runs = { s.run } }
+        \\  local x = 0
+        \\  for j = 1, 60 do x = x + j end
+        \\  sum = sum + x
+        \\end
+        \\return json.encode({ ok = true, sum = sum })
+    ;
+    const wf = try make_workflow("yw_0000000000001901", "session:s1", "budget-replay", multi_code);
+    const wf_idx = try s.start(wf);
+    for (0..8) |i| {
+        const cid = rig.runners.spawned.items[i];
+        const cidx = s.actor.find(cid).?;
+        try s.send(.{ .report = .{ .run = cidx, .status = .pass } });
+        try s.send(.{ .turn_ended = .{ .run = cidx, .end = .{ .done = "ok" } } });
+    }
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.Report.pass, s.actor.get(wf_idx).report);
+}
+
+test "workflow audit: completion mail status matches structured JSON (pass, issues, blocked)" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    // 1. Passing workflow whose output quotes `"ok":false` must still report `.pass`.
+    const pass_code =
+        \\return json.encode({ ok = true, status = "done", output = 'quoted "ok":false text' })
+    ;
+    const wf_pass = try make_workflow("yw_0000000000001902", "sup:s_pass", "wf-pass", pass_code);
+    const pass_idx = try s.start(wf_pass);
+    try testing.expectEqual(run_module.State.done, s.actor.get(pass_idx).state);
+    try testing.expectEqual(run_module.Report.pass, s.actor.get(pass_idx).report);
+    const pass_mails = try subagents_db.mail_take(rig.t.db, gpa, "sup:s_pass", 4);
+    defer subagents_db.Mail.free_all(gpa, pass_mails);
+    try testing.expectEqual(@as(usize, 1), pass_mails.len);
+    try testing.expectEqual(subagents_db.EndStatus.pass, pass_mails[0].child_end.?.status);
+
+    // 2. Workflow returning ok = false reports `.issues`.
+    const fail_code =
+        \\return json.encode({ ok = false, status = "failed", output = "nope" })
+    ;
+    const wf_fail = try make_workflow("yw_0000000000001903", "sup:s_fail", "wf-fail", fail_code);
+    const fail_idx = try s.start(wf_fail);
+    try testing.expectEqual(run_module.Report.issues, s.actor.get(fail_idx).report);
+    const fail_mails = try subagents_db.mail_take(rig.t.db, gpa, "sup:s_fail", 4);
+    defer subagents_db.Mail.free_all(gpa, fail_mails);
+    try testing.expectEqual(@as(usize, 1), fail_mails.len);
+    try testing.expectEqual(subagents_db.EndStatus.issues, fail_mails[0].child_end.?.status);
+
+    // 3. Workflow returning status = "blocked" reports `.blocked`.
+    const blk_code =
+        \\return json.encode({ ok = false, status = "blocked", output = "needs approval" })
+    ;
+    const wf_blk = try make_workflow("yw_0000000000001904", "sup:s_blk", "wf-blk", blk_code);
+    const blk_idx = try s.start(wf_blk);
+    try testing.expectEqual(run_module.Report.blocked, s.actor.get(blk_idx).report);
+    const blk_mails = try subagents_db.mail_take(rig.t.db, gpa, "sup:s_blk", 4);
+    defer subagents_db.Mail.free_all(gpa, blk_mails);
+    try testing.expectEqual(@as(usize, 1), blk_mails.len);
+    try testing.expectEqual(subagents_db.EndStatus.blocked, blk_mails[0].child_end.?.status);
+}
+
+test "workflow audit: child_end mail to workflow is settled and mode=any does not busy-loop" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    // Stage 1 finishes a child (producing a child_end mail to wf); Stage 2 waits with mode="any".
+    const code =
+        \\local s1 = subagent.code{ task = "prep", worktree = false }
+        \\local _ = wait{ runs = { s1.run } }
+        \\local a = subagent.code{ task = "race a", worktree = false }
+        \\local b = subagent.code{ task = "race b", worktree = false }
+        \\local w = wait{ runs = { a.run, b.run }, mode = "any" }
+        \\local inbox = state.mail()
+        \\return json.encode({ ok = true, mail_count = #inbox, winner = w.runs[1].id })
+    ;
+    const wf_id = "yw_0000000000001905";
+    const wf = try make_workflow(wf_id, "sup:s1", "settle-race", code);
+    const wf_idx = try s.start(wf);
+
+    // Finish stage 1 child.
+    const c1_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .report = .{ .run = c1_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = c1_idx, .end = .{ .done = "prep ok" } } });
+
+    // Workflow is now sleeping on mode="any" for a and b.
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+    // Verify child_end mail to workflow was settled (read = 1, delivered > 0).
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT read, delivered FROM mail WHERE recipient = ?1 AND kind = 'child_end'",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, wf_id);
+        try testing.expect(try stmt.step());
+        try testing.expectEqual(@as(i64, 1), stmt.column_int(0));
+        try testing.expect(stmt.column_int(1) > 0);
+    }
+
+    // Calling check_mail must NOT spuriously wake the workflow while a and b are still running.
+    const attempts_before = s.actor.get(wf_idx).attempts;
+    try s.check_mail();
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(attempts_before, s.actor.get(wf_idx).attempts);
+
+    // Finish branch a -> workflow completes and state.mail() still sees child_end rows.
+    const ca_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .report = .{ .run = ca_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = ca_idx, .end = .{ .done = "a won" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"mail_count\":2") != null);
+}
+
+test "workflow audit: verb msg rings recipient bell" {
+    const gpa = testing.allocator;
+    const RingSpy = struct {
+        targets: std.ArrayList([]u8) = .empty,
+        gpa: std.mem.Allocator,
+
+        fn ring_fn(ctx: *anyopaque, target: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const dup = self.gpa.dupe(u8, target) catch return;
+            self.targets.append(self.gpa, dup) catch self.gpa.free(dup);
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.targets.items) |t| self.gpa.free(t);
+            self.targets.deinit(self.gpa);
+        }
+    };
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var spy: RingSpy = .{ .gpa = gpa };
+    defer spy.deinit();
+
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    s.options.ring = .{ .context = &spy, .ring_fn = RingSpy.ring_fn };
+
+    const code =
+        \\local res = msg{ to = "sup:s_ring", text = "hello parent" }
+        \\return json.encode({ ok = res.ok, to = res.to })
+    ;
+    const wf = try make_workflow("yw_0000000000001906", "sup:s_ring", "ring-msg", code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+
+    var rung_parent = false;
+    for (spy.targets.items) |target| {
+        if (std.mem.eql(u8, target, "sup:s_ring")) rung_parent = true;
+    }
+    try testing.expect(rung_parent);
+}
+
+test "workflow audit: zon before callback return string overrides _task and stale feedback clears on pass" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const zon_src =
+        \\.{
+        \\    .name = "before_and_feedback",
+        \\    .max_revisions = 2,
+        \\    .entry = "implement",
+        \\    .stages = .{
+        \\        .{
+        \\            .id = "implement",
+        \\            .kind = .agent,
+        \\            .role = .code,
+        \\            .worktree = false,
+        \\            .before = "return 'REWRITTEN: ' .. ctx.task",
+        \\            .task = "{task}",
+        \\            .on_ok = "review",
+        \\            .on_fail = "block",
+        \\        },
+        \\        .{
+        \\            .id = "review",
+        \\            .kind = .agent,
+        \\            .role = .review,
+        \\            .of = "implement",
+        \\            .task = "review: {task}",
+        \\            .on_ok = "done",
+        \\            .on_fail = "implement",
+        \\        },
+        \\    },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, zon_src, "before_and_feedback.zon");
+    defer compiled.deinit(gpa);
+    try testing.expect(compiled == .ok);
+
+    var wf = try make_workflow(
+        "yw_0000000000001907",
+        "sup:s_bf",
+        "before-feedback",
+        compiled.ok,
+    );
+    try wf.set(gpa, "workflow_args", "{\"task\":\"orig\"}");
+    const wf_idx = try s.start(wf);
+
+    // 1. Implement must receive the string returned by `before` (not overwritten by old ctx.task).
+    const impl_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try testing.expect(std.mem.endsWith(u8, s.actor.get(impl_idx).task, "\n\nREWRITTEN: orig"));
+    try s.send(.{ .report = .{ .run = impl_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = impl_idx, .end = .{ .done = "v1" } } });
+
+    // 2. Review #1 rejects with blockers -> triggers rework.
+    const rev1_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .report = .{ .run = rev1_idx, .status = .issues } });
+    try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "STALE_BLOCKER_TEXT" } } });
+
+    // 3. Implement rework passes.
+    try s.send(.{ .report = .{ .run = impl_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = impl_idx, .end = .{ .done = "v2" } } });
+
+    // 4. Review #2 approves -> final result has ok=true AND feedback="" (no STALE_BLOCKER_TEXT).
+    const rev2_idx = s.actor.find(rig.runners.spawned.items[rig.runners.spawned.items.len - 1]).?;
+    try s.send(.{ .report = .{ .run = rev2_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = rev2_idx, .end = .{ .done = "approved" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.Report.pass, s.actor.get(wf_idx).report);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"ok\":true") != null);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"feedback\":\"\"") != null);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "STALE_BLOCKER_TEXT") == null);
+}
+
+test "workflow audit: loop validate receives ctx/result/ok/res once per iteration without post-loop error" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const zon_src =
+        \\.{
+        \\    .name = "loop_validate_sig",
+        \\    .max_revisions = 0,
+        \\    .stages = .{
+        \\        .{
+        \\            .id = "iterate",
+        \\            .kind = .loop,
+        \\            .until_expr = "ctx.last_ok == true",
+        \\            .max_iterations = 3,
+        \\            .role = .fix,
+        \\            .worktree = false,
+        \\            .task = "iter {index}",
+        \\            .validate = "return ok and result.state == 'done' and res.state == 'done'",
+        \\            .on_ok = "done",
+        \\            .on_fail = "block",
+        \\        },
+        \\    },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, zon_src, "loop_validate_sig.zon");
+    defer compiled.deinit(gpa);
+    try testing.expect(compiled == .ok);
+
+    const wf = try make_workflow("yw_0000000000001908", "sup:s_lv", "loop-val", compiled.ok);
+    const wf_idx = try s.start(wf);
+    const c1_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .report = .{ .run = c1_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = c1_idx, .end = .{ .done = "green" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"ok\":true") != null);
+}
