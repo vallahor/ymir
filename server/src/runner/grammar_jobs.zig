@@ -37,6 +37,9 @@ census: census_module.Census = .{ .languages = &.{}, .files = 0, .truncated = fa
 census_mutex: std.Io.Mutex = .init,
 /// Set when the census state is `ended`: a first system text waits on it a bounded time.
 census_done: std.Io.Event = .unset,
+/// Pinned grammar names installed while the census ran; applied under `census_mutex` at end.
+pending_installed: [DOWNLOADS_MAX][]const u8 = @splat(""),
+pending_installed_count: u8 = 0,
 /// The JSON-RPC ids of the status requests that wait for the census; owned by `gpa`.
 waiting: std.ArrayList([]u8) = .empty,
 
@@ -149,11 +152,16 @@ fn run_census(jobs: *Jobs) void {
     };
     const wake = jobs.wake;
     {
-        // An install that ended while the census ran shows: the store has its library now, and
-        // `mark_installed` waits for this lock.
+        // Apply any installs recorded while the census ran without calling into `store.mutex`,
+        // so `mark_installed` on the runner loop never stalls behind a download or compile.
         jobs.census_mutex.lockUncancelable(jobs.io);
         defer jobs.census_mutex.unlock(jobs.io);
-        if (jobs.store) |store| census_module.classify(jobs.census.languages, store);
+        for (jobs.pending_installed[0..jobs.pending_installed_count]) |name| {
+            for (jobs.census.languages) |*language| {
+                if (std.mem.eql(u8, language.name, name)) language.status = .installed;
+            }
+        }
+        jobs.pending_installed_count = 0;
         jobs.census_state.store(.ended, .release);
     }
     jobs.census_done.set(jobs.io);
@@ -204,8 +212,17 @@ pub fn release_install(jobs: *Jobs) void {
 pub fn mark_installed(jobs: *Jobs, name: []const u8) void {
     jobs.census_mutex.lockUncancelable(jobs.io);
     defer jobs.census_mutex.unlock(jobs.io);
-    // A census that runs classifies again under this lock at its end.
-    if (jobs.census_state.load(.acquire) != .ended) return;
+    if (jobs.census_state.load(.acquire) != .ended) {
+        const current = jobs.pending_installed[0..jobs.pending_installed_count];
+        for (current) |existing| {
+            if (std.mem.eql(u8, existing, name)) return;
+        }
+        if (jobs.pending_installed_count < DOWNLOADS_MAX) {
+            jobs.pending_installed[jobs.pending_installed_count] = name;
+            jobs.pending_installed_count += 1;
+        }
+        return;
+    }
     for (jobs.census.languages) |*language| {
         if (std.mem.eql(u8, language.name, name)) language.status = .installed;
     }
@@ -237,12 +254,9 @@ pub fn capabilities(
         snapshot.languages = languages[0..count];
     }
     if (jobs.store) |store| {
-        // An install holds the store for a download or a compile: the copy shows the statuses
-        // as they are, and the next system text (a fold, a rewind) shows the install.
-        if (store.mutex.tryLock()) {
-            store.mutex.unlock(jobs.io);
-            snapshot.refresh(store);
-        }
+        // An install holds the store for a download or a compile: `try_refresh` skips the store
+        // if locked (holding the lock across the whole refresh when acquired, zero TOCTOU).
+        snapshot.try_refresh(store);
     }
     return census_module.format_capabilities(buffer, snapshot);
 }

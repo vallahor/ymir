@@ -166,8 +166,25 @@ pub const Census = struct {
     /// Classifies the languages again and reads the store's user facts again: an install, a
     /// new user grammar, or a custom outline that a load found invalid since the census.
     pub fn refresh(census: *Census, store: ?*Store) void {
-        if (store) |grammar_store| classify(census.languages, grammar_store);
-        mark_forms(census.languages, store, if (census.config) |*loaded| loaded else null);
+        const config = if (census.config) |*loaded| loaded else null;
+        if (store) |grammar_store| {
+            grammar_store.mutex.lockUncancelable(grammar_store.io);
+            defer grammar_store.mutex.unlock(grammar_store.io);
+            classify_locked(census.languages, grammar_store);
+            mark_forms_locked(census.languages, grammar_store, config);
+        } else {
+            mark_forms_locked(census.languages, null, config);
+        }
+    }
+
+    /// Same as `refresh`, skipping the store when an install currently holds `store.mutex`.
+    /// Holds `store.mutex` across the whole refresh so no install can interleave.
+    pub fn try_refresh(census: *Census, store: *Store) void {
+        if (!store.mutex.tryLock()) return;
+        defer store.mutex.unlock(store.io);
+        const config = if (census.config) |*loaded| loaded else null;
+        classify_locked(census.languages, store);
+        mark_forms_locked(census.languages, store, config);
     }
 };
 
@@ -202,23 +219,75 @@ pub fn non_code_of(
     try list.appendSlice(arena, NON_CODE_EXTENSIONS);
     for ([_]?[]const u8{ home, root }) |maybe_base| {
         const base = maybe_base orelse continue;
-        const path = try std.fs.path.join(arena, &.{ base, ".ymir", "syntax", "non_code.zon" });
-        const limit: Io.Limit = .limited(NON_CODE_BYTES_MAX);
-        const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, limit) catch continue;
-        const source = try arena.dupeSentinel(u8, bytes, 0);
-        var diagnostics: std.zon.parse.Diagnostics = undefined;
-        const added = std.zon.parse.fromSlice([]const []const u8, .{
-            .gpa = arena,
-            .arena = arena,
-            .source = source,
-            .diagnostics = &diagnostics,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ParseZon => continue,
-        };
-        try list.appendSlice(arena, added);
+        if (try read_confined_non_code(io, arena, base)) |bytes| {
+            try append_non_code_zon(arena, bytes, &list);
+        }
     }
     return list.items;
+}
+
+fn append_non_code_zon(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+    list: *std.ArrayList([]const u8),
+) error{OutOfMemory}!void {
+    const source = try arena.dupeSentinel(u8, bytes, 0);
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const added = std.zon.parse.fromSlice([]const []const u8, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = source,
+        .diagnostics = &diagnostics,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => return,
+    };
+    try list.appendSlice(arena, added);
+}
+
+fn path_confined_under(candidate: []const u8, parent: []const u8) bool {
+    if (candidate.len <= parent.len) return false;
+    if (!std.mem.startsWith(u8, candidate, parent)) return false;
+    return candidate[parent.len] == '/' or candidate[parent.len] == '\\';
+}
+
+fn read_confined_non_code(
+    io: Io,
+    arena: std.mem.Allocator,
+    base_root: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (base_root.len == 0) return null;
+    var root_dir = Io.Dir.cwd().openDir(io, base_root, .{}) catch return null;
+    defer root_dir.close(io);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = root_dir.realPath(io, &root_buf) catch return null;
+    const root_real = root_buf[0..root_len];
+
+    var base_dir = root_dir.openDir(io, ".ymir/syntax", .{}) catch return null;
+    defer base_dir.close(io);
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = base_dir.realPath(io, &base_buf) catch return null;
+    const base_real = base_buf[0..base_len];
+    if (!path_confined_under(base_real, root_real)) return null;
+
+    var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target_len = base_dir.realPathFile(io, "non_code.zon", &target_buf) catch return null;
+    if (!path_confined_under(target_buf[0..target_len], base_real)) return null;
+
+    const st = base_dir.statFile(io, "non_code.zon", .{}) catch return null;
+    if (st.kind != .file) return null;
+
+    const bytes = base_dir.readFileAlloc(
+        io,
+        "non_code.zon",
+        arena,
+        .limited(@as(usize, NON_CODE_BYTES_MAX) + 1),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (bytes.len > NON_CODE_BYTES_MAX) return null;
+    return bytes;
 }
 
 pub const Error = std.mem.Allocator.Error || Stop.Error;
@@ -595,20 +664,26 @@ fn count_files(arena: std.mem.Allocator, files: []const File) error{OutOfMemory}
 /// not), or a user grammar for the extension, counts as installed. A built-in grammar stays
 /// built in.
 pub fn classify(languages: []Language, store: *Store) void {
+    store.mutex.lockUncancelable(store.io);
+    defer store.mutex.unlock(store.io);
+    classify_locked(languages, store);
+}
+
+fn classify_locked(languages: []Language, store: *Store) void {
     for (languages) |*language| {
         // `.installed` is decided again: a slot that failed since then reads no file.
         switch (language.status) {
             .builtin => {},
             .installed, .missing, .unknown => {
                 const known = grammars.known_of_id(language.name) orelse {
-                    const installed = store.has_installed(language.name);
+                    const installed = store.has_installed_locked(language.name);
                     language.status = if (installed) .installed else .unknown;
                     continue;
                 };
                 switch (known) {
                     .builtin => {},
                     .download => |download| {
-                        const installed = download_installed(store, download);
+                        const installed = download_installed_locked(store, download);
                         language.status = if (installed) .installed else .missing;
                     },
                 }
@@ -630,14 +705,24 @@ pub fn import_config_of(arena: std.mem.Allocator, io: Io, root: []const u8) Erro
 /// facts), an outline query, and an import rule (`config`; null: the default rules). The
 /// grammar's name is the user's folder when a user grammar has the language, else its id.
 pub fn mark_forms(languages: []Language, store: ?*Store, config: ?*const ImportConfig) void {
+    if (store) |grammar_store| {
+        grammar_store.mutex.lockUncancelable(grammar_store.io);
+        defer grammar_store.mutex.unlock(grammar_store.io);
+        mark_forms_locked(languages, grammar_store, config);
+    } else {
+        mark_forms_locked(languages, null, config);
+    }
+}
+
+fn mark_forms_locked(languages: []Language, store: ?*Store, config: ?*const ImportConfig) void {
     for (languages) |*language| {
         var id = language.name;
         // A user grammar that failed or went away since the last call marks nothing.
         language.local = false;
         language.custom_outline = false;
         if (store) |grammar_store| {
-            if (user_facts_of(grammar_store, language.name)) |facts| {
-                id = facts.id;
+            if (user_facts_of_locked(grammar_store, language.name)) |facts| {
+                if (facts.parser or facts.custom_outline) id = facts.id;
                 language.local = facts.parser;
                 language.custom_outline = facts.custom_outline;
             }
@@ -653,19 +738,21 @@ pub fn mark_forms(languages: []Language, store: ?*Store, config: ?*const ImportC
 }
 
 /// Whether the store reads a pinned grammar: by any extension of it, or by its library.
-fn download_installed(store: *Store, download: grammars.Download) bool {
+/// Caller holds `store.mutex`.
+fn download_installed_locked(store: *Store, download: grammars.Download) bool {
     for (grammars.DOWNLOADS.get(download).extensions) |extension| {
-        if (store.has_installed(extension)) return true;
+        if (store.has_installed_locked(extension)) return true;
     }
-    return store.has_library(download);
+    return store.has_library_locked(download);
 }
 
 /// The user grammar's facts for a language: by the census name of a language with no known
 /// grammar, else by any extension of the grammar (a user `meta.json` may name only one).
-fn user_facts_of(store: *Store, name: []const u8) ?Store.UserFacts {
-    const known = grammars.known_of_id(name) orelse return store.user_facts(name);
+/// Caller holds `store.mutex`.
+fn user_facts_of_locked(store: *Store, name: []const u8) ?Store.UserFacts {
+    const known = grammars.known_of_id(name) orelse return store.user_facts_locked(name);
     for (grammars.extensions_of(known)) |extension| {
-        if (store.user_facts(extension)) |facts| return facts;
+        if (store.user_facts_locked(extension)) |facts| return facts;
     }
     return null;
 }
@@ -1251,4 +1338,25 @@ test "census: a project non_code.zon adds extensions that get no grammar offer" 
         format_capabilities(&buffer, census),
     );
     try testing.expect(non_code(census.non_code, "PNG"));
+    // Home override works and a project symlink escaping the repo is ignored.
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_root = try home.dir.realPathFileAlloc(testing.io, ".", arena);
+    try home.dir.createDirPath(testing.io, ".ymir/syntax");
+    try home.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/syntax/non_code.zon",
+        .data = ".{ \"hs\" }\n",
+    });
+    const outside_path = try std.fs.path.join(arena, &.{ home_root, "outside.zon" });
+    try home.dir.writeFile(testing.io, .{
+        .sub_path = "outside.zon",
+        .data = ".{ \"gleam\" }\n",
+    });
+    try project.dir.deleteFile(testing.io, ".ymir/syntax/non_code.zon");
+    try project.dir.symLink(testing.io, outside_path, ".ymir/syntax/non_code.zon", .{});
+    census.non_code = try non_code_of(arena, testing.io, root, home_root);
+    try testing.expectEqualStrings(
+        APPROXIMATE_HEADER ++ "gleam",
+        format_capabilities(&buffer, census),
+    );
 }

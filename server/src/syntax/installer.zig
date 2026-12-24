@@ -404,11 +404,17 @@ pub fn present_grammar(store: *Store, extension: []const u8) ?Grammar {
 /// grammar that can be downloaded but is not installed does not count. Nothing is loaded.
 pub fn has_installed(store: *Store, extension: []const u8) bool {
     if (extension.len == 0) return false;
+    store.mutex.lockUncancelable(store.io);
+    defer store.mutex.unlock(store.io);
+    return store.has_installed_locked(extension);
+}
+
+/// Same as `has_installed`; the caller holds `store.mutex`.
+pub fn has_installed_locked(store: *Store, extension: []const u8) bool {
+    if (extension.len == 0) return false;
     var buffer: [4096]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const scratch = fixed.allocator();
-    store.mutex.lockUncancelable(store.io);
-    defer store.mutex.unlock(store.io);
     if (store.find_user(extension)) |index| {
         const slot = store.slots[index];
         // A user grammar with no parser of its own, or one that failed, reads no file.
@@ -453,6 +459,12 @@ pub fn user_facts(store: *Store, extension: []const u8) ?UserFacts {
     if (extension.len == 0) return null;
     store.mutex.lockUncancelable(store.io);
     defer store.mutex.unlock(store.io);
+    return store.user_facts_locked(extension);
+}
+
+/// Same as `user_facts`; the caller holds `store.mutex`.
+pub fn user_facts_locked(store: *Store, extension: []const u8) ?UserFacts {
+    if (extension.len == 0) return null;
     const index = store.find_user(extension) orelse return null;
     return store.user_slot_facts(store.slots[index]);
 }
@@ -512,6 +524,11 @@ fn user_slot_facts(store: *Store, slot: Slot) UserFacts {
 pub fn has_library(store: *Store, download: Download) bool {
     store.mutex.lockUncancelable(store.io);
     defer store.mutex.unlock(store.io);
+    return store.has_library_locked(download);
+}
+
+/// Same as `has_library`; the caller holds `store.mutex`.
+pub fn has_library_locked(store: *Store, download: Download) bool {
     // A slot that failed to load reads no file, with its library or not.
     if (store.download_failed(download)) return false;
     var buffer: [4096]u8 = undefined;
