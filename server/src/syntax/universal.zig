@@ -229,6 +229,9 @@ const AliasTarget = struct {
 
 pub const FileAliasMap = struct {
     entries: std.hash_map.String(AliasTarget) = .empty,
+    /// The lowering rule that found the aliases, from the runtime config: the call walk of the
+    /// same file reads its call nodes. Null: the rule of the embedded config.
+    lower: ?import_config.LowerRule = null,
 
     fn put_alias(
         self: *FileAliasMap,
@@ -1222,8 +1225,9 @@ pub fn extract_calls_with_config(
         &import_config.DEFAULT_CONFIG.alias_rules;
     const rule = lang_rule_for_path(path, config);
     const lower = lower_rule_of(if (rule) |*r| r else null, config);
-    const aliases =
+    var aliases =
         try extract_file_aliases_from_tree(arena, path, source, tree, alias_rules, &lower);
+    aliases.lower = lower;
     return extract_calls_with_aliases(arena, path, source, tree, defs, filter, &aliases);
 }
 
@@ -1243,8 +1247,10 @@ pub fn extract_calls_with_aliases(
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
     const blocks = try test_blocks_of(arena, path, source, tree);
-    const rule = lang_rule_for_path(path, null);
-    const lower = lower_rule_of(if (rule) |*r| r else null, null);
+    const lower = aliases.lower orelse lower: {
+        const rule = lang_rule_for_path(path, null);
+        break :lower lower_rule_of(if (rule) |*r| r else null, null);
+    };
     const file_mod = try file_module_name(arena, path);
     var local_top_fns: std.hash_map.String(void) = .empty;
     if (file_mod.len > 0 and defs.len > 0) {
@@ -1583,7 +1589,7 @@ pub fn walk_into_facts(
         &import_config.DEFAULT_CONFIG.alias_rules;
     const lower = lower_rule_of(rule_ptr, config);
     // One walk gives the imports and the aliases: the same rows as one walk for each.
-    var aliases: FileAliasMap = .{};
+    var aliases: FileAliasMap = .{ .lower = lower };
     var child_cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&child_cursor);
     var visited: u32 = 0;
@@ -2892,9 +2898,13 @@ fn lang_rule_for_path(
     path: []const u8,
     config: ?*const import_config.ImportConfig,
 ) ?import_config.LangRule {
-    const builtin = language_for_path(path).builtin orelse return null;
-    if (config) |cfg| return cfg.get(@tagName(builtin));
-    return import_config.ImportConfig.default_rule(@tagName(builtin));
+    // A built-in grammar keys its rule (`.zon` files read the `zig` rule); a downloaded or
+    // user-installed language keys it with its id.
+    const info = language_for_path(path);
+    const lang_id = if (info.builtin) |builtin| @tagName(builtin) else info.id;
+    if (lang_id.len == 0) return null;
+    if (config) |cfg| return cfg.get(lang_id);
+    return import_config.ImportConfig.default_rule(lang_id);
 }
 
 const CALLEE_WRAPPER_KINDS = std.StaticStringMap(void).initComptime(.{

@@ -2075,3 +2075,51 @@ test "universal: universal.zig has no per-language import switch or call node ta
         return error.TestUnexpectedResult;
     try std.testing.expect(pairs_at < switch_at and switch_at < pairs_end);
 }
+
+test "universal: imports.zon override of call_nodes drives the call rows with no rebuild" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cfg = try import_config.ImportConfig.load_default(arena);
+    var faults: std.ArrayList(import_config.Fault) = .empty;
+    const override: [:0]const u8 =
+        \\.{ .languages = .{
+        \\    .{ .lang = "go", .lower = .{ .call_nodes = .{"composite_literal"} } },
+        \\    .{ .prefilter_tokens = .{"x"} },
+        \\} }
+    ;
+    try cfg.merge_zon(arena, import_config.OVERRIDE_REL_PATH, override, &faults);
+    try std.testing.expectEqual(1, faults.items.len);
+
+    const source = "package main\nfunc f() {\n\t_ = Box{1}\n\tg()\n}\n";
+    const tree = universal.parse_tree(.go, source) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+    const embedded = try universal.extract_calls(arena, "main.go", source, tree, &.{});
+    try std.testing.expectEqual(1, embedded.len);
+    try std.testing.expectEqualStrings("g", embedded[0].callee);
+
+    const direct = try universal.extract_calls_with_config(
+        arena,
+        "main.go",
+        source,
+        tree,
+        &.{},
+        .{},
+        &cfg,
+    );
+    try std.testing.expectEqual(1, direct.rows.len);
+    try std.testing.expectEqual(3, direct.rows[0].line);
+
+    const walk = try universal.walk_into_facts(arena, "main.go", source, tree, .go, &cfg);
+    const walked = try universal.extract_calls_with_aliases(
+        arena,
+        "main.go",
+        source,
+        tree,
+        &.{},
+        .{},
+        &walk.aliases,
+    );
+    try std.testing.expectEqual(1, walked.rows.len);
+    try std.testing.expectEqual(3, walked.rows[0].line);
+}

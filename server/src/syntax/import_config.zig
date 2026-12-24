@@ -379,8 +379,14 @@ pub const ImportConfig = struct {
         config.alias_rules = merge_rule(AliasRules, config.alias_rules, parsed.alias_rules);
         config.defaults = apply_patch(LowerRule, config.defaults, parsed.defaults);
         for (parsed.languages) |patch| {
-            const lang = patch.lang orelse continue;
-            if (lang.len == 0) continue;
+            const lang = patch.lang orelse "";
+            if (lang.len == 0) {
+                try faults.append(arena, .{
+                    .path = source_path,
+                    .message = "a language entry has no .lang: the entry is skipped",
+                });
+                continue;
+            }
             const base: LangRule = config.rules.get(lang) orelse .{ .lang = lang };
             try config.rules.put(arena, lang, apply_patch(LangRule, base, patch));
         }
