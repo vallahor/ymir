@@ -1222,7 +1222,8 @@ pub fn extract_calls_with_config(
         &import_config.DEFAULT_CONFIG.alias_rules;
     const rule = lang_rule_for_path(path, config);
     const lower = lower_rule_of(if (rule) |*r| r else null, config);
-    const aliases = try extract_file_aliases_from_tree(arena, path, source, tree, alias_rules, &lower);
+    const aliases =
+        try extract_file_aliases_from_tree(arena, path, source, tree, alias_rules, &lower);
     return extract_calls_with_aliases(arena, path, source, tree, defs, filter, &aliases);
 }
 

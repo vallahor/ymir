@@ -2004,7 +2004,11 @@ test "universal: imports.zon override of one lower field keeps every other defau
         \\            .target = .node_text,
         \\        }} } },
         \\        .{ .lang = "haskell", .prefilter_tokens = .{"import"}, .lower = .{
-        \\            .import_rules = .{.{ .node = "import", .target = .field, .target_field = "module" }},
+        \\            .import_rules = .{.{
+        \\                .node = "import",
+        \\                .target = .field,
+        \\                .target_field = "module",
+        \\            }},
         \\        } },
         \\    },
         \\}
@@ -2043,7 +2047,8 @@ test "universal: imports.zon override of one lower field keeps every other defau
     const source = "package main\nimport \"fmt\"\n";
     const tree = universal.parse_tree(.go, source) orelse return error.TestUnexpectedResult;
     defer ts.ts_tree_delete(tree);
-    const rows = try universal.extract_imports_with_config(arena, "main.go", source, tree, .go, &cfg);
+    const rows =
+        try universal.extract_imports_with_config(arena, "main.go", source, tree, .go, &cfg);
     try std.testing.expectEqual(1, rows.len);
     try std.testing.expectEqual(1, rows[0].line);
     try std.testing.expectEqual(universal.ImportKind.import, rows[0].kind);
