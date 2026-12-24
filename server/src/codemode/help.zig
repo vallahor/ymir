@@ -474,8 +474,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "sections", "files{...}:sections(pat?) -> list: splits files by heading/delimiter regex into {path,dir,index,line,end_line,header,body,lines,bytes}." },
     .{ "extend", "extend(list|row, {col=val|fn, ...}|fn) / xs:extend{...} -> list|row: immutable " ++
         "shallow copy adding/updating derived or constant columns on each row (or a single row)." },
-    .{ "entries", "entries(t:table) / t:entries() -> list: {{key, value}, ...} in deterministic " ++
-        "keys(t) order (bridges group_by maps into :map/:sort_by chains). entries(nil) is {}." },
+    .{ "entries", "entries(t:table, {leaves=true}?) / t:entries() -> list: {{key, value, cut?}, ...} in " ++
+        "deterministic keys(t) order (bridges group_by maps into :map/:sort_by chains). " ++
+        "leaves=true: one row for each nested value, key = its path (labels.paste, items[1]); " ++
+        "cut=\"depth\"|\"count\" marks a row where a limit stopped it. entries(nil) is {}." },
     .{ "enumerate", "enumerate(xs:list|read|string, start?:integer (1)) / xs:enumerate(start?) -> " ++
         "list: {{index, value}, ...} (defaults to read{}.first on sliced read{} results; enumerate(nil) is {})." },
     .{ "split", "split(text:string, sep?:string (\"\\n\")) -> list: the parts of text between " ++

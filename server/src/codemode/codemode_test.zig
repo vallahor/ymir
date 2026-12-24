@@ -8745,6 +8745,86 @@ fn expect_streamed_marks(text: []const u8, files: u32, script: []const u8) !void
     try testing.expectEqual(files, s.runner.grep_test_files);
 }
 
+const StreamedFile = struct { path: []const u8, data: []const u8 };
+
+/// Runs `script` as a streamed run over `files`, with the definitions of the grammars.
+fn expect_streamed_text(files: []const StreamedFile, want: []const u8, script: []const u8) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |file| try tmp.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var disk: Stage2aDiskCatalog = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .root = try tmp.dir.realPathFileAlloc(io, ".", arena),
+    };
+    defer disk.deinit();
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var options = r.opts();
+    options.io = io;
+    options.root = disk.root;
+    options.explore = &explore;
+    var pieces: Pieces = .{ .text = script, .ends = &.{}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(
+        testing.allocator,
+        arena,
+        disk.catalog(),
+        pieces.source(),
+        options,
+        null,
+        &s,
+    );
+    const result = try codemode.stream_report(&s, arena, script);
+    errdefer std.debug.print("{s}\n{s}\n", .{ script, result.text });
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings(want, result.text);
+}
+
+test "codemode streamed text: entries{leaves=true} gives the leaf paths of nested JSON" {
+    const files = [_]StreamedFile{.{
+        .path = "a.json",
+        .data =
+        \\{"labels": {"paste": "P", "a.b": 1}, "items": [{"n": 1}, "x", [true]],
+        \\ "none": null, "empty": {}}
+        ,
+    }};
+    try expect_streamed_text(&files,
+        \\empty={}
+        \\items[1].n=1
+        \\items[2]="x"
+        \\items[3][1]=true
+        \\labels["a.b"]=1
+        \\labels.paste="P"
+        \\none=null
+        \\4 empty
+    ,
+        \\local data = read{path="a.json", json=true}.data
+        \\local function line(e) return e.key .. "=" .. json.encode(e.value) end
+        \\local out = data:entries{leaves=true}:map(line)
+        \\local plain = data:entries()
+        \\return out:join("\n") .. "\n" .. #plain .. " " .. plain[1].key
+    );
+    // A limit marks the row where it stopped; an unknown option is an error.
+    try expect_streamed_text(&.{}, "32 depth table\n10000 count\nfalse",
+        \\local loop = {}
+        \\loop.a = loop
+        \\local deep = loop:entries{leaves=true}
+        \\local dots = #deep[1].key:split(".")
+        \\local many = {}
+        \\for i = 1, 10001 do many[i] = i end
+        \\local cut = many:entries{leaves=true}
+        \\local ok = pcall(function() return many:entries{leafs=true} end)
+        \\local first = dots .. " " .. deep[1].cut .. " " .. type(deep[1].value)
+        \\return first .. "\n" .. #cut .. " " .. cut[#cut].cut .. "\n" .. (ok and "true" or "false")
+    );
+}
+
 test "codemode stream: only a read of test_block looks for the tests of grep rows, one time" {
     try expect_streamed_marks("rows 3", 0,
         \\local g = grep{pattern="mark", path="."}

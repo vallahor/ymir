@@ -629,7 +629,7 @@ pub const Helper = enum {
             .concat, .union_all => "concat(list1, list2, ...)",
             .keys => "keys(tbl)",
             .values => "values(tbl)",
-            .entries => "entries(tbl)",
+            .entries => "entries(tbl, {leaves=true}?)",
             .enumerate => "enumerate(list|read|str, start?)",
             .split => "split(str, sep?)",
             .join => "join(list, sep?)",
@@ -3033,6 +3033,7 @@ fn lib_values(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 /// entries(t) / t:entries(): list of `{key = k, value = v}` in deterministic `keys(t)` order.
 /// Bridges `group_by` maps directly into method chains (`xs:group_by("k"):entries():map(...)`).
+/// With `{leaves=true}` each `key` is the path of a value that is not a table with entries.
 fn lib_entries(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const name = "entries";
@@ -3044,11 +3045,53 @@ fn lib_entries(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         .table => try eval.force_if_lazy(ev, source.u.t),
         else => return usage_error(ev, args, 0, .entries, "a table"),
     }
+    if (try entries_leaves(ev, args)) {
+        try push_leaves(ev, &out, source.u.t);
+        return ret_out(ev, out);
+    }
+    const list = try sorted_entries(ev, name, source.u.t);
+    for (list) |entry| {
+        try push(ev, &out, name, try entry_pair(ev, entry.key, entry.item));
+    }
+    return ret_out(ev, out);
+}
+
+/// The nested tables that `entries(t, {leaves=true})` goes into; a table below is one row.
+const LEAVES_DEPTH_MAX = 32;
+/// The rows of `entries(t, {leaves=true})`.
+const LEAVES_MAX = 10_000;
+/// Why a leaf row is not the whole answer: its table is too deep, or it is the last row allowed.
+const LeavesCut = enum { depth, count };
+
+/// The option of `entries`; only a table is one, so `xs:map(entries)` can pass its index.
+fn entries_leaves(ev: *Eval, args: []const Value) Error!bool {
+    const options = arg(args, 1);
+    if (options.kind != .table) return false;
+    var key = NIL;
+    while (value.table_next(&ev.o, options.u.t, key)) |entry| {
+        if (entry.k.kind == .nil) break;
+        key = entry.k;
+        if (key.kind != .string or !std.mem.eql(u8, value.as_str(&ev.o, key), "leaves")) {
+            return eval.throw_at_caller(ev, "entries: the only option is leaves=true");
+        }
+    }
+    return value.truthy(value.raw_get_str(&ev.o, options.u.t, "leaves"));
+}
+
+fn entry_pair(ev: *Eval, key: Value, item: Value) Error!Value {
+    const pair = try value.new_table(&ev.o, ev.arena, 2, .object);
+    try value.raw_set_str(&ev.o, ev.arena, pair, "key", key);
+    try value.raw_set_str(&ev.o, ev.arena, pair, "value", item);
+    return value.table_value(pair);
+}
+
+/// The entries of `t` in the order of `keys(t)`.
+fn sorted_entries(ev: *Eval, name: []const u8, t: TableId) Error![]const Entry {
     var list: std.ArrayList(Entry) = .empty;
     var key = NIL;
     while (true) {
         try eval.tick(ev, 0);
-        const entry = value.table_next(&ev.o, source.u.t, key) orelse break;
+        const entry = value.table_next(&ev.o, t, key) orelse break;
         if (entry.k.kind == .nil) break;
         key = entry.k;
         if (list.items.len >= ITEMS_MAX) {
@@ -3057,13 +3100,69 @@ fn lib_entries(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try list.append(ev.arena, .{ .key = key, .item = entry.v, .class = key_class(key) });
     }
     std.sort.block(Entry, list.items, Order{ .o = &ev.o, .desc = false }, entry_less);
-    for (list.items) |entry| {
-        const pair = try value.new_table(&ev.o, ev.arena, 2, .object);
-        try value.raw_set_str(&ev.o, ev.arena, pair, "key", entry.key);
-        try value.raw_set_str(&ev.o, ev.arena, pair, "value", entry.item);
-        try push(ev, &out, name, value.table_value(pair));
+    return list.items;
+}
+
+/// One row for each value below `root` that is not a table with entries; `key` is its path.
+/// An empty table and JSON null are values.
+fn push_leaves(ev: *Eval, out: *Out, root: TableId) Error!void {
+    const name = "entries";
+    const Level = struct { rest: []const Entry, path: []const u8 };
+    var levels_buffer: [LEAVES_DEPTH_MAX]Level = undefined;
+    var levels: std.ArrayList(Level) = .initBuffer(&levels_buffer);
+    levels.appendAssumeCapacity(.{ .rest = try sorted_entries(ev, name, root), .path = "" });
+    while (levels.items.len > 0) {
+        try eval.tick(ev, 0);
+        const level = &levels.items[levels.items.len - 1];
+        if (level.rest.len == 0) {
+            _ = levels.pop();
+            continue;
+        }
+        const entry = level.rest[0];
+        level.rest = level.rest[1..];
+        const path = try leaf_path(ev, level.path, entry.key);
+        var cut: ?LeavesCut = null;
+        if (entry.item.kind == .table and entry.item.u.t != ev.json_null) {
+            try eval.force_if_lazy(ev, entry.item.u.t);
+            const below = try sorted_entries(ev, name, entry.item.u.t);
+            if (below.len > 0 and levels.items.len < LEAVES_DEPTH_MAX) {
+                levels.appendAssumeCapacity(.{ .rest = below, .path = path });
+                continue;
+            }
+            if (below.len > 0) cut = .depth;
+        }
+        const is_last = out.n + 1 == LEAVES_MAX and
+            for (levels.items) |open| {
+                if (open.rest.len > 0) break true;
+            } else false;
+        if (is_last) cut = .count;
+        const path_value = try value.str_copy(&ev.o, ev.arena, path);
+        const pair = try entry_pair(ev, path_value, entry.item);
+        if (cut) |why| {
+            const text = try value.str_copy(&ev.o, ev.arena, @tagName(why));
+            try value.raw_set_str(&ev.o, ev.arena, pair.u.t, "cut", text);
+        }
+        try push(ev, out, name, pair);
+        if (is_last) return;
     }
-    return ret_out(ev, out);
+}
+
+/// `labels.paste`, `items[1]`; a key that holds a character of the path form is quoted.
+fn leaf_path(ev: *Eval, parent: []const u8, key: Value) Error![]const u8 {
+    return switch (key.kind) {
+        .int => ev.arena.print("{s}[{d}]", .{ parent, key.u.i }),
+        .float => ev.arena.print("{s}[{d}]", .{ parent, key.u.f }),
+        .bool => ev.arena.print("{s}[{}]", .{ parent, key.u.b }),
+        .string => blk: {
+            const word = value.as_str(&ev.o, key);
+            if (word.len == 0 or std.mem.findAny(u8, word, ".[]\"\n") != null) {
+                break :blk ev.arena.print("{s}[{f}]", .{ parent, std.json.fmt(word, .{}) });
+            }
+            const dot = if (parent.len > 0) "." else "";
+            break :blk ev.arena.print("{s}{s}{s}", .{ parent, dot, word });
+        },
+        else => ev.arena.print("{s}[{t}]", .{ parent, key.kind }),
+    };
 }
 // ---- top, slice, contains, agg, union
 

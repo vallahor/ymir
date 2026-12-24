@@ -612,6 +612,7 @@ local batches = paths:chunk(10):map(function(b) return read{path = b} end)
 
 -- 4. Dict filter/sort (no pairs), set algebra (no nested loops), and pipeline composition
 local top_kv = tbl:entries():where{value = {gt = 0}}:sort_by("-value"):take(10)
+local leaves = read{path = "package.json", json = true}.data:entries{leaves = true}  -- key = "scripts.build", "files[1]"
 -- Chain inline in return {...} (never local RHS) so anti_join pushes down full scope:
 return { unused = symbols{kind = "defs", path = p}:where{enclosing = "", kind = {ne = "test"}}
   :anti_join(symbols{kind = "refs", path = "src"}:where{kind = {ne = "definition"}}, "name") }
