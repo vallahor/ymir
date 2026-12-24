@@ -638,9 +638,14 @@ test "syntax census: the status of each language: built in, a user grammar, unkn
     var fixture: StoreFixture = undefined;
     try fixture.init_with(arena, network.network(), compiler.compiler(), false);
     defer fixture.deinit();
-    // The user brings a nim grammar with its own query.
+    // The user brings a nim grammar with its own parser source and query.
     const local = try std.fs.path.join(arena, &.{ fixture.root, "nim", "local" });
     try Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ local, "queries" }));
+    try Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ local, "src" }));
+    try Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ local, "src", "parser.c" }),
+        .data = "",
+    });
     try Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = try std.fs.path.join(arena, &.{ local, "meta.json" }),
         .data = "{\"extensions\":[\"nim\"]}",
@@ -1401,4 +1406,56 @@ test "syntax census: the capability line tells the user's parser, outline query 
     try testing.expect(std.mem.find(u8, line, "no imports") == null);
     try testing.expect(std.mem.find(u8, line, fixture.root) == null);
     try testing.expect(std.mem.find(u8, line, project_root) == null);
+}
+
+test "syntax census: a user grammar with no parser or a failed one is not installed" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: RefusedNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init_with(arena, network.network(), compiler.compiler(), false);
+    defer fixture.deinit();
+    const cwd = Io.Dir.cwd();
+    // swift: an empty user folder.
+    const swift = try std.fs.path.join(arena, &.{ fixture.root, "swift", "local" });
+    try cwd.createDirPath(testing.io, swift);
+    // haskell: a meta.json and an outline query, but no parser.
+    const haskell = try std.fs.path.join(arena, &.{ fixture.root, "haskell", "local" });
+    try cwd.createDirPath(testing.io, try std.fs.path.join(arena, &.{ haskell, "queries" }));
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ haskell, "meta.json" }),
+        .data = "{\"extensions\":[\"hs\"]}",
+    });
+    try cwd.writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ haskell, "queries", "outline.scm" }),
+        .data = "(function) @item\n",
+    });
+    fixture.store.deinit();
+    try fixture.store.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = fixture.root,
+        .network = network.network(),
+        .compiler = compiler.compiler(),
+    });
+    try testing.expect(!fixture.store.has_installed("swift"));
+    try testing.expect(!fixture.store.has_installed("hs"));
+    try testing.expect(!fixture.store.user_facts("hs").?.parser);
+    try testing.expect(!fixture.store.user_facts("hs").?.custom_outline);
+    const taken = try census.count(arena, &.{ "a.swift", "b.swift", "c.hs", "d.hs", "e.hs" });
+    census.classify(taken.languages, &fixture.store);
+    census.mark_forms(taken.languages, &fixture.store, null);
+    var buffer: [census.CAPABILITIES_BYTES_MAX]u8 = undefined;
+    const line = census.format_capabilities(&buffer, taken);
+    try testing.expect(std.mem.find(u8, line, "AST:") == null);
+    try testing.expect(std.mem.find(u8, line, "no outline") == null);
+    try testing.expect(std.mem.find(u8, line, "hs") != null);
+    // nim: the user's parser source fails to compile, so the slot fails and reads nothing.
+    try fixture.put_user_grammar(arena);
+    try testing.expect(fixture.store.user_facts("nim").?.parser);
+    _ = try fixture.finder.finder().defs(arena, "a.nim", "{}\n");
+    try testing.expect(!fixture.store.user_facts("nim").?.parser);
+    try testing.expect(!fixture.store.has_installed("nim"));
 }

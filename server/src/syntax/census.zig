@@ -155,7 +155,26 @@ pub const Census = struct {
     files: u32,
     /// Not every file of the project was counted (FILES_MAX or the list's own limit).
     truncated: bool,
+    /// The merged import rules of the project; null: the defaults count.
+    config: ?ImportConfig = null,
+
+    /// Classifies the languages again and reads the store's user facts again: an install, a
+    /// new user grammar, or a custom outline that a load found invalid since the census.
+    pub fn refresh(census: *Census, store: ?*Store) void {
+        if (store) |grammar_store| classify(census.languages, grammar_store);
+        mark_forms(census.languages, store, if (census.config) |*loaded| loaded else null);
+    }
 };
+
+/// Extensions of files that are not code (`non_code.zon`): never offered a grammar.
+const NON_CODE_EXTENSIONS: []const []const u8 = @import("non_code.zon");
+
+fn non_code(name: []const u8) bool {
+    for (NON_CODE_EXTENSIONS) |extension| {
+        if (std.ascii.eqlIgnoreCase(extension, name)) return true;
+    }
+    return false;
+}
 
 pub const Error = std.mem.Allocator.Error || Stop.Error;
 
@@ -173,9 +192,8 @@ pub fn take(
     const listed = try listed_files(arena, io, stop, root);
     var census = try count_files(arena, listed.files);
     if (listed.truncated) census.truncated = true;
-    if (store) |grammar_store| classify(census.languages, grammar_store);
-    const config = try import_config_of(arena, io, root);
-    mark_forms(census.languages, store, if (config) |*loaded| loaded else null);
+    census.config = try import_config_of(arena, io, root);
+    census.refresh(store);
     return census;
 }
 
@@ -564,18 +582,10 @@ pub fn mark_forms(languages: []Language, store: ?*Store, config: ?*const ImportC
     for (languages) |*language| {
         var id = language.name;
         if (store) |grammar_store| {
-            if (extension_of(language.name)) |extension| {
-                if (grammar_store.user_facts(extension)) |facts| {
-                    id = facts.id;
-                    // A built-in id with no parser of the user's reads with the built-in parser.
-                    const builtin_parser = if (grammars.known_of_id(facts.id)) |known|
-                        known == .builtin
-                    else
-                        false;
-                    language.local = facts.parser;
-                    language.custom_outline = facts.custom_outline and
-                        (facts.parser or builtin_parser);
-                }
+            if (user_facts_of(grammar_store, language.name)) |facts| {
+                id = facts.id;
+                language.local = facts.parser;
+                language.custom_outline = facts.custom_outline;
             }
         }
         const product_outline = if (grammars.known_of_id(id)) |known|
@@ -588,12 +598,14 @@ pub fn mark_forms(languages: []Language, store: ?*Store, config: ?*const ImportC
     }
 }
 
-/// The extension a user grammar of the language names: the census name of a language with no
-/// known grammar, else the grammar's first extension; null: the grammar has none.
-fn extension_of(name: []const u8) ?[]const u8 {
-    const known = grammars.known_of_id(name) orelse return name;
-    const extensions = grammars.extensions_of(known);
-    return if (extensions.len > 0) extensions[0] else null;
+/// The user grammar's facts for a language: by the census name of a language with no known
+/// grammar, else by any extension of the grammar (a user `meta.json` may name only one).
+fn user_facts_of(store: *Store, name: []const u8) ?Store.UserFacts {
+    const known = grammars.known_of_id(name) orelse return store.user_facts(name);
+    for (grammars.extensions_of(known)) |extension| {
+        if (store.user_facts(extension)) |facts| return facts;
+    }
+    return null;
 }
 
 /// The longest syntax capability line (`format_capabilities`).
@@ -686,7 +698,7 @@ fn mark_of(language: Language, list: List) ?Mark {
         .approximate => return switch (language.status) {
             .builtin, .installed => null,
             .missing => .pinned,
-            .unknown => .plain,
+            .unknown => if (non_code(language.name)) null else .plain,
         },
         .no_outline => return if (ast and !language.outline) .plain else null,
         .no_imports => return if (ast and language.outline and !language.imports) .plain else null,
@@ -727,7 +739,9 @@ pub fn format_capabilities(buffer: *[CAPABILITIES_BYTES_MAX]u8, census: Census) 
             const lead: []const u8 = if (shown > 0) ", " else if (length > 0) "; " else "";
             const header = if (shown > 0) "" else list.header();
             const need = lead.len + header.len + language.name.len + mark.text().len;
-            if (length + need + MORE_BYTES_MAX > list.end()) {
+            // After the first name left out, the list keeps the census order: no shorter name
+            // of fewer files goes after it.
+            if (left_out > 0 or length + need + MORE_BYTES_MAX > list.end()) {
                 left_out += 1;
                 continue;
             }
@@ -1104,4 +1118,35 @@ test "census capabilities: the outline and the import rules come from the data" 
     try testing.expect(languages[0].outline and languages[0].imports);
     try testing.expect(!languages[0].local and !languages[0].custom_outline);
     try testing.expect(!languages[1].outline and !languages[1].imports);
+}
+
+test "census capabilities: a list that is cut keeps the census order" {
+    const long_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const long_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    var languages = [_]Language{
+        .{ .name = long_a, .status = .builtin, .files = 9 },
+        .{ .name = long_b, .status = .builtin, .files = 8 },
+        .{ .name = "cc", .status = .builtin, .files = 3 },
+    };
+    const census: Census = .{ .languages = &languages, .files = 20, .truncated = false };
+    var buffer: [CAPABILITIES_BYTES_MAX]u8 = undefined;
+    const line = format_capabilities(&buffer, census);
+    try testing.expect(std.mem.startsWith(u8, line, "AST: " ++ long_a ++ " +2"));
+    const ast = line[0 .. std.mem.findScalar(u8, line, ';') orelse line.len];
+    try testing.expect(std.mem.find(u8, ast, "cc") == null);
+}
+
+test "census capabilities: files that are not code get no grammar offer" {
+    var languages = [_]Language{
+        .{ .name = "png", .status = .unknown, .files = 9 },
+        .{ .name = "hs", .status = .unknown, .files = 5 },
+        .{ .name = "LOCK", .status = .unknown, .files = 4 },
+        .{ .name = "gleam", .status = .unknown, .files = 3 },
+    };
+    const census: Census = .{ .languages = &languages, .files = 21, .truncated = false };
+    var buffer: [CAPABILITIES_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        APPROXIMATE_HEADER ++ "hs, gleam",
+        format_capabilities(&buffer, census),
+    );
 }

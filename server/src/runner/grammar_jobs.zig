@@ -32,8 +32,11 @@ census_thread: ?std.Thread = null,
 census_arena: std.heap.ArenaAllocator,
 /// Written by the census thread before `ended`.
 census: census_module.Census = .{ .languages = &.{}, .files = 0, .truncated = false },
-/// Held by the loop's status writes after `ended` and by a reader on another thread.
+/// Held by the census thread's last classify, the loop's status writes, and a reader on
+/// another thread.
 census_mutex: std.Io.Mutex = .init,
+/// Set when the census state is `ended`: a first system text waits on it a bounded time.
+census_done: std.Io.Event = .unset,
 /// The JSON-RPC ids of the status requests that wait for the census; owned by `gpa`.
 waiting: std.ArrayList([]u8) = .empty,
 
@@ -145,7 +148,15 @@ fn run_census(jobs: *Jobs) void {
         break :failed .{ .languages = &.{}, .files = 0, .truncated = true };
     };
     const wake = jobs.wake;
-    jobs.census_state.store(.ended, .release);
+    {
+        // An install that ended while the census ran shows: the store has its library now, and
+        // `mark_installed` waits for this lock.
+        jobs.census_mutex.lockUncancelable(jobs.io);
+        defer jobs.census_mutex.unlock(jobs.io);
+        if (jobs.store) |store| census_module.classify(jobs.census.languages, store);
+        jobs.census_state.store(.ended, .release);
+    }
+    jobs.census_done.set(jobs.io);
     wake.call();
 }
 
@@ -191,9 +202,10 @@ pub fn release_install(jobs: *Jobs) void {
 
 /// A grammar the install put in the store: the census shows it installed from now on.
 pub fn mark_installed(jobs: *Jobs, name: []const u8) void {
-    if (jobs.census_state.load(.acquire) != .ended) return;
     jobs.census_mutex.lockUncancelable(jobs.io);
     defer jobs.census_mutex.unlock(jobs.io);
+    // A census that runs classifies again under this lock at its end.
+    if (jobs.census_state.load(.acquire) != .ended) return;
     for (jobs.census.languages) |*language| {
         if (std.mem.eql(u8, language.name, name)) language.status = .installed;
     }
@@ -205,7 +217,8 @@ pub fn census_running(jobs: *Jobs) bool {
 }
 
 /// The syntax capability line of the ended census (`census.format_capabilities`) in `buffer`;
-/// "": the census did not end. Any thread may call it: it reads the statuses under the lock.
+/// "": the census did not end. Any thread may call it: under the lock, it reads the store's
+/// facts again (an install, a user grammar, an invalid custom outline) and the statuses.
 pub fn capabilities(
     jobs: *Jobs,
     buffer: *[census_module.CAPABILITIES_BYTES_MAX]u8,
@@ -213,7 +226,21 @@ pub fn capabilities(
     if (jobs.census_state.load(.acquire) != .ended) return "";
     jobs.census_mutex.lockUncancelable(jobs.io);
     defer jobs.census_mutex.unlock(jobs.io);
+    jobs.census.refresh(jobs.store);
     return census_module.format_capabilities(buffer, jobs.census);
+}
+
+/// Waits at most `timeout_ms` for a running census to end; a census that is idle (it did not
+/// start) or ended is not waited for.
+pub fn await_census(jobs: *Jobs, timeout_ms: u32) void {
+    if (!jobs.census_running()) return;
+    const timeout: std.Io.Timeout = .{
+        .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake },
+    };
+    jobs.census_done.waitTimeout(jobs.io, timeout) catch |err| switch (err) {
+        error.Timeout => {},
+        error.Canceled => jobs.io.recancel(),
+    };
 }
 
 pub fn step_of(jobs: *const Jobs, index: u32) Step {

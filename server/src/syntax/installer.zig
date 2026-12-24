@@ -411,26 +411,23 @@ pub fn has_installed(store: *Store, extension: []const u8) bool {
     defer store.mutex.unlock(store.io);
     if (store.find_user(extension)) |index| {
         const slot = store.slots[index];
+        // A user grammar with no parser of its own, or one that failed, reads no file.
+        const facts = store.user_slot_facts(slot);
+        if (!facts.parser) return false;
         if (grammars.known_of_id(slot.id)) |known| {
             if (grammars.outline_of(known).len > 0) return true;
         }
-        // A path longer than the buffer names no file the store made.
-        const query_path = std.fs.path.join(scratch, &.{
-            store.root,
-            slot.id,
-            "local",
-            "queries",
-            "outline.scm",
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return false,
-        };
-        return store.exists(query_path);
+        return facts.custom_outline;
     }
     const known = grammars.known_of_extension(extension) orelse return false;
     const download = switch (known) {
         .download => |download| download,
         .builtin => return false,
     };
+    for (store.slots) |slot| {
+        const failed = slot.state == .failed and std.mem.eql(u8, slot.id, @tagName(download));
+        if (failed) return false;
+    }
     const entry = store.downloads.get(download);
     if (entry.outline.len == 0) return false;
     const library_path = std.fs.path.join(scratch, &.{
@@ -457,34 +454,49 @@ pub const UserFacts = struct {
 /// The facts of the user's own grammar for `extension`; null: no user grammar has it.
 pub fn user_facts(store: *Store, extension: []const u8) ?UserFacts {
     if (extension.len == 0) return null;
-    var buffer: [4096]u8 = undefined;
-    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    const scratch = fixed.allocator();
     store.mutex.lockUncancelable(store.io);
     defer store.mutex.unlock(store.io);
     const index = store.find_user(extension) orelse return null;
-    const slot = store.slots[index];
+    return store.user_slot_facts(store.slots[index]);
+}
+
+/// The facts of a user slot; the caller holds `store.mutex`. A slot that failed to load has no
+/// parser and no custom outline of its own.
+fn user_slot_facts(store: *Store, slot: Slot) UserFacts {
+    const none: UserFacts = .{ .id = slot.id, .parser = false, .custom_outline = false };
+    var buffer: [4096]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const scratch = fixed.allocator();
     // A path longer than the buffer names no file the store made.
     const local = std.fs.path.join(scratch, &.{ store.root, slot.id, "local" }) catch |err|
         switch (err) {
-            error.OutOfMemory => return null,
+            error.OutOfMemory => return none,
         };
     const library = std.fs.path.join(scratch, &.{ local, library_name(store.os) }) catch |err|
         switch (err) {
-            error.OutOfMemory => return null,
+            error.OutOfMemory => return none,
         };
     const source = std.fs.path.join(scratch, &.{ local, "src", "parser.c" }) catch |err|
         switch (err) {
-            error.OutOfMemory => return null,
+            error.OutOfMemory => return none,
         };
     const query = std.fs.path.join(scratch, &.{ local, "queries", "outline.scm" }) catch |err|
         switch (err) {
-            error.OutOfMemory => return null,
+            error.OutOfMemory => return none,
         };
+    const failed = switch (slot.state) {
+        .failed => true,
+        .unknown, .ready, .missing => false,
+    };
+    if (failed) return none;
+    const parser = store.exists(library) or store.exists(source);
+    // A built-in id with no parser of the user's reads with the built-in parser.
+    const builtin_parser = if (grammars.known_of_id(slot.id)) |known| known == .builtin else false;
+    const reads = parser or builtin_parser;
     return .{
         .id = slot.id,
-        .parser = store.exists(library) or store.exists(source),
-        .custom_outline = !slot.invalid_custom_outline and store.exists(query),
+        .parser = parser,
+        .custom_outline = reads and !slot.invalid_custom_outline and store.exists(query),
     };
 }
 

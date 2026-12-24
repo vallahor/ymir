@@ -1964,6 +1964,14 @@ pub fn run(
             .outcome = outcome,
         });
     }
+    // The drivers open at the first prompt: they start with the texts of this session. No census
+    // runs yet, so nothing waits here; each child start builds the system text again
+    // (`system_source`), on the child's thread, with the Syntax line.
+    try give_bridge_texts(arena, &models, &session_catalog, &.{
+        &claude_driver,
+        &antigravity_driver,
+        &codex_driver,
+    });
     var pin_kv: PinKv = undefined;
     if (global_db) |db| {
         pin_kv = .{ .db = db, .clock = system_clock.clock() };
@@ -2021,13 +2029,8 @@ pub fn run(
     // off the loop from the open on, for a subagent run too.
     try runner.grammars_census_start();
     parts_feed.jobs.store(runner.grammar_jobs, .release);
-    // The drivers open at the first prompt: they start with the texts of this session. The first
-    // system text waits a bounded time for the census.
-    try give_bridge_texts(arena, &models, &session_catalog, &.{
-        &claude_driver,
-        &antigravity_driver,
-        &codex_driver,
-    });
+    // Before `runner.end_jobs` frees the jobs (defers run last first), after `models.halt`.
+    defer parts_feed.jobs.store(null, .release);
     if (subagent_run) |run_row| {
         const loop_wake: agent_module.Wake = .{ .context = &loop, .function = wake_loop };
         models.set_wake(loop_wake);
@@ -2618,7 +2621,22 @@ fn give_bridge_texts(
     for (drivers) |driver| {
         driver.config.codemode_description = codemode_text;
         driver.config.system_prompt = system_text;
+        driver.config.system_source = bridge_source(models);
     }
+}
+
+/// The system text of a bridged child start: built again each time, so the Syntax line of an
+/// ended census or an install shows at the next start. `models` lives as long as the drivers.
+fn bridge_source(models: *const Models) BackendDriver.SystemSource {
+    return .{ .context = models, .build_fn = bridge_system_of };
+}
+
+fn bridge_system_of(
+    context: *const anyopaque,
+    arena: std.mem.Allocator,
+) error{OutOfMemory}![]const u8 {
+    const models: *const Models = @ptrCast(@alignCast(context));
+    return models.bridge_system(arena);
 }
 
 /// The project row is the model control channel. Only the subagent's agent thread reads it.
@@ -3595,9 +3613,8 @@ const PartsFeed = struct {
     /// once.
     census_waited: std.atomic.Value(bool) = .init(false),
 
-    /// The first system text waits at most CENSUS_POLLS_MAX * CENSUS_POLL_MS for the census.
-    const CENSUS_POLL_MS = 25;
-    const CENSUS_POLLS_MAX: u32 = 20;
+    /// The first system text waits at most this long for a running census.
+    const CENSUS_WAIT_MS: u32 = 500;
 
     fn source(feed: *PartsFeed) Native.PartsSource {
         return .{ .context = feed, .fresh_fn = fresh };
@@ -3630,21 +3647,13 @@ const PartsFeed = struct {
         return arena.dupe(u8, jobs.capabilities(&buffer));
     }
 
-    /// The first call waits a bounded time for a running census; a census that did not start
-    /// (busy) or ended is not waited for.
+    /// The first call waits a bounded time for a running census, off the main thread: at the
+    /// first native prefix or a bridged child start. A census that did not start (busy) or
+    /// ended is not waited for.
     fn wait_census(feed: *PartsFeed, jobs: *GrammarJobs) void {
         if (!jobs.census_running()) return;
         if (feed.census_waited.swap(true, .acq_rel)) return;
-        var polls: u32 = 0;
-        while (polls < CENSUS_POLLS_MAX) : (polls += 1) {
-            feed.io.sleep(.fromMilliseconds(CENSUS_POLL_MS), .awake) catch |err| switch (err) {
-                error.Canceled => {
-                    feed.io.recancel();
-                    return;
-                },
-            };
-            if (!jobs.census_running()) return;
-        }
+        jobs.await_census(CENSUS_WAIT_MS);
     }
 };
 
@@ -17706,6 +17715,9 @@ test "runner process: the parts feed gives the census's Syntax line to a bridged
         try io.sleep(.fromMilliseconds(10), .awake);
     }
     try testing.expect(!jobs.census_running());
-    const system = try models.bridge_system(arena);
+    // A bridged child start builds the text again: it gets the line of the ended census.
+    const source = bridge_source(&models);
+    const system = try source.build_fn(source.context, arena);
     try testing.expect(std.mem.find(u8, system, "\nSyntax: AST: zig\n") != null);
+    try testing.expect(std.mem.find(u8, try models.bridge_system(arena), "\nSyntax: ") != null);
 }

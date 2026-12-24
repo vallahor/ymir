@@ -179,9 +179,6 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
     }
     try w.print("\nDate: {s}", .{parts.date});
     try prompts.write_active_model(w, parts.model);
-    if (parts.syntax_capabilities.len > 0) {
-        try w.print("\nSyntax: {s}", .{parts.syntax_capabilities});
-    }
     try w.writeByte('\n');
     for (parts.instructions, 0..) |instruction, index| {
         var seen = false;
@@ -194,6 +191,11 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
         );
     }
     try w.writeAll(parts.skills);
+    // Last: a census that ends late or a new grammar changes no byte before it, so the
+    // instructions and the skills stay in the cache that sessions share.
+    if (parts.syntax_capabilities.len > 0) {
+        try w.print("\nSyntax: {s}\n", .{parts.syntax_capabilities});
+    }
 }
 
 /// SHA-256 over the user parts (the working folder and the instruction files), each framed by
@@ -954,12 +956,15 @@ test "agent prompt: the Syntax line only when set, and it keeps the pin until a 
         .cwd = "/p",
         .date = "2026-12-24",
         .model = "m/x",
+        .instructions = &.{.{ .path = "/p/AGENTS.md", .text = "I" }},
+        .skills = "<skills>S</skills>\n",
         .syntax_capabilities = "AST: zig; approximate (no grammar): hs",
     };
     try write_tail(&with_syntax.writer, parts);
     try testing.expectEqualStrings(
         "\n\nWorking directory: /p\nDate: 2026-12-24\nModel: m/x\n" ++
-            "Syntax: AST: zig; approximate (no grammar): hs\n",
+            "\n<project_instructions path=\"/p/AGENTS.md\">\nI\n</project_instructions>\n" ++
+            "<skills>S</skills>\n\nSyntax: AST: zig; approximate (no grammar): hs\n",
         with_syntax.written(),
     );
     var without_syntax: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -968,7 +973,9 @@ test "agent prompt: the Syntax line only when set, and it keeps the pin until a 
     plain.syntax_capabilities = "";
     try write_tail(&without_syntax.writer, plain);
     try testing.expectEqualStrings(
-        "\n\nWorking directory: /p\nDate: 2026-12-24\nModel: m/x\n",
+        "\n\nWorking directory: /p\nDate: 2026-12-24\nModel: m/x\n" ++
+            "\n<project_instructions path=\"/p/AGENTS.md\">\nI\n</project_instructions>\n" ++
+            "<skills>S</skills>\n",
         without_syntax.written(),
     );
     // A changed census keeps the pin across turns; a fold adopts the fresh tail.

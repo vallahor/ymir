@@ -430,6 +430,15 @@ pub const TestCodemodeFn = *const fn (
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!McpServer.CallResult;
 
+/// A system text built on demand on the child thread; `context` lives as long as the driver.
+pub const SystemSource = struct {
+    context: *const anyopaque,
+    build_fn: *const fn (
+        context: *const anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const u8,
+};
+
 pub const Config = struct {
     product: products.ProductId,
     cwd: []const u8,
@@ -440,6 +449,9 @@ pub const Config = struct {
     path_env: []const u8 = "",
     runner_env: []const []const u8 = &.{},
     system_prompt: []const u8 = "",
+    /// Builds the system text again at each child start: a text that a census or an install
+    /// changed after the open shows at the next start. Null: `system_prompt` counts.
+    system_source: ?SystemSource = null,
     rules_block: []const u8 = "",
     codemode_tool: ?*codemode_tool_module = null,
     codemode_description: []const u8 = codemode_tool_module.DESCRIPTION,
@@ -3537,12 +3549,16 @@ const ChildThreadState = struct {
         const mcp_sock = if (self.driver.mcp) |*srv| srv.socket_path() else "";
         const mcp_http_url = if (self.driver.mcp) |*srv| srv.http_url() else "";
         const mcp_http_token = if (self.driver.mcp) |*srv| srv.http_token() else "";
+        const system_prompt = if (self.driver.config.system_source) |source|
+            source.build_fn(source.context, arena) catch return
+        else
+            self.driver.config.system_prompt;
         const files = products.render_files(arena, desc, .{
             .ymir_server_exe = self.driver.config.ymir_server_exe,
             .mcp_socket = mcp_sock,
             .mcp_http_url = mcp_http_url,
             .mcp_http_token = mcp_http_token,
-            .system_prompt = self.driver.config.system_prompt,
+            .system_prompt = system_prompt,
             .rules_block = self.driver.config.rules_block,
             .codemode_description = self.driver.config.codemode_description,
         }) catch return;

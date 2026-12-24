@@ -1,0 +1,9 @@
+// Extensions of files that are not code: images, fonts, archives, documents, lock files and
+// plain text. The syntax capability line does not offer a grammar for them.
+.{
+    "png", "svg",  "jpg",   "jpeg", "gif", "webp",   "ico",   "bmp",      "tiff",
+    "pdf", "woff", "woff2", "ttf",  "otf", "eot",    "lock",  "txt",      "log",
+    "bin", "zip",  "tar",   "gz",   "tgz", "xz",     "zst",   "bz2",      "7z",
+    "mp3", "mp4",  "wav",   "ogg",  "mov", "webm",   "dylib", "so",       "dll",
+    "exe", "o",    "a",     "wasm", "db",  "sqlite", "csv",   "expected",
+}
