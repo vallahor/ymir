@@ -1194,12 +1194,20 @@ fn remove_local_queue_entry(app: *App, raw_index: usize) void {
 
 /// Alt+Up from the composer: select the last message in the queue strip.
 pub fn select_queue_strip(app: *App) void {
+    if (app.queue_edit != null) {
+        app.set_notice("Finish or cancel the current edit first");
+        return;
+    }
     if (app.queue.len == 0 or !app.queue_strip_can_show) return;
     var order_buf: [QUEUE_ENTRIES_MAX]u32 = undefined;
     const order = client_file.queue_order.delivery_order(app.queue, &order_buf);
     app.select_queue_id(app.queue[order[order.len - 1]].id);
     app.queue_scroll = order.len;
     app.queue_selection_stale = false;
+}
+
+pub fn queue_edit_mode(app: *const App) ?wire.TurnMode {
+    return if (app.queue_edit) |qe| qe.mode else null;
 }
 
 const QueueEdit = struct {
@@ -1256,8 +1264,12 @@ fn finish_queue_edit_restore_draft(app: *App) void {
 }
 
 fn cancel_queue_edit(app: *App, client: *Client, arena: Allocator) Error!void {
-    const edit_state = &(app.queue_edit orelse return);
-    if (app.session_len == 0) try app.create(client, arena);
+    const edit_state = if (app.queue_edit) |*qe| qe else return;
+    if (app.session_len == 0) {
+        app.finish_queue_edit_restore_draft();
+        try app.command_popup.sync_editor(app.editor.text());
+        return;
+    }
     const orig_images = try edit_state.original_images.wire_images(arena);
     const started = client.call(arena, .@"turn/start", .{
         .session = app.session(),
@@ -1301,7 +1313,10 @@ fn queue_strip_input(
         app.clear_queue_selection();
         return;
     }
-    if (!app.queue_strip_can_show) return;
+    if (!app.queue_strip_can_show) {
+        app.clear_queue_selection();
+        return;
+    }
     if (key.code == .up and plain) {
         app.queue_selection_stale = false;
         if (sel > 0) app.select_queue_id(app.queue[order[sel - 1]].id);
@@ -1417,7 +1432,16 @@ fn queue_strip_input(
 }
 
 /// Takes a queued prompt back into the editor and returns focus to the composer.
-fn edit_queue_entry(app: *App, client: *Client, arena: Allocator, raw_index: usize) Error!void {
+fn edit_queue_entry(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    raw_index: usize,
+) Error!void {
+    if (app.queue_edit != null) {
+        app.set_notice("Finish or cancel the current edit first");
+        return;
+    }
     if (raw_index >= app.queue.len) return;
     if (!client.serves(.@"queue/cancel")) {
         app.set_notice("This host does not support taking back a queued prompt");
@@ -1456,6 +1480,7 @@ fn edit_queue_entry(app: *App, client: *Client, arena: Allocator, raw_index: usi
         else => |rest| return rest,
     };
 
+    // Perform all fallible allocations before mutating app state or moving ownership.
     var edit_state: QueueEdit = .{ .mode = orig_mode };
     errdefer edit_state.deinit(app.gpa);
     if (before_id) |bid| {
@@ -1465,30 +1490,54 @@ fn edit_queue_entry(app: *App, client: *Client, arena: Allocator, raw_index: usi
         }
     }
     edit_state.original_text = try app.gpa.dupe(u8, text);
+
+    var edit_attachments: Attachments = .{};
+    errdefer edit_attachments.clear(app.gpa);
+    var first_image_err: ?struct { err: prompt_image.Error, name: []const u8 } = null;
     for (cancelled.images) |image| {
         edit_state.original_images.restore(app.gpa, image.name, image.base64) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (first_image_err == null) first_image_err = .{ .err = err, .name = image.name };
+        };
+        edit_attachments.restore(app.gpa, image.name, image.base64) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (first_image_err == null) first_image_err = .{ .err = err, .name = image.name };
         };
     }
-    if (app.editor.len > 0 or app.attachments.count > 0) {
+
+    const has_draft = app.editor.len > 0 or app.attachments.count > 0;
+    if (has_draft) {
         edit_state.has_saved_draft = true;
         if (app.editor.len > 0) {
             edit_state.saved_draft_text = try app.gpa.dupe(u8, app.editor.text());
             edit_state.saved_draft_cursor = app.editor.cursor;
         }
+    }
+
+    var next_editor: Editor = .{};
+    const text_fit = next_editor.insert(text, .block);
+    try app.command_popup.sync_editor(next_editor.text());
+
+    // Point of no return: no fallible operations below this line.
+    if (has_draft) {
         edit_state.saved_attachments = app.attachments;
         app.attachments = .{};
         edit_state.saved_pastes = app.pastes;
         app.pastes = .{};
+    } else {
+        app.pastes.clear(app.gpa);
+        app.attachments.clear(app.gpa);
     }
-
     app.remove_local_queue_entry(raw_index);
     app.clear_queue_selection();
-    app.editor = .{};
-    app.pastes.clear(app.gpa);
-    app.attachments.clear(app.gpa);
-    app.insert(text, .block);
-    for (cancelled.images) |image| try app.restore_image(image.name, image.base64);
+    app.editor = next_editor;
+    app.attachments = edit_attachments;
+    app.recall_index = null;
+    app.page_offset = 0;
+    if (!text_fit) app.set_notice("Prompt is too long");
+    if (first_image_err) |img_err| {
+        app.report_image(img_err.err, img_err.name) catch unreachable;
+    }
     // The runner of the session can be older than the host that spoke for it.
     if (cancelled.images.len < image_count) {
         const lost = image_count - cancelled.images.len;
@@ -1497,9 +1546,7 @@ fn edit_queue_entry(app: *App, client: *Client, arena: Allocator, raw_index: usi
         const plural = if (lost == 1) "" else "s";
         app.set_notice(std.mem.print(&note, text_format, .{ lost, plural }) catch unreachable);
     }
-    app.clear_queue_edit();
     app.queue_edit = edit_state;
-    try app.command_popup.sync_editor(app.editor.text());
 }
 
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -2229,6 +2276,7 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
     var outcome: InputOutcome = .stay;
     // A command that takes no images leaves them in the composer.
     var images_sent = false;
+    const shell = if (client.serves(.@"command/exec")) shell_command(trimmed) else null;
     if (std.mem.startsWith(u8, trimmed, "/")) {
         const parts = split_slash(trimmed);
         if (Command.parse(parts.name)) |command| {
@@ -2267,16 +2315,13 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
             app.command_popup.is_remote_command(parts.name))
         {
             if (app.session_len == 0) try app.create(client, arena);
-            const effective_mode = if (app.queue_edit) |qe| qe.mode else mode;
-            const before_id: ?[]const u8 = if (app.queue_edit) |*qe| qe.before() else null;
             const started = try client.call(arena, .@"turn/start", .{
                 .session = app.session(),
                 .input = .{
                     .text = prompt,
                     .images = try app.attachments.wire_images(arena),
                 },
-                .mode = effective_mode,
-                .before = before_id,
+                .mode = mode,
             });
             images_sent = true;
             if (started.item.len > 0 or started.queued) app.busy = true;
@@ -2288,12 +2333,12 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
                 .{parts.name},
             ) catch "Unknown command (type /help for commands)");
         }
-    } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |shell| {
+    } else if (shell) |cmd| {
         if (app.session_len == 0) try app.create(client, arena);
         const started = try client.call(arena, .@"command/exec", .{
             .session = app.session(),
-            .command = shell.command,
-            .exclude = shell.exclude,
+            .command = cmd.command,
+            .exclude = cmd.exclude,
         });
         app.command_item_len = 0;
         if (started.item.len <= COMMAND_ITEM_BYTES_MAX) {
@@ -2315,7 +2360,7 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
         images_sent = true;
         if (started.item.len > 0 or started.queued) app.busy = true;
     }
-    if (app.queue_edit != null and images_sent) {
+    if (app.queue_edit != null) {
         app.finish_queue_edit_restore_draft();
     } else {
         app.editor = .{};
@@ -3311,6 +3356,12 @@ pub fn input(
     if (is_ctrl(key, 'c')) {
         if (app.has_open_overlay()) {
             app.close_overlays();
+            return .stay;
+        }
+        if (app.queue_edit != null) {
+            app.finish_queue_edit_restore_draft();
+            app.recall_index = null;
+            try app.command_popup.sync_editor(app.editor.text());
             return .stay;
         }
         if (app.editor.len > 0 or app.attachments.count > 0) {

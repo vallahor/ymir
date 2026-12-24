@@ -4063,6 +4063,21 @@ const BUSY_HINTS_UNFOCUSED = [_]BusyHint{
     .{ .keys = " · Esc to interrupt" },
     .{ .keys = "" },
 };
+/// The rule hint while editing a taken-back queued or steer message.
+const EDIT_STEER_HINTS = [_]BusyHint{
+    .{ .keys = " · Editing steer · Enter save · Esc cancel" },
+    .{ .keys = " · Edit steer · Enter save · Esc cancel" },
+    .{ .keys = " · Enter save · Esc cancel" },
+    .{ .activity = false, .keys = " Enter save · Esc cancel" },
+    .{ .keys = "" },
+};
+const EDIT_QUEUE_HINTS = [_]BusyHint{
+    .{ .keys = " · Editing queued · Enter save · Esc cancel" },
+    .{ .keys = " · Edit queued · Enter save · Esc cancel" },
+    .{ .keys = " · Enter save · Esc cancel" },
+    .{ .activity = false, .keys = " Enter save · Esc cancel" },
+    .{ .keys = "" },
+};
 
 /// Writes the longest busy hint that fits in `columns`; the shortest when none fits.
 fn write_busy_hint(
@@ -4070,9 +4085,13 @@ fn write_busy_hint(
     writer: *Writer,
     label: []const u8,
     focused: bool,
+    editing_queue: ?wire.TurnMode,
     columns: u16,
 ) void {
-    const hints: []const BusyHint = if (focused) &BUSY_HINTS else &BUSY_HINTS_UNFOCUSED;
+    const hints: []const BusyHint = if (editing_queue) |edit_mode| switch (edit_mode) {
+        .steer => &EDIT_STEER_HINTS,
+        .queue => &EDIT_QUEUE_HINTS,
+    } else if (focused) &BUSY_HINTS else &BUSY_HINTS_UNFOCUSED;
     const frame = label[0 .. std.mem.findScalar(u8, label, ' ') orelse label.len];
     for (hints, 1..) |hint, count| {
         const head = if (hint.activity) label else frame;
@@ -4088,6 +4107,7 @@ fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
     running: ?Running,
+    editing_queue: ?wire.TurnMode,
     /// The next try to reach a lost host; 0 while the link is up.
     link_try: u32,
     overflow_lines: usize,
@@ -4109,12 +4129,19 @@ fn layout_editor_rule(
         const act = activity.label(&act_buf, turn.started_ms, turn.now_ms, turn.retry);
         // `put_rule` puts two rule cells and a space before the label, and a space after it.
         const columns = lines.width -| 4 -| lines.measure(tail);
-        write_busy_hint(lines, &lw, act, focused, columns);
+        write_busy_hint(lines, &lw, act, focused, editing_queue, columns);
+    } else if (editing_queue) |edit_mode| {
+        buf_write(&lw, switch (edit_mode) {
+            .steer => "Editing steer · Enter save · Esc cancel",
+            .queue => "Editing queued · Enter save · Esc cancel",
+        });
     }
     buf_write(&lw, if (lw.end > 0) tail else std.mem.cutPrefix(u8, tail, " · ") orelse tail);
     const label = lw.buffered();
     const label_style: Style = if (link_try > 0)
         .{ .fg = lines.palette.warning, .mods = .{ .bold = true } }
+    else if (editing_queue != null)
+        .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }
     else if (running != null)
         .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
     else if (scroll_offset > 0)
@@ -4177,7 +4204,7 @@ test "tui composer hint: each width shows whole keys, and the short form when na
     };
     for (cases) |case| {
         var rule = Lines.init(arena, case.width, .grapheme_cluster, .truecolor, pal);
-        try layout_editor_rule(&rule, case.focused, case.turn, 0, 0, case.scroll);
+        try layout_editor_rule(&rule, case.focused, case.turn, null, 0, 0, case.scroll);
         const start = try arena.print("── {s} ", .{case.label});
         const row = try test_strip_ansi(arena, rule.row_text(0));
         try testing.expectEqualStrings(start, row[0..@min(start.len, row.len)]);
@@ -4188,7 +4215,7 @@ test "tui composer hint: each width shows whole keys, and the short form when na
     for (35..121) |width| {
         for ([_]Running{ working, long, retry }) |turn| {
             var rule = Lines.init(arena, @intCast(width), .grapheme_cluster, .truecolor, pal);
-            try layout_editor_rule(&rule, true, turn, 0, 0, 0);
+            try layout_editor_rule(&rule, true, turn, null, 0, 0, 0);
             const row = try test_strip_ansi(arena, rule.row_text(0));
             try testing.expect(std.mem.find(u8, row, " Enter queue") != null);
             try testing.expect(std.mem.find(u8, row, " · Alt+Enter steer") != null);
@@ -6650,7 +6677,8 @@ pub fn draw(
     popup_hits.reset(width, area_above_prompt, method);
     var popup_rows: u16 = 0;
     var card_cursor: ?Position = null;
-    app.queue_strip_can_show = area_above_prompt > 0;
+    app.queue_strip_can_show = card == null and !app.command_popup.open and
+        area_above_prompt > 0 and !overlay_open;
     if (card) |head| {
         if (area_above_prompt > 0) {
             card_cursor = try layout_request(
@@ -6864,13 +6892,14 @@ pub fn draw(
                 &top_rule,
                 focused,
                 running,
+                app.queue_edit_mode(),
                 app.link_try,
                 overflow,
                 app.page_offset,
             );
             paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&bottom_rule, focused, null, 0, 0, 0);
+            try layout_editor_rule(&bottom_rule, focused, null, null, 0, 0, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
         if (attach_rows > 0) paint_lines(back, &attached, 0, attach_rows, attach_row);

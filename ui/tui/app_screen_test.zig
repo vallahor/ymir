@@ -4514,7 +4514,7 @@ const DEQUEUED_GRID =
     "  [steer, not read] nudge\n" ++
     "  Alt+Up: select a message\n" ++
     "\n" ++
-    ACTIVITY_RULE ++ "\n" ++
+    ACTIVITY_RULE_EDIT_QUEUE ++ "\n" ++
     " > later\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     " " ++ U1_HINT_LINE ++ "\n";
@@ -4848,6 +4848,12 @@ test "tui queue edit: steer edit preserves mode/before, Escape restores original
     try respond(rig.peer, cancel1.id, "{\"seq\":3}");
     try send_queue(&rig, 3, q1 ++ "," ++ q3);
     try expect_prompt(&rig, "second steer");
+    try rig.wait_for("Editing steer · Enter save · Esc cancel");
+
+    // A second Alt+Up while an edit is open is refused without losing the active edit or draft.
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("Finish or cancel the current edit first");
+    try expect_prompt(&rig, "second steer");
 
     try write_all(master, " edited\r");
     const saved = try request(rig.peer, arena, .@"turn/start");
@@ -4895,6 +4901,58 @@ test "tui queue edit: steer edit preserves mode/before, Escape restores original
     try rig.wait_for("The agent already read this message");
     try expect_prompt(&rig, "my draft");
 
+    // (d) Editing the last entry shows the queued edit hint; Ctrl+C discards the edit
+    // cleanly (clears queue_edit and restores prior draft without re-sending).
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\r");
+    const cancel4 = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings("q_3", cancel4.params.object.get("id").?.string);
+    try respond(rig.peer, cancel4.id, "{\"seq\":7}");
+    try send_queue(&rig, 7, q1 ++ "," ++ q2_ed);
+    try expect_prompt(&rig, "later queued");
+    try rig.wait_for("Editing queued · Enter save · Esc cancel");
+
+    try write_all(master, " temp\x03");
+    try expect_prompt(&rig, "my draft");
+    try rig.wait_gone("Editing queued");
+
+    // Re-add q_3 as the last entry; editing and saving it omits `before`.
+    try send_queue(&rig, 8, q1 ++ "," ++ q2_ed ++ "," ++ q3);
+    try rig.wait_for("[queued] later queued");
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\r");
+    const cancel5 = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings("q_3", cancel5.params.object.get("id").?.string);
+    try respond(rig.peer, cancel5.id, "{\"seq\":9}");
+    try send_queue(&rig, 9, q1 ++ "," ++ q2_ed);
+    try expect_prompt(&rig, "later queued");
+
+    try write_all(master, " v2\r");
+    const last_saved = try request(rig.peer, arena, .@"turn/start");
+    const last_input = last_saved.params.object.get("input").?.object;
+    try testing.expectEqualStrings("later queued v2", last_input.get("text").?.string);
+    try testing.expectEqualStrings("queue", last_saved.params.object.get("mode").?.string);
+    try testing.expect(last_saved.params.object.get("before") == null);
+    try respond(rig.peer, last_saved.id, "{\"item\":\"u_4\",\"queued\":true,\"seq\":10}");
+    try send_queue(&rig, 10, q1 ++ "," ++ q2_ed ++ "," ++ q3);
+    try expect_prompt(&rig, "my draft");
+
+    // (e) Submitting a non-turn slash command during an edit resolves edit state (does not leak).
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\r");
+    const cancel6 = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings("q_3", cancel6.params.object.get("id").?.string);
+    try respond(rig.peer, cancel6.id, "{\"seq\":11}");
+    try send_queue(&rig, 11, q1 ++ "," ++ q2_ed);
+    try expect_prompt(&rig, "later queued");
+
+    try write_all(master, "\x15/not-a-cmd\r");
+    try rig.wait_for("Unknown command: /not-a-cmd");
+    try expect_prompt(&rig, "my draft");
+    try rig.wait_gone("Editing queued");
     try write_all(master, "\x15");
     try expect_prompt(&rig, "");
     try rig.quit();
@@ -4946,6 +5004,8 @@ test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter se
 /// The busy rule with its spinner frame and elapsed time masked: they change with the clock.
 const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt · Enter queues · Alt+Enter steers";
 const ACTIVITY_RULE_UNFOCUSED = "── * Working Ns · Esc to interrupt";
+const ACTIVITY_RULE_EDIT_QUEUE =
+    "── * Working Ns · Editing queued · Enter save · Esc cancel";
 
 fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -4957,11 +5017,14 @@ fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
         const working = std.mem.find(u8, line, " Working ") != null;
         const keys = " · Esc to interrupt · Enter queues · Alt+Enter steers ─";
         const unfocused_keys = " · Esc to interrupt ─";
+        const edit_queue_keys = " · Editing queued · Enter save · Esc cancel ─";
         if (working and std.mem.startsWith(u8, line, "── ")) {
             if (std.mem.find(u8, line, keys) != null) {
                 try out.writer.writeAll(ACTIVITY_RULE);
             } else if (std.mem.find(u8, line, unfocused_keys) != null) {
                 try out.writer.writeAll(ACTIVITY_RULE_UNFOCUSED);
+            } else if (std.mem.find(u8, line, edit_queue_keys) != null) {
+                try out.writer.writeAll(ACTIVITY_RULE_EDIT_QUEUE);
             } else {
                 try out.writer.writeAll(line);
             }
