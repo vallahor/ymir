@@ -1979,6 +1979,7 @@ const ImportResolverState = struct {
 
     cargo_loaded: bool = false,
     cargo_crates: []const CrateRoot = &.{},
+    cargo_dir_cache: std.hash_map.String(?[]const u8) = .empty,
 
     composer_loaded: bool = false,
     composer_psr4: []const PathMapping = &.{},
@@ -2006,7 +2007,7 @@ fn resolve_import_target(
     const base_dir = dir_name(importer_path);
     const importer_base = std.fs.path.basename(importer_path);
     const is_index = rule.is_index_file(importer_base);
-    const needs_stem = rule.self_prefixes.len > 0 and !is_index;
+    const needs_stem = (rule.self_prefixes.len > 0 or rule.parent_prefixes.len > 0) and !is_index;
     const cache_key = try std.fmt.allocPrint(arena, "{s}\x1f{s}\x1f{s}\x1f{s}\x1f{s}\x1f{d}", .{
         lang_id,
         base_dir,
@@ -2151,7 +2152,9 @@ fn resolve_prefixed_module(
     for (rule.root_prefixes) |prefix| {
         if (prefix.len > 0 and std.mem.startsWith(u8, target, prefix)) {
             const rest = target[prefix.len..];
-            if (try crate_src_dir_for(arena, tree, base_dir, rule, state)) |src_dir| {
+            if (has_manifest(rule, .cargo_toml)) {
+                const src_dir = try nearest_cargo_src_dir(arena, tree, base_dir, state) orelse
+                    return null;
                 return probe_segments(io, arena, root_dir, rule, src_dir, rest);
             }
             return resolve_rooted_path(io, arena, root_dir, rule, rest);
@@ -2215,29 +2218,47 @@ fn resolve_prefixed_module(
     return null;
 }
 
-fn crate_src_dir_for(
+fn has_manifest(rule: *const import_config.LangRule, kind: import_config.ManifestKind) bool {
+    for (rule.manifests) |m| {
+        if (m == kind) return true;
+    }
+    return false;
+}
+
+const CARGO_DIR_DEPTH_MAX: u32 = 64;
+
+fn nearest_cargo_src_dir(
     arena: Allocator,
     tree: tree_module.Tree,
     base_dir: []const u8,
-    rule: *const import_config.LangRule,
     state: *ImportResolverState,
 ) Allocator.Error!?[]const u8 {
-    for (rule.manifests) |kind| {
-        if (kind == .cargo_toml) {
-            try ensure_cargo_loaded(arena, tree, state);
-            var best: ?CrateRoot = null;
-            for (state.cargo_crates) |crate| {
-                const covers = crate.root_dir.len == 0 or
-                    repo_query.root_covers_path(crate.root_dir, base_dir);
-                if (!covers) continue;
-                if (best == null or crate.root_dir.len > best.?.root_dir.len) {
-                    best = crate;
-                }
+    if (state.cargo_dir_cache.get(base_dir)) |cached| return cached;
+
+    var cur = base_dir;
+    var depth: u32 = 0;
+    var found: ?[]const u8 = null;
+    while (depth < CARGO_DIR_DEPTH_MAX) : (depth += 1) {
+        const toml_path = if (cur.len > 0)
+            try std.fmt.allocPrint(arena, "{s}/Cargo.toml", .{cur})
+        else
+            "Cargo.toml";
+        const read = try tree.read_text(arena, toml_path, MANIFEST_BYTES_MAX);
+        const ok = !read.missing and !read.refused and !read.too_big and
+            !read.binary and read.data.len > 0;
+        if (ok) {
+            var dummy: std.ArrayList([]const u8) = .empty;
+            if (try parse_cargo_toml(arena, read.data, cur, &dummy)) |crate| {
+                found = crate.src_dir;
+                break;
             }
-            if (best) |b| return b.src_dir;
         }
+        if (cur.len == 0) break;
+        cur = dir_name(cur);
     }
-    return null;
+    const key = try arena.dupe(u8, base_dir);
+    try state.cargo_dir_cache.put(arena, key, found);
+    return found;
 }
 
 fn resolve_via_manifests(

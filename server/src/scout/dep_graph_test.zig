@@ -2032,3 +2032,49 @@ test "dep_graph: runtime alias override, file-first resolution, and malformed ov
         try testing.expect(std.mem.find(u8, res.test_note, "bogus_field") != null);
     }
 }
+
+test "resolve_import_target: cargo glob workspace members isolate crate:: root" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "Cargo.toml",
+        \\[workspace]
+        \\members = ["crates/*"]
+        \\
+    );
+    try write_file(io, tmp.dir, "src/error.rs", "pub struct RootErr;\n");
+    try write_file(io, tmp.dir, "src/only_root.rs", "pub struct RootOnly;\n");
+    try write_file(io, tmp.dir, "crates/alpha/Cargo.toml",
+        \\[package]
+        \\name = "alpha"
+        \\version = "0.1.0"
+        \\
+    );
+    try write_file(io, tmp.dir, "crates/alpha/src/error.rs", "pub struct AlphaErr;\n");
+    try write_file(io, tmp.dir, "crates/alpha/src/lib.rs",
+        \\use crate::error::AlphaErr;
+        \\use crate::only_root::RootOnly;
+        \\
+    );
+
+    const res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "crates/alpha/src/lib.rs",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 2), res.total);
+    try testing.expectEqualStrings(
+        "crates/alpha/src/error.rs",
+        res.rows[0].get("resolved_path").?.string,
+    );
+    try testing.expectEqualStrings(
+        "",
+        res.rows[1].get("resolved_path").?.string,
+    );
+    try testing.expect(!res.rows[1].get("is_external").?.boolean);
+}

@@ -1025,11 +1025,10 @@ pub fn extract_imports_with_config(
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     const blocks: TestBlocks = try .find(arena, builtin, tree, source);
-    var alias_rule_loaded = config != null;
-    var alias_rule: ?import_config.LangRule = if (config) |cfg|
+    const alias_rule: ?import_config.LangRule = if (config) |cfg|
         cfg.get(@tagName(builtin))
     else
-        null;
+        import_config.ImportConfig.default_rule(@tagName(builtin));
 
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
@@ -1038,11 +1037,6 @@ pub fn extract_imports_with_config(
         if (try extract_import_node(arena, path, source, node, k, builtin)) |found| {
             var row = found;
             if (row.alias.len == 0) {
-                if (!alias_rule_loaded) {
-                    alias_rule_loaded = true;
-                    const cfg = try import_config.ImportConfig.load_default(arena);
-                    alias_rule = cfg.get(@tagName(builtin));
-                }
                 if (alias_rule) |*rule| apply_import_alias_rule(node, source, &row, rule);
             }
             row.test_block = blocks.at(row.line);
@@ -1168,22 +1162,16 @@ pub fn extract_into_facts(
     var bindings: std.ArrayList(Binding) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
-    var alias_rule_loaded = config != null;
-    var alias_rule: ?import_config.LangRule = if (config) |cfg|
+    const alias_rule: ?import_config.LangRule = if (config) |cfg|
         cfg.get(@tagName(builtin))
     else
-        null;
+        import_config.ImportConfig.default_rule(@tagName(builtin));
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and imports.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         if (try extract_import_node(arena, path, source, node, ts.kind(node), builtin)) |found| {
             var row = found;
             if (row.alias.len == 0) {
-                if (!alias_rule_loaded) {
-                    alias_rule_loaded = true;
-                    const cfg = try import_config.ImportConfig.load_default(arena);
-                    alias_rule = cfg.get(@tagName(builtin));
-                }
                 if (alias_rule) |*rule| apply_import_alias_rule(node, source, &row, rule);
             }
             const index: u32 = @intCast(imports.items.len);

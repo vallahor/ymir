@@ -13,6 +13,7 @@ const paths = @import("../platform/paths.zig");
 const Tree = @import("../scout/tree.zig").Tree;
 
 pub const DEFAULT_ZON: [:0]const u8 = @embedFile("imports.zon");
+pub const DEFAULT_CONFIG: ConfigFile = @import("imports.zon");
 pub const OVERRIDE_REL_DIR = ".ymir/syntax";
 pub const OVERRIDE_FILE_NAME = "imports.zon";
 pub const OVERRIDE_REL_PATH = OVERRIDE_REL_DIR ++ "/" ++ OVERRIDE_FILE_NAME;
@@ -120,6 +121,14 @@ pub const ImportConfig = struct {
         return config.rules.get(lang_id);
     }
 
+    /// Zero-allocation lookup in the embedded comptime default config.
+    pub fn default_rule(lang_id: []const u8) ?LangRule {
+        for (DEFAULT_CONFIG.languages) |rule| {
+            if (std.mem.eql(u8, rule.lang, lang_id)) return rule;
+        }
+        return null;
+    }
+
     pub fn fault_note(config: *const ImportConfig, arena: Allocator) Allocator.Error![]const u8 {
         if (config.faults.len == 0) return "";
         var out: std.ArrayList(u8) = .empty;
@@ -153,7 +162,10 @@ pub const ImportConfig = struct {
     ) Allocator.Error!ImportConfig {
         var config: ImportConfig = .{};
         var faults: std.ArrayList(Fault) = .empty;
-        try config.merge_zon(arena, "imports.zon", DEFAULT_ZON, &faults);
+        for (DEFAULT_CONFIG.languages) |rule| {
+            if (rule.lang.len == 0) continue;
+            try config.rules.put(arena, rule.lang, rule);
+        }
 
         const home: ?[]const u8 = user_home_override orelse if (!builtin.is_test)
             paths.account_home(arena) catch null
