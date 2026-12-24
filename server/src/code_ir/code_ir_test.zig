@@ -1355,7 +1355,12 @@ fn index_sample(
     return index.update_file(gpa, path, .init(buffer), .{});
 }
 
-fn holds(index: *const RepoIrIndex, name: []const u8, role: RepoIrIndex.Role, path: []const u8) bool {
+fn holds(
+    index: *const RepoIrIndex,
+    name: []const u8,
+    role: RepoIrIndex.Role,
+    path: []const u8,
+) bool {
     const postings = index.name_postings(name) orelse return false;
     const id = index.file_id(path) orelse return false;
     return postings.get(role).contains(id);

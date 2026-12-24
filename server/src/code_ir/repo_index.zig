@@ -434,7 +434,12 @@ fn apply_keys(
     keys.appendSliceAssumeCapacity(new_keys);
 }
 
-fn add_posting(index: *RepoIrIndex, gpa: Allocator, key: PostingKey, id: FileId) Allocator.Error!void {
+fn add_posting(
+    index: *RepoIrIndex,
+    gpa: Allocator,
+    key: PostingKey,
+    id: FileId,
+) Allocator.Error!void {
     const entry = try index.names.getOrPut(gpa, key.name_hash);
     if (!entry.found_existing) entry.value_ptr.* = .{};
     _ = try entry.value_ptr.of(key.role).add(gpa, id);
@@ -539,7 +544,8 @@ fn keys_of(
             // The leaf as the name filter of the buffer takes it (`builder.build_filter`).
             const leaf = universal.split_callee_parts(callee).leaf;
             if (leaf.len > 0 and leaf.len < callee.len) {
-                try keys.append(scratch, .{ .name_hash = binary_fuse.hash_key(leaf), .role = .calls });
+                const leaf_hash = binary_fuse.hash_key(leaf);
+                try keys.append(scratch, .{ .name_hash = leaf_hash, .role = .calls });
             }
         }
     }

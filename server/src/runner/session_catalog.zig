@@ -203,7 +203,12 @@ pub const SessionCatalog = struct {
         errdefer session.recalls.deinit();
         if (session.recalls.ast_cache.code_ir_mode != .off) {
             // A read-only, locked or broken checkout cache is not fatal: the scans lower again.
-            session.recalls.disk_cache = DiskCache.open_checkout(gpa, io, session.root_dir, .{}) catch |err|
+            session.recalls.disk_cache = DiskCache.open_checkout(
+                gpa,
+                io,
+                session.root_dir,
+                .{},
+            ) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => null,

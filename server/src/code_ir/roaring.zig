@@ -384,7 +384,11 @@ fn to_bitmap(gpa: Allocator, container: *Container) Allocator.Error!void {
 }
 
 /// Keeps the ids of `container` that `other` holds; on an error `container` is not changed.
-fn container_and(gpa: Allocator, container: *Container, other: *const Container) Allocator.Error!void {
+fn container_and(
+    gpa: Allocator,
+    container: *Container,
+    other: *const Container,
+) Allocator.Error!void {
     switch (container.*) {
         .array => |*array| {
             var kept: usize = 0;

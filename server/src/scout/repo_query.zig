@@ -3504,7 +3504,8 @@ fn code_ir_fuse_excludes(
             for (wanted) |name| {
                 const leaf = universal.split_callee_parts(name).leaf;
                 if (leaf.len == 0) return false;
-                if (binary_fuse.maybe_contains(view.filter, binary_fuse.hash_key(leaf))) return false;
+                const key = binary_fuse.hash_key(leaf);
+                if (binary_fuse.maybe_contains(view.filter, key)) return false;
             }
             return true;
         },
@@ -3514,7 +3515,8 @@ fn code_ir_fuse_excludes(
             if (wanted_names.len == 0 or wanted_names.len > CODE_IR_FUSE_PROBES_MAX) return false;
             for (wanted_names) |name| {
                 if (name.len == 0) return false;
-                if (binary_fuse.maybe_contains(view.filter, binary_fuse.hash_key(name))) return false;
+                const key = binary_fuse.hash_key(name);
+                if (binary_fuse.maybe_contains(view.filter, key)) return false;
             }
             return true;
         },

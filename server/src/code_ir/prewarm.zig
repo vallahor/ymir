@@ -96,7 +96,11 @@ pub fn start(
     const workers = @min(options.workers, WORKERS_MAX, @max(kept.len, 1));
     errdefer prewarm.cancel_and_join();
     for (0..workers) |slot| {
-        prewarm.threads[slot] = std.Thread.spawn(.{}, worker_main, .{ prewarm, @as(u32, @intCast(slot)) }) catch
+        prewarm.threads[slot] = std.Thread.spawn(
+            .{},
+            worker_main,
+            .{ prewarm, @as(u32, @intCast(slot)) },
+        ) catch
             return error.ThreadFailed;
         prewarm.thread_count += 1;
     }
