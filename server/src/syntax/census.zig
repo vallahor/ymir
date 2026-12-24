@@ -9,8 +9,10 @@
 //! grammar known.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
+const platform_paths = @import("../platform/paths.zig");
 const grammars = @import("grammars.zig");
 const Store = @import("installer.zig");
 const ImportConfig = @import("import_config.zig").ImportConfig;
@@ -157,6 +159,9 @@ pub const Census = struct {
     truncated: bool,
     /// The merged import rules of the project; null: the defaults count.
     config: ?ImportConfig = null,
+    /// The extensions of files that are not code: the defaults and the user's and the
+    /// project's `non_code.zon` (`non_code_of`).
+    non_code: []const []const u8 = NON_CODE_EXTENSIONS,
 
     /// Classifies the languages again and reads the store's user facts again: an install, a
     /// new user grammar, or a custom outline that a load found invalid since the census.
@@ -166,14 +171,54 @@ pub const Census = struct {
     }
 };
 
-/// Extensions of files that are not code (`non_code.zon`): never offered a grammar.
+/// Extensions of files that are not code (the embedded `non_code.zon`): never offered a
+/// grammar. `<home>/.ymir/syntax/non_code.zon` and `<repo>/.ymir/syntax/non_code.zon` add more.
 const NON_CODE_EXTENSIONS: []const []const u8 = @import("non_code.zon");
+/// The largest `non_code.zon` override read; a larger one is ignored.
+const NON_CODE_BYTES_MAX = 64 * 1024;
 
-fn non_code(name: []const u8) bool {
-    for (NON_CODE_EXTENSIONS) |extension| {
+fn non_code(list: []const []const u8, name: []const u8) bool {
+    for (list) |extension| {
         if (std.ascii.eqlIgnoreCase(extension, name)) return true;
     }
     return false;
+}
+
+/// The default extensions that are not code, with those of the user's (`home`) and the
+/// project's (`root`) `.ymir/syntax/non_code.zon` added. A file that is missing, too large or
+/// malformed adds nothing (as an `imports.zon` override). `home_override` null: the account
+/// home (none in a test).
+pub fn non_code_of(
+    arena: std.mem.Allocator,
+    io: Io,
+    root: []const u8,
+    home_override: ?[]const u8,
+) error{OutOfMemory}![]const []const u8 {
+    const home: ?[]const u8 = home_override orelse if (!builtin.is_test)
+        platform_paths.account_home(arena) catch null
+    else
+        null;
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.appendSlice(arena, NON_CODE_EXTENSIONS);
+    for ([_]?[]const u8{ home, root }) |maybe_base| {
+        const base = maybe_base orelse continue;
+        const path = try std.fs.path.join(arena, &.{ base, ".ymir", "syntax", "non_code.zon" });
+        const limit: Io.Limit = .limited(NON_CODE_BYTES_MAX);
+        const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, limit) catch continue;
+        const source = try arena.dupeSentinel(u8, bytes, 0);
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        const added = std.zon.parse.fromSlice([]const []const u8, .{
+            .gpa = arena,
+            .arena = arena,
+            .source = source,
+            .diagnostics = &diagnostics,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ParseZon => continue,
+        };
+        try list.appendSlice(arena, added);
+    }
+    return list.items;
 }
 
 pub const Error = std.mem.Allocator.Error || Stop.Error;
@@ -193,6 +238,7 @@ pub fn take(
     var census = try count_files(arena, listed.files);
     if (listed.truncated) census.truncated = true;
     census.config = try import_config_of(arena, io, root);
+    census.non_code = try non_code_of(arena, io, root, null);
     census.refresh(store);
     return census;
 }
@@ -550,17 +596,22 @@ fn count_files(arena: std.mem.Allocator, files: []const File) error{OutOfMemory}
 /// built in.
 pub fn classify(languages: []Language, store: *Store) void {
     for (languages) |*language| {
+        // `.installed` is decided again: a slot that failed since then reads no file.
         switch (language.status) {
-            .builtin, .installed => {},
-            .missing => {
-                const download = grammars.known_of_id(language.name).?.download;
-                const first_extension = grammars.DOWNLOADS.get(download).extensions[0];
-                if (store.has_installed(first_extension) or store.has_library(download)) {
-                    language.status = .installed;
+            .builtin => {},
+            .installed, .missing, .unknown => {
+                const known = grammars.known_of_id(language.name) orelse {
+                    const installed = store.has_installed(language.name);
+                    language.status = if (installed) .installed else .unknown;
+                    continue;
+                };
+                switch (known) {
+                    .builtin => {},
+                    .download => |download| {
+                        const installed = download_installed(store, download);
+                        language.status = if (installed) .installed else .missing;
+                    },
                 }
-            },
-            .unknown => if (store.has_installed(language.name)) {
-                language.status = .installed;
             },
         }
     }
@@ -581,6 +632,9 @@ pub fn import_config_of(arena: std.mem.Allocator, io: Io, root: []const u8) Erro
 pub fn mark_forms(languages: []Language, store: ?*Store, config: ?*const ImportConfig) void {
     for (languages) |*language| {
         var id = language.name;
+        // A user grammar that failed or went away since the last call marks nothing.
+        language.local = false;
+        language.custom_outline = false;
         if (store) |grammar_store| {
             if (user_facts_of(grammar_store, language.name)) |facts| {
                 id = facts.id;
@@ -596,6 +650,14 @@ pub fn mark_forms(languages: []Language, store: ?*Store, config: ?*const ImportC
         const rule = if (config) |loaded| loaded.get(id) else ImportConfig.default_rule(id);
         language.imports = if (rule) |found| found.has_imports() else false;
     }
+}
+
+/// Whether the store reads a pinned grammar: by any extension of it, or by its library.
+fn download_installed(store: *Store, download: grammars.Download) bool {
+    for (grammars.DOWNLOADS.get(download).extensions) |extension| {
+        if (store.has_installed(extension)) return true;
+    }
+    return store.has_library(download);
 }
 
 /// The user grammar's facts for a language: by the census name of a language with no known
@@ -682,7 +744,7 @@ const Mark = enum {
 };
 
 /// The mark of a language in `list`; null: not in the list.
-fn mark_of(language: Language, list: List) ?Mark {
+fn mark_of(language: Language, list: List, non_code_list: []const []const u8) ?Mark {
     const ast = switch (language.status) {
         .builtin, .installed => true,
         .missing, .unknown => false,
@@ -698,7 +760,7 @@ fn mark_of(language: Language, list: List) ?Mark {
         .approximate => return switch (language.status) {
             .builtin, .installed => null,
             .missing => .pinned,
-            .unknown => if (non_code(language.name)) null else .plain,
+            .unknown => if (non_code(non_code_list, language.name)) null else .plain,
         },
         .no_outline => return if (ast and !language.outline) .plain else null,
         .no_imports => return if (ast and language.outline and !language.imports) .plain else null,
@@ -735,7 +797,7 @@ pub fn format_capabilities(buffer: *[CAPABILITIES_BYTES_MAX]u8, census: Census) 
         var left_out: u32 = 0;
         for (census.languages) |language| {
             if (!plain_name(language.name)) continue;
-            const mark = mark_of(language, list) orelse continue;
+            const mark = mark_of(language, list, census.non_code) orelse continue;
             const lead: []const u8 = if (shown > 0) ", " else if (length > 0) "; " else "";
             const header = if (shown > 0) "" else list.header();
             const need = lead.len + header.len + language.name.len + mark.text().len;
@@ -1149,4 +1211,44 @@ test "census capabilities: files that are not code get no grammar offer" {
         APPROXIMATE_HEADER ++ "hs, gleam",
         format_capabilities(&buffer, census),
     );
+}
+
+test "census: a project non_code.zon adds extensions that get no grammar offer" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    const root = try project.dir.realPathFileAlloc(testing.io, ".", arena);
+    var languages = [_]Language{
+        .{ .name = "hs", .status = .unknown, .files = 5 },
+        .{ .name = "gleam", .status = .unknown, .files = 3 },
+    };
+    var census: Census = .{ .languages = &languages, .files = 8, .truncated = false };
+    census.non_code = try non_code_of(arena, testing.io, root, null);
+    var buffer: [CAPABILITIES_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        APPROXIMATE_HEADER ++ "hs, gleam",
+        format_capabilities(&buffer, census),
+    );
+    try project.dir.createDirPath(testing.io, ".ymir/syntax");
+    try project.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/syntax/non_code.zon",
+        .data = ".{ \"gleam\" }\n",
+    });
+    census.non_code = try non_code_of(arena, testing.io, root, null);
+    const filtered = format_capabilities(&buffer, census);
+    try testing.expectEqualStrings(APPROXIMATE_HEADER ++ "hs", filtered);
+    // A malformed override adds nothing; the defaults stay.
+    const malformed: Io.Dir.WriteFileOptions = .{
+        .sub_path = ".ymir/syntax/non_code.zon",
+        .data = "{",
+    };
+    try project.dir.writeFile(testing.io, malformed);
+    census.non_code = try non_code_of(arena, testing.io, root, null);
+    try testing.expectEqualStrings(
+        APPROXIMATE_HEADER ++ "hs, gleam",
+        format_capabilities(&buffer, census),
+    );
+    try testing.expect(non_code(census.non_code, "PNG"));
 }

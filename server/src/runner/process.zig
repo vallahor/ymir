@@ -4593,6 +4593,8 @@ const Models = struct {
     subagent_control: ?*SubagentModelControl = null,
     /// The native agent's config without its model.
     base: Native.Config,
+    /// Held by the loop's block and parts swaps and by a bridged child's copy of them.
+    mutex: std.Io.Mutex = .init,
     fake: FakeAgent,
     native: Native = undefined,
     native_ready: bool = false,
@@ -4838,6 +4840,8 @@ const Models = struct {
 
     /// Takes `block` (owned by `gpa`): the policy block in force from now on.
     fn set_policy_block(models: *Models, block: []u8) void {
+        models.mutex.lockUncancelable(models.io);
+        defer models.mutex.unlock(models.io);
         if (models.native_ready) models.native.set_policy_block(block);
         models.base.policy_block = block;
         models.gpa.free(models.policy_text);
@@ -4846,6 +4850,8 @@ const Models = struct {
 
     /// Takes `block` (owned by `gpa`): the segmented TOON access block in force from now on.
     fn set_access_block(models: *Models, block: []u8) void {
+        models.mutex.lockUncancelable(models.io);
+        defer models.mutex.unlock(models.io);
         if (models.native_ready) models.native.set_access_block(block);
         models.base.access_block = block;
         models.gpa.free(models.access_text);
@@ -4871,6 +4877,8 @@ const Models = struct {
     /// The code tooling block in force from now on (copied).
     fn set_tooling_block(models: *Models, text: []const u8) error{OutOfMemory}!void {
         const owned = try models.gpa.dupe(u8, text);
+        models.mutex.lockUncancelable(models.io);
+        defer models.mutex.unlock(models.io);
         models.gpa.free(models.tooling_text);
         models.tooling_text = owned;
         models.tooling_block_set = true;
@@ -4879,6 +4887,8 @@ const Models = struct {
 
     /// The per-session parts of the system text from now on; the slices outlive the agent.
     fn set_parts(models: *Models, parts: prompt.Parts) void {
+        models.mutex.lockUncancelable(models.io);
+        defer models.mutex.unlock(models.io);
         models.base.parts = parts;
         if (models.native_ready) models.native.set_parts(parts);
     }
@@ -4888,16 +4898,56 @@ const Models = struct {
     /// instructions, skills), the code tooling block, the policy block and the TOON access
     /// block (0 bytes with the policy and the sandbox off).
     fn bridge_system(models: *const Models, arena: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        var parts = models.base.parts;
-        if (models.base.parts_source) |source| try source.fresh_fn(source.context, arena, &parts);
+        // A bridged child builds this on its own thread while the loop swaps the blocks: copy
+        // them under the lock, then build the parts (which may wait for the census) without it.
+        const mutex = @constCast(&models.mutex);
+        var parts: prompt.Parts = undefined;
+        var source: ?Native.PartsSource = null;
+        var head: []const u8 = "";
+        var tooling_text: []const u8 = "";
+        var policy_block: []const u8 = "";
+        var access_block: []const u8 = "";
+        {
+            mutex.lockUncancelable(models.io);
+            defer mutex.unlock(models.io);
+            parts = try parts_dupe(arena, models.base.parts);
+            source = models.base.parts_source;
+            head = try arena.dupe(u8, models.base.head);
+            tooling_text = try arena.dupe(u8, models.tooling_text);
+            policy_block = try arena.dupe(u8, models.base.policy_block);
+            access_block = try arena.dupe(u8, models.base.access_block);
+        }
+        if (source) |fresh| try fresh.fresh_fn(fresh.context, arena, &parts);
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
-        w.writeAll(models.base.head) catch return error.OutOfMemory;
+        w.writeAll(head) catch return error.OutOfMemory;
         prompt.write_tail(w, parts) catch return error.OutOfMemory;
-        w.writeAll(models.tooling_text) catch return error.OutOfMemory;
-        w.writeAll(models.base.policy_block) catch return error.OutOfMemory;
-        w.writeAll(models.base.access_block) catch return error.OutOfMemory;
+        w.writeAll(tooling_text) catch return error.OutOfMemory;
+        w.writeAll(policy_block) catch return error.OutOfMemory;
+        w.writeAll(access_block) catch return error.OutOfMemory;
         return out.written();
+    }
+
+    /// A copy of `parts` in `arena`: the loop frees the texts of a reload or a swap.
+    fn parts_dupe(arena: std.mem.Allocator, parts: prompt.Parts) error{OutOfMemory}!prompt.Parts {
+        std.debug.assert(parts.instructions.len <= prompt.INSTRUCTIONS_MAX);
+        const instructions = try arena.alloc(prompt.Instruction, parts.instructions.len);
+        for (instructions, parts.instructions) |*copy, instruction| {
+            copy.* = .{
+                .path = try arena.dupe(u8, instruction.path),
+                .text = try arena.dupe(u8, instruction.text),
+            };
+        }
+        return .{
+            .cwd = try arena.dupe(u8, parts.cwd),
+            .project_root = try arena.dupe(u8, parts.project_root),
+            .run_dir = try arena.dupe(u8, parts.run_dir),
+            .date = try arena.dupe(u8, parts.date),
+            .model = try arena.dupe(u8, parts.model),
+            .instructions = instructions,
+            .skills = try arena.dupe(u8, parts.skills),
+            .syntax_capabilities = try arena.dupe(u8, parts.syntax_capabilities),
+        };
     }
 
     fn set_tooling_source(models: *Models, source: tooling.Source) void {

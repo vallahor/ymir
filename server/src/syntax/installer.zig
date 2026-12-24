@@ -424,10 +424,7 @@ pub fn has_installed(store: *Store, extension: []const u8) bool {
         .download => |download| download,
         .builtin => return false,
     };
-    for (store.slots) |slot| {
-        const failed = slot.state == .failed and std.mem.eql(u8, slot.id, @tagName(download));
-        if (failed) return false;
-    }
+    if (store.download_failed(download)) return false;
     const entry = store.downloads.get(download);
     if (entry.outline.len == 0) return false;
     const library_path = std.fs.path.join(scratch, &.{
@@ -458,6 +455,16 @@ pub fn user_facts(store: *Store, extension: []const u8) ?UserFacts {
     defer store.mutex.unlock(store.io);
     const index = store.find_user(extension) orelse return null;
     return store.user_slot_facts(store.slots[index]);
+}
+
+/// Whether the slot of `download` failed to load; the caller holds `store.mutex`.
+fn download_failed(store: *Store, download: Download) bool {
+    assert(store.slot_count <= SLOTS_MAX);
+    for (store.slots[0..store.slot_count]) |slot| {
+        const same = if (slot.download) |own| own == download else false;
+        if (same and slot.state == .failed) return true;
+    }
+    return false;
 }
 
 /// The facts of a user slot; the caller holds `store.mutex`. A slot that failed to load has no
@@ -503,6 +510,10 @@ fn user_slot_facts(store: *Store, slot: Slot) UserFacts {
 /// Whether the library of a pinned grammar's current version is in the store, with an outline
 /// query or not. Nothing is loaded.
 pub fn has_library(store: *Store, download: Download) bool {
+    store.mutex.lockUncancelable(store.io);
+    defer store.mutex.unlock(store.io);
+    // A slot that failed to load reads no file, with its library or not.
+    if (store.download_failed(download)) return false;
     var buffer: [4096]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const entry = store.downloads.get(download);

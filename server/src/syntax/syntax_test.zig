@@ -1459,3 +1459,33 @@ test "syntax census: a user grammar with no parser or a failed one is not instal
     try testing.expect(!fixture.store.user_facts("nim").?.parser);
     try testing.expect(!fixture.store.has_installed("nim"));
 }
+
+test "syntax census: a refresh after a user grammar failed shows it no longer as AST" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: RefusedNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init_with(arena, network.network(), compiler.compiler(), false);
+    defer fixture.deinit();
+    try fixture.put_user_grammar(arena);
+    const nim_queries = try std.fs.path.join(arena, &.{ fixture.root, "nim", "local", "queries" });
+    try Io.Dir.cwd().createDirPath(testing.io, nim_queries);
+    try Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ nim_queries, "outline.scm" }),
+        .data = "(pair) @item\n",
+    });
+    var taken = try census.count(arena, &.{ "a.nim", "b.nim", "c.nim" });
+    taken.refresh(&fixture.store);
+    var buffer: [census.CAPABILITIES_BYTES_MAX]u8 = undefined;
+    const before = census.format_capabilities(&buffer, taken);
+    try testing.expectEqualStrings("AST: nim(local, custom outline); no imports: nim", before);
+    // The compile fails at the first read: the slot is failed from now on.
+    _ = try fixture.finder.finder().defs(arena, "a.nim", "{}\n");
+    taken.refresh(&fixture.store);
+    const after = census.format_capabilities(&buffer, taken);
+    try testing.expect(std.mem.find(u8, after, "AST:") == null);
+    try testing.expect(std.mem.find(u8, after, "no outline") == null);
+    try testing.expectEqual(census.Status.unknown, taken.languages[0].status);
+}

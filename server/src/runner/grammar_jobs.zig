@@ -217,17 +217,34 @@ pub fn census_running(jobs: *Jobs) bool {
 }
 
 /// The syntax capability line of the ended census (`census.format_capabilities`) in `buffer`;
-/// "": the census did not end. Any thread may call it: under the lock, it reads the store's
-/// facts again (an install, a user grammar, an invalid custom outline) and the statuses.
+/// "": the census did not end. Any thread may call it: it copies the census under the lock,
+/// then reads the store's facts again (an install, a user grammar, a failed load) into the
+/// copy with the lock free. The census itself is changed only by the loop (`mark_installed`).
 pub fn capabilities(
     jobs: *Jobs,
     buffer: *[census_module.CAPABILITIES_BYTES_MAX]u8,
 ) []const u8 {
-    if (jobs.census_state.load(.acquire) != .ended) return "";
-    jobs.census_mutex.lockUncancelable(jobs.io);
-    defer jobs.census_mutex.unlock(jobs.io);
-    jobs.census.refresh(jobs.store);
-    return census_module.format_capabilities(buffer, jobs.census);
+    var languages: [census_module.LANGUAGES_MAX]census_module.Language = undefined;
+    var snapshot: census_module.Census = undefined;
+    {
+        jobs.census_mutex.lockUncancelable(jobs.io);
+        defer jobs.census_mutex.unlock(jobs.io);
+        if (jobs.census_state.load(.acquire) != .ended) return "";
+        snapshot = jobs.census;
+        const count = snapshot.languages.len;
+        assert(count <= census_module.LANGUAGES_MAX);
+        @memcpy(languages[0..count], snapshot.languages);
+        snapshot.languages = languages[0..count];
+    }
+    if (jobs.store) |store| {
+        // An install holds the store for a download or a compile: the copy shows the statuses
+        // as they are, and the next system text (a fold, a rewind) shows the install.
+        if (store.mutex.tryLock()) {
+            store.mutex.unlock(jobs.io);
+            snapshot.refresh(store);
+        }
+    }
+    return census_module.format_capabilities(buffer, snapshot);
 }
 
 /// Waits at most `timeout_ms` for a running census to end; a census that is idle (it did not
