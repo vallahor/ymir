@@ -13962,6 +13962,24 @@ const HELD_RECEIPT = "{s} {s}; the run waits for its cleanup check and goes on w
 
 /// The models for a workflow call: only a call that selects a model, or a source that can start
 /// another workflow, needs the list.
+fn value_has_short_model(value: ?std.json.Value) bool {
+    const v = value orelse return false;
+    return switch (v) {
+        .string => |s| s.len > 0 and !requests.valid_model(s),
+        .object => |obj| blk: {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* == .string) {
+                    const s = entry.value_ptr.string;
+                    if (s.len > 0 and !requests.valid_model(s)) break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 fn workflow_models(
     coordination: *Coordination,
     arena: Allocator,
@@ -13976,8 +13994,16 @@ fn workflow_models(
     } else .empty;
     if (!starts_nested and choice.model == null and choice.models == null and
         !keys.contains("model") and !keys.contains("models")) return .{};
+    const mode: agent_module.ModelQueryMode = if (starts_nested or
+        value_has_short_model(choice.model) or
+        value_has_short_model(choice.models) or
+        value_has_short_model(keys.get("model")) or
+        value_has_short_model(keys.get("models")))
+        .settled
+    else
+        .cached;
     return .{
-        .models = try agent.models(arena),
+        .models = try agent.models_with_mode(arena, mode),
         .current = try start_model(coordination, arena),
     };
 }

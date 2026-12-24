@@ -44,6 +44,7 @@ const workflow_cleanup = @import("../workflow/cleanup.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const workflow_specializations = @import("../workflow/specializations.zig");
 const prompt_files = @import("../prompts/overrides.zig");
+const session_module = @import("../session/session.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const handoff_module = @import("handoff.zig");
 const Coordinator = @import("tools.zig");
@@ -3565,26 +3566,60 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         plan_id: i64,
         home: []const u8 = "",
         pending_base_branch: []const u8 = "",
+        prompts_arena: std.heap.ArenaAllocator,
+        cached_prompts: ?prompt_files.Outcome(prompt_files.Loaded) = null,
 
         const MapError = Error || branch_ledger.Error || handoff_module.CollectError;
 
-        /// The prompt overrides of a new run: this process serves more than one project, so it
-        /// reads them for each start.
+        /// The prompt overrides of this workflow run: prefers the session's pinned overrides in
+        /// `session.db`, falls back to disk once, and caches the result for later stages.
         fn prompt_overrides(
-            self: *const @This(),
-            arena: std.mem.Allocator,
+            self: *@This(),
             io: std.Io,
         ) workflow_runtime.CallbackError!prompt_files.Outcome(prompt_files.Loaded) {
+            if (self.cached_prompts) |cached| return cached;
+            const cache_arena = self.prompts_arena.allocator();
             const options = &self.scheduler.options;
-            if (options.state_root.len == 0) return .{ .ok = .{ .overrides = &.{} } };
-            return prompt_files.load(arena, io, .{
-                .root = if (options.project_root.len > 0) options.project_root else self.cwd,
+            const root = if (options.project_root.len > 0) options.project_root else self.cwd;
+            if (self.session.len > 0 and root.len > 0) {
+                const db_path: ?[:0]u8 = session_module.db_path(
+                    cache_arena,
+                    root,
+                    self.session,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (db_path) |path| {
+                    switch (try prompt_files.PromptPin.read(cache_arena, io, path)) {
+                        .kept => |overrides| {
+                            const res: prompt_files.Outcome(prompt_files.Loaded) = .{
+                                .ok = .{ .overrides = overrides },
+                            };
+                            self.cached_prompts = res;
+                            return res;
+                        },
+                        .none, .unread => {},
+                    }
+                }
+            }
+            if (options.state_root.len == 0) {
+                const res: prompt_files.Outcome(prompt_files.Loaded) = .{
+                    .ok = .{ .overrides = &.{} },
+                };
+                self.cached_prompts = res;
+                return res;
+            }
+            const res = try prompt_files.load(cache_arena, io, .{
+                .root = root,
                 .home = self.home,
                 .store_path = try std.fs.path.join(
-                    arena,
+                    cache_arena,
                     &.{ options.state_root, plugin_consent.STORE_FILE },
                 ),
             });
+            self.cached_prompts = res;
+            return res;
         }
         fn map_err(err: MapError) workflow_runtime.CallbackError {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
@@ -3822,7 +3857,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     effective_spec.instructions.len > 0 or
                     effective_spec.commands.len > 0 or
                     effective_spec.skills.len > 0;
-                const prompts = switch (try self.prompt_overrides(arena, io)) {
+                const prompts = switch (try self.prompt_overrides(io)) {
                     .ok => |loaded| loaded.overrides,
                     .refused => |why| return .{ .refused = why },
                 };
@@ -4933,7 +4968,9 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .model = model,
         .plan_id = plan_id,
         .home = scheduler.options.home,
+        .prompts_arena = .init(gpa),
     };
+    defer ctx.prompts_arena.deinit();
     var meta_arena: std.heap.ArenaAllocator = .init(gpa);
     defer meta_arena.deinit();
     const meta = workflow_journal.load_run_meta(

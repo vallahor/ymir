@@ -315,6 +315,7 @@ pub const BackendAgent = struct {
         .stats = forward_stats,
         .select_model = forward_select_model,
         .models = forward_models,
+        .models_with_mode = forward_models_with_mode,
         .catalogs = forward_catalogs,
         .usable = forward_usable,
         .selected = forward_selected,
@@ -487,25 +488,34 @@ pub const BackendAgent = struct {
         context: *anyopaque,
         arena: std.mem.Allocator,
     ) error{OutOfMemory}![]const agent_module.Model {
+        return forward_models_with_mode(context, arena, .cached);
+    }
+
+    fn forward_models_with_mode(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        mode: agent_module.ModelQueryMode,
+    ) error{OutOfMemory}![]const agent_module.Model {
         const backend_agent = from(context);
         if (!backend_agent.has_drivers()) {
             return switch (backend_agent.backend) {
-                .ymir, .fake => backend_agent.native.models(arena),
+                .ymir, .fake => backend_agent.native.models_with_mode(arena, mode),
                 .@"claude-code" => &MODELS,
-                .antigravity, .codex => backend_agent.native.models(arena),
+                .antigravity, .codex => backend_agent.native.models_with_mode(arena, mode),
             };
         }
         var out: std.ArrayList(agent_module.Model) = .empty;
-        try append_unique_models(arena, &out, try backend_agent.native.models(arena));
+        const base_models = try backend_agent.native.models_with_mode(arena, mode);
+        try append_unique_models(arena, &out, base_models);
         if (!backend_agent.discovered_in_native) {
             if (backend_agent.claude_driver) |drv| {
-                try append_unique_models(arena, &out, try drv.models(arena));
+                try append_unique_models(arena, &out, try drv.models_with_mode(arena, mode));
             }
             if (backend_agent.antigravity_driver) |drv| {
-                try append_unique_models(arena, &out, try drv.models(arena));
+                try append_unique_models(arena, &out, try drv.models_with_mode(arena, mode));
             }
             if (backend_agent.codex_driver) |drv| {
-                try append_unique_models(arena, &out, try drv.models(arena));
+                try append_unique_models(arena, &out, try drv.models_with_mode(arena, mode));
             }
         } else {
             // Native already includes discovered external backends; ensure the active external
@@ -516,19 +526,19 @@ pub const BackendAgent = struct {
                 const offered = has_provider(out.items, PROVIDER);
                 if (offered or backend_agent.backend == .@"claude-code") {
                     drop_provider(&out, PROVIDER);
-                    try append_unique_models(arena, &out, try drv.models(arena));
+                    try append_unique_models(arena, &out, try drv.models_with_mode(arena, mode));
                 }
             }
             if (backend_agent.codex_driver) |drv| {
                 const offered = has_provider(out.items, "codex");
                 if (offered or backend_agent.backend == .codex) {
                     drop_provider(&out, "codex");
-                    try append_unique_models(arena, &out, try drv.models(arena));
+                    try append_unique_models(arena, &out, try drv.models_with_mode(arena, mode));
                 }
             }
             switch (backend_agent.backend) {
                 .antigravity => if (backend_agent.antigravity_driver) |drv| {
-                    try append_unique_models(arena, &out, try drv.models(arena));
+                    try append_unique_models(arena, &out, try drv.models_with_mode(arena, mode));
                 },
                 .@"claude-code", .codex, .ymir, .fake => {},
             }

@@ -18,6 +18,9 @@ const prices = @import("../spend/prices.zig");
 const workflow_context = @import("workflow_context.zig");
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
+const prompt_files = @import("../prompts/overrides.zig");
+const prompt_texts = @import("../prompts/texts.zig");
+const session_module = @import("../session/session.zig");
 const requests_module = @import("requests.zig");
 const actor_module = @import("actor.zig");
 const Actor = actor_module;
@@ -3456,4 +3459,187 @@ test "subagents scheduler workflow: inline named workflows enforce singleton cle
         sleep_code,
     ));
     try testing.expect(s.actor.get(second).state.live());
+}
+
+test "subagents scheduler workflow: stages keep session-pinned prompt overrides after disk edit" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "project" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const state_root = try std.fs.path.join(arena, &.{ base, "state" });
+    try tmp.dir.createDirPath(testing.io, "project/.ymir/local/sessions/s1");
+    try tmp.dir.createDirPath(testing.io, "home/.ymir/prompts");
+    try tmp.dir.createDirPath(testing.io, "state");
+
+    // Pin prompt override in session.db for session "s1".
+    const db_path = try session_module.db_path(arena, root, "s1");
+    var refusal: store.Refusal = .{};
+    {
+        var sdb = try store.open(.session, db_path, .read_write, &refusal);
+        defer sdb.close();
+        const pinned = [_]prompt_texts.Override{
+            .{ .id = prompt_texts.id_of(.specializations, .code), .text = "PINNED_CODE_OVERRIDE" },
+        };
+        try testing.expect(try prompt_files.PromptPin.store_new(arena, sdb, &pinned, 1_000));
+    }
+
+    // Write a different prompt override on disk before stage 1.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "home/.ymir/prompts/specializations.zon",
+        .data = ".{ .code = \"DISK_V1_OVERRIDE\" }",
+    });
+
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .io = testing.io,
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .state_root = state_root,
+        .project_root = root,
+        .home = home,
+    });
+    defer s.deinit();
+
+    const stage1_code =
+        "local a = subagent.start{task=\"stage 1\", specialization=\"code\", " ++
+        "query_skip=\"test\"}\n" ++
+        "return a.run";
+    const r1 = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_pin_1",
+        "pin_stage_1",
+        stage1_code,
+        "",
+        .latest,
+        "1234567890abcdef",
+        1_000,
+    );
+    try testing.expect(r1.ok);
+    try testing.expectEqual(2, s.actor.entries.items.len);
+    const child1 = s.actor.get(1);
+    try testing.expect(std.mem.find(u8, child1.task, "PINNED_CODE_OVERRIDE") != null);
+    try testing.expect(std.mem.find(u8, child1.task, "DISK_V1_OVERRIDE") == null);
+
+    // Modify the on-disk prompt file between stage 1 and stage 2.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "home/.ymir/prompts/specializations.zon",
+        .data = ".{ .code = \"DISK_V2_MODIFIED\" }",
+    });
+
+    const stage2_code =
+        "local a = subagent.start{task=\"stage 2\", specialization=\"code\", " ++
+        "query_skip=\"test\"}\n" ++
+        "return a.run";
+    const r2 = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_pin_2",
+        "pin_stage_2",
+        stage2_code,
+        "",
+        .latest,
+        "1234567890abcdef",
+        2_000,
+    );
+    try testing.expect(r2.ok);
+    try testing.expectEqual(4, s.actor.entries.items.len);
+    const child2 = s.actor.get(3);
+    try testing.expect(std.mem.find(u8, child2.task, "PINNED_CODE_OVERRIDE") != null);
+    try testing.expect(std.mem.find(u8, child2.task, "DISK_V2_MODIFIED") == null);
+}
+test "subagents scheduler workflow: stage 2 reuses cached prompt overrides without session pin" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "project" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const state_root = try std.fs.path.join(arena, &.{ base, "state" });
+    try tmp.dir.createDirPath(testing.io, "project");
+    try tmp.dir.createDirPath(testing.io, "home/.ymir/prompts");
+    try tmp.dir.createDirPath(testing.io, "state");
+
+    // No session.db pin exists: stage 1 loads DISK_V1_OVERRIDE from disk and caches it on Ctx.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "home/.ymir/prompts/specializations.zon",
+        .data = ".{ .code = \"DISK_V1_OVERRIDE\" }",
+    });
+
+    // Mutate the on-disk prompt file as soon as stage 1 begins, before stage 2 starts.
+    const MutatingPreparer = struct {
+        dir: std.Io.Dir,
+        inner: Scheduler.Preparer,
+        mutated: bool = false,
+        write_failed: bool = false,
+
+        fn begin(ctx: *anyopaque, index: u32, run: *const run_module.Run) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.begin_fn(self.inner.context, index, run);
+            if (self.mutated) return;
+            self.mutated = true;
+            self.dir.writeFile(testing.io, .{
+                .sub_path = "home/.ymir/prompts/specializations.zon",
+                .data = ".{ .code = \"DISK_V2_MODIFIED\" }",
+            }) catch {
+                self.write_failed = true;
+            };
+        }
+    };
+    var preparer: MutatingPreparer = .{
+        .dir = tmp.dir,
+        .inner = rig.preparer.preparer(),
+    };
+
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .io = testing.io,
+        .runners = rig.runners.runners(),
+        .preparer = .{ .context = &preparer, .begin_fn = MutatingPreparer.begin },
+        .state_root = state_root,
+        .project_root = root,
+        .home = home,
+    });
+    defer s.deinit();
+
+    const code =
+        "local a = subagent.start{task=\"stage 1\", specialization=\"code\", " ++
+        "query_skip=\"test\"}\n" ++
+        "local b = subagent.start{task=\"stage 2\", specialization=\"code\", " ++
+        "query_skip=\"test\"}\n" ++
+        "return b.run";
+    const r = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s_unpinned",
+        "yw_cache_1",
+        "cache_two_stages",
+        code,
+        "",
+        .latest,
+        "1234567890abcdef",
+        1_000,
+    );
+    try testing.expect(r.ok);
+    try testing.expect(preparer.mutated);
+    try testing.expectEqual(@as(usize, 3), s.actor.entries.items.len);
+    try testing.expect(!preparer.write_failed);
+    const child1 = s.actor.get(1);
+    const child2 = s.actor.get(2);
+    try testing.expect(std.mem.find(u8, child1.task, "DISK_V1_OVERRIDE") != null);
+    try testing.expect(std.mem.find(u8, child2.task, "DISK_V1_OVERRIDE") != null);
+    try testing.expect(std.mem.find(u8, child2.task, "DISK_V2_MODIFIED") == null);
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const Coordination = @import("coordination.zig");
+const agent_module = @import("agent.zig");
 const TestHost = @import("TestHost.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
@@ -1899,7 +1900,6 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
     try tmp.dir.createDirPath(io, "flows");
     const source = @import("../workflow/bundled.zig").lookup("solo").?.source;
     try tmp.dir.writeFile(io, .{ .sub_path = "flows/mine.zon", .data = source });
-    const agent_module = @import("agent.zig");
     const Catalog = struct {
         fn models(
             _: *anyopaque,
@@ -1932,6 +1932,116 @@ test "coordination bundled .zon workflow: starts compiled lua and allows patch" 
     try testing.expect(!r_path.failed);
     const chosen = "(workflow, model claude-subscription/claude-opus-5-6)";
     try testing.expect(std.mem.find(u8, r_path.text, chosen) != null);
+}
+
+test "coordination workflow: short model name requests settled models while full id uses cached" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ base, "project.db" });
+    const planner_db_path = try std.fs.path.joinZ(arena, &.{ base, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 60_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .state_root = base,
+        .project_root = base,
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db_path,
+        .root = base,
+        .caller = .{ .id = "sup:s_settled", .session = "s_settled", .cwd = base, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main_coord.deinit();
+    const ModeProbe = struct {
+        last_mode: ?agent_module.ModelQueryMode = null,
+
+        fn stats(_: *anyopaque) agent_module.Stats {
+            return .{};
+        }
+
+        fn models_with_mode(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            mode: agent_module.ModelQueryMode,
+        ) error{OutOfMemory}![]const agent_module.Model {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_mode = mode;
+            return switch (mode) {
+                .cached => &.{.{
+                    .provider = "claude-code",
+                    .id = "sonnet",
+                    .origin = .seed,
+                    .discovery_pending = true,
+                }},
+                .settled => &.{.{
+                    .provider = "claude-code",
+                    .id = "claude-opus-5-6",
+                    .origin = .live,
+                }},
+            };
+        }
+    };
+    var probe: ModeProbe = .{};
+    var fake: agent_module.FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var vtable = fake.agent().vtable.*;
+    vtable.stats = ModeProbe.stats;
+    vtable.models_with_mode = ModeProbe.models_with_mode;
+    main_coord.agent = .{ .context = &probe, .vtable = &vtable };
+
+    const r_full = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"name\":\"judge\",\"model\":\"claude-code/claude-opus-5-6\"," ++
+            "\"args\":{\"task\":\"full id\"}}",
+    );
+    errdefer std.debug.print("{s}\n", .{r_full.text});
+    try testing.expect(!r_full.failed);
+    try testing.expectEqual(agent_module.ModelQueryMode.cached, probe.last_mode);
+
+    probe.last_mode = null;
+    const r_short = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"name\":\"judge\",\"model\":\"opus 5.6\"," ++
+            "\"args\":{\"task\":\"short name\"}}",
+    );
+    errdefer std.debug.print("{s}\n", .{r_short.text});
+    try testing.expect(!r_short.failed);
+    try testing.expectEqual(agent_module.ModelQueryMode.settled, probe.last_mode);
+    try testing.expect(std.mem.find(
+        u8,
+        r_short.text,
+        "(workflow judge, model claude-code/claude-opus-5-6)",
+    ) != null);
 }
 
 test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, and backward compat" {
@@ -2282,4 +2392,123 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     try testing.expect(
         std.mem.find(u8, override_row.workflow_code, "custom project plain") != null,
     );
+}
+test "backend_driver: vt_models_with_mode settled waits for discovery and marks pending seeds" {
+    const BackendDriver = @import("backend_driver.zig");
+    const model_catalog = @import("../catalog/model_catalog.zig");
+    const claude_catalog = @import("claude_catalog.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalogs_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var sys_clk = clock_module.SystemClock.init(io);
+    const clk = sys_clk.clock();
+    var drv = BackendDriver.init(testing.allocator, io, clk, .{
+        .product = .@"claude-code",
+        .cwd = catalogs_dir,
+        .catalogs_dir = catalogs_dir,
+        .catalog_settle_timeout_ms = 500,
+    });
+    defer drv.deinit();
+
+    // Simulate an in-flight catalog refresh that writes claude-code.json shortly after start.
+    const Writer = struct {
+        io: std.Io,
+        dir: []const u8,
+        drv: *BackendDriver,
+        now_ms: i64,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            defer self.drv.catalog_busy.store(false, .release);
+            self.io.sleep(.fromMilliseconds(25), .awake) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+            var buf_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer buf_arena.deinit();
+            const list: model_catalog.List = .{
+                .route = claude_catalog.ROUTE,
+                .source = .claude_initialize,
+                .origin = .live,
+                .fetched_ms = self.now_ms,
+                .key_tag = model_catalog.key_tag_of(""),
+                .entries = &.{
+                    .{ .id = "claude-opus-4-6", .name = "Claude Opus 4.6", .window = 200_000 },
+                },
+            };
+            model_catalog.write(self.io, buf_arena.allocator(), self.dir, &list) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+        }
+    };
+
+    drv.catalog_checked = true;
+    drv.catalog_busy.store(true, .release);
+    var writer: Writer = .{
+        .io = io,
+        .dir = catalogs_dir,
+        .drv = &drv,
+        .now_ms = clk.wall_ms(),
+    };
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+    defer thread.join();
+
+    // Cached query does not wait: returns seed rows marked discovery_pending.
+    const agent_iface = drv.agent();
+    const cached = try agent_iface.models_with_mode(arena, .cached);
+    try testing.expect(cached.len > 0);
+    for (cached) |row| {
+        try testing.expectEqual(@as(?model_catalog.Origin, .seed), row.origin);
+        try testing.expect(row.discovery_pending);
+    }
+
+    // Settled query waits in wait_catalog_settled() and returns the newly written live catalog.
+    const settled = try agent_iface.models_with_mode(arena, .settled);
+    try testing.expect(!writer.failed.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), settled.len);
+    try testing.expectEqualStrings("claude-opus-4-6", settled[0].id);
+    try testing.expectEqual(@as(?model_catalog.Origin, .live), settled[0].origin);
+    try testing.expect(!settled[0].discovery_pending);
+
+    // Timeout while busy returns seed rows marked discovery_pending.
+    var timeout_tmp = testing.tmpDir(.{});
+    defer timeout_tmp.cleanup();
+    const empty_dir = try timeout_tmp.dir.realPathFileAlloc(io, ".", arena);
+    var slow_drv = BackendDriver.init(testing.allocator, io, clk, .{
+        .product = .@"claude-code",
+        .cwd = empty_dir,
+        .catalogs_dir = empty_dir,
+        .catalog_settle_timeout_ms = 20,
+    });
+    defer slow_drv.deinit();
+    slow_drv.catalog_checked = true;
+    slow_drv.catalog_busy.store(true, .release);
+    const timed_out = try slow_drv.agent().models_with_mode(arena, .settled);
+    slow_drv.catalog_busy.store(false, .release);
+    try testing.expect(timed_out.len > 0);
+    try testing.expectEqual(@as(?model_catalog.Origin, .seed), timed_out[0].origin);
+    try testing.expect(timed_out[0].discovery_pending);
+
+    // Settled .not_logged_in empty catalog returns seed rows with discovery_pending = false.
+    const unauth_list: model_catalog.List = .{
+        .route = claude_catalog.ROUTE,
+        .source = .claude_initialize,
+        .origin = .seed,
+        .fetched_ms = clk.wall_ms(),
+        .key_tag = model_catalog.key_tag_of(""),
+        .failure = .not_logged_in,
+        .failed_ms = clk.wall_ms(),
+        .entries = &.{},
+    };
+    try model_catalog.write(io, arena, empty_dir, &unauth_list);
+    const unauth = try slow_drv.agent().models_with_mode(arena, .settled);
+    try testing.expect(unauth.len > 0);
+    try testing.expectEqual(@as(?model_catalog.Origin, .seed), unauth[0].origin);
+    try testing.expect(!unauth[0].discovery_pending);
 }
