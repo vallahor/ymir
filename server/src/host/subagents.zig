@@ -48,6 +48,7 @@ const subagent_info = @import("../subagent/info.zig");
 const prices = @import("../spend/prices.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
 const workflow_check_hook = @import("../workflow/check_hook.zig");
+const workflow_remote_dispatch = @import("../workflow/remote_dispatch.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const Run = run_module.Run;
 
@@ -143,6 +144,8 @@ pub const Project = struct {
     db_pricer: prices.DbPricer = undefined,
     /// The held mail of its sessions, as the clients that listed them know it.
     held: inbox.Counts = .empty,
+    /// Asynchronous remote target dispatcher for workflow stages (`WorkflowHooks.dispatch_remote`).
+    remote: workflow_remote_dispatch.Dispatcher = undefined,
 
     /// The binary a subagent runner of this project starts from.
     fn runner_exe(project: *const Project) []const u8 {
@@ -283,6 +286,13 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .db = db,
         .prep = prep,
         .cleaner = cleaner,
+        .remote = workflow_remote_dispatch.Dispatcher.init(
+            h.gpa,
+            h.io,
+            h.config.clock,
+            ring_self_on_remote_complete,
+            project,
+        ),
     };
     const exe = h.config.subagent_exe;
     // A YMIR_SUBAGENT_AGENT command replaces the binary, and a dynamic runner_bin resolves
@@ -312,7 +322,11 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .io = h.io,
         .pricer = if (project.ymir_db != null) project.db_pricer.pricer() else .none,
         .alone = .{ .context = project, .alone_fn = project_is_alone },
-        .workflow_hooks = .{ .ctx = project, .run_check = run_workflow_check },
+        .workflow_hooks = .{
+            .ctx = project,
+            .run_check = run_workflow_check,
+            .dispatch_remote = dispatch_workflow_remote,
+        },
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
@@ -485,6 +499,7 @@ fn close(h: *Host, project: *Project) void {
     };
     if (project.source) |source| source.close(h.io);
     if (project.delete_job) |*job| job.memory.deinit();
+    project.remote.deinit(project.db);
     project.scheduler.deinit();
     if (project.ymir_db) |*ydb| ydb.close();
     if (project.plugins_open) project.plugins.deinit();
@@ -552,6 +567,33 @@ fn run_workflow_check(
         .home = h.config.home,
         .env = h.config.subagent_env,
     });
+}
+fn ring_self_on_remote_complete(ctx: ?*anyopaque) void {
+    const project: *Project = @ptrCast(@alignCast(ctx orelse return));
+    const h = project.h;
+    if (h.bell) |*bell| bell.ring(h.io, bell.port());
+}
+
+fn dispatch_workflow_remote(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    target: []const u8,
+    spec: workflow_runtime.RemoteSpec,
+) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+    const project: *Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    const parent = workflow_remote_dispatch.resolve_parent_workflow(
+        &project.scheduler,
+        spec,
+    ) orelse return .{ .refused = "remote dispatch: no active parent workflow found" };
+    return project.remote.dispatch(arena, .{
+        .db = project.db,
+        .project_root = project.scheduler.options.project_root,
+        .home = h.config.home,
+        .env = h.config.subagent_env,
+        .parent_id = parent.id,
+        .session = parent.session,
+    }, target, spec);
 }
 
 /// Whether a `request` row's `sender` or `run` belongs to this host's sessions or subagents.
@@ -681,6 +723,7 @@ pub fn on_bell(h: *Host) void {
     h.bell_watch.drain(bell);
     for (h.subagents) |*project| {
         if (!project.open) continue;
+        _ = project.remote.drain(project.db, &project.scheduler);
         serve(project);
         inbox.watch(h, project.index);
     }
@@ -699,6 +742,7 @@ pub fn on_slice(h: *Host) void {
             .{err},
         );
         project.prep.retry(&project.scheduler);
+        _ = project.remote.drain(project.db, &project.scheduler);
         serve(project);
         inbox.watch(h, project.index);
         purge_ended(project);

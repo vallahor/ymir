@@ -2,6 +2,7 @@
 //! host auto-resume, resume by name, live name uniqueness, and purge retention.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const clock_module = @import("../clock.zig");
 const subagents_db = @import("../subagent/db.zig");
@@ -22,6 +23,8 @@ const zon_workflow = @import("zon_workflow.zig");
 const bundled = @import("bundled.zig");
 const contract = @import("contract.zig");
 const prompt_chips = @import("prompt_chips.zig");
+const targets = @import("targets.zig");
+const remote_dispatch = @import("remote_dispatch.zig");
 
 const Run = run_module.Run;
 
@@ -7731,4 +7734,1147 @@ test "workflow audit: loop validate receives ctx/result/ok/res once per iter" {
 
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"ok\":true") != null);
+}
+
+test "workflow.targets: parse targets.zon and layer override (user vs project)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+
+    const user_zon =
+        \\.{
+        \\    .targets = .{
+        \\        .{
+        \\            .name = "gpu-box",
+        \\            .kind = .ssh,
+        \\            .host = "user-gpu.internal",
+        \\            .user = "alice",
+        \\            .port = 2222,
+        \\            .workdir = "/home/alice/work",
+        \\            .timeout_ms = 60_000,
+        \\            .labels = .{ "gpu" },
+        \\            .tags = .{ "user" },
+        \\        },
+        \\        .{
+        \\            .name = "user-only",
+        \\            .kind = .unix,
+        \\            .socket = "/tmp/ymir-worker.sock",
+        \\        },
+        \\    },
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.ymir/targets.zon", .data = user_zon });
+
+    const proj_zon =
+        \\.{
+        \\    .targets = .{
+        \\        .{
+        \\            .name = "gpu-box",
+        \\            .kind = .http,
+        \\            .url = "https://project-gpu.internal/dispatch",
+        \\            .auth_env = "YMIR_GPU_TOKEN",
+        \\            .timeout_ms = 120_000,
+        \\            .tags = .{ "project" },
+        \\        },
+        \\        .{
+        \\            .name = "local-exec",
+        \\            .kind = .local,
+        \\            .command = .{ "/bin/echo", "ok" },
+        \\        },
+        \\    },
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/targets.zon", .data = proj_zon });
+
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home_path = try std.fs.path.join(arena, &.{ root_path, "home" });
+    const repo_path = try std.fs.path.join(arena, &.{ root_path, "repo" });
+
+    const loaded = try targets.load_registry(arena, io, repo_path, home_path);
+    const reg = switch (loaded) {
+        .ok => |r| r,
+        .refused => |why| {
+            std.debug.print("unexpected refusal: {s}\n", .{why});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expectEqual(@as(usize, 3), reg.targets.len);
+
+    // Project tier overrides user tier for "gpu-box".
+    const gpu = reg.find("gpu-box").?;
+    try testing.expectEqual(targets.TransportKind.http, gpu.kind);
+    try testing.expectEqualStrings("https://project-gpu.internal/dispatch", gpu.url);
+    try testing.expectEqualStrings("YMIR_GPU_TOKEN", gpu.auth_env);
+    try testing.expectEqual(@as(u64, 120_000), gpu.timeout_ms);
+
+    // User-only target is preserved alongside project targets.
+    const user_only = reg.find("user-only").?;
+    try testing.expectEqual(targets.TransportKind.unix, user_only.kind);
+    try testing.expectEqualStrings("/tmp/ymir-worker.sock", user_only.socket);
+
+    const local_exec = reg.find("local-exec").?;
+    try testing.expectEqual(targets.TransportKind.local, local_exec.kind);
+    try testing.expectEqual(@as(usize, 2), local_exec.command.len);
+}
+
+test "workflow.targets: fail closed on unknown target, transport kind, and auth_env" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Closed enum parser rejects unknown transport kinds.
+    try testing.expectEqual(targets.TransportKind.local, try targets.TransportKind.parse("local"));
+    try testing.expectEqual(targets.TransportKind.ssh, try targets.TransportKind.parse("ssh"));
+    try testing.expectEqual(targets.TransportKind.http, try targets.TransportKind.parse("http"));
+    try testing.expectEqual(targets.TransportKind.unix, try targets.TransportKind.parse("unix"));
+    try testing.expectError(error.UnknownTransportKind, targets.TransportKind.parse("ftp"));
+
+    // Unknown transport kind in .zon fails closed.
+    const bad_kind =
+        \\.{ .targets = .{ .{ .name = "x", .kind = .ftp, .host = "h" } } }
+    ;
+    try testing.expect((try targets.parse_targets_zon(arena, bad_kind, "bad_kind")) == .refused);
+
+    // Unknown field in .zon fails closed.
+    const bad_field =
+        \\.{ .targets = .{ .{ .name = "x", .kind = .unix, .socket = "/tmp/s", .extra = 1 } } }
+    ;
+    try testing.expect((try targets.parse_targets_zon(arena, bad_field, "bad_field")) == .refused);
+
+    // Inline secret in auth_env fails closed.
+    const bad_auth =
+        \\.{ .targets = .{ .{
+        \\    .name = "x", .kind = .http, .url = "https://h.invalid", .auth_env = "Bearer secret",
+        \\} } }
+    ;
+    try testing.expect((try targets.parse_targets_zon(arena, bad_auth, "bad_auth")) == .refused);
+
+    // Lookup of unknown target fails closed against empty default registry.
+    const missing = try targets.lookup(arena, io, "", "", "nonexistent");
+    try testing.expect(missing == .refused);
+
+    // Missing or empty auth_env fails closed at resolution time.
+    const http_target: targets.Target = .{
+        .name = "cloud",
+        .kind = .http,
+        .url = "https://runner.invalid/dispatch",
+        .auth_env = "YMIR_TEST_RUNNER_TOKEN",
+    };
+    const no_env = try targets.resolve_auth_token(arena, http_target, &.{});
+    try testing.expect(no_env == .refused);
+    const empty_env = try targets.resolve_auth_token(
+        arena,
+        http_target,
+        &.{"YMIR_TEST_RUNNER_TOKEN="},
+    );
+    try testing.expect(empty_env == .refused);
+    const ok_env = try targets.resolve_auth_token(
+        arena,
+        http_target,
+        &.{"YMIR_TEST_RUNNER_TOKEN=tok-123"},
+    );
+    try testing.expect(ok_env == .ok);
+    try testing.expectEqualStrings("tok-123", ok_env.ok);
+}
+
+test "workflow.remote: local mock-command dispatch updates project.db and wakes workflow" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+
+    const targets_zon =
+        \\.{
+        \\    .targets = .{
+        \\        .{
+        \\            .name = "local-worker",
+        \\            .kind = .local,
+        \\            .command = .{
+        \\                "/bin/sh",
+        \\                "-c",
+        \\                "printf '{\"ok\":true,\"result\":\"remote-local-done\"}'",
+        \\            },
+        \\            .timeout_ms = 10_000,
+        \\        },
+        \\    },
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Notify = struct {
+        woke: std.atomic.Value(bool) = .init(false),
+        fn on_done(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.woke.store(true, .release);
+        }
+    };
+    var notify: Notify = .{};
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    var dispatcher = remote_dispatch.Dispatcher.init(
+        gpa,
+        io,
+        sys_clock.clock(),
+        Notify.on_done,
+        &notify,
+    );
+    defer dispatcher.deinit(rig.t.db);
+
+    const HookCtx = struct {
+        dispatcher: *remote_dispatch.Dispatcher,
+        scheduler: *Scheduler,
+        db: subagents_db.Db,
+        repo_path: []const u8,
+        fn dispatch_remote(
+            raw: *anyopaque,
+            a: std.mem.Allocator,
+            target: []const u8,
+            spec: runtime.RemoteSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const parent = remote_dispatch.resolve_parent_workflow(self.scheduler, spec) orelse
+                return .{ .refused = "no active workflow" };
+            return self.dispatcher.dispatch(a, .{
+                .db = self.db,
+                .project_root = self.repo_path,
+                .parent_id = parent.id,
+                .session = parent.session,
+            }, target, spec);
+        }
+    };
+
+    var hook_ctx: HookCtx = .{
+        .dispatcher = &dispatcher,
+        .scheduler = undefined,
+        .db = rig.t.db,
+        .repo_path = repo_path,
+    };
+
+    var s: Scheduler = .init(gpa, rig.t.db, rig.fake_clock.clock(), .{
+        .io = io,
+        .config = .{ .slots_max = 4, .session_slots_max = 4 },
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .project_root = repo_path,
+        .workflow_hooks = .{
+            .ctx = &hook_ctx,
+            .dispatch_remote = HookCtx.dispatch_remote,
+        },
+    });
+    defer s.deinit();
+    hook_ctx.scheduler = &s;
+
+    const wf_zon =
+        \\.{
+        \\    .name = "remote_local_test",
+        \\    .target = "local-worker",
+        \\    .max_revisions = 0,
+        \\    .stages = .{
+        \\        .{
+        \\            .id = "step1", .kind = .agent, .role = .code,
+        \\            .task = "do remote work", .worktree = false,
+        \\        },
+        \\    },
+        \\}
+    ;
+    var compiled = try zon_workflow.parse_and_compile(gpa, wf_zon, "remote_local_test.zon");
+    defer compiled.deinit(gpa);
+    try testing.expect(compiled == .ok);
+
+    const wf = try make_workflow("yw_rem_local00001", "sup:s_rem", "remote-local", compiled.ok);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+    // Wait for worker completion callback (bounded).
+    var spins: u32 = 0;
+    while (!notify.woke.load(.acquire) and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(notify.woke.load(.acquire));
+
+    const drained = dispatcher.drain(rig.t.db, &s);
+    try testing.expectEqual(@as(usize, 1), drained);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).result, "\"ok\":true") != null);
+
+    // Verify child run row was recorded in project.db with terminal done state and result.
+    const children = try subagents_db.run_load_children(rig.t.db, gpa, "yw_rem_local00001");
+    defer {
+        for (children) |*c| c.deinit(gpa);
+        gpa.free(children);
+    }
+    try testing.expectEqual(@as(usize, 1), children.len);
+    try testing.expectEqual(run_module.State.done, children[0].state);
+    try testing.expectEqual(run_module.Report.pass, children[0].report);
+    try testing.expectEqualStrings("remote-local-done", children[0].result);
+}
+
+test "workflow.remote: loopback HTTP dispatch roundtrip with auth_env and wake callback" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Start a real loopback HTTP server on an ephemeral port.
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerState = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        saw_auth: std.atomic.Value(bool) = .init(false),
+        saw_run_id: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var reader = stream.reader(self.io, &rbuf);
+            while (true) {
+                const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                if (std.mem.find(u8, line, "Bearer cloud-secret-42") != null) {
+                    self.saw_auth.store(true, .release);
+                }
+                if (std.mem.find(u8, line, "X-Ymir-Run-Id:") != null) {
+                    self.saw_run_id.store(true, .release);
+                }
+                if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+            }
+
+            const body = "{\"ok\":true,\"result\":\"http-runner-ok\"}";
+            var wbuf: [512]u8 = undefined;
+            var writer = stream.writer(self.io, &wbuf);
+            writer.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
+                    "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ body.len, body },
+            ) catch return;
+            writer.interface.flush() catch return;
+        }
+    };
+    var srv_state: ServerState = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, ServerState.run, .{&srv_state});
+    defer srv_thread.join();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "cloud-http",
+        \\            .kind = .http,
+        \\            .url = "http://127.0.0.1:{d}/dispatch",
+        \\            .auth_env = "YMIR_CLOUD_TOKEN",
+        \\            .timeout_ms = 10_000,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Notify = struct {
+        woke: std.atomic.Value(bool) = .init(false),
+        fn on_done(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.woke.store(true, .release);
+        }
+    };
+    var notify: Notify = .{};
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    var dispatcher = remote_dispatch.Dispatcher.init(
+        gpa,
+        io,
+        sys_clock.clock(),
+        Notify.on_done,
+        &notify,
+    );
+    defer dispatcher.deinit(rig.t.db);
+
+    // 1. Missing auth_env fails closed without hitting the server.
+    const refused = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .env = &.{},
+        .parent_id = "yw_http_parent001",
+        .session = "s_http",
+    }, "cloud-http", .{ .child = .{
+        .id = "yw_http_refused01",
+        .task = "blocked",
+    } });
+    try testing.expect(refused == .refused);
+
+    // 2. With auth_env set, HTTP dispatch succeeds and updates project.db on drain.
+    const started = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .env = &.{"YMIR_CLOUD_TOKEN=cloud-secret-42"},
+        .parent_id = "yw_http_parent001",
+        .session = "s_http",
+    }, "cloud-http", .{ .child = .{
+        .id = "yw_http_child0001",
+        .task = "run cloud stage",
+    } });
+    try testing.expect(started == .ok);
+    try testing.expectEqualStrings("yw_http_child0001", started.ok);
+
+    var spins: u32 = 0;
+    while (!notify.woke.load(.acquire) and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(notify.woke.load(.acquire));
+    try testing.expect(srv_state.saw_auth.load(.acquire));
+    try testing.expect(srv_state.saw_run_id.load(.acquire));
+
+    const drained = dispatcher.drain(rig.t.db, null);
+    try testing.expectEqual(@as(usize, 1), drained);
+
+    var loaded = (try subagents_db.run_get(rig.t.db, gpa, "yw_http_child0001")).?;
+    defer loaded.deinit(gpa);
+    try testing.expectEqual(run_module.State.done, loaded.state);
+    try testing.expectEqual(run_module.Report.pass, loaded.report);
+    try testing.expectEqualStrings("http-runner-ok", loaded.result);
+}
+test "workflow.remote: silent HTTP server times out within timeout_ms" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const SilentServer = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    };
+    var srv_state: SilentServer = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, SilentServer.run, .{&srv_state});
+    defer {
+        srv_state.release.store(true, .release);
+        srv_thread.join();
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "silent-http",
+        \\            .kind = .http,
+        \\            .url = "http://127.0.0.1:{d}/hang",
+        \\            .timeout_ms = 200,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Notify = struct {
+        woke: std.atomic.Value(bool) = .init(false),
+        fn on_done(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.woke.store(true, .release);
+        }
+    };
+    var notify: Notify = .{};
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    const clock = sys_clock.clock();
+    var dispatcher = remote_dispatch.Dispatcher.init(gpa, io, clock, Notify.on_done, &notify);
+    defer dispatcher.deinit(rig.t.db);
+
+    const t0 = clock.wall_ms();
+    const started = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_http_to_parent",
+        .session = "s_http_to",
+    }, "silent-http", .{ .child = .{
+        .id = "yw_http_timeout01",
+        .task = "wait for silent http",
+    } });
+    try testing.expect(started == .ok);
+
+    var spins: u32 = 0;
+    while (!notify.woke.load(.acquire) and spins < 300) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const elapsed_ms = clock.wall_ms() - t0;
+    try testing.expect(notify.woke.load(.acquire));
+    try testing.expect(elapsed_ms < 2500);
+
+    try testing.expectEqual(@as(usize, 1), dispatcher.drain(rig.t.db, null));
+    try testing.expect(!dispatcher.is_active("yw_http_timeout01"));
+
+    var loaded = (try subagents_db.run_get(rig.t.db, gpa, "yw_http_timeout01")).?;
+    defer loaded.deinit(gpa);
+    try testing.expectEqual(run_module.State.failed, loaded.state);
+    try testing.expectEqual(run_module.Restart.temporary, loaded.restart);
+    try testing.expect(std.mem.find(u8, loaded.@"error", "timed out") != null);
+}
+
+test "workflow.remote: oversized HTTP response fails closed with truncation diagnostic" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const BigServer = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var reader = stream.reader(self.io, &rbuf);
+            while (true) {
+                const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+            }
+
+            // Send 1 MiB response (> 256 KiB OUTPUT_BYTES_MAX).
+            const total_len: usize = 1024 * 1024;
+            var wbuf: [4096]u8 = undefined;
+            var writer = stream.writer(self.io, &wbuf);
+            writer.interface.print(
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: text/plain\r\n" ++
+                    "Content-Length: {d}\r\n" ++
+                    "Connection: close\r\n\r\n",
+                .{total_len},
+            ) catch return;
+            var chunk: [4096]u8 = @splat('A');
+            var sent: usize = 0;
+            while (sent < total_len) {
+                writer.interface.writeAll(&chunk) catch return;
+                sent += chunk.len;
+            }
+            writer.interface.flush() catch return;
+        }
+    };
+    var srv_state: BigServer = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, BigServer.run, .{&srv_state});
+    defer srv_thread.join();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "big-http",
+        \\            .kind = .http,
+        \\            .url = "http://127.0.0.1:{d}/big",
+        \\            .timeout_ms = 5_000,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Notify = struct {
+        woke: std.atomic.Value(bool) = .init(false),
+        fn on_done(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.woke.store(true, .release);
+        }
+    };
+    var notify: Notify = .{};
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    var dispatcher = remote_dispatch.Dispatcher.init(
+        gpa,
+        io,
+        sys_clock.clock(),
+        Notify.on_done,
+        &notify,
+    );
+    defer dispatcher.deinit(rig.t.db);
+
+    const started = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_http_big_par",
+        .session = "s_http_big",
+    }, "big-http", .{ .child = .{
+        .id = "yw_http_big000001",
+        .task = "stream huge response",
+    } });
+    try testing.expect(started == .ok);
+
+    var spins: u32 = 0;
+    while (!notify.woke.load(.acquire) and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(notify.woke.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), dispatcher.drain(rig.t.db, null));
+
+    var loaded = (try subagents_db.run_get(rig.t.db, gpa, "yw_http_big000001")).?;
+    defer loaded.deinit(gpa);
+    try testing.expectEqual(run_module.State.failed, loaded.state);
+    try testing.expect(std.mem.find(u8, loaded.@"error", "truncated") != null);
+    try testing.expectEqual(@as(usize, 0), dispatcher.workers.items.len);
+}
+
+test "workflow.remote: HTTP non-JSON fails closed and >64 KiB JSON result truncates with suffix" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const TestServer = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+
+        fn run(self: *@This()) void {
+            // Request 1: non-JSON 200 OK -> must fail closed.
+            {
+                const stream = self.server.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var reader = stream.reader(self.io, &rbuf);
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+                }
+                const body = "plain text not json";
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                writer.interface.print(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: text/plain\r\n" ++
+                        "Content-Length: {d}\r\n" ++
+                        "Connection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch return;
+                writer.interface.flush() catch return;
+            }
+            // Request 2: valid JSON with 70 KiB result string -> done with ...[truncated] suffix.
+            {
+                const stream = self.server.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var reader = stream.reader(self.io, &rbuf);
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+                }
+                const prefix = "{\"ok\":true,\"result\":\"";
+                const suffix = "\"}";
+                const payload_len: usize = 70 * 1024;
+                const total_len: usize = prefix.len + payload_len + suffix.len;
+                var wbuf: [4096]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                writer.interface.print(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Content-Length: {d}\r\n" ++
+                        "Connection: close\r\n\r\n{s}",
+                    .{ total_len, prefix },
+                ) catch return;
+                var chunk: [4096]u8 = @splat('B');
+                var sent: usize = 0;
+                while (sent < payload_len) {
+                    const n = @min(chunk.len, payload_len - sent);
+                    writer.interface.writeAll(chunk[0..n]) catch return;
+                    sent += n;
+                }
+                writer.interface.writeAll(suffix) catch return;
+                writer.interface.flush() catch return;
+            }
+        }
+    };
+    var srv_state: TestServer = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, TestServer.run, .{&srv_state});
+    defer srv_thread.join();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "strict-http",
+        \\            .kind = .http,
+        \\            .url = "http://127.0.0.1:{d}/strict",
+        \\            .timeout_ms = 5_000,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Notify = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn on_done(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+    };
+    var notify: Notify = .{};
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    var dispatcher = remote_dispatch.Dispatcher.init(
+        gpa,
+        io,
+        sys_clock.clock(),
+        Notify.on_done,
+        &notify,
+    );
+    defer dispatcher.deinit(rig.t.db);
+
+    // 1. Non-JSON response must fail closed.
+    const s1 = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_strict_par1",
+        .session = "s_strict",
+    }, "strict-http", .{ .child = .{
+        .id = "yw_strict_nonjson",
+        .task = "non json",
+    } });
+    try testing.expect(s1 == .ok);
+
+    var spins: u32 = 0;
+    while (notify.count.load(.acquire) < 1 and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(@as(u32, 1), notify.count.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), dispatcher.drain(rig.t.db, null));
+    try testing.expectEqual(@as(usize, 0), dispatcher.workers.items.len);
+
+    var r1 = (try subagents_db.run_get(rig.t.db, gpa, "yw_strict_nonjson")).?;
+    defer r1.deinit(gpa);
+    try testing.expectEqual(run_module.State.failed, r1.state);
+    try testing.expect(std.mem.find(u8, r1.@"error", "JSON") != null);
+
+    // 2. Valid JSON with >64 KiB result must succeed with ...[truncated] suffix.
+    const s2 = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_strict_par2",
+        .session = "s_strict",
+    }, "strict-http", .{ .child = .{
+        .id = "yw_strict_trunc64",
+        .task = "70 KiB result",
+    } });
+    try testing.expect(s2 == .ok);
+
+    spins = 0;
+    while (notify.count.load(.acquire) < 2 and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(@as(u32, 2), notify.count.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), dispatcher.drain(rig.t.db, null));
+    try testing.expectEqual(@as(usize, 0), dispatcher.workers.items.len);
+
+    var r2 = (try subagents_db.run_get(rig.t.db, gpa, "yw_strict_trunc64")).?;
+    defer r2.deinit(gpa);
+    try testing.expectEqual(run_module.State.done, r2.state);
+    try testing.expectEqual(remote_dispatch.RESULT_BYTES_MAX, r2.result.len);
+    try testing.expect(std.mem.endsWith(u8, r2.result, "...[truncated]"));
+}
+
+test "workflow.remote: silent Unix socket server times out cleanly within timeout_ms" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+
+    const sock_path = try std.fmt.allocPrint(
+        arena,
+        ".zig-cache/tmp/{s}/w.sock",
+        .{&tmp.sub_path},
+    );
+    if (sock_path.len >= std.Io.net.UnixAddress.max_len) return error.SkipZigTest;
+    defer tmp.dir.deleteFile(io, "w.sock") catch |err| {
+        std.log.debug("workflow_test: unix socket cleanup: {t}", .{err});
+    };
+
+    const unix_addr = try std.Io.net.UnixAddress.init(sock_path);
+    var server = try unix_addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const SilentUnix = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    };
+    var srv_state: SilentUnix = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, SilentUnix.run, .{&srv_state});
+    defer {
+        srv_state.release.store(true, .release);
+        srv_thread.join();
+    }
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "silent-unix",
+        \\            .kind = .unix,
+        \\            .socket = "{s}",
+        \\            .timeout_ms = 200,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{sock_path},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const Notify = struct {
+        woke: std.atomic.Value(bool) = .init(false),
+        fn on_done(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.woke.store(true, .release);
+        }
+    };
+    var notify: Notify = .{};
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    const clock = sys_clock.clock();
+    var dispatcher = remote_dispatch.Dispatcher.init(gpa, io, clock, Notify.on_done, &notify);
+    defer dispatcher.deinit(rig.t.db);
+
+    const t0 = clock.wall_ms();
+    const started = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_unix_to_parent",
+        .session = "s_unix_to",
+    }, "silent-unix", .{ .child = .{
+        .id = "yw_unix_timeout01",
+        .task = "wait for silent unix",
+    } });
+    try testing.expect(started == .ok);
+
+    var spins: u32 = 0;
+    while (!notify.woke.load(.acquire) and spins < 300) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const elapsed_ms = clock.wall_ms() - t0;
+    try testing.expect(notify.woke.load(.acquire));
+    try testing.expect(elapsed_ms < 2500);
+
+    try testing.expectEqual(@as(usize, 1), dispatcher.drain(rig.t.db, null));
+    var loaded = (try subagents_db.run_get(rig.t.db, gpa, "yw_unix_timeout01")).?;
+    defer loaded.deinit(gpa);
+    try testing.expectEqual(run_module.State.failed, loaded.state);
+    try testing.expectEqual(run_module.Restart.temporary, loaded.restart);
+    try testing.expect(std.mem.find(u8, loaded.@"error", "timed out") != null);
+}
+
+test "workflow.remote: deinit stops silent HTTP promptly and marks in-flight run terminal" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const HoldServer = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        accepted: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            self.accepted.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    };
+    var srv_state: HoldServer = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, HoldServer.run, .{&srv_state});
+    defer {
+        srv_state.release.store(true, .release);
+        srv_thread.join();
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "long-http",
+        \\            .kind = .http,
+        \\            .url = "http://127.0.0.1:{d}/hold",
+        \\            .timeout_ms = 30_000,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    const clock = sys_clock.clock();
+    var dispatcher = remote_dispatch.Dispatcher.init(gpa, io, clock, null, null);
+    var deinitialized = false;
+    defer if (!deinitialized) dispatcher.deinit(rig.t.db);
+
+    const started = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_deinit_parent1",
+        .session = "s_deinit",
+    }, "long-http", .{ .child = .{
+        .id = "yw_deinit_child01",
+        .task = "hold until deinit",
+    } });
+    try testing.expect(started == .ok);
+
+    var spins: u32 = 0;
+    while (!srv_state.accepted.load(.acquire) and spins < 200) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(srv_state.accepted.load(.acquire));
+    try testing.expect(dispatcher.is_active("yw_deinit_child01"));
+
+    // While running, initial_run must be persisted with non-restarting `.temporary` policy.
+    var while_running = (try subagents_db.run_get(rig.t.db, gpa, "yw_deinit_child01")).?;
+    defer while_running.deinit(gpa);
+    try testing.expectEqual(run_module.State.running, while_running.state);
+    try testing.expectEqual(run_module.Restart.temporary, while_running.restart);
+
+    const t0 = clock.wall_ms();
+    dispatcher.deinit(rig.t.db);
+    deinitialized = true;
+    const stop_ms = clock.wall_ms() - t0;
+    try testing.expect(stop_ms < 2500);
+
+    // After deinit, the stopped remote run MUST be terminal (.cancelled), never left .running.
+    var after_stop = (try subagents_db.run_get(rig.t.db, gpa, "yw_deinit_child01")).?;
+    defer after_stop.deinit(gpa);
+    try testing.expectEqual(run_module.State.cancelled, after_stop.state);
+    try testing.expectEqual(run_module.Restart.temporary, after_stop.restart);
+}
+
+test "workflow.remote: concurrency cap refuses excess dispatches fail-closed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const CapServer = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var conns: [remote_dispatch.MAX_CONCURRENT_REMOTE]?std.Io.net.Stream = @splat(null);
+            defer {
+                for (conns) |maybe_s| {
+                    if (maybe_s) |s| s.close(self.io);
+                }
+            }
+            var accepted: usize = 0;
+            while (accepted < remote_dispatch.MAX_CONCURRENT_REMOTE and
+                !self.release.load(.acquire))
+            {
+                conns[accepted] = self.server.accept(self.io) catch break;
+                accepted += 1;
+            }
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    };
+    var srv_state: CapServer = .{ .io = io, .server = &server };
+    const srv_thread = try std.Thread.spawn(.{}, CapServer.run, .{&srv_state});
+    defer {
+        srv_state.release.store(true, .release);
+        // Unblock accept if still waiting.
+        if (server.socket.address.connect(io, .{ .mode = .stream })) |s| {
+            s.close(io);
+        } else |_| {}
+        srv_thread.join();
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir");
+    const targets_zon = try std.fmt.allocPrint(
+        arena,
+        \\.{{
+        \\    .targets = .{{
+        \\        .{{
+        \\            .name = "cap-http",
+        \\            .kind = .http,
+        \\            .url = "http://127.0.0.1:{d}/cap",
+        \\            .timeout_ms = 30_000,
+        \\        }},
+        \\    }},
+        \\}}
+    ,
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/targets.zon", .data = targets_zon });
+    const repo_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    var sys_clock = clock_module.SystemClock.init(io);
+    var dispatcher = remote_dispatch.Dispatcher.init(gpa, io, sys_clock.clock(), null, null);
+    var deinitialized = false;
+    defer if (!deinitialized) dispatcher.deinit(rig.t.db);
+
+    for (0..remote_dispatch.MAX_CONCURRENT_REMOTE) |i| {
+        const id = try std.fmt.allocPrint(arena, "yw_cap_child_{d:0>4}", .{i});
+        const res = try dispatcher.dispatch(arena, .{
+            .db = rig.t.db,
+            .project_root = repo_path,
+            .parent_id = "yw_cap_parent0001",
+            .session = "s_cap",
+        }, "cap-http", .{ .child = .{
+            .id = id,
+            .task = "fill remote slot",
+        } });
+        try testing.expect(res == .ok);
+        try testing.expect(dispatcher.is_active(id));
+    }
+
+    const excess = try dispatcher.dispatch(arena, .{
+        .db = rig.t.db,
+        .project_root = repo_path,
+        .parent_id = "yw_cap_parent0001",
+        .session = "s_cap",
+    }, "cap-http", .{ .child = .{
+        .id = "yw_cap_excess0001",
+        .task = "must be refused",
+    } });
+    try testing.expect(excess == .refused);
+    try testing.expect(std.mem.find(u8, excess.refused, "concurrency limit") != null);
+    try testing.expect(!dispatcher.is_active("yw_cap_excess0001"));
+    try testing.expect((try subagents_db.run_get(rig.t.db, gpa, "yw_cap_excess0001")) == null);
+
+    dispatcher.deinit(rig.t.db);
+    deinitialized = true;
 }
