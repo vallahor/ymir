@@ -132,6 +132,12 @@ pub fn deinit(store: *Store) void {
 }
 /// Bounded, content-addressed, thread-safe cache of extracted AST entity rows per file.
 /// Owned by `Store` and freed on `Store.deinit()`; resets cleanly at its entry or byte cap.
+/// Where `repo_query` reads the syntax rows of a file (docs/architecture/code-ir-design.md §8).
+/// `.off`: the row extractors only. `.shadow`: the extractors answer, and a CodeIr lowering of
+/// each scanned file is compared with them (`AstCache.Stats.shadow_*`). `.on`: the rows come
+/// from the cached CodeIr buffer of the file.
+pub const CodeIrMode = enum { off, shadow, on };
+
 pub const AstCache = struct {
     pub const ENTRIES_MAX: u32 = 16384;
     pub const BYTES_MAX: usize = 256 * 1024 * 1024;
@@ -158,7 +164,22 @@ pub const AstCache = struct {
         refs: []const universal.RefRow,
         strings: []const universal.StringRow,
         comments: []const universal.CommentRow,
+        code_ir: CodeIrEntry,
     };
+
+    /// The CodeIr buffer of one file: it has no pointers, so a copy is one `memcpy`.
+    pub const CodeIrEntry = struct {
+        buffer: []align(8) const u8,
+        grammar_hash: u64,
+        schema_hash: u64,
+    };
+
+    /// The `Key.entity` of a CodeIr entry: no `RepoEntity` has this value.
+    pub const CODE_IR_ENTITY: u8 = std.math.maxInt(u8);
+
+    comptime {
+        assert(@typeInfo(universal.RepoEntity).@"enum".field_names.len < CODE_IR_ENTITY);
+    }
 
     pub const CachedEntry = struct {
         entry: Entry,
@@ -200,13 +221,34 @@ pub const AstCache = struct {
     gens: [2]Gen,
     /// Times `put_with_stamp` swapped generations and dropped the older one (cache churn).
     rotations: u32 = 0,
+    code_ir_mode: CodeIrMode = .off,
+    /// `.shadow`: the files whose CodeIr rows were compared with the extractor rows.
+    shadow_files: std.atomic.Value(u32) = .init(0),
+    /// `.shadow`: the rows that differ (a changed row, or a row that only one side has).
+    shadow_diffs: std.atomic.Value(u32) = .init(0),
+    /// `.shadow` and `.on`: the files that the v0 lowering could not encode exactly.
+    shadow_fallbacks: std.atomic.Value(u32) = .init(0),
 
     pub const Stats = struct {
         entries: u32,
         stamp_entries: u32,
         bytes: u64,
         rotations: u32,
+        shadow_files: u32 = 0,
+        shadow_diffs: u32 = 0,
+        shadow_fallbacks: u32 = 0,
     };
+
+    /// Counts one compared file and its differing rows (`.shadow`).
+    pub fn note_shadow(self: *AstCache, diffs: u32) void {
+        _ = self.shadow_files.fetchAdd(1, .monotonic);
+        _ = self.shadow_diffs.fetchAdd(diffs, .monotonic);
+    }
+
+    /// Counts one file that the lowering refused, so the extractor rows answered.
+    pub fn note_fallback(self: *AstCache) void {
+        _ = self.shadow_fallbacks.fetchAdd(1, .monotonic);
+    }
 
     /// `gpa` must be thread-safe: `put_with_stamp` runs `compact_entry` on worker threads
     /// outside the exclusive lock.
@@ -231,6 +273,20 @@ pub const AstCache = struct {
                 .path_hash = self.path_hash,
                 .data_len = self.data_len,
                 .data_hash = self.data_hash,
+            };
+        }
+
+        /// The key of the CodeIr buffer of the file under one grammar and lowering schema:
+        /// a new grammar, outline query or import rule gives a new key (no stale buffer).
+        pub fn for_code_ir(self: FileHash, grammar_hash: u64, schema_hash: u64) Key {
+            var hasher: std.hash.Wyhash = .init(self.data_hash);
+            hasher.update(std.mem.asBytes(&grammar_hash));
+            hasher.update(std.mem.asBytes(&schema_hash));
+            return .{
+                .entity = CODE_IR_ENTITY,
+                .path_hash = self.path_hash,
+                .data_len = self.data_len,
+                .data_hash = hasher.final(),
             };
         }
     };
@@ -276,6 +332,9 @@ pub const AstCache = struct {
             .stamp_entries = self.gens[0].stamp_map.count() + self.gens[1].stamp_map.count(),
             .bytes = self.gens[0].bytes_used + self.gens[1].bytes_used,
             .rotations = self.rotations,
+            .shadow_files = self.shadow_files.load(.monotonic),
+            .shadow_diffs = self.shadow_diffs.load(.monotonic),
+            .shadow_fallbacks = self.shadow_fallbacks.load(.monotonic),
         };
     }
 
@@ -423,6 +482,7 @@ pub const AstCache = struct {
     /// Bytes that an entry holds in a generation: its rows and its interned strings.
     fn cached_bytes(cached: CachedEntry) usize {
         const rows_bytes = switch (cached.entry) {
+            .code_ir => |ir| ir.buffer.len,
             inline else => |items| items.len * @sizeOf(Row(@TypeOf(items))),
         };
         return rows_bytes + cached.slab.len;
@@ -433,6 +493,14 @@ pub const AstCache = struct {
     /// Null: the strings are over the slab bound (the entry is not cached).
     fn compact_entry(gpa: Allocator, entry: Entry, complete: bool) Allocator.Error!?CachedEntry {
         switch (entry) {
+            .code_ir => |ir| {
+                if (ir.buffer.len > GEN_BYTES_MAX / 2) return null;
+                const buffer = try gpa.alignedAlloc(u8, .@"8", ir.buffer.len);
+                @memcpy(buffer, ir.buffer);
+                var out = ir;
+                out.buffer = buffer;
+                return .{ .entry = .{ .code_ir = out }, .complete = complete };
+            },
             inline else => |items, tag| {
                 const R = Row(@TypeOf(items));
                 if (items.len * @sizeOf(R) > GEN_BYTES_MAX / 2) return null;
@@ -488,6 +556,7 @@ pub const AstCache = struct {
 
     fn free_cached(gpa: Allocator, cached: CachedEntry) void {
         switch (cached.entry) {
+            .code_ir => |ir| gpa.free(ir.buffer),
             inline else => |items| gpa.free(items),
         }
         gpa.free(cached.slab);
@@ -500,6 +569,14 @@ pub const AstCache = struct {
         errdefer dst.free(slab);
         const base = @intFromPtr(cached.slab.ptr);
         const entry: Entry = switch (cached.entry) {
+            .code_ir => |ir| entry: {
+                assert(cached.slab.len == 0);
+                const buffer = try dst.alignedAlloc(u8, .@"8", ir.buffer.len);
+                @memcpy(buffer, ir.buffer);
+                var out = ir;
+                out.buffer = buffer;
+                break :entry .{ .code_ir = out };
+            },
             inline else => |items, tag| entry: {
                 const R = Row(@TypeOf(items));
                 const fields = @typeInfo(R).@"struct";
@@ -1165,6 +1242,40 @@ test "reference scout store: target bounds, eviction and unavailable retention" 
     try std.testing.expect(absent == .unavailable);
     try std.testing.expectEqualStrings("retention unavailable", absent.refusal_text());
 }
+test "AstCache: a code_ir entry keeps its buffer and a new schema hash misses it" {
+    var cache: AstCache = .init(std.testing.allocator);
+    defer cache.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const file_hash = AstCache.make_file_hash("a.hs", "main = pure ()");
+    const key = file_hash.for_code_ir(1, 2);
+    try std.testing.expectEqual(AstCache.CODE_IR_ENTITY, key.entity);
+    var buffer: [16]u8 align(8) = @splat(7);
+    try cache.put(std.testing.io, key, .{ .code_ir = .{
+        .buffer = &buffer,
+        .grammar_hash = 1,
+        .schema_hash = 2,
+    } }, true);
+    buffer[0] = 0;
+    const io = std.testing.io;
+    const hit = (try cache.get_copy(io, arena, key)) orelse return error.TestMissingEntry;
+    const ir = hit.entry.code_ir;
+    try std.testing.expectEqual(16, ir.buffer.len);
+    try std.testing.expectEqual(7, ir.buffer[0]);
+    try std.testing.expectEqual(2, ir.schema_hash);
+    try std.testing.expectEqual(16, cache.stats(std.testing.io).bytes);
+    try std.testing.expectEqual(null, try cache.get_copy(io, arena, file_hash.for_code_ir(1, 3)));
+    try std.testing.expectEqual(null, try cache.get_copy(io, arena, file_hash.for_code_ir(4, 2)));
+    cache.note_shadow(3);
+    cache.note_fallback();
+    const stats = cache.stats(std.testing.io);
+    try std.testing.expectEqual(1, stats.shadow_files);
+    try std.testing.expectEqual(3, stats.shadow_diffs);
+    try std.testing.expectEqual(1, stats.shadow_fallbacks);
+}
+
 test "AstCache: two-generation rotation keeps previous generation warm" {
     var cache: AstCache = .init(std.testing.allocator);
     defer cache.deinit();

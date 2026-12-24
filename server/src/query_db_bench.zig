@@ -116,7 +116,8 @@ fn run_suite(
     root_path: []const u8,
     cases: []const Case,
     reps: u32,
-) !void {
+    code_ir: Store.CodeIrMode,
+) !ShadowTotals {
     var dir = try Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true });
     defer dir.close(io);
     var disk: tree_module.DiskTree = .{ .io = io, .root = dir };
@@ -124,6 +125,7 @@ fn run_suite(
     defer tf.deinit();
     var store = Store.init(gpa, "qb".*);
     defer store.deinit();
+    store.ast_cache.code_ir_mode = code_ir;
     const real_root = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(real_root);
     store.root = real_root;
@@ -169,6 +171,59 @@ fn run_suite(
             c.name, cold, warm, r0.text.len, if (r0.failed) "FAIL" else "ok",
         });
     }
+    return shadow_totals(io, out, &store, code_ir);
+}
+
+/// The CodeIr rows that differ from the extractor rows, and the files the lowering refused.
+const ShadowTotals = struct {
+    files: u32 = 0,
+    diffs: u32 = 0,
+    fallbacks: u32 = 0,
+
+    fn add(totals: *ShadowTotals, other: ShadowTotals) void {
+        totals.files +|= other.files;
+        totals.diffs +|= other.diffs;
+        totals.fallbacks +|= other.fallbacks;
+    }
+};
+
+fn shadow_totals(
+    io: Io,
+    out: *std.Io.Writer,
+    store: *Store,
+    code_ir: Store.CodeIrMode,
+) !ShadowTotals {
+    const final = store.ast_cache.stats(io);
+    try out.print("ast_cache: bytes_MiB={d:.1} code_ir={t} shadow_files={d} shadow_diffs={d}" ++
+        " fallbacks={d}\n", .{
+        @as(f64, @floatFromInt(final.bytes)) / (1024.0 * 1024.0),
+        code_ir,
+        final.shadow_files,
+        final.shadow_diffs,
+        final.shadow_fallbacks,
+    });
+    return .{
+        .files = final.shadow_files,
+        .diffs = final.shadow_diffs,
+        .fallbacks = final.shadow_fallbacks,
+    };
+}
+
+/// `--code-ir-diff`: exit 0 only when files were compared, no row differs, and the lowering
+/// refused no file.
+fn code_ir_diff_exit(out: *std.Io.Writer, totals: ShadowTotals) !u8 {
+    if (totals.files == 0 or totals.diffs > 0 or totals.fallbacks > 0) {
+        try out.print("code-ir-diff: FAIL (shadow_files={d} shadow_diffs={d} fallbacks={d})\n", .{
+            totals.files,
+            totals.diffs,
+            totals.fallbacks,
+        });
+        return 1;
+    }
+    try out.print("code-ir-diff: ok (shadow_files={d} shadow_diffs=0 fallbacks=0)\n", .{
+        totals.files,
+    });
+    return 0;
 }
 fn bench_sqlite_session(io: Io, gpa: Allocator, out: *std.Io.Writer, path: []const u8) !void {
     const path_z = try gpa.dupeSentinel(u8, path, 0);
@@ -484,7 +539,14 @@ const EmptyCatalog = struct {
         return .{ .context = @ptrCast(&S.dummy), .vtable = &VTABLE };
     }
 };
-fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
+/// Returns the CodeIr rows that differ from the extractor rows (`.shadow`).
+fn bench_orm_scripts(
+    io: Io,
+    gpa: Allocator,
+    out: *std.Io.Writer,
+    reps: u32,
+    code_ir: Store.CodeIrMode,
+) !ShadowTotals {
     var dir = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
     var disk: tree_module.DiskTree = .{ .io = io, .root = dir };
@@ -492,6 +554,7 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
     defer tf.deinit();
     var store = Store.init(gpa, "ob".*);
     defer store.deinit();
+    store.ast_cache.code_ir_mode = code_ir;
     const real_root = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(real_root);
     store.root = real_root;
@@ -630,6 +693,13 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
         var warm_sum: f64 = 0;
         var warm_reps: u32 = 0;
         var failed = r0.failed;
+        // `r0.text` lives in `arena_state`, which the timed runs below reset.
+        const partial = std.mem.find(u8, r0.text, "partial scan:") != null or
+            std.mem.find(u8, r0.text, "truncated input:") != null;
+        const text_len = r0.text.len;
+        var diag_buffer: [600]u8 = undefined;
+        const diag_len = @min(r0.text.len, diag_buffer.len);
+        @memcpy(diag_buffer[0..diag_len], r0.text[0..diag_len]);
         while (warm_reps < reps) : (warm_reps += 1) {
             _ = arena_state.reset(.retain_capacity);
             coord.calls = 0;
@@ -644,14 +714,12 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
             warm_sum += elapsed_ms(io, tw);
         }
         const warm = if (reps > 0) warm_sum / @as(f64, @floatFromInt(reps)) else cold;
-        const partial = std.mem.find(u8, r0.text, "partial scan:") != null or
-            std.mem.find(u8, r0.text, "truncated input:") != null;
         try out.print("{s:<24} {d:>9.2} {d:>9.2} {d:>7} {d:>8} {s:>7}\n", .{
             c.name,
             cold,
             warm,
             cold_calls,
-            r0.text.len,
+            text_len,
             if (failed) "FAIL" else if (partial) "PARTIAL" else "ok",
         });
         for (0..@min(coord.calls, Coord.CALLS_MAX)) |ci| {
@@ -663,11 +731,21 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
             " rotations={d}\n", .{
             cs.entries, cs.stamp_entries, cs.bytes / (1024 * 1024), cs.rotations,
         });
+        if (code_ir != .off) {
+            try out.print("    code_ir={t}: shadow_files={d} shadow_diffs={d}" ++
+                " fallbacks={d}\n", .{
+                code_ir,
+                cs.shadow_files,
+                cs.shadow_diffs,
+                cs.shadow_fallbacks,
+            });
+        }
         if (r0.failed or partial) {
-            const clip = r0.text[0..@min(r0.text.len, 600)];
+            const clip = diag_buffer[0..diag_len];
             try out.print("  DIAG: {s}\n", .{clip});
         }
     }
+    return shadow_totals(io, out, &store, code_ir);
 }
 fn bench_dep_graph_into(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
     try out.print("\n=== DEP_GRAPH INTO= ({d} reps, best-of-N) ===\n", .{reps});
@@ -714,14 +792,43 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const reps: u32 = if (args.len > 1) std.fmt.parseInt(u32, args[1], 10) catch 2 else 2;
+    // `--code-ir=off|shadow|on` picks where the scans read their rows; `--code-ir-diff` is
+    // `shadow` that fails when a CodeIr row differs or a file is not lowered. The other
+    // arguments keep their places: reps, mode, sqlite db path.
+    var code_ir_flag: ?Store.CodeIrMode = null;
+    var code_ir_diff = false;
+    var positional_buffer: [8][]const u8 = undefined;
+    var positional: std.ArrayList([]const u8) = .initBuffer(&positional_buffer);
+    for (args[@min(args.len, 1)..]) |arg| {
+        if (std.mem.eql(u8, arg, "--code-ir-diff")) {
+            code_ir_diff = true;
+        } else if (std.mem.startsWith(u8, arg, "--code-ir=")) {
+            code_ir_flag = std.meta.stringToEnum(Store.CodeIrMode, arg["--code-ir=".len..]) orelse {
+                std.debug.print("unknown --code-ir value: {s} (off, shadow, on)\n", .{arg});
+                return 2;
+            };
+        } else {
+            positional.appendBounded(arg) catch {
+                std.debug.print("too many arguments (max {d})\n", .{positional_buffer.len});
+                return 2;
+            };
+        }
+    }
+    // `--code-ir-diff` compares the two paths: only `shadow` runs both.
+    if (code_ir_diff and code_ir_flag != null and code_ir_flag.? != .shadow) {
+        std.debug.print("--code-ir-diff needs --code-ir=shadow (got {t})\n", .{code_ir_flag.?});
+        return 2;
+    }
+    const code_ir: Store.CodeIrMode = if (code_ir_diff) .shadow else code_ir_flag orelse .off;
+    const words = positional.items;
+    const reps: u32 = if (words.len > 0) std.fmt.parseInt(u32, words[0], 10) catch 2 else 2;
     const BenchMode = enum { all, db_only, orm_only, into_only };
     const mode_map = std.StaticStringMap(BenchMode).initComptime(.{
         .{ "--db-only", .db_only },
         .{ "--orm-only", .orm_only },
         .{ "--into-only", .into_only },
     });
-    const mode: BenchMode = if (args.len > 2) mode_map.get(args[2]) orelse .all else .all;
+    const mode: BenchMode = if (words.len > 1) mode_map.get(words[1]) orelse .all else .all;
     const only_db = mode == .db_only;
 
     var stdout_buf: [8192]u8 = undefined;
@@ -731,7 +838,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     switch (mode) {
         .orm_only => {
-            try bench_orm_scripts(io, gpa, out, reps);
+            const totals = try bench_orm_scripts(io, gpa, out, reps, code_ir);
+            if (code_ir_diff) return code_ir_diff_exit(out, totals);
             return 0;
         },
         .into_only => {
@@ -742,18 +850,32 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (!only_db) {
-        try bench_orm_scripts(io, gpa, out, reps);
-        try run_suite(io, gpa, out, "YMIR REPO", ".", &REPO_CASES, reps);
+        var totals = try bench_orm_scripts(io, gpa, out, reps, code_ir);
+        totals.add(try run_suite(io, gpa, out, "YMIR REPO", ".", &REPO_CASES, reps, code_ir));
         if (init.environ_map.get("HOME")) |home| {
             const nvim_dir = try std.fs.path.join(init.arena.allocator(), &.{ home, ".config", "nvim" });
             if (Io.Dir.cwd().access(io, nvim_dir, .{})) |_| {
-                try run_suite(io, gpa, out, "NVIM CONFIG", nvim_dir, &NVIM_CASES, reps);
+                const nvim = try run_suite(
+                    io,
+                    gpa,
+                    out,
+                    "NVIM CONFIG",
+                    nvim_dir,
+                    &NVIM_CASES,
+                    reps,
+                    code_ir,
+                );
+                totals.add(nvim);
             } else |_| {}
         }
+        if (code_ir_diff) {
+            const code = try code_ir_diff_exit(out, totals);
+            if (code != 0) return code;
+        }
     }
-    const db_arg_idx: usize = if (only_db) 3 else 2;
-    if (args.len > db_arg_idx) {
-        try bench_sqlite_session(io, gpa, out, args[db_arg_idx]);
+    const db_arg_index: usize = if (only_db) 2 else 1;
+    if (words.len > db_arg_index) {
+        try bench_sqlite_session(io, gpa, out, words[db_arg_index]);
     }
     if (Io.Dir.cwd().access(io, ".ymir/local/project.db", .{})) |_| {
         try bench_sqlite_snapshot(io, gpa, out, "project.db", ".ymir/local/project.db", "run");

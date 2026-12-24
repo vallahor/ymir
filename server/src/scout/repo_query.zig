@@ -30,6 +30,7 @@ const model_text = @import("../harness/model_text.zig");
 const query_next = @import("query_next.zig");
 const confine = @import("../search/confine.zig");
 const regex = @import("../regex/regex.zig");
+const code_ir = @import("../code_ir/root.zig");
 
 pub const RepoEntity = universal.RepoEntity;
 
@@ -1458,6 +1459,7 @@ fn run_batch_parallel(
         c
     else
         null;
+    const batch_code_ir = try code_ir_plan(scout, arena, batch_import_cfg_ptr);
 
     for (cache.entries[0..cache.entry_len]) |entry| {
         if (!entry.loaded_content and !can_zero_read_warm) continue;
@@ -1531,6 +1533,7 @@ fn run_batch_parallel(
         const PrescanShared = struct {
             scout: *Scout,
             import_cfg: ?*const import_config.ImportConfig,
+            code_ir: ?*CodeIrPlan,
             disk: ?*const tree_module.DiskTree,
             file_bytes_max: u32,
             stop: Stop,
@@ -1620,9 +1623,53 @@ fn run_batch_parallel(
                         }
                     }
                     if (missing_mask == 0) continue;
+                    const code_ir_plan_of = shared.code_ir;
+                    if (code_ir_plan_of != null and code_ir_plan_of.?.mode == .on) {
+                        const buffer = code_ir_buffer(
+                            shared.scout,
+                            w_arena,
+                            code_ir_plan_of.?,
+                            &parser,
+                            t.src,
+                            t.builtin,
+                            shared.stop,
+                        ) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        };
+                        if (buffer) |held| {
+                            for (PRESCAN_ENTITIES, 0..) |ent, bit| {
+                                const bm = @as(u8, 1) << @intCast(bit);
+                                if ((missing_mask & bm) == 0) continue;
+                                const hit = code_ir_scan(w_arena, held, ent, t.src, .{}) catch {
+                                    shared.oom.store(true, .release);
+                                    return;
+                                };
+                                if (hit) |cached| {
+                                    t.results[bit] = cached;
+                                    missing_mask &= ~bm;
+                                }
+                            }
+                            if (missing_mask == 0) continue;
+                        }
+                    }
                     // Parse the Tree-sitter AST once and extract every missing entity from it.
                     const tree = parser.parse(t.builtin, t.src.data, shared.stop) orelse continue;
                     defer ts.ts_tree_delete(tree);
+                    var shadow_buffer: ?[]align(8) u8 = null;
+                    if (code_ir_plan_of != null and code_ir_plan_of.?.mode == .shadow) {
+                        shadow_buffer = code_ir_shadow_buffer(
+                            shared.scout,
+                            code_ir_plan_of.?,
+                            t.src,
+                            t.builtin,
+                            tree,
+                        ) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        };
+                    }
+                    defer if (shadow_buffer) |held| code_ir_plan_of.?.gpa.free(held);
                     const ts_lang = grammars.builtin_grammar(t.builtin).language;
                     const need_meta = (missing_mask & prescan_mask_of(.symbols)) != 0;
                     const need_defs = (missing_mask & (prescan_mask_of(.calls) |
@@ -1748,6 +1795,18 @@ fn run_batch_parallel(
                             else => unreachable,
                         };
                         t.results[bit] = .{ .scan = scanned, .complete = complete };
+                        if (shadow_buffer) |held| {
+                            code_ir_compare(
+                                shared.scout,
+                                held,
+                                t.src,
+                                scanned,
+                                complete,
+                            ) catch {
+                                shared.oom.store(true, .release);
+                                return;
+                            };
+                        }
                         const stamp_key = if (t.src.stamp) |st|
                             Store.AstCache.make_stamp_key(ent, file_hash.path_hash, st)
                         else
@@ -1771,6 +1830,7 @@ fn run_batch_parallel(
         var shared: PrescanShared = .{
             .scout = scout,
             .import_cfg = batch_import_cfg_ptr,
+            .code_ir = batch_code_ir,
             .disk = disk_tree,
             .file_bytes_max = scout.effective_bounds().file_limit(false),
             .stop = parse_stop,
@@ -2857,6 +2917,8 @@ const FileScanContext = struct {
     name_filter: universal.NameFilter = .{},
     stop: Stop,
     import_cfg: ?*const import_config.ImportConfig = null,
+    /// Null: `code_ir` is `.off`. It lives for the one `scan_entity` call.
+    code_ir: ?*CodeIrPlan = null,
 };
 
 /// One file the scan parses, with the facts the scan loop decided for it.
@@ -2972,8 +3034,332 @@ fn ast_cache_finish_hit(
         .comments => |items| .{ .comments = items },
         .calls => |items| .{ .calls = items },
         .refs => |items| .{ .refs = items },
+        // A CodeIr entry has its own key entity: an entity key never finds one.
+        .code_ir => return null,
     };
     return .{ .scan = scan, .complete = hit.complete };
+}
+
+const BUILTIN_COUNT = @typeInfo(grammars.Builtin).@"enum".field_names.len;
+
+/// The CodeIr state of one scan (docs/architecture/code-ir-design.md §8); workers share it.
+const CodeIrPlan = struct {
+    mode: Store.CodeIrMode,
+    /// The store allocator: it owns each lowered buffer until the cache copies it.
+    gpa: Allocator,
+    /// Every lowering reads the merged import rules, so one buffer answers every entity.
+    import_cfg: ?*const import_config.ImportConfig,
+    /// False: the line finder gives the defs; the schema hash tells the two finders apart.
+    tree_finder: bool,
+    /// The hashes of a built-in grammar that the finder reads as built; 0: not computed yet.
+    grammar_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
+    schema_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
+
+    const Identity = struct { grammar_hash: u64, schema_hash: u64 };
+
+    /// The grammar and schema hashes of a file. They hash the grammar that the finder reads
+    /// for the path, so a grammar or outline query that a user installs gives new hashes.
+    fn identity(
+        plan: *CodeIrPlan,
+        scout: *Scout,
+        path: []const u8,
+        builtin: grammars.Builtin,
+    ) Identity {
+        const lower_v0 = code_ir.lower_v0;
+        const options: lower_v0.SchemaOptions = .{ .tree_finder = plan.tree_finder };
+        const tree_grammar = grammars.builtin_grammar(builtin);
+        const active = active_grammar(scout, path, tree_grammar);
+        if (!same_grammar(active, tree_grammar)) {
+            // The tree comes from the built-in parser; the defs come from the active grammar.
+            // The import rules and the test blocks still come from the built-in grammar.
+            var grammar_hasher: std.hash.Wyhash = .init(lower_v0.grammar_hash(active));
+            const tree_hash = lower_v0.grammar_hash(tree_grammar);
+            grammar_hasher.update(std.mem.asBytes(&tree_hash));
+            const active_schema = lower_v0.schema_hash(active, plan.import_cfg, options);
+            var schema_hasher: std.hash.Wyhash = .init(active_schema);
+            const tree_schema = lower_v0.schema_hash(tree_grammar, plan.import_cfg, options);
+            schema_hasher.update(std.mem.asBytes(&tree_schema));
+            return .{
+                .grammar_hash = grammar_hasher.final(),
+                .schema_hash = schema_hasher.final(),
+            };
+        }
+        const slot = @backingInt(builtin);
+        var grammar_hash = plan.grammar_hashes[slot].load(.monotonic);
+        if (grammar_hash == 0) {
+            grammar_hash = lower_v0.grammar_hash(tree_grammar);
+            plan.grammar_hashes[slot].store(grammar_hash, .monotonic);
+        }
+        var schema_hash = plan.schema_hashes[slot].load(.monotonic);
+        if (schema_hash == 0) {
+            schema_hash = lower_v0.schema_hash(tree_grammar, plan.import_cfg, options);
+            plan.schema_hashes[slot].store(schema_hash, .monotonic);
+        }
+        return .{ .grammar_hash = grammar_hash, .schema_hash = schema_hash };
+    }
+
+    /// The grammar that the syntax finder reads for `path`: a user grammar or query, or the
+    /// built-in one. With no outline query for the path, the line finder gives the defs.
+    fn active_grammar(
+        scout: *Scout,
+        path: []const u8,
+        tree_grammar: grammars.Grammar,
+    ) grammars.Grammar {
+        if (!TreeFinder.is_tree_finder(scout.finder)) return tree_grammar;
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(scout.finder.context));
+        if (tree_finder.grammar_of(path)) |grammar| return grammar;
+        var no_outline = tree_grammar;
+        no_outline.outline = "";
+        return no_outline;
+    }
+
+    fn same_grammar(a: grammars.Grammar, b: grammars.Grammar) bool {
+        if (a.language != b.language) return false;
+        // The grammar id is an open set (a user grammar may reuse a language).
+        if (!std.mem.eql(u8, a.name, b.name)) return false;
+        if (a.outline.ptr != b.outline.ptr or a.outline.len != b.outline.len) return false;
+        if (a.highlights.ptr != b.highlights.ptr) return false;
+        if (a.highlights.len != b.highlights.len) return false;
+        return a.invalid_custom_outline == b.invalid_custom_outline;
+    }
+};
+
+/// The CodeIr state of a scan; null: `.off` or no store. `loaded`: the scan's import rules.
+fn code_ir_plan(
+    scout: *Scout,
+    arena: Allocator,
+    loaded: ?*const import_config.ImportConfig,
+) Allocator.Error!?*CodeIrPlan {
+    const store = scout.store orelse return null;
+    const mode = store.ast_cache.code_ir_mode;
+    if (mode == .off) return null;
+    const cfg = loaded orelse cfg: {
+        const owned = try arena.create(import_config.ImportConfig);
+        owned.* = try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null);
+        break :cfg owned;
+    };
+    const plan = try arena.create(CodeIrPlan);
+    plan.* = .{
+        .mode = mode,
+        .gpa = store.ast_cache.gpa,
+        .import_cfg = cfg,
+        .tree_finder = TreeFinder.is_tree_finder(scout.finder),
+    };
+    return plan;
+}
+
+fn is_code_ir_entity(entity: RepoEntity) bool {
+    return switch (entity) {
+        .symbols, .calls, .imports, .refs, .strings, .comments => true,
+        else => false,
+    };
+}
+
+/// Lowers one parsed file with the v0 frontend; null: its rows could not be encoded exactly.
+/// The buffer is owned by `plan.gpa`; the extractor rows and the builder tables live in a
+/// scratch arena of this one file.
+fn code_ir_lower(
+    scout: *Scout,
+    plan: *CodeIrPlan,
+    src: scout_query.Source,
+    builtin: grammars.Builtin,
+    tree: *ts.Tree,
+    identity: CodeIrPlan.Identity,
+) Allocator.Error!?[]align(8) u8 {
+    var file_scratch: std.heap.ArenaAllocator = .init(plan.gpa);
+    defer file_scratch.deinit();
+    const scratch = file_scratch.allocator();
+    const grammar = grammars.builtin_grammar(builtin);
+    const defs = (try TreeFinder.defs_from_tree_with_metadata(
+        scout.finder,
+        scratch,
+        src.path,
+        src.data,
+        tree,
+        grammar.language,
+    )) orelse &.{};
+    const input: code_ir.lower_v0.Input = .{
+        .path = src.path,
+        .content = src.data,
+        .tree = tree,
+        .grammar = grammar,
+        .builtin = builtin,
+        .defs = defs,
+        .tests = try .find(scratch, builtin, tree, src.data),
+        .import_config = plan.import_cfg,
+        .grammar_hash = identity.grammar_hash,
+        .schema_hash = identity.schema_hash,
+    };
+    const legacy = try code_ir.lower_v0.extract_legacy(scratch, input);
+    return code_ir.lower_v0.lower_rows(plan.gpa, scratch, input, legacy) catch |err| switch (err) {
+        error.OutOfMemory => |oom| return oom,
+        else => return null,
+    };
+}
+
+/// The cached CodeIr buffer of a file, or a new lowering that is cached (`.on`).
+/// Null: the parse stopped or the lowering refused; the extractors answer.
+fn code_ir_buffer(
+    scout: *Scout,
+    arena: Allocator,
+    plan: *CodeIrPlan,
+    parser: *universal.ReusedParser,
+    src: scout_query.Source,
+    builtin: grammars.Builtin,
+    stop: Stop,
+) Allocator.Error!?[]align(8) const u8 {
+    const store = scout.store orelse return null;
+    const identity = plan.identity(scout, src.path, builtin);
+    const file_hash = Store.AstCache.make_file_hash(src.path, src.data);
+    const key = file_hash.for_code_ir(identity.grammar_hash, identity.schema_hash);
+    if (try store.ast_cache.get_copy(scout.io, arena, key)) |hit| {
+        // A key collision with other hashes or another entry kind is a miss, not a panic.
+        switch (hit.entry) {
+            .code_ir => |ir| {
+                const same = ir.grammar_hash == identity.grammar_hash and
+                    ir.schema_hash == identity.schema_hash;
+                if (same) return ir.buffer;
+            },
+            else => {},
+        }
+    }
+    const tree = parser.parse(builtin, src.data, stop) orelse return null;
+    defer ts.ts_tree_delete(tree);
+    const owned = (try code_ir_lower(scout, plan, src, builtin, tree, identity)) orelse {
+        store.ast_cache.note_fallback();
+        return null;
+    };
+    defer plan.gpa.free(owned);
+    try store.ast_cache.put(scout.io, key, .{ .code_ir = .{
+        .buffer = owned,
+        .grammar_hash = identity.grammar_hash,
+        .schema_hash = identity.schema_hash,
+    } }, true);
+    const buffer = try arena.alignedAlloc(u8, .@"8", owned.len);
+    @memcpy(buffer, owned);
+    return buffer;
+}
+
+/// The rows of one entity, read from a CodeIr buffer of `src`. Null: the buffer is of other
+/// content, or its rows are truncated and cannot answer `name_filter` (checked before the
+/// rows are made).
+fn code_ir_scan(
+    arena: Allocator,
+    buffer: []align(8) const u8,
+    entity: RepoEntity,
+    src: scout_query.Source,
+    name_filter: universal.NameFilter,
+) Allocator.Error!?ScanCache.BatchScan {
+    const view: code_ir.CodeIr.View = .init(buffer);
+    const flags = view.header_flags();
+    const complete = switch (entity) {
+        .calls => !flags.calls_truncated,
+        .refs => !flags.refs_truncated,
+        else => true,
+    };
+    if (!entry_answers(entity, complete, name_filter)) return null;
+    const source: code_ir.materialize.SourceView = .{ .path = src.path, .content = src.data };
+    const scan = code_ir_rows(arena, view, source, entity) catch |err| switch (err) {
+        error.OutOfMemory => |oom| return oom,
+        error.SourceMismatch => return null,
+    };
+    return .{ .scan = scan, .complete = complete };
+}
+
+fn code_ir_rows(
+    arena: Allocator,
+    view: code_ir.CodeIr.View,
+    source: code_ir.materialize.SourceView,
+    entity: RepoEntity,
+) code_ir.materialize.Error!FileScan {
+    assert(is_code_ir_entity(entity));
+    const materialize = code_ir.materialize;
+    return switch (entity) {
+        .symbols => .{ .symbols = try materialize.symbols(arena, view, source) },
+        .calls => .{ .calls = try materialize.calls(arena, view, source) },
+        .imports => .{ .imports = try materialize.imports(arena, view, source) },
+        .refs => .{ .refs = try materialize.refs(arena, view, source) },
+        .strings => .{ .strings = try materialize.strings(arena, view, source) },
+        .comments => .{ .comments = try materialize.comments(arena, view, source) },
+        else => unreachable,
+    };
+}
+
+/// `.shadow`: a lowering of the parsed file, not cached, owned by `plan.gpa`; null: refused
+/// (counted).
+fn code_ir_shadow_buffer(
+    scout: *Scout,
+    plan: *CodeIrPlan,
+    src: scout_query.Source,
+    builtin: grammars.Builtin,
+    tree: *ts.Tree,
+) Allocator.Error!?[]align(8) u8 {
+    const store = scout.store orelse return null;
+    const identity = plan.identity(scout, src.path, builtin);
+    const buffer = try code_ir_lower(scout, plan, src, builtin, tree, identity);
+    if (buffer == null) store.ast_cache.note_fallback();
+    return buffer;
+}
+
+/// `.shadow`: counts the rows of `legacy` that the CodeIr rows of the same file do not repeat.
+fn code_ir_compare(
+    scout: *Scout,
+    buffer: []align(8) const u8,
+    src: scout_query.Source,
+    legacy: FileScan,
+    legacy_complete: bool,
+) Allocator.Error!void {
+    const store = scout.store orelse return;
+    // The compared rows die with the comparison.
+    var compare_scratch: std.heap.ArenaAllocator = .init(store.ast_cache.gpa);
+    defer compare_scratch.deinit();
+    const arena = compare_scratch.allocator();
+    const entity: RepoEntity = switch (legacy) {
+        inline .symbols, .calls, .imports, .refs, .strings, .comments => |_, tag| @field(
+            RepoEntity,
+            @tagName(tag),
+        ),
+        else => return,
+    };
+    const hit = (try code_ir_scan(arena, buffer, entity, src, .{})) orelse {
+        store.ast_cache.note_fallback();
+        return;
+    };
+    var diffs = scan_diffs(legacy, hit.scan);
+    if (hit.complete != legacy_complete) diffs +|= 1;
+    store.ast_cache.note_shadow(diffs);
+}
+
+fn scan_diffs(legacy: FileScan, ir: FileScan) u32 {
+    assert(std.meta.activeTag(legacy) == std.meta.activeTag(ir));
+    return switch (legacy) {
+        inline .symbols, .calls, .imports, .refs, .strings, .comments => |want, tag| rows_diffs(
+            @TypeOf(want),
+            want,
+            @field(ir, @tagName(tag)),
+        ),
+        else => unreachable,
+    };
+}
+
+/// The rows that differ in place, and the rows that only one side has.
+fn rows_diffs(comptime Items: type, want: Items, got: Items) u32 {
+    const R = std.meta.Child(Items);
+    const shared_len = @min(want.len, got.len);
+    var diffs: u32 = std.math.cast(u32, @max(want.len, got.len) - shared_len) orelse
+        std.math.maxInt(u32);
+    for (want[0..shared_len], got[0..shared_len]) |want_row, got_row| {
+        inline for (@typeInfo(R).@"struct".field_names) |field_name| {
+            const F = @FieldType(R, field_name);
+            const want_value = @field(want_row, field_name);
+            const got_value = @field(got_row, field_name);
+            if (!code_ir.lower_v0.field_eql(F, want_value, got_value)) {
+                diffs +|= 1;
+                break;
+            }
+        }
+    }
+    return diffs;
 }
 
 fn ast_cache_store(
@@ -3021,6 +3407,25 @@ fn scan_file(
 ) Allocator.Error!FileScan {
     if (try ast_cache_lookup(context.scout, arena, context.entity, src, context.name_filter)) |cached| {
         return try filter_cached_scan(arena, cached.scan, context.name_filter);
+    }
+    if (context.code_ir) |plan| {
+        if (plan.mode == .on and is_code_ir_entity(context.entity)) {
+            const buffer = try code_ir_buffer(
+                context.scout,
+                arena,
+                plan,
+                parser,
+                src,
+                task.builtin,
+                context.stop,
+            );
+            if (buffer) |held| {
+                const filter = context.name_filter;
+                if (try code_ir_scan(arena, held, context.entity, src, filter)) |hit| {
+                    return try filter_cached_scan(arena, hit.scan, filter);
+                }
+            }
+        }
     }
     const tree = parser.parse(task.builtin, src.data, context.stop) orelse return .failed;
     defer ts.ts_tree_delete(tree);
@@ -3111,6 +3516,18 @@ fn scan_file(
         },
         else => unreachable,
     };
+    if (context.code_ir) |plan| {
+        const compared = plan.mode == .shadow and is_code_ir_entity(context.entity) and
+            !context.name_filter.active();
+        if (compared) {
+            const scout = context.scout;
+            const buffer = try code_ir_shadow_buffer(scout, plan, src, task.builtin, tree);
+            if (buffer) |held| {
+                defer plan.gpa.free(held);
+                try code_ir_compare(scout, held, src, result, complete);
+            }
+        }
+    }
     try ast_cache_store(context.scout, context.entity, src, context.name_filter, result, complete);
     return result;
 }
@@ -4845,6 +5262,7 @@ fn scan_entity(
         c
     else
         null;
+    const scan_code_ir = try code_ir_plan(scout, arena, scan_import_cfg_ptr);
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
@@ -4853,6 +5271,7 @@ fn scan_entity(
         .name_filter = scan_name_filter,
         .stop = parse_stop,
         .import_cfg = scan_import_cfg_ptr,
+        .code_ir = scan_code_ir,
     };
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
     defer prefetch.deinit();

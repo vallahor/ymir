@@ -1,0 +1,16 @@
+//! CodeIr: the lowered syntax facts of one file in one relocatable buffer, generic over every
+//! grammar (built in or installed) and every outline query. Design:
+//! `docs/architecture/code-ir-design.md`.
+const std = @import("std");
+
+pub const CodeIr = @import("CodeIr.zig");
+pub const binary_fuse = @import("binary_fuse.zig");
+pub const builder = @import("builder.zig");
+pub const validate = @import("validate.zig");
+pub const materialize = @import("materialize.zig");
+pub const lower_v0 = @import("lower_v0.zig");
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("code_ir_test.zig");
+}
