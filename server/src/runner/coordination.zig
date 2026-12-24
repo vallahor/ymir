@@ -3227,7 +3227,7 @@ fn classify_batch(
             .object => |map| return .{ .split_batch = map },
             else => return .{
                 .err = "Error: query: virtual tables (file/graph/git/obs) do not support " ++
-                    "queries={} batching.\nNext step: db{from=r.qid, to=\"imports\"}",
+                    "queries={} batching.\nNext step: symbols{kind=\"imports\", path=\".\"}",
             },
         }
     }
@@ -3963,18 +3963,18 @@ fn resolve_pipeline(
         if (tv != .string or tv.string.len == 0) {
             return .{
                 .err = "Error: query: \"to\"/\"pipe\" must be a non-empty table name string.\n" ++
-                    "Next step: db{from=r.qid, to=\"imports\"} or " ++
-                    "db{from=r.qid, pipe=\"commits\"}.",
+                    "Next step: symbols{kind=\"imports\", path=\".\"} or " ++
+                    "db{from=\"commits\"}:limit(20).",
             };
         }
         const from_val = raw_obj.get("from") orelse return .{
             .err = "Error: query: \"to\"/\"pipe\" requires \"from\" set to a source " ++
-                "query handle.\nNext step: db{from=r.qid, to=\"imports\"}.",
+                "query handle.\nNext step: symbols{kind=\"imports\", path=\".\"}.",
         };
         if (from_val != .string or from_val.string.len == 0) {
             return .{
                 .err = "Error: query: \"from\" must be a source handle string when using " ++
-                    "\"to\"/\"pipe\".\nNext step: db{from=r.qid, to=\"imports\"}.",
+                    "\"to\"/\"pipe\".\nNext step: symbols{kind=\"imports\", path=\".\"}.",
             };
         }
         const source_id = from_val.string;
@@ -3995,7 +3995,7 @@ fn resolve_pipeline(
             .unknown => return .{
                 .err = try arena.print(
                     "Error: query: unknown source handle '{s}' for pipeline to '{s}'.\n" ++
-                        "Next step: db{{from=r.qid, to={s}}}",
+                        "Next step: db{{from={s}}}:where{{...}}",
                     .{ source_id, target, try file_query.quote_lua_string(arena, target) },
                 ),
             },

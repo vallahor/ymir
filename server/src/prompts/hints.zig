@@ -369,13 +369,13 @@ pub const codemode = struct {
         .expired_qid = "Error: query handle (qid) is unknown or expired (qid handles are " ++
             "session-local and bounded).\n" ++
             "Next step: local r = files{path=\".\"}; " ++
-            "files{continue=r.qid} -- or db{from=r.qid, to=\"callers\"}",
+            "r:next() -- or symbols{kind=\"callers\", path=\".\"}",
         .mixed_batch = "Error: cannot mix SQL/Ymir and repo/AST items in one queries={} batch.\n" ++
             "Next step: local a = db{from=\"runs\"}:limit(10); " ++
             "local b = symbols{path=\"src\"} -- run separate calls",
         .virtual_table_batch = "Error: virtual tables do not support queries={} batching.\n" ++
-            "Next step: local d = db{from=\"diff\", base=\"main\"}; " ++
-            "db{from=d.qid, to=\"callers\"}",
+            "Next step: local d = git{\"diff\", \"main\"}; " ++
+            "symbols{kind=\"callers\", path=\"src\"}",
         .unknown_field = "Error: unknown query field.\n" ++
             "Next step: symbols{path=\"src\", name=\"main\", " ++
             "select={\"path\",\"name\",\"line\"}, order=\"line\", limit=20} -- " ++
@@ -395,13 +395,12 @@ pub const codemode = struct {
         .unknown_format = "Error: unknown query format (valid: table, rows, map, values, " ++
             "grouped, summary).\nNext step: files{path=\"src\", " ++
             "format=\"table\", limit=20}",
-        .missing_from = "Error: db{} requires from=\"...\" (or sql=..., schema=true, " ++
-            "continue=r.qid, recall=r.qid, queries={...}).\n" ++
+        .missing_from = "Error: db{} requires from=\"...\" (or sql=..., schema=true; " ++
+            "chain :where{...}, :limit(N), or r:next()).\n" ++
             "Next step: db{from=\"runs\"}:limit(20) -- see contract(\"db\")",
         .invalid_ast = "Error: invalid AST query or unknown tree-sitter node kind.\n" ++
-            "Next step: db{from=\"ast\", path=\"src\", lang=\"zig\", " ++
-            "match=\"(function_declaration name: (identifier) @name)\"} -- or use " ++
-            "symbols{path=\"src\"}; see contract(\"symbols\")",
+            "Next step: symbols{path=\"src\", lang=\"zig\"} -- " ++
+            "or grep{pattern=..., path=\"src\"}; see contract(\"symbols\")",
     });
 
     /// Format templates for query error hints with runtime arguments.
@@ -409,7 +408,7 @@ pub const codemode = struct {
         "Error: query handle '{s}' is unknown or expired (qid handles are " ++
         "session-local and bounded).\n" ++
         "Next step: local r = files{{path=\".\"}}; " ++
-        "files{{continue=r.qid}} -- or db{{from=r.qid, to=\"callers\"}}";
+        "r:next() -- or symbols{{kind=\"callers\", path=\".\"}}";
     pub const QUERY_UNKNOWN_FIELD_USE_FMT =
         "Error: unknown query field '{s}' (use '{s}').\n" ++
         "Next step: {s} -- see contract(\"db\")";
@@ -479,24 +478,23 @@ pub const codemode = struct {
         .group = "symbols{path=\"src\", group=\"kind\", " ++
             "agg={n=\"count\"}}",
         .format = "files{path=\"src\", format=\"table\", limit=20}",
-        .to = "local s = symbols{path=\"src\"}; " ++
-            "db{from=s.qid, to=\"callers\"}",
+        .to = "symbols{kind=\"callers\", path=\"src\"}",
         .default = "symbols{path=\"src\", limit=20}",
     });
 
     /// Example call templates/literals for entity groups.
-    pub const QUERY_ENTITY_REPO_FMT = "db{{from=\"{s}\"}}:where{{path={{prefix=\"src\"}}}}:limit(20)";
+    pub const QUERY_ENTITY_REPO_FMT =
+        "db{{from=\"{s}\"}}:where{{path={{prefix=\"src\"}}}}:limit(20)";
     pub const QUERY_ENTITY_AST =
-        "db{from=\"ast\", path=\"src\", lang=\"zig\", " ++
-        "match=\"(function_declaration name: (identifier) @name)\"}";
-    pub const QUERY_ENTITY_FILE_FMT = "db{{from=\"{s}\"}}:where{{path={{prefix=\"config\"}}}}:limit(20)";
+        "symbols{path=\"src\", lang=\"zig\"}:limit(20)";
+    pub const QUERY_ENTITY_FILE_FMT =
+        "db{{from=\"{s}\"}}:where{{path={{prefix=\"config\"}}}}:limit(20)";
     pub const QUERY_ENTITY_GIT_WINDOW_FMT = "db{{from=\"{s}\"}}:limit(10)";
-    pub const QUERY_ENTITY_GIT_PATH_FMT = "db{{from=\"{s}\", path=\"src/main.zig\"}}";
+    pub const QUERY_ENTITY_GIT_PATH_FMT = "db{{from=\"{s}\"}}:where{{path=\"src/main.zig\"}}";
     pub const QUERY_ENTITY_GIT_SYMBOL_HISTORY =
-        "db{from=\"symbol_history\", path=\"src/main.zig\", " ++
-        "symbol=\"main\"}";
+        "git{\"log\", \"-L\", \":main:src/main.zig\"}";
     pub const QUERY_ENTITY_PLAIN_FMT = "db{{from=\"{s}\"}}:limit(20)";
-    pub const QUERY_ENTITY_OBS_LOGS = "db{from=\"logs\", path=\"run.log\", tail=100}";
+    pub const QUERY_ENTITY_OBS_LOGS = "read{path=\"run.log\", tail=100}";
     /// Example call shapes for query{} operators.
     pub const QueryOpExample = enum {
         in,
@@ -545,13 +543,12 @@ pub const shell = struct {
 
     pub const GIT_READ_TEXT = std.enums.EnumArray(GitRead, []const u8).init(.{
         .status = "hint: db{from=\"status\"} gives repo status without run{}",
-        .diff = "hint: db{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") " ++
+        .diff = "hint: git{\"diff\", \"HEAD\"} (or db{from=\"diff\"}) " ++
             "gives diffs without run{}",
         .log = "hint: db{from=\"commits\"}:limit(20) gives commit history without run{}",
-        .show = "hint: db{from=\"commits\", rev=...} or git{show=\"REV:PATH\"} " ++
+        .show = "hint: db{from=\"commits\"}:where{hash=...} or git{\"show\", \"REV:PATH\"} " ++
             "reads commits without run{}",
-        .blame = "hint: db{from=\"blame\", path=...} gives blame with enclosing symbols " ++
-            "without run{}",
+        .blame = "hint: git{\"blame\", \"PATH\"} gives blame without run{}",
     });
 
     pub const GIT_WRITE_HINT =
@@ -564,7 +561,7 @@ pub const shell = struct {
         .ls = "hint: files{path=..., depth=1} lists a directory without run{}",
         .grep = "hint: grep{pattern=..., path=..., glob=...} (or symbols{kind=\"refs\", ...}) " ++
             "searches without run{}",
-        .json = "hint: read{path=..., json=true} or db{from=\"json\", path=...} " ++
+        .json = "hint: read{path=..., json=true} or files{...}:parse_files({json=true}) " ++
             "reads JSON without run{}",
         .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without run{}",
         .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without run{}",
@@ -632,7 +629,7 @@ pub const shell = struct {
 
     /// Format templates for blocked inline jq, sed, and awk commands.
     pub const INLINE_JQ_FMT =
-        "use Lua instead of jq: text(db{{from=\"json\", path={f}}})";
+        "use Lua instead of jq: text(read{{path={f}, json=true}}.data)";
     pub const INLINE_SED_RANGE_FMT =
         "use Lua instead of sed: " ++
         "text(read{{path={f}, lines={{{d}, {d}}}}})";

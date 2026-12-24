@@ -2072,7 +2072,7 @@ test "query_sql: schema=true names the fields and filter keys of every from= ent
     try f.init();
     defer f.deinit();
     const arena = f.arena_state.allocator();
-    const filter = "\nfilter keys: where={<column>=value} or where={<column>={op=value}}, " ++
+    const filter = "\nfilter keys: :where{<column>=value} or :where{<column>={op=value}}, " ++
         "with the columns above";
     const head = "strict fields: use only these names (entity: columns)\n";
     const cases = [_]struct { from: []const u8, fields: []const u8 }{

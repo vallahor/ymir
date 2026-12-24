@@ -210,7 +210,7 @@ pub fn is_ymir_entity(name: []const u8) bool {
 }
 
 const SCHEMA_HEAD = "strict fields: use only these names (entity: columns)\n";
-const SCHEMA_FILTER = "\nfilter keys: where={<column>=value} or where={<column>={op=value}}, " ++
+const SCHEMA_FILTER = "\nfilter keys: :where{<column>=value} or :where{<column>={op=value}}, " ++
     "with the columns above";
 
 /// The text of `db{from="<entity>", schema=true}` for each entity `from=` reads: Ymir
@@ -1608,7 +1608,7 @@ const SqlBuilder = struct {
             },
             else => return b.invalid(switch (field) {
                 .order => "query: order must be a column name or list of column names; " ++
-                    "use order=\"-id\" or order={\"-id\"}",
+                    "use :order_by(\"-id\") or :order_by{\"-id\"}",
                 .select, .group => try b.arena.print(
                     "query: {s} must be a column name or list of column names",
                     .{field_name},
