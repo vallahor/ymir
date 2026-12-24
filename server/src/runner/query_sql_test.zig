@@ -2087,7 +2087,8 @@ test "query_sql: schema=true names the fields and filter keys of every from= ent
         },
         .{
             .from = "refs",
-            .fields = "refs: path, line, name, enclosing, kind, text, test_block, dir",
+            .fields = "refs: path, line, name, enclosing, enclosing_type, kind, text, " ++
+                "test_block, dir",
         },
         .{
             .from = "files",
