@@ -81,7 +81,7 @@ render `N#tag` lines authorized for immediate `edit{}` without a follow-up `read
 - `refs`: all code identifiers — `kind="definition"|"call"|"use"` (`path, line, name, enclosing, enclosing_type, kind, text`, emits `N#tag` lines; for unused/dead symbols anti-join `defs` against `refs:where{kind={ne="definition"}}` so callbacks and function values count as used)
 - `imports`: `path, line, target, alias, kind, resolved_path, module`
 - `calls`: `path, line, callee, receiver, leaf, resolved_callee, test_block, enclosing, enclosing_type, text` (direct call sites; `resolved_callee` expands per-file imports and chained local aliases like `const a = m.sub; a.fn() -> m.sub.fn`; `test_block` is true in a Zig `test` block and in a Rust `#[test]` or `#[cfg(test)]` item; in other languages select tests with `glob="*_test.go"` or `glob="!*_test.go"`)
-- `into="dir/or/file"` (on `calls`, `imports`, or `refs`): narrows to rows targeting definitions under that folder or file, adding `target` (canonical target name) and `via` (`"import"|"type"|"chain"|"name"|"text"`) columns; unproved calls are omitted from rows and summarized in the footer (pushdown `where` and `agg` work on `target` and `via`)
+- `into="dir/or/file"` (on `calls`, `callers`, `imports`, or `refs`): narrows to rows targeting definitions under that folder or file, adding `target` (canonical target name) and `via` (`"import"|"type"|"chain"|"name"|"text"`) columns on `calls`, `callers`, and `refs` (plus `enclosing_type` on `callers`); unproved calls are omitted from rows and summarized in the footer (pushdown `where` and `agg` work on `target` and `via`)
 
 Signature refactor or fuzzy lookup in 1 call (ready for immediate `edit{}`):
 
