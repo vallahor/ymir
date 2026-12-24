@@ -20211,18 +20211,31 @@ test "codemode: symbols{into=...} pushdown vs Lua parity, schema_check, and vali
     // Pushdown :where{via=...} and :where{target=...} match Lua :where(fn).
     const parity = try tree.stream(
         \\local q = symbols{kind="calls", path="app.ts", into="kit"}
-        \\local p_via = q:where{via="type"}:pluck("target")
-        \\local l_via = q:where(function(r) return r.via == "type" end):pluck("target")
-        \\local p_tgt = q:where{target="kit/box.helper"}:pluck("via")
-        \\local l_tgt = q:where(function(r) return r.target == "kit/box.helper" end):pluck("via")
-        \\local agg = q:agg("target", {n="count"}, "-n")
-        \\return { p_via = p_via, l_via = l_via, p_tgt = p_tgt, l_tgt = l_tgt, agg = agg }
+        \\local cols = {"line", "via", "target"}
+        \\local p_via = q:where{via="type"}:select(cols)
+        \\local l_via = q:where(function(r) return r.via == "type" end):select(cols)
+        \\local p_tgt = q:where{target="kit/box.helper"}:select(cols)
+        \\local l_tgt = q:where(function(r) return r.target == "kit/box.helper" end):select(cols)
+        \\local p_agg = q:agg("target", {n="count"}, "-n")
+        \\local l_agg = q:where(function() return true end):agg("target", {n="count"}, "-n")
+        \\return {
+        \\  via_eq = json.encode(p_via.rows) == json.encode(l_via.rows),
+        \\  tgt_eq = json.encode(p_tgt.rows) == json.encode(l_tgt.rows),
+        \\  agg_eq = json.encode(p_agg.rows) == json.encode(l_agg.rows),
+        \\  via_n = p_via:count(),
+        \\  tgt_n = p_tgt:count(),
+        \\  agg_n = p_agg:count(),
+        \\}
     );
     errdefer std.debug.print("{s}\n", .{parity.text});
     try testing.expect(!parity.failed);
-    try expect_has(parity.text, "Box.pack");
-    try expect_has(parity.text, "kit/box.helper");
-    try expect_has(parity.text, "import");
+    try expect_has(parity.text, "via_eq: true");
+    try expect_has(parity.text, "tgt_eq: true");
+    try expect_has(parity.text, "agg_eq: true");
+    try expect_has(parity.text, "via_n: 1");
+    try expect_has(parity.text, "tgt_n: 1");
+    try expect_has(parity.text, "agg_n: 3");
+    try testing.expect(std.mem.find(u8, parity.text, "false") == null);
 
     // Validation error on wrong kind names the right form.
     const bad_kind = try tree.stream("return symbols{kind=\"defs\", into=\"kit\"}");

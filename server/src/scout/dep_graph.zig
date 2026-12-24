@@ -647,22 +647,16 @@ const IntoIndex = struct {
     fn find(index: *const IntoIndex, name: []const u8, owner: []const u8, file: []const u8) ?Place {
         const places = index.inside.getPtr(name) orelse return null;
         if (index.find_method(name, owner, file)) |place| return place;
-        var in_file: ?Place = null;
         var free: ?Place = null;
         var free_count: usize = 0;
         for (places.items) |place| {
-            const same_file = std.mem.eql(u8, place.path, file);
-            if (place.owner.len == 0) {
-                if (same_file) return place;
-                if (owner.len > 0 and !is_module_name(place.path, owner)) continue;
-                free = place;
-                free_count += 1;
-            } else if (same_file and owner.len > 0) {
-                in_file = place;
-            }
+            if (place.owner.len > 0) continue;
+            if (std.mem.eql(u8, place.path, file)) return place;
+            if (owner.len > 0 and !is_module_name(place.path, owner)) continue;
+            free = place;
+            free_count += 1;
         }
-        if (free_count == 1) return free;
-        return in_file;
+        return if (free_count == 1) free else null;
     }
 
     /// The method `name` of the type `owner`, whose file can have the name of the type. Types of
@@ -958,7 +952,7 @@ const IntoJoin = struct {
                 return .{ .via = .import, .place = place, .name = to.name };
             }
         }
-        if (receiver.len == 0) {
+        if (receiver.len == 0 and !is_bound) {
             const place = join.visible(file, leaf) orelse return null;
             return .{ .via = .import, .place = place, .name = leaf };
         }
@@ -980,6 +974,7 @@ const IntoJoin = struct {
         const place = if (try join.reach(file, t.type_name, t.resolved_type, t.resolved_path)) |to|
             index.find_method(leaf, to.name, to.file) orelse return null
         else blk: {
+            if (file.bindings.contains(t.type_name)) return null;
             const seen = join.visible(file, t.type_name) orelse return null;
             break :blk index.find_method(leaf, t.type_name, seen.path) orelse return null;
         };

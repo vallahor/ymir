@@ -1212,7 +1212,10 @@ fn bind_import(
             if (bindings.items.len > before) return;
         },
     }
-    try bindings.append(arena, .{ .name = "", .original = "", .import = index });
+    if (row.kind == .include) {
+        try bindings.append(arena, .{ .name = "", .original = "", .import = index });
+        return;
+    }
     const slash = if (std.mem.findScalarLast(u8, row.target, '/')) |at| at + 1 else 0;
     const last = row.target[slash..];
     try bindings.append(arena, .{ .name = last, .original = last, .import = index });

@@ -1089,4 +1089,46 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
         );
         try testing.expect(std.mem.find(u8, kt.note, "kotlin") != null);
     }
+    // Unproved receiver object and side-effect imports must not produce via=import guesses.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/store.ts",
+            \\export class Store {
+            \\  save() {}
+            \\}
+            \\export const api = {};
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "kit/setup.ts",
+            \\export function boot() {}
+            \\export function ping() {}
+            \\
+        );
+        try write_file(
+            testing.io,
+            tmp.dir,
+            "ext.ts",
+            "export function boot() {}\n",
+        );
+        try write_file(testing.io, tmp.dir, "app.ts",
+            \\import { api } from "./kit/store";
+            \\import "./kit/setup";
+            \\import { boot } from "./ext";
+            \\export function run() {
+            \\  api.save();
+            \\  boot();
+            \\  ping();
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 0), res.rows_text.len);
+        try testing.expect(std.mem.find(u8, res.note, "save") != null);
+    }
 }
