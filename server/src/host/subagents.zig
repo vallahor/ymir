@@ -499,7 +499,7 @@ fn close(h: *Host, project: *Project) void {
     };
     if (project.source) |source| source.close(h.io);
     if (project.delete_job) |*job| job.memory.deinit();
-    project.remote.deinit();
+    project.remote.deinit(project.db);
     project.scheduler.deinit();
     if (project.ymir_db) |*ydb| ydb.close();
     if (project.plugins_open) project.plugins.deinit();

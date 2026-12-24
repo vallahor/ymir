@@ -10,6 +10,7 @@
 //! to `project.db`, and wakes the sleeping parent workflow immediately.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Clock = @import("../clock.zig").Clock;
@@ -23,6 +24,8 @@ const targets = @import("targets.zig");
 pub const OUTPUT_BYTES_MAX: usize = 256 * 1024;
 const ERROR_BYTES_MAX: usize = 8 * 1024;
 const RESULT_BYTES_MAX: usize = 64 * 1024;
+pub const MAX_CONCURRENT_REMOTE: usize = 16;
+const WATCH_POLL_MS: i64 = 15;
 
 pub const NotifyFn = *const fn (ctx: ?*anyopaque) void;
 
@@ -52,9 +55,9 @@ pub const Completion = struct {
     created_ms: i64,
     ended_ms: i64,
     ok: bool,
+    cancelled: bool = false,
     result: []u8,
     err_msg: []u8,
-
     pub fn deinit(self: *Completion, gpa: Allocator) void {
         gpa.free(self.run_id);
         gpa.free(self.parent_id);
@@ -118,8 +121,31 @@ const Job = struct {
     }
 };
 
+const ActiveRun = struct {
+    run_id: []u8,
+    parent_id: []u8,
+    session: []u8,
+    name: []u8,
+    task: []u8,
+    cwd: []u8,
+    kind: run_module.TaskKind,
+    role: run_module.Role,
+    created_ms: i64,
+
+    fn deinit(self: *ActiveRun, gpa: Allocator) void {
+        gpa.free(self.run_id);
+        gpa.free(self.parent_id);
+        gpa.free(self.session);
+        gpa.free(self.name);
+        gpa.free(self.task);
+        gpa.free(self.cwd);
+        self.* = undefined;
+    }
+};
+
 const TransportOutcome = struct {
     ok: bool,
+    stopped: bool = false,
     result: []const u8 = "",
     err_msg: []const u8 = "",
 };
@@ -131,6 +157,7 @@ pub const Dispatcher = struct {
     clock: Clock,
     mutex: Io.Mutex = .init,
     stop: std.atomic.Value(bool) = .init(false),
+    in_flight: std.ArrayList(ActiveRun) = .empty,
     completed: std.ArrayList(Completion) = .empty,
     workers: std.ArrayList(std.Thread) = .empty,
     on_complete: ?NotifyFn = null,
@@ -152,8 +179,9 @@ pub const Dispatcher = struct {
         };
     }
 
-    /// Signals active workers to stop, joins all spawned worker threads, and frees pending items.
-    pub fn deinit(self: *Dispatcher) void {
+    /// Signals active workers to stop, joins all spawned worker threads, persists any pending or
+    /// remaining in-flight remote runs as terminal in `db` when provided, and frees all memory.
+    pub fn deinit(self: *Dispatcher, db: ?db_module.Db) void {
         self.stop.store(true, .release);
         for (self.workers.items) |thread| {
             thread.join();
@@ -161,9 +189,24 @@ pub const Dispatcher = struct {
         self.workers.deinit(self.gpa);
 
         self.mutex.lockUncancelable(self.io);
-        for (self.completed.items) |*item| item.deinit(self.gpa);
-        self.completed.deinit(self.gpa);
+        var pending_completed = self.completed;
+        self.completed = .empty;
+        var remaining_active = self.in_flight;
+        self.in_flight = .empty;
         self.mutex.unlock(self.io);
+
+        defer pending_completed.deinit(self.gpa);
+        defer remaining_active.deinit(self.gpa);
+
+        for (pending_completed.items) |*item| {
+            defer item.deinit(self.gpa);
+            if (db) |d| persist_completion(self.gpa, d, item);
+        }
+        const ended_ms = self.clock.wall_ms();
+        for (remaining_active.items) |*active| {
+            defer active.deinit(self.gpa);
+            if (db) |d| persist_cancelled_active(self.gpa, d, active, ended_ms);
+        }
     }
 
     pub fn pending_completions(self: *Dispatcher) usize {
@@ -172,6 +215,19 @@ pub const Dispatcher = struct {
         return self.completed.items.len;
     }
 
+    /// Returns true while `run_id` is currently executing on a remote worker thread or awaiting
+    /// completion drain on the host thread.
+    pub fn is_active(self: *Dispatcher, run_id: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.in_flight.items) |item| {
+            if (std.mem.eql(u8, item.run_id, run_id)) return true;
+        }
+        for (self.completed.items) |item| {
+            if (std.mem.eql(u8, item.run_id, run_id)) return true;
+        }
+        return false;
+    }
     /// Validates `target_name`, records the initial `.running` row in `opts.db`, and dispatches
     /// execution asynchronously on a worker thread.
     pub fn dispatch(
@@ -202,6 +258,30 @@ pub const Dispatcher = struct {
         const now_ms = self.clock.wall_ms();
         const effective_cwd = if (target.workdir.len > 0) target.workdir else opts.project_root;
 
+        var active = try build_active_run(self.gpa, opts, meta, effective_cwd, now_ms);
+        var active_owned = true;
+        defer if (active_owned) active.deinit(self.gpa);
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.stop.load(.acquire)) {
+                return .{ .refused = "remote dispatch: dispatcher is stopping" };
+            }
+            if (self.in_flight.items.len >= MAX_CONCURRENT_REMOTE) {
+                const msg = try std.fmt.allocPrint(
+                    arena,
+                    "remote target \"{s}\": concurrency limit ({d}) reached",
+                    .{ target.name, MAX_CONCURRENT_REMOTE },
+                );
+                return .{ .refused = msg };
+            }
+            try self.in_flight.append(self.gpa, active);
+            active_owned = false;
+        }
+        var registered_in_flight = true;
+        errdefer if (registered_in_flight) self.remove_in_flight(meta.id);
+
         const initial_run: run_module.Run = .{
             .id = meta.id,
             .parent = opts.parent_id,
@@ -210,6 +290,7 @@ pub const Dispatcher = struct {
             .task = meta.task,
             .kind = meta.kind,
             .role = meta.role,
+            .restart = .temporary,
             .state = .running,
             .created_ms = now_ms,
             .started_ms = now_ms,
@@ -234,6 +315,8 @@ pub const Dispatcher = struct {
 
         const thread = std.Thread.spawn(.{}, worker_main, .{job}) catch |err| {
             job.deinit(self.gpa);
+            self.remove_in_flight(meta.id);
+            registered_in_flight = false;
             const fail_msg = try std.fmt.allocPrint(
                 arena,
                 "remote target \"{s}\": failed to spawn worker thread: {t}",
@@ -247,6 +330,7 @@ pub const Dispatcher = struct {
                 .task = meta.task,
                 .kind = meta.kind,
                 .role = meta.role,
+                .restart = .temporary,
                 .state = .failed,
                 .report = .issues,
                 .cause = .other,
@@ -263,6 +347,7 @@ pub const Dispatcher = struct {
             };
             return .{ .refused = fail_msg };
         };
+        registered_in_flight = false;
 
         self.workers.append(self.gpa, thread) catch {
             // Thread is already running; join it on failure to track so it never leaks.
@@ -272,6 +357,22 @@ pub const Dispatcher = struct {
         };
 
         return .{ .ok = try arena.dupe(u8, meta.id) };
+    }
+
+    fn remove_in_flight(self: *Dispatcher, run_id: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.remove_in_flight_locked(run_id);
+    }
+
+    fn remove_in_flight_locked(self: *Dispatcher, run_id: []const u8) void {
+        for (self.in_flight.items, 0..) |*item, i| {
+            if (std.mem.eql(u8, item.run_id, run_id)) {
+                var removed = self.in_flight.swapRemove(i);
+                removed.deinit(self.gpa);
+                return;
+            }
+        }
     }
 
     /// Drains all finished remote executions on the host thread, persisting their terminal state
@@ -286,39 +387,13 @@ pub const Dispatcher = struct {
 
         for (batch.items) |*item| {
             defer item.deinit(self.gpa);
-
-            const terminal: run_module.Run = .{
-                .id = item.run_id,
-                .parent = item.parent_id,
-                .name = item.name,
-                .cwd = item.cwd,
-                .task = item.task,
-                .kind = item.kind,
-                .role = item.role,
-                .state = if (item.ok) .done else .failed,
-                .report = if (item.ok) .pass else .issues,
-                .cause = if (item.ok) .none else .other,
-                .created_ms = item.created_ms,
-                .started_ms = item.created_ms,
-                .ended_ms = item.ended_ms,
-                .result = item.result,
-                .@"error" = item.err_msg,
-            };
-            const answer: ?[]const u8 = if (item.result.len > 0) item.result else null;
-            db_module.run_put(db, self.gpa, &terminal, item.session, answer) catch |err| {
-                std.log.warn(
-                    "workflow remote_dispatch: terminal run_put failed for {s}: {t}",
-                    .{ item.run_id, err },
-                );
-            };
-
+            persist_completion(self.gpa, db, item);
             if (scheduler) |sched| {
                 wake_parent_workflow(sched, item.parent_id);
             }
         }
         return batch.items.len;
     }
-
     fn build_job(
         self: *Dispatcher,
         target: targets.Target,
@@ -498,6 +573,97 @@ fn free_slice(gpa: Allocator, slice: [][]u8) void {
     gpa.free(slice);
 }
 
+fn build_active_run(
+    gpa: Allocator,
+    opts: DispatchOptions,
+    meta: SpecMeta,
+    effective_cwd: []const u8,
+    created_ms: i64,
+) Allocator.Error!ActiveRun {
+    const run_id = try gpa.dupe(u8, meta.id);
+    errdefer gpa.free(run_id);
+    const parent_id = try gpa.dupe(u8, opts.parent_id);
+    errdefer gpa.free(parent_id);
+    const session = try gpa.dupe(u8, opts.session);
+    errdefer gpa.free(session);
+    const name = try gpa.dupe(u8, meta.name);
+    errdefer gpa.free(name);
+    const task = try gpa.dupe(u8, meta.task);
+    errdefer gpa.free(task);
+    const cwd = try gpa.dupe(u8, effective_cwd);
+    errdefer gpa.free(cwd);
+    return .{
+        .run_id = run_id,
+        .parent_id = parent_id,
+        .session = session,
+        .name = name,
+        .task = task,
+        .cwd = cwd,
+        .kind = meta.kind,
+        .role = meta.role,
+        .created_ms = created_ms,
+    };
+}
+
+fn persist_completion(gpa: Allocator, db: db_module.Db, item: *const Completion) void {
+    const terminal: run_module.Run = .{
+        .id = item.run_id,
+        .parent = item.parent_id,
+        .name = item.name,
+        .cwd = item.cwd,
+        .task = item.task,
+        .kind = item.kind,
+        .role = item.role,
+        .restart = .temporary,
+        .state = if (item.ok) .done else if (item.cancelled) .cancelled else .failed,
+        .report = if (item.ok) .pass else .issues,
+        .cause = if (item.ok) .none else if (item.cancelled) .cancelled else .other,
+        .created_ms = item.created_ms,
+        .started_ms = item.created_ms,
+        .ended_ms = item.ended_ms,
+        .result = item.result,
+        .@"error" = item.err_msg,
+    };
+    const answer: ?[]const u8 = if (item.result.len > 0) item.result else null;
+    db_module.run_put(db, gpa, &terminal, item.session, answer) catch |err| {
+        std.log.warn(
+            "workflow remote_dispatch: terminal run_put failed for {s}: {t}",
+            .{ item.run_id, err },
+        );
+    };
+}
+
+fn persist_cancelled_active(
+    gpa: Allocator,
+    db: db_module.Db,
+    active: *const ActiveRun,
+    ended_ms: i64,
+) void {
+    const terminal: run_module.Run = .{
+        .id = active.run_id,
+        .parent = active.parent_id,
+        .name = active.name,
+        .cwd = active.cwd,
+        .task = active.task,
+        .kind = active.kind,
+        .role = active.role,
+        .restart = .temporary,
+        .state = .cancelled,
+        .report = .issues,
+        .cause = .cancelled,
+        .created_ms = active.created_ms,
+        .started_ms = active.created_ms,
+        .ended_ms = ended_ms,
+        .@"error" = "remote target cancelled (dispatcher stopping)",
+    };
+    db_module.run_put(db, gpa, &terminal, active.session, null) catch |err| {
+        std.log.warn(
+            "workflow remote_dispatch: cancel run_put failed for {s}: {t}",
+            .{ active.run_id, err },
+        );
+    };
+}
+
 fn worker_main(job: *Job) void {
     const dispatcher = job.dispatcher;
     const gpa = dispatcher.gpa;
@@ -509,24 +675,47 @@ fn worker_main(job: *Job) void {
 
     const outcome = execute_transport(arena, job);
     const ended_ms = dispatcher.clock.wall_ms();
+    const cancelled = !outcome.ok and (outcome.stopped or dispatcher.stop.load(.acquire));
 
     const res_cap = cap_slice(outcome.result, RESULT_BYTES_MAX);
-    const err_cap = cap_slice(outcome.err_msg, ERROR_BYTES_MAX);
+    const err_raw = if (cancelled and outcome.err_msg.len == 0)
+        "remote target cancelled (dispatcher stopping)"
+    else
+        outcome.err_msg;
+    const err_cap = cap_slice(err_raw, ERROR_BYTES_MAX);
+
+    const run_id = gpa.dupe(u8, job.run_id) catch return;
+    errdefer gpa.free(run_id);
+    const parent_id = gpa.dupe(u8, job.parent_id) catch return;
+    errdefer gpa.free(parent_id);
+    const session = gpa.dupe(u8, job.session) catch return;
+    errdefer gpa.free(session);
+    const name = gpa.dupe(u8, job.name) catch return;
+    errdefer gpa.free(name);
+    const task = gpa.dupe(u8, job.task) catch return;
+    errdefer gpa.free(task);
+    const cwd = gpa.dupe(u8, job.cwd) catch return;
+    errdefer gpa.free(cwd);
+    const result = gpa.dupe(u8, res_cap) catch return;
+    errdefer gpa.free(result);
+    const err_msg = gpa.dupe(u8, err_cap) catch return;
+    errdefer gpa.free(err_msg);
 
     const completion: Completion = .{
-        .run_id = gpa.dupe(u8, job.run_id) catch return,
-        .parent_id = gpa.dupe(u8, job.parent_id) catch return,
-        .session = gpa.dupe(u8, job.session) catch return,
-        .name = gpa.dupe(u8, job.name) catch return,
-        .task = gpa.dupe(u8, job.task) catch return,
-        .cwd = gpa.dupe(u8, job.cwd) catch return,
+        .run_id = run_id,
+        .parent_id = parent_id,
+        .session = session,
+        .name = name,
+        .task = task,
+        .cwd = cwd,
         .kind = job.kind,
         .role = job.role,
         .created_ms = job.created_ms,
         .ended_ms = ended_ms,
         .ok = outcome.ok,
-        .result = gpa.dupe(u8, res_cap) catch return,
-        .err_msg = gpa.dupe(u8, err_cap) catch return,
+        .cancelled = cancelled,
+        .result = result,
+        .err_msg = err_msg,
     };
 
     dispatcher.mutex.lockUncancelable(dispatcher.io);
@@ -536,13 +725,15 @@ fn worker_main(job: *Job) void {
         dropped.deinit(gpa);
         return;
     };
+    dispatcher.remove_in_flight_locked(job.run_id);
     dispatcher.mutex.unlock(dispatcher.io);
 
-    if (dispatcher.on_complete) |notify| {
-        notify(dispatcher.on_complete_ctx);
+    if (!dispatcher.stop.load(.acquire)) {
+        if (dispatcher.on_complete) |notify| {
+            notify(dispatcher.on_complete_ctx);
+        }
     }
 }
-
 fn cap_slice(s: []const u8, max: usize) []const u8 {
     return if (s.len > max) s[0..max] else s;
 }
@@ -772,43 +963,195 @@ fn run_subprocess(
     }
 }
 
-fn execute_http(arena: Allocator, job: *const Job) TransportOutcome {
-    var client: std.http.Client = .{ .allocator = arena, .io = job.dispatcher.io };
-    defer client.deinit();
+const WatchReason = enum(u8) {
+    none = 0,
+    timed_out = 1,
+    stopped = 2,
+};
 
-    var headers: std.ArrayList(std.http.Header) = .empty;
-    headers.append(arena, .{ .name = "Content-Type", .value = "application/json" }) catch return .{
-        .ok = false,
-        .err_msg = "out of memory building http headers",
-    };
-    headers.append(arena, .{ .name = "X-Ymir-Run-Id", .value = job.run_id }) catch return .{
-        .ok = false,
-        .err_msg = "out of memory building http headers",
-    };
-    headers.append(arena, .{ .name = "X-Ymir-Target", .value = job.target_name }) catch return .{
-        .ok = false,
-        .err_msg = "out of memory building http headers",
-    };
-    if (job.auth_token.len > 0) {
-        const bearer = std.fmt.allocPrint(arena, "Bearer {s}", .{job.auth_token}) catch return .{
-            .ok = false,
-            .err_msg = "out of memory formatting auth header",
-        };
-        headers.append(arena, .{ .name = "Authorization", .value = bearer }) catch return .{
-            .ok = false,
-            .err_msg = "out of memory building auth header",
+const StreamWatch = struct {
+    stop: *const std.atomic.Value(bool),
+    deadline_ms: i64,
+    clock: Clock,
+    mutex: Io.Mutex = .init,
+    stream: ?Io.net.Stream = null,
+    done: std.atomic.Value(bool) = .init(false),
+    triggered: std.atomic.Value(u8) = .init(0),
+
+    fn init(job: *const Job) StreamWatch {
+        const timeout_ms: u64 = if (job.timeout_ms == 0) 1 else job.timeout_ms;
+        const clamped: i64 = @intCast(@min(timeout_ms, @as(u64, std.math.maxInt(i64) / 2)));
+        return .{
+            .stop = &job.dispatcher.stop,
+            .deadline_ms = job.dispatcher.clock.wall_ms() + clamped,
+            .clock = job.dispatcher.clock,
         };
     }
 
-    var body_out: std.Io.Writer.Allocating = .init(arena);
-    const fetched = client.fetch(.{
-        .location = .{ .url = job.url },
-        .method = .POST,
-        .payload = job.payload_json,
-        .extra_headers = headers.items,
+    fn attach(self: *StreamWatch, io: Io, stream: Io.net.Stream) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.stream = stream;
+        if (self.triggered.load(.acquire) != 0) {
+            stream.shutdown(io, .both) catch {};
+        }
+    }
+
+    fn detach(self: *StreamWatch, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.stream = null;
+    }
+
+    fn finish(self: *StreamWatch) void {
+        self.done.store(true, .release);
+    }
+
+    fn reason(self: *const StreamWatch) WatchReason {
+        return switch (self.triggered.load(.acquire)) {
+            @backingInt(WatchReason.timed_out) => .timed_out,
+            @backingInt(WatchReason.stopped) => .stopped,
+            else => if (self.stop.load(.acquire))
+                .stopped
+            else if (self.clock.wall_ms() >= self.deadline_ms)
+                .timed_out
+            else
+                .none,
+        };
+    }
+
+    fn remaining_ms(self: *const StreamWatch) i64 {
+        return self.deadline_ms - self.clock.wall_ms();
+    }
+
+    fn run(self: *StreamWatch, io: Io) void {
+        while (!self.done.load(.acquire)) {
+            if (self.stop.load(.acquire)) {
+                self.trigger(io, .stopped);
+                return;
+            }
+            const rem = self.deadline_ms - self.clock.wall_ms();
+            if (rem <= 0) {
+                self.trigger(io, .timed_out);
+                return;
+            }
+            const sleep_ms: i64 = @min(rem, WATCH_POLL_MS);
+            io.sleep(.fromMilliseconds(sleep_ms), .awake) catch return;
+        }
+    }
+
+    fn trigger(self: *StreamWatch, io: Io, why: WatchReason) void {
+        _ = self.triggered.cmpxchgStrong(0, @backingInt(why), .acq_rel, .acquire);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.stream) |stream| {
+            stream.shutdown(io, .both) catch {};
+        }
+    }
+};
+
+fn set_socket_timeout(stream: Io.net.Stream, timeout_ms: u64) void {
+    if (builtin.os.tag == .windows) return;
+    const clamped: u64 = if (timeout_ms == 0) 1 else timeout_ms;
+    const tv: std.c.timeval = .{
+        .sec = @intCast(clamped / 1000),
+        .usec = @intCast((clamped % 1000) * 1000),
+    };
+    const fd = stream.socket.handle;
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
+}
+
+fn watch_outcome(arena: Allocator, job: *const Job, why: WatchReason) ?TransportOutcome {
+    return switch (why) {
+        .none => null,
+        .stopped => .{
+            .ok = false,
+            .stopped = true,
+            .err_msg = std.fmt.allocPrint(
+                arena,
+                "remote target \"{s}\": cancelled (dispatcher stopping)",
+                .{job.target_name},
+            ) catch "remote target cancelled",
+        },
+        .timed_out => .{
+            .ok = false,
+            .err_msg = std.fmt.allocPrint(
+                arena,
+                "remote target \"{s}\": timed out after {d} ms",
+                .{ job.target_name, job.timeout_ms },
+            ) catch "remote target timed out",
+        },
+    };
+}
+
+fn append_bounded(
+    arena: Allocator,
+    buf: *std.ArrayList(u8),
+    chunk: []const u8,
+    max_bytes: usize,
+) Allocator.Error!void {
+    if (buf.items.len >= max_bytes or chunk.len == 0) return;
+    const take = @min(chunk.len, max_bytes - buf.items.len);
+    const needed = buf.items.len + take;
+    if (needed > buf.capacity) {
+        const grown = @min(max_bytes, @max(buf.capacity * 2, needed));
+        try buf.ensureTotalCapacityPrecise(arena, grown);
+    }
+    buf.appendSliceAssumeCapacity(chunk[0..take]);
+}
+
+fn execute_http(arena: Allocator, job: *const Job) TransportOutcome {
+    const io = job.dispatcher.io;
+    if (job.dispatcher.stop.load(.acquire)) {
+        return watch_outcome(arena, job, .stopped).?;
+    }
+
+    const uri = std.Uri.parse(job.url) catch |err| {
+        const msg = std.fmt.allocPrint(
+            arena,
+            "remote target \"{s}\": invalid http url: {t}",
+            .{ job.target_name, err },
+        ) catch "invalid http url";
+        return .{ .ok = false, .err_msg = msg };
+    };
+
+    var client: std.http.Client = .{ .allocator = arena, .io = io };
+    defer client.deinit();
+
+    var extra_headers: [2]std.http.Header = .{
+        .{ .name = "X-Ymir-Run-Id", .value = job.run_id },
+        .{ .name = "X-Ymir-Target", .value = job.target_name },
+    };
+    const bearer: ?[]const u8 = if (job.auth_token.len > 0)
+        std.fmt.allocPrint(arena, "Bearer {s}", .{job.auth_token}) catch return .{
+            .ok = false,
+            .err_msg = "out of memory formatting auth header",
+        }
+    else
+        null;
+
+    var watch = StreamWatch.init(job);
+    var watch_future: ?Io.Future(void) = io.concurrent(
+        StreamWatch.run,
+        .{ &watch, io },
+    ) catch null;
+    defer {
+        watch.finish();
+        if (watch_future) |*f| f.cancel(io);
+    }
+
+    var req = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
-        .response_writer = &body_out.writer,
+        .keep_alive = false,
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+            .authorization = if (bearer) |b| .{ .override = b } else .omit,
+            .accept_encoding = .{ .override = "identity" },
+        },
+        .extra_headers = &extra_headers,
     }) catch |err| {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
         const msg = std.fmt.allocPrint(
             arena,
             "remote target \"{s}\": http request failed: {t}",
@@ -816,9 +1159,70 @@ fn execute_http(arena: Allocator, job: *const Job) TransportOutcome {
         ) catch "http request failed";
         return .{ .ok = false, .err_msg = msg };
     };
+    if (req.connection) |conn| {
+        conn.closing = true;
+        set_socket_timeout(conn.stream_reader.stream, job.timeout_ms);
+        watch.attach(io, conn.stream_reader.stream);
+    }
+    defer {
+        watch.detach(io);
+        if (req.connection) |conn| conn.closing = true;
+        req.deinit();
+    }
 
-    const status_code = @backingInt(fetched.status);
-    const body = body_out.written();
+    req.accept_encoding = @splat(false);
+    req.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
+
+    const payload_mut = arena.dupe(u8, job.payload_json) catch return .{
+        .ok = false,
+        .err_msg = "out of memory copying http payload",
+    };
+    req.sendBodyComplete(payload_mut) catch |err| {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
+        const msg = std.fmt.allocPrint(
+            arena,
+            "remote target \"{s}\": http send failed: {t}",
+            .{ job.target_name, err },
+        ) catch "http send failed";
+        return .{ .ok = false, .err_msg = msg };
+    };
+
+    var redirect_buf: [0]u8 = undefined;
+    var response = req.receiveHead(&redirect_buf) catch |err| {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
+        const msg = std.fmt.allocPrint(
+            arena,
+            "remote target \"{s}\": http response head failed: {t}",
+            .{ job.target_name, err },
+        ) catch "http response head failed";
+        return .{ .ok = false, .err_msg = msg };
+    };
+
+    const status_code = @backingInt(response.head.status);
+    const max_body: usize = if (status_code < 200 or status_code >= 300) 512 else OUTPUT_BYTES_MAX;
+
+    var transfer_buf: [4096]u8 = undefined;
+    const reader = response.reader(&transfer_buf);
+    var body_buf: std.ArrayList(u8) = .empty;
+    while (body_buf.items.len < max_body) {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
+        var chunk: [4096]u8 = undefined;
+        const limit = @min(chunk.len, max_body - body_buf.items.len);
+        const n = reader.readSliceShort(chunk[0..limit]) catch |err| {
+            if (watch_outcome(arena, job, watch.reason())) |out| return out;
+            const msg = std.fmt.allocPrint(
+                arena,
+                "remote target \"{s}\": http body read failed: {t}",
+                .{ job.target_name, err },
+            ) catch "http body read failed";
+            return .{ .ok = false, .err_msg = msg };
+        };
+        if (n == 0) break;
+        append_bounded(arena, &body_buf, chunk[0..n], max_body) catch break;
+    }
+    if (watch_outcome(arena, job, watch.reason())) |out| return out;
+
+    const body = body_buf.items;
     if (status_code < 200 or status_code >= 300) {
         const snippet = std.mem.trim(u8, cap_slice(body, 512), " \t\r\n");
         const msg = if (snippet.len > 0)
@@ -838,7 +1242,35 @@ fn execute_http(arena: Allocator, job: *const Job) TransportOutcome {
     return parse_transport_output(arena, body);
 }
 
+fn poll_unix_ready(
+    stream: Io.net.Stream,
+    events: i16,
+    watch: *const StreamWatch,
+) WatchReason {
+    if (builtin.os.tag == .windows) return watch.reason();
+    while (true) {
+        const why = watch.reason();
+        if (why != .none) return why;
+        const rem = watch.remaining_ms();
+        if (rem <= 0) return .timed_out;
+        const wait_ms: c_int = @intCast(@min(rem, WATCH_POLL_MS));
+        var pfd = [1]std.c.pollfd{.{
+            .fd = stream.socket.handle,
+            .events = events,
+            .revents = 0,
+        }};
+        const rc = std.c.poll(&pfd, 1, wait_ms);
+        if (rc > 0) return watch.reason();
+        if (rc < 0) return watch.reason();
+    }
+}
+
 fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
+    const io = job.dispatcher.io;
+    if (job.dispatcher.stop.load(.acquire)) {
+        return watch_outcome(arena, job, .stopped).?;
+    }
+
     const addr = Io.net.UnixAddress.init(job.socket) catch |err| {
         const msg = std.fmt.allocPrint(
             arena,
@@ -847,7 +1279,19 @@ fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
         ) catch "invalid unix socket path";
         return .{ .ok = false, .err_msg = msg };
     };
-    const stream = addr.connect(job.dispatcher.io) catch |err| {
+
+    var watch = StreamWatch.init(job);
+    var watch_future: ?Io.Future(void) = io.concurrent(
+        StreamWatch.run,
+        .{ &watch, io },
+    ) catch null;
+    defer {
+        watch.finish();
+        if (watch_future) |*f| f.cancel(io);
+    }
+
+    const stream = addr.connect(io) catch |err| {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
         const msg = std.fmt.allocPrint(
             arena,
             "remote target \"{s}\": unix connect failed: {t}",
@@ -855,11 +1299,22 @@ fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
         ) catch "unix connect failed";
         return .{ .ok = false, .err_msg = msg };
     };
-    defer stream.close(job.dispatcher.io);
+    defer stream.close(io);
+
+    set_socket_timeout(stream, job.timeout_ms);
+    watch.attach(io, stream);
+    defer watch.detach(io);
+
+    if (builtin.os.tag != .windows) {
+        if (watch_outcome(arena, job, poll_unix_ready(stream, std.c.POLL.OUT, &watch))) |out| {
+            return out;
+        }
+    }
 
     var write_buf: [4096]u8 = undefined;
-    var writer = stream.writer(job.dispatcher.io, &write_buf);
+    var writer = stream.writer(io, &write_buf);
     writer.interface.writeAll(job.payload_json) catch |err| {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
         const msg = std.fmt.allocPrint(
             arena,
             "remote target \"{s}\": unix write failed: {t}",
@@ -868,6 +1323,7 @@ fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
         return .{ .ok = false, .err_msg = msg };
     };
     writer.interface.writeByte('\n') catch |err| {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
         const msg = std.fmt.allocPrint(
             arena,
             "remote target \"{s}\": unix newline write failed: {t}",
@@ -876,6 +1332,7 @@ fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
         return .{ .ok = false, .err_msg = msg };
     };
     writer.interface.flush() catch |err| {
+        if (watch_outcome(arena, job, watch.reason())) |out| return out;
         const msg = std.fmt.allocPrint(
             arena,
             "remote target \"{s}\": unix flush failed: {t}",
@@ -883,7 +1340,7 @@ fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
         ) catch "unix flush failed";
         return .{ .ok = false, .err_msg = msg };
     };
-    stream.shutdown(job.dispatcher.io, .send) catch |err| {
+    stream.shutdown(io, .send) catch |err| {
         std.log.warn(
             "workflow remote_dispatch: unix shutdown(send) for {s} failed: {t}",
             .{ job.target_name, err },
@@ -891,12 +1348,21 @@ fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
     };
 
     var read_buf: [4096]u8 = undefined;
-    var reader = stream.reader(job.dispatcher.io, &read_buf);
+    var reader = stream.reader(io, &read_buf);
     var response: std.ArrayList(u8) = .empty;
     while (response.items.len < OUTPUT_BYTES_MAX) {
+        if (builtin.os.tag != .windows) {
+            if (watch_outcome(arena, job, poll_unix_ready(stream, std.c.POLL.IN, &watch))) |out| {
+                return out;
+            }
+        } else if (watch_outcome(arena, job, watch.reason())) |out| {
+            return out;
+        }
+
         var chunk: [4096]u8 = undefined;
         const limit = @min(chunk.len, OUTPUT_BYTES_MAX - response.items.len);
         const n = reader.interface.readSliceShort(chunk[0..limit]) catch |err| {
+            if (watch_outcome(arena, job, watch.reason())) |out| return out;
             const msg = std.fmt.allocPrint(
                 arena,
                 "remote target \"{s}\": unix read failed: {t}",
@@ -905,8 +1371,9 @@ fn execute_unix(arena: Allocator, job: *const Job) TransportOutcome {
             return .{ .ok = false, .err_msg = msg };
         };
         if (n == 0) break;
-        response.appendSlice(arena, chunk[0..n]) catch break;
+        append_bounded(arena, &response, chunk[0..n], OUTPUT_BYTES_MAX) catch break;
     }
+    if (watch_outcome(arena, job, watch.reason())) |out| return out;
     return parse_transport_output(arena, response.items);
 }
 
