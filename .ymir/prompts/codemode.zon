@@ -1,0 +1,13 @@
+.{
+    .query_recipe =
+    \\- Most used functions of module kit, functions and methods in one script, so no second one is needed (Zig; in Go, group by receiver and leaf in the files that import kit; for named imports, as in Python, JS or TS, count the import lists as below: an importer can have its own function of that name): local api = symbols{path="src/kit"}:where{kind="fn"}; local calls = symbols{kind="calls", path="src", glob="!*test*"}:where{is_external=false, test_block=false, leaf={one_of=api:pluck("name")}}; local n = {calls="count", files="count_distinct(path)"}; return { functions = calls:where{resolved_path={prefix="src/kit/"}}:agg("resolved_callee", n, "-calls"):limit(15), methods_by_name = calls:where{resolved_path={null=true}}:agg("leaf", {calls="count", files="count_distinct(path)", on="collect_distinct(receiver,3)"}, "-calls"):limit(15) }
+    \\- Never used, in the whole repository; a use is a name in an import list, not an equal word: local icons = grep{pattern=[=r[^export const (?<name>\w+)]=r], path="src/icons.ts", extract=true}; local used = grep{pattern=[=r[(?s)\{([^{}]*)\}\s*from\s*["'][^"']*/icons["']]=r], kinds={"code"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\w+]=r]) end); return { dead = icons:where{name={not_in=used}}:select{"name","line"} }
+    \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps
+    \\- Batch, for a step with no logic: return {a=read{path="a"}.text, uses=grep{pattern="name"}:limit(20), tests=files{glob="*test*"}:limit(20)}
+    \\- Whole definitions in place of search and then read: symbols{name={"f","T"}, body=true} | grep{pattern="text", body=true}
+    \\- One scan, several answers: local c = symbols{kind="calls", path="src", glob="!*test*"}; c:where{leaf="open"}:count(); c:agg("leaf", {n="count", files="count_distinct(path)"}, "-n"):limit(15)
+    \\- Many files to rows: files{glob="**/package.json"}:parse_files({json=true}):select{"path","name"}
+    \\- Size: a list of rows stops at 32768, a Lua function step refuses more than 65536, a scan of a very large tree stops early (partial=true). :where{col=..}, :agg and :count run in the engine: put them before a function, and give path= the folder that the question is about.
+    \\
+    ,
+}
