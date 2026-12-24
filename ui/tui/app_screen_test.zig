@@ -4499,8 +4499,8 @@ test "tui editor: 80x24 word keys, kill ring, undo, Ctrl+C, Ctrl+G and Ctrl+D" {
 
 /// Rows 14 to 21 while a turn runs with a steer and a follow-up in the queue.
 const QUEUE_GRID =
-    "  [Steer · not read yet] nudge\n" ++
-    "  [Queued] later\n" ++
+    "  [steer, not read] nudge\n" ++
+    "  [queued] later\n" ++
     "  Alt+Up: select a message\n" ++
     "\n" ++
     ACTIVITY_RULE ++ "\n" ++
@@ -4511,7 +4511,7 @@ const QUEUE_GRID =
 /// Rows 14 to 21 after Alt+Up then Enter took the follow-up back into the editor.
 const DEQUEUED_GRID =
     "\n" ++
-    "  [Steer · not read yet] nudge\n" ++
+    "  [steer, not read] nudge\n" ++
     "  Alt+Up: select a message\n" ++
     "\n" ++
     ACTIVITY_RULE ++ "\n" ++
@@ -4567,13 +4567,13 @@ test "tui queue: 80x24 Enter starts, then queues; Alt+Enter steers; Alt+Up takes
     try write_all(master, "later\r");
     try rig.expect_turn("later", "queue");
     try send_queue(&rig, 2, QUEUED_STEER ++ "," ++ QUEUED_FOLLOW_UP);
-    try rig.wait_for("[Queued] later");
+    try rig.wait_for("[queued] later");
     try expect_prompt(&rig, "");
     const queued = try rig.card_rows(14, 21);
     try testing.expectEqualStrings(QUEUE_GRID, try mask_activity(arena, queued));
     // Alt+Up selects the last entry; Enter cancels it and puts its text in the editor.
     try write_all(master, "\x1b[1;3A");
-    try rig.wait_for("> [Queued] later");
+    try rig.wait_for("> [queued] later");
     try write_all(master, "\r");
     const cancel = try request(rig.peer, arena, .@"queue/cancel");
     try testing.expectEqualStrings(REQUEST_SESSION, cancel.params.object.get("session").?.string);
@@ -4581,7 +4581,7 @@ test "tui queue: 80x24 Enter starts, then queues; Alt+Enter steers; Alt+Up takes
     try respond(rig.peer, cancel.id, "{\"seq\":3}");
     try send_queue(&rig, 3, QUEUED_STEER);
     try expect_prompt(&rig, "later");
-    try rig.wait_gone("[Queued]");
+    try rig.wait_gone("[queued]");
     const dequeued = try rig.card_rows(14, 21);
     try testing.expectEqualStrings(DEQUEUED_GRID, try mask_activity(arena, dequeued));
     try write_all(master, "\x15");
@@ -4629,13 +4629,45 @@ test "tui queue strip: delivery order, s/b/x/move controls, sent steer, and 80x1
             "\"mode\":\"steer\",\"handoff\":\"sent\",\"at\":\"2026-12-24T08:00:03Z\"}";
         try send_queue(&rig, 2, q1 ++ "," ++ q2 ++ "," ++ q3 ++ "," ++ q4);
         try rig.wait_for("+1 more · Alt+Up: select a message");
-        try rig.wait_for("[Steer · not read yet] unread steer");
-        try rig.wait_for("[Steer · sent to the agent] already sent");
+        try rig.wait_for("[steer, not read] unread steer");
+        try rig.wait_for("[steer, sent] already sent");
+        const rest_grid =
+            "  [steer, not read] unread steer\n" ++
+            "  [steer, sent] already sent\n" ++
+            "  [queued] first queued\n" ++
+            "  +1 more · Alt+Up: select a message\n" ++
+            "\n" ++
+            ACTIVITY_RULE ++ "\n" ++
+            " > Ask anything… (/ for commands)\n" ++
+            RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+            " " ++ U1_HINT_LINE ++ "\n";
+        try testing.expectEqualStrings(
+            rest_grid,
+            try mask_activity(arena, try rig.card_rows(13, 21)),
+        );
 
         // Alt+Up selects q_3 (last in delivery order).
         try write_all(master, "\x1b[1;3A");
-        try rig.wait_for("> [Queued] second queued");
+        try rig.wait_for("> [queued] second queued");
         try rig.wait_for("Enter edit · s send now · x remove · Alt+Up/Down move · Esc back");
+        const sel_queued_grid =
+            "  [steer, not read] unread steer\n" ++
+            "  [steer, sent] already sent\n" ++
+            "  [queued] first queued\n" ++
+            "> [queued] second queued\n" ++
+            "  Enter edit · s send now · x remove · Alt+Up/Down move · Esc back\n" ++
+            "\n" ++
+            ACTIVITY_RULE_UNFOCUSED ++ "\n" ++
+            " > Ask anything… (/ for commands)\n" ++
+            RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+            " " ++ U1_HINT_LINE ++ "\n";
+        try testing.expectEqualStrings(
+            sel_queued_grid,
+            try mask_activity(arena, try rig.card_rows(12, 21)),
+        );
+
+        // Bracketed paste is ignored while a queue strip row is selected.
+        try paste_text(master, "should not paste");
 
         // Alt+Up while selected moves q_3 up within queued mode; selection follows q_3.
         try write_all(master, "\x1b[1;3A");
@@ -4644,7 +4676,7 @@ test "tui queue strip: delivery order, s/b/x/move controls, sent steer, and 80x1
         try testing.expectEqualStrings("up", mv.params.object.get("move").?.string);
         try respond(rig.peer, mv.id, "{\"seq\":3,\"changed\":true}");
         try send_queue(&rig, 3, q3 ++ "," ++ q2 ++ "," ++ q1 ++ "," ++ q4);
-        try rig.wait_for("> [Queued] second queued");
+        try rig.wait_for("> [queued] second queued");
 
         // 's' promotes q_3 to steer; selection follows q_3 into the steer group.
         try write_all(master, "s");
@@ -4655,19 +4687,35 @@ test "tui queue strip: delivery order, s/b/x/move controls, sent steer, and 80x1
         const q3_steer = "{\"id\":\"q_3\",\"text\":\"second queued\"," ++
             "\"mode\":\"steer\",\"at\":\"2026-12-24T08:00:02Z\"}";
         try send_queue(&rig, 4, q3_steer ++ "," ++ q2 ++ "," ++ q1 ++ "," ++ q4);
-        try rig.wait_for("> [Steer · not read yet] second queued");
+        try rig.wait_for("> [steer, not read] second queued");
         try rig.wait_for(
-            "Enter edit · b back to queue · x remove · Alt+Up/Down move · Esc back",
+            "Enter edit · b back to queue · Alt+Up/Down move · Esc back",
+        );
+        const sel_steer_grid =
+            "> [steer, not read] second queued\n" ++
+            "  [steer, not read] unread steer\n" ++
+            "  [steer, sent] already sent\n" ++
+            "  [queued] first queued\n" ++
+            "  Enter edit · b back to queue · Alt+Up/Down move · Esc back\n" ++
+            "\n" ++
+            ACTIVITY_RULE_UNFOCUSED ++ "\n" ++
+            " > Ask anything… (/ for commands)\n" ++
+            RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+            " " ++ U1_HINT_LINE ++ "\n";
+        try testing.expectEqualStrings(
+            sel_steer_grid,
+            try mask_activity(arena, try rig.card_rows(12, 21)),
         );
 
-        // 'b' sends q_3 back to queue; selection stays on q_3.
+        // 'x' MUST NOT cancel a steer row; 'b' sends q_3 back to queue.
+        try write_all(master, "x");
         try write_all(master, "b");
         const to_queue = try request(rig.peer, arena, .@"queue/update");
         try testing.expectEqualStrings("q_3", to_queue.params.object.get("id").?.string);
         try testing.expectEqualStrings("queue", to_queue.params.object.get("mode").?.string);
         try respond(rig.peer, to_queue.id, "{\"seq\":5,\"changed\":true}");
         try send_queue(&rig, 5, q3 ++ "," ++ q2 ++ "," ++ q1 ++ "," ++ q4);
-        try rig.wait_for("> [Queued] second queued");
+        try rig.wait_for("> [queued] second queued");
 
         // 'x' removes q_3 without putting its text into the editor.
         try write_all(master, "x");
@@ -4675,20 +4723,20 @@ test "tui queue strip: delivery order, s/b/x/move controls, sent steer, and 80x1
         try testing.expectEqualStrings("q_3", rm.params.object.get("id").?.string);
         try respond(rig.peer, rm.id, "{\"seq\":6}");
         try send_queue(&rig, 6, q2 ++ "," ++ q1 ++ "," ++ q4);
-        try rig.wait_for("> [Queued] first queued");
+        try rig.wait_for("> [queued] first queued");
         try expect_prompt(&rig, "");
 
         // Up moves to q_4 (sent steer); sent steer has no actions and Esc returns to composer.
         try write_all(master, "\x1b[A");
-        try rig.wait_for("> [Steer · sent to the agent] already sent");
+        try rig.wait_for("> [steer, sent] already sent");
         try rig.wait_for("Sent to the agent · Esc back");
         try write_all(master, "b");
         try write_all(master, "x");
         try write_all(master, "\x1b");
         try rig.wait_for("Alt+Up: select a message");
+        try expect_prompt(&rig, "");
         try rig.quit();
     }
-
     // 80x12 with 64 rows: clean rendering and ellipsis truncation.
     {
         var rig: RequestRig = undefined;
@@ -4739,12 +4787,117 @@ test "tui queue strip: delivery order, s/b/x/move controls, sent steer, and 80x1
         try send(rig.peer, json_buf.written());
         try rig.wait_for("+61 more · Alt+Up: select a message");
         try write_all(rig.pty.master, "\x1b[1;3A");
-        try rig.wait_for("> [Queued] Long queued prompt sixty four");
+        try rig.wait_for("> [queued] Long queued prompt sixty four");
         try rig.wait_for("64/64 · Enter edit");
         try write_all(rig.pty.master, "\x1b");
         try rig.wait_for("+61 more · Alt+Up: select a message");
         try rig.quit();
     }
+}
+
+test "tui queue edit: steer edit preserves mode/before, Escape restores original, conflict notice" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect_with(.{
+        .methods = ",\"queue/list\",\"queue/cancel\",\"queue/update\"",
+    });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    try rig.answer_each(&.{
+        .{
+            .method = .@"session/subscribe",
+            .result = try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
+        },
+        .{ .method = .@"queue/list", .result = "{\"queue\":[]}" },
+        .{
+            .method = .@"session/read",
+            .result = try empty_read_json(arena, REQUEST_SESSION, "Asks"),
+        },
+        .{ .method = .@"settings/read", .result = REQUEST_SETTINGS },
+        .{ .method = .@"commands/list", .result = U1_COMMANDS_LIST },
+    });
+    try rig.wait_for("Asks");
+    const master = rig.pty.master;
+    try write_all(master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for("Working");
+
+    // Two unread steers followed by a queued prompt; raw queue order is q_1, q_2, q_3.
+    const q1 = "{\"id\":\"q_1\",\"text\":\"first steer\"," ++
+        "\"mode\":\"steer\",\"handoff\":\"waiting\",\"at\":\"2026-12-24T08:00:00Z\"}";
+    const q2 = "{\"id\":\"q_2\",\"text\":\"second steer\"," ++
+        "\"mode\":\"steer\",\"handoff\":\"waiting\",\"at\":\"2026-12-24T08:00:01Z\"}";
+    const q3 = "{\"id\":\"q_3\",\"text\":\"later queued\"," ++
+        "\"mode\":\"queue\",\"at\":\"2026-12-24T08:00:02Z\"}";
+    try send_queue(&rig, 2, q1 ++ "," ++ q2 ++ "," ++ q3);
+    try rig.wait_for("[queued] later queued");
+
+    // Type a draft in the composer before editing a queue entry.
+    try write_all(master, "my draft");
+    try expect_prompt(&rig, "my draft");
+
+    // (a) Select q_2 (Alt+Up -> q_3, Up -> q_2), press Enter to edit, modify, press Enter to save.
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\x1b[A");
+    try rig.wait_for("> [steer, not read] second steer");
+    try write_all(master, "\r");
+    const cancel1 = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings("q_2", cancel1.params.object.get("id").?.string);
+    try respond(rig.peer, cancel1.id, "{\"seq\":3}");
+    try send_queue(&rig, 3, q1 ++ "," ++ q3);
+    try expect_prompt(&rig, "second steer");
+
+    try write_all(master, " edited\r");
+    const saved = try request(rig.peer, arena, .@"turn/start");
+    const saved_input = saved.params.object.get("input").?.object;
+    try testing.expectEqualStrings("second steer edited", saved_input.get("text").?.string);
+    try testing.expectEqualStrings("steer", saved.params.object.get("mode").?.string);
+    try testing.expectEqualStrings("q_3", saved.params.object.get("before").?.string);
+    try respond(rig.peer, saved.id, "{\"item\":\"u_2\",\"queued\":true,\"seq\":4}");
+    const q2_ed = "{\"id\":\"q_2b\",\"text\":\"second steer edited\"," ++
+        "\"mode\":\"steer\",\"handoff\":\"waiting\",\"at\":\"2026-12-24T08:00:03Z\"}";
+    try send_queue(&rig, 4, q1 ++ "," ++ q2_ed ++ "," ++ q3);
+    try expect_prompt(&rig, "my draft");
+
+    // (b) Select q_2b, press Enter to edit, modify text, press Escape -> re-sends original text
+    // with old mode=steer and before=q_3, and restores prior draft.
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\x1b[A");
+    try rig.wait_for("> [steer, not read] second steer edited");
+    try write_all(master, "\r");
+    const cancel2 = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings("q_2b", cancel2.params.object.get("id").?.string);
+    try respond(rig.peer, cancel2.id, "{\"seq\":5}");
+    try send_queue(&rig, 5, q1 ++ "," ++ q3);
+    try expect_prompt(&rig, "second steer edited");
+
+    try write_all(master, " discard me\x1b");
+    const restored = try request(rig.peer, arena, .@"turn/start");
+    const restored_input = restored.params.object.get("input").?.object;
+    try testing.expectEqualStrings("second steer edited", restored_input.get("text").?.string);
+    try testing.expectEqualStrings("steer", restored.params.object.get("mode").?.string);
+    try testing.expectEqualStrings("q_3", restored.params.object.get("before").?.string);
+    try respond(rig.peer, restored.id, "{\"item\":\"u_3\",\"queued\":true,\"seq\":6}");
+    try send_queue(&rig, 6, q1 ++ "," ++ q2_ed ++ "," ++ q3);
+    try expect_prompt(&rig, "my draft");
+
+    // (c) Conflict on queue/cancel restores composer and shows the conflict notice.
+    try write_all(master, "\x1b[1;3A");
+    try rig.wait_for("> [queued] later queued");
+    try write_all(master, "\x1b[A");
+    try rig.wait_for("> [steer, not read] second steer edited");
+    try write_all(master, "\r");
+    const cancel3 = try request(rig.peer, arena, .@"queue/cancel");
+    try respond_error(rig.peer, cancel3.id, "conflict", "already read");
+    try rig.wait_for("The agent already read this message");
+    try expect_prompt(&rig, "my draft");
+
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    try rig.quit();
 }
 
 /// Rows 18 to 21 with a large paste in the prompt: one token on one row.
@@ -4792,8 +4945,8 @@ test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter se
 }
 /// The busy rule with its spinner frame and elapsed time masked: they change with the clock.
 const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt · Enter queues · Alt+Enter steers";
+const ACTIVITY_RULE_UNFOCUSED = "── * Working Ns · Esc to interrupt";
 
-/// `rows` with each busy rule shown as `ACTIVITY_RULE`.
 fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     var lines = std.mem.splitScalar(u8, rows, '\n');
@@ -4803,9 +4956,15 @@ fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
         first = false;
         const working = std.mem.find(u8, line, " Working ") != null;
         const keys = " · Esc to interrupt · Enter queues · Alt+Enter steers ─";
-        const interrupt = std.mem.find(u8, line, keys) != null;
-        if (working and interrupt and std.mem.startsWith(u8, line, "── ")) {
-            try out.writer.writeAll(ACTIVITY_RULE);
+        const unfocused_keys = " · Esc to interrupt ─";
+        if (working and std.mem.startsWith(u8, line, "── ")) {
+            if (std.mem.find(u8, line, keys) != null) {
+                try out.writer.writeAll(ACTIVITY_RULE);
+            } else if (std.mem.find(u8, line, unfocused_keys) != null) {
+                try out.writer.writeAll(ACTIVITY_RULE_UNFOCUSED);
+            } else {
+                try out.writer.writeAll(line);
+            }
         } else {
             try out.writer.writeAll(line);
         }
@@ -5868,12 +6027,12 @@ test "tui images: a failed send, the queue and Alt+Up keep the image with its te
     try respond(rig.peer, queued, "{\"item\":\"u_3\",\"queued\":true,\"seq\":3}");
     try send_queue(&rig, 3, "{\"id\":\"q_2\",\"text\":\"later\",\"mode\":\"queue\"," ++
         "\"at\":\"2026-12-11T08:00:01.000Z\",\"image_count\":1}");
-    try rig.wait_for("[Queued] [1 image] later");
+    try rig.wait_for("[queued] [1 image] later");
     try rig.wait_gone("[Image #1]");
 
     // Alt+Up selects the queued prompt, then Enter takes both back.
     try write_all(master, "\x1b[1;3A");
-    try rig.wait_for("> [Queued] [1 image] later");
+    try rig.wait_for("> [queued] [1 image] later");
     try write_all(master, "\r");
     const cancel = try request(rig.peer, arena, .@"queue/cancel");
     try respond(rig.peer, cancel.id, try arena.print(
@@ -5921,7 +6080,7 @@ test "tui images: Alt+Up never loses the images of a queued prompt without a not
             "\"at\":\"2026-12-11T08:00:01.000Z\",\"image_count\":2}");
         try rig.wait_for("[2 images] later");
         try write_all(rig.pty.master, "\x1b[1;3A");
-        try rig.wait_for("> [Queued] [2 images] later");
+        try rig.wait_for("> [queued] [2 images] later");
         try write_all(rig.pty.master, "\r");
         if (cancel_images) {
             const cancel = try request(rig.peer, arena, .@"queue/cancel");

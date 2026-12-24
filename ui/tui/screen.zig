@@ -4221,11 +4221,10 @@ test "tui queue strip: delivery order, labels, selection by id, and 64 rows at 8
     const r1 = std.mem.trimEnd(u8, try test_strip_ansi(arena, rest.row_text(1)), " ");
     const r2 = std.mem.trimEnd(u8, try test_strip_ansi(arena, rest.row_text(2)), " ");
     const r3 = std.mem.trimEnd(u8, try test_strip_ansi(arena, rest.row_text(3)), " ");
-    try testing.expectEqualStrings("  [Steer · not read yet] Use the old parser", r0);
-    try testing.expectEqualStrings("  [Steer · sent to the agent] Already handed off", r1);
-    try testing.expectEqualStrings("  [Queued] Then run the tests", r2);
+    try testing.expectEqualStrings("  [steer, not read] Use the old parser", r0);
+    try testing.expectEqualStrings("  [steer, sent] Already handed off", r1);
+    try testing.expectEqualStrings("  [queued] Then run the tests", r2);
     try testing.expectEqualStrings("  Alt+Up: select a message", r3);
-
     // Selection follows entry id across reordering and marks stale if removed externally.
     app.select_queue_strip();
     try testing.expectEqualStrings("q_1", app.queue_selected_id().?);
@@ -4267,17 +4266,41 @@ test "tui queue strip: delivery order, labels, selection by id, and 64 rows at 8
         std.mem.trimEnd(u8, try test_strip_ansi(arena, rest64.row_text(3)), " "),
     );
 
+    // Fail-closed default: without server capability, move/mode hints stay hidden.
+    try testing.expect(!app.queue_update_supported);
     app.select_queue_strip();
+    var sel64_no_upd = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try layout_queue(&sel64_no_upd, &app, 5);
+    try testing.expectEqualStrings(
+        "  64/64 · Enter edit · x remove · Esc back",
+        std.mem.trimEnd(u8, try test_strip_ansi(arena, sel64_no_upd.row_text(4)), " "),
+    );
+
+    app.queue_update_supported = true;
     var sel64 = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
     try layout_queue(&sel64, &app, 5);
     try testing.expectEqual(@as(usize, 5), sel64.lines.items.len);
     const last_row = std.mem.trimEnd(u8, try test_strip_ansi(arena, sel64.row_text(3)), " ");
-    try testing.expect(std.mem.startsWith(u8, last_row, "> [Queued] Long queued prompt"));
+    try testing.expect(std.mem.startsWith(u8, last_row, "> [queued] Long queued prompt"));
     try testing.expect(std.mem.endsWith(u8, last_row, "…"));
     try testing.expect(sel64.measure(last_row) <= 80);
     try testing.expectEqualStrings(
         "  64/64 · Enter edit · s send now · x remove · Alt+Up/Down move · Esc back",
         std.mem.trimEnd(u8, try test_strip_ansi(arena, sel64.row_text(4)), " "),
+    );
+
+    // Selected steer row omits `x remove`.
+    app.clear_queue_selection();
+    try app.set_queue_with_handoff(&.{
+        .{ .id = "s_1", .text = "First steer", .mode = .steer },
+        .{ .id = "s_2", .text = "Second steer", .mode = .steer },
+    }, &.{ .waiting, .offered });
+    app.select_queue_strip();
+    var sel_steer = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try layout_queue(&sel_steer, &app, 5);
+    try testing.expectEqualStrings(
+        "  Enter edit · b back to queue · Alt+Up/Down move · Esc back",
+        std.mem.trimEnd(u8, try test_strip_ansi(arena, sel_steer.row_text(2)), " "),
     );
 }
 /// The queued prompts the strip shows at most; a count stands for the older ones.
@@ -4369,14 +4392,14 @@ fn layout_queue(lines: *Lines, app: *App, max_rows: u16) !void {
         const badge: []const u8, const badge_fg: Color, const badge_dim: bool =
             switch (entry.mode) {
                 .steer => switch (handoff) {
-                    .sent => .{ "[Steer · sent to the agent] ", lines.palette.muted, true },
+                    .sent => .{ "[steer, sent] ", lines.palette.muted, true },
                     .waiting, .offered => .{
-                        "[Steer · not read yet] ",
+                        "[steer, not read] ",
                         lines.palette.tool,
                         false,
                     },
                 },
-                .queue => .{ "[Queued] ", lines.palette.accent, false },
+                .queue => .{ "[queued] ", lines.palette.accent, false },
             };
         const badge_style: Style = .{
             .fg = badge_fg,
@@ -4440,11 +4463,11 @@ fn layout_queue(lines: *Lines, app: *App, max_rows: u16) !void {
                     "Enter edit · x remove · Esc back",
                 .steer => if (app.queue_update_supported)
                     (if (can_move)
-                        "Enter edit · b back to queue · x remove · Alt+Up/Down move · Esc back"
+                        "Enter edit · b back to queue · Alt+Up/Down move · Esc back"
                     else
-                        "Enter edit · b back to queue · x remove · Esc back")
+                        "Enter edit · b back to queue · Esc back")
                 else
-                    "Enter edit · x remove · Esc back",
+                    "Enter edit · Esc back",
             };
             if (order.len > shown) {
                 break :blk std.mem.print(&buffer, "  {d}/{d} · {s}", .{
@@ -6627,6 +6650,7 @@ pub fn draw(
     popup_hits.reset(width, area_above_prompt, method);
     var popup_rows: u16 = 0;
     var card_cursor: ?Position = null;
+    app.queue_strip_can_show = area_above_prompt > 0;
     if (card) |head| {
         if (area_above_prompt > 0) {
             card_cursor = try layout_request(
