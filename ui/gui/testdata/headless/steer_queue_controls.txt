@@ -20,3 +20,8 @@ expect "Follow-up queued first"
 expect "Follow-up queued second"
 expect "Send now"
 shot .ymir/local/captures/steer-gui/steer_queue_controls.png
+agent {"type":"queue_update","steering":["Line 01 of a long pending steer that wraps across the timeline bubble width.\nLine 02\nLine 03\nLine 04\nLine 05\nLine 06\nLine 07\nLine 08\nLine 09\nLine 10\nLine 11\nLine 12\nLine 13\nLine 14\nLine 15\nLine 16"],"followUp":["Follow-up queued first"]}
+wait "Show more"
+expect "Steer · not read yet"
+expect "Back to queue"
+shot .ymir/local/captures/steer-gui/steer_queue_folded.png

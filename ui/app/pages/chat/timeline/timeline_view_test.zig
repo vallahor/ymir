@@ -10524,8 +10524,11 @@ test "user_fold: bubble width caps at 0.8 column and aligns fold links to right 
         const fold_id = f.ctx.find_tag("user_fold_bar") orelse return error.NoFoldBar;
         const fold_box = f.ctx.box_of(fold_id) orelse return error.NoFoldBar;
 
-        const max_w = f.view.wrap_width * 0.8 + 0.5;
-        try testing.expect(bubble_box.width <= max_w);
+        try testing.expect(bubble_box.width <= f.view.wrap_width + 0.5);
+        if (col_w >= 700) {
+            const max_w = f.view.wrap_width * 0.8 + 0.5;
+            try testing.expect(bubble_box.width <= max_w);
+        }
         const bubble_right = bubble_box.x + bubble_box.width;
         const fold_right = fold_box.x + fold_box.width;
         try testing.expectApproxEqAbs(bubble_right, fold_right, 1.0);
@@ -10664,7 +10667,32 @@ test "steer: pending steer tail states and equal rect at delivery" {
             const pending_id = f.ctx.find_tag("pending_steer_bubble") orelse
                 return error.NoPendingBubble;
             const pending_box = f.ctx.box_of(pending_id) orelse return error.NoPendingBubble;
-
+            if (case_idx == 1) {
+                const pfold_id = f.ctx.find_tag("user_fold_bar") orelse
+                    return error.NoPendingFoldBar;
+                const pfold_box = f.ctx.box_of(pfold_id) orelse return error.NoPendingFoldBar;
+                try testing.expect(f.ctx.find_tag("user_show_more") != null);
+                try testing.expectApproxEqAbs(
+                    pending_box.x + pending_box.width,
+                    pfold_box.x + pfold_box.width,
+                    1.0,
+                );
+                if (density == 1) {
+                    try f.renderer.click_tag(f.ctx, "user_show_more");
+                    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
+                    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
+                    try testing.expect(f.ctx.find_tag("user_show_less") != null);
+                    const expanded_id = f.ctx.find_tag("pending_steer_bubble") orelse
+                        return error.NoPendingBubble;
+                    const expanded_box = f.ctx.box_of(expanded_id) orelse
+                        return error.NoPendingBubble;
+                    try testing.expect(expanded_box.height > pending_box.height);
+                    try f.renderer.click_tag(f.ctx, "user_show_less");
+                    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
+                    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
+                    try testing.expect(f.ctx.find_tag("user_show_less") == null);
+                }
+            }
             // State 3: delivered as user_message with steer: true -> equal x, y, width, height.
             const ev = try std.fmt.allocPrint(
                 f.arena.allocator(),

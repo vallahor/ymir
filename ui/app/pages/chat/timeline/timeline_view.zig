@@ -7431,7 +7431,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 )) {
                     view.sum_starts(timeline);
                     message_count = view.line_count();
-                    count = message_count + @intFromBool(running);
+                    count = message_count + pending_slot + @intFromBool(running);
                     window.end = @min(count, window.first + row_budget);
                 }
             }
@@ -8114,9 +8114,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (has_pending_steers and window.end > message_count) {
         const pending_q = options.pending_steers.?;
-        if (try pending_steers.draw(gpa, ctx, pending_q, pending_opts)) |act| {
-            view.pending_steer_action = act;
-        }
+        const pending_res = try pending_steers.draw(gpa, ctx, pending_q, pending_opts);
+        if (pending_res.action) |act| view.pending_steer_action = act;
+        if (pending_res.fold_clicked) view.user_fold_clicked = true;
     }
     if (running and window.end > message_count + pending_slot) {
         const since = view.working_since_ms.?;

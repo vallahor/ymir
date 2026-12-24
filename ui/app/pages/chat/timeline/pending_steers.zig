@@ -22,6 +22,10 @@ pub const DrawOptions = struct {
     queue_update: bool = false,
     preceded_by_non_user: bool = false,
 };
+pub const DrawResult = struct {
+    action: ?queue_file.Action = null,
+    fold_clicked: bool = false,
+};
 
 pub fn has_any(q: ?*const queue_file.Queue) bool {
     const queue = q orelse return false;
@@ -46,7 +50,10 @@ const WrappedBubble = struct {
     pieces: []const Piece,
     shown_lines: u32,
     bubble_w: f32,
-    folded: bool,
+    has_fold: bool,
+    can_less: bool,
+    can_more: bool,
+    can_full: bool,
 };
 
 fn wrap_bubble(
@@ -54,6 +61,8 @@ fn wrap_bubble(
     ctx: *const Context,
     body: []const u8,
     width: f32,
+    steer_more: u16,
+    steer_open: bool,
 ) Allocator.Error!WrappedBubble {
     var pieces: std.ArrayList(Piece) = .empty;
     const wrap_w = @max(1, width * BUBBLE_FRACTION - bubble_padding(ctx));
@@ -84,23 +93,30 @@ fn wrap_bubble(
     const edge = bubble_edge(ctx);
     const scale = rich_scale(ctx);
     var shown_lines: u32 = @intCast(pieces.items.len);
-    var folded = false;
+    var can_more = false;
     var can_full = false;
+    var can_less = false;
     if (timeline_layout.user_collapses(body) and scale > 0 and shown_lines > 0) {
         const full_h = @as(f32, @floatFromInt(shown_lines)) * s.body_line + 2 * edge;
-        const max_h = timeline_layout.USER_FOLD_H * scale;
+        const more_h = @as(f32, @floatFromInt(steer_more)) * timeline_layout.USER_MORE_H;
+        const max_h = if (steer_open)
+            @as(f32, 0)
+        else
+            (timeline_layout.USER_FOLD_H + more_h) * scale;
         if (max_h > 0 and full_h > max_h) {
             const avail = @max(s.body_line, max_h - 2 * edge);
             const fit: u32 = @intFromFloat(@floor(avail / s.body_line));
             const clamped = @max(@as(u32, 1), fit);
             if (clamped < shown_lines) {
                 shown_lines = clamped;
-                folded = true;
+                can_more = true;
                 const next_max_h = max_h + timeline_layout.USER_MORE_H * scale;
                 can_full = full_h > next_max_h;
             }
         }
+        can_less = steer_open or steer_more > 0;
     }
+    const has_fold = can_more or can_less;
 
     var max_line_w: f32 = 0;
     for (pieces.items[0..shown_lines]) |piece| {
@@ -108,8 +124,8 @@ fn wrap_bubble(
         const w = ctx.metrics.text_width(ctx.label_size(.{}, slice).width);
         if (w > max_line_w) max_line_w = w;
     }
-    const fold_w: f32 = if (folded) blk: {
-        const links = timeline_layout.user_fold_width(ctx, false, true, can_full);
+    const fold_w: f32 = if (has_fold) blk: {
+        const links = timeline_layout.user_fold_width(ctx, can_less, can_more, can_full);
         break :blk if (links > 0) links + bubble_padding(ctx) else 0;
     } else 0;
     const bubble_w = @min(
@@ -121,7 +137,10 @@ fn wrap_bubble(
         .pieces = pieces.items,
         .shown_lines = shown_lines,
         .bubble_w = bubble_w,
-        .folded = folded,
+        .has_fold = has_fold,
+        .can_less = can_less,
+        .can_more = can_more,
+        .can_full = can_full,
     };
 }
 
@@ -138,16 +157,23 @@ pub fn measure(
     defer arena.deinit();
     const s = ctx.metrics.chat;
     const edge = bubble_edge(ctx);
-    const fold_gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const fold_gap = 4 * rich_scale(ctx);
     var height: f32 = if (opts.preceded_by_non_user) s.message else 0;
     var drawn: u32 = 0;
     for (0..q.count) |i| {
         if (q.modes[i] != .steer) continue;
-        const wrapped = try wrap_bubble(arena.allocator(), ctx, q.text(@intCast(i)), opts.width);
+        const wrapped = try wrap_bubble(
+            arena.allocator(),
+            ctx,
+            q.text(@intCast(i)),
+            opts.width,
+            q.steer_more[i],
+            q.steer_open[i],
+        );
         height += s.action_line;
         height += 2 * edge + @as(f32, @floatFromInt(wrapped.shown_lines)) * s.body_line;
         drawn += 1;
-        if (wrapped.folded) {
+        if (wrapped.has_fold) {
             height += fold_gap + s.action_line + s.footer;
         } else if (drawn < total_steers) {
             height += s.own_neighbor;
@@ -163,18 +189,17 @@ pub fn draw(
     ctx: *Context,
     q: *queue_file.Queue,
     opts: DrawOptions,
-) (Allocator.Error || Error)!?queue_file.Action {
+) (Allocator.Error || Error)!DrawResult {
     const total_steers = q.steer_count();
-    if (total_steers == 0) return null;
+    if (total_steers == 0) return .{};
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const s = ctx.metrics.chat;
     const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
     const edge = bubble_edge(ctx);
     const inner_pad = @max(0, edge - border);
-    const fold_gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
-    var action: ?queue_file.Action = null;
-
+    const fold_gap = 4 * rich_scale(ctx);
+    var result: DrawResult = .{};
     if (opts.preceded_by_non_user and s.message > 0) {
         try Gap.put_h(ctx, @src(), s.message);
     }
@@ -215,7 +240,7 @@ pub fn draw(
                     .tag = "pending_steer_cancel_edit",
                     .variant = .subtle,
                     .size = .compact,
-                })) action = .{ .source = .remote, .key = key, .kind = .cancel_edit };
+                })) result.action = .{ .source = .remote, .key = key, .kind = .cancel_edit };
             } else if (can_act) {
                 if (try q.draw_button_action(
                     ctx,
@@ -231,7 +256,7 @@ pub fn draw(
                         .variant = .subtle,
                         .size = .compact,
                     },
-                )) action = .{ .source = .remote, .key = key, .kind = .back };
+                )) result.action = .{ .source = .remote, .key = key, .kind = .back };
                 if (try q.draw_icon_action(
                     ctx,
                     @src(),
@@ -247,7 +272,7 @@ pub fn draw(
                         .tooltip_options = .{ .side = .above },
                         .icon_size = .small,
                     },
-                )) action = .{ .source = .remote, .key = key, .kind = .edit };
+                )) result.action = .{ .source = .remote, .key = key, .kind = .edit };
                 if (opts.queue_update and bounds.count >= 2) {
                     if (try q.draw_icon_action(
                         ctx,
@@ -265,7 +290,7 @@ pub fn draw(
                             .icon_size = .small,
                             .disabled = bounds.first,
                         },
-                    )) action = .{ .source = .remote, .key = key, .kind = .move_up };
+                    )) result.action = .{ .source = .remote, .key = key, .kind = .move_up };
                     if (try q.draw_icon_action(
                         ctx,
                         @src(),
@@ -282,7 +307,7 @@ pub fn draw(
                             .icon_size = .small,
                             .disabled = bounds.last,
                         },
-                    )) action = .{ .source = .remote, .key = key, .kind = .move_down };
+                    )) result.action = .{ .source = .remote, .key = key, .kind = .move_down };
                 }
             }
             {
@@ -312,19 +337,30 @@ pub fn draw(
             hdr.end(ctx);
         }
 
-        if (action == null and opts.queue_update and can_act and !edited and
+        if (result.action == null and opts.queue_update and can_act and !edited and
             bounds.count >= 2 and row_has_focus)
         {
             if (queue_file.Queue.take_alt_arrow(ctx, .up)) {
-                if (!bounds.first) action = .{ .source = .remote, .key = key, .kind = .move_up };
+                if (!bounds.first) {
+                    result.action = .{ .source = .remote, .key = key, .kind = .move_up };
+                }
             } else if (queue_file.Queue.take_alt_arrow(ctx, .down)) {
-                if (!bounds.last) action = .{ .source = .remote, .key = key, .kind = .move_down };
+                if (!bounds.last) {
+                    result.action = .{ .source = .remote, .key = key, .kind = .move_down };
+                }
             }
         }
 
         // Bubble: exact same geometry as delivered user_bubble in timeline_view.zig.
         const body = q.text(idx);
-        const wrapped = try wrap_bubble(arena.allocator(), ctx, body, opts.width);
+        const wrapped = try wrap_bubble(
+            arena.allocator(),
+            ctx,
+            body,
+            opts.width,
+            q.steer_more[i],
+            q.steer_open[i],
+        );
         {
             const group_id = try ctx.make_id(@src(), num_key);
             const group_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(group_id)
@@ -367,19 +403,59 @@ pub fn draw(
         }
 
         drawn += 1;
-        const after_gap = if (wrapped.folded)
-            fold_gap + s.action_line + s.footer
-        else if (drawn < total_steers)
-            s.own_neighbor
-        else
-            s.action_line + s.footer;
-        if (after_gap > 0) {
-            const ag_key: titan.id.Key = .{ .number = raw_key + 6 * queue_file.ROWS_MAX };
-            const ag_id = try ctx.make_id(@src(), ag_key);
-            var ag_tree = elements.open(ctx);
-            defer ag_tree.close();
-            try ag_tree.lower(ctx, Gap.h(after_gap).with_id(ag_id));
+        if (wrapped.has_fold) {
+            if (fold_gap > 0) {
+                const fg_key: titan.id.Key = .{ .number = raw_key + 6 * queue_file.ROWS_MAX };
+                const fg_id = try ctx.make_id(@src(), fg_key);
+                var fg_tree = elements.open(ctx);
+                defer fg_tree.close();
+                try fg_tree.lower(ctx, Gap.h(fold_gap).with_id(fg_id));
+            }
+            const fold_action = try timeline_layout.draw_user_fold_buttons(
+                ctx,
+                0x4000_0000 + @as(u32, @intCast(raw_key)),
+                wrapped.can_less,
+                wrapped.can_more,
+                wrapped.can_full,
+                s.action_line,
+            );
+            if (fold_action != .none) result.fold_clicked = true;
+            switch (fold_action) {
+                .none => {},
+                .more => {
+                    q.steer_more[i] +|= 1;
+                    ctx.refresh(@src());
+                },
+                .full => {
+                    q.steer_open[i] = true;
+                    ctx.refresh(@src());
+                },
+                .less => {
+                    q.steer_more[i] = 0;
+                    q.steer_open[i] = false;
+                    ctx.refresh(@src());
+                },
+            }
+            if (s.footer > 0) {
+                const ft_key: titan.id.Key = .{ .number = raw_key + 7 * queue_file.ROWS_MAX };
+                const ft_id = try ctx.make_id(@src(), ft_key);
+                var ft_tree = elements.open(ctx);
+                defer ft_tree.close();
+                try ft_tree.lower(ctx, Gap.h(s.footer).with_id(ft_id));
+            }
+        } else {
+            const after_gap = if (drawn < total_steers)
+                s.own_neighbor
+            else
+                s.action_line + s.footer;
+            if (after_gap > 0) {
+                const ag_key: titan.id.Key = .{ .number = raw_key + 6 * queue_file.ROWS_MAX };
+                const ag_id = try ctx.make_id(@src(), ag_key);
+                var ag_tree = elements.open(ctx);
+                defer ag_tree.close();
+                try ag_tree.lower(ctx, Gap.h(after_gap).with_id(ag_id));
+            }
         }
     }
-    return action;
+    return result;
 }

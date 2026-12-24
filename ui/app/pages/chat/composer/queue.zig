@@ -111,6 +111,8 @@ pub const Queue = struct {
     focus_lost_to_composer: bool = false,
     expanded: [ROWS_MAX]bool = undefined,
     folded: [ROWS_MAX]bool = @splat(false),
+    steer_more: [ROWS_MAX]u16 = @splat(0),
+    steer_open: [ROWS_MAX]bool = @splat(false),
     bubble_scroll: [ROWS_MAX]f32 = @splat(0),
     bubble_scroll_rem: [ROWS_MAX]f32 = @splat(0),
     /// The height of each shown row's thumbnails under its bubble, measured at each pixel draw.
@@ -707,6 +709,8 @@ pub const Queue = struct {
         var handoffs: [ROWS_MAX]Handoff = @splat(.waiting);
         var expanded: [ROWS_MAX]bool = @splat(false);
         var folded: [ROWS_MAX]bool = @splat(false);
+        var steer_more: [ROWS_MAX]u16 = @splat(0);
+        var steer_open: [ROWS_MAX]bool = @splat(false);
         var bscroll: [ROWS_MAX]f32 = @splat(0);
         var brem: [ROWS_MAX]f32 = @splat(0);
         var total: usize = 0;
@@ -727,6 +731,8 @@ pub const Queue = struct {
                 keys[i] = q.keys[j];
                 expanded[i] = q.expanded[j];
                 folded[i] = q.folded[j];
+                steer_more[i] = q.steer_more[j];
+                steer_open[i] = q.steer_open[j];
                 bscroll[i] = q.bubble_scroll[j];
                 brem[i] = q.bubble_scroll_rem[j];
                 break;
@@ -753,6 +759,8 @@ pub const Queue = struct {
         q.handoffs = handoffs;
         q.expanded = expanded;
         q.folded = folded;
+        q.steer_more = steer_more;
+        q.steer_open = steer_open;
         q.bubble_scroll = bscroll;
         q.bubble_scroll_rem = brem;
         q.width = -1;
@@ -810,6 +818,8 @@ pub const Queue = struct {
         q.wire_pos[i] = i;
         q.expanded[i] = false;
         q.folded[i] = false;
+        q.steer_more[i] = 0;
+        q.steer_open[i] = false;
         q.bubble_scroll[i] = 0;
         q.bubble_scroll_rem[i] = 0;
         q.count += 1;
@@ -839,9 +849,10 @@ pub const Queue = struct {
         @memcpy(q.bytes.items[start..][0..size], body);
         for (q.texts[at..last]) |*span| span.at += size;
         inline for (.{
-            "keys",          "ids",               "texts",        "modes",
-            "handoffs",      "wire_pos",          "expanded",     "folded",
-            "bubble_scroll", "bubble_scroll_rem", "image_counts",
+            "keys",         "ids",        "texts",         "modes",
+            "handoffs",     "wire_pos",   "expanded",      "folded",
+            "steer_more",   "steer_open", "bubble_scroll", "bubble_scroll_rem",
+            "image_counts",
         }) |field| {
             const items = @field(q, field)[at..q.count];
             const inserted = items[items.len - 1];
@@ -879,9 +890,10 @@ pub const Queue = struct {
             for (q.texts[i + 1 .. q.count]) |*later| later.at -= s.len;
         }
         inline for (.{
-            "keys",          "ids",               "texts",        "modes",
-            "handoffs",      "wire_pos",          "expanded",     "folded",
-            "bubble_scroll", "bubble_scroll_rem", "image_counts",
+            "keys",         "ids",        "texts",         "modes",
+            "handoffs",     "wire_pos",   "expanded",      "folded",
+            "steer_more",   "steer_open", "bubble_scroll", "bubble_scroll_rem",
+            "image_counts",
         }) |field| {
             const items = @field(q, field)[0..q.count];
             @memmove(items[i .. q.count - 1], items[i + 1 ..]);

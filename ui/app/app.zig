@@ -7267,7 +7267,7 @@ pub const App = struct {
                     &app.pending
                 else
                     null,
-                .pending_steers_editing = queue_editing,
+                .pending_steers_editing = .none,
                 .queue_update = app.queue_update,
             });
             if (app.view.older_wanted) {
@@ -7368,7 +7368,7 @@ pub const App = struct {
             bottom_pending,
             steer_lines,
             steer_gap,
-            queue_editing,
+            .none,
             images,
             preview,
             thumbs,
