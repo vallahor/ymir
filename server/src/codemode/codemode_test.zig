@@ -8546,6 +8546,37 @@ const GlobTree = struct {
             code,
         );
     }
+
+    /// The report of a streamed script, the default mode, over the files of the tree.
+    fn stream(tree: *GlobTree, code: []const u8) !codemode.Result {
+        var r: Run = .init();
+        defer r.deinit();
+        const arena = tree.memory.allocator();
+        var disk: Stage2aDiskCatalog = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .root = try tree.tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+        };
+        defer disk.deinit();
+        var options = r.opts();
+        options.io = testing.io;
+        options.root = disk.root;
+        options.coordination = tree.coordination.helpers();
+        var pieces: Pieces = .{ .text = code, .ends = &.{}, .fake = &r.fake };
+        const source = pieces.source();
+        var s: codemode.Streamed = undefined;
+        const catalog = disk.catalog();
+        try codemode.stream_run(testing.allocator, arena, catalog, source, options, null, &s);
+        return codemode.stream_report(&s, arena, code);
+    }
+
+    /// The streamed script ends with success and its report holds `want`.
+    fn expect_stream(tree: *GlobTree, want: []const u8, code: []const u8) !void {
+        const got = try tree.stream(code);
+        errdefer std.debug.print("{s}\n-> {s}\n", .{ code, got.text });
+        try testing.expect(!got.failed);
+        try expect_has(got.text, want);
+    }
 };
 
 test "codemode glob: files, grep, symbols, edit and read select the same files" {
@@ -19927,4 +19958,74 @@ test "codemode parse_files: 24 MiB of files are read, and a file outside the roo
         \\text(n:count(), n:sum("n"))
         \\text(({{{{path="{s}"}}}}):parse_files({{jsonl=true}}):count())
     , .{outside}));
+}
+
+test "codemode stream: xs[N] of a lazy collection is the row xs.rows[N]" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    for ([_][]const u8{ "a.zig", "b.zig", "c.zig" }) |path| {
+        try tree.tmp.dir.writeFile(testing.io, .{
+            .sub_path = path,
+            .data = "fn one() void {}\nfn two() void {}\n",
+        });
+    }
+    const sources = [_][]const u8{
+        "files{path=\".\", glob=\"*.zig\"}",
+        "symbols{path=\".\", glob=\"*.zig\"}",
+        "grep{pattern=\"fn\", path=\".\", glob=\"*.zig\"}",
+        "db{target=\"project\", sql=\"select 'a' as path union select 'b' union select 'c'\"}",
+    };
+    for (sources) |source| for ([_][]const u8{
+        "",
+        ":where{path={ne=\"zz\"}}",
+        ":where(function(r) return r.path ~= \"zz\" end)",
+        ":select{\"path\"}",
+        ":limit(2)",
+        ":order_by(\"-path\"):limit(2)",
+    }) |chain| {
+        const code = try tree.memory.allocator().print(
+            \\local xs = {s}{s}
+            \\local first = xs[1]
+            \\local rows = xs.rows
+            \\local same = first ~= nil and first == rows[1] and xs[2] == rows[2]
+            \\local past = xs[#rows + 1] == nil and xs[0] == nil and xs[-1] == nil
+            \\return "same " .. same .. " past " .. past .. " path " .. first.path:sub(1, 1)
+        , .{ source, chain });
+        const want = if (std.mem.find(u8, chain, "-path") != null) "path c" else "path a";
+        try tree.expect_stream("same true past true", code);
+        try tree.expect_stream(want, code);
+    };
+    // `#` counts the rows and ipairs reads only a list, as before xs[N]; `.rows` is the list.
+    try tree.expect_stream("length 3 ipairs 0 rows 3 items 2",
+        \\local xs = files{path=".", glob="*.zig"}
+        \\local n, rows, items = 0, 0, 0
+        \\for _ in ipairs(xs) do n = n + 1 end
+        \\for _ in ipairs(xs.rows) do rows = rows + 1 end
+        \\for _ in ipairs(read{path={"a.zig", "b.zig"}}) do items = items + 1 end
+        \\return "length " .. #xs .. " ipairs " .. n .. " rows " .. rows .. " items " .. items
+    );
+    // The other reads of the collection stay as they are, and the rows are not scanned again.
+    try tree.expect_stream("3 3 3 3 nil",
+        \\local xs = files{path=".", glob="*.zig"}
+        \\local first = xs[1]
+        \\write{path="d.zig", content="fn d() void {}\n"}
+        \\return xs:count() .. " " .. #xs.rows .. " " .. xs.count .. " " .. xs.total .. " "
+        \\  .. (xs[4] == nil and "nil" or "row")
+    );
+    try tree.expect_stream("more true rows 2",
+        \\local xs = grep{pattern="fn", path="."}:limit(2)
+        \\local past = xs[3]
+        \\return "more " .. xs.more .. " rows " .. #xs.rows
+    );
+    // The step after a failed read refuses in the same way.
+    const field = try tree.stream(
+        \\local xs = files{path="none"}
+        \\write{path="out.txt", content=xs.rows[1].path}
+    );
+    const index = try tree.stream(
+        \\local xs = files{path="none"}
+        \\write{path="out.txt", content=xs[1].path}
+    );
+    try testing.expect(field.failed and index.failed);
 }

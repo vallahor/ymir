@@ -685,8 +685,11 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
             const v = value.raw_get(&ev.o, t.u.t, k);
             if (v.kind != .nil) return v;
             if (k.kind == .int and ev.o.tables.items(.meta)[@backingInt(t.u.t)] == .text) {
-                const items = value.raw_get_str(&ev.o, t.u.t, "items");
-                if (items.kind == .table) return value.raw_get(&ev.o, items.u.t, k);
+                // The list of a tool result: `xs[N]` of a collection is `xs.rows[N]`.
+                inline for (.{ "items", "rows" }) |key| {
+                    const list = value.raw_get_str(&ev.o, t.u.t, key);
+                    if (list.kind == .table) return value.raw_get(&ev.o, list.u.t, k);
+                }
             }
             if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(
                 ev,
