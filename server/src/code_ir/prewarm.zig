@@ -24,17 +24,22 @@ pub const Warmer = struct {
     pub const VTable = struct {
         warm: *const fn (
             context: *anyopaque,
+            worker: u32,
             path: []const u8,
             canceled: *const std.atomic.Value(bool),
         ) Outcome,
     };
 
+    /// `worker` is the slot of the calling worker (below `WORKERS_MAX`): state kept per slot
+    /// (a parser) needs no lock.
     pub fn warm(
         warmer: Warmer,
+        worker: u32,
         path: []const u8,
         canceled: *const std.atomic.Value(bool),
     ) Outcome {
-        return warmer.vtable.warm(warmer.context, path, canceled);
+        assert(worker < WORKERS_MAX);
+        return warmer.vtable.warm(warmer.context, worker, path, canceled);
     }
 };
 
@@ -91,7 +96,7 @@ pub fn start(
     const workers = @min(options.workers, WORKERS_MAX, @max(kept.len, 1));
     errdefer prewarm.cancel_and_join();
     for (0..workers) |slot| {
-        prewarm.threads[slot] = std.Thread.spawn(.{}, worker_main, .{prewarm}) catch
+        prewarm.threads[slot] = std.Thread.spawn(.{}, worker_main, .{ prewarm, @as(u32, @intCast(slot)) }) catch
             return error.ThreadFailed;
         prewarm.thread_count += 1;
     }
@@ -135,13 +140,13 @@ fn cancel_and_join(prewarm: *Prewarm) void {
     prewarm.wait();
 }
 
-fn worker_main(prewarm: *Prewarm) void {
+fn worker_main(prewarm: *Prewarm, worker: u32) void {
     const total: u32 = @intCast(prewarm.paths.len);
     // Each turn takes a new index, so a worker runs at most `total` turns.
     while (!prewarm.stop_flag.load(.acquire)) {
         const index = prewarm.next.fetchAdd(1, .monotonic);
         if (index >= total) return;
-        const outcome = prewarm.warmer.warm(prewarm.paths[index], &prewarm.stop_flag);
+        const outcome = prewarm.warmer.warm(worker, prewarm.paths[index], &prewarm.stop_flag);
         _ = prewarm.outcomes.getPtr(outcome).fetchAdd(1, .monotonic);
         _ = prewarm.done.fetchAdd(1, .release);
     }

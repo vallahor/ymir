@@ -2,7 +2,7 @@
 //! The high 16 bits of an id pick a chunk. A chunk keeps its low 16 bits in a sorted `u16`
 //! array while it holds at most `ARRAY_MAX` ids, else in an 8 KiB bitmap. `RepoIrIndex` keeps
 //! one set per name and role (docs/architecture/code-ir-design.md §6.3).
-const Roaring = @This();
+pub const Roaring = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

@@ -3,7 +3,7 @@
 //! role, the re-export edges, and a memo of import resolutions. A file update is a delta
 //! (DBSP style): the postings of the old buffer that the new one does not repeat are removed,
 //! and the new ones are added. The owner takes `rwlock` around reads and writes.
-const RepoIrIndex = @This();
+pub const RepoIrIndex = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

@@ -3385,6 +3385,9 @@ fn code_ir_fetch(
 pub const CodeIrWarmer = struct {
     scout: *Scout,
     plan: *CodeIrPlan,
+    /// One parser per pre-warm worker slot (design §9.3): a worker reuses its parser for
+    /// every file, and no two workers share one.
+    parsers: [code_ir.prewarm.WORKERS_MAX]universal.ReusedParser = @splat(.{}),
 
     /// A file over this size is not warmed (the scans bound their reads too).
     pub const FILE_BYTES_MAX: u32 = 4 * 1024 * 1024;
@@ -3397,16 +3400,24 @@ pub const CodeIrWarmer = struct {
         return .{ .scout = scout, .plan = plan };
     }
 
+    /// After the pre-warm that used the warmer stopped.
+    pub fn deinit(self: *CodeIrWarmer) void {
+        for (&self.parsers) |*parser| parser.deinit();
+        self.* = undefined;
+    }
+
     pub fn warmer(self: *CodeIrWarmer) code_ir.prewarm.Warmer {
         return .{ .context = self, .vtable = &VTABLE };
     }
 
     fn warm(
         context: *anyopaque,
+        worker: u32,
         path: []const u8,
         canceled: *const std.atomic.Value(bool),
     ) code_ir.prewarm.Outcome {
         const self: *CodeIrWarmer = @ptrCast(@alignCast(context));
+        assert(worker < code_ir.prewarm.WORKERS_MAX);
         const language = universal.language_for_path(path);
         const builtin = language.builtin orelse return .skipped;
         var file_arena: std.heap.ArenaAllocator = .init(self.plan.gpa);
@@ -3425,11 +3436,10 @@ pub const CodeIrWarmer = struct {
             .stamp = got.stamp,
             .measured = true,
         };
-        var parser: universal.ReusedParser = .{};
-        defer parser.deinit();
+        const parser = &self.parsers[worker];
         const stop: Stop = .{ .io = self.scout.io, .flag = canceled };
         const scout = self.scout;
-        const fetched = code_ir_fetch(scout, arena, self.plan, &parser, src, builtin, stop) catch
+        const fetched = code_ir_fetch(scout, arena, self.plan, parser, src, builtin, stop) catch
             return .failed;
         const result = fetched orelse return .skipped;
         return switch (result.origin) {

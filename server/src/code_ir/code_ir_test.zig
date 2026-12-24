@@ -969,10 +969,12 @@ const SampleWarmer = struct {
 
     fn warm(
         context: *anyopaque,
+        worker: u32,
         path: []const u8,
         canceled: *const std.atomic.Value(bool),
     ) Prewarm.Outcome {
         const self: *SampleWarmer = @ptrCast(@alignCast(context));
+        assert_worker(worker);
         const first = self.calls.fetchAdd(1, .monotonic) == 0;
         if (first and self.gated) self.gate.waitUncancelable(testing.io);
         if (canceled.load(.acquire)) return .skipped;
@@ -1074,6 +1076,7 @@ fn repo_cache_round(
     };
     var warmer = (try repo_query.CodeIrWarmer.init(&scout, arena)) orelse
         return error.TestExpectedWarmer;
+    defer warmer.deinit();
     const paths = [_][]const u8{ "src/main.zig", "src/kit.zig", "notes.txt" };
     const prewarm = try Prewarm.start(gpa, warmer.warmer(), &paths, .{});
     prewarm.wait();
@@ -1518,4 +1521,8 @@ test "code_ir: RepoIrIndex clears the resolve memo on a manifest change, not a s
     try index.put_resolved(gpa, key, .{ .file = a, .status = .file });
     _ = try index_sample(gpa, &index, "src/new.zig", .{ .content = "0123" });
     try testing.expectEqual(null, index.get_resolved(key));
+}
+
+fn assert_worker(worker: u32) void {
+    std.debug.assert(worker < Prewarm.WORKERS_MAX);
 }
