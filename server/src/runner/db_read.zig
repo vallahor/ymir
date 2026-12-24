@@ -174,6 +174,8 @@ pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error
             "rows, is not read; octet_length(col) reads the size of a value", .{
             VALUE_BYTES_MAX, SNAPSHOT_ROWS_MAX,
         }),
+        error.Full => "database snapshot exceeded its page limit; for Ymir entities " ++
+            "omit target= (use db{from=\"...\"}) or narrow sql with LIMIT",
         else => @errorName(err),
     };
     return .{ .text = try arena.print("{s}: {s}", .{ helper, why }), .failed = true };

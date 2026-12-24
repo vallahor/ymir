@@ -510,31 +510,27 @@ fn ensure_error_prompt(
     {
         return err_text;
     }
-    const next = if (db_name.len > 0 and from_name.len > 0)
-        try arena.print("db{{target={s}, from={s}, limit=20}}", .{
+    const next = if (from_name.len > 0 and
+        std.meta.stringToEnum(YmirEntity, from_name) != null and
+        (db_name.len == 0 or std.meta.stringToEnum(NamedDb, db_name) != null))
+        try arena.print("db{{from={s}}}:limit(20)", .{
+            try file_query.quote_lua_string(arena, from_name),
+        })
+    else if (db_name.len > 0 and from_name.len > 0)
+        try arena.print("db{{target={s}, from={s}}}:limit(20)", .{
             try file_query.quote_lua_string(arena, db_name),
             try file_query.quote_lua_string(arena, from_name),
         })
-    else if (db_name.len > 0) blk: {
-        const default_tbl = if (std.meta.stringToEnum(NamedDb, db_name)) |named|
-            switch (named) {
-                .planner => "plan",
-                .project => "run",
-                .session => "sqlite_master",
-                .ymir => "kv",
-            }
-        else
-            "sqlite_master";
-        break :blk try arena.print("db{{target={s}, from=\"{s}\", limit=20}}", .{
+    else if (db_name.len > 0)
+        try arena.print("db{{target={s}, schema=true}}", .{
             try file_query.quote_lua_string(arena, db_name),
-            default_tbl,
-        });
-    } else if (from_name.len > 0)
-        try arena.print("db{{from={s}, limit=20}}", .{
+        })
+    else if (from_name.len > 0)
+        try arena.print("db{{from={s}}}:limit(20)", .{
             try file_query.quote_lua_string(arena, from_name),
         })
     else
-        "db{from=\"runs\", limit=20}";
+        "db{from=\"runs\"}:limit(20)";
     if (std.mem.startsWith(u8, err_text, "Error: ")) {
         return arena.print("{s}\nNext step: {s}", .{ err_text, next });
     }
@@ -3376,7 +3372,7 @@ const HANDOFF_COLUMNS = [_][]const u8{
     "run", "status", "summary", "body", "issues", "not_checked", "created",
 };
 const HANDOFF_COLUMN_NAMES = "run, status, summary, body, issues, not_checked, created";
-const HANDOFF_NEXT = "db{from=\"handoffs\", where={run=\"<run id>\"}, full=true}";
+const HANDOFF_NEXT = "db{from=\"handoffs\"}:where{run=\"<run id>\"}";
 const HANDOFF_ROWS_DEFAULT: u32 = 20;
 const HANDOFF_SCOPE_LINE = "scope: " ++ Query.SCOPE_TREE_TEXT;
 
@@ -3441,7 +3437,7 @@ fn run_handoffs(
                     else => return handoffs_refusal(
                         arena,
                         "query: a handoffs filter value is a string, as in " ++
-                            "where={run=\"<run id>\"}",
+                            ":where{run=\"<run id>\"}",
                     ),
                 };
                 switch (key) {
@@ -3456,7 +3452,7 @@ fn run_handoffs(
         },
         else => return handoffs_refusal(
             arena,
-            "query: where is a table, as in where={run=\"<run id>\"}",
+            "query: where is a table, as in :where{run=\"<run id>\"}",
         ),
     };
     if (obj.get("limit")) |limit| switch (limit) {

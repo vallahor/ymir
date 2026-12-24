@@ -810,7 +810,20 @@ fn above_ignores(
     var here: Ignore.Folder = .{};
     const top = if (outside) scope else root;
     if (top.len > 0) here.git = try Ignore.in_repository(arena, io, top);
-    if (outside) return here;
+    if (outside) {
+        if (!here.git) {
+            // An extracted project folder outside the workspace may ship a `.gitignore` without `.git`.
+            var ext_dir = Io.Dir.cwd().openDir(io, scope, .{}) catch return here;
+            defer ext_dir.close(io);
+            if (ext_dir.statFile(io, Ignore.FILE_NAME, .{})) |_| {
+                here.git = true;
+            } else |_| {}
+        } else {
+            // Load ancestor `.gitignore` files between the external git root and `scope`.
+            here = try above_external_git_ignores(io, arena, ignore, scope, here);
+        }
+        return here;
+    }
     // The rules match the paths of the walk, which start as `scope` does.
     const base = if (absolute) std.mem.trimEnd(u8, root, "/") else "";
     here = try enter_ignores(io, arena, ignore, root_dir, base, here);
@@ -823,6 +836,38 @@ fn above_ignores(
         here = try enter_ignores(io, arena, ignore, dir, folder, here);
     }
     if (scope.len > base.len) here.levels = ignore.levels_for(here.levels, scope, .folder);
+    return here;
+}
+
+fn above_external_git_ignores(
+    io: Io,
+    arena: Allocator,
+    ignore: *Ignore,
+    scope: []const u8,
+    initial: Ignore.Folder,
+) Allocator.Error!Ignore.Folder {
+    var ancestors: std.ArrayList([]const u8) = .empty;
+    var cur = std.fs.path.dirname(scope) orelse return initial;
+    var steps: u32 = 0;
+    while (steps < confine.PARTS_MAX) : (steps += 1) {
+        try ancestors.append(arena, cur);
+        var d = Io.Dir.cwd().openDir(io, cur, .{}) catch break;
+        const has_git = if (d.statFile(io, ".git", .{})) |_| true else |_| false;
+        d.close(io);
+        if (has_git) break;
+        const next = std.fs.path.dirname(cur) orelse break;
+        if (std.mem.eql(u8, next, cur)) break;
+        cur = next;
+    }
+    var here = initial;
+    var i = ancestors.items.len;
+    while (i > 0) {
+        i -= 1;
+        const folder = ancestors.items[i];
+        var d = Io.Dir.cwd().openDir(io, folder, .{}) catch continue;
+        defer d.close(io);
+        here = try enter_ignores(io, arena, ignore, d, folder, here);
+    }
     return here;
 }
 

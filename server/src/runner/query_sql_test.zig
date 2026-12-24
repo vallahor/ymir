@@ -1817,7 +1817,7 @@ test "query_sql: handoffs gives the filed handoff; full=true gives the whole bod
     try testing.expectEqualStrings(
         "Error: query: handoffs filters by run or status, not by 'session' (columns: run, " ++
             "status, summary, body, issues, not_checked, created)\n" ++
-            "Next step: db{from=\"handoffs\", where={run=\"<run id>\"}, full=true}",
+            "Next step: db{from=\"handoffs\"}:where{run=\"<run id>\"}",
         refused.text,
     );
 }

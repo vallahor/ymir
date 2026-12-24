@@ -9018,14 +9018,7 @@ fn build_zero_hit_fallback(
         return .{ .rows = matched.items, .note = note };
     }
 
-    // No substring matches; return bounded nearby rows in scope for orientation.
-    const take = @min(pool.len, FALLBACK_NEARBY_MAX);
-    const note = try std.fmt.allocPrint(
-        arena,
-        "0 exact hits; showing {d} nearby item(s) in scope for orientation",
-        .{take},
-    );
-    return .{ .rows = pool[0..take], .note = note };
+    return .{ .rows = &.{}, .note = "" };
 }
 fn append_split_columns(
     arena: Allocator,
