@@ -50,6 +50,7 @@ pub const TemplateId = enum {
     system_md,
     agy_agent_md,
     agy_mcp_config_json,
+    agy_settings_json,
 };
 
 /// Closed set of argv template placeholders (`{name}`).
@@ -198,9 +199,10 @@ pub const Levers = struct {
 pub const Confinement = enum {
     /// The `agent_backend` profile, while the session's process sandbox is on.
     session_switch,
-    /// A model proxy: always its own profile, whatever the process sandbox setting says. The
-    /// project, ymir's state and the floor's secrets are hidden, and the child starts in its
-    /// session folder. Where no OS sandbox works, the child does not start.
+    /// Strict MCP-only confinement: always its own OS sandbox profile, whatever the process
+    /// sandbox setting says. The external runtime still owns its turn loop, while the project,
+    /// ymir's state and the floor's secrets are hidden and the child starts in its session folder.
+    /// Where no OS sandbox works, the child does not start.
     model_proxy,
 };
 

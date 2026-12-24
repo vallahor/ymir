@@ -193,3 +193,14 @@ One lane, `agy-pre-effect-guard`. It needs a user decision and a real-agy trace:
    title (`wire_acp.zig:552`). Such a native tool is not seen at all: treat it as a disallowed
    tool. The title-only fallback still accepts a title that ends in `codemode`. When the name is
    absent, accept only an exact title.
+
+## 1.6.4 update (2026-12-24)
+
+`products.zig` now renders `antigravity-cli/settings.json` inside the session's `--gemini-dir`
+with `agentMode: ""`, `toolPermission: "request-review"`, `allowNonWorkspaceAccess: false`,
+`permissions.allow: ["mcp(ymir/codemode)"]`, and `permissions.deny` blocking `read_file(*)`,
+`write_file(*)`, `command(*)`, `read_url(*)`, and `execute_url(*)`. `agy acp` evaluates these
+rules with strict `Deny > Ask > Allow` precedence as defense-in-depth alongside `tools: []`, the
+OS sandbox, and child termination on any native tool call. Removing
+`--dangerously-skip-permissions` remains gated on a live 1.6.4 trace verifying that
+`mcp(ymir/codemode)` auto-approves cleanly under `settings.json` without stalling turns.

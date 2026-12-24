@@ -170,7 +170,7 @@ pub const CLAUDE_CODE: Descriptor = .{
     .mcp_max_tool_description_bytes = CLAUDE_MAX_MCP_TOOL_DESCRIPTION_BYTES,
 };
 
-/// Antigravity `agy` backend descriptor (`antigravity`, verified against `agy` 1.5.20).
+/// Antigravity `agy` backend descriptor (`antigravity`, verified against `agy` 1.6.4).
 pub const ANTIGRAVITY: Descriptor = .{
     .id = ANTIGRAVITY_ID,
     .product = "Antigravity",
@@ -182,6 +182,7 @@ pub const ANTIGRAVITY: Descriptor = .{
     .files = &.{
         .{ .path = "config/agents/ymir.md", .template = .agy_agent_md },
         .{ .path = "config/mcp_config.json", .template = .agy_mcp_config_json },
+        .{ .path = "antigravity-cli/settings.json", .template = .agy_settings_json },
     },
     .argv = &.{
         .{ .tokens = &.{
@@ -227,7 +228,7 @@ pub const ANTIGRAVITY: Descriptor = .{
         "list_resources",
         "read_resource",
     },
-    .levels = &.{ "low", "medium", "high", "xhigh" },
+    .levels = &.{ "none", "low", "medium", "high", "xhigh", "max" },
     .level_config = "thought_level",
     .window_default = 1_048_576,
     .login_hint = "run `agy` once and sign in with Google",
@@ -245,8 +246,8 @@ pub const ANTIGRAVITY: Descriptor = .{
         "~/.cache/antigravity-cli",
         "~/Library/Application Support/antigravity-cli",
     },
-    // agy is only a model proxy: ymir runs every tool through codemode (user decision
-    // 2026-12-04, docs/design/antigravity-permissions-review.md).
+    // agy owns the turn loop over ACP while ymir exposes tools exclusively through codemode MCP
+    // (docs/lessons/decisions/antigravity-terms-acp-only.md, antigravity-permissions-review.md).
     .confinement = .model_proxy,
     .levers = Levers.ALL,
 };
@@ -444,6 +445,7 @@ pub fn render_template(
             ctx.ymir_server_exe,
             ctx.mcp_socket,
         ),
+        .agy_settings_json => render_agy_settings_json(arena),
     };
 }
 
@@ -566,7 +568,7 @@ fn render_agy_mcp_config_json(
     if (mcp_http_url.len > 0 and mcp_http_token.len > 0) {
         try out.appendSlice(
             arena,
-            "{\"mcpServers\":{\"ymir\":{\"disabled\":false,\"serverUrl\":",
+            "{\"mcpServers\":{\"ymir\":{\"disabled\":false,\"url\":",
         );
         try wire.append_json_string(&out, arena, mcp_http_url);
         try out.appendSlice(arena, ",\"headers\":{\"Authorization\":");
@@ -591,6 +593,21 @@ fn render_agy_mcp_config_json(
         "],\"timeoutSeconds\":-1,\"tools\":{\"codemode\":{\"eager\":true}}}}}",
     );
     return out.toOwnedSlice(arena);
+}
+fn render_agy_settings_json(arena: Allocator) Allocator.Error![]u8 {
+    return arena.dupe(
+        u8,
+        "{\"agentMode\":\"\"," ++
+            "\"toolPermission\":\"request-review\"," ++
+            "\"artifactReviewPolicy\":\"always-proceed\"," ++
+            "\"allowNonWorkspaceAccess\":false," ++
+            "\"showTips\":false," ++
+            "\"showFeedbackSurvey\":false," ++
+            "\"permissions\":{" ++
+            "\"allow\":[\"mcp(ymir/codemode)\"]," ++
+            "\"deny\":[\"read_file(*)\",\"write_file(*)\",\"command(*)\"," ++
+            "\"read_url(*)\",\"execute_url(*)\"]}}",
+    );
 }
 
 fn format_codex_mcp_inline(
@@ -653,6 +670,7 @@ pub fn build_placeholder_values(
             .system_md, .agy_agent_md => {
                 system_file = try std.fs.path.join(arena, &.{ launch.folder, f.path });
             },
+            .agy_settings_json => {},
         }
     }
     if (desc.wire == .codex_app_server) {
@@ -757,6 +775,9 @@ test "backend_products: claude-code and antigravity pass L0 validation" {
     try testing.expectEqual(descriptor.CallFilter.inline_python, ANTIGRAVITY.call_filters[0]);
     try testing.expectEqual(descriptor.CallFilter.lua_hint, ANTIGRAVITY.call_filters[1]);
     try testing.expectEqualStrings("$HOME/.local/bin/agy", ANTIGRAVITY.exe_paths[0]);
+    try testing.expectEqual(@as(usize, 6), ANTIGRAVITY.levels.len);
+    try testing.expectEqualStrings("none", ANTIGRAVITY.levels[0]);
+    try testing.expectEqualStrings("max", ANTIGRAVITY.levels[5]);
     try testing.expectEqual(@as(u32, 9_200), ANTIGRAVITY.mcp_max_response_bytes);
     try testing.expectEqual(@as(usize, 1), ANTIGRAVITY.env_set.len);
     try testing.expectEqualStrings("AGY_CLI_DISABLE_AUTO_UPDATE", ANTIGRAVITY.env_set[0].key);
@@ -943,14 +964,15 @@ test "backend_products: file rendering for claude-code and antigravity" {
         claude_files[1].content,
     );
 
-    // Antigravity files: config/agents/ymir.md + config/mcp_config.json.
+    // Antigravity files: config/agents/ymir.md, config/mcp_config.json,
+    // and antigravity-cli/settings.json.
     const agy_files = try render_files(arena, &ANTIGRAVITY, .{
         .ymir_server_exe = "/usr/local/bin/ymir-server",
         .mcp_socket = "/tmp/sock/agy.sock",
         .system_prompt = "Ymir system text.",
         .rules_block = "<rules>Per prompt.</rules>",
     });
-    try testing.expectEqual(@as(usize, 2), agy_files.len);
+    try testing.expectEqual(@as(usize, 3), agy_files.len);
     try testing.expectEqualStrings("config/agents/ymir.md", agy_files[0].path);
     try testing.expectEqualStrings(
         "---\n" ++
@@ -980,6 +1002,31 @@ test "backend_products: file rendering for claude-code and antigravity" {
     try testing.expect(
         agy_ymir.get("tools").?.object.get("codemode").?.object.get("eager").?.bool,
     );
+    try testing.expectEqualStrings("antigravity-cli/settings.json", agy_files[2].path);
+    const parsed_settings = try std.json.parseFromSlice(
+        std.json.Value,
+        arena,
+        agy_files[2].content,
+        .{},
+    );
+    const settings_obj = parsed_settings.value.object;
+    try testing.expectEqualStrings("", settings_obj.get("agentMode").?.string);
+    try testing.expectEqualStrings("request-review", settings_obj.get("toolPermission").?.string);
+    try testing.expectEqualStrings(
+        "always-proceed",
+        settings_obj.get("artifactReviewPolicy").?.string,
+    );
+    try testing.expectEqual(false, settings_obj.get("allowNonWorkspaceAccess").?.bool);
+    try testing.expectEqual(false, settings_obj.get("showTips").?.bool);
+    try testing.expectEqual(false, settings_obj.get("showFeedbackSurvey").?.bool);
+    const perms = settings_obj.get("permissions").?.object;
+    const allow = perms.get("allow").?.array.items;
+    try testing.expectEqual(@as(usize, 1), allow.len);
+    try testing.expectEqualStrings("mcp(ymir/codemode)", allow[0].string);
+    const deny = perms.get("deny").?.array.items;
+    try testing.expectEqual(@as(usize, 5), deny.len);
+    try testing.expectEqualStrings("read_file(*)", deny[0].string);
+    try testing.expectEqualStrings("execute_url(*)", deny[4].string);
 
     // Empty MCP socket renders empty mcpServers (used for /usage probe).
     const empty_mcp = try render_template(arena, .agy_mcp_config_json, .every_prompt, .{});
@@ -1301,7 +1348,7 @@ test "backend_products: antigravity mcp_config renders HTTP, stdio fallback, and
     });
     try testing.expectEqualStrings(
         "{\"mcpServers\":{\"ymir\":{\"disabled\":false," ++
-            "\"serverUrl\":\"http://127.0.0.1:43210/mcp\"," ++
+            "\"url\":\"http://127.0.0.1:43210/mcp\"," ++
             "\"headers\":{\"Authorization\":\"Bearer tok-secret-123\"}," ++
             "\"timeoutSeconds\":-1,\"tools\":{\"codemode\":{\"eager\":true}}}}}",
         http_json,
@@ -1311,7 +1358,7 @@ test "backend_products: antigravity mcp_config renders HTTP, stdio fallback, and
     try testing.expectEqual(false, ymir_http.get("disabled").?.bool);
     try testing.expectEqualStrings(
         "http://127.0.0.1:43210/mcp",
-        ymir_http.get("serverUrl").?.string,
+        ymir_http.get("url").?.string,
     );
     const hdrs = ymir_http.get("headers").?.object;
     try testing.expectEqualStrings("Bearer tok-secret-123", hdrs.get("Authorization").?.string);

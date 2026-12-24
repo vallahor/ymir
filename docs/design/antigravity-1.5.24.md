@@ -27,3 +27,17 @@ stops the child. See `antigravity-permissions-review.md`.
 Check the existing launch policy against 1.5.24; do not silently change permissions. Omit
 conversation deletion until ownership can be proved. Interactive themes, dictation, remote
 control and swarm UI do not affect this ACP client.
+
+## 1.6.4 update (2026-12-24)
+
+- Per-session `antigravity-cli/settings.json` is now rendered inside `--gemini-dir` with
+  `agentMode: ""`, `toolPermission: "request-review"`, `artifactReviewPolicy: "always-proceed"`,
+  `allowNonWorkspaceAccess: false`, `showTips: false`, `showFeedbackSurvey: false`,
+  `permissions.allow: ["mcp(ymir/codemode)"]`, and `permissions.deny` covering `read_file(*)`,
+  `write_file(*)`, `command(*)`, `read_url(*)`, and `execute_url(*)`.
+- `config/mcp_config.json` uses the canonical `url` key instead of the legacy `serverUrl` key.
+- `ANTIGRAVITY.levels` and `AntigravityEffort` include `none` and `max` alongside `low`, `medium`,
+  `high`, and `xhigh`.
+- `agy` 1.6.4 fixes macOS Keychain refresh contention (`errSecDuplicateItem`) across concurrent
+  `agy acp` sessions, fixes `session/load` and `session/resume` `cwd` handling, and supports
+  `session/fork` (still deferred until conversation-folder sharing is wired).

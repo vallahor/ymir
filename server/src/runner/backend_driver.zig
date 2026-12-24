@@ -124,7 +124,7 @@ fn codex_row(id: []const u8, name: []const u8) agent_module.Model {
 
 /// The effort suffixes of `agy models` ids. ACP takes the effort as the `thought_level`
 /// option, so a listed `<model>-<effort>` is one `<model>` row for the effort selector.
-const AntigravityEffort = enum { low, medium, high, xhigh };
+const AntigravityEffort = enum { none, low, medium, high, xhigh, max };
 const ANTIGRAVITY_MODELS_MAX = 64;
 pub const ANTIGRAVITY_MODELS_TIMEOUT_MS: u32 = 5_000;
 
