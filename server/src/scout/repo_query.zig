@@ -3294,7 +3294,14 @@ fn code_ir_disk_get(
         .grammar_hash = identity.grammar_hash,
     };
     if (src.stamp) |stamp| {
-        if (try cache.get_by_stamp(arena, key, DiskCache.pack_stamp(stamp))) |hit| return hit;
+        if (try cache.get_by_stamp(arena, key, DiskCache.pack_stamp(stamp))) |hit| {
+            // The content is read already: a stamp that names other bytes is a miss.
+            const header = std.mem.bytesToValue(
+                code_ir.CodeIr.Header,
+                hit[0..code_ir.CodeIr.HEADER_BYTES],
+            );
+            if (header.content_len == src.data.len) return hit;
+        }
     }
     if (src.data.len > std.math.maxInt(u32)) return null;
     const content_hash = DiskCache.content_hash_of(src.data);

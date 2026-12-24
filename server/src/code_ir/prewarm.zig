@@ -45,7 +45,7 @@ pub const Options = struct {
     files_max: u32 = 100_000,
 };
 
-pub const StartError = Allocator.Error || error{ TooManyFiles, ThreadFailed };
+pub const StartError = Allocator.Error || error{ThreadFailed};
 
 pub const Stats = struct {
     total: u32,
@@ -79,17 +79,17 @@ pub fn start(
     options: Options,
 ) StartError!*Prewarm {
     assert(options.workers > 0);
-    if (paths.len > options.files_max or paths.len > FILES_MAX) return error.TooManyFiles;
+    const kept = paths[0..@min(paths.len, options.files_max, FILES_MAX)];
     const prewarm = try gpa.create(Prewarm);
     errdefer gpa.destroy(prewarm);
     prewarm.* = .{ .gpa = gpa, .warmer = warmer, .arena = .init(gpa), .paths = &.{} };
     errdefer prewarm.arena.deinit();
     const arena = prewarm.arena.allocator();
-    const copies = try arena.alloc([]const u8, paths.len);
-    for (copies, paths) |*copy, path| copy.* = try arena.dupe(u8, path);
+    const copies = try arena.alloc([]const u8, kept.len);
+    for (copies, kept) |*copy, path| copy.* = try arena.dupe(u8, path);
     prewarm.paths = copies;
 
-    const workers = @min(options.workers, WORKERS_MAX, @max(paths.len, 1));
+    const workers = @min(options.workers, WORKERS_MAX, @max(kept.len, 1));
     errdefer prewarm.cancel_and_join();
     for (0..workers) |slot| {
         prewarm.threads[slot] = std.Thread.spawn(.{}, worker_main, .{prewarm}) catch

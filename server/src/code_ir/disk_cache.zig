@@ -194,6 +194,8 @@ dead_bytes: std.atomic.Value(u64) = .init(0),
 torn_bytes: u64 = 0,
 /// The bytes of a file of another format version (or with a damaged superblock) at open.
 stale_bytes: u64 = 0,
+/// The open scanned `RECORDS_MAX` records and indexed no more: the rest of the file is kept.
+scan_capped: bool = false,
 counters: std.enums.EnumArray(Counter, std.atomic.Value(u32)) = .initFill(.init(0)),
 queue_mutex: Io.Mutex = .init,
 queue_cond: Io.Condition = .init,
@@ -543,8 +545,14 @@ fn load(cache: *DiskCache) OpenError!void {
     cache.created = block.created;
     cache.map_file(length) catch |err| return unavailable("map", @errorName(err));
     try cache.scan();
-    if (cache.end < length and cache.mode == .writer) {
-        cache.torn_bytes = length - cache.end;
+    if (cache.scan_capped) {
+        cache.end = std.mem.alignForward(u64, length, RECORD_ALIGN);
+        return;
+    }
+    if (cache.mode == .read_only) return;
+    if (cache.end < length) cache.torn_bytes = length - cache.end;
+    // A tail torn in the padding of a whole record: pad the file, so appends stay aligned.
+    if (cache.end != length) {
         cache.unmap();
         file.setLength(io, cache.end) catch |err| return unavailable("truncate", @errorName(err));
         cache.map_file(cache.end) catch |err| return unavailable("map", @errorName(err));
@@ -588,8 +596,9 @@ fn scan(cache: *DiskCache) Allocator.Error!void {
         }
         try cache.index.ensureUnusedCapacity(cache.gpa, 1);
         cache.insert(offset, header);
-        offset = @min(next, memory.len);
+        offset = next;
     }
+    cache.scan_capped = records == RECORDS_MAX;
     cache.end = offset;
 }
 
@@ -774,11 +783,12 @@ fn append(cache: *DiskCache, items: []const Pending) !void {
     const start = cache.end;
     try file.writePositionalAll(io, bytes.items, start);
     try file.sync(io);
-    try cache.index.ensureUnusedCapacity(gpa, @intCast(items.len));
 
     {
         cache.rwlock.lockUncancelable(io);
         defer cache.rwlock.unlock(io);
+        // A reserve can rehash the index: lookups read it under the shared lock.
+        try cache.index.ensureUnusedCapacity(gpa, @intCast(items.len));
         cache.unmap();
         try cache.map_file(start + total);
         var offset = start;
@@ -859,13 +869,30 @@ fn compact(cache: *DiskCache) !void {
     cache.rwlock.lockUncancelable(io);
     defer cache.rwlock.unlock(io);
     swapped = true;
+    // A lookup or an `invalidate_path` may have changed an entry since the copy: take the
+    // atomic fields again, now that no reader runs.
+    var dead: u64 = 0;
+    var refresh = index.iterator();
+    while (refresh.next()) |kv| {
+        const old = cache.index.getPtr(kv.key_ptr.*).?;
+        kv.value_ptr.stamp_valid.store(old.stamp_valid.load(.monotonic), .monotonic);
+        const state = old.state.load(.monotonic);
+        kv.value_ptr.state.store(state, .monotonic);
+        if (state == .dead) {
+            const span = record_span(kv.value_ptr.header.record_len);
+            live -= span;
+            dead += span;
+        }
+    }
     cache.unmap();
     if (cache.file) |old| old.close(io);
     cache.file = tmp;
     std.mem.swap(std.AutoHashMapUnmanaged(u64, Entry), &cache.index, &index);
     cache.live_bytes.store(live, .monotonic);
-    cache.dead_bytes.store(0, .monotonic);
+    cache.dead_bytes.store(dead, .monotonic);
     cache.count(.compactions);
+    // The file ends here even when the map fails (lookups then miss).
+    cache.end = end;
     try cache.map_file(end);
 }
 

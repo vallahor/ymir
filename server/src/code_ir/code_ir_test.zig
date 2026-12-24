@@ -20,6 +20,7 @@ const repo_query = @import("../scout/repo_query.zig");
 const Scout = @import("../scout/tool.zig").Scout;
 const Store = @import("../scout/store.zig");
 const tree_module = @import("../scout/tree.zig");
+const GrammarStore = @import("../syntax/installer.zig");
 
 const Builder = builder_mod.Builder;
 
@@ -1044,13 +1045,14 @@ fn repo_cache_round(
     tmp: *std.testing.TmpDir,
     root_path: []const u8,
     mode: Store.CodeIrMode,
+    grammar_store: ?*GrammarStore,
 ) !struct { prewarm: Prewarm.Stats, cache: Store.AstCache.Stats } {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var disk: tree_module.DiskTree = .{ .io = testing.io, .root = tmp.dir };
-    var tree_finder: TreeFinder = .{ .io = testing.io };
+    var tree_finder: TreeFinder = .{ .io = testing.io, .store = grammar_store };
     defer tree_finder.deinit();
     var store = Store.init(gpa, "ci".*);
     defer store.deinit();
@@ -1096,20 +1098,117 @@ test "code_ir: repo_query restart reads CodeIr from the disk cache with no parse
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "plain text\n" });
     const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena_state.allocator());
 
-    const cold = try repo_cache_round(&tmp, root_path, .on);
+    const cold = try repo_cache_round(&tmp, root_path, .on, null);
     try testing.expectEqual(2, cold.prewarm.lowered);
     try testing.expectEqual(1, cold.prewarm.skipped);
     try testing.expectEqual(2, cold.cache.code_ir_lowerings);
     try testing.expectEqual(0, cold.cache.code_ir_disk_hits);
 
-    const warm = try repo_cache_round(&tmp, root_path, .on);
+    const warm = try repo_cache_round(&tmp, root_path, .on, null);
     try testing.expectEqual(0, warm.prewarm.lowered);
     try testing.expectEqual(2, warm.prewarm.cached);
     try testing.expectEqual(0, warm.cache.code_ir_lowerings);
     try testing.expect(warm.cache.code_ir_disk_hits >= 2);
 
     // `.shadow` compares the CodeIr rows from the disk records with the extractors.
-    const shadow = try repo_cache_round(&tmp, root_path, .shadow);
+    const shadow = try repo_cache_round(&tmp, root_path, .shadow, null);
     try testing.expectEqual(0, shadow.cache.code_ir_lowerings);
     try testing.expectEqual(0, shadow.cache.shadow_diffs);
+}
+
+/// A network and a compiler that refuse: the user grammar below needs neither.
+const RefusedTools = struct {
+    const COMPILER_VTABLE: GrammarStore.Compiler.VTable = .{ .found = found, .run = run };
+
+    fn fetch(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        url: []const u8,
+        path: []const u8,
+        bytes_max: u32,
+        diagnostics: ?*GrammarStore.ToolDiagnostics,
+    ) GrammarStore.ToolCallError!void {
+        _ = .{ context, arena, url, path, bytes_max, diagnostics };
+        return error.Refused;
+    }
+
+    fn found(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        program: []const u8,
+    ) std.mem.Allocator.Error!bool {
+        _ = .{ context, arena, program };
+        return false;
+    }
+
+    fn run(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        argv: []const []const u8,
+        writable: []const u8,
+        diagnostics: ?*GrammarStore.ToolDiagnostics,
+    ) GrammarStore.ToolCallError!void {
+        _ = .{ context, arena, argv, writable, diagnostics };
+        return error.Failed;
+    }
+};
+
+test "code_ir: repo_query scan with a user grammar reads CodeIr in .on and .shadow" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var grammar_tmp = testing.tmpDir(.{});
+    defer grammar_tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/main.zig", .data = REPO_MAIN });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/kit.zig", .data = REPO_KIT });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "plain text\n" });
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    // A user grammar `zig`: a local outline over the built-in parser, so the active grammar is
+    // not the built-in one (the custom identity path of the plan).
+    const builtin_outline = grammars.BUILTINS.get(.zig).outline;
+    try grammar_tmp.dir.createDirPath(testing.io, "grammars/zig/local/queries");
+    try grammar_tmp.dir.writeFile(testing.io, .{
+        .sub_path = "grammars/zig/local/queries/outline.scm",
+        .data = builtin_outline,
+    });
+    const grammar_base = try grammar_tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var context: u8 = 0;
+    var grammar_store: GrammarStore = undefined;
+    try grammar_store.init(.{
+        .gpa = gpa,
+        .io = testing.io,
+        .root = try std.fs.path.join(arena, &.{ grammar_base, "grammars" }),
+        .network = .{ .context = &context, .fetch = RefusedTools.fetch },
+        .compiler = .{ .context = &context, .vtable = &RefusedTools.COMPILER_VTABLE },
+    });
+    defer grammar_store.deinit();
+    {
+        var tree_finder: TreeFinder = .{ .io = testing.io, .store = &grammar_store };
+        defer tree_finder.deinit();
+        const active = tree_finder.grammar_of("src/main.zig") orelse
+            return error.TestExpectedUserGrammar;
+        try testing.expect(active.outline.ptr != builtin_outline.ptr);
+        try testing.expectEqualStrings(builtin_outline, active.outline);
+    }
+
+    const cold = try repo_cache_round(&tmp, root_path, .on, &grammar_store);
+    try testing.expectEqual(2, cold.prewarm.lowered);
+    try testing.expectEqual(2, cold.cache.code_ir_lowerings);
+
+    const warm = try repo_cache_round(&tmp, root_path, .on, &grammar_store);
+    try testing.expectEqual(2, warm.prewarm.cached);
+    try testing.expectEqual(0, warm.cache.code_ir_lowerings);
+    try testing.expect(warm.cache.code_ir_disk_hits >= 2);
+
+    const shadow = try repo_cache_round(&tmp, root_path, .shadow, &grammar_store);
+    try testing.expectEqual(0, shadow.cache.code_ir_lowerings);
+    try testing.expectEqual(0, shadow.cache.shadow_diffs);
+
+    // The records of the user grammar do not answer for the built-in grammar.
+    const builtin_round = try repo_cache_round(&tmp, root_path, .on, null);
+    try testing.expectEqual(2, builtin_round.prewarm.lowered);
 }
