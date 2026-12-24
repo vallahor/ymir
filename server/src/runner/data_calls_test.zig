@@ -368,7 +368,7 @@ test "quote refusal: query quotes a text value of the wrong type" {
         .source = "return select(2, pcall(function() return db{from='plans'}:where{id=" ++
             LUA_VALUE ++ "}.text end))",
         .text = "Error: query: plans.id takes an integer; got text \"a\\\"b\\\\c\\x01\\x7f" ++
-            "\u{e9}\u{1f600}\u{fffd}\"\nNext step: db{from=\"plans\", limit=20}",
+            "\u{e9}\u{1f600}\u{fffd}\"\nNext step: db{from=\"plans\"}:limit(20)",
     }});
 }
 
@@ -410,14 +410,14 @@ test "user request: unknown state string is refused at the edge" {
                 "return db{from='requests'}:where{state='bogus'}.text end))",
             .text = "Error: query: requests.state is one of open, approved, rejected, done, " ++
                 "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
-                "Next step: db{from=\"requests\", limit=20}",
+                "Next step: db{from=\"requests\"}:limit(20)",
         },
         .{
             .source = "return select(2, pcall(function() " ++
                 "return db{from='backlog'}:where{state='bogus'}.text end))",
             .text = "Error: query: backlog.state is one of open, approved, rejected, done, " ++
                 "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
-                "Next step: db{from=\"backlog\", limit=20}",
+                "Next step: db{from=\"backlog\"}:limit(20)",
         },
     });
 }

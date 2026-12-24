@@ -2636,7 +2636,7 @@ test "codemode hint: unified query recovery hints" {
     try testing.expect(std.mem.startsWith(u8, qid_hint, "Error: "));
     try testing.expect(std.mem.find(u8, qid_hint, "q9-zz") != null);
     try testing.expect(std.mem.find(u8, qid_hint, "Next step: ") != null);
-    try testing.expect(std.mem.find(u8, qid_hint, "continue=r.qid") != null);
+    try testing.expect(std.mem.find(u8, qid_hint, "r:next()") != null);
 
     // Mixed SQL/repo batch
     const mixed_hint = try hint_for(
@@ -2678,17 +2678,17 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.startsWith(u8, entity_hint, "Error: "));
-    try testing.expect(std.mem.find(u8, entity_hint, "Next step: db{from=") != null);
+    try testing.expect(std.mem.find(u8, entity_hint, "Next step: read{path=\"run.log\"") != null);
     try testing.expect(std.mem.find(u8, entity_hint, "contract(\"db\")") != null);
 
     // Unknown fields: table=, filter=, fields=, sort=, order_by=, and typo whre=
     const field_cases = [_]struct { bad: []const u8, want_sugg: []const u8, want_next: []const u8 }{
         .{ .bad = "table", .want_sugg = "use 'from'", .want_next = "from=\"runs\"" },
-        .{ .bad = "filter", .want_sugg = "use 'where'", .want_next = "where={state=" },
+        .{ .bad = "filter", .want_sugg = "use 'where'", .want_next = ":where{state=" },
         .{ .bad = "fields", .want_sugg = "use 'select'", .want_next = "select={" },
-        .{ .bad = "sort", .want_sugg = "use 'order'", .want_next = "order=\"-created\"" },
-        .{ .bad = "order_by", .want_sugg = "use 'order'", .want_next = "order=\"-created\"" },
-        .{ .bad = "whre", .want_sugg = "closest: 'where'", .want_next = "where={state=" },
+        .{ .bad = "sort", .want_sugg = "use 'order'", .want_next = ":order_by(\"-created\")" },
+        .{ .bad = "order_by", .want_sugg = "use 'order'", .want_next = ":order_by(\"-created\")" },
+        .{ .bad = "whre", .want_sugg = "closest: 'where'", .want_next = ":where{state=" },
     };
     for (field_cases) |case| {
         const msg = try arena.print("query: unknown field {s}; fields: from, where", .{case.bad});
@@ -2708,7 +2708,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, order_hint, "Error: "));
     try testing.expect(
-        std.mem.find(u8, order_hint, "Next step: db{from=\"runs\", order=\"-created\"") != null,
+        std.mem.find(u8, order_hint, "Next step: db{from=\"runs\"}:order_by(\"-created\")") != null,
     );
 
     // Bad operator: semantic mistake + fuzzy typo + generic
@@ -2748,7 +2748,7 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.startsWith(u8, bad_ast, "Error: "));
-    try testing.expect(std.mem.find(u8, bad_ast, "Next step: db{from=\"ast\"") != null);
+    try testing.expect(std.mem.find(u8, bad_ast, "Next step: symbols{path=\"src\"") != null);
 
     const parse_err = try hint_for(
         arena,
@@ -2770,7 +2770,7 @@ test "codemode hint: unified query recovery hints" {
         std.mem.startsWith(u8, ymir_cots, "Error: unknown column 'cots' on 'runs'."),
     );
     try testing.expect(
-        std.mem.find(u8, ymir_cots, "Next step: db{from=\"runs\", limit=5}") != null,
+        std.mem.find(u8, ymir_cots, "Next step: db{from=\"runs\"}:limit(5)") != null,
     );
     try testing.expect(std.mem.find(u8, ymir_cots, "unknown query field") == null);
 
@@ -2784,7 +2784,7 @@ test "codemode hint: unified query recovery hints" {
         std.mem.startsWith(u8, ymir_stat, "Error: unknown column 'stat' on 'runs'."),
     );
     try testing.expect(
-        std.mem.find(u8, ymir_stat, "Next step: db{from=\"runs\", limit=5}") != null,
+        std.mem.find(u8, ymir_stat, "Next step: db{from=\"runs\"}:limit(5)") != null,
     );
     try testing.expect(std.mem.find(u8, ymir_stat, "unknown query field") == null);
 
@@ -2798,7 +2798,7 @@ test "codemode hint: unified query recovery hints" {
         std.mem.startsWith(u8, ymir_rel, "Error: unknown column 'nope' on 'plans'."),
     );
     try testing.expect(
-        std.mem.find(u8, ymir_rel, "Next step: db{from=\"plans\", limit=5}") != null,
+        std.mem.find(u8, ymir_rel, "Next step: db{from=\"plans\"}:limit(5)") != null,
     );
 
     // Related-table SQLite column error extracts target table, not 'related'.
@@ -2810,7 +2810,7 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, rel_col, "Error: unknown column 'foo' on 'plans'."));
     try testing.expect(
-        std.mem.find(u8, rel_col, "Next step: db{from=\"plans\", limit=5}") != null,
+        std.mem.find(u8, rel_col, "Next step: db{from=\"plans\"}:limit(5)") != null,
     );
     try testing.expect(std.mem.find(u8, rel_col, "'related'") == null);
 
@@ -2849,7 +2849,7 @@ test "codemode hint: unified query recovery hints" {
     for (ast_msgs) |ast_msg| {
         const got = try hint_for(arena, "", ast_msg, &.{});
         try testing.expect(std.mem.startsWith(u8, got, "Error: invalid AST query"));
-        try testing.expect(std.mem.find(u8, got, "Next step: db{from=\"ast\"") != null);
+        try testing.expect(std.mem.find(u8, got, "Next step: symbols{path=\"src\"") != null);
     }
 
     // symbol_history recovery example includes required symbol=.
@@ -2860,8 +2860,8 @@ test "codemode hint: unified query recovery hints" {
         &.{},
     );
     try testing.expect(std.mem.find(u8, sym_hist, "closest: 'symbol_history'") != null);
-    try testing.expect(std.mem.find(u8, sym_hist, "path=\"src/main.zig\"") != null);
-    try testing.expect(std.mem.find(u8, sym_hist, "symbol=\"main\"") != null);
+    try testing.expect(std.mem.find(u8, sym_hist, "git{\"log\", \"-L\"") != null);
+    try testing.expect(std.mem.find(u8, sym_hist, ":main:src/main.zig") != null);
 
     // dep_graph: prefix and unknown having operator coverage.
     const dep_err = try hint_for(
@@ -2991,7 +2991,7 @@ test "codemode hint: Lua reserved keywords as unquoted table keys get dedicated 
         "query{from=\"messages\", order={desc=\"id\"}}",
         "query: order is a field name or a list of them; use order=\"-id\" or order={\"-id\"}",
     );
-    try testing.expect(std.mem.find(u8, ord_hint, "order=\"-field\"") != null);
+    try testing.expect(std.mem.find(u8, ord_hint, ":order_by(\"-field\")") != null);
 }
 
 test "codemode hint: has_query_prefix ignores query: in body and extra close brace gets hint" {

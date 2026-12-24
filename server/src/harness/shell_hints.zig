@@ -1360,12 +1360,12 @@ test "shell hints: read-only git commands suggest query{} helpers once per subco
     const io = testing.io;
     const status_hint = "hint: db{from=\"status\"} gives repo status without run{}";
     const diff_hint =
-        "hint: db{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") gives diffs without run{}";
-    const log_hint = "hint: db{from=\"commits\", limit=20} gives commit history without run{}";
-    const show_hint = "hint: db{from=\"commits\", rev=...} or " ++
-        "git{show=\"REV:PATH\"} reads commits without run{}";
+        "hint: git{\"diff\", \"HEAD\"} (or db{from=\"diff\"}) gives diffs without run{}";
+    const log_hint = "hint: db{from=\"commits\"}:limit(20) gives commit history without run{}";
+    const show_hint = "hint: db{from=\"commits\"}:where{hash=...} or " ++
+        "git{\"show\", \"REV:PATH\"} reads commits without run{}";
     const blame_hint =
-        "hint: db{from=\"blame\", path=...} gives blame with enclosing symbols without run{}";
+        "hint: git{\"blame\", \"PATH\"} gives blame without run{}";
 
     const positives = [_]struct { command: []const u8, want: []const u8 }{
         .{ .command = "git status", .want = status_hint },
@@ -1509,7 +1509,7 @@ test "shell hints: inline_lua_snippet gives Lua equivalents for python, jq, sed,
 
     const jq_s = try inline_lua_snippet(arena, "jq -r '.name' package.json");
     try testing.expect(
-        std.mem.find(u8, jq_s, "db{from=\"json\", path=\"package.json\"}") != null,
+        std.mem.find(u8, jq_s, "read{path=\"package.json\", json=true}.data") != null,
     );
 
     const sed_r = try inline_lua_snippet(arena, "sed -n '10,20p' src/main.zig");
