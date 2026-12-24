@@ -201,10 +201,11 @@ fn mention_at(text: []const u8, start: u32, symbol_len: u32) Mention {
         const session = len - at >= SESSION_PREFIX.len and
             std.ascii.eqlIgnoreCase(text[at..][0..SESSION_PREFIX.len], SESSION_PREFIX);
         const subagent = strip_subagent_mention_prefix(text[at..]) != null;
+        const secret = strip_secret_query_prefix(text[at..len]) != null;
         while (at < len) {
             const code_point = text_edit.code_point_at(text, at);
             if (is_space(code_point) or code_point == '`') break;
-            if (code_point == ':' and !session and !subagent) {
+            if (code_point == ':' and !session and !subagent and !secret) {
                 // Only a first ASCII drive letter before a slash keeps its colon.
                 const drive = at == mention.path_start + 1 and
                     std.ascii.isAlphabetic(text[mention.path_start]) and at + 1 < len and
@@ -527,6 +528,30 @@ pub fn session_edit(text: []const u8, active: Active, session_id: []const u8) ?E
     edit.caret = mention.start + replace.len;
     return edit;
 }
+/// A vault secret row: inserts the opaque `ymir_cred_<32 hex>` handle when available,
+/// otherwise `@secret:<name>` (or `@vault:<name>` matching the typed prefix).
+pub fn secret_edit(text: []const u8, active: Active, entry: *const SecretEntry) ?Edit {
+    const mention = active.mention;
+    var end = mention.path_end;
+    if (mention.quoted and end < text.len and text[end] == '"') end += 1;
+    var edit: Edit = .{ .count = 1 };
+    const replace = &edit.parts[0];
+    replace.* = .{ .start = mention.start, .end = end };
+    if (entry.handle().len > 0) {
+        replace.put(&.{ entry.handle(), " " });
+    } else {
+        if (entry.name().len == 0) return null;
+        const q = text[mention.path_start..mention.path_end];
+        const prefix = if (q.len >= VAULT_QUERY_PREFIX.len and
+            std.ascii.eqlIgnoreCase(q[0..VAULT_QUERY_PREFIX.len], VAULT_QUERY_PREFIX))
+            VAULT_MENTION_PREFIX
+        else
+            SECRET_MENTION_PREFIX;
+        replace.put(&.{ prefix, entry.name(), " " });
+    }
+    edit.caret = mention.start + replace.len;
+    return edit;
+}
 /// A `#` issue or pull-request trigger span in prompt text.
 pub const ForgeTrigger = struct {
     start: u32,
@@ -798,7 +823,7 @@ pub fn kind_of(word: []const u8) ?Kind {
     return null;
 }
 
-pub const RowKind = enum(u8) { file, kind, symbol, subagent, session, forge };
+pub const RowKind = enum(u8) { file, kind, symbol, subagent, session, forge, secret };
 
 /// A row of the popup: a path, a kind, a declaration, a subagent, a session, or an issue/PR.
 pub const Row = struct {
@@ -807,7 +832,7 @@ pub const Row = struct {
 };
 
 pub const ROWS_MAX = @max(
-    PATHS_MAX + SUBAGENTS_MAX + SESSIONS_MAX,
+    PATHS_MAX + SUBAGENTS_MAX + SESSIONS_MAX + SECRETS_MAX,
     SYMBOLS_MAX,
     std.enums.values(Kind).len,
     issue_pr_search.RESULTS_MAX,
@@ -986,6 +1011,61 @@ pub const SessionEntry = struct {
         return entry.project_bytes[0..entry.project_len];
     }
 };
+/// Maximum vault credential entries kept in the `@secret:` / `@vault:` mention roster.
+pub const SECRETS_MAX = 32;
+pub const SECRET_NAME_BYTES_MAX: usize = 64;
+pub const SECRET_HANDLE_PREFIX = "ymir_cred_";
+pub const SECRET_HANDLE_HEX_BYTES: usize = 32;
+pub const SECRET_HANDLE_BYTES: usize = SECRET_HANDLE_PREFIX.len + SECRET_HANDLE_HEX_BYTES;
+pub const SECRET_MENTION_PREFIX = "@secret:";
+pub const VAULT_MENTION_PREFIX = "@vault:";
+const SECRET_QUERY_PREFIX = "secret:";
+const VAULT_QUERY_PREFIX = "vault:";
+
+/// Owned display and reference facts of one vault credential (value-only, no pointers).
+pub const SecretEntry = struct {
+    name_bytes: [SECRET_NAME_BYTES_MAX]u8 = undefined,
+    name_len: u8 = 0,
+    handle_bytes: [SECRET_HANDLE_BYTES]u8 = undefined,
+    handle_len: u8 = 0,
+
+    pub fn name(entry: *const SecretEntry) []const u8 {
+        return entry.name_bytes[0..entry.name_len];
+    }
+
+    pub fn handle(entry: *const SecretEntry) []const u8 {
+        return entry.handle_bytes[0..entry.handle_len];
+    }
+};
+
+/// Decoupled vault credential snapshot shared with the `@secret:` / `@vault:` mention popup.
+pub const SecretRoster = struct {
+    entries: [SECRETS_MAX]SecretEntry = undefined,
+    count: u8 = 0,
+
+    pub fn clear(roster: *SecretRoster) void {
+        roster.count = 0;
+    }
+
+    pub fn slice(roster: *const SecretRoster) []const SecretEntry {
+        return roster.entries[0..roster.count];
+    }
+
+    pub fn add(roster: *SecretRoster, cred_name: []const u8, cred_handle: []const u8) void {
+        if (roster.count >= SECRETS_MAX) return;
+        if (!is_valid_secret_name(cred_name)) return;
+        if (cred_handle.len > 0 and !is_vault_handle(cred_handle)) return;
+        var entry: SecretEntry = .{};
+        @memcpy(entry.name_bytes[0..cred_name.len], cred_name);
+        entry.name_len = @intCast(cred_name.len);
+        if (cred_handle.len > 0) {
+            @memcpy(entry.handle_bytes[0..cred_handle.len], cred_handle);
+            entry.handle_len = @intCast(cred_handle.len);
+        }
+        roster.entries[roster.count] = entry;
+        roster.count += 1;
+    }
+};
 
 /// Bounded cross-project session snapshot shared with the `@` mention popup.
 pub const SessionRoster = struct {
@@ -1110,6 +1190,7 @@ pub const Menu = struct {
     store: std.ArrayList(u8) = .empty,
     subagents: SubagentRoster = .{},
     sessions: SessionRoster = .{},
+    secrets: SecretRoster = .{},
     /// Unified issue/PR catalog searched by `#`.
     forge: ForgeCatalog = .{},
     /// Ranked hits for the active `#` query.
@@ -1277,6 +1358,22 @@ pub const Menu = struct {
         }
         return null;
     }
+    /// The filter after `@secret:` or `@vault:` when targeting vault credentials; else null.
+    fn secret_query(menu: *const Menu) ?[]const u8 {
+        if (menu.in_selector) return null;
+        const q = menu.query();
+        if (q.len >= SECRET_QUERY_PREFIX.len and
+            std.ascii.eqlIgnoreCase(q[0..SECRET_QUERY_PREFIX.len], SECRET_QUERY_PREFIX))
+        {
+            return q[SECRET_QUERY_PREFIX.len..];
+        }
+        if (q.len >= VAULT_QUERY_PREFIX.len and
+            std.ascii.eqlIgnoreCase(q[0..VAULT_QUERY_PREFIX.len], VAULT_QUERY_PREFIX))
+        {
+            return q[VAULT_QUERY_PREFIX.len..];
+        }
+        return null;
+    }
     /// Looks up a cached 1-based line for `(path, name)` in the last `set_symbols` answer.
     pub fn symbol_line(menu: *const Menu, path_name: []const u8, name: []const u8) ?u32 {
         for (menu.symbols.items) |sym| {
@@ -1339,7 +1436,7 @@ pub const Menu = struct {
         menu.selector_start = if (in_selector) active.selector_start else 0;
         menu.has_path = mention_path_now.len > 0;
         if (menu.dismissed or menu.kind_selector() or menu.subagent_query() != null or
-            menu.session_query() != null) return false;
+            menu.session_query() != null or menu.secret_query() != null) return false;
         if (in_selector and mention_path_now.len > PATH_BYTES_MAX) return false;
         return !menu.asked;
     }
@@ -1478,7 +1575,7 @@ pub const Menu = struct {
     /// The server has not answered the query yet.
     pub fn searching(menu: *const Menu) bool {
         if (menu.in_forge or menu.kind_selector() or menu.subagent_query() != null or
-            menu.session_query() != null) return false;
+            menu.session_query() != null or menu.secret_query() != null) return false;
         if (menu.in_selector) return !menu.symbols_current();
         if (!menu.answered or menu.answered_selector) return true;
         return !std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query());
@@ -1500,6 +1597,9 @@ pub const Menu = struct {
         }
         if (menu.session_query() != null) {
             return if (row_count == 0) "No matching sessions" else null;
+        }
+        if (menu.secret_query() != null) {
+            return if (row_count == 0) "No matching vault secrets" else null;
         }
         if (menu.in_selector) {
             if (!menu.has_path and menu.query().len == 0) return "Type to search symbols";
@@ -1536,6 +1636,7 @@ pub const Menu = struct {
         const pq = path_query_split(typed);
         const wq = menu.subagent_query();
         const sq = menu.session_query();
+        const vq = menu.secret_query();
         var count: u32 = 0;
         if (sq) |sfilter| {
             // Prefix matches on session ID first, then title/project/substring matches.
@@ -1553,6 +1654,30 @@ pub const Menu = struct {
                     if (!session_matches(entry, sfilter)) continue;
                     if (count < ROWS_MAX) {
                         buffer[count] = .{ .kind = .session, .index = @intCast(index) };
+                        count += 1;
+                    }
+                }
+            }
+            return buffer[0..count];
+        }
+        if (vq) |vfilter| {
+            for (menu.secrets.slice(), 0..) |*entry, index| {
+                if (vfilter.len > 0 and
+                    !std.ascii.startsWithIgnoreCase(entry.name(), vfilter)) continue;
+                if (count < ROWS_MAX) {
+                    buffer[count] = .{ .kind = .secret, .index = @intCast(index) };
+                    count += 1;
+                }
+            }
+            if (vfilter.len > 0) {
+                for (menu.secrets.slice(), 0..) |*entry, index| {
+                    if (std.ascii.startsWithIgnoreCase(entry.name(), vfilter)) continue;
+                    const name_hit = std.ascii.findIgnoreCase(entry.name(), vfilter) != null;
+                    const handle_hit = entry.handle().len > 0 and
+                        std.ascii.findIgnoreCase(entry.handle(), vfilter) != null;
+                    if (!name_hit and !handle_hit) continue;
+                    if (count < ROWS_MAX) {
+                        buffer[count] = .{ .kind = .secret, .index = @intCast(index) };
                         count += 1;
                     }
                 }
@@ -1624,7 +1749,9 @@ pub const Menu = struct {
     pub fn visible(menu: *const Menu) bool {
         if (!menu.active or menu.dismissed) return false;
         if (menu.in_forge) return menu.forge_hit_count > 0;
-        if (menu.in_selector or menu.subagent_query() != null or menu.session_query() != null) {
+        if (menu.in_selector or menu.subagent_query() != null or menu.session_query() != null or
+            menu.secret_query() != null)
+        {
             return true;
         }
         var buffer: [ROWS_MAX]Row = undefined;
@@ -1765,6 +1892,7 @@ pub const Menu = struct {
             .file => file_edit(text, active, menu.path(row.index)),
             .subagent => subagent_edit(text, active, menu.subagents.entries[row.index].id()),
             .session => session_edit(text, active, menu.sessions.entries[row.index].id()),
+            .secret => secret_edit(text, active, &menu.secrets.entries[row.index]),
             .kind => if (active.in_selector())
                 selector_edit(text, active, KIND_LABELS.get(kind_at(row.index)), "", false)
             else
@@ -1838,12 +1966,15 @@ pub const Menu = struct {
         const pq = if (!menu.in_selector) path_query_split(menu.query()) else null;
         const wq = menu.subagent_query();
         const sq = menu.session_query();
+        const vq = menu.secret_query();
         const filter = if (menu.kind_selector())
             kind_filter(menu.query())
         else if (wq) |w|
             w
         else if (sq) |s|
             s
+        else if (vq) |v|
+            v
         else if (pq) |q|
             q.rest
         else
@@ -1889,6 +2020,14 @@ pub const Menu = struct {
                     else
                         entry.title();
                     break :session .{ entry.id(), described };
+                },
+                .secret => secret: {
+                    const entry = &menu.secrets.entries[row.index];
+                    const described = if (entry.handle().len > 0)
+                        std.mem.print(&symbol_detail, "vault · {s}", .{entry.handle()}) catch ""
+                    else
+                        "vault secret";
+                    break :secret .{ entry.name(), described };
                 },
                 .kind => .{
                     KIND_LABELS.get(kind_at(row.index)),
@@ -1959,6 +2098,14 @@ pub const Menu = struct {
                     _ = try titan.label(ctx, @src(), titan.command.Icon.message_square.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = .message_square,
+                        .color = .faint_text,
+                        .wrap = .none,
+                    });
+                },
+                .secret => {
+                    _ = try titan.label(ctx, @src(), titan.command.Icon.lock.glyph(), .{
+                        .key = .{ .number = @intCast(index) },
+                        .icon = .lock,
                         .color = .faint_text,
                         .wrap = .none,
                     });
@@ -2036,6 +2183,7 @@ pub const ChipKind = enum(u8) {
     subagent,
     symbol,
     workflow,
+    secret,
 };
 
 pub const WORKFLOW_CHIP_PREFIX = "/workflow:";
@@ -2073,6 +2221,90 @@ fn match_workflow_chip_at(text: []const u8, at: u32) ?u32 {
         if (!ok_after) return null;
     }
     return @intCast(name_end);
+}
+/// Returns true when `tok` is an opaque vault credential handle (`ymir_cred_<32 lowercase hex>`).
+pub fn is_vault_handle(tok: []const u8) bool {
+    if (tok.len != SECRET_HANDLE_BYTES) return false;
+    if (!std.mem.startsWith(u8, tok, SECRET_HANDLE_PREFIX)) return false;
+    for (tok[SECRET_HANDLE_PREFIX.len..]) |c| {
+        const is_lower_hex = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+        if (!is_lower_hex) return false;
+    }
+    return true;
+}
+
+/// Whether `name` is a valid `@secret:<name>` / `@vault:<name>` identifier.
+pub fn is_valid_secret_name(name: []const u8) bool {
+    if (name.len == 0 or name.len > SECRET_NAME_BYTES_MAX) return false;
+    if (!std.ascii.isAlphanumeric(name[0])) return false;
+    for (name[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return false;
+    }
+    return true;
+}
+
+fn secret_mention_prefix_len(text: []const u8) ?usize {
+    if (text.len >= SECRET_MENTION_PREFIX.len and
+        std.ascii.eqlIgnoreCase(text[0..SECRET_MENTION_PREFIX.len], SECRET_MENTION_PREFIX))
+    {
+        return SECRET_MENTION_PREFIX.len;
+    }
+    if (text.len >= VAULT_MENTION_PREFIX.len and
+        std.ascii.eqlIgnoreCase(text[0..VAULT_MENTION_PREFIX.len], VAULT_MENTION_PREFIX))
+    {
+        return VAULT_MENTION_PREFIX.len;
+    }
+    return null;
+}
+
+/// Returns the credential reference name or handle when `tok` is a vault secret chip
+/// (`ymir_cred_<32 lowercase hex>`, `@secret:<name>`, or `@vault:<name>`).
+pub fn secret_chip_name(tok: []const u8) ?[]const u8 {
+    if (is_vault_handle(tok)) return tok;
+    const prefix_len = secret_mention_prefix_len(tok) orelse return null;
+    const body = tok[prefix_len..];
+    if (!is_valid_secret_name(body)) return null;
+    return body;
+}
+
+/// Formats a compact display label for a vault secret chip while keeping the raw token intact.
+pub fn secret_chip_display(tok: []const u8, buf: *[LABEL_BYTES_MAX]u8) []const u8 {
+    if (is_vault_handle(tok)) {
+        const hex = tok[SECRET_HANDLE_PREFIX.len..];
+        return std.mem.print(buf, "secret:{s}…{s}", .{ hex[0..6], hex[hex.len - 4 ..] }) catch tok;
+    }
+    if (secret_chip_name(tok)) |name| {
+        return std.mem.print(buf, "secret:{s}", .{name}) catch name;
+    }
+    return tok;
+}
+
+fn match_secret_chip_at(text: []const u8, at: u32) ?u32 {
+    if (at > 0 and !is_space(code_point_before(text, at))) return null;
+    const rest = text[at..];
+    var end: usize = 0;
+    if (rest.len >= SECRET_HANDLE_BYTES and is_vault_handle(rest[0..SECRET_HANDLE_BYTES])) {
+        end = @as(usize, at) + SECRET_HANDLE_BYTES;
+    } else {
+        const prefix_len = secret_mention_prefix_len(rest) orelse return null;
+        const name_start: usize = @as(usize, at) + prefix_len;
+        var name_end = name_start;
+        while (name_end < text.len and (name_end - name_start) < SECRET_NAME_BYTES_MAX) {
+            const c = text[name_end];
+            if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') break;
+            name_end += 1;
+        }
+        if (name_end == name_start or !std.ascii.isAlphanumeric(text[name_start])) return null;
+        end = name_end;
+    }
+    if (end < text.len) {
+        const after = text[end];
+        const ok_after = std.ascii.isWhitespace(after) or
+            after == ',' or after == '.' or after == ';' or after == ':' or
+            after == '!' or after == '?' or after == ')' or after == ']';
+        if (!ok_after) return null;
+    }
+    return @intCast(end);
 }
 
 /// Path query prefix/rest split for `@../`, `@~/`, `@/`, `@~`, `@..`
@@ -2165,6 +2397,7 @@ fn is_file_chip_path(path: []const u8) bool {
     if (path.len >= SESSION_PREFIX.len and
         std.ascii.eqlIgnoreCase(path[0..SESSION_PREFIX.len], SESSION_PREFIX)) return false;
     if (strip_subagent_mention_prefix(path) != null) return false;
+    if (strip_secret_query_prefix(path) != null) return false;
     return true;
 }
 
@@ -2173,6 +2406,20 @@ fn strip_subagent_mention_prefix(text: []const u8) ?[]const u8 {
         std.ascii.eqlIgnoreCase(text[0..SUBAGENT_MENTION_PREFIX.len], SUBAGENT_MENTION_PREFIX))
     {
         return text[SUBAGENT_MENTION_PREFIX.len..];
+    }
+    return null;
+}
+
+fn strip_secret_query_prefix(text: []const u8) ?[]const u8 {
+    if (text.len >= SECRET_QUERY_PREFIX.len and
+        std.ascii.eqlIgnoreCase(text[0..SECRET_QUERY_PREFIX.len], SECRET_QUERY_PREFIX))
+    {
+        return text[SECRET_QUERY_PREFIX.len..];
+    }
+    if (text.len >= VAULT_QUERY_PREFIX.len and
+        std.ascii.eqlIgnoreCase(text[0..VAULT_QUERY_PREFIX.len], VAULT_QUERY_PREFIX))
+    {
+        return text[VAULT_QUERY_PREFIX.len..];
     }
     return null;
 }
@@ -2366,6 +2613,8 @@ fn chip_start_bytes(triggers: *const state.TriggerTable) [256]bool {
     starts['~'] = true;
     starts[WORKFLOW_CHIP_PREFIX[0]] = true;
     starts[SUBAGENT_REF_PREFIX[0]] = true;
+    starts[SECRET_HANDLE_PREFIX[0]] = true;
+    starts[SECRET_MENTION_PREFIX[0]] = true;
     for (triggers) |row| {
         if (row.action != .files) continue;
         var buffer: [4]u8 = undefined;
@@ -2405,6 +2654,17 @@ pub fn scan_inline_chips(
                         .range = .{ .start = at, .end = end },
                         .kind = .workflow,
                         .from_mention = false,
+                    });
+                }
+                at = end;
+                continue;
+            }
+            if (match_secret_chip_at(text, at)) |end| {
+                if (out.items.len < INLINE_CHIPS_MAX) {
+                    try out.append(gpa, .{
+                        .range = .{ .start = at, .end = end },
+                        .kind = .secret,
+                        .from_mention = text[at] == '@',
                     });
                 }
                 at = end;
@@ -2572,6 +2832,16 @@ pub fn next_inline_chip(
                 const editing = if (caret) |c| c > at and c < end else false;
                 if (at >= from and !editing) {
                     return .{ .range = .{ .start = at, .end = end }, .kind = .workflow };
+                }
+                at = end;
+                continue;
+            }
+            if (match_secret_chip_at(text, at)) |end| {
+                const popup_here = text[at] == '@' and
+                    (if (active_popup_start) |p| p == at else false);
+                const editing = if (caret) |c| c > at and c < end else false;
+                if (at >= from and !popup_here and !editing) {
+                    return .{ .range = .{ .start = at, .end = end }, .kind = .secret };
                 }
                 at = end;
                 continue;
@@ -2986,7 +3256,7 @@ pub const Tokens = struct {
                 .diff => "diff",
                 .file => "file",
                 .paste => "paste",
-                .text, .image, .subagent, .symbol, .workflow => if (std.mem.startsWith(
+                .text, .image, .subagent, .symbol, .workflow, .secret => if (std.mem.startsWith(
                     u8,
                     body,
                     ">",

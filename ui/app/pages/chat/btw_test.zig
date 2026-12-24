@@ -865,3 +865,56 @@ test "btw: waiting jump, assoc popover, crumb Enter leave /btw and bg status cle
     try testing.expect(app.btw.failed_of("s_main"));
     try testing.expectEqual(sidebar.RowStatus.failed, sidebar.btw_row_status(&app, 0));
 }
+
+test "btw: background side-chat transitions emit notices respecting focus and attention_only" {
+    const Btw = @import("Btw.zig");
+    var btw: Btw = .{};
+    try btw.set("s_main", "b_side");
+
+    // Running -> idle emits .done when focused on main thread (not b_side) and !attention_only.
+    try testing.expect(btw.set_status("b_side", .running));
+    try testing.expect(btw.set_status("b_side", .idle));
+    const done_notice = btw.take_notice("s_main", false);
+    try testing.expect(done_notice != null);
+    try testing.expectEqual(Btw.NoticeKind.done, done_notice.?.kind);
+    try testing.expectEqualStrings("b_side", done_notice.?.side());
+    // Consumed once.
+    try testing.expectEqual(@as(?Btw.Notice, null), btw.take_notice("s_main", false));
+
+    // Normal completion is suppressed when attention_only is true.
+    try testing.expect(btw.set_status("b_side", .running));
+    try testing.expect(btw.set_status("b_side", .idle));
+    try testing.expectEqual(@as(?Btw.Notice, null), btw.take_notice("s_main", true));
+
+    // Failure notifies even when attention_only is true.
+    try testing.expect(btw.set_status("b_side", .running));
+    btw.set_failed("b_side", true);
+    const fail_notice = btw.take_notice("s_main", true);
+    try testing.expect(fail_notice != null);
+    try testing.expectEqual(Btw.NoticeKind.failed, fail_notice.?.kind);
+
+    // Waiting for input notifies even when attention_only is true.
+    btw.set_waiting("b_side", true);
+    const wait_notice = btw.take_notice("other_session", true);
+    try testing.expect(wait_notice != null);
+    try testing.expectEqual(Btw.NoticeKind.input, wait_notice.?.kind);
+
+    // Focused on the side session itself suppresses background /btw notice.
+    try testing.expect(btw.set_status("b_side", .running));
+    try testing.expect(btw.set_status("b_side", .idle));
+    try testing.expectEqual(@as(?Btw.Notice, null), btw.take_notice("b_side", false));
+}
+test "btw: clear_notice drops focused side-session notice before switching back to main" {
+    const Btw = @import("Btw.zig");
+    var btw: Btw = .{};
+    try btw.set("s_main", "b_side");
+
+    // Focused side session fails and opens a request: pending_notice is set on the same frame
+    // that the foreground session alert fires, so clear_notice(cur) must drop it unconditionally.
+    btw.set_attention("b_side", true, true);
+    btw.clear_notice("b_side");
+
+    // Switching back to main must not emit a spurious background alert for the already-viewed event.
+    try testing.expectEqual(@as(?Btw.Notice, null), btw.take_notice("s_main", false));
+    try testing.expectEqual(@as(?Btw.Notice, null), btw.take_notice("s_main", true));
+}

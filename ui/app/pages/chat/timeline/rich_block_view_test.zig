@@ -417,3 +417,61 @@ test "rich_block_view: timeline selection does not steal Export PNG or Copy clic
     try expect(has(testing.clipboard_text(), "\"Latency\""));
     try equal(null, screen.view.selection.anchor);
 }
+
+test "rich_block_view: sticky_copy_offset clamps for un-scrolled, mid-scrolled, and near-bottom" {
+    // Un-scrolled: block top inside viewport -> offset 0.
+    try equal(@as(f32, 0), rich_view.sticky_copy_offset(100, 400, 0, 300, 24));
+    // Mid-scrolled: block top above viewport -> sticks to viewport top.
+    try equal(@as(f32, 120), rich_view.sticky_copy_offset(-120, 400, 0, 300, 24));
+    // Non-zero viewport top: sticks to viewport_top.
+    try equal(@as(f32, 30), rich_view.sticky_copy_offset(20, 400, 50, 350, 24));
+    // Near-bottom: clamped to block_height - button_height so it never spills outside the block.
+    try equal(@as(f32, 376), rich_view.sticky_copy_offset(-390, 400, 0, 300, 24));
+    // Block shorter than or equal to button: always 0.
+    try equal(@as(f32, 0), rich_view.sticky_copy_offset(-50, 20, 0, 300, 24));
+}
+test "rich_block_view: sticky Copy button stays inside visible viewport when scrolled" {
+    var screen: Screen = .{};
+    defer screen.deinit();
+    const body = CHART ++ "\n\nLine 1\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n\nLine 6\n\nLine 7\n\nLine 8\n\nLine 9\n\nLine 10";
+    try screen.load(body, .completed);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    // Use a short viewport so the chart block extends past the top when scrolled.
+    var testing: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 220 }, 1));
+    defer testing.deinit();
+    _ = try testing.settle(ctx, &screen);
+    // Timeline starts at the tail; scroll up toward the chart so its top edge is above 0
+    // while its lower slice stays visible inside [0, 220].
+    var scrolled = false;
+    var step: usize = 0;
+    while (step < 12) : (step += 1) {
+        const card = box_of(ctx, "rich_block") catch null;
+        if (card) |box| {
+            if (box.y < -10 and box.y + box.height > 60) {
+                scrolled = true;
+                break;
+            }
+        }
+        try testing.push(.{ .wheel = .{
+            .position = .{ .x = 320, .y = 110 },
+            .delta = .{ .x = 0, .y = 2 },
+        } });
+        _ = try testing.settle(ctx, &screen);
+    }
+    try expect(scrolled);
+    const card_after = try box_of(ctx, "rich_block");
+    try expect(card_after.y < 0);
+    try expect(card_after.y + card_after.height > 0);
+    // Hover the visible slice of the rich block so the sticky Copy button renders.
+    const hover_y = @max(card_after.y, 0) + 20;
+    try testing.push(.{ .motion = .{
+        .position = .{ .x = card_after.x + 20, .y = hover_y },
+    } });
+    _ = try testing.settle(ctx, &screen);
+    const copy_box = try box_of(ctx, "copy_rich_block");
+    try expect(copy_box.y > card_after.y);
+    try expect(copy_box.y >= 0);
+    try expect(copy_box.y + copy_box.height <= 220);
+    try expect(copy_box.y + copy_box.height <= card_after.y + card_after.height);
+}

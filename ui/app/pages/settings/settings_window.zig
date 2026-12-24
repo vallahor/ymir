@@ -549,6 +549,7 @@ pub const Window = struct {
             .general => .{
                 .start_at = client_settings.start_at != .cwd,
                 .notify = client_settings.notify != .flash,
+                .notify_attention_only = client_settings.notify_attention_only,
                 .ask = client_settings.ask != .on,
             },
             .appearance => .{
@@ -631,6 +632,7 @@ pub const Window = struct {
                 .general => {
                     client_settings.start_at = .cwd;
                     client_settings.notify = .flash;
+                    client_settings.notify_attention_only = false;
                     client_settings.ask = .on;
                     ctx.refresh(@src());
                 },
@@ -2112,6 +2114,7 @@ fn reset_scope(entry: *const Entry) wire.WriteScope {
 const LocalDiffs = struct {
     start_at: bool = false,
     notify: bool = false,
+    notify_attention_only: bool = false,
     ask: bool = false,
     chat_width: bool = false,
     rail_hidden: bool = false,
@@ -2156,6 +2159,7 @@ const LocalDiffs = struct {
     const LABELS = [_][]const u8{
         "Start at",
         "When the agent needs you or is done",
+        "Only when attention is needed",
         "Questions",
         "Layout",
         "Turn outline",
@@ -2204,6 +2208,7 @@ const LocalDiffs = struct {
         return .{
             diffs.start_at,
             diffs.notify,
+            diffs.notify_attention_only,
             diffs.ask,
             diffs.chat_width,
             diffs.rail_hidden,

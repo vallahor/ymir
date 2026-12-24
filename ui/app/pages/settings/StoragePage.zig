@@ -11,9 +11,11 @@ const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
 
 pub const Size = union(enum) { bytes: u64, missing, unreadable, limit };
-pub const Sizes = struct { state: Size, pastes: Size };
-/// A folder of the page: the global state root, its `pastes` folder.
+pub const Sizes = struct { state: Size, pastes: Size, tool_outputs: ?Size = null };
+/// A folder of the page that can be revealed on disk: the global state root, or its `pastes` folder.
 pub const Item = enum { sessions, pastes };
+/// Storage rows shown on the page.
+const Row = enum { sessions, pastes, tool_outputs };
 
 /// Finished threshold: untouched for 6 hours (reference: src/gui/app_disk.odin:26 WT_IDLE_S).
 pub const WORKTREE_IDLE_S: i64 = 6 * 3600;
@@ -84,7 +86,7 @@ pub const Worktree = struct {
 
 /// What a Delete or Remove click takes from the disk: the old pasted texts, every finished
 /// worktree, or one worktree by its place in the list.
-const Removal = union(enum) { pastes, finished, worktree: u8 };
+const Removal = union(enum) { pastes, tool_outputs, finished, worktree: u8 };
 
 pub const WorktreesState = enum(u8) { idle, requested, ready, busy };
 
@@ -94,6 +96,8 @@ state: union(enum) { idle, requested, measuring, ready: Sizes } = .idle,
 show: ?Item = null,
 /// Delete the pasted texts older than a day, asked by a click.
 drop: bool = false,
+/// Prune old cached tool outputs, asked by a click.
+prune_tools: bool = false,
 worktrees_state: WorktreesState = .idle,
 worktrees_buf: [WORKTREES_MAX]Worktree = undefined,
 worktrees_len: u8 = 0,
@@ -114,6 +118,10 @@ pub fn take_drop(page: *StoragePage) bool {
     defer page.drop = false;
     return page.drop;
 }
+pub fn take_prune_tools(page: *StoragePage) bool {
+    defer page.prune_tools = false;
+    return page.prune_tools;
+}
 
 pub fn take_worktrees_refresh(page: *StoragePage) bool {
     if (page.worktrees_state != .requested) return false;
@@ -126,7 +134,7 @@ pub fn set_worktrees(page: *StoragePage, entries: []const Worktree) void {
     @memcpy(page.worktrees_buf[0..count], entries[0..count]);
     page.worktrees_len = @intCast(count);
     page.worktrees_state = .ready;
-    if (page.asked) |asked| if (asked != .pastes) {
+    if (page.asked) |asked| if (asked != .pastes and asked != .tool_outputs) {
         page.asked = null;
     };
 }
@@ -173,12 +181,13 @@ pub fn draw(page: *StoragePage, ctx: *titan.Context) titan.context.Error!void {
         .requested, .measuring => null,
         .ready => |sizes| sizes,
     };
-    for (std.enums.values(Item)) |item| {
+    for (std.enums.values(Row)) |item| {
         const size: ?Size = if (sizes) |found| switch (item) {
             .sessions => found.state,
             .pastes => found.pastes,
+            .tool_outputs => found.tool_outputs,
         } else null;
-        try page.row(ctx, item, size);
+        try page.row(ctx, item, size, sizes != null);
     }
     if (try titan.Button.wide(ctx, @src(), "Refresh sizes", .{ .tag = "storage_refresh" })) {
         page.state = .requested;
@@ -199,6 +208,11 @@ fn draw_question(page: *StoragePage, ctx: *titan.Context) titan.context.Error!vo
             "Delete pasted texts?",
             "Delete",
             "The pasted texts older than a day are deleted. You cannot undo this.",
+        },
+        .tool_outputs => .{
+            "Prune old tool outputs?",
+            "Prune",
+            "Old cached tool outputs are removed. Active sessions stay intact. You cannot undo this.",
         },
         .finished => blk: {
             const done = page.finished_total();
@@ -237,6 +251,7 @@ fn draw_question(page: *StoragePage, ctx: *titan.Context) titan.context.Error!vo
     if (choice != .action) return;
     switch (asked) {
         .pastes => page.drop = true,
+        .tool_outputs => page.prune_tools = true,
         .finished => for (page.worktrees()) |entry| {
             if (entry.finished()) page.queue_cleanup(entry.run_id());
         },
@@ -347,27 +362,37 @@ pub fn disk_idle(buffer: *[24]u8, seconds: i64) []const u8 {
     return std.mem.print(buffer, "{d} d", .{@divTrunc(s, 86400)}) catch "2 d";
 }
 
-fn row(page: *StoragePage, ctx: *titan.Context, item: Item, size: ?Size) titan.context.Error!void {
+fn row(
+    page: *StoragePage,
+    ctx: *titan.Context,
+    item: Row,
+    size: ?Size,
+    ready: bool,
+) titan.context.Error!void {
     const key: titan.id.Key = .{ .number = @backingInt(item) };
     _ = try SettingsRow.new(switch (item) {
         .sessions => "Sessions",
         .pastes => "Pasted texts",
+        .tool_outputs => "Old tool outputs",
     })
         .key(key)
         .description(switch (item) {
             .sessions => "Your chats. ymir never deletes them; delete old ones in Finder.",
             .pastes => "Long pastes saved as files for the agent to read. " ++
                 "Delete keeps the last day's.",
+            .tool_outputs => "Cached tool outputs from finished turns. Prune removes old entries.",
         })
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: [32]u8 = undefined;
-    const value = if (size) |found| switch (found) {
+    const value = if (!ready)
+        "Measuring…"
+    else if (size) |found| switch (found) {
         .bytes => |bytes| size_text(&buffer, bytes),
         .missing => "None",
         .unreadable => "Cannot read folder",
         .limit => "Folder exceeds scan limit",
-    } else "Measuring…";
+    } else "Stored in sessions";
     _ = try titan.label(ctx, @src(), value, .{ .key = key, .role = .small, .color = .muted });
     const bytes: u64 = if (size) |found| switch (found) {
         .bytes => |bytes| bytes,
@@ -380,14 +405,28 @@ fn row(page: *StoragePage, ctx: *titan.Context, item: Item, size: ?Size) titan.c
             ctx.refresh(@src());
         }
     }
-    if (exists) {
-        const tag = switch (item) {
-            .sessions => "storage_show_sessions",
-            .pastes => "storage_show_pastes",
-        };
-        if (try titan.Button.wide(ctx, @src(), "Show", .{ .key = key, .tag = tag })) {
-            page.show = item;
+    const can_prune_tools = ready and (size == null or bytes > 0);
+    if (item == .tool_outputs and can_prune_tools) {
+        if (try titan.Button.wide(ctx, @src(), "Prune", .{ .tag = "storage_prune_tools" })) {
+            page.asked = .tool_outputs;
             ctx.refresh(@src());
+        }
+    }
+    const show_item: ?Item = switch (item) {
+        .sessions => .sessions,
+        .pastes => .pastes,
+        .tool_outputs => null,
+    };
+    if (exists) {
+        if (show_item) |target| {
+            const tag = switch (target) {
+                .sessions => "storage_show_sessions",
+                .pastes => "storage_show_pastes",
+            };
+            if (try titan.Button.wide(ctx, @src(), "Show", .{ .key = key, .tag = tag })) {
+                page.show = target;
+                ctx.refresh(@src());
+            }
         }
     }
 }
@@ -434,4 +473,42 @@ test "storage page: worktrees refresh, list storage, and cleanup queue" {
     try std.testing.expectEqual(@as(usize, 1), queued.len);
     try std.testing.expectEqualStrings("run_1", queued[0]);
     try std.testing.expectEqual(@as(usize, 0), page.take_cleanup_runs(&out).len);
+}
+
+test "storage page: old tool outputs confirmation and prune action dispatch" {
+    // Also covers the live StorageJob default where tool_outputs is null (unmeasured on disk).
+    var page: StoragePage = .{
+        .state = .{ .ready = .{
+            .state = .{ .bytes = 4096 },
+            .pastes = .missing,
+        } },
+    };
+    try std.testing.expect(!page.take_prune_tools());
+    const ctx = try titan.Context.create(std.testing.allocator, .{});
+    defer ctx.destroy(std.testing.allocator);
+    var t: titan.testing.Testing = .init(
+        std.testing.allocator,
+        .pixels(.{ .width = 640, .height = 480 }, 1),
+    );
+    defer t.deinit();
+    const Host = struct {
+        p: *StoragePage,
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
+            var tree = titan.elements.open(c);
+            defer tree.close();
+            const col = try tree.begin(c, titan.elements.div().flex_col().w(.grow).h(.grow));
+            defer col.end(c);
+            try self.p.draw(c);
+        }
+    };
+    var host: Host = .{ .p = &page };
+    _ = try t.settle(ctx, &host);
+    try t.click_tag(ctx, "storage_prune_tools");
+    _ = try t.settle(ctx, &host);
+    try std.testing.expect(page.asked != null and page.asked.? == .tool_outputs);
+    try t.click_tag(ctx, "storage_confirm_yes");
+    _ = try t.settle(ctx, &host);
+    try std.testing.expect(page.asked == null);
+    try std.testing.expect(page.take_prune_tools());
+    try std.testing.expect(!page.take_prune_tools());
 }

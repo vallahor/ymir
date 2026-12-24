@@ -1197,3 +1197,22 @@ test "state: the codemode preference beside the theme ids" {
     try testing.expectEqualStrings("file:Custom.json", again.settings.theme_code);
     try testing.expect(!contains(data, "codemode_preferred"));
 }
+
+test "state: notify_attention_only defaults false and round-trips" {
+    var empty = try parse_text("{\"version\":1}");
+    defer empty.deinit(gpa);
+    try testing.expect(!empty.settings.notify_attention_only);
+
+    var enabled = try parse_text(
+        \\{"version":1,"settings":{"notify":"system","notify_attention_only":true}}
+    );
+    defer enabled.deinit(gpa);
+    try testing.expectEqual(.system, enabled.settings.notify);
+    try testing.expect(enabled.settings.notify_attention_only);
+
+    const data = try state_file.marshal(gpa, &enabled);
+    defer gpa.free(data);
+    var again = try parse_text(data);
+    defer again.deinit(gpa);
+    try testing.expect(again.settings.notify_attention_only);
+}

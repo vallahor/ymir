@@ -1112,3 +1112,27 @@ test "ask card: the first painted frame of a question has its final height" {
     try expect_one_step(&screen, second);
     try testing.expectEqual(first, try rect_of(&screen, "ask_card"));
 }
+
+test "ask card: collect_typed_text returns empty when nothing typed and preserves text on cancel" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.feed(THREE);
+    try screen.settle();
+
+    // Nothing typed yet -> empty string.
+    const empty = try screen.app.card.ask.collect_typed_text(gpa);
+    defer gpa.free(empty);
+    try testing.expectEqualStrings("", empty);
+
+    // Pre-populate composer draft, type custom text in AskCard, then cancel with Escape.
+    screen.app.composer.set_text("existing draft");
+    screen.app.card.ask.insert("custom answer note");
+    const collected = try screen.app.card.ask.collect_typed_text(gpa);
+    defer gpa.free(collected);
+    try testing.expectEqualStrings("custom answer note", collected);
+
+    try screen.t.press_key(.escape, .none);
+    try screen.settle();
+    try testing.expectEqualStrings("existing draft\ncustom answer note", screen.app.composer.text());
+}

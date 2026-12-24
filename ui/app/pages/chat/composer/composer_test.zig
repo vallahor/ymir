@@ -3700,3 +3700,104 @@ test "session export: perform_session_export writes markdown file and pushes toa
     try testing.expect(std.mem.find(u8, content, "Export me") != null);
     try testing.expect(std.mem.find(u8, content, "Exported reply") != null);
 }
+
+test "composer: vault secret handle mentions and opaque handle chips" {
+    const mention = @import("mention.zig");
+    const state_file = @import("../../../state/state.zig");
+    const valid_handle = "ymir_cred_0123456789abcdef0123456789abcdef";
+    const bad_handle_upper = "ymir_cred_0123456789ABCDEF0123456789abcdef";
+    const bad_handle_short = "ymir_cred_0123456789abcdef";
+
+    try testing.expect(mention.is_vault_handle(valid_handle));
+    try testing.expect(!mention.is_vault_handle(bad_handle_upper));
+    try testing.expect(!mention.is_vault_handle(bad_handle_short));
+
+    try testing.expectEqualStrings(valid_handle, mention.secret_chip_name(valid_handle).?);
+    try testing.expectEqualStrings("db_prod", mention.secret_chip_name("@secret:db_prod").?);
+    try testing.expectEqualStrings("stripe-key", mention.secret_chip_name("@vault:stripe-key").?);
+    try testing.expectEqual(@as(?[]const u8, null), mention.secret_chip_name("@secret:"));
+
+    // Decoupled SecretRoster populates @secret: / @vault: popup rows and edits cleanly.
+    var menu: mention.Menu = .{};
+    defer menu.deinit(gpa);
+    menu.secrets.add("db_prod", valid_handle);
+    menu.secrets.add("api_key", "");
+
+    const text_secret = "use @secret:db";
+    _ = menu.follow(text_secret, @intCast(text_secret.len));
+    try testing.expect(menu.visible());
+    try testing.expect(!menu.searching());
+    var rows_buf: [mention.ROWS_MAX]mention.Row = undefined;
+    const rows = menu.rows(&rows_buf);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(mention.RowKind.secret, rows[0].kind);
+    const edit_handle = menu.edit_of(text_secret, @intCast(text_secret.len), rows[0]).?;
+    try testing.expectEqualStrings(valid_handle ++ " ", edit_handle.parts[0].text());
+
+    const text_vault = "use @vault:api";
+    _ = menu.follow(text_vault, @intCast(text_vault.len));
+    const vrows = menu.rows(&rows_buf);
+    try testing.expectEqual(@as(usize, 1), vrows.len);
+    const edit_named = menu.edit_of(text_vault, @intCast(text_vault.len), vrows[0]).?;
+    try testing.expectEqualStrings("@vault:api_key ", edit_named.parts[0].text());
+
+    // Inline chip scanner detects both pasted opaque handles and @secret:/@vault: mentions.
+    const prompt = "deploy with " ++ valid_handle ++ " and @secret:db_prod";
+    var chips: std.ArrayList(mention.CachedInlineChip) = .empty;
+    defer chips.deinit(gpa);
+    const subagents: mention.SubagentRoster = .{};
+    try mention.scan_inline_chips(gpa, &chips, prompt, &state_file.TRIGGERS_DEFAULT, &subagents);
+    try testing.expectEqual(mention.ChipKind.secret, chips.items[0].kind);
+    try testing.expectEqualStrings(valid_handle, prompt[chips.items[0].range.start..chips.items[0].range.end]);
+    try testing.expectEqual(mention.ChipKind.secret, chips.items[1].kind);
+    try testing.expectEqualStrings("@secret:db_prod", prompt[chips.items[1].range.start..chips.items[1].range.end]);
+    try testing.expect(!chips.items[0].from_mention);
+    try testing.expect(chips.items[1].from_mention);
+
+    // Typing @secret:d with the popup open must not collapse into an inline chip.
+    const typing = "@secret:d";
+    var cache: mention.InlineChipCache = .{};
+    defer cache.deinit(gpa);
+    try cache.sync(gpa, typing, &state_file.TRIGGERS_DEFAULT, &subagents);
+    try testing.expectEqual(
+        @as(?mention.InlineChip, null),
+        cache.next_from(0, 0, @intCast(typing.len)),
+    );
+    try testing.expectEqual(
+        @as(?mention.InlineChip, null),
+        mention.next_inline_chip(typing, 0, &state_file.TRIGGERS_DEFAULT, &subagents, 0, @intCast(typing.len)),
+    );
+    const closed_chip = cache.next_from(0, null, @intCast(typing.len)).?;
+    try testing.expectEqual(mention.ChipKind.secret, closed_chip.kind);
+
+    // SecretRoster rejects invalid names that cannot form a valid @secret:<name> token.
+    var bad_roster: mention.SecretRoster = .{};
+    bad_roster.add("bad name", "");
+    bad_roster.add("-leading", "");
+    bad_roster.add("a/b", "");
+    try testing.expectEqual(@as(usize, 0), bad_roster.slice().len);
+    bad_roster.add("api-key.1", "");
+    try testing.expectEqual(@as(usize, 1), bad_roster.slice().len);
+
+    // Mixed-case @Secret: / @VAULT: prefixes match consistently with query detection.
+    try testing.expectEqualStrings("db_prod", mention.secret_chip_name("@Secret:db_prod").?);
+    try testing.expectEqualStrings("api_key", mention.secret_chip_name("@VAULT:api_key").?);
+    chips.clearRetainingCapacity();
+    try mention.scan_inline_chips(
+        gpa,
+        &chips,
+        "Use @Secret:db_prod and @VAULT:api_key",
+        &state_file.TRIGGERS_DEFAULT,
+        &subagents,
+    );
+    try testing.expectEqual(@as(usize, 2), chips.items.len);
+    try testing.expectEqual(mention.ChipKind.secret, chips.items[0].kind);
+    try testing.expectEqual(mention.ChipKind.secret, chips.items[1].kind);
+    // Serialization via Tokens.expand preserves exact handle and reference text verbatim.
+    var tokens: mention.Tokens = .{};
+    defer tokens.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const expanded = try tokens.expand(arena_state.allocator(), prompt);
+    try testing.expectEqualStrings(prompt, expanded);
+}

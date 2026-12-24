@@ -147,6 +147,7 @@ pub const Settings = struct {
     send: SendKey = .enter,
     word_edit_mode: WordEditMode = .granular,
     notify: NotifyMode = .flash,
+    notify_attention_only: bool = false,
     ask: AskMode = .on,
     triggers: TriggerTable = TRIGGERS_DEFAULT,
     ui_font: i32 = 14,

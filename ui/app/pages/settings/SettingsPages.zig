@@ -106,6 +106,7 @@ pub const ClientSettings = struct {
     start_at: StartAt = .cwd,
     notify: state.NotifyMode = .flash,
     notify_env: bool = false,
+    notify_attention_only: bool = false,
     ask: state.AskMode = .on,
     chat_width: state.ChatWidth = .comfortable,
     rail_hidden: bool = false,
@@ -299,6 +300,20 @@ pub fn draw_general(
         .show(ctx, @src()))
     {
         cs.notify = @fromBackingInt(@intCast(@as(u8, @intCast(notify_idx))));
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
+    const attention_row = try SettingsRow.new("Only when attention is needed")
+        .description("Skip alerts for normal completed turns; still notify for approvals, questions, and failures")
+        .dirty(cs.notify_attention_only)
+        .begin(ctx, @src());
+    if (attention_row.reset) {
+        cs.notify_attention_only = false;
+        ctx.refresh(@src());
+    }
+    if (try titan.Toggle.draw(ctx, @src(), "", &cs.notify_attention_only, .{
+        .tag = "set_notify_attention_only",
+    })) {
         ctx.refresh(@src());
     }
     SettingsRow.end(ctx);
@@ -1147,7 +1162,7 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
 
     const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var screen: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
+    var screen: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1800 }, 1));
     defer screen.deinit();
 
     var hidden_projects: state.StringList = .empty;
@@ -1206,6 +1221,7 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
     };
     _ = try screen.settle(ctx, &probe);
     try testing.expect(ctx.find_tag("set_notify") != null);
+    try testing.expect(ctx.find_tag("set_notify_attention_only") != null);
     try testing.expect(ctx.find_tag("set_chat_width") != null);
     try testing.expect(ctx.find_tag("set_images") != null);
     try testing.expect(ctx.find_tag("set_images_full_res") != null);

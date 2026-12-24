@@ -375,6 +375,7 @@ pub const NotifySnap = struct {
     aborted: bool = false,
     failed: bool = false,
     exited: bool = false,
+    attention_only: bool = false,
 };
 
 /// Attention event emitted by `notify_step` (src/gui/app_dialogs.odin:550).
@@ -412,11 +413,11 @@ pub fn notify_step(w: *NotifyWatch, now: NotifySnap, ms: u64) NotifyKind {
         w.done_at = 0;
         if (now.failed and !now.aborted) {
             kind = .failed;
-        } else if (!now.aborted) {
+        } else if (!now.aborted and !now.attention_only) {
             w.done_at = ms +| NOTIFY_DONE_MS;
         }
     }
-    if (now.busy) w.done_at = 0;
+    if (now.busy or now.attention_only) w.done_at = 0;
     if (now.dialogs > prev.dialogs) kind = .input;
     if (kind == .none and w.done_at != 0 and ms >= w.done_at) {
         w.done_at = 0;

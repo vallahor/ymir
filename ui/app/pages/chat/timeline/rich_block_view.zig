@@ -95,6 +95,9 @@ pub const Options = struct {
     focus: bool = false,
     show_toolbar: bool = true,
     export_request: ?*?ExportRequest = null,
+    viewport_top: ?f32 = null,
+    viewport_bottom: ?f32 = null,
+    moved: bool = false,
 };
 
 const WHEEL_EVENTS_MAX = 4096;
@@ -224,33 +227,132 @@ pub fn draw(
     return .{ .card = card, .wheel = wheel };
 }
 
+/// Computes the vertical offset (relative to `block_top`) for a sticky Copy toolbar
+/// of height `button_height` inside a block spanning `[block_top, block_top + block_height]`
+/// within a viewport band `[viewport_top, viewport_bottom]`.
+/// Clamps into `[0, max(0, block_height - button_height)]` so the button stays reachable at
+/// the top-right of the visible slice without overlapping the bottom edge or spilling out.
+pub fn sticky_copy_offset(
+    block_top: f32,
+    block_height: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    button_height: f32,
+) f32 {
+    if (block_height <= button_height) return 0;
+    const max_offset = block_height - button_height;
+    const visible_top = @max(block_top, viewport_top);
+    const visible_bottom = @min(block_top + block_height, viewport_bottom);
+    if (visible_bottom <= visible_top) {
+        return if (block_top < viewport_top) max_offset else 0;
+    }
+    const desired = visible_top - block_top;
+    const visible_cap = @max(0, visible_bottom - block_top - button_height);
+    return std.math.clamp(desired, 0, @min(max_offset, visible_cap));
+}
+
 fn toolbar(
     ctx: *Context,
     card: titan.Id,
     options: Options,
     extent: f32,
 ) titan.context.Error!bool {
+    const StickyState = struct {
+        card_y: f32 = std.math.nan(f32),
+    };
+    const sticky_state = try ctx.state(StickyState, card, 1, .{});
     const tab = try ctx.tab_stop(card, .stop, 0);
-    const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
+    const target_opt = ctx.target_of(card);
+    const hovered = if (target_opt) |target| ctx.hovered(target) else false;
+    const vp_top = options.viewport_top orelse 0;
+    const vp_bottom = options.viewport_bottom orelse ctx.metrics.size.height;
+    const sticky_y: f32, const visible: bool = if (target_opt) |target| blk: {
+        const block_h = if (target.box.height > 0) target.box.height else options.height;
+        const is_vis = target.box.y + block_h > vp_top and target.box.y < vp_bottom;
+        const moved_card = std.math.isNan(sticky_state.card_y) or
+            @abs(target.box.y - sticky_state.card_y) > 0.5;
+        if (options.moved or moved_card) {
+            sticky_state.card_y = target.box.y;
+            ctx.refresh(@src());
+        }
+        break :blk .{
+            sticky_copy_offset(target.box.y, block_h, vp_top, vp_bottom, extent),
+            is_vis,
+        };
+    } else blk: {
+        if (options.moved) ctx.refresh(@src());
+        break :blk .{ 0, false };
+    };
     const row = try ctx.make_id(@src(), .none);
+    const float_sticky = sticky_y > 0 and visible;
     var tree = elements.open(ctx);
     defer tree.close();
-    var open_row = try tree.begin(ctx, div().with_id(row).w(.grow).h(.{ .fixed = extent })
-        .items_center());
+    if (float_sticky) {
+        const spacer = try tree.begin(ctx, div().w(.grow).h(.{ .fixed = extent }));
+        spacer.end(ctx);
+        try open_clipped_float(ctx, row, .{
+            .width = .{ .fixed = options.width },
+            .height = .{ .fixed = extent },
+            .align_y = .center,
+        }, sticky_y, true, ctx.layer.z() + 1);
+        defer close_clipped_float(ctx);
+        return toolbar_buttons(ctx, row, options, hovered, tab.focused, tab.activated);
+    }
+    var open_row = try tree.begin(
+        ctx,
+        div().with_id(row).w(.grow).h(.{ .fixed = extent }).items_center(),
+    );
     defer open_row.end(ctx);
+    return toolbar_buttons(ctx, row, options, hovered, tab.focused, tab.activated);
+}
+
+fn close_clipped_float(ctx: *Context) void {
+    ctx.close();
+}
+
+fn open_clipped_float(
+    ctx: *Context,
+    id: titan.Id,
+    box: titan.element.BoxOptions,
+    offset_y: f32,
+    passthrough: bool,
+    z_index: i16,
+) titan.context.Error!void {
+    var decl = titan.element.box_declaration(ctx, box);
+    decl.floating = .{
+        .attach_to = .parent,
+        .attach_points = .{ .element = .left_top, .parent = .left_top },
+        .clip_to = .attached_parent,
+        .offset = .{ .x = 0, .y = offset_y },
+        .pointer_capture_mode = if (passthrough) .passthrough else .capture,
+        .z_index = z_index,
+    };
+    try ctx.open(id, decl, .{});
+}
+
+fn toolbar_buttons(
+    ctx: *Context,
+    row: titan.Id,
+    options: Options,
+    hovered: bool,
+    tab_focused: bool,
+    tab_activated: bool,
+) titan.context.Error!bool {
     const copy_src = @src();
     const copy_id = titan.id.make(row, copy_src, .none);
     const export_src = @src();
     const export_id = titan.id.make(row, export_src, .none);
     const active = ctx.capture == copy_id or ctx.focus == copy_id or
         ctx.capture == export_id or ctx.focus == export_id;
-    if (!hovered and !tab.focused and !options.focus and !active) return false;
-    try open_row.lower(ctx, div().w(.grow).h(.grow));
+    if (!hovered and !tab_focused and !options.focus and !active) return false;
+    var row_tree = elements.open(ctx);
+    defer row_tree.close();
+    try row_tree.lower(ctx, div().w(.grow).h(.grow));
     const clicked = try titan.Button.wide(ctx, copy_src, "Copy", .{
         .tag = "copy_rich_block",
         .size = .compact,
     });
-    if (clicked or tab.activated) try ctx.copy(options.source);
+    if (clicked or tab_activated) try ctx.copy(options.source);
     if (options.export_request == null) return false;
     return titan.Button.wide(ctx, export_src, "Export PNG", .{
         .tag = "export_rich_block",
@@ -574,18 +676,11 @@ const HeatGrid = struct {
     ) DrawError!void {
         const ctx = parent.ctx;
         const id = try ctx.make_id(@src(), .{ .number = start });
-        var decl = titan.element.box_declaration(ctx, .{
+        try open_clipped_float(ctx, id, .{
             .width = .{ .fixed = screen.width },
             .height = .{ .fixed = screen.height },
-        });
-        decl.floating = .{
-            .attach_to = .parent,
-            .clip_to = .attached_parent,
-            .pointer_capture_mode = .passthrough,
-            .z_index = ctx.layer.z(),
-        };
-        try ctx.open(id, decl, .{});
-        defer ctx.close();
+        }, 0, true, ctx.layer.z());
+        defer close_clipped_float(ctx);
         const canvas = try Canvas.canvas_begin(ctx, @src(), .{});
         defer Canvas.canvas_end(ctx);
         try grid.tiles(canvas, start, values);

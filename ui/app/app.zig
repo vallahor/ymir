@@ -4129,32 +4129,80 @@ pub const App = struct {
     /// Evaluates session attention transitions for the open session and schedules wake timers
     /// (src/gui/app_dialogs.odin:594).
     fn tick_notifications(app: *App, ctx: *Context) void {
-        if (app.current() == null) return;
-        const busy = app.turn_running() or app.command_running();
-        if (app.notify_was_busy and !busy) {
-            app.notify_settled += 1;
+        const attention_only = app.client_settings.notify_attention_only;
+        if (app.current() != null) {
+            const busy = app.turn_running() or app.command_running();
+            if (app.notify_was_busy and !busy) {
+                app.notify_settled += 1;
+            }
+            app.notify_was_busy = busy;
+            const snap: dialogs_file.NotifySnap = .{
+                .busy = busy,
+                .dialogs = card_file.open_request_count(&app.timeline),
+                .settled = app.notify_settled,
+                .aborted = false,
+                .failed = app.timeline.rows.len > 0 and
+                    app.timeline.row(@intCast(app.timeline.rows.len - 1)).state == .failed,
+                .exited = false,
+                .attention_only = attention_only,
+            };
+            if (dialogs_file.notify_tick_session(
+                &app.notify_watch,
+                snap,
+                ctx.now_ms,
+                app.project_name(),
+                card_file.newest_open_request_title(&app.timeline),
+                false,
+                ctx,
+            )) |notice| {
+                app.pending_alert = notice;
+            }
         }
-        app.notify_was_busy = busy;
-        const snap: dialogs_file.NotifySnap = .{
-            .busy = busy,
-            .dialogs = card_file.open_request_count(&app.timeline),
-            .settled = app.notify_settled,
-            .aborted = false,
-            .failed = app.timeline.rows.len > 0 and
-                app.timeline.row(@intCast(app.timeline.rows.len - 1)).state == .failed,
-            .exited = false,
-        };
-        if (dialogs_file.notify_tick_session(
-            &app.notify_watch,
-            snap,
-            ctx.now_ms,
-            app.project_name(),
-            card_file.newest_open_request_title(&app.timeline),
-            false,
-            ctx,
-        )) |notice| {
-            app.pending_alert = notice;
+        if (app.current()) |cur| app.btw.clear_notice(cur);
+        if (app.pending_alert == null) {
+            if (app.btw.take_notice(app.current(), attention_only)) |btw_notice| {
+                const kind: dialogs_file.NotifyKind = switch (btw_notice.kind) {
+                    .none => .none,
+                    .input => .input,
+                    .failed => .failed,
+                    .done => .done,
+                };
+                if (kind != .none) {
+                    const dialog_title = if (btw_notice.asked().len > 0)
+                        btw_notice.asked()
+                    else
+                        "Side chat";
+                    app.pending_alert = dialogs_file.AlertNotice.make(
+                        kind,
+                        app.project_name(),
+                        dialog_title,
+                        true,
+                    );
+                }
+            }
         }
+    }
+
+    fn respond_card(app: *App, answer: card_file.Answer) void {
+        if (app.intent != .none) return;
+        if (answer == .cancelled and app.card.ask.active()) {
+            if (app.card.ask.collect_typed_text(app.gpa)) |typed| {
+                defer app.gpa.free(typed);
+                if (typed.len > 0) {
+                    const existing = app.composer.text();
+                    if (existing.len == 0) {
+                        app.composer.set_text(typed);
+                    } else if (app.gpa.alloc(u8, existing.len + 1 + typed.len)) |joined| {
+                        defer app.gpa.free(joined);
+                        @memcpy(joined[0..existing.len], existing);
+                        joined[existing.len] = '\n';
+                        @memcpy(joined[existing.len + 1 ..], typed);
+                        app.composer.set_text(joined);
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
+        app.ask(.{ .respond = answer });
     }
 
     /// The row menu's End session (src/gui/app_end_session.odin:85): the session open in this
@@ -4675,7 +4723,7 @@ pub const App = struct {
                 }
             } else {
                 const view = app.timeline.row(row);
-                if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
+                if (app.card.take_keys(ctx, view)) |answer| app.respond_card(answer);
             }
         } else if (grammars_shown) {
             if (app.grammars.take_keys(ctx)) |answer| app.grammar_answer(answer);
@@ -7806,7 +7854,7 @@ pub const App = struct {
                 if (sources.goto) |hit| {
                     app.view.goto(ctx, &app.timeline, hit.row, hit.lo, hit.hi, hit.in_output);
                 }
-                if (answer) |respond| app.ask(.{ .respond = respond });
+                if (answer) |respond| app.respond_card(respond);
             },
             .grammars => {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
@@ -8127,6 +8175,13 @@ pub const App = struct {
             app.current() != null,
         );
         app.subagent_bar_bottom = app.client_settings.subagent_bar_bottom;
+        if (app.storage_page.take_prune_tools()) {
+            app.toasts.push(
+                .info,
+                "Requested old tool output pruning",
+                ctx.now_ms +| toasts_file.ERROR_MS,
+            );
+        }
         app.subagents_max = subagent_opts.subagents_max;
         app.subagents_max_session = subagent_opts.subagents_max_session;
         app.subagents_extra = subagent_opts.subagents_extra;

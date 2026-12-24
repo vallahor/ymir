@@ -7854,6 +7854,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (line.kind == .rich_block) {
                 const parsed = view.rich_result(gpa, row, line);
                 const key = (@as(u64, row.index) << 32) | line.block_start;
+                const vp_box = ctx.box_of(window.id) orelse ctx.box_of(outer);
                 const block = try rich_view.draw(ctx, @src(), parsed, .{
                     .key = .{ .number = key ^ (view.link_epoch *% 0x9e3779b97f4a7c15) },
                     .width = width,
@@ -7864,6 +7865,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         &view.rich_export
                     else
                         null,
+                    .viewport_top = if (vp_box) |vp| vp.y else null,
+                    .viewport_bottom = if (vp_box) |vp| vp.y + vp.height else null,
+                    .moved = window.moved_px != 0 or window.moved_rows != 0,
                 });
                 view.selection.add_skip(block.card);
                 view.rich_wheels.add(block.wheel);
@@ -10804,6 +10808,14 @@ fn bubble_text_images(
                         .ink = .strong,
                         .tag = "message_context_chip",
                         .icon = .layers_2,
+                        .file_icon = null,
+                    },
+                    .secret => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "secret_mention_chip",
+                        .icon = .lock,
                         .file_icon = null,
                     },
                     .quote, .subagent => .{

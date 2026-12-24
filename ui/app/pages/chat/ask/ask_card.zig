@@ -312,6 +312,26 @@ pub const AskCard = struct {
         }
         return ask.reply(arena, card.questions, expanded);
     }
+    /// Collects any non-empty custom/typed text entered across the card's questions,
+    /// joined with newlines, for preserving in the composer draft when cancelled.
+    pub fn collect_typed_text(card: *const AskCard, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (card.drafts) |draft| {
+            const raw = std.mem.trim(u8, draft.text(), " \t\r\n");
+            if (raw.len == 0) continue;
+            if (out.items.len > 0) try out.append(allocator, '\n');
+            if (card.image_tokens.items.len > 0) {
+                var arena: std.heap.ArenaAllocator = .init(allocator);
+                defer arena.deinit();
+                const expanded = try card.expand_tokens(arena.allocator(), raw);
+                try out.appendSlice(allocator, expanded);
+            } else {
+                try out.appendSlice(allocator, raw);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
 
     /// Replaces image chip tokens in `text` with `[Context #n]` markers and appends the
     /// attached context block referencing each file (`app_tokens.odin:134`).

@@ -416,3 +416,58 @@ test "dialogs: AlertState env override, focus gating, throttling, and body forma
         dialogs.format_alert_body(&buf, .input, "Allow bash?"),
     );
 }
+
+test "dialogs: notify_step and notify_tick_session respect attention_only" {
+    var w: dialogs.NotifyWatch = .{};
+    _ = dialogs.notify_step(&w, .{ .attention_only = true }, 0);
+    // Normal settled turn is suppressed when attention_only is true.
+    try testing.expectEqual(
+        dialogs.NotifyKind.none,
+        dialogs.notify_step(&w, .{ .settled = 1, .attention_only = true }, 1000),
+    );
+    try testing.expectEqual(@as(u64, 0), w.done_at);
+    try testing.expectEqual(
+        dialogs.NotifyKind.none,
+        dialogs.notify_step(&w, .{ .settled = 1, .attention_only = true }, 1000 + dialogs.NOTIFY_DONE_MS + 500),
+    );
+    // Pending approval/question dialog still notifies immediately.
+    try testing.expectEqual(
+        dialogs.NotifyKind.input,
+        dialogs.notify_step(&w, .{ .settled = 1, .dialogs = 1, .attention_only = true }, 5000),
+    );
+    // Failed turn still notifies immediately.
+    try testing.expectEqual(
+        dialogs.NotifyKind.failed,
+        dialogs.notify_step(&w, .{ .settled = 2, .dialogs = 1, .failed = true, .attention_only = true }, 6000),
+    );
+    // notify_tick_session suppresses done notices under attention_only.
+    var w2: dialogs.NotifyWatch = .{};
+    _ = dialogs.notify_tick_session(&w2, .{ .attention_only = true }, 0, "proj", "", false, null);
+    try testing.expectEqual(
+        @as(?dialogs.AlertNotice, null),
+        dialogs.notify_tick_session(&w2, .{ .settled = 1, .attention_only = true }, 1000, "proj", "", false, null),
+    );
+    try testing.expectEqual(
+        @as(?dialogs.AlertNotice, null),
+        dialogs.notify_tick_session(
+            &w2,
+            .{ .settled = 1, .attention_only = true },
+            1000 + dialogs.NOTIFY_DONE_MS + 100,
+            "proj",
+            "",
+            false,
+            null,
+        ),
+    );
+    const alert = dialogs.notify_tick_session(
+        &w2,
+        .{ .settled = 2, .failed = true, .attention_only = true },
+        6000,
+        "proj",
+        "",
+        false,
+        null,
+    );
+    try testing.expect(alert != null);
+    try testing.expectEqual(dialogs.NotifyKind.failed, alert.?.kind);
+}

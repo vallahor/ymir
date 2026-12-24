@@ -35,6 +35,25 @@ pub const Closed = struct {
         return closed.side_bytes[0..closed.side_len];
     }
 };
+/// Attention transition emitted by a `/btw` side session for background notifications.
+pub const NoticeKind = enum(u8) { none, input, failed, done };
+
+/// One pending notification from a `/btw` side session.
+pub const Notice = struct {
+    kind: NoticeKind = .none,
+    side_bytes: [ID_MAX]u8 = undefined,
+    side_len: u8 = 0,
+    asked_bytes: [ASKED_BYTES_MAX]u8 = undefined,
+    asked_len: u8 = 0,
+
+    pub fn side(notice: *const Notice) []const u8 {
+        return notice.side_bytes[0..notice.side_len];
+    }
+
+    pub fn asked(notice: *const Notice) []const u8 {
+        return notice.asked_bytes[0..notice.asked_len];
+    }
+};
 
 const Entry = struct {
     parent_bytes: [ID_MAX]u8 = undefined,
@@ -65,6 +84,8 @@ const Entry = struct {
     side_unread: bool = false,
     /// Pending Stop timestamp for the open `/btw` side session, isolated from Main.
     side_stopping_ms: ?u64 = null,
+    /// Pending background alert transition for the open `/btw` side session.
+    pending_notice: NoticeKind = .none,
     fn parent(entry: *const Entry) []const u8 {
         return entry.parent_bytes[0..entry.parent_len];
     }
@@ -232,13 +253,21 @@ pub fn set_mode(btw: *Btw, session_id: []const u8, mode: status_file.Mode) void 
 /// Updates the live turn status of open `/btw` side `session_id`. Returns true if matched.
 pub fn set_status(btw: *Btw, session_id: []const u8, status: wire.SessionStatus) bool {
     const entry = btw.find_side(session_id) orelse return false;
+    const prev = entry.side_status;
     entry.side_status = status;
     switch (status) {
         .running => {
             entry.side_unread = false;
             entry.side_failed = false;
+            entry.pending_notice = .none;
         },
-        .idle, .interrupted => {
+        .idle => {
+            entry.side_stopping_ms = null;
+            if (prev == .running and !entry.side_failed and entry.pending_notice == .none) {
+                entry.pending_notice = .done;
+            }
+        },
+        .interrupted => {
             entry.side_stopping_ms = null;
         },
     }
@@ -254,26 +283,71 @@ pub fn set_stopping_ms(btw: *Btw, session_id: []const u8, ms: ?u64) void {
 /// Sets or clears the unread badge of open `/btw` side `session_id`.
 pub fn set_unread(btw: *Btw, session_id: []const u8, unread: bool) void {
     const entry = btw.find_side(session_id) orelse return;
+    const prev = entry.side_unread;
     entry.side_unread = unread;
+    if (unread and !prev and !entry.side_failed and entry.pending_notice == .none) {
+        entry.pending_notice = .done;
+    } else if (!unread and entry.pending_notice == .done) {
+        entry.pending_notice = .none;
+    }
 }
 
 /// Sets or clears the failure state of open `/btw` side `session_id`.
 pub fn set_failed(btw: *Btw, session_id: []const u8, failed: bool) void {
     const entry = btw.find_side(session_id) orelse return;
+    const prev = entry.side_failed;
     entry.side_failed = failed;
+    if (failed and !prev) entry.pending_notice = .failed;
 }
 
 /// Sets or clears the waiting state of open `/btw` side `session_id`.
 pub fn set_waiting(btw: *Btw, session_id: []const u8, waiting: bool) void {
     const entry = btw.find_side(session_id) orelse return;
+    const prev = entry.side_waiting;
     entry.side_waiting = waiting;
+    if (waiting and !prev) entry.pending_notice = .input;
 }
 
 /// Syncs waiting and failed attention flags of open `/btw` side `session_id`.
 pub fn set_attention(btw: *Btw, session_id: []const u8, waiting: bool, failed: bool) void {
     const entry = btw.find_side(session_id) orelse return;
+    const prev_waiting = entry.side_waiting;
+    const prev_failed = entry.side_failed;
     entry.side_waiting = waiting;
     entry.side_failed = failed;
+    if (failed and !prev_failed) {
+        entry.pending_notice = .failed;
+    } else if (waiting and !prev_waiting) {
+        entry.pending_notice = .input;
+    }
+}
+
+/// Consumes the next pending `/btw` side-chat notification for a side session that is not
+/// currently focused. Respects `attention_only` (suppresses `.done`, keeps `.failed` and `.input`).
+pub fn take_notice(btw: *Btw, current_session: ?[]const u8, attention_only: bool) ?Notice {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len == 0 or entry.pending_notice == .none) continue;
+        const kind = entry.pending_notice;
+        entry.pending_notice = .none;
+        if (current_session) |cur| {
+            if (std.mem.eql(u8, entry.side(), cur)) continue;
+        }
+        if (attention_only and kind == .done) continue;
+        var out: Notice = .{
+            .kind = kind,
+            .side_len = entry.side_len,
+            .asked_len = entry.asked_len,
+        };
+        @memcpy(out.side_bytes[0..entry.side_len], entry.side());
+        @memcpy(out.asked_bytes[0..entry.asked_len], entry.asked());
+        return out;
+    }
+    return null;
+}
+/// Clears any pending `/btw` notification for `session_id` (e.g. while it is focused).
+pub fn clear_notice(btw: *Btw, session_id: []const u8) void {
+    const entry = btw.find_side(session_id) orelse return;
+    entry.pending_notice = .none;
 }
 /// Drops the remembered closed side session for `parent_id` (e.g. if removed on the host).
 pub fn clear_last(btw: *Btw, parent_id: []const u8) void {
@@ -303,6 +377,7 @@ pub fn close(btw: *Btw, parent_id: []const u8) ?Closed {
     entry.side_waiting = false;
     entry.side_unread = false;
     entry.side_stopping_ms = null;
+    entry.pending_notice = .none;
     return closed;
 }
 
@@ -325,6 +400,7 @@ fn attach(
     entry.side_waiting = false;
     entry.side_unread = false;
     entry.side_stopping_ms = null;
+    entry.pending_notice = .none;
     if (restoring) {
         @memcpy(
             entry.asked_bytes[0..entry.last_asked_len],

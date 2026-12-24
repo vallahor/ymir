@@ -1128,6 +1128,11 @@ pub const Composer = struct {
         if (mention_file.workflow_chip_name(token)) |wf_name| {
             return inline_chip_advance(ctx, role, wf_name);
         }
+        if (mention_file.secret_chip_name(token) != null) {
+            var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+            const shown = mention_file.secret_chip_display(token, &label_buf);
+            return inline_chip_advance(ctx, role, shown);
+        }
         if (mention_file.subagent_chip_id(token, &composer.triggers)) |wid| {
             if (composer.subagents.find(wid)) |entry| {
                 return inline_chip_advance(ctx, role, entry.title());
@@ -1198,6 +1203,13 @@ pub const Composer = struct {
                     .icon = .layers_2,
                     .file_icon = null,
                 },
+                .secret => .{
+                    .pitch = pitch,
+                    .advance = advance,
+                    .ink = .accent_text,
+                    .icon = .lock,
+                    .file_icon = null,
+                },
                 .symbol => .{
                     .pitch = pitch,
                     .advance = advance,
@@ -1256,6 +1268,27 @@ pub const Composer = struct {
             });
             var tip_buf: [mention_file.WORKFLOW_NAME_BYTES_MAX + 32]u8 = undefined;
             if (std.mem.print(&tip_buf, "Workflow · /workflow:{s}", .{wf_name})) |tip| {
+                try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
+            } else |_| {}
+            return true;
+        }
+        if (mention_file.secret_chip_name(chip) != null) {
+            composer.record_chip_target(id, start, @intCast(chip.len), .secret);
+            var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+            const shown = mention_file.secret_chip_display(chip, &label_buf);
+            try Images.draw_chip(ctx, id, shown, .{
+                .pitch = pitch,
+                .advance = inline_chip_advance(ctx, kind.role, shown),
+                .ink = st.ink(),
+                .tag = "secret_mention_chip",
+                .icon = .lock,
+                .file_icon = null,
+                .hovered = st.hovered,
+                .pressed = st.pressed,
+                .ring = st.ring,
+            });
+            var tip_buf: [mention_file.LABEL_BYTES_MAX + 32]u8 = undefined;
+            if (std.mem.print(&tip_buf, "Vault secret · {s}", .{chip})) |tip| {
                 try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
             } else |_| {}
             return true;
@@ -2336,6 +2369,7 @@ pub const Composer = struct {
                 else
                     false,
                 .workflow => mention_file.workflow_chip_name(tok) != null,
+                .secret => mention_file.secret_chip_name(tok) != null,
                 else => false,
             };
             if (!valid) continue;
