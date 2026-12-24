@@ -3548,7 +3548,9 @@ fn entity_slot_names(entity: RepoEntity) ?[]const []const u8 {
             "resolved_path",
         },
         .imports => &.{ "path", "line", "target", "alias", "text", "test_block" },
-        .refs => &.{ "path", "line", "name", "enclosing", "enclosing_type", "kind", "text", "test_block" },
+        .refs => &.{
+            "path", "line", "name", "enclosing", "enclosing_type", "kind", "text", "test_block",
+        },
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
         .comments => &.{ "path", "line", "text", "enclosing", "kind" },
         else => null,
@@ -4336,7 +4338,8 @@ pub const LateFiles = struct {
         if (prescan_mask_of(entity) == 0) return null;
         const disk = scout.access_tree().disk_copy() orelse return null;
         const stamp = disk.stat_stamp(source.path) orelse return null;
-        if (stamp.size > scout.effective_bounds().file_limit(source.alone or prefiltered)) return null;
+        const limit = scout.effective_bounds().file_limit(source.alone or prefiltered);
+        if (stamp.size > limit) return null;
         return Store.AstCache.make_stamp_key(
             entity,
             Store.AstCache.make_path_hash(source.path),
@@ -4409,7 +4412,12 @@ pub const LateFiles = struct {
             if (!is_late(source.*, no_content) or !filter.has_path(source.path)) continue;
             const prefiltered = filter.name_filter.active() or filter.prefilter.active();
             if (late.end > index and !filter.prefilter.active()) {
-                if (scout.store) |store| if (stamp_key(scout, filter.entity, source.*, prefiltered)) |key| {
+                if (scout.store) |store| if (stamp_key(
+                    scout,
+                    filter.entity,
+                    source.*,
+                    prefiltered,
+                )) |key| {
                     if (store.ast_cache.stamp_complete(scout.io, key)) |complete| {
                         if (entry_answers(filter.entity, complete, filter.name_filter)) {
                             source.source_limit = false;
@@ -5220,7 +5228,7 @@ fn scan_entity(
 
         // Skip Tree-sitter parse for `imports` when source has no import token for this language.
         if (entity == .imports and !universal.has_possible_imports(builtin, src.data)) {
-            if (universal.is_code_without_imports(builtin)) {
+            if (dep_graph.is_code_path(src.path) and !universal.has_import_rule(builtin)) {
                 try record_fallback_note(
                     arena,
                     scout.finder,
@@ -8188,7 +8196,10 @@ pub fn entity_columns(entity: RepoEntity) []const []const u8 {
         .strings => &.{ "path", "line", "value", "enclosing", "text" },
         .comments => &.{ "path", "line", "text", "enclosing", "kind" },
         .imports => &.{ "path", "line", "target", "alias", "text", "test_block" },
-        .refs => &.{ "path", "line", "name", "enclosing", "enclosing_type", "kind", "text", "test_block", "dir" },
+        .refs => &.{
+            "path", "line", "name",       "enclosing", "enclosing_type",
+            "kind", "text", "test_block", "dir",
+        },
         .headings => &.{ "path", "line", "level", "text", "parent" },
         .code_blocks => &.{ "path", "line", "end_line", "lang", "text", "heading" },
         .links => &.{ "path", "line", "text", "target", "heading" },

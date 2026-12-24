@@ -1035,18 +1035,21 @@ test "universal: D15 multi-call lines keep all nested, sibling, and chained call
         \\main :: proc() {
         \\    fmt.println(get_a(), get_b())
         \\    x := f(1) + g(2)
+        \\    make().finish()
         \\}
         \\
     ;
     const tree = universal.parse_tree(.odin, odin_src) orelse return error.TestUnexpectedResult;
     defer ts.ts_tree_delete(tree);
     const calls = try universal.extract_calls(arena, "main.odin", odin_src, tree, &.{});
-    try std.testing.expectEqual(@as(usize, 5), calls.len);
+    try std.testing.expectEqual(@as(usize, 7), calls.len);
     try std.testing.expectEqualStrings("fmt.println", calls[0].callee);
     try std.testing.expectEqualStrings("get_a", calls[1].callee);
     try std.testing.expectEqualStrings("get_b", calls[2].callee);
     try std.testing.expectEqualStrings("f", calls[3].callee);
     try std.testing.expectEqualStrings("g", calls[4].callee);
+    try std.testing.expectEqualStrings("make", calls[5].callee);
+    try std.testing.expectEqualStrings(".finish", calls[6].callee);
 }
 
 test "universal: D17 extracts Odin imports and PHP/Bash refs" {
@@ -1096,40 +1099,86 @@ test "universal: D17 extracts Odin imports and PHP/Bash refs" {
     }
 }
 
-test "universal: D39 classifies Odin proc, struct, and const declarations as definition" {
+test "universal: D39 classifies Odin declarations as definition and keeps return/rhs types as use" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const src =
-        \\package main
-        \\Point :: struct { x: int }
-        \\MAX :: 10
-        \\make_point :: proc() -> Point {
-        \\    return Point{x = MAX}
-        \\}
-        \\
-    ;
-    const tree = universal.parse_tree(.odin, src) orelse return error.TestUnexpectedResult;
-    defer ts.ts_tree_delete(tree);
-    const defs = try test_defs_of(arena, "point.odin", src);
-    const refs = try universal.extract_refs(arena, "point.odin", src, tree, defs);
-    var saw_point_def = false;
-    var saw_max_def = false;
-    var saw_proc_def = false;
-    for (refs) |r| {
-        if (std.mem.eql(u8, r.name, "Point") and r.line == 2) {
-            try std.testing.expectEqual(universal.RefKind.definition, r.kind);
-            saw_point_def = true;
+    // Declared names are .definition; return type (`-> Point`) and RHS (`ALIAS :: MAX`) stay .use.
+    {
+        const src =
+            \\package main
+            \\Point :: struct { x: int }
+            \\MAX :: 10
+            \\ALIAS :: MAX
+            \\make_point :: proc() -> Point {
+            \\    return Point{x = ALIAS}
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.odin, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const defs = try test_defs_of(arena, "point.odin", src);
+        const refs = try universal.extract_refs(arena, "point.odin", src, tree, defs);
+        var saw_point_def = false;
+        var saw_max_def = false;
+        var saw_alias_def = false;
+        var saw_max_rhs_use = false;
+        var saw_proc_def = false;
+        var saw_return_type_use = false;
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, "Point") and r.line == 2) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_point_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "MAX") and r.line == 3) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_max_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "ALIAS") and r.line == 4) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_alias_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "MAX") and r.line == 4) {
+                try std.testing.expectEqual(universal.RefKind.use, r.kind);
+                saw_max_rhs_use = true;
+            }
+            if (std.mem.eql(u8, r.name, "make_point") and r.line == 5) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_proc_def = true;
+            }
+            if (std.mem.eql(u8, r.name, "Point") and r.line == 5) {
+                try std.testing.expectEqual(universal.RefKind.use, r.kind);
+                saw_return_type_use = true;
+            }
         }
-        if (std.mem.eql(u8, r.name, "MAX") and r.line == 3) {
-            try std.testing.expectEqual(universal.RefKind.definition, r.kind);
-            saw_max_def = true;
-        }
-        if (std.mem.eql(u8, r.name, "make_point") and r.line == 4) {
-            try std.testing.expectEqual(universal.RefKind.definition, r.kind);
-            saw_proc_def = true;
-        }
+        try std.testing.expect(saw_point_def and saw_max_def and saw_alias_def);
+        try std.testing.expect(saw_max_rhs_use and saw_proc_def and saw_return_type_use);
     }
-    try std.testing.expect(saw_point_def and saw_max_def and saw_proc_def);
+
+    // C++: return type on function_definition stays .use while function name is .definition.
+    {
+        const cpp_src =
+            \\struct Widget {};
+            \\Widget build() { return Widget{}; }
+            \\
+        ;
+        const tree = universal.parse_tree(.cpp, cpp_src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const defs = try test_defs_of(arena, "w.cpp", cpp_src);
+        const refs = try universal.extract_refs(arena, "w.cpp", cpp_src, tree, defs);
+        var saw_ret_use = false;
+        var saw_build_def = false;
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, "Widget") and r.line == 2) {
+                try std.testing.expectEqual(universal.RefKind.use, r.kind);
+                saw_ret_use = true;
+            }
+            if (std.mem.eql(u8, r.name, "build") and r.line == 2) {
+                try std.testing.expectEqual(universal.RefKind.definition, r.kind);
+                saw_build_def = true;
+            }
+        }
+        try std.testing.expect(saw_ret_use and saw_build_def);
+    }
 }

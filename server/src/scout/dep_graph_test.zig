@@ -2078,3 +2078,55 @@ test "resolve_import_target: cargo glob workspace members isolate crate:: root" 
     );
     try testing.expect(!res.rows[1].get("is_external").?.boolean);
 }
+
+test "dep_graph: into= calls and refs populate enclosing_type" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "kit/ops.zig",
+        \\pub fn send() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/worker.zig",
+        \\const ops = @import("../kit/ops.zig");
+        \\pub const Worker = struct {
+        \\    pub fn run() void {
+        \\        ops.send();
+        \\    }
+        \\};
+        \\
+    );
+
+    const calls_res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "app",
+        .into = "kit",
+        .into_kind = .calls,
+    }, .{});
+    try testing.expect(!calls_res.failed);
+    try testing.expectEqual(@as(usize, 1), calls_res.total);
+    try testing.expectEqualStrings("run", calls_res.rows[0].get("enclosing").?.string);
+    try testing.expectEqualStrings("Worker", calls_res.rows[0].get("enclosing_type").?.string);
+
+    const refs_res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "app",
+        .into = "kit",
+        .into_kind = .refs,
+    }, .{});
+    try testing.expect(!refs_res.failed);
+    try testing.expect(refs_res.total >= 1);
+    var saw_worker_ref = false;
+    for (refs_res.rows) |row| {
+        if (std.mem.eql(u8, row.get("enclosing").?.string, "run")) {
+            try testing.expectEqualStrings("Worker", row.get("enclosing_type").?.string);
+            saw_worker_ref = true;
+        }
+    }
+    try testing.expect(saw_worker_ref);
+}

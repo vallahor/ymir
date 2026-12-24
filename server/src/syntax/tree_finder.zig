@@ -1929,21 +1929,35 @@ test "syntax finder: D24 cpp pointer declarator name and macro invocation filter
 
     const cpp_src =
         \\struct Node { int v; };
+        \\class Widget {
+        \\public:
+        \\    Widget();
+        \\    ~Widget();
+        \\};
+        \\struct Counter { static int total; };
+        \\int Counter::total = 0;
         \\Node *t = nullptr;
         \\MY_MACRO(x);
         \\int run(Node *p) { return p->v; }
         \\
     ;
-    const defs = (try source_finder.defs(arena, "a.cpp", cpp_src)) orelse return error.TestUnexpectedResult;
+    const defs = (try source_finder.defs(arena, "a.cpp", cpp_src)) orelse
+        return error.TestUnexpectedResult;
     var saw_t = false;
     var saw_run = false;
+    var saw_ctor = false;
+    var saw_dtor = false;
+    var saw_qualified = false;
     for (defs) |d| {
         try testing.expect(!std.mem.startsWith(u8, d.name, "*"));
         try testing.expect(!std.mem.eql(u8, d.name, "MY_MACRO"));
         if (std.mem.eql(u8, d.name, "t")) saw_t = true;
         if (std.mem.eql(u8, d.name, "run")) saw_run = true;
+        if (std.mem.eql(u8, d.name, "Widget") and d.first == 4) saw_ctor = true;
+        if (std.mem.eql(u8, d.name, "~Widget") and d.first == 5) saw_dtor = true;
+        if (std.mem.eql(u8, d.name, "Counter::total") and d.first == 8) saw_qualified = true;
     }
-    try testing.expect(saw_t and saw_run);
+    try testing.expect(saw_t and saw_run and saw_ctor and saw_dtor and saw_qualified);
 }
 
 test "syntax finder: D29/D54 rust mod maps to module and macro_rules maps to macro" {
@@ -1964,7 +1978,8 @@ test "syntax finder: D29/D54 rust mod maps to module and macro_rules maps to mac
         \\}
         \\
     ;
-    const defs = (try source_finder.defs(arena, "lib.rs", rs_src)) orelse return error.TestUnexpectedResult;
+    const defs = (try source_finder.defs(arena, "lib.rs", rs_src)) orelse
+        return error.TestUnexpectedResult;
     var saw_mod = false;
     var saw_macro = false;
     for (defs) |d| {

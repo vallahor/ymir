@@ -5918,13 +5918,6 @@ fn run_multiline_mode(
     };
 }
 
-fn is_enclosing_type_kind(kind: Finder.DefKind) bool {
-    return switch (kind) {
-        .class, .@"struct", .interface, .@"enum", .@"union", .module, .type, .section => true,
-        else => false,
-    };
-}
-
 fn enclosing_type_of(
     entries: []const read_defs.Entry,
     line: u32,
@@ -5933,7 +5926,9 @@ fn enclosing_type_of(
     var best_name: ?[]const u8 = null;
     var best_span: u32 = std.math.maxInt(u32);
     for (entries) |entry| {
-        if (entry.first <= line and line <= entry.last and is_enclosing_type_kind(entry.kind)) {
+        if (entry.first <= line and line <= entry.last and
+            universal.is_enclosing_type_kind(entry.kind))
+        {
             const span = entry.last - entry.first;
             if (span <= best_span) {
                 best_span = span;

@@ -78,6 +78,10 @@ pub const LangRule = struct {
     target_fields: []const []const u8 = &.{},
     /// When true and an alias field matches, unwrap via `target_fields` or first named child.
     unwrap_alias_target: bool = false,
+    /// AST node kinds that represent an import statement for schema-driven extraction.
+    import_nodes: []const []const u8 = &.{},
+    /// Fast byte-level prefilter tokens for `import_nodes` (empty means always parse).
+    prefilter_tokens: []const []const u8 = &.{},
 
     pub fn is_relative_target(rule: *const LangRule, target: []const u8) bool {
         for (rule.relative_prefixes) |prefix| {
@@ -99,6 +103,13 @@ pub const LangRule = struct {
     pub fn is_index_file(rule: *const LangRule, basename: []const u8) bool {
         for (rule.index_files) |idx| {
             if (std.mem.eql(u8, basename, idx)) return true;
+        }
+        return false;
+    }
+
+    pub fn has_import_node(rule: *const LangRule, kind: []const u8) bool {
+        for (rule.import_nodes) |name| {
+            if (std.mem.eql(u8, name, kind)) return true;
         }
         return false;
     }

@@ -61,15 +61,28 @@
     (init_declarator
       declarator: [
         (identifier) @name
+        (qualified_identifier) @name
         (pointer_declarator
-          declarator: (identifier) @name)
+          declarator: [
+            (identifier) @name
+            (qualified_identifier) @name
+          ])
         (pointer_declarator
           declarator: (pointer_declarator
-            declarator: (identifier) @name))
+            declarator: [
+              (identifier) @name
+              (qualified_identifier) @name
+            ]))
         (reference_declarator
-          (identifier) @name)
+          [
+            (identifier) @name
+            (qualified_identifier) @name
+          ])
         (array_declarator
-          declarator: (identifier) @name)
+          declarator: [
+            (identifier) @name
+            (qualified_identifier) @name
+          ])
       ]) @item
     (identifier) @item @name
   ] @item)
@@ -115,6 +128,17 @@
   ]
   (type_qualifier)? @context) @item
 
+(field_declaration_list
+  (declaration
+    [
+      (storage_class_specifier)
+      (type_qualifier)
+    ]* @context
+    declarator: (function_declarator
+      declarator: (_) @name
+      parameters: (parameter_list
+        "(" @context
+        ")" @context))) @item)
 (declaration
   [
     (storage_class_specifier)

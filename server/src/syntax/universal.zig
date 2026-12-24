@@ -1038,7 +1038,8 @@ pub fn extract_imports_with_config(
     walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
-        if (try extract_import_node(arena, path, source, node, k, builtin)) |found| {
+        const rule_ptr: ?*const import_config.LangRule = if (alias_rule) |*r| r else null;
+        if (try extract_import_node(arena, path, source, node, k, builtin, rule_ptr)) |found| {
             var row = found;
             if (alias_rule) |*rule| {
                 if (row.alias.len == 0) apply_import_alias_rule(node, source, &row, rule);
@@ -1174,10 +1175,20 @@ pub fn extract_into_facts(
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and imports.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
-        if (try extract_import_node(arena, path, source, node, ts.kind(node), builtin)) |found| {
+        const rule_ptr: ?*const import_config.LangRule = if (alias_rule) |*r| r else null;
+        if (try extract_import_node(
+            arena,
+            path,
+            source,
+            node,
+            ts.kind(node),
+            builtin,
+            rule_ptr,
+        )) |found| {
             var row = found;
-            if (row.alias.len == 0) {
-                if (alias_rule) |*rule| apply_import_alias_rule(node, source, &row, rule);
+            if (rule_ptr) |rule| {
+                if (row.alias.len == 0) apply_import_alias_rule(node, source, &row, rule);
+                row.target = normalize_import_target(row.target, rule);
             }
             const index: u32 = @intCast(imports.items.len);
             try imports.append(arena, row);
@@ -2638,7 +2649,24 @@ fn extract_import_node(
     node: ts.Node,
     kind: []const u8,
     builtin: grammars.Builtin,
+    rule: ?*const import_config.LangRule,
 ) Allocator.Error!?ImportRow {
+    const start_line = ts.ts_node_start_point(node).row + 1;
+    const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
+    if (rule) |r| {
+        if (r.has_import_node(kind)) {
+            const target = (try extract_rule_import_target(arena, node, source, r)) orelse
+                return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = target,
+                .alias = "",
+                .text = line_txt,
+                .kind = .import,
+            };
+        }
+    }
     const ImportNodeKind = enum {
         builtin_function,
         import_spec,
@@ -2655,8 +2683,6 @@ fn extract_import_node(
         call,
     };
     const import_kind = std.meta.stringToEnum(ImportNodeKind, kind) orelse return null;
-    const start_line = ts.ts_node_start_point(node).row + 1;
-    const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
     const RequireCallee = enum { import, require, require_relative };
     switch (builtin) {
         .zig => {
@@ -2846,20 +2872,24 @@ fn extract_import_node(
                 .kind = .require,
             };
         },
-        .odin => {
-            if (import_kind != .import_declaration) return null;
-            const target = try first_string_child(arena, node, source) orelse return null;
-            return .{
-                .path = path,
-                .line = start_line,
-                .target = target,
-                .alias = "",
-                .text = line_txt,
-                .kind = .import,
-            };
-        },
         else => return null,
     }
+}
+
+fn extract_rule_import_target(
+    arena: Allocator,
+    node: ts.Node,
+    source: []const u8,
+    rule: *const import_config.LangRule,
+) Allocator.Error!?[]const u8 {
+    for (rule.target_fields) |field| {
+        const ch = ts.ts_node_child_by_field_name(node, field.ptr, @intCast(field.len));
+        if (ts.ts_node_is_null(ch)) continue;
+        if (try first_string_child(arena, ch, source)) |str| return str;
+        const raw = std.mem.trim(u8, ts.text(ch, source), " \t\r\n;");
+        if (raw.len > 0) return raw;
+    }
+    return try first_string_child(arena, node, source);
 }
 
 fn normalize_import_target(raw: []const u8, rule: *const import_config.LangRule) []const u8 {
@@ -3093,9 +3123,6 @@ const BINDING_DECL_KINDS = std.StaticStringMap(void).initComptime(.{
 });
 
 const DIRECT_DEF_DECL_KINDS = std.StaticStringMap(void).initComptime(.{
-    .{ "function_declaration", {} },
-    .{ "function_definition", {} },
-    .{ "function_item", {} },
     .{ "procedure_declaration", {} },
     .{ "overloaded_procedure_declaration", {} },
     .{ "struct_declaration", {} },
@@ -3150,6 +3177,10 @@ fn is_def_binding_node(node: ts.Node) bool {
     if (BINDING_DECL_KINDS.has(pk)) {
         const name_n = ts.ts_node_child_by_field_name(parent, "name", 4);
         if (!ts.ts_node_is_null(name_n)) return ts.ts_node_eq(name_n, node);
+        const decl_n = ts.ts_node_child_by_field_name(parent, "declarator", 10);
+        if (!ts.ts_node_is_null(decl_n)) return ts.ts_node_eq(decl_n, node);
+        const type_n = ts.ts_node_child_by_field_name(parent, "type", 4);
+        if (!ts.ts_node_is_null(type_n) and ts.ts_node_eq(type_n, node)) return false;
         const count = ts.ts_node_named_child_count(parent);
         for (0..count) |i| {
             const ch = ts.ts_node_named_child(parent, @intCast(i));
@@ -3191,7 +3222,7 @@ fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []cons
 pub fn has_possible_imports(builtin: grammars.Builtin, source: []const u8) bool {
     return switch (builtin) {
         .zig => std.mem.find(u8, source, "@import") != null,
-        .go, .python, .java, .odin => std.mem.find(u8, source, "import") != null,
+        .go, .python, .java => std.mem.find(u8, source, "import") != null,
         .rust, .php => std.mem.find(u8, source, "use") != null,
         .javascript, .typescript, .tsx => std.mem.find(u8, source, "import") != null or
             std.mem.find(u8, source, "export") != null or
@@ -3199,41 +3230,23 @@ pub fn has_possible_imports(builtin: grammars.Builtin, source: []const u8) bool 
         .c, .cpp => std.mem.find(u8, source, "include") != null,
         .lua, .ruby => std.mem.find(u8, source, "require") != null,
         .csharp => std.mem.find(u8, source, "using") != null,
-        else => false,
-    };
-}
-/// Whether `extract_import_node` implements import extraction for `builtin`.
-/// Code languages without an import extractor (e.g. bash) return false so callers
-/// can surface an explicit note instead of silently returning 0 rows.
-pub fn supports_imports(builtin: grammars.Builtin) bool {
-    return switch (builtin) {
-        .zig,
-        .go,
-        .python,
-        .java,
-        .odin,
-        .rust,
-        .php,
-        .javascript,
-        .typescript,
-        .tsx,
-        .c,
-        .cpp,
-        .lua,
-        .ruby,
-        .csharp,
-        => true,
-        else => false,
+        else => {
+            const rule = import_config.ImportConfig.default_rule(@tagName(builtin)) orelse
+                return false;
+            if (rule.import_nodes.len == 0) return false;
+            if (rule.prefilter_tokens.len == 0) return true;
+            for (rule.prefilter_tokens) |tok| {
+                if (tok.len > 0 and std.mem.find(u8, source, tok) != null) return true;
+            }
+            return false;
+        },
     };
 }
 
-/// Whether `builtin` is a code language (not a doc/config/markup format) that lacks
-/// import extraction and therefore deserves a non-silent note on `imports` queries.
-pub fn is_code_without_imports(builtin: grammars.Builtin) bool {
-    return switch (builtin) {
-        .bash => true,
-        else => false,
-    };
+/// Whether `imports.zon` declares an import rule for `builtin`.
+/// Code grammars without a rule surface an explicit note on `imports` queries.
+pub fn has_import_rule(builtin: grammars.Builtin) bool {
+    return import_config.ImportConfig.default_rule(@tagName(builtin)) != null;
 }
 
 /// Amortized O(1) enclosing-definition lookup for monotonically increasing line numbers.
@@ -3303,7 +3316,7 @@ const EnclosingCursor = struct {
     }
 };
 
-fn is_enclosing_type_kind(kind: Finder.DefKind) bool {
+pub fn is_enclosing_type_kind(kind: Finder.DefKind) bool {
     return switch (kind) {
         .class, .@"struct", .interface, .@"enum", .@"union", .module, .type, .section => true,
         else => false,

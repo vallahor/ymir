@@ -4563,7 +4563,8 @@ test "repo_query enclosing_type on calls and refs with where, agg, and select" {
     const r_where = try run_repo_query(
         &fx.scout,
         a,
-        \\{"from":"calls","where":{"enclosing_type":"Panel"},"select":["enclosing","enclosing_type","callee"]}
+        \\{"from":"calls","where":{"enclosing_type":"Panel"},
+        \\"select":["enclosing","enclosing_type","callee"]}
     ,
         true,
     );
@@ -4577,7 +4578,8 @@ test "repo_query enclosing_type on calls and refs with where, agg, and select" {
     const r_agg = try run_repo_query(
         &fx.scout,
         a,
-        \\{"from":"calls","path":"src/panel.zig","group":"enclosing_type","agg":{"n":"count"},"order":"-n"}
+        \\{"from":"calls","path":"src/panel.zig",
+        \\"group":"enclosing_type","agg":{"n":"count"},"order":"-n"}
     ,
         true,
     );
@@ -4591,7 +4593,8 @@ test "repo_query enclosing_type on calls and refs with where, agg, and select" {
     const r_refs = try run_repo_query(
         &fx.scout,
         a,
-        \\{"from":"refs","where":{"name":"draw","enclosing_type":"Panel"},"select":["name","enclosing","enclosing_type"]}
+        \\{"from":"refs","where":{"name":"draw","enclosing_type":"Panel"},
+        \\"select":["name","enclosing","enclosing_type"]}
     ,
         true,
     );

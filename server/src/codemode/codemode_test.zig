@@ -20252,3 +20252,46 @@ test "codemode: symbols{into=...} pushdown vs Lua parity, schema_check, and vali
     try testing.expect(bad_col.failed);
     try expect_has(bad_col.text, "via");
 }
+
+test "codemode grep: enclosing_type works in where, agg, and select with pushdown/Lua parity" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "store.zig",
+        .data =
+        \\pub const Store = struct {
+        \\    pub fn put() void {
+        \\        _ = "needle";
+        \\    }
+        \\    pub fn get() void {
+        \\        _ = "needle";
+        \\    }
+        \\};
+        \\pub fn top() void {
+        \\    _ = "needle";
+        \\}
+        \\
+        ,
+    });
+    const got = try tree.run(
+        \\local g = grep{pattern="needle", path="."}
+        \\local fmt = function(r) return r.path .. ":" .. r.line .. ":" .. r.enclosing_type end
+        \\local w_push = g:where{enclosing_type="Store"}
+        \\  :select{"path", "line", "enclosing_type"}:map(fmt):join(",")
+        \\local w_lua = g:where(function(r) return r.enclosing_type == "Store" end)
+        \\  :select{"path", "line", "enclosing_type"}:map(fmt):join(",")
+        \\local afmt = function(r) return r.enclosing_type .. "=" .. r.n end
+        \\local agg_push = g:agg("enclosing_type", {n="count"}, "-n"):map(afmt):join(",")
+        \\local agg_lua = g:where(function() return true end)
+        \\  :agg("enclosing_type", {n="count"}, "-n"):map(afmt):join(",")
+        \\return "w_eq=" .. (w_push == w_lua) .. " w=" .. w_push
+        \\  .. " agg_eq=" .. (agg_push == agg_lua) .. " agg=" .. agg_push
+    );
+    errdefer std.debug.print("grep enclosing_type: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "w_eq=true");
+    try expect_has(got.text, "w=store.zig:3:Store,store.zig:6:Store");
+    try expect_has(got.text, "agg_eq=true");
+    try expect_has(got.text, "agg=Store=2,=1");
+}

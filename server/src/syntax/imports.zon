@@ -155,6 +155,8 @@
             .separator = "/",
             .allow_dir = true,
             .alias_fields = .{"alias"},
+            .import_nodes = .{"import_declaration"},
+            .prefilter_tokens = .{"import"},
         },
     },
 }
