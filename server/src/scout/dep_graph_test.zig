@@ -3016,3 +3016,104 @@ test "dep_graph: IntoCache reuses exact/superset scans and narrows refs by where
         std.mem.find(u8, c2_res.text, "no definitions of \"second_outside\"") != null,
     );
 }
+
+fn into_callers_where(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    dir: std.Io.Dir,
+    cache: *dep_graph.IntoCache,
+    callee: []const u8,
+) !dep_graph.QueryResult {
+    const json = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"callers\",\"into\":\"kit\",\"path\":\".\"," ++
+            "\"where\":{{\"callee\":\"{s}\"}}}}",
+        .{callee},
+    );
+    const res = try dep_graph.execute_json_cached(
+        io,
+        arena,
+        dir,
+        null,
+        try parse_json(arena, json),
+        .{},
+        cache,
+    );
+    try testing.expect(!res.failed);
+    return res;
+}
+
+fn has_outside_hint(res: dep_graph.QueryResult) bool {
+    return std.mem.find(u8, res.text, "definitions exist outside") != null;
+}
+
+test "dep_graph: IntoCache keeps one entry per key across repeated missing symbols" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/a.zig", "pub fn alpha() void {}\n");
+    try write_file(io, tmp.dir, "app.zig",
+        \\const kit = @import("kit/a.zig");
+        \\pub fn run() void {
+        \\    kit.alpha();
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "other.zig", "pub fn outside_only() void {}\n");
+
+    var cache: dep_graph.IntoCache = .init(gpa);
+    defer cache.deinit();
+
+    // 1. Missing symbols in any order share one key: the entry is reused, never duplicated.
+    const syms = [_][]const u8{
+        "missingA",     "missingB", "missingB", "outside_only", "missingA",
+        "outside_only", "missingC", "missingD", "missingE",     "missingF",
+        "missingG",     "missingH", "missingI", "missingA",     "outside_only",
+    };
+    for (syms) |sym| {
+        const res = try into_callers_where(io, arena, tmp.dir, &cache, sym);
+        try testing.expectEqual(@as(usize, 0), res.rows.len);
+        try testing.expectEqual(@as(usize, 1), cache.count);
+        try testing.expectEqual(std.mem.eql(u8, sym, "outside_only"), has_outside_hint(res));
+    }
+
+    // 2. A repeated missing symbol does not scan again: a definition added after the first
+    //    miss stays unseen (a rescan would give the outside hint).
+    try write_file(io, tmp.dir, "late.zig", "pub fn missingB() void {}\n");
+    const again = try into_callers_where(io, arena, tmp.dir, &cache, "missingB");
+    try testing.expectEqual(@as(usize, 0), again.rows.len);
+    try testing.expect(!has_outside_hint(again));
+    try testing.expectEqual(@as(usize, 1), cache.count);
+
+    // 3. The warm superset survives: a hit query still answers from the same entry.
+    const hit = try into_callers_where(io, arena, tmp.dir, &cache, "kit.alpha");
+    try testing.expect(hit.rows.len > 0);
+    try testing.expectEqual(@as(usize, 1), cache.count);
+
+    // 4. Past ZERO_HINTS_MAX symbols the oldest drops first and scans again; the newest stays.
+    cache.clear();
+    const n = dep_graph.IntoCache.ZERO_HINTS_MAX + 1;
+    for (0..n) |i| {
+        const sym = try std.fmt.allocPrint(arena, "evict_{d}", .{i});
+        const res = try into_callers_where(io, arena, tmp.dir, &cache, sym);
+        try testing.expectEqual(@as(usize, 0), res.rows.len);
+        try testing.expectEqual(@as(usize, 1), cache.count);
+    }
+    const last = try std.fmt.allocPrint(arena, "evict_{d}", .{n - 1});
+    const late_src = try std.fmt.allocPrint(
+        arena,
+        "pub fn evict_0() void {{}}\npub fn {s}() void {{}}\n",
+        .{last},
+    );
+    try write_file(io, tmp.dir, "late_evict.zig", late_src);
+    const kept = try into_callers_where(io, arena, tmp.dir, &cache, last);
+    try testing.expect(!has_outside_hint(kept));
+    const evicted = try into_callers_where(io, arena, tmp.dir, &cache, "evict_0");
+    try testing.expect(has_outside_hint(evicted));
+    try testing.expectEqual(@as(usize, 1), cache.count);
+}

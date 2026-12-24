@@ -52,6 +52,14 @@ pub const IntoKind = enum {
 /// `into=` root (e.g. several `:agg(...)` / `:count()` calls in one script) scan once.
 pub const IntoCache = struct {
     const ENTRIES_MAX: usize = 8;
+    /// Missing symbols remembered per entry; the oldest drops first.
+    pub const ZERO_HINTS_MAX: usize = 32;
+
+    /// A symbol known to give zero rows over the cached scan, with its footer hint ("" = none).
+    const ZeroHint = struct {
+        sym: []const u8,
+        hint: []const u8,
+    };
 
     const Entry = struct {
         into: []const u8,
@@ -63,9 +71,14 @@ pub const IntoCache = struct {
         files_scanned: usize,
         truncated: bool,
         note: []const u8,
-        zero_computed: bool,
-        zero_sym: []const u8,
-        zero_hint: []const u8,
+        zero_hints: std.ArrayList(ZeroHint),
+
+        fn zero_hint_for(self: *const Entry, sym: []const u8) ?[]const u8 {
+            for (self.zero_hints.items) |z| {
+                if (std.mem.eql(u8, z.sym, sym)) return z.hint;
+            }
+            return null;
+        }
     };
 
     arena: std.heap.ArenaAllocator,
@@ -86,6 +99,27 @@ pub const IntoCache = struct {
         self.count = 0;
     }
 
+    fn find_exact(
+        self: *const IntoCache,
+        into: []const u8,
+        into_kind: IntoKind,
+        scope_hash: u64,
+        name_filter_hash: u64,
+        name_filter: []const []const u8,
+    ) ?usize {
+        for (self.entries[0..self.count], 0..) |*entry, i| {
+            if (entry.into_kind == into_kind and
+                entry.scope_hash == scope_hash and
+                entry.name_filter_hash == name_filter_hash and
+                std.mem.eql(u8, entry.into, into) and
+                string_slices_eql(entry.name_filter, name_filter))
+            {
+                return i;
+            }
+        }
+        return null;
+    }
+
     fn lookup(
         self: *const IntoCache,
         into: []const u8,
@@ -94,15 +128,8 @@ pub const IntoCache = struct {
         name_filter_hash: u64,
         name_filter: []const []const u8,
     ) ?*const Entry {
-        for (self.entries[0..self.count]) |*entry| {
-            if (entry.into_kind == into_kind and
-                entry.scope_hash == scope_hash and
-                entry.name_filter_hash == name_filter_hash and
-                std.mem.eql(u8, entry.into, into) and
-                string_slices_eql(entry.name_filter, name_filter))
-            {
-                return entry;
-            }
+        if (self.find_exact(into, into_kind, scope_hash, name_filter_hash, name_filter)) |i| {
+            return &self.entries[i];
         }
         if (name_filter.len > 0) {
             for (self.entries[0..self.count]) |*entry| {
@@ -134,12 +161,18 @@ pub const IntoCache = struct {
         zero_sym: []const u8,
         zero_hint: []const u8,
     ) Allocator.Error!void {
+        // Same key: the scan is the same, so only remember the new missing symbol. A duplicate
+        // entry would hide behind the first match and evict warm entries.
+        if (self.find_exact(into, into_kind, scope_hash, name_filter_hash, name_filter)) |i| {
+            if (zero_computed) try self.add_zero_hint(&self.entries[i], zero_sym, zero_hint);
+            return;
+        }
         if (self.count >= ENTRIES_MAX) self.clear();
         const alloc = self.arena.allocator();
         const cloned_rows = try clone_rows(alloc, rows);
         const cloned_filter = try alloc.alloc([]const u8, name_filter.len);
         for (name_filter, cloned_filter) |n, *slot| slot.* = try alloc.dupe(u8, n);
-        self.entries[self.count] = .{
+        var entry: Entry = .{
             .into = try alloc.dupe(u8, into),
             .into_kind = into_kind,
             .scope_hash = scope_hash,
@@ -149,11 +182,27 @@ pub const IntoCache = struct {
             .files_scanned = files_scanned,
             .truncated = truncated,
             .note = try alloc.dupe(u8, note),
-            .zero_computed = zero_computed,
-            .zero_sym = try alloc.dupe(u8, zero_sym),
-            .zero_hint = try alloc.dupe(u8, zero_hint),
+            .zero_hints = .empty,
         };
+        if (zero_computed) try self.add_zero_hint(&entry, zero_sym, zero_hint);
+        self.entries[self.count] = entry;
         self.count += 1;
+    }
+
+    fn add_zero_hint(
+        self: *IntoCache,
+        entry: *Entry,
+        sym: []const u8,
+        hint: []const u8,
+    ) Allocator.Error!void {
+        if (entry.zero_hint_for(sym) != null) return;
+        const alloc = self.arena.allocator();
+        const item: ZeroHint = .{
+            .sym = try alloc.dupe(u8, sym),
+            .hint = try alloc.dupe(u8, hint),
+        };
+        if (entry.zero_hints.items.len >= ZERO_HINTS_MAX) _ = entry.zero_hints.orderedRemove(0);
+        try entry.zero_hints.append(alloc, item);
     }
 };
 
@@ -574,19 +623,20 @@ pub fn execute(
                     disc_bounds,
                 );
                 const wanted_sym = wanted_into_symbol(req);
-                const reuse_zero = wanted_sym != null and
-                    cached.zero_computed and
-                    std.mem.eql(u8, cached.zero_sym, wanted_sym.?);
+                const zero_hint: ?[]const u8 = if (wanted_sym) |sym|
+                    cached.zero_hint_for(sym)
+                else
+                    null;
                 const need_zero_scan = result.rows.len == 0 and
                     !cached.truncated and
                     wanted_sym != null and
-                    !reuse_zero;
+                    zero_hint == null;
                 if (!need_zero_scan) {
                     const note = if (result.rows.len == 0 and
                         !cached.truncated and
-                        reuse_zero and
-                        cached.zero_hint.len > 0)
-                        try join_notes(arena, cached.note, cached.zero_hint)
+                        zero_hint != null and
+                        zero_hint.?.len > 0)
+                        try join_notes(arena, cached.note, zero_hint.?)
                     else
                         cached.note;
                     return append_notes(arena, result, 0, .none, note);
