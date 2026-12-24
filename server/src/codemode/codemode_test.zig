@@ -8353,6 +8353,27 @@ test "codemode joins: a left join keeps the right key, which is nil in a row wit
         "return j:where(function(r) return r.b == nil end):count()");
 }
 
+test "codemode symbols: body=true gives the body of a file outside the workspace" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    try other.dir.writeFile(testing.io, .{
+        .sub_path = "far.zig",
+        .data = "fn far() u32 {\n    return 41;\n}\n",
+    });
+    const arena = tree.memory.allocator();
+    const root = try other.dir.realPathFileAlloc(testing.io, ".", arena);
+    const result = try tree.run(try arena.print(
+        "return symbols{{path=\"{s}\", name=\"far\", body=true}}:first().body",
+        .{root},
+    ));
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    try expect_has(result.text, "return 41;");
+}
+
 /// One small tree for the glob contract. Each source file defines, calls and imports `mark`.
 const GLOB_TREE = [_][]const u8{
     "top.zig",            "top_test.zig",     "tests/root.zig", "src/main.zig",

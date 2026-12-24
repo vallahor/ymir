@@ -9200,6 +9200,11 @@ fn attach_symbol_bodies(
         shown_bodies += 1;
     }
 
+    // A script that returns only values does not show the text of the result.
+    if (skipped_rows > 0) try add_data_note(runner_of(ev), try runner_of(ev).arena.print(
+        "body=true gave no body for {d} {s}; read{{path=, lines={{a,b}}}} gives the lines",
+        .{ skipped_rows, if (skipped_rows == 1) "row" else "rows" },
+    ));
     if (shown_bodies == 0) {
         if (skipped_rows > 0) {
             const noted = try ev.arena.print(
@@ -9766,7 +9771,11 @@ fn cached_symbol_file_lines(
     rel_path: []const u8,
 ) Allocator.Error!?[]const []const u8 {
     if (cache.get(rel_path)) |existing| return existing;
-    const file = confine.open_file(io, root_dir, rel_path) catch return null;
+    // The path of a row outside the workspace is absolute; the read gate checked it.
+    const file = (if (std.fs.path.isAbsolute(rel_path))
+        confine.open_regular_path(io, root_dir, rel_path)
+    else
+        confine.open_file(io, root_dir, rel_path)) catch return null;
     defer file.close(io);
     const st = file.stat(io) catch return null;
     if (st.size > SYMBOLS_BODY_FILE_BYTES_MAX) return null;
