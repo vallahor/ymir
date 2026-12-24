@@ -4367,7 +4367,7 @@ pub const LateFiles = struct {
         if (source.data.len > 0 or source.source_limit or source.refused) return source.*;
         // The batch left out a file with stored rows, and those rows went away since.
         const room = late.room;
-        const used = try late.read(scout, source, room);
+        const used = try late.read(scout, source, filter.entity, room);
         if (!source.source_limit) {
             late.room -|= used;
             late.bytes_left -|= used;
@@ -4409,7 +4409,7 @@ pub const LateFiles = struct {
                     }
                 };
             }
-            const used = try late.read(scout, source, room);
+            const used = try late.read(scout, source, filter.entity, room);
             // The next batch starts at the first file that this one has no room for.
             if (source.source_limit and room < batch_max and
                 room < bounds.file_limit(source.alone)) break;
@@ -4424,6 +4424,7 @@ pub const LateFiles = struct {
         late: *LateFiles,
         scout: *Scout,
         source: *scout_query.Source,
+        entity: RepoEntity,
         room: u64,
     ) Allocator.Error!u64 {
         const file_max = scout.effective_bounds().file_limit(source.alone);
@@ -4432,7 +4433,8 @@ pub const LateFiles = struct {
             source.path,
             @intCast(@min(file_max, room)),
         );
-        source.source_limit = found.too_big;
+        // A binary file has no code: only a listing of files names one over the bound.
+        source.source_limit = found.too_big and (entity == .files or !found.binary);
         source.refused = found.refused;
         if (found.missing and !found.refused) late.missed = true;
         if (found.data.len > 0) {
