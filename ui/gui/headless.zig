@@ -444,6 +444,7 @@ pub const CommandKind = enum(u8) {
     end,
     call,
     advance,
+    @"disk-free",
     @"fake-model",
     drop,
     folder,
@@ -579,6 +580,9 @@ pub const Command = union(enum) {
     clip,
     /// `advance MS`: the app's clock jumps MS ahead.
     advance: u32,
+    /// `disk-free GB`: the free disk size that the app reads from now on, at once. On the first
+    /// line it acts before the first frame, also in a real run, which else reads the volume.
+    disk_free: u32,
     /// `fake-model PROVIDER MODEL`: the open session runs this model from now on.
     fake_model: struct { provider: Span, model: Span },
     /// `drop PATH...`: the files dropped on the window, a range of `spans`.
@@ -1380,6 +1384,7 @@ fn decode(
         .@"agent-sent" => .agent_sent,
         .clip => .clip,
         .advance => .{ .advance = try number_of(u32, argument(args, 0)) },
+        .@"disk-free" => .{ .disk_free = try number_of(u32, argument(args, 0)) },
         .@"fake-model" => model: {
             if (args.len != 2) return error.BadArgument;
             break :model .{ .fake_model = .{
@@ -1680,7 +1685,7 @@ test "headless: a command this GUI lacks parses, so the run fails on its line wi
     for (expected, commands) |word, command| try std.testing.expectEqual(word, command.unsupported);
 }
 
-test "headless: advance, fake-model, drop, expect-notdef, host-build and window decode" {
+test "headless: advance, disk-free, fake-model, drop, notdef, host-build and window decode" {
     const gpa = std.testing.allocator;
     var diagnostics: Diagnostics = .{};
     const source =
@@ -1693,11 +1698,12 @@ test "headless: advance, fake-model, drop, expect-notdef, host-build and window 
         \\host-build
         \\window blur
         \\window close
+        \\disk-free 14
     ;
     var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
     defer script.deinit(gpa);
     const commands = script.entries.items(.command);
-    try std.testing.expectEqual(9, commands.len);
+    try std.testing.expectEqual(10, commands.len);
     try std.testing.expectEqual(1500, commands[0].advance);
     try std.testing.expectEqualStrings("anthropic", script.text(commands[1].fake_model.provider));
     const model = commands[1].fake_model.model;
@@ -1715,6 +1721,7 @@ test "headless: advance, fake-model, drop, expect-notdef, host-build and window 
     try std.testing.expectEqual(0, commands[6].host_build.len);
     try std.testing.expectEqual(WindowAction.blur, commands[7].window);
     try std.testing.expectEqual(WindowAction.close, commands[8].window);
+    try std.testing.expectEqual(14, commands[9].disk_free);
 }
 
 test "headless: wait-session takes the session's id ending and an optional time" {
@@ -1736,6 +1743,8 @@ test "headless: the new commands refuse a missing or unknown argument" {
     const sources = [_][]const u8{
         "advance",
         "advance -5",
+        "disk-free",
+        "disk-free low",
         "fake-model anthropic",
         "drop",
         "expect-notdef many",

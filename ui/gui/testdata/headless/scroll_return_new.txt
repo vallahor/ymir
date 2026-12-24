@@ -1,5 +1,6 @@
 # An answer that comes while another session is open: a chat that the user scrolled up keeps
 # its place, and a chat at its end shows the end with the answer.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

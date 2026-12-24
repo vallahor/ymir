@@ -1,5 +1,6 @@
 # The place in a chat after the session left the warm pool (13 other sessions were open): the
 # kept row is older than the `auto` tail, and it must come back without another place first.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

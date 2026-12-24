@@ -1,0 +1,10 @@
+# The low disk toast: absent at 20 GB and above, then the exact free size.
+size 1400 900
+wait "Send a prompt to start"
+expect-not "left on the disk"
+disk-free 20
+expect-not "left on the disk"
+disk-free 14
+wait "Only 14.0 GB left on the disk"
+shot build/headless-shots/toast_disk_low.png
+quit

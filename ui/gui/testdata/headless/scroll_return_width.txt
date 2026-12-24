@@ -1,4 +1,5 @@
 # The window is narrower at the return: the text wraps again, and the kept row stays on top.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

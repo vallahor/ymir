@@ -1,5 +1,6 @@
 # A queued prompt that starts does not move a chat that the user scrolled up; the next send of
 # the user goes to the end.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

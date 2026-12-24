@@ -1,5 +1,6 @@
 # The place in a chat after a visit to another session, on a real host: the session comes back
 # from the warm pool with the same row at the same height, in each frame.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000
