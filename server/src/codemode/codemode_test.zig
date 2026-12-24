@@ -8745,6 +8745,227 @@ fn expect_streamed_marks(text: []const u8, files: u32, script: []const u8) !void
     try testing.expectEqual(files, s.runner.grep_test_files);
 }
 
+const StreamedFile = struct { path: []const u8, data: []const u8 };
+
+/// Runs `script` as a streamed run over `files`, with the definitions of the grammars.
+fn expect_streamed_text(files: []const StreamedFile, want: []const u8, script: []const u8) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |file| try tmp.dir.writeFile(io, .{ .sub_path = file.path, .data = file.data });
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var disk: Stage2aDiskCatalog = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .root = try tmp.dir.realPathFileAlloc(io, ".", arena),
+    };
+    defer disk.deinit();
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var options = r.opts();
+    options.io = io;
+    options.root = disk.root;
+    options.explore = &explore;
+    var pieces: Pieces = .{ .text = script, .ends = &.{}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(
+        testing.allocator,
+        arena,
+        disk.catalog(),
+        pieces.source(),
+        options,
+        null,
+        &s,
+    );
+    const result = try codemode.stream_report(&s, arena, script);
+    errdefer std.debug.print("{s}\n{s}\n", .{ script, result.text });
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings(want, result.text);
+}
+
+test "codemode streamed text: entries{leaves=true} gives the leaf paths of nested JSON" {
+    const files = [_]StreamedFile{.{
+        .path = "a.json",
+        .data =
+        \\{"labels": {"paste": "P", "a.b": 1}, "items": [{"n": 1}, "x", [true]],
+        \\ "none": null, "empty": {}}
+        ,
+    }};
+    try expect_streamed_text(&files,
+        \\empty={}
+        \\items[1].n=1
+        \\items[2]="x"
+        \\items[3][1]=true
+        \\labels["a.b"]=1
+        \\labels.paste="P"
+        \\none=null
+        \\4 empty
+    ,
+        \\local data = read{path="a.json", json=true}.data
+        \\local function line(e) return e.key .. "=" .. json.encode(e.value) end
+        \\local out = data:entries{leaves=true}:map(line)
+        \\local plain = data:entries()
+        \\return out:join("\n") .. "\n" .. #plain .. " " .. plain[1].key
+    );
+    // All the rows or an error: a filter could drop the mark of a cut list.
+    try expect_streamed_text(&.{}, "20001\n" ++
+        "entries: 262145 items, over the 262144 one call takes; do the work in parts\n" ++
+        "entries: leaves=true goes 32 tables deep, and a.a has more; call it on an inner table\n" ++
+        "entries: the only option is leaves=true",
+        \\local big = {}
+        \\for i = 1, 20001 do big[i] = {version=i} end
+        \\local function why(t, o)
+        \\  local ok, err = pcall(function() return t:entries(o) end)
+        \\  return ok and "ok" or err:match("entries: .*")
+        \\end
+        \\local rows = big:entries{leaves=true}:where{key={suffix=".version"}}:count()
+        \\local chunk = {}
+        \\for i = 1, 256 do chunk[i] = i end
+        \\local many = {}
+        \\for i = 1, 1025 do many[i] = chunk end
+        \\local loop = {}
+        \\loop.a = loop
+        \\local deep = why(loop, {leaves=true}):gsub("a[.a]+ has", "a.a has")
+        \\local bad = why(many, {leafs=true})
+        \\return rows .. "\n" .. why(many, {leaves=true}) .. "\n" .. deep .. "\n" .. bad
+    );
+}
+
+const STEPS = std.mem.asBytes(&@as([98][12]u8, @splat("    step();\n".*)));
+
+/// Lines 3-8 of the file are one small definition with its comment; `large` has 100 lines.
+const WINDOW_ZIG = "const a = 1;\n\n/// Doc.\nfn small() void {\n    one();\n    two();\n" ++
+    "    three();\n}\n\nfn large() void {\n" ++ STEPS ++ "}\n";
+
+test "codemode streamed text: a shown window grows to the end of a small definition" {
+    const files = [_]StreamedFile{
+        .{ .path = "w.zig", .data = WINDOW_ZIG },
+        .{ .path = "w.lua", .data = "local a = 1\nlocal function f()\n  one()\n  two()\nend\n" },
+        .{ .path = "w.txt", .data = "fn small() {\n  one\n  two\n}\n" },
+    };
+    // The shown text has the whole definition; the values have the lines asked for.
+    try expect_streamed_text(&files, "true true true 2 5 6 false",
+        \\local r = read{path="w.zig", lines={5, 6}}
+        \\local asked = r.content == "    one();\n    two();"
+        \\local e = r.lines[1] == "    one();"
+        \\local own = r.text:contains("lines: 5-6 of ")
+        \\local n = #r.lines .. " " .. r.first .. " " .. r.last
+        \\local grown = r.text:contains("three") and "true" or "false"
+        \\local function b(v) return v and "true" or "false" end
+        \\return b(asked) .. " " .. b(e) .. " " .. b(own) .. " " .. n .. " " .. grown
+    );
+    const lua_whole = "path: w.lua\nlines: 2-5 of 5\ntext[4\t]{line\ttext:raw}:\n" ++
+        "  2#XX\tlocal function f()\n  3#XX\t  one()\n  4#XX\t  two()\n  5#XX\tend\n";
+    try expect_window(&files, lua_whole, "return read{path='w.lua', lines={3, 4}}");
+    try expect_window(&files, lua_whole, "text(read{path='w.lua', lines={{3, 4}}})");
+    try expect_window(
+        &files,
+        lua_whole,
+        "local r = read{path='w.lua', lines={2, 3}}\nreturn r.text",
+    );
+    const zig_whole = "path: w.zig\nlines: 3-8 of 109\ntext[6\t]{line\ttext:raw}:\n" ++
+        "  3#XX\t/// Doc.\n  4#XX\tfn small() void {\n  5#XX\t    one();\n" ++
+        "  6#XX\t    two();\n  7#XX\t    three();\n  8#XX\t}\n";
+    try expect_window(&files, zig_whole, "return read{path='w.zig', lines={5, 6}}");
+    // Two windows in one definition show it one time.
+    try expect_window(&files, zig_whole, "return read{path='w.zig', lines={{4, 5}, {6, 7}}}");
+    // One line, a whole definition and a file with no grammar: the lines asked for.
+    try expect_window(
+        &files,
+        "path: w.zig\nlines: 6-6 of 109\ntext[1\t]{line\ttext:raw}:\n  6#XX\t    two();\n",
+        "return read{path='w.zig', lines={6, 6}}",
+    );
+    try expect_window(
+        &files,
+        "path: w.txt\nlines: 2-3 of 4\ntext[2\t]{line\ttext:raw}:\n  2#XX\t  one\n  3#XX\t  two\n",
+        "return read{path='w.txt', lines={2, 3}}",
+    );
+    // A window in a small type shows the methods it cuts, not all of the type.
+    const method = "path: s.zig\nlines: 2-4 of 8\ntext[3\t]{line\ttext:raw}:\n" ++
+        "  2#XX\t    fn one() void {\n  3#XX\t        step();\n  4#XX\t    }\n";
+    const typed = [_]StreamedFile{.{
+        .path = "s.zig",
+        .data = "const S = struct {\n    fn one() void {\n        step();\n    }\n" ++
+            "    fn two() void {\n        step();\n    }\n};\n",
+    }};
+    try expect_window(&typed, method, "return read{path='s.zig', lines={2, 4}}");
+    try expect_window(&typed, method, "return read{path='s.zig', lines={2, 3}}");
+    // A large definition is named with the call for the lines that the window does not have.
+    try expect_window(
+        &files,
+        "path: w.zig\nlines: 9-11 of 109\ntext[3\t]{line\ttext:raw}:\n  9#XX\t\n" ++
+            "  10#XX\tfn large() void {\n  11#XX\t    step();\n" ++
+            "[cut] function large is lines 10-109; the rest: " ++
+            "read{path=\"w.zig\", lines={12, 109}}\n",
+        "return read{path='w.zig', lines={9, 11}}",
+    );
+}
+
+test "codemode streamed text: a read with a part of the lines has more=true and a note" {
+    const row: [100]u8 = @as([99]u8, @splat('x')) ++ "\n".*;
+    const files = [_]StreamedFile{
+        .{ .path = "long.txt", .data = std.mem.asBytes(&@as([900][2]u8, @splat("x\n".*))) },
+        .{ .path = "wide.txt", .data = std.mem.asBytes(&@as([900][100]u8, @splat(row))) },
+    };
+    // The default of 800 lines.
+    try expect_streamed_text(&files, "1599 true\n\n" ++
+        "note: read{} cut long.txt at line 800 of 900: .content and .lines end there; " ++
+        "read the rest with lines={801, N}",
+        \\local r = read{path="long.txt"}
+        \\return #r.content .. " " .. json.encode(r.more)
+    );
+    // The byte limit: a window, two windows, a tail and a batch.
+    const ends = ": .content and .lines end there; read the rest with lines=";
+    const note = "\nnote: read{} cut ";
+    try expect_streamed_text(&files, "450true 0true true 458true 400true true\n" ++
+        note ++ "wide.txt at line 451 of 900" ++ ends ++ "{452, N}" ++
+        note ++ "wide.txt at line 451 of 900" ++ ends ++ "{452, N}" ++
+        "; more=true marks 1 more cut .entries" ++
+        note ++ "wide.txt at line 468 of 900" ++ ends ++ "{469, N}" ++
+        note ++ "long.txt at line 400 of 900" ++ ends ++ "{401, N}" ++
+        "; more=true marks 1 more cut .entries",
+        \\local a = read{path="wide.txt", lines={2, 890}}
+        \\local b = read{path="wide.txt", lines={{2, 890}, {895, 899}}}
+        \\local c = read{path="wide.txt", tail=890}
+        \\local d = read{paths={"long.txt", "wide.txt"}}
+        \\local function b_of(r) return json.encode(r.more) end
+        \\local windows = #a.lines .. b_of(a) .. " " .. #b.entries[2].lines .. b_of(b.entries[2])
+        \\local last = d.items[1].last .. b_of(d.items[1]) .. " " .. b_of(d)
+        \\return windows .. " " .. b_of(b) .. " " .. #c.lines .. b_of(c) .. " " .. last
+    );
+    // A part that the call asked for is no cut.
+    try expect_streamed_text(&files, "3 3 900 null null null",
+        \\local a = read{path="long.txt", lines={2, 4}}
+        \\local b = read{paths={"long.txt", "wide.txt"}, limit=3}
+        \\local c = read{path="long.txt", whole=true}
+        \\local n = #a.lines .. " " .. b.items[2].last .. " " .. #c.lines
+        \\local more = json.encode(a.more) .. " " .. json.encode(b.more)
+        \\return n .. " " .. more .. " " .. json.encode(c.more)
+    );
+}
+
+/// As expect_streamed_text; `#XX` in `want` stands for each line tag.
+fn expect_window(files: []const StreamedFile, want: []const u8, script: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const model_text = @import("../harness/model_text.zig");
+    var tagged: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, want, '\n');
+    while (lines.next()) |line| {
+        if (tagged.items.len > 0) try tagged.append(arena_state.allocator(), '\n');
+        const head, const rest = std.mem.cut(u8, line, "#XX\t") orelse {
+            try tagged.appendSlice(arena_state.allocator(), line);
+            continue;
+        };
+        const tag = model_text.line_tag(rest);
+        try tagged.print(arena_state.allocator(), "{s}#{s}\t{s}", .{ head, &tag, rest });
+    }
+    try expect_streamed_text(files, tagged.items, script);
+}
+
 test "codemode stream: only a read of test_block looks for the tests of grep rows, one time" {
     try expect_streamed_marks("rows 3", 0,
         \\local g = grep{pattern="mark", path="."}
