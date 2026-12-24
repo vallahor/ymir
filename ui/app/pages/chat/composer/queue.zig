@@ -111,8 +111,6 @@ pub const Queue = struct {
     focus_lost_to_composer: bool = false,
     expanded: [ROWS_MAX]bool = undefined,
     folded: [ROWS_MAX]bool = @splat(false),
-    steer_more: [ROWS_MAX]u16 = @splat(0),
-    steer_open: [ROWS_MAX]bool = @splat(false),
     bubble_scroll: [ROWS_MAX]f32 = @splat(0),
     bubble_scroll_rem: [ROWS_MAX]f32 = @splat(0),
     /// The height of each shown row's thumbnails under its bubble, measured at each pixel draw.
@@ -141,6 +139,7 @@ pub const Queue = struct {
     box_scroll: f32 = 0,
     box_scroll_rem: f32 = 0,
     box_seen: u32 = 0,
+    box_steers: u32 = 0,
     box_edit: Key = .none,
     /// The box offset when the edit began: the end of the edit puts it back.
     box_edit_scroll: f32 = 0,
@@ -709,8 +708,6 @@ pub const Queue = struct {
         var handoffs: [ROWS_MAX]Handoff = @splat(.waiting);
         var expanded: [ROWS_MAX]bool = @splat(false);
         var folded: [ROWS_MAX]bool = @splat(false);
-        var steer_more: [ROWS_MAX]u16 = @splat(0);
-        var steer_open: [ROWS_MAX]bool = @splat(false);
         var bscroll: [ROWS_MAX]f32 = @splat(0);
         var brem: [ROWS_MAX]f32 = @splat(0);
         var total: usize = 0;
@@ -731,8 +728,6 @@ pub const Queue = struct {
                 keys[i] = q.keys[j];
                 expanded[i] = q.expanded[j];
                 folded[i] = q.folded[j];
-                steer_more[i] = q.steer_more[j];
-                steer_open[i] = q.steer_open[j];
                 bscroll[i] = q.bubble_scroll[j];
                 brem[i] = q.bubble_scroll_rem[j];
                 break;
@@ -759,8 +754,6 @@ pub const Queue = struct {
         q.handoffs = handoffs;
         q.expanded = expanded;
         q.folded = folded;
-        q.steer_more = steer_more;
-        q.steer_open = steer_open;
         q.bubble_scroll = bscroll;
         q.bubble_scroll_rem = brem;
         q.width = -1;
@@ -818,8 +811,6 @@ pub const Queue = struct {
         q.wire_pos[i] = i;
         q.expanded[i] = false;
         q.folded[i] = false;
-        q.steer_more[i] = 0;
-        q.steer_open[i] = false;
         q.bubble_scroll[i] = 0;
         q.bubble_scroll_rem[i] = 0;
         q.count += 1;
@@ -849,10 +840,9 @@ pub const Queue = struct {
         @memcpy(q.bytes.items[start..][0..size], body);
         for (q.texts[at..last]) |*span| span.at += size;
         inline for (.{
-            "keys",         "ids",        "texts",         "modes",
-            "handoffs",     "wire_pos",   "expanded",      "folded",
-            "steer_more",   "steer_open", "bubble_scroll", "bubble_scroll_rem",
-            "image_counts",
+            "keys",          "ids",               "texts",        "modes",
+            "handoffs",      "wire_pos",          "expanded",     "folded",
+            "bubble_scroll", "bubble_scroll_rem", "image_counts",
         }) |field| {
             const items = @field(q, field)[at..q.count];
             const inserted = items[items.len - 1];
@@ -890,10 +880,9 @@ pub const Queue = struct {
             for (q.texts[i + 1 .. q.count]) |*later| later.at -= s.len;
         }
         inline for (.{
-            "keys",         "ids",        "texts",         "modes",
-            "handoffs",     "wire_pos",   "expanded",      "folded",
-            "steer_more",   "steer_open", "bubble_scroll", "bubble_scroll_rem",
-            "image_counts",
+            "keys",          "ids",               "texts",        "modes",
+            "handoffs",      "wire_pos",          "expanded",     "folded",
+            "bubble_scroll", "bubble_scroll_rem", "image_counts",
         }) |field| {
             const items = @field(q, field)[0..q.count];
             @memmove(items[i .. q.count - 1], items[i + 1 ..]);
@@ -1166,12 +1155,24 @@ pub const Queue = struct {
         images: *const Images,
         max_height: ?f32,
     ) f32 {
-        return q.pixel_view_height_filtered(ctx, editing, images, max_height, null);
+        return q.pixel_view_height_for(ctx, .local, editing, images, max_height);
+    }
+
+    pub fn pixel_view_height_for(
+        q: *const Queue,
+        ctx: *const titan.Context,
+        source: Source,
+        editing: Key,
+        images: *const Images,
+        max_height: ?f32,
+    ) f32 {
+        return q.pixel_view_height_filtered(ctx, source, editing, images, max_height, null);
     }
 
     pub fn pixel_view_height_filtered(
         q: *const Queue,
         ctx: *const titan.Context,
+        source: Source,
         editing: Key,
         images: *const Images,
         max_height: ?f32,
@@ -1187,10 +1188,12 @@ pub const Queue = struct {
         const raw_cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
         const cap = if (max_height) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
         if (cap <= 0) return 0;
-        const visible = q.shown_slice(matching, editing);
+        var vis_buf: [ROWS_MAX]u32 = undefined;
+        const split = q.shown_split(matching, editing, &vis_buf);
         const content_h = q.pixel_content_height(
-            visible,
-            @intCast(matching.len),
+            split.visible,
+            split.total_queued,
+            source,
             line_h,
             scale,
             chip_h,
@@ -1262,18 +1265,63 @@ pub const Queue = struct {
         return .{ .fixed = ctx.text_size(.ui, line).width };
     }
 
+    fn steer_header_above(q: *const Queue, i: usize, source: Source) bool {
+        return q.modes[i] == .steer and !(source == .local and q.waits_for_user());
+    }
+
+    fn steer_hdr_line(line_h: f32) f32 {
+        return line_h * 1.1;
+    }
+
+    fn steer_hdr_gap(line_h: f32) f32 {
+        return line_h * 0.1;
+    }
+
+    fn steer_bottom_gap(line_h: f32) f32 {
+        return line_h * 0.6;
+    }
+
+    /// The bubble width of row `i`, clamped to `max_w`.
+    fn pixel_bubble_width(
+        q: *const Queue,
+        ctx: *const titan.Context,
+        i: usize,
+        max_w: f32,
+    ) f32 {
+        const range = q.ranges[i];
+        const message = q.text(@intCast(i));
+        var max_line: f32 = 0;
+        for (0..range.len) |j| {
+            const piece = q.pieces.items[range.at + j];
+            const w = ctx.text_size(.ui, message[piece.start..piece.end]).width;
+            if (w > max_line) max_line = w;
+        }
+        const pad_x: f32 = @floatFromInt(ctx.metrics.space(.lg));
+        const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
+        return @min(max_w, @max(1, max_line + 2 * pad_x + 2 * border));
+    }
+
     fn pixel_row_height(
         q: *const Queue,
         i: usize,
+        source: Source,
         line_h: f32,
         scale: f32,
         chip_h: f32,
         images: *const Images,
     ) f32 {
         const chips_h: f32 = if (q.above_chip_count(i, images) > 0) chip_h + 6 * scale else 0;
-        const actions_h = 24 * scale + 12 * scale;
+        const steer_above = q.steer_header_above(i, source);
+        const header_h: f32 = if (steer_above)
+            steer_hdr_line(line_h) + steer_hdr_gap(line_h)
+        else
+            0;
+        const bottom_h: f32 = if (steer_above)
+            steer_bottom_gap(line_h)
+        else
+            4 * scale + 24 * scale + 12 * scale;
         if (q.text(@intCast(i)).len == 0) {
-            return chips_h + q.thumb_heights[i] + 4 * scale + actions_h;
+            return header_h + chips_h + q.thumb_heights[i] + bottom_h;
         }
         const n = q.ranges[i].len;
         const long = n > QUEUE_BUBBLE_LINES;
@@ -1281,7 +1329,7 @@ pub const Queue = struct {
         const folded = long and q.folded[i];
         const vis: u32 = if (folded) QUEUE_BUBBLE_LINES else @max(n, 1);
         const bubble_h = @as(f32, @floatFromInt(vis)) * line_h + 16 * scale;
-        return chips_h + fold_h + bubble_h + q.thumb_heights[i] + 4 * scale + actions_h;
+        return header_h + chips_h + fold_h + bubble_h + q.thumb_heights[i] + bottom_h;
     }
 
     /// The images of row `i` under its bubble: right-aligned rows of in-memory thumbnails
@@ -1364,10 +1412,18 @@ pub const Queue = struct {
         return GROUP_LIMIT - 1;
     }
 
+    const Split = struct {
+        visible: []u32,
+        steer_count: u32,
+        total_queued: u32,
+        shown_queued: u32,
+    };
+
     fn pixel_content_height(
         q: *const Queue,
         indices: []const u32,
-        total_matching: u32,
+        total_queued: u32,
+        source: Source,
         line_h: f32,
         scale: f32,
         chip_h: f32,
@@ -1375,9 +1431,9 @@ pub const Queue = struct {
     ) f32 {
         var h: f32 = 8 * scale;
         for (indices) |idx| {
-            h += q.pixel_row_height(idx, line_h, scale, chip_h, images);
+            h += q.pixel_row_height(idx, source, line_h, scale, chip_h, images);
         }
-        if (total_matching > GROUP_LIMIT) h += 24 * scale + 4 * scale;
+        if (total_queued > GROUP_LIMIT) h += 24 * scale + 4 * scale;
         return h;
     }
 
@@ -1393,20 +1449,53 @@ pub const Queue = struct {
         return out[0..n];
     }
 
-    fn shown_slice(q: *const Queue, matching: []const u32, editing: Key) []const u32 {
-        if (matching.len <= GROUP_LIMIT or q.all) return matching;
-        if (editing != .none) {
-            for (matching, 0..) |idx, pos| {
-                if (q.keys[idx] == editing and pos >= GROUP_LIMIT - 1) return matching;
+    /// Steers always show above queued rows; `GROUP_LIMIT` collapses only queued follow-ups.
+    fn shown_split(
+        q: *const Queue,
+        matching: []const u32,
+        editing: Key,
+        out: *[ROWS_MAX]u32,
+    ) Split {
+        var n: usize = 0;
+        var steers_n: u32 = 0;
+        var total_queued: u32 = 0;
+        var edit_queued_past = false;
+        for (matching) |idx| {
+            if (q.modes[idx] == .steer) {
+                out[n] = idx;
+                n += 1;
+                steers_n += 1;
+            } else {
+                if (editing != .none and q.keys[idx] == editing and
+                    total_queued >= GROUP_LIMIT - 1)
+                {
+                    edit_queued_past = true;
+                }
+                total_queued += 1;
             }
         }
-        return matching[0 .. GROUP_LIMIT - 1];
+        const limit: u32 = if (total_queued <= GROUP_LIMIT or q.all or edit_queued_past)
+            total_queued
+        else
+            GROUP_LIMIT - 1;
+        var shown_queued: u32 = 0;
+        for (matching) |idx| {
+            if (q.modes[idx] == .steer) continue;
+            if (shown_queued >= limit) break;
+            out[n] = idx;
+            n += 1;
+            shown_queued += 1;
+        }
+        return .{
+            .visible = out[0..n],
+            .steer_count = steers_n,
+            .total_queued = total_queued,
+            .shown_queued = shown_queued,
+        };
     }
 
-    /// Draws the queue in pixel mode: long messages show whole by default, "Show less"
-    /// folds a message to `QUEUE_BUBBLE_LINES` with an inner scroll area, and a queue taller
-    /// than `QUEUE_MAX_SHARE` of the timeline scrolls in a box kept at its end
-    /// (`app_queue.odin:342`).
+    /// Draws the queue in pixel mode: pending steers first with their header above each dashed
+    /// bubble, then queued rows with their action row below each dashed bubble.
     fn draw_pixel_local(
         q: *Queue,
         ctx: *titan.Context,
@@ -1430,7 +1519,9 @@ pub const Queue = struct {
         const raw_cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
         const cap = if (max_height) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
         if (cap <= 0) return null;
-        const visible = q.shown_slice(matching, editing);
+        var vis_buf: [ROWS_MAX]u32 = undefined;
+        const split = q.shown_split(matching, editing, &vis_buf);
+        const visible = split.visible;
         for (visible) |idx| {
             const measured = try q.draw_thumbs(ctx, idx, images, thumbs, false);
             if (measured != q.thumb_heights[idx]) {
@@ -1438,10 +1529,10 @@ pub const Queue = struct {
                 ctx.refresh(@src());
             }
         }
-        const total_matching: u32 = @intCast(matching.len);
         const content_h = q.pixel_content_height(
             visible,
-            total_matching,
+            split.total_queued,
+            source,
             line_h,
             scale,
             chip_h,
@@ -1450,9 +1541,11 @@ pub const Queue = struct {
         const scrolls = content_h > cap;
         const view_h = if (scrolls) cap else content_h;
         const max_scroll = @max(0, content_h - view_h);
-        if (total_matching != q.box_seen) {
-            if (total_matching > q.box_seen) q.box_scroll = max_scroll;
-            q.box_seen = total_matching;
+        if (split.total_queued != q.box_seen or split.steer_count != q.box_steers) {
+            if (split.total_queued > q.box_seen) q.box_scroll = max_scroll;
+            if (split.steer_count > q.box_steers) q.box_scroll = 0;
+            q.box_seen = split.total_queued;
+            q.box_steers = split.steer_count;
         }
         // The edited row scrolls into view only while it is edited. The reference moves the
         // offset only when a row comes (src/gui/app_queue.odin:360-365), so the end of the
@@ -1465,7 +1558,7 @@ pub const Queue = struct {
             } else {
                 var top: f32 = 8 * scale;
                 for (visible) |idx| {
-                    const rh = q.pixel_row_height(idx, line_h, scale, chip_h, images);
+                    const rh = q.pixel_row_height(idx, source, line_h, scale, chip_h, images);
                     if (q.keys[idx] == editing) {
                         const bottom = top + rh;
                         if (q.box_scroll < bottom - view_h) q.box_scroll = bottom - view_h;
@@ -1495,6 +1588,33 @@ pub const Queue = struct {
         for (visible) |idx| {
             const i: usize = idx;
             const key = q.keys[i];
+            const steer_above = q.steer_header_above(i, source);
+            if (steer_above) {
+                const hdr_line = steer_hdr_line(line_h);
+                const hdr_h = hdr_line + steer_hdr_gap(line_h);
+                const hdr_vis = !scrolls or
+                    (y_pos + hdr_line > q.box_scroll + 0.5 and
+                        y_pos < q.box_scroll + view_h - 0.5);
+                if (hdr_vis) {
+                    if (try q.draw_steer_header(
+                        ctx,
+                        i,
+                        key,
+                        source,
+                        editing,
+                        line_h,
+                        opts.queue_update,
+                    )) |picked| action = picked;
+                } else {
+                    const hold_id = try ctx.make_id(@src(), .{
+                        .number = @backingInt(key) + 8 * ROWS_MAX,
+                    });
+                    var hold_tree = elements.open(ctx);
+                    try hold_tree.lower(ctx, Gap.h(hdr_h).with_id(hold_id));
+                    hold_tree.close();
+                }
+                y_pos += hdr_h;
+            }
             const chip_count = q.above_chip_count(i, images);
             if (chip_count > 0) {
                 // reference: src/gui/app_queue.odin:488-496: attached images without an inline
@@ -1618,48 +1738,61 @@ pub const Queue = struct {
                 }
             }
             _ = try q.draw_thumbs(ctx, i, images, thumbs, true);
-            const gap_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 5 * ROWS_MAX });
-            var gap_tree = elements.open(ctx);
-            try gap_tree.lower(ctx, Gap.h(4 * scale).with_id(gap_id));
-            gap_tree.close();
-            y_pos += q.thumb_heights[i] + 4 * scale;
-            const act_h = 24 * scale + 12 * scale;
-            const act_vis = !scrolls or
-                (y_pos + 24 * scale > q.box_scroll + 0.5 and
-                    y_pos < q.box_scroll + view_h - 0.5);
-            if (act_vis) {
-                if (try q.draw_local_actions(
-                    ctx,
-                    i,
-                    key,
-                    source,
-                    editing,
-                    scale,
-                    opts.queue_update,
-                )) |picked| {
-                    action = picked;
-                }
+            if (steer_above) {
+                const bottom_gap = 12 * scale;
+                const gap_id = try ctx.make_id(@src(), .{
+                    .number = @backingInt(key) + 5 * ROWS_MAX,
+                });
+                var gap_tree = elements.open(ctx);
+                try gap_tree.lower(ctx, Gap.h(bottom_gap).with_id(gap_id));
+                gap_tree.close();
+                y_pos += q.thumb_heights[i] + bottom_gap;
             } else {
-                const hold_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
-                var hold_tree = elements.open(ctx);
-                try hold_tree.lower(ctx, Gap.h(act_h).with_id(hold_id));
-                hold_tree.close();
+                const gap_id = try ctx.make_id(@src(), .{
+                    .number = @backingInt(key) + 5 * ROWS_MAX,
+                });
+                var gap_tree = elements.open(ctx);
+                try gap_tree.lower(ctx, Gap.h(4 * scale).with_id(gap_id));
+                gap_tree.close();
+                y_pos += q.thumb_heights[i] + 4 * scale;
+                const act_h = 24 * scale + 12 * scale;
+                const act_vis = !scrolls or
+                    (y_pos + 24 * scale > q.box_scroll + 0.5 and
+                        y_pos < q.box_scroll + view_h - 0.5);
+                if (act_vis) {
+                    if (try q.draw_local_actions(
+                        ctx,
+                        i,
+                        key,
+                        source,
+                        editing,
+                        scale,
+                        opts.queue_update,
+                    )) |picked| {
+                        action = picked;
+                    }
+                } else {
+                    const hold_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                    var hold_tree = elements.open(ctx);
+                    try hold_tree.lower(ctx, Gap.h(act_h).with_id(hold_id));
+                    hold_tree.close();
+                }
+                y_pos += act_h;
             }
-            y_pos += act_h;
         }
-        if (total_matching > GROUP_LIMIT) {
+        if (split.total_queued > GROUP_LIMIT) {
             const grp_h = 24 * scale;
             const grp_vis = !scrolls or
                 (y_pos + grp_h > q.box_scroll + 0.5 and
                     y_pos < q.box_scroll + view_h - 0.5);
             var group_buf: [32]u8 = undefined;
-            const title = if (visible.len >= matching.len)
+            const title = if (split.shown_queued >= split.total_queued)
                 "Show fewer"
             else
                 std.mem.print(
                     &group_buf,
                     "Show all {d} queued",
-                    .{total_matching},
+                    .{split.total_queued},
                 ) catch unreachable;
             var group_tree = elements.open(ctx);
             const group = try group_tree.begin_free(ctx, div().at(@src()).h(.{ .fixed = grp_h })
@@ -1667,7 +1800,7 @@ pub const Queue = struct {
             try titan.spacer(ctx, @src(), .none);
             if (grp_vis) {
                 if (try control(ctx, @src(), title, "queue_group")) {
-                    q.all = visible.len < matching.len;
+                    q.all = split.shown_queued < split.total_queued;
                     if (q.all) q.box_scroll = std.math.floatMax(f32);
                     ctx.refresh(@src());
                 }
@@ -1685,6 +1818,158 @@ pub const Queue = struct {
             &q.box_scroll_rem,
             max_scroll,
         )) ctx.refresh(src);
+        return action;
+    }
+
+    /// Draws the header row above a pending steer's dashed bubble: Back to queue
+    /// aligned over the left edge, and optional move + Edit + Steer on the right.
+    fn draw_steer_header(
+        q: *Queue,
+        ctx: *titan.Context,
+        i: usize,
+        key: Key,
+        source: Source,
+        editing: Key,
+        line_h: f32,
+        queue_update: bool,
+    ) titan.context.Error!?Action {
+        var action: ?Action = null;
+        var row_has_focus = false;
+        const idx_u32: u32 = @intCast(i);
+        const entry_id = q.id(idx_u32);
+        const edited = key != .none and key == editing;
+        const bounds = q.mode_bounds(idx_u32);
+        const show_move = queue_update and bounds.count >= 2 and !edited;
+        const raw_key = @backingInt(key);
+        const num_key: titan.id.Key = .{ .number = raw_key };
+        const avail_w = @max(1, q.width - ctx.metrics.gap(.xl));
+        const max_w = @max(1, q.width * 0.8);
+        const bubble_w = q.pixel_bubble_width(ctx, i, max_w);
+        const hdr_h = steer_hdr_line(line_h);
+
+        const outer_id = try ctx.make_id(@src(), .{ .number = raw_key + 9 * ROWS_MAX });
+        var outer_tree = elements.open(ctx);
+        const outer = try outer_tree.begin_free(ctx, div().with_id(outer_id)
+            .w(.grow).h(.{ .fixed = hdr_h }).justify_end().items_center().bg(.surface));
+
+        const inner_id = try ctx.make_id(@src(), .{ .number = raw_key + 10 * ROWS_MAX });
+        var inner_tree = elements.open(ctx);
+        const inner = try inner_tree.begin_free(ctx, div().with_id(inner_id).tag("steer_header")
+            .min_w(@min(avail_w, bubble_w)).max_w(avail_w).h(.{ .fixed = hdr_h })
+            .items_center().gap(.sm));
+
+        if (edited) {
+            try titan.spacer(ctx, @src(), .none);
+            _ = try titan.label(ctx, @src(), "Editing in the composer", .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            if (try control(ctx, @src(), "Cancel", "queue_cancel_edit"))
+                action = .{ .source = source, .key = key, .kind = .cancel_edit };
+        } else {
+            const back_tip = steer_back_tip(source, false);
+            if (try q.draw_control_action(
+                ctx,
+                @src(),
+                num_key,
+                "Back to queue",
+                entry_id,
+                .back,
+                &row_has_focus,
+                .{ .tag = "steer_back", .icon = .arrow_down, .tip = back_tip },
+            )) action = .{ .source = source, .key = key, .kind = .back };
+            try titan.spacer(ctx, @src(), .none);
+
+            const right_id = try ctx.make_id(@src(), .{ .number = raw_key + 11 * ROWS_MAX });
+            var right_tree = elements.open(ctx);
+            const right = try right_tree.begin_free(ctx, div().with_id(right_id)
+                .items_center().gap(.xs));
+            if (show_move) {
+                if (try q.draw_icon_action(
+                    ctx,
+                    @src(),
+                    num_key,
+                    .chevron_up,
+                    entry_id,
+                    .move_up,
+                    &row_has_focus,
+                    .{
+                        .tag = "queue_move_up",
+                        .accessible_label = "Move up",
+                        .tooltip_text = "Move up",
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                        .disabled = bounds.first,
+                    },
+                )) action = .{ .source = source, .key = key, .kind = .move_up };
+                if (try q.draw_icon_action(
+                    ctx,
+                    @src(),
+                    num_key,
+                    .chevron_down,
+                    entry_id,
+                    .move_down,
+                    &row_has_focus,
+                    .{
+                        .tag = "queue_move_down",
+                        .accessible_label = "Move down",
+                        .tooltip_text = "Move down",
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                        .disabled = bounds.last,
+                    },
+                )) action = .{ .source = source, .key = key, .kind = .move_down };
+            }
+            const tip = steer_edit_tip(source);
+            if (try q.draw_icon_action(
+                ctx,
+                @src(),
+                num_key,
+                .pencil,
+                entry_id,
+                .edit,
+                &row_has_focus,
+                .{
+                    .tag = "steer_edit",
+                    .accessible_label = tip,
+                    .tooltip_text = tip,
+                    .tooltip_options = .{ .side = .above },
+                    .icon_size = .small,
+                },
+            )) action = .{ .source = source, .key = key, .kind = .edit };
+
+            const tag_id = try ctx.make_id(@src(), .{ .number = raw_key + 12 * ROWS_MAX });
+            var tag_tree = elements.open(ctx);
+            try tag_tree.lower(ctx, div().with_id(tag_id).tag("steer_tag")
+                .gap(.xs).items_center()
+                .child(elements.text(titan.command.Icon.corner_down_right.glyph())
+                    .icon(.corner_down_right).text_role(.small).text_color(.muted)
+                    .whitespace_nowrap())
+                .child(elements.text("Steer").text_role(.small).text_color(.muted)
+                .whitespace_nowrap()));
+            tag_tree.close();
+            try titan.Tooltip.new(tag_id)
+                .text("Will be read after the current tool finishes")
+                .side(.above)
+                .show(ctx);
+            right.end(ctx);
+        }
+
+        if (action == null and show_move and row_has_focus) {
+            if (take_alt_arrow(ctx, .up)) {
+                if (!bounds.first) action = .{ .source = source, .key = key, .kind = .move_up };
+            } else if (take_alt_arrow(ctx, .down)) {
+                if (!bounds.last) action = .{ .source = source, .key = key, .kind = .move_down };
+            }
+        }
+
+        inner.end(ctx);
+        outer.end(ctx);
+        const gap_id = try ctx.make_id(@src(), .{ .number = raw_key + 13 * ROWS_MAX });
+        var gap_tree = elements.open(ctx);
+        defer gap_tree.close();
+        try gap_tree.lower(ctx, Gap.h(steer_hdr_gap(line_h)).with_id(gap_id));
         return action;
     }
 

@@ -7111,17 +7111,12 @@ pub const App = struct {
         const available = room / 2;
         const late = app.late_prompt();
         const recover_lines: u16 = @intFromBool(restore and late == null and available > 0);
-        const pending_in_timeline = pixels and app.queue_update;
-        const bottom_pending = if (pending_in_timeline and app.pending.queued_count() == 0)
-            0
-        else
-            steers;
         const budget = available - recover_lines;
         const steer_cap = if (rows == 0) budget else budget / 2;
-        const steer_lines: u16 = @intCast(@min(bottom_pending, steer_cap));
+        const steer_lines: u16 = @intCast(@min(steers, steer_cap));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
         const steer_gap = app.spacing.pixels(&ctx.metrics, .queue);
-        const steer_room = if (pending_in_timeline)
+        const steer_room = if (pixels and app.queue_update)
             0
         else
             app.pending.gap_room(steer_lines, steer_gap);
@@ -7133,17 +7128,14 @@ pub const App = struct {
         const pending_max_h = @max(0, center.timeline_height - flow_recover_h);
         const pixel_pending_h: f32 = if (!pixels)
             0
-        else if (pending_in_timeline)
-            if (app.pending.queued_count() > 0)
-                app.pending.pixel_view_height_filtered(
-                    ctx,
-                    queue_editing,
-                    &app.composer.images,
-                    pending_max_h,
-                    .queue,
-                )
-            else
-                0
+        else if (app.queue_update and steer_lines > 0)
+            app.pending.pixel_view_height_for(
+                ctx,
+                .remote,
+                .none,
+                &app.composer.images,
+                pending_max_h,
+            )
         else
             @as(f32, @floatFromInt(steer_lines)) * ctx.metrics.line + steer_room;
         const finding = app.view.find.shown;
@@ -7263,12 +7255,6 @@ pub const App = struct {
                     .off,
                 .first_run = show_first_run,
                 .first_run_project = app.project_name(),
-                .pending_steers = if (pixels and app.queue_update and app.pending.steer_count() > 0)
-                    &app.pending
-                else
-                    null,
-                .pending_steers_editing = .none,
-                .queue_update = app.queue_update,
             });
             if (app.view.older_wanted) {
                 if (app.intent == .none) {
@@ -7278,13 +7264,6 @@ pub const App = struct {
             }
             app.report_lost_place(&app.view, ctx.now_ms);
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
-            if (app.view.take_pending_steer_action()) |picked| {
-                if (picked.kind == .cancel_edit and !app.remote_edit.active) {
-                    app.composer.end_edit();
-                    ctx.refresh(@src());
-                } else app.ask(.{ .queue_action = picked });
-            }
-            if (app.pending.take_focus_lost_to_composer()) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
             if (app.view.take_open_diff()) |request| {
                 app.open_turn_diff(ctx, request.turn, request.path);
@@ -7365,18 +7344,15 @@ pub const App = struct {
             @src(),
             session,
             .remote,
-            bottom_pending,
+            steers,
             steer_lines,
             steer_gap,
             .none,
             images,
             preview,
             thumbs,
-            if (pending_in_timeline) pending_max_h else null,
-            .{
-                .mode_filter = if (pending_in_timeline) .queue else null,
-                .queue_update = app.queue_update,
-            },
+            if (pixels and app.queue_update) pending_max_h else null,
+            .{ .queue_update = app.queue_update },
         );
         if (app.pending.refocus_pending) {
             app.pending.clear_focus();

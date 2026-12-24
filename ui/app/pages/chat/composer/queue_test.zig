@@ -2030,7 +2030,7 @@ test "queue: queue/update sends mode/move, handles conflict notice, and guards A
 
     // Back to queue on st_1 -> sends queue/update mode=queue.
     try s.reply(0, "\"result\":{\"seq\":22,\"changed\":true}");
-    try s.click("pending_steer_back");
+    try s.click("steer_back");
     try s.dispatch();
 
     // Conflict error from queue/update shows notice to user.
@@ -2112,7 +2112,7 @@ test "queue: remote edit preserves before slot, images, Escape via late_keys, an
         "\"result\":{\"seq\":40,\"text\":\"steer one\"," ++
             "\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"AAAA\",\"name\":\"a.png\"}]}",
     );
-    try s.click("pending_steer_edit");
+    try s.click("steer_edit");
     try t.expect(s.app.remote_edit.active);
     try t.expectEqualStrings("q_1", s.app.remote_edit.before_slice().?);
     try t.expectEqual(@as(usize, 1), s.app.remote_edit.images.items.len);
@@ -2133,7 +2133,7 @@ test "queue: remote edit preserves before slot, images, Escape via late_keys, an
         "\"result\":{\"seq\":42,\"text\":\"steer two\"," ++
             "\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"BBBB\",\"name\":\"b.png\"}]}",
     );
-    try s.click("pending_steer_edit");
+    try s.click("steer_edit");
     try t.expect(s.app.remote_edit.active);
     s.app.focus = .timeline;
     try s.reply(0, "\"result\":{\"item\":\"u_cancel\",\"queued\":true,\"seq\":43}");
@@ -2146,7 +2146,7 @@ test "queue: remote edit preserves before slot, images, Escape via late_keys, an
     });
     try s.frame();
     try s.reply(0, "\"result\":{\"seq\":44,\"text\":\"steer three\"}");
-    try s.click("pending_steer_edit");
+    try s.click("steer_edit");
     try t.expect(s.app.remote_edit.active);
     s.app.composer.set_text("steer three edited");
     try s.app.keep_queue_edit();
@@ -2192,7 +2192,7 @@ test "queue: Send now and Back to queue clear refocus_pending and return typing 
 
     // Click Back to queue on q_1 -> server reloads q_1 as queued.
     try s.reply(0, "\"result\":{\"seq\":51,\"changed\":true}");
-    try s.click("pending_steer_back");
+    try s.click("steer_back");
     try s.app.pending.load(gpa, &.{
         .{ .id = "q_1", .text = "queued one", .mode = .queue },
     });
@@ -2206,4 +2206,41 @@ test "queue: Send now and Back to queue clear refocus_pending and return typing 
         &.{ "queue/update", "s_1", "q_1", "steer" },
         &.{ "queue/update", "s_1", "q_1", "queue" },
     });
+}
+
+test "queue: pending steer header draws above dashed bubble and below timeline working row" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "st_1", .text = "Use the old parser", .mode = .steer },
+        .{ .id = "q_1", .text = "Follow-up queued first", .mode = .queue },
+    });
+    try s.frame();
+    try s.frame();
+
+    const hdr_id = s.ctx.find_tag("steer_header") orelse return error.NoSteerHeader;
+    const back_id = s.ctx.find_tag("steer_back") orelse return error.NoSteerBack;
+    const edit_id = s.ctx.find_tag("steer_edit") orelse return error.NoSteerEdit;
+    const tag_id = s.ctx.find_tag("steer_tag") orelse return error.NoSteerTag;
+    const send_id = s.ctx.find_tag("queue_send") orelse return error.NoQueueSend;
+    const list_id = s.ctx.find_tag("queue_list") orelse return error.NoQueueList;
+    const tl_id = s.ctx.find_tag("timeline") orelse return error.NoTimeline;
+
+    const hdr_box = s.ctx.box_of(hdr_id).?;
+    const back_box = s.ctx.box_of(back_id).?;
+    const edit_box = s.ctx.box_of(edit_id).?;
+    const tag_box = s.ctx.box_of(tag_id).?;
+    const send_box = s.ctx.box_of(send_id).?;
+    const list_box = s.ctx.box_of(list_id).?;
+    const tl_box = s.ctx.box_of(tl_id).?;
+
+    // Queue block sits below the timeline (and its Working indicator).
+    try t.expect(list_box.y >= tl_box.y + tl_box.height - 1);
+    // Steer header sits above queued actions: Back to queue left, Edit + Steer right.
+    try t.expect(hdr_box.y < send_box.y);
+    try t.expect(back_box.x < edit_box.x);
+    try t.expect(edit_box.x < tag_box.x);
+    try t.expect(s.ctx.find_tag("queue_remove") != null);
 }

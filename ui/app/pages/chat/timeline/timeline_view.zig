@@ -51,8 +51,6 @@ const diff_view = @import("../../diff/diff_view.zig");
 const DiffView = diff_view.DiffView;
 const mention_file = @import("../composer/mention.zig");
 const plan_view = @import("../../plan/plan_view.zig");
-const queue_file = @import("../composer/queue.zig");
-const pending_steers = @import("pending_steers.zig");
 const Spacing = @import("../../../layouts/shell/spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
@@ -1119,8 +1117,6 @@ pub const View = struct {
     /// The open parts of each automatic notice row (`RowLines.notice_open`).
     notice_open: std.hash_map.Auto(u32, u32) = .empty,
     user_fold_clicked: bool = false,
-    pending_steers_height: f32 = 0,
-    pending_steer_action: ?queue_file.Action = null,
     /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Per-row dismissed state for error and extension warning notices.
@@ -1582,11 +1578,6 @@ pub const View = struct {
         const clicked = view.user_fold_clicked;
         view.user_fold_clicked = false;
         return clicked;
-    }
-    pub fn take_pending_steer_action(view: *View) ?queue_file.Action {
-        const act = view.pending_steer_action;
-        view.pending_steer_action = null;
-        return act;
     }
 
     fn request_open_image(view: *View, path: []const u8) void {
@@ -6101,12 +6092,6 @@ pub const DrawOptions = struct {
     first_run: bool = false,
     /// Project name heading shown on the empty first-run screen when `first_run` is set.
     first_run_project: []const u8 = "",
-    /// Pending server queue whose steer entries draw as tail bubbles before the "Working" line.
-    pending_steers: ?*queue_file.Queue = null,
-    /// Key of the pending steer currently edited in the composer, if any.
-    pending_steers_editing: queue_file.Key = .none,
-    /// Whether the host supports `queue/update` (enables Move controls on pending steers).
-    queue_update: bool = false,
 };
 
 fn scroll_state_key(subagent_view: bool, id: ?[]const u8) titan.id.Key {
@@ -6204,10 +6189,7 @@ const Band = struct {
 /// separator before a message has no ink; the preceding action row or run owns its gap.
 fn band(view: *const View, ctx: *const Context, index: u32) Band {
     const n = view.line_count();
-    if (index == n and view.pending_steers_height > 0) {
-        return .{ .body = view.pending_steers_height };
-    }
-    if (index >= n) return .{ .body = ctx.metrics.line };
+    if (index == n) return .{ .body = ctx.metrics.line };
     const line = view.line_at(index);
     const rich_height = if (line.kind == .rich_block)
         rich_view.height(ctx, view.wrap_width, line.rich.block.info)
@@ -6745,25 +6727,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         view.working_since_ms = null;
         view.working_turn_hash = 0;
     }
-    const preceded_by_non_user = message_count > 0 and
-        view.line_at(message_count - 1).kind != .user;
-    const pending_opts: pending_steers.DrawOptions = .{
-        .width = width,
-        .editing = options.pending_steers_editing,
-        .queue_update = options.queue_update,
-        .preceded_by_non_user = preceded_by_non_user,
-    };
-    const tail_pending_h = if (!cells)
-        try pending_steers.measure(gpa, ctx, options.pending_steers, pending_opts)
-    else
-        0;
-    const has_pending_steers = tail_pending_h > 0;
-    const pending_slot: u32 = @intFromBool(has_pending_steers);
-    if (tail_pending_h != view.pending_steers_height) {
-        view.pending_steers_height = tail_pending_h;
-        view.invalidate_offset(message_count);
-    }
-    var count = message_count + pending_slot + @intFromBool(running);
+    var count = message_count + @intFromBool(running);
     // Rows that an open did not lay out yet show no lines: they are laid out below first.
     if (count == 0 and !view.has_stale_width()) {
         return draw_empty(view, ctx, timeline, options, height);
@@ -6884,7 +6848,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 }
             }
             message_count = view.line_count();
-            count = message_count + pending_slot + @intFromBool(running);
+            count = message_count + @intFromBool(running);
         }
         if (!from_bottom) pre_relayed_row = target_row;
     }
@@ -6926,7 +6890,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 }
             }
             message_count = view.line_count();
-            count = message_count + pending_slot + @intFromBool(running);
+            count = message_count + @intFromBool(running);
         }
     }
     if (count == 0) return draw_empty(view, ctx, timeline, options, height);
@@ -6950,7 +6914,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 &fill_budget,
             )) {
                 message_count = view.line_count();
-                count = message_count + pending_slot + @intFromBool(running);
+                count = message_count + @intFromBool(running);
                 last_first = last_top(view, ctx, count, height).row;
             }
         }
@@ -7203,7 +7167,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const new_start = view.line_starts.items[first_row];
                 const new_total = view.line_starts.items[first_row + 1] - new_start;
                 message_count = view.line_count();
-                count = message_count + pending_slot + @intFromBool(running);
+                count = message_count + @intFromBool(running);
                 last_first = if (measured_rows)
                     last_top(view, ctx, count, height).row
                 else
@@ -7242,7 +7206,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     )) {
                         view.sum_starts(timeline);
                         message_count = view.line_count();
-                        count = message_count + pending_slot + @intFromBool(running);
+                        count = message_count + @intFromBool(running);
                         pin_relayed = true;
                     }
                 }
@@ -7288,7 +7252,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                             prev_delta += delta;
                             prev_relayed = true;
                             message_count = view.line_count();
-                            count = message_count + pending_slot + @intFromBool(running);
+                            count = message_count + @intFromBool(running);
                         }
                     }
                 }
@@ -7385,7 +7349,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     )) {
                         view.sum_starts(timeline);
                         message_count = view.line_count();
-                        count = message_count + pending_slot + @intFromBool(running);
+                        count = message_count + @intFromBool(running);
                         vis_relayed = true;
                     }
                 }
@@ -7431,7 +7395,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 )) {
                     view.sum_starts(timeline);
                     message_count = view.line_count();
-                    count = message_count + pending_slot + @intFromBool(running);
+                    count = message_count + @intFromBool(running);
                     window.end = @min(count, window.first + row_budget);
                 }
             }
@@ -7722,17 +7686,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         rich_scale(ctx)
                 else
                     0;
-                const bubble_w = @min(
-                    width,
-                    @max(
-                        bubble_fold_width(ctx, entry),
-                        @min(
-                            width * BUBBLE_FRACTION,
-                            ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
-                                bubble_padding(ctx),
-                        ),
+                const bubble_w = @min(width, @max(
+                    bubble_fold_width(ctx, entry),
+                    @min(
+                        width * BUBBLE_FRACTION,
+                        ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
+                            bubble_padding(ctx),
                     ),
-                );
+                ));
                 const top_edge = bubble_edge(ctx, line.first);
                 const trail_height = trailing.after - if (last) bottom else 0;
                 const trail_actions = trailing.user_actions;
@@ -8112,13 +8073,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         try vertical_gap(ctx, @src(), index, tail.after - padding - images_height);
     }
-    if (has_pending_steers and window.end > message_count) {
-        const pending_q = options.pending_steers.?;
-        const pending_res = try pending_steers.draw(gpa, ctx, pending_q, pending_opts);
-        if (pending_res.action) |act| view.pending_steer_action = act;
-        if (pending_res.fold_clicked) view.user_fold_clicked = true;
-    }
-    if (running and window.end > message_count + pending_slot) {
+    if (running and window.end > end) {
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
         if (view.retry_seen != timeline.retry_rev) {
