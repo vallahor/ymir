@@ -3758,6 +3758,61 @@ test "repo_query: batch ScanCache reuses globbed/broader walks and AstCache serv
     try std.testing.expect(!got.complete);
 }
 
+test "repo_query: AstCache interns entry strings and copies every text field" {
+    var store = Store.init(std.testing.allocator, "ac".*);
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The rows point into a work buffer that the scan reuses after the cache stores them.
+    var work: [64]u8 = undefined;
+    const line_text = "ymui.button(ymui.label)";
+    @memcpy(work[0..line_text.len], line_text);
+    const qualifier = "ymui";
+    @memcpy(work[32..][0..qualifier.len], qualifier);
+    const text = work[0..line_text.len];
+    const rows = [_]@import("../syntax/universal.zig").RefRow{
+        .{
+            .path = "a.zig",
+            .line = 1,
+            .name = "button",
+            .enclosing = "draw",
+            .kind = .call,
+            .text = text,
+            .qualifier = work[32..][0..qualifier.len],
+        },
+        .{
+            .path = "a.zig",
+            .line = 1,
+            .name = "label",
+            .enclosing = "draw",
+            .kind = .use,
+            .text = text,
+            .qualifier = work[32..][0..qualifier.len],
+        },
+    };
+    const key = Store.AstCache.make_key(.refs, "a.zig", line_text);
+    try store.ast_cache.put(std.testing.io, key, .{ .refs = &rows }, true);
+    @memset(&work, 'x');
+
+    const got = (try store.ast_cache.get_copy(std.testing.io, arena, key)).?;
+    const refs = got.entry.refs;
+    try std.testing.expectEqual(2, refs.len);
+    try std.testing.expectEqualStrings("ymui", refs[0].qualifier);
+    try std.testing.expectEqualStrings("ymui", refs[1].qualifier);
+    try std.testing.expectEqualStrings(line_text, refs[1].text);
+    try std.testing.expectEqualStrings("label", refs[1].name);
+    // Each distinct string is stored once: "a.zig", "button", "label", "draw", the line, "ymui".
+    const distinct_bytes = "a.zig".len + "button".len + "label".len + "draw".len +
+        line_text.len + qualifier.len;
+    try std.testing.expectEqual(distinct_bytes, got.slab.len);
+    try std.testing.expect(refs[0].text.ptr == refs[1].text.ptr);
+    const stats = store.ast_cache.stats(std.testing.io);
+    try std.testing.expectEqual(1, stats.entries);
+    try std.testing.expectEqual(distinct_bytes + 2 * @sizeOf(@TypeOf(rows[0])), stats.bytes);
+}
+
 test "repo_query: generated and grammar-less files give the same rows alone and in a batch" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

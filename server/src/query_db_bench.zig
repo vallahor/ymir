@@ -515,6 +515,12 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
         dir: Io.Dir,
         scout: *Scout,
         calls: usize = 0,
+        /// Per-call wall time and request head of the last run, for the breakdown lines.
+        call_ms: [CALLS_MAX]f64 = @splat(0),
+        call_req: [CALLS_MAX][REQ_HEAD_BYTES]u8 = undefined,
+        call_req_len: [CALLS_MAX]u8 = @splat(0),
+        const CALLS_MAX = 16;
+        const REQ_HEAD_BYTES = 110;
         fn write_cell_json(w: *std.Io.Writer, cell: file_query.CellValue) Allocator.Error!void {
             switch (cell) {
                 .null => w.writeAll("null") catch return error.OutOfMemory,
@@ -544,7 +550,15 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
             deadline_ms: ?i64,
         ) Allocator.Error!codemode_catalog.Result {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            const slot = self.calls;
             self.calls += 1;
+            const t_call = Io.Timestamp.now(self.io, .awake);
+            defer if (slot < CALLS_MAX) {
+                self.call_ms[slot] = elapsed_ms(self.io, t_call);
+                const head_len = @min(args_json.len, REQ_HEAD_BYTES);
+                @memcpy(self.call_req[slot][0..head_len], args_json[0..head_len]);
+                self.call_req_len[slot] = @intCast(head_len);
+            };
             const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch null;
             if (parsed) |pv| if (pv == .object) {
                 if (pv.object.get("from")) |fv| if (fv == .string and
@@ -618,6 +632,7 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
         var failed = r0.failed;
         while (warm_reps < reps) : (warm_reps += 1) {
             _ = arena_state.reset(.retain_capacity);
+            coord.calls = 0;
             const tw = Io.Timestamp.now(io, .awake);
             const rw = try codemode.run(gpa, arena_state.allocator(), EmptyCatalog.catalog(), c.script, .{
                 .stop = &stop,
@@ -638,6 +653,15 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
             cold_calls,
             r0.text.len,
             if (failed) "FAIL" else if (partial) "PARTIAL" else "ok",
+        });
+        for (0..@min(coord.calls, Coord.CALLS_MAX)) |ci| {
+            const head = coord.call_req[ci][0..coord.call_req_len[ci]];
+            try out.print("    call {d}: {d:>9.2} ms  {s}\n", .{ ci, coord.call_ms[ci], head });
+        }
+        const cs = store.ast_cache.stats(io);
+        try out.print("    ast_cache: entries={d} stamp_entries={d} bytes_MiB={d}" ++
+            " rotations={d}\n", .{
+            cs.entries, cs.stamp_entries, cs.bytes / (1024 * 1024), cs.rotations,
         });
         if (r0.failed or partial) {
             const clip = r0.text[0..@min(r0.text.len, 600)];

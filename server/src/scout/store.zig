@@ -163,7 +163,12 @@ pub const AstCache = struct {
     pub const CachedEntry = struct {
         entry: Entry,
         complete: bool = true,
+        /// Every non-empty string of `entry` points into this slab (see `compact_entry`).
+        slab: []const u8 = &.{},
     };
+
+    /// The interned strings of one entry; `compact_entry` keeps offsets in `u32`.
+    const SLAB_BYTES_MAX: usize = GEN_BYTES_MAX / 2;
 
     const Gen = struct {
         arena: std.heap.ArenaAllocator,
@@ -193,7 +198,18 @@ pub const AstCache = struct {
     rwlock: std.Io.RwLock = .init,
     active: u1 = 0,
     gens: [2]Gen,
+    /// Times `put_with_stamp` swapped generations and dropped the older one (cache churn).
+    rotations: u32 = 0,
 
+    pub const Stats = struct {
+        entries: u32,
+        stamp_entries: u32,
+        bytes: u64,
+        rotations: u32,
+    };
+
+    /// `gpa` must be thread-safe: `put_with_stamp` runs `compact_entry` on worker threads
+    /// outside the exclusive lock.
     pub fn init(gpa: Allocator) AstCache {
         return .{ .gpa = gpa, .gens = .{ .init(gpa), .init(gpa) } };
     }
@@ -246,6 +262,23 @@ pub const AstCache = struct {
             .stamp = stamp,
         };
     }
+    /// Returning zeros on lock cancellation is intentional; caller handles stop.
+    pub fn stats(self: *AstCache, io: std.Io) Stats {
+        self.rwlock.lockShared(io) catch return .{
+            .entries = 0,
+            .stamp_entries = 0,
+            .bytes = 0,
+            .rotations = 0,
+        };
+        defer self.rwlock.unlockShared(io);
+        return .{
+            .entries = self.gens[0].map.count() + self.gens[1].map.count(),
+            .stamp_entries = self.gens[0].stamp_map.count() + self.gens[1].stamp_map.count(),
+            .bytes = self.gens[0].bytes_used + self.gens[1].bytes_used,
+            .rotations = self.rotations,
+        };
+    }
+
     pub fn count(self: *const AstCache) usize {
         return self.gens[0].map.count() + self.gens[1].map.count();
     }
@@ -277,10 +310,7 @@ pub const AstCache = struct {
         const cur = self.active;
         const hit = self.gens[cur].map.get(key) orelse
             self.gens[1 - cur].map.get(key) orelse return null;
-        return .{
-            .entry = try clone_entry(dst_arena, hit.entry, null),
-            .complete = hit.complete,
-        };
+        return try copy_cached(dst_arena, hit);
     }
 
     pub fn get_copy_by_stamp(
@@ -294,14 +324,7 @@ pub const AstCache = struct {
         const cur = self.active;
         const hit = self.gens[cur].stamp_map.get(stamp_key) orelse
             self.gens[1 - cur].stamp_map.get(stamp_key) orelse return null;
-        return .{
-            .entry = try clone_entry(dst_arena, hit.entry, null),
-            .complete = hit.complete,
-        };
-    }
-
-    pub fn clone_entry_for_batch(dst: Allocator, entry: Entry) Allocator.Error!Entry {
-        return clone_entry(dst, entry, null);
+        return try copy_cached(dst_arena, hit);
     }
 
     pub fn put(
@@ -322,8 +345,6 @@ pub const AstCache = struct {
         entry: Entry,
         complete: bool,
     ) Allocator.Error!void {
-        const needed = entry_bytes(entry);
-        if (needed > GEN_BYTES_MAX / 2) return;
         // Fast path: avoid taking an exclusive lock when another worker already cached this key.
         {
             self.rwlock.lockShared(io) catch return;
@@ -333,6 +354,12 @@ pub const AstCache = struct {
                 if (stamp_key == null or self.gens[cur].stamp_map.contains(stamp_key.?)) return;
             }
         }
+        // Intern the strings before the exclusive lock: the hashing runs in parallel on the
+        // workers, and the locked step is two copies and a pointer rebase.
+        const compact = (try compact_entry(self.gpa, entry, complete)) orelse return;
+        defer free_cached(self.gpa, compact);
+        const needed = cached_bytes(compact);
+        if (needed > GEN_BYTES_MAX / 2) return;
         // Skipping cache insert on cancellation is intentional; caller handles stop.
         self.rwlock.lock(io) catch return;
         defer self.rwlock.unlock(io);
@@ -350,238 +377,149 @@ pub const AstCache = struct {
         {
             cur = 1 - cur;
             self.active = cur;
+            self.rotations +|= 1;
             self.gens[cur].reset();
         }
-        var added_bytes: usize = 0;
-        const stored = try clone_entry(self.gens[cur].arena.allocator(), entry, &added_bytes);
-        const cached: CachedEntry = .{ .entry = stored, .complete = complete };
+        const cached = try copy_cached(self.gens[cur].arena.allocator(), compact);
         try self.gens[cur].map.put(self.gpa, key, cached);
+        self.gens[cur].bytes_used += needed;
         if (stamp_key) |sk| {
             try self.gens[cur].stamp_map.put(self.gpa, sk, cached);
         }
-        self.gens[cur].bytes_used += added_bytes;
-    }
-    fn path_bytes(first_path: []const u8, path: []const u8) usize {
-        return if (std.mem.eql(u8, path, first_path)) 0 else path.len;
     }
 
-    fn entry_bytes(entry: Entry) usize {
-        var n: usize = 0;
+    /// The string fields of a row type: every `[]const u8` field, found at compile time, so a
+    /// new text field of a row is interned and copied with no change here. Any other
+    /// pointer-bearing field fails compilation via `assert_non_text_plain`.
+    fn is_text(comptime T: type) bool {
+        return T == []const u8;
+    }
+
+    fn is_plain_value(comptime T: type) bool {
+        return switch (@typeInfo(T)) {
+            .bool, .int, .float, .@"enum" => true,
+            .optional => |opt| is_plain_value(opt.child),
+            .array => |arr| is_plain_value(arr.child),
+            .@"struct" => |st| blk: {
+                for (st.field_types) |ft| {
+                    if (!is_plain_value(ft)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    fn assert_non_text_plain(comptime T: type, comptime field_name: []const u8) void {
+        if (!comptime is_plain_value(T)) {
+            @compileError("AstCache row field '" ++ field_name ++
+                "' has unsupported pointer-bearing type " ++ @typeName(T));
+        }
+    }
+    fn Row(comptime Items: type) type {
+        return std.meta.Child(Items);
+    }
+
+    /// Bytes that an entry holds in a generation: its rows and its interned strings.
+    fn cached_bytes(cached: CachedEntry) usize {
+        const rows_bytes = switch (cached.entry) {
+            inline else => |items| items.len * @sizeOf(Row(@TypeOf(items))),
+        };
+        return rows_bytes + cached.slab.len;
+    }
+
+    /// A gpa-owned copy of `entry` whose strings share one slab, each distinct string once.
+    /// The rows of one file repeat the same line text, enclosing name and path many times.
+    /// Null: the strings are over the slab bound (the entry is not cached).
+    fn compact_entry(gpa: Allocator, entry: Entry, complete: bool) Allocator.Error!?CachedEntry {
         switch (entry) {
-            .symbols => |items| {
-                const shared = if (items.len > 0) items[0].path else "";
-                n += shared.len;
-                for (items) |s| {
-                    n += path_bytes(shared, s.path) + s.name.len + s.enclosing.len +
-                        s.signature.len + s.text.len;
+            inline else => |items, tag| {
+                const R = Row(@TypeOf(items));
+                if (items.len * @sizeOf(R) > GEN_BYTES_MAX / 2) return null;
+                const fields = @typeInfo(R).@"struct";
+                var offsets: std.hash_map.String(u32) = .empty;
+                defer offsets.deinit(gpa);
+                var slab_len: usize = 0;
+                for (items) |row| {
+                    inline for (fields.field_names, fields.field_types) |name, T| {
+                        if (comptime is_text(T)) {
+                            const text = @field(row, name);
+                            if (text.len > 0) {
+                                const gop = try offsets.getOrPut(gpa, text);
+                                if (!gop.found_existing) {
+                                    if (text.len > SLAB_BYTES_MAX - slab_len) return null;
+                                    gop.value_ptr.* = std.math.cast(u32, slab_len) orelse
+                                        return null;
+                                    slab_len += text.len;
+                                }
+                            }
+                        } else {
+                            comptime assert_non_text_plain(T, name);
+                        }
+                    }
                 }
-                return n + items.len * @sizeOf(universal.SymbolRow);
-            },
-            .calls => |items| {
-                const call_info = @typeInfo(universal.CallRow).@"struct";
-                comptime std.debug.assert(call_info.field_names.len == 10);
-                const shared = if (items.len > 0) items[0].path else "";
-                n += shared.len;
-                for (items) |c| {
-                    n += path_bytes(shared, c.path) + c.callee.len + c.enclosing.len +
-                        c.enclosing_type.len + c.text.len + c.resolved_callee.len +
-                        c.resolved_path.len;
+                const slab = try gpa.alloc(u8, slab_len);
+                errdefer gpa.free(slab);
+                const out = try gpa.alloc(R, items.len);
+                var it = offsets.iterator();
+                while (it.next()) |kv| {
+                    @memcpy(slab[kv.value_ptr.*..][0..kv.key_ptr.len], kv.key_ptr.*);
                 }
-                return n + items.len * @sizeOf(universal.CallRow);
-            },
-            .imports => |items| {
-                const shared = if (items.len > 0) items[0].path else "";
-                n += shared.len;
-                for (items) |imp| {
-                    n += path_bytes(shared, imp.path) + imp.target.len + imp.alias.len + imp.text.len;
+                for (items, out) |row, *dst| {
+                    dst.* = row;
+                    inline for (fields.field_names, fields.field_types) |name, T| {
+                        if (comptime is_text(T)) {
+                            const text = @field(row, name);
+                            @field(dst.*, name) = if (text.len == 0)
+                                ""
+                            else
+                                slab[offsets.get(text).?..][0..text.len];
+                        }
+                    }
                 }
-                return n + items.len * @sizeOf(universal.ImportRow);
-            },
-            .refs => |items| {
-                const shared = if (items.len > 0) items[0].path else "";
-                n += shared.len;
-                for (items) |r| {
-                    n += path_bytes(shared, r.path) + r.name.len + r.enclosing.len +
-                        r.enclosing_type.len + r.text.len;
-                }
-                return n + items.len * @sizeOf(universal.RefRow);
-            },
-            .strings => |items| {
-                const shared = if (items.len > 0) items[0].path else "";
-                n += shared.len;
-                for (items) |s| {
-                    n += path_bytes(shared, s.path) + s.value.len + s.enclosing.len + s.text.len;
-                }
-                return n + items.len * @sizeOf(universal.StringRow);
-            },
-            .comments => |items| {
-                const shared = if (items.len > 0) items[0].path else "";
-                n += shared.len;
-                for (items) |c| {
-                    n += path_bytes(shared, c.path) + c.text.len + c.enclosing.len;
-                }
-                return n + items.len * @sizeOf(universal.CommentRow);
+                return .{
+                    .entry = @unionInit(Entry, @tagName(tag), out),
+                    .complete = complete,
+                    .slab = slab,
+                };
             },
         }
     }
 
-    fn copy_slab(dst: Allocator, total: usize) Allocator.Error![]u8 {
-        if (total == 0) return &.{};
-        return dst.alloc(u8, total);
-    }
-
-    fn take_str(slab: []u8, at: *usize, src: []const u8) []const u8 {
-        if (src.len == 0) return "";
-        const slice = slab[at.* .. at.* + src.len];
-        @memcpy(slice, src);
-        at.* += src.len;
-        return slice;
-    }
-
-    fn take_shared_path(
-        slab: []u8,
-        at: *usize,
-        shared_src: []const u8,
-        shared_dst: []const u8,
-        path: []const u8,
-    ) []const u8 {
-        if (std.mem.eql(u8, path, shared_src)) return shared_dst;
-        return take_str(slab, at, path);
-    }
-
-    fn clone_entry(dst: Allocator, entry: Entry, bytes_out: ?*usize) Allocator.Error!Entry {
-        switch (entry) {
-            .symbols => |items| {
-                const out = try dst.alloc(universal.SymbolRow, items.len);
-                const shared_src = if (items.len > 0) items[0].path else "";
-                var n: usize = shared_src.len;
-                for (items) |s| {
-                    n += path_bytes(shared_src, s.path) + s.name.len + s.enclosing.len +
-                        s.signature.len + s.text.len;
-                }
-                const slab = try copy_slab(dst, n);
-                var at: usize = 0;
-                const shared_dst = take_str(slab, &at, shared_src);
-                for (items, out) |s, *d| {
-                    d.* = s;
-                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, s.path);
-                    d.name = take_str(slab, &at, s.name);
-                    d.enclosing = take_str(slab, &at, s.enclosing);
-                    d.signature = take_str(slab, &at, s.signature);
-                    d.text = take_str(slab, &at, s.text);
-                }
-                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.SymbolRow);
-                return .{ .symbols = out };
-            },
-            .calls => |items| {
-                const call_info = @typeInfo(universal.CallRow).@"struct";
-                comptime std.debug.assert(call_info.field_names.len == 10);
-                const out = try dst.alloc(universal.CallRow, items.len);
-                const shared_src = if (items.len > 0) items[0].path else "";
-                var n: usize = shared_src.len;
-                for (items) |c| {
-                    n += path_bytes(shared_src, c.path) + c.callee.len + c.enclosing.len +
-                        c.enclosing_type.len + c.text.len + c.resolved_callee.len +
-                        c.resolved_path.len;
-                }
-                const slab = try copy_slab(dst, n);
-                var at: usize = 0;
-                const shared_dst = take_str(slab, &at, shared_src);
-                for (items, out) |c, *d| {
-                    d.* = c;
-                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, c.path);
-                    d.callee = take_str(slab, &at, c.callee);
-                    d.enclosing = take_str(slab, &at, c.enclosing);
-                    d.enclosing_type = take_str(slab, &at, c.enclosing_type);
-                    d.text = take_str(slab, &at, c.text);
-                    d.resolved_callee = take_str(slab, &at, c.resolved_callee);
-                    d.resolved_path = take_str(slab, &at, c.resolved_path);
-                }
-                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.CallRow);
-                return .{ .calls = out };
-            },
-            .imports => |items| {
-                const out = try dst.alloc(universal.ImportRow, items.len);
-                const shared_src = if (items.len > 0) items[0].path else "";
-                var n: usize = shared_src.len;
-                for (items) |imp| {
-                    n += path_bytes(shared_src, imp.path) + imp.target.len + imp.alias.len + imp.text.len;
-                }
-                const slab = try copy_slab(dst, n);
-                var at: usize = 0;
-                const shared_dst = take_str(slab, &at, shared_src);
-                for (items, out) |imp, *d| {
-                    d.* = imp;
-                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, imp.path);
-                    d.target = take_str(slab, &at, imp.target);
-                    d.alias = take_str(slab, &at, imp.alias);
-                    d.text = take_str(slab, &at, imp.text);
-                }
-                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.ImportRow);
-                return .{ .imports = out };
-            },
-            .refs => |items| {
-                const out = try dst.alloc(universal.RefRow, items.len);
-                const shared_src = if (items.len > 0) items[0].path else "";
-                var n: usize = shared_src.len;
-                for (items) |r| {
-                    n += path_bytes(shared_src, r.path) + r.name.len + r.enclosing.len +
-                        r.enclosing_type.len + r.text.len;
-                }
-                const slab = try copy_slab(dst, n);
-                var at: usize = 0;
-                const shared_dst = take_str(slab, &at, shared_src);
-                for (items, out) |r, *d| {
-                    d.* = r;
-                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, r.path);
-                    d.name = take_str(slab, &at, r.name);
-                    d.enclosing = take_str(slab, &at, r.enclosing);
-                    d.enclosing_type = take_str(slab, &at, r.enclosing_type);
-                    d.text = take_str(slab, &at, r.text);
-                }
-                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.RefRow);
-                return .{ .refs = out };
-            },
-            .strings => |items| {
-                const out = try dst.alloc(universal.StringRow, items.len);
-                const shared_src = if (items.len > 0) items[0].path else "";
-                var n: usize = shared_src.len;
-                for (items) |s| {
-                    n += path_bytes(shared_src, s.path) + s.value.len + s.enclosing.len + s.text.len;
-                }
-                const slab = try copy_slab(dst, n);
-                var at: usize = 0;
-                const shared_dst = take_str(slab, &at, shared_src);
-                for (items, out) |s, *d| {
-                    d.* = s;
-                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, s.path);
-                    d.value = take_str(slab, &at, s.value);
-                    d.enclosing = take_str(slab, &at, s.enclosing);
-                    d.text = take_str(slab, &at, s.text);
-                }
-                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.StringRow);
-                return .{ .strings = out };
-            },
-            .comments => |items| {
-                const out = try dst.alloc(universal.CommentRow, items.len);
-                const shared_src = if (items.len > 0) items[0].path else "";
-                var n: usize = shared_src.len;
-                for (items) |c| {
-                    n += path_bytes(shared_src, c.path) + c.text.len + c.enclosing.len;
-                }
-                const slab = try copy_slab(dst, n);
-                var at: usize = 0;
-                const shared_dst = take_str(slab, &at, shared_src);
-                for (items, out) |c, *d| {
-                    d.* = c;
-                    d.path = take_shared_path(slab, &at, shared_src, shared_dst, c.path);
-                    d.text = take_str(slab, &at, c.text);
-                    d.enclosing = take_str(slab, &at, c.enclosing);
-                }
-                if (bytes_out) |b| b.* = n + items.len * @sizeOf(universal.CommentRow);
-                return .{ .comments = out };
-            },
+    fn free_cached(gpa: Allocator, cached: CachedEntry) void {
+        switch (cached.entry) {
+            inline else => |items| gpa.free(items),
         }
+        gpa.free(cached.slab);
+    }
+
+    /// A copy of a compacted entry in `dst`: one copy of the rows, one of the slab, and each
+    /// string moved to the same offset in the new slab. Interned strings stay shared.
+    fn copy_cached(dst: Allocator, cached: CachedEntry) Allocator.Error!CachedEntry {
+        const slab = try dst.dupe(u8, cached.slab);
+        errdefer dst.free(slab);
+        const base = @intFromPtr(cached.slab.ptr);
+        const entry: Entry = switch (cached.entry) {
+            inline else => |items, tag| entry: {
+                const R = Row(@TypeOf(items));
+                const fields = @typeInfo(R).@"struct";
+                const out = try dst.dupe(R, items);
+                for (out) |*row| {
+                    inline for (fields.field_names, fields.field_types) |name, T| {
+                        if (comptime is_text(T)) {
+                            const text = @field(row.*, name);
+                            if (text.len > 0) {
+                                const offset = @intFromPtr(text.ptr) - base;
+                                assert(offset + text.len <= slab.len);
+                                @field(row.*, name) = slab[offset..][0..text.len];
+                            }
+                        }
+                    }
+                }
+                break :entry @unionInit(Entry, @tagName(tag), out);
+            },
+        };
+        return .{ .entry = entry, .complete = cached.complete, .slab = slab };
     }
 };
 
@@ -1236,8 +1174,31 @@ test "AstCache: two-generation rotation keeps previous generation warm" {
     const arena = arena_state.allocator();
 
     const k1 = AstCache.make_key(.calls, "a.zig", "fn a() void {}");
+    const s1 = AstCache.make_stamp_key(.calls, AstCache.make_path_hash("a.zig"), .{
+        .size = 14,
+        .mtime = 1,
+        .ctime = 1,
+        .inode = 1,
+    });
     const k2 = AstCache.make_key(.calls, "b.zig", "fn b() void {}");
-    const row = [_]universal.CallRow{.{
+    const s2 = AstCache.make_stamp_key(.calls, AstCache.make_path_hash("b.zig"), .{
+        .size = 14,
+        .mtime = 2,
+        .ctime = 2,
+        .inode = 2,
+    });
+    const k3 = AstCache.make_key(.calls, "c.zig", "fn c() void {}");
+    const row_a = [_]universal.CallRow{.{
+        .path = "a.zig",
+        .line = 1,
+        .callee = "bar",
+        .enclosing = "a",
+        .text = "bar()",
+        .resolved_callee = "a.bar",
+        .resolved_path = "a.zig",
+        .test_block = false,
+    }};
+    const row_b = [_]universal.CallRow{.{
         .path = "b.zig",
         .line = 1,
         .callee = "foo",
@@ -1247,12 +1208,38 @@ test "AstCache: two-generation rotation keeps previous generation warm" {
         .resolved_path = "b.zig",
         .test_block = false,
     }};
-    try cache.put(std.testing.io, k1, .{ .calls = &row }, true);
+    try cache.put_with_stamp(std.testing.io, k1, s1, .{ .calls = &row_a }, true);
     // Simulate generation overflow in gen 0 so next put rotates to gen 1 without dropping gen 0.
     cache.gens[0].bytes_used = AstCache.BYTES_MAX / 2;
-    try cache.put(std.testing.io, k2, .{ .calls = &row }, true);
-    const kept = (try cache.get_copy(std.testing.io, arena, k2)) orelse
-        return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("b.zig", kept.entry.calls[0].resolved_path);
+    try cache.put_with_stamp(std.testing.io, k2, s2, .{ .calls = &row_b }, true);
+    const st1 = cache.stats(std.testing.io);
+    try std.testing.expectEqual(@as(u32, 1), st1.rotations);
     try std.testing.expectEqual(@as(usize, 2), cache.count());
+    const kept1 = (try cache.get_copy(std.testing.io, arena, k1)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("a.zig", kept1.entry.calls[0].resolved_path);
+    const kept1_stamp = (try cache.get_copy_by_stamp(std.testing.io, arena, s1)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("bar", kept1_stamp.entry.calls[0].callee);
+    const kept2 = (try cache.get_copy_by_stamp(std.testing.io, arena, s2)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("b.zig", kept2.entry.calls[0].resolved_path);
+
+    // Second rotation resets gen 0 (evicting k1) while keeping k2 warm in gen 1.
+    cache.gens[1].bytes_used = AstCache.BYTES_MAX / 2;
+    try cache.put_with_stamp(std.testing.io, k3, null, .{ .calls = &row_b }, true);
+    const st2 = cache.stats(std.testing.io);
+    try std.testing.expectEqual(@as(u32, 2), st2.rotations);
+    try std.testing.expectEqual(@as(?AstCache.CachedEntry, null), try cache.get_copy(
+        std.testing.io,
+        arena,
+        k1,
+    ));
+    try std.testing.expectEqual(@as(?AstCache.CachedEntry, null), try cache.get_copy_by_stamp(
+        std.testing.io,
+        arena,
+        s1,
+    ));
+    try std.testing.expect((try cache.get_copy(std.testing.io, arena, k2)) != null);
+    try std.testing.expect((try cache.get_copy(std.testing.io, arena, k3)) != null);
 }
