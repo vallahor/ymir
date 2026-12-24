@@ -25,9 +25,9 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
 - **Single Zig Lua evaluator & codemode contracts:** codemode, scripts, and plugins share one native Zig Lua 5.4 VM; no C Lua VM, `@embedFile` Lua preludes, `require`, or FFI. Never write `tostring()` in prompts, examples, scripts, or new/edited Lua test snippets (lesson 414). Preserve closed-world `->{...}` contracts (correctness > speed > tokens, no bloat cap, lesson 426), method-call-only `:` helpers (no list metatable), `try(expr)`, and sync `.agents/skills/codemode-style/SKILL.md` on contract changes; never use `gemini-4-carbon` in tests/audits (lesson 427).
+- **Code features are for all languages, through tree-sitter** (user decision 2026-12-23): a codemode or search feature that reads code (`symbols{}`, `grep{}` columns, `into=`, `test_block`) works for each language with a grammar, never for Zig only. Facts come from tree-sitter nodes; what differs between languages is data in `server/src/syntax/grammars.zig`, not a branch, a file per language or a hand lexer. A form that a language does not have is told in the result, never a wrong row or an error.
 - **Closed sets are enums:** store and pass Zig enums inside the server and compare with `switch`,
-  not `std.mem.eql`; convert strings only at edges (`std.meta.stringToEnum` / `StaticStringMap`),
-  rejecting unknown values as errors.
+  not `std.mem.eql`; convert strings only at edges (`std.meta.stringToEnum` / `StaticStringMap`), rejecting unknown values as errors.
 - **Style and commits:** `snake_case` functions/variables (`host_conn`, `turn_loop`), `PascalCase`
   types, `SCREAMING_SNAKE_CASE` constants; ASD-STE100 commit messages; describe code in its own
   terms, never as a copy or translation of another project.
