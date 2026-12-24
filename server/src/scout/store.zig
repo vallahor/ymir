@@ -9,6 +9,7 @@ const std = @import("std");
 const LibraryRoot = @import("../harness/library_roots.zig").Root;
 const universal = @import("../syntax/universal.zig");
 const tree_module = @import("tree.zig");
+const code_ir = @import("../code_ir/root.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 gpa: Allocator,
@@ -18,6 +19,9 @@ root: []const u8 = "",
 serial: u32 = 0,
 slots: [RESULTS_MAX]Slot,
 ast_cache: AstCache,
+/// The CodeIr disk cache of the checkout; the owner opens and closes it, and detaches it before
+/// the close. Null: buffers live only in `ast_cache`.
+disk_cache: ?*code_ir.disk_cache.DiskCache = null,
 /// The results a store keeps; a new one takes a free slot, else the oldest.
 pub const RESULTS_MAX: u32 = 64;
 /// Minimum slots kept available for plain recallable evidence so retained target records cannot
@@ -125,6 +129,13 @@ pub fn init(gpa: Allocator, tag: [TAG_BYTES]u8) Store {
     return store;
 }
 
+/// A file changed on disk (a watcher event or an edit): its stamp no longer names its CodeIr
+/// record. The record stays for a content lookup.
+pub fn invalidate_path(store: *Store, path: []const u8) void {
+    const cache = store.disk_cache orelse return;
+    cache.invalidate_path(AstCache.make_path_hash(path));
+}
+
 pub fn deinit(store: *Store) void {
     for (&store.slots) |*slot| slot.memory.deinit();
     store.ast_cache.deinit();
@@ -228,6 +239,10 @@ pub const AstCache = struct {
     shadow_diffs: std.atomic.Value(u32) = .init(0),
     /// `.shadow` and `.on`: the files that the v0 lowering could not encode exactly.
     shadow_fallbacks: std.atomic.Value(u32) = .init(0),
+    /// `.shadow` and `.on`: the files that were parsed and lowered to CodeIr.
+    code_ir_lowerings: std.atomic.Value(u32) = .init(0),
+    /// `.shadow` and `.on`: the CodeIr buffers read from the disk cache.
+    code_ir_disk_hits: std.atomic.Value(u32) = .init(0),
 
     pub const Stats = struct {
         entries: u32,
@@ -237,7 +252,17 @@ pub const AstCache = struct {
         shadow_files: u32 = 0,
         shadow_diffs: u32 = 0,
         shadow_fallbacks: u32 = 0,
+        code_ir_lowerings: u32 = 0,
+        code_ir_disk_hits: u32 = 0,
     };
+
+    pub fn note_lowering(self: *AstCache) void {
+        _ = self.code_ir_lowerings.fetchAdd(1, .monotonic);
+    }
+
+    pub fn note_disk_hit(self: *AstCache) void {
+        _ = self.code_ir_disk_hits.fetchAdd(1, .monotonic);
+    }
 
     /// Counts one compared file and its differing rows (`.shadow`).
     pub fn note_shadow(self: *AstCache, diffs: u32) void {
@@ -335,6 +360,8 @@ pub const AstCache = struct {
             .shadow_files = self.shadow_files.load(.monotonic),
             .shadow_diffs = self.shadow_diffs.load(.monotonic),
             .shadow_fallbacks = self.shadow_fallbacks.load(.monotonic),
+            .code_ir_lowerings = self.code_ir_lowerings.load(.monotonic),
+            .code_ir_disk_hits = self.code_ir_disk_hits.load(.monotonic),
         };
     }
 

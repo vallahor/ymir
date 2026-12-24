@@ -14,6 +14,13 @@ const ts = @import("../syntax/ts.zig");
 const TestBlocks = @import("../syntax/test_blocks.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const Finder = @import("../scout/finder.zig");
+const DiskCache = @import("disk_cache.zig");
+const Prewarm = @import("prewarm.zig");
+const repo_query = @import("../scout/repo_query.zig");
+const Scout = @import("../scout/tool.zig").Scout;
+const Store = @import("../scout/store.zig");
+const tree_module = @import("../scout/tree.zig");
+const GrammarStore = @import("../syntax/installer.zig");
 
 const Builder = builder_mod.Builder;
 
@@ -370,6 +377,7 @@ test "code_ir: validate admits no random corruption that reads out of bounds" {
     var prng: std.Random.DefaultPrng = .init(0xf022);
     const random = prng.random();
     var admitted: u32 = 0;
+    var into_found: u32 = 0;
     for (0..3000) |_| {
         @memcpy(copy, buffer);
         const flips = random.intRangeAtMost(u32, 1, 4);
@@ -392,9 +400,11 @@ test "code_ir: validate admits no random corruption that reads out of bounds" {
         _ = try materialize.strings(arena, view, source);
         _ = try materialize.comments(arena, view, source);
         _ = try materialize.imports(arena, view, source);
-        _ = try materialize.into_facts(arena, view, source);
+        if (try materialize.into_facts(arena, view, source)) |_| into_found += 1;
     }
     try testing.expect(admitted > 0);
+    // Some admitted mutations keep the `into=` facts, so the loop reached their guards.
+    try testing.expect(into_found > 0);
 }
 
 test "code_ir: validate rejects a binding whose import node is not an import" {
@@ -685,4 +695,550 @@ test "code_ir: grammar and schema hashes follow the grammar, outline and config"
     other.name = "haskell";
     try testing.expect(base != lower_v0.schema_hash(other, null, .{}));
     try testing.expect(lower_v0.grammar_hash(other) != lower_v0.grammar_hash(zig_grammar));
+}
+
+const CACHE_DIR = "cache";
+const CACHE_PATH = CACHE_DIR ++ "/" ++ DiskCache.FILE_NAME;
+const SAMPLE_CONTENTS = [_][]const u8{
+    "const alpha = 1; // first sample",
+    "const bravo = 2; // second sample",
+    "const delta = 3; // third sample",
+};
+
+fn sample_key(path_hash: u64) DiskCache.Key {
+    return .{ .path_hash = path_hash, .schema_hash = 1, .grammar_hash = 2 };
+}
+
+/// Queues one sample per content (path hashes from `path_base`, stamps from 100) and waits.
+fn put_samples(cache: *DiskCache, contents: []const []const u8, path_base: u64) !void {
+    const gpa = testing.allocator;
+    for (contents, 0..) |content, index| {
+        const buffer = try build_sample(gpa, content);
+        defer gpa.free(buffer);
+        const queued = cache.enqueue(.{
+            .path_hash = path_base + index,
+            .stamp_hash = 100 + index,
+            .buffer = buffer,
+        });
+        try testing.expectEqual(DiskCache.Enqueued.queued, queued);
+    }
+    cache.flush();
+}
+
+fn expect_sample_hit(cache: *DiskCache, path_hash: u64, stamp: u64, content: []const u8) !void {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const want = try build_sample(gpa, content);
+    defer gpa.free(want);
+    const arena = arena_state.allocator();
+    const got = (try cache.get_by_stamp(arena, sample_key(path_hash), stamp)) orelse
+        return error.TestExpectedHit;
+    try testing.expectEqualSlices(u8, want, got);
+}
+
+fn open_test_cache(dir: std.Io.Dir) !*DiskCache {
+    return DiskCache.open(testing.allocator, testing.io, dir, CACHE_DIR, .{});
+}
+
+test "code_ir: disk cache restart reads every record by stamp and by content" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const cache = try open_test_cache(tmp.dir);
+        defer cache.close();
+        try testing.expectEqual(DiskCache.Mode.writer, cache.stats().mode);
+        try put_samples(cache, &SAMPLE_CONTENTS, 10);
+        try testing.expectEqual(3, cache.stats().written);
+    }
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    try testing.expectEqual(3, cache.stats().records);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (SAMPLE_CONTENTS, 0..) |content, index| {
+        try expect_sample_hit(cache, 10 + index, 100 + index, content);
+        const want = try build_sample(arena, content);
+        const content_hash = DiskCache.content_hash_of(content);
+        const by_content = (try cache.get_by_content(
+            arena,
+            sample_key(10 + index),
+            content_hash,
+            @intCast(content.len),
+        )) orelse return error.TestExpectedHit;
+        try testing.expectEqualSlices(u8, want, by_content);
+    }
+    // A changed stamp misses; the content key still finds the record.
+    try testing.expectEqual(null, try cache.get_by_stamp(arena, sample_key(10), 999));
+    cache.invalidate_path(11);
+    try testing.expectEqual(null, try cache.get_by_stamp(arena, sample_key(11), 101));
+    const stats = cache.stats();
+    try testing.expectEqual(3, stats.stamp_hits);
+    try testing.expectEqual(3, stats.content_hits);
+    try testing.expectEqual(2, stats.misses);
+    try testing.expectEqual(0, stats.corrupt);
+}
+
+test "code_ir: disk cache cuts a torn tail and keeps the good records" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const cache = try open_test_cache(tmp.dir);
+        defer cache.close();
+        try put_samples(cache, SAMPLE_CONTENTS[0..2], 1);
+    }
+    {
+        const file = try tmp.dir.openFile(testing.io, CACHE_PATH, .{ .mode = .read_write });
+        defer file.close(testing.io);
+        const length = try file.length(testing.io);
+        // Into the second record: its buffer is longer than this cut plus the padding.
+        try file.setLength(testing.io, length - 200);
+    }
+    {
+        const cache = try open_test_cache(tmp.dir);
+        defer cache.close();
+        const stats = cache.stats();
+        try testing.expect(stats.torn_bytes > 0);
+        try testing.expectEqual(1, stats.records);
+        try expect_sample_hit(cache, 1, 100, SAMPLE_CONTENTS[0]);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try testing.expectEqual(null, try cache.get_by_stamp(arena, sample_key(2), 101));
+        try put_samples(cache, SAMPLE_CONTENTS[1..2], 2);
+    }
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    try testing.expectEqual(0, cache.stats().torn_bytes);
+    try testing.expectEqual(2, cache.stats().records);
+    try expect_sample_hit(cache, 1, 100, SAMPLE_CONTENTS[0]);
+    try expect_sample_hit(cache, 2, 100, SAMPLE_CONTENTS[1]);
+}
+
+test "code_ir: disk cache drops a record with a flipped byte and takes it again" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const cache = try open_test_cache(tmp.dir);
+        defer cache.close();
+        try put_samples(cache, SAMPLE_CONTENTS[0..2], 1);
+    }
+    {
+        const file = try tmp.dir.openFile(testing.io, CACHE_PATH, .{ .mode = .read_write });
+        defer file.close(testing.io);
+        // A byte in the body of the first record (the open checks only the last record).
+        const offset = DiskCache.SUPERBLOCK_BYTES + DiskCache.RECORD_HEADER_BYTES +
+            CodeIr.HEADER_BYTES + 8;
+        var byte: [1]u8 = undefined;
+        try testing.expectEqual(1, try file.readPositionalAll(testing.io, &byte, offset));
+        byte[0] ^= 0xff;
+        try file.writePositionalAll(testing.io, &byte, offset);
+    }
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(null, try cache.get_by_stamp(arena, sample_key(1), 100));
+    try testing.expectEqual(1, cache.stats().corrupt);
+    try testing.expect(cache.stats().dead_bytes > 0);
+    try expect_sample_hit(cache, 2, 101, SAMPLE_CONTENTS[1]);
+    // The caller lowers the file again; the new record answers.
+    try put_samples(cache, SAMPLE_CONTENTS[0..1], 1);
+    try expect_sample_hit(cache, 1, 100, SAMPLE_CONTENTS[0]);
+}
+
+test "code_ir: disk cache misses on another schema, grammar or format version" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const cache = try open_test_cache(tmp.dir);
+        defer cache.close();
+        try put_samples(cache, SAMPLE_CONTENTS[0..2], 1);
+        const other_schema: DiskCache.Key = .{
+            .path_hash = 1,
+            .schema_hash = 9,
+            .grammar_hash = 2,
+        };
+        try testing.expectEqual(null, try cache.get_by_stamp(arena, other_schema, 100));
+        const dead_after_schema = cache.stats().dead_bytes;
+        try testing.expect(dead_after_schema > 0);
+        const other_grammar: DiskCache.Key = .{
+            .path_hash = 2,
+            .schema_hash = 1,
+            .grammar_hash = 9,
+        };
+        try testing.expectEqual(null, try cache.get_by_stamp(arena, other_grammar, 101));
+        try testing.expect(cache.stats().dead_bytes > dead_after_schema);
+        try testing.expectEqual(0, cache.stats().stamp_hits);
+        try put_samples(cache, SAMPLE_CONTENTS[2..3], 3);
+    }
+    {
+        const file = try tmp.dir.openFile(testing.io, CACHE_PATH, .{ .mode = .read_write });
+        defer file.close(testing.io);
+        const version: u16 = DiskCache.FORMAT_VERSION + 1;
+        try file.writePositionalAll(testing.io, std.mem.asBytes(&version), 8);
+    }
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    const stats = cache.stats();
+    try testing.expectEqual(0, stats.records);
+    try testing.expect(stats.stale_bytes > 0);
+    try testing.expectEqual(0, stats.dead_bytes);
+    try testing.expectEqual(DiskCache.SUPERBLOCK_BYTES, stats.file_bytes);
+}
+
+test "code_ir: disk cache second opener reads only" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = try open_test_cache(tmp.dir);
+    defer first.close();
+    try put_samples(first, SAMPLE_CONTENTS[0..1], 1);
+    const second = try open_test_cache(tmp.dir);
+    defer second.close();
+    try testing.expectEqual(DiskCache.Mode.writer, first.stats().mode);
+    try testing.expectEqual(DiskCache.Mode.read_only, second.stats().mode);
+    try expect_sample_hit(second, 1, 100, SAMPLE_CONTENTS[0]);
+    const buffer = try build_sample(testing.allocator, SAMPLE_CONTENTS[1]);
+    defer testing.allocator.free(buffer);
+    const put: DiskCache.Put = .{ .path_hash = 2, .stamp_hash = 101, .buffer = buffer };
+    try testing.expectEqual(DiskCache.Enqueued.read_only, second.enqueue(put));
+}
+
+test "code_ir: disk cache file holds no absolute path bytes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const cache = try open_test_cache(tmp.dir);
+        defer cache.close();
+        try put_samples(cache, &SAMPLE_CONTENTS, 1);
+    }
+    const bytes = try tmp.dir.readFileAlloc(testing.io, CACHE_PATH, arena, .limited(1 << 24));
+    try testing.expect(bytes.len > DiskCache.SUPERBLOCK_BYTES);
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try testing.expectEqual(null, std.mem.find(u8, bytes, root_path));
+    try testing.expectEqual(null, std.mem.find(u8, bytes, "/Users"));
+    try testing.expectEqual(null, std.mem.find(u8, bytes, "/home"));
+}
+
+test "code_ir: disk cache compaction keeps the live records" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const cache = try open_test_cache(tmp.dir);
+        defer cache.close();
+        // Three versions of one file: the two old records are dead, more than the live one.
+        for (SAMPLE_CONTENTS) |content| try put_samples(cache, &.{content}, 1);
+        const stats = cache.stats();
+        try testing.expect(stats.compactions >= 1);
+        try testing.expectEqual(0, stats.dead_bytes);
+        try put_samples(cache, SAMPLE_CONTENTS[0..1], 2);
+        try expect_sample_hit(cache, 1, 100, SAMPLE_CONTENTS[2]);
+    }
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    const stats = cache.stats();
+    try testing.expectEqual(2, stats.records);
+    try testing.expectEqual(0, stats.dead_bytes);
+    try testing.expectEqual(stats.file_bytes, DiskCache.SUPERBLOCK_BYTES + stats.live_bytes);
+    try expect_sample_hit(cache, 1, 100, SAMPLE_CONTENTS[2]);
+    try expect_sample_hit(cache, 2, 100, SAMPLE_CONTENTS[0]);
+}
+
+/// A warmer that lowers each path to a sample buffer in the disk cache; with `gated`, the first
+/// call waits for `gate`.
+const SampleWarmer = struct {
+    cache: *DiskCache,
+    gated: bool = false,
+    gate: std.Io.Event = .unset,
+    calls: std.atomic.Value(u32) = .init(0),
+
+    const VTABLE: Prewarm.Warmer.VTable = .{ .warm = warm };
+
+    fn warmer(self: *SampleWarmer) Prewarm.Warmer {
+        return .{ .context = self, .vtable = &VTABLE };
+    }
+
+    fn warm(
+        context: *anyopaque,
+        path: []const u8,
+        canceled: *const std.atomic.Value(bool),
+    ) Prewarm.Outcome {
+        const self: *SampleWarmer = @ptrCast(@alignCast(context));
+        const first = self.calls.fetchAdd(1, .monotonic) == 0;
+        if (first and self.gated) self.gate.waitUncancelable(testing.io);
+        if (canceled.load(.acquire)) return .skipped;
+        const buffer = build_sample(testing.allocator, SAMPLE_CONTENTS[0]) catch return .failed;
+        defer testing.allocator.free(buffer);
+        const path_hash = std.hash.Wyhash.hash(0, path);
+        const put: DiskCache.Put = .{ .path_hash = path_hash, .buffer = buffer };
+        return switch (self.cache.enqueue(put)) {
+            .queued => .lowered,
+            .dropped, .read_only => .failed,
+        };
+    }
+};
+
+test "code_ir: prewarm lowers files in the background and cancels cleanly" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    const paths = try arena.alloc([]const u8, 100);
+    for (paths, 0..) |*path, index| path.* = try arena.print("src/f{d}.zig", .{index});
+    {
+        var sample_warmer: SampleWarmer = .{ .cache = cache };
+        const warmer = sample_warmer.warmer();
+        const prewarm = try Prewarm.start(testing.allocator, warmer, paths[0..20], .{
+            .workers = 3,
+        });
+        prewarm.wait();
+        const stats = prewarm.stats();
+        prewarm.stop();
+        try testing.expectEqual(20, stats.done);
+        try testing.expectEqual(20, stats.lowered);
+        try testing.expect(!stats.canceled);
+        cache.flush();
+        try testing.expectEqual(20, cache.stats().records);
+    }
+    {
+        var sample_warmer: SampleWarmer = .{ .cache = cache, .gated = true };
+        const prewarm = try Prewarm.start(testing.allocator, sample_warmer.warmer(), paths, .{
+            .workers = 1,
+        });
+        prewarm.cancel();
+        sample_warmer.gate.set(testing.io);
+        prewarm.wait();
+        const stats = prewarm.stats();
+        prewarm.stop();
+        try testing.expect(stats.canceled);
+        try testing.expect(stats.done <= 1);
+        try testing.expectEqual(0, stats.lowered);
+    }
+}
+
+const REPO_MAIN =
+    \\pub fn start_server(port: u16) void {
+    \\    _ = port;
+    \\}
+    \\
+;
+const REPO_KIT =
+    \\pub fn kit_helper() u32 {
+    \\    return 42;
+    \\}
+    \\
+;
+
+/// One process of the restart test: a new store and scout over the same checkout and cache.
+fn repo_cache_round(
+    tmp: *std.testing.TmpDir,
+    root_path: []const u8,
+    mode: Store.CodeIrMode,
+    grammar_store: ?*GrammarStore,
+) !struct { prewarm: Prewarm.Stats, cache: Store.AstCache.Stats } {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var disk: tree_module.DiskTree = .{ .io = testing.io, .root = tmp.dir };
+    var tree_finder: TreeFinder = .{ .io = testing.io, .store = grammar_store };
+    defer tree_finder.deinit();
+    var store = Store.init(gpa, "ci".*);
+    defer store.deinit();
+    store.root = root_path;
+    store.ast_cache.code_ir_mode = mode;
+    const cache = try DiskCache.open_checkout(gpa, testing.io, tmp.dir, .{});
+    defer cache.close();
+    store.disk_cache = cache;
+    defer store.disk_cache = null;
+    var tree = disk.tree();
+    tree.checkout = root_path;
+    var scout: Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = tree_finder.finder(),
+        .store = &store,
+        .session = "sess-ci",
+    };
+    var warmer = (try repo_query.CodeIrWarmer.init(&scout, arena)) orelse
+        return error.TestExpectedWarmer;
+    const paths = [_][]const u8{ "src/main.zig", "src/kit.zig", "notes.txt" };
+    const prewarm = try Prewarm.start(gpa, warmer.warmer(), &paths, .{});
+    prewarm.wait();
+    const prewarm_stats = prewarm.stats();
+    prewarm.stop();
+    const result = try repo_query.run_repo_query(&scout, arena,
+        \\{"from":"symbols","where":{"name":"start_server"}}
+    , true);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"name\":\"start_server\"") != null);
+    cache.flush();
+    return .{ .prewarm = prewarm_stats, .cache = store.ast_cache.stats(testing.io) };
+}
+
+test "code_ir: repo_query restart reads CodeIr from the disk cache with no parse" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/main.zig", .data = REPO_MAIN });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/kit.zig", .data = REPO_KIT });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "plain text\n" });
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena_state.allocator());
+
+    const cold = try repo_cache_round(&tmp, root_path, .on, null);
+    try testing.expectEqual(2, cold.prewarm.lowered);
+    try testing.expectEqual(1, cold.prewarm.skipped);
+    try testing.expectEqual(2, cold.cache.code_ir_lowerings);
+    try testing.expectEqual(0, cold.cache.code_ir_disk_hits);
+
+    const warm = try repo_cache_round(&tmp, root_path, .on, null);
+    try testing.expectEqual(0, warm.prewarm.lowered);
+    try testing.expectEqual(2, warm.prewarm.cached);
+    try testing.expectEqual(0, warm.cache.code_ir_lowerings);
+    try testing.expect(warm.cache.code_ir_disk_hits >= 2);
+
+    // `.shadow` compares the CodeIr rows from the disk records with the extractors.
+    const shadow = try repo_cache_round(&tmp, root_path, .shadow, null);
+    try testing.expectEqual(0, shadow.cache.code_ir_lowerings);
+    try testing.expectEqual(0, shadow.cache.shadow_diffs);
+}
+
+/// A network and a compiler that refuse: the user grammar below needs neither.
+const RefusedTools = struct {
+    const COMPILER_VTABLE: GrammarStore.Compiler.VTable = .{ .found = found, .run = run };
+
+    fn fetch(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        url: []const u8,
+        path: []const u8,
+        bytes_max: u32,
+        diagnostics: ?*GrammarStore.ToolDiagnostics,
+    ) GrammarStore.ToolCallError!void {
+        _ = .{ context, arena, url, path, bytes_max, diagnostics };
+        return error.Refused;
+    }
+
+    fn found(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        program: []const u8,
+    ) std.mem.Allocator.Error!bool {
+        _ = .{ context, arena, program };
+        return false;
+    }
+
+    fn run(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        argv: []const []const u8,
+        writable: []const u8,
+        diagnostics: ?*GrammarStore.ToolDiagnostics,
+    ) GrammarStore.ToolCallError!void {
+        _ = .{ context, arena, argv, writable, diagnostics };
+        return error.Failed;
+    }
+};
+
+test "code_ir: repo_query scan with a user grammar reads CodeIr in .on and .shadow" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var grammar_tmp = testing.tmpDir(.{});
+    defer grammar_tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/main.zig", .data = REPO_MAIN });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/kit.zig", .data = REPO_KIT });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "plain text\n" });
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    // A user grammar `zig`: a local outline over the built-in parser, so the active grammar is
+    // not the built-in one (the custom identity path of the plan).
+    const builtin_outline = grammars.BUILTINS.get(.zig).outline;
+    try grammar_tmp.dir.createDirPath(testing.io, "grammars/zig/local/queries");
+    try grammar_tmp.dir.writeFile(testing.io, .{
+        .sub_path = "grammars/zig/local/queries/outline.scm",
+        .data = builtin_outline,
+    });
+    const grammar_base = try grammar_tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var context: u8 = 0;
+    var grammar_store: GrammarStore = undefined;
+    try grammar_store.init(.{
+        .gpa = gpa,
+        .io = testing.io,
+        .root = try std.fs.path.join(arena, &.{ grammar_base, "grammars" }),
+        .network = .{ .context = &context, .fetch = RefusedTools.fetch },
+        .compiler = .{ .context = &context, .vtable = &RefusedTools.COMPILER_VTABLE },
+    });
+    defer grammar_store.deinit();
+    {
+        var tree_finder: TreeFinder = .{ .io = testing.io, .store = &grammar_store };
+        defer tree_finder.deinit();
+        const active = tree_finder.grammar_of("src/main.zig") orelse
+            return error.TestExpectedUserGrammar;
+        try testing.expect(active.outline.ptr != builtin_outline.ptr);
+        try testing.expectEqualStrings(builtin_outline, active.outline);
+    }
+
+    const cold = try repo_cache_round(&tmp, root_path, .on, &grammar_store);
+    try testing.expectEqual(2, cold.prewarm.lowered);
+    try testing.expectEqual(2, cold.cache.code_ir_lowerings);
+
+    const warm = try repo_cache_round(&tmp, root_path, .on, &grammar_store);
+    try testing.expectEqual(2, warm.prewarm.cached);
+    try testing.expectEqual(0, warm.cache.code_ir_lowerings);
+    try testing.expect(warm.cache.code_ir_disk_hits >= 2);
+
+    const shadow = try repo_cache_round(&tmp, root_path, .shadow, &grammar_store);
+    try testing.expectEqual(0, shadow.cache.code_ir_lowerings);
+    try testing.expectEqual(0, shadow.cache.shadow_diffs);
+
+    // The records of the user grammar do not answer for the built-in grammar.
+    const builtin_round = try repo_cache_round(&tmp, root_path, .on, null);
+    try testing.expectEqual(2, builtin_round.prewarm.lowered);
+}
+
+test "code_ir: disk cache invalidation reaches a queued record" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    const content = SAMPLE_CONTENTS[0];
+    const buffer = try build_sample(arena, content);
+    // Earlier records keep the writer busy (a write and a sync per batch), so the record of
+    // path 7 is most likely still queued or in flight at the invalidation.
+    for (0..64) |index| {
+        const filler: DiskCache.Put = .{ .path_hash = 1000 + index, .buffer = buffer };
+        try testing.expectEqual(DiskCache.Enqueued.queued, cache.enqueue(filler));
+    }
+    const put: DiskCache.Put = .{ .path_hash = 7, .stamp_hash = 100, .buffer = buffer };
+    try testing.expectEqual(DiskCache.Enqueued.queued, cache.enqueue(put));
+    // The file changes before the writer indexes the record.
+    cache.invalidate_path(7);
+    cache.flush();
+    try testing.expectEqual(65, cache.stats().records);
+    try testing.expectEqual(null, try cache.get_by_stamp(arena, sample_key(7), 100));
+    const content_hash = DiskCache.content_hash_of(content);
+    const len: u32 = @intCast(content.len);
+    const hit = (try cache.get_by_content(arena, sample_key(7), content_hash, len)) orelse
+        return error.TestExpectedHit;
+    try testing.expectEqualSlices(u8, buffer, hit);
 }

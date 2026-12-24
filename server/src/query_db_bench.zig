@@ -10,6 +10,7 @@ const Io = std.Io;
 const repo_query = @import("scout/repo_query.zig");
 const Scout = @import("scout/tool.zig").Scout;
 const Store = @import("scout/store.zig");
+const DiskCache = @import("code_ir/disk_cache.zig");
 const tree_module = @import("scout/tree.zig");
 const TreeFinder = @import("syntax/tree_finder.zig");
 const sqlite = @import("store/sqlite.zig");
@@ -546,6 +547,7 @@ fn bench_orm_scripts(
     out: *std.Io.Writer,
     reps: u32,
     code_ir: Store.CodeIrMode,
+    cache_path: ?[]const u8,
 ) !ShadowTotals {
     var dir = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
@@ -555,6 +557,10 @@ fn bench_orm_scripts(
     var store = Store.init(gpa, "ob".*);
     defer store.deinit();
     store.ast_cache.code_ir_mode = code_ir;
+    const disk_cache = if (cache_path) |path| try open_bench_cache(io, gpa, out, path) else null;
+    defer if (disk_cache) |cache| cache.close();
+    store.disk_cache = disk_cache;
+    defer store.disk_cache = null;
     const real_root = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(real_root);
     store.root = real_root;
@@ -745,7 +751,51 @@ fn bench_orm_scripts(
             try out.print("  DIAG: {s}\n", .{clip});
         }
     }
+    if (disk_cache) |cache| {
+        cache.flush();
+        const cs = store.ast_cache.stats(io);
+        const ds = cache.stats();
+        try out.print("code_ir_cache: parses={d} disk_hits={d} written={d} dropped={d}" ++
+            " records={d} cache_MiB={d:.1}\n", .{
+            cs.code_ir_lowerings,
+            cs.code_ir_disk_hits,
+            ds.written,
+            ds.dropped,
+            ds.records,
+            bytes_mib(ds.file_bytes),
+        });
+    }
     return shadow_totals(io, out, &store, code_ir);
+}
+
+fn bytes_mib(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
+}
+
+/// Opens the `--code-ir-cache=<path>` file and prints the open and index time.
+fn open_bench_cache(
+    io: Io,
+    gpa: Allocator,
+    out: *std.Io.Writer,
+    path: []const u8,
+) !*DiskCache {
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const name = std.fs.path.basename(path);
+    const start = Io.Timestamp.now(io, .awake);
+    const cache = try DiskCache.open(gpa, io, Io.Dir.cwd(), dir_path, .{
+        .name = name,
+    });
+    const open_ms = elapsed_ms(io, start);
+    const ds = cache.stats();
+    try out.print("code_ir_cache: open_index_ms={d:.2} mode={t} records={d} cache_MiB={d:.1}" ++
+        " torn_bytes={d}\n", .{
+        open_ms,
+        ds.mode,
+        ds.records,
+        bytes_mib(ds.file_bytes),
+        ds.torn_bytes,
+    });
+    return cache;
 }
 fn bench_dep_graph_into(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
     try out.print("\n=== DEP_GRAPH INTO= ({d} reps, best-of-N) ===\n", .{reps});
@@ -797,11 +847,14 @@ pub fn main(init: std.process.Init) !u8 {
     // arguments keep their places: reps, mode, sqlite db path.
     var code_ir_flag: ?Store.CodeIrMode = null;
     var code_ir_diff = false;
+    var code_ir_cache: ?[]const u8 = null;
     var positional_buffer: [8][]const u8 = undefined;
     var positional: std.ArrayList([]const u8) = .initBuffer(&positional_buffer);
     for (args[@min(args.len, 1)..]) |arg| {
         if (std.mem.eql(u8, arg, "--code-ir-diff")) {
             code_ir_diff = true;
+        } else if (std.mem.startsWith(u8, arg, "--code-ir-cache=")) {
+            code_ir_cache = arg["--code-ir-cache=".len..];
         } else if (std.mem.startsWith(u8, arg, "--code-ir=")) {
             code_ir_flag = std.meta.stringToEnum(Store.CodeIrMode, arg["--code-ir=".len..]) orelse {
                 std.debug.print("unknown --code-ir value: {s} (off, shadow, on)\n", .{arg});
@@ -838,7 +891,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     switch (mode) {
         .orm_only => {
-            const totals = try bench_orm_scripts(io, gpa, out, reps, code_ir);
+            const totals = try bench_orm_scripts(io, gpa, out, reps, code_ir, code_ir_cache);
             if (code_ir_diff) return code_ir_diff_exit(out, totals);
             return 0;
         },
@@ -850,7 +903,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (!only_db) {
-        var totals = try bench_orm_scripts(io, gpa, out, reps, code_ir);
+        var totals = try bench_orm_scripts(io, gpa, out, reps, code_ir, code_ir_cache);
         totals.add(try run_suite(io, gpa, out, "YMIR REPO", ".", &REPO_CASES, reps, code_ir));
         if (init.environ_map.get("HOME")) |home| {
             const nvim_dir = try std.fs.path.join(init.arena.allocator(), &.{ home, ".config", "nvim" });
