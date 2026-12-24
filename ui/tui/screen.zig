@@ -4063,6 +4063,21 @@ const BUSY_HINTS_UNFOCUSED = [_]BusyHint{
     .{ .keys = " · Esc to interrupt" },
     .{ .keys = "" },
 };
+/// The rule hint while editing a taken-back queued or steer message.
+const EDIT_STEER_HINTS = [_]BusyHint{
+    .{ .keys = " · Editing steer · Enter save · Esc cancel" },
+    .{ .keys = " · Edit steer · Enter save · Esc cancel" },
+    .{ .keys = " · Enter save · Esc cancel" },
+    .{ .activity = false, .keys = " Enter save · Esc cancel" },
+    .{ .keys = "" },
+};
+const EDIT_QUEUE_HINTS = [_]BusyHint{
+    .{ .keys = " · Editing queued · Enter save · Esc cancel" },
+    .{ .keys = " · Edit queued · Enter save · Esc cancel" },
+    .{ .keys = " · Enter save · Esc cancel" },
+    .{ .activity = false, .keys = " Enter save · Esc cancel" },
+    .{ .keys = "" },
+};
 
 /// Writes the longest busy hint that fits in `columns`; the shortest when none fits.
 fn write_busy_hint(
@@ -4070,9 +4085,13 @@ fn write_busy_hint(
     writer: *Writer,
     label: []const u8,
     focused: bool,
+    editing_queue: ?wire.TurnMode,
     columns: u16,
 ) void {
-    const hints: []const BusyHint = if (focused) &BUSY_HINTS else &BUSY_HINTS_UNFOCUSED;
+    const hints: []const BusyHint = if (editing_queue) |edit_mode| switch (edit_mode) {
+        .steer => &EDIT_STEER_HINTS,
+        .queue => &EDIT_QUEUE_HINTS,
+    } else if (focused) &BUSY_HINTS else &BUSY_HINTS_UNFOCUSED;
     const frame = label[0 .. std.mem.findScalar(u8, label, ' ') orelse label.len];
     for (hints, 1..) |hint, count| {
         const head = if (hint.activity) label else frame;
@@ -4088,6 +4107,7 @@ fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
     running: ?Running,
+    editing_queue: ?wire.TurnMode,
     /// The next try to reach a lost host; 0 while the link is up.
     link_try: u32,
     overflow_lines: usize,
@@ -4109,12 +4129,19 @@ fn layout_editor_rule(
         const act = activity.label(&act_buf, turn.started_ms, turn.now_ms, turn.retry);
         // `put_rule` puts two rule cells and a space before the label, and a space after it.
         const columns = lines.width -| 4 -| lines.measure(tail);
-        write_busy_hint(lines, &lw, act, focused, columns);
+        write_busy_hint(lines, &lw, act, focused, editing_queue, columns);
+    } else if (editing_queue) |edit_mode| {
+        buf_write(&lw, switch (edit_mode) {
+            .steer => "Editing steer · Enter save · Esc cancel",
+            .queue => "Editing queued · Enter save · Esc cancel",
+        });
     }
     buf_write(&lw, if (lw.end > 0) tail else std.mem.cutPrefix(u8, tail, " · ") orelse tail);
     const label = lw.buffered();
     const label_style: Style = if (link_try > 0)
         .{ .fg = lines.palette.warning, .mods = .{ .bold = true } }
+    else if (editing_queue != null)
+        .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }
     else if (running != null)
         .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
     else if (scroll_offset > 0)
@@ -4177,7 +4204,7 @@ test "tui composer hint: each width shows whole keys, and the short form when na
     };
     for (cases) |case| {
         var rule = Lines.init(arena, case.width, .grapheme_cluster, .truecolor, pal);
-        try layout_editor_rule(&rule, case.focused, case.turn, 0, 0, case.scroll);
+        try layout_editor_rule(&rule, case.focused, case.turn, null, 0, 0, case.scroll);
         const start = try arena.print("── {s} ", .{case.label});
         const row = try test_strip_ansi(arena, rule.row_text(0));
         try testing.expectEqualStrings(start, row[0..@min(start.len, row.len)]);
@@ -4188,7 +4215,7 @@ test "tui composer hint: each width shows whole keys, and the short form when na
     for (35..121) |width| {
         for ([_]Running{ working, long, retry }) |turn| {
             var rule = Lines.init(arena, @intCast(width), .grapheme_cluster, .truecolor, pal);
-            try layout_editor_rule(&rule, true, turn, 0, 0, 0);
+            try layout_editor_rule(&rule, true, turn, null, 0, 0, 0);
             const row = try test_strip_ansi(arena, rule.row_text(0));
             try testing.expect(std.mem.find(u8, row, " Enter queue") != null);
             try testing.expect(std.mem.find(u8, row, " · Alt+Enter steer") != null);
@@ -4196,8 +4223,116 @@ test "tui composer hint: each width shows whole keys, and the short form when na
     }
 }
 
+test "tui queue strip: delivery order, labels, selection by id, and 64 rows at 80x12" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app = App.init(testing.allocator, .{ .root = "/p", .cwd = "/p" }, "/p", "/home/u");
+    defer app.deinit();
+    const pal = theme.palette(app.theme_preset);
+
+    // Server sends queued before steer; delivery_order renders steers first.
+    const mixed = [_]wire.QueueEntry{
+        .{ .id = "q_1", .text = "Then run the tests", .mode = .queue },
+        .{ .id = "q_2", .text = "Use the old parser", .mode = .steer },
+        .{ .id = "q_3", .text = "Already handed off", .mode = .steer },
+    };
+    const handoffs = [_]App.QueueHandoff{ .waiting, .offered, .sent };
+    try app.set_queue_with_handoff(&mixed, &handoffs);
+
+    var rest = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try layout_queue(&rest, &app, 6);
+    try testing.expectEqual(@as(usize, 4), rest.lines.items.len);
+    const r0 = std.mem.trimEnd(u8, try test_strip_ansi(arena, rest.row_text(0)), " ");
+    const r1 = std.mem.trimEnd(u8, try test_strip_ansi(arena, rest.row_text(1)), " ");
+    const r2 = std.mem.trimEnd(u8, try test_strip_ansi(arena, rest.row_text(2)), " ");
+    const r3 = std.mem.trimEnd(u8, try test_strip_ansi(arena, rest.row_text(3)), " ");
+    try testing.expectEqualStrings("  [steer, not read] Use the old parser", r0);
+    try testing.expectEqualStrings("  [steer, sent] Already handed off", r1);
+    try testing.expectEqualStrings("  [queued] Then run the tests", r2);
+    try testing.expectEqualStrings("  Alt+Up: select a message", r3);
+    // Selection follows entry id across reordering and marks stale if removed externally.
+    app.select_queue_strip();
+    try testing.expectEqualStrings("q_1", app.queue_selected_id().?);
+    const reordered = [_]wire.QueueEntry{
+        .{ .id = "q_2", .text = "Use the old parser", .mode = .steer },
+        .{ .id = "q_1", .text = "Then run the tests", .mode = .steer },
+    };
+    try app.set_queue_with_handoff(&reordered, &.{ .offered, .waiting });
+    try testing.expectEqualStrings("q_1", app.queue_selected_id().?);
+    try testing.expect(!app.queue_selection_stale);
+
+    try app.set_queue_with_handoff(reordered[0..1], &.{.offered});
+    try testing.expectEqualStrings("q_2", app.queue_selected_id().?);
+    try testing.expect(app.queue_selection_stale);
+
+    // 64 rows at 80x12 (strip budget = 5 rows): clean ellipsis truncation, no raw clip.
+    var many: [App.QUEUE_ENTRIES_MAX]wire.QueueEntry = undefined;
+    for (&many, 0..) |*slot, i| {
+        const id = try std.fmt.allocPrint(arena, "q_{d}", .{i + 1});
+        const text = if (i == 63)
+            "Long queued prompt that exceeds eighty columns so the renderer must " ++
+                "truncate it cleanly with an ellipsis instead of clipping raw text"
+        else
+            try std.fmt.allocPrint(arena, "Queued message number {d}", .{i + 1});
+        slot.* = .{
+            .id = id,
+            .text = text,
+            .mode = if (i < 2) .steer else .queue,
+        };
+    }
+    app.clear_queue_selection();
+    try app.set_queue(&many);
+
+    var rest64 = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try layout_queue(&rest64, &app, 5);
+    try testing.expectEqual(@as(usize, 4), rest64.lines.items.len);
+    try testing.expectEqualStrings(
+        "  +61 more · Alt+Up: select a message",
+        std.mem.trimEnd(u8, try test_strip_ansi(arena, rest64.row_text(3)), " "),
+    );
+
+    // Fail-closed default: without server capability, move/mode hints stay hidden.
+    try testing.expect(!app.queue_update_supported);
+    app.select_queue_strip();
+    var sel64_no_upd = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try layout_queue(&sel64_no_upd, &app, 5);
+    try testing.expectEqualStrings(
+        "  64/64 · Enter edit · x remove · Esc back",
+        std.mem.trimEnd(u8, try test_strip_ansi(arena, sel64_no_upd.row_text(4)), " "),
+    );
+
+    app.queue_update_supported = true;
+    var sel64 = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try layout_queue(&sel64, &app, 5);
+    try testing.expectEqual(@as(usize, 5), sel64.lines.items.len);
+    const last_row = std.mem.trimEnd(u8, try test_strip_ansi(arena, sel64.row_text(3)), " ");
+    try testing.expect(std.mem.startsWith(u8, last_row, "> [queued] Long queued prompt"));
+    try testing.expect(std.mem.endsWith(u8, last_row, "…"));
+    try testing.expect(sel64.measure(last_row) <= 80);
+    try testing.expectEqualStrings(
+        "  64/64 · Enter edit · s send now · x remove · Alt+Up/Down move · Esc back",
+        std.mem.trimEnd(u8, try test_strip_ansi(arena, sel64.row_text(4)), " "),
+    );
+
+    // Selected steer row omits `x remove`.
+    app.clear_queue_selection();
+    try app.set_queue_with_handoff(&.{
+        .{ .id = "s_1", .text = "First steer", .mode = .steer },
+        .{ .id = "s_2", .text = "Second steer", .mode = .steer },
+    }, &.{ .waiting, .offered });
+    app.select_queue_strip();
+    var sel_steer = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try layout_queue(&sel_steer, &app, 5);
+    try testing.expectEqualStrings(
+        "  Enter edit · b back to queue · Alt+Up/Down move · Esc back",
+        std.mem.trimEnd(u8, try test_strip_ansi(arena, sel_steer.row_text(2)), " "),
+    );
+}
 /// The queued prompts the strip shows at most; a count stands for the older ones.
 const QUEUE_ROWS_MAX = 3;
+const QUEUE_SELECTED_ROWS_MAX = 8;
 
 /// The strip over the editor: the newest queued prompts with their badge, then the key.
 /// The images of the prompt, one row each, above its text; the last row counts those left out.
@@ -4231,39 +4366,152 @@ fn layout_attachments(lines: *Lines, attachments: *const Attachments, rows_max: 
     }
 }
 
-fn layout_queue(lines: *Lines, queue: []const wire.QueueEntry, max_rows: u16) !void {
-    assert(queue.len > 0);
+fn put_queue_text(lines: *Lines, text: []const u8, style: Style) !void {
+    if (lines.column >= lines.width) return;
+    const cut = std.mem.cutScalar(u8, text, '\n');
+    const first = if (cut) |parts| parts[0] else text;
+    const has_more = if (cut) |parts| parts[1].len > 0 else false;
+    if (!has_more) {
+        try put_ellipsized(lines, first, style);
+        return;
+    }
+    const avail = lines.width - lines.column;
+    if (lines.measure(first) + 2 <= avail) {
+        try lines.put(first, style, false);
+        try lines.put(" …", style, false);
+        return;
+    }
+    try put_clipped(lines, first, style, lines.width - 1);
+    try lines.put("…", style, false);
+}
+
+fn layout_queue(lines: *Lines, app: *App, max_rows: u16) !void {
+    assert(app.queue.len > 0);
     assert(max_rows > 0);
+    var order_buf: [App.QUEUE_ENTRIES_MAX]u32 = undefined;
+    const order = client_file.queue_order.delivery_order(app.queue, &order_buf);
+    const sel_idx = app.queue_selected_order_index(order);
+
     const hint_rows: u16 = @intFromBool(max_rows > 1);
-    const shown = @min(queue.len, QUEUE_ROWS_MAX, max_rows - hint_rows);
-    const older = queue.len - shown;
-    for (queue[older..]) |entry| {
-        const badge: []const u8, const color = switch (entry.mode) {
-            .steer => .{ "[steer] ", lines.palette.tool },
-            .queue => .{ "[follow-up] ", lines.palette.accent },
+    const rows_cap: usize = if (sel_idx != null) QUEUE_SELECTED_ROWS_MAX else QUEUE_ROWS_MAX;
+    const shown = @min(order.len, rows_cap, max_rows - hint_rows);
+    var start: usize = 0;
+    if (sel_idx) |sel| {
+        start = @min(app.queue_scroll, order.len - shown);
+        if (sel < start) start = sel;
+        if (sel >= start + shown) start = sel + 1 - shown;
+        app.queue_scroll = start;
+    }
+
+    for (order[start .. start + shown], start..) |raw, order_pos| {
+        const entry = app.queue[raw];
+        const handoff = app.queue_handoff_of(raw);
+        const is_sel = sel_idx != null and sel_idx.? == order_pos;
+        const bg: Color = if (is_sel) lines.palette.selection else .default;
+        const sel_mod = is_sel;
+
+        const lead_style: Style = if (is_sel)
+            .{ .fg = lines.palette.accent, .bg = bg, .mods = .{ .bold = true, .selection = true } }
+        else
+            .{};
+        try put_ellipsized(lines, if (is_sel) "> " else "  ", lead_style);
+
+        const badge: []const u8, const badge_fg: Color, const badge_dim: bool =
+            switch (entry.mode) {
+                .steer => switch (handoff) {
+                    .sent => .{ "[steer, sent] ", lines.palette.muted, true },
+                    .waiting, .offered => .{
+                        "[steer, not read] ",
+                        lines.palette.tool,
+                        false,
+                    },
+                },
+                .queue => .{ "[queued] ", lines.palette.accent, false },
+            };
+        const badge_style: Style = .{
+            .fg = badge_fg,
+            .bg = bg,
+            .mods = .{ .bold = !badge_dim, .dim = badge_dim, .selection = sel_mod },
         };
-        try lines.put("  ", .{}, false);
-        try lines.put(badge, .{ .fg = color, .mods = .{ .bold = true } }, false);
-        const first_line = std.mem.cutScalar(u8, entry.text, '\n');
-        const shown_text = if (first_line) |cut| cut[0] else entry.text;
+        try put_ellipsized(lines, badge, badge_style);
+
         if (entry.image_count > 0) {
             var count_buffer: [32]u8 = undefined;
             const plural = if (entry.image_count == 1) "" else "s";
             const count = std.mem.print(&count_buffer, "[{d} image{s}] ", .{
                 entry.image_count, plural,
             }) catch unreachable;
-            try lines.put(count, .{ .fg = lines.palette.muted }, false);
+            try put_ellipsized(lines, count, .{
+                .fg = lines.palette.muted,
+                .bg = bg,
+                .mods = .{ .selection = sel_mod },
+            });
         }
-        try lines.put(shown_text, lines.s_normal(), false);
-        try lines.newline();
+
+        const text_style: Style = if (is_sel)
+            .{ .fg = lines.palette.strong, .bg = bg, .mods = .{ .bold = true, .selection = true } }
+        else
+            lines.s_normal();
+        try put_queue_text(lines, entry.text, text_style);
+        try lines.fill_row(bg);
     }
+
     if (hint_rows == 0) return;
-    var buffer: [64]u8 = undefined;
-    const hint = if (older > 0)
-        std.mem.print(&buffer, "  {d} more · Alt+Up: edit the last one", .{older}) catch ""
-    else
-        "  Alt+Up: edit the last one";
-    try lines.put(hint, lines.s_dim(), false);
+    var buffer: [160]u8 = undefined;
+    const hint = blk: {
+        if (sel_idx) |sel| {
+            const raw = order[sel];
+            const entry = app.queue[raw];
+            const handoff = app.queue_handoff_of(raw);
+            if (entry.mode == .steer and handoff == .sent) {
+                if (order.len > shown) {
+                    break :blk std.mem.print(
+                        &buffer,
+                        "  {d}/{d} · Sent to the agent · Esc back",
+                        .{ sel + 1, order.len },
+                    ) catch "  Sent to the agent · Esc back";
+                }
+                break :blk "  Sent to the agent · Esc back";
+            }
+            var mode_count: usize = 0;
+            for (app.queue, 0..) |e, idx| {
+                if (e.mode != entry.mode) continue;
+                if (e.mode == .steer and app.queue_handoff_of(idx) == .sent) continue;
+                mode_count += 1;
+            }
+            const can_move = app.queue_update_supported and mode_count >= 2;
+            const actions: []const u8 = switch (entry.mode) {
+                .queue => if (app.queue_update_supported)
+                    (if (can_move)
+                        "Enter edit · s send now · x remove · Alt+Up/Down move · Esc back"
+                    else
+                        "Enter edit · s send now · x remove · Esc back")
+                else
+                    "Enter edit · x remove · Esc back",
+                .steer => if (app.queue_update_supported)
+                    (if (can_move)
+                        "Enter edit · b back to queue · Alt+Up/Down move · Esc back"
+                    else
+                        "Enter edit · b back to queue · Esc back")
+                else
+                    "Enter edit · Esc back",
+            };
+            if (order.len > shown) {
+                break :blk std.mem.print(&buffer, "  {d}/{d} · {s}", .{
+                    sel + 1, order.len, actions,
+                }) catch actions;
+            }
+            break :blk std.mem.print(&buffer, "  {s}", .{actions}) catch actions;
+        }
+        const hidden = order.len - shown;
+        if (hidden > 0) {
+            break :blk std.mem.print(&buffer, "  +{d} more · Alt+Up: select a message", .{
+                hidden,
+            }) catch "  Alt+Up: select a message";
+        }
+        break :blk "  Alt+Up: select a message";
+    };
+    try put_ellipsized(lines, hint, lines.s_dim());
     try lines.newline();
 }
 
@@ -6429,6 +6677,8 @@ pub fn draw(
     popup_hits.reset(width, area_above_prompt, method);
     var popup_rows: u16 = 0;
     var card_cursor: ?Position = null;
+    app.queue_strip_can_show = card == null and !app.command_popup.open and
+        area_above_prompt > 0 and !overlay_open;
     if (card) |head| {
         if (area_above_prompt > 0) {
             card_cursor = try layout_request(
@@ -6450,7 +6700,7 @@ pub fn draw(
         );
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     } else if (app.queue.len > 0 and area_above_prompt > 0 and !overlay_open) {
-        try layout_queue(&cmd_lines, app.queue, area_above_prompt);
+        try layout_queue(&cmd_lines, app, area_above_prompt);
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     }
     const chat_rows = area_above_prompt - popup_rows;
@@ -6631,7 +6881,7 @@ pub fn draw(
             app.hit_map.append_shifted(&popup_hits, chat_rows, popup_rows);
         }
         if (frame_rows == 2) {
-            const focused = !app.command_popup.open and card == null;
+            const focused = !app.command_popup.open and card == null and !app.queue_selected();
             const overflow = prompt.lines.items.len -| prompt_rows;
             var top_rule = Lines.init(arena, width, method, depth, pal);
             const running: ?Running = if (app.turn_started_ms) |started_ms|
@@ -6642,13 +6892,14 @@ pub fn draw(
                 &top_rule,
                 focused,
                 running,
+                app.queue_edit_mode(),
                 app.link_try,
                 overflow,
                 app.page_offset,
             );
             paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&bottom_rule, focused, null, 0, 0, 0);
+            try layout_editor_rule(&bottom_rule, focused, null, null, 0, 0, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
         if (attach_rows > 0) paint_lines(back, &attached, 0, attach_rows, attach_row);
@@ -6705,7 +6956,8 @@ pub fn draw(
     try terminal.write(out.written());
     try terminal.write(image_update.after);
     std.mem.swap(cells.Buffer, front, back);
-    const show_cursor = !overlay_open and card == null and prompt_rows > 0;
+    const show_cursor = !overlay_open and card == null and
+        !app.queue_selected() and prompt_rows > 0;
     if (overlay_cursor) |position| {
         if (position.y < text_rows) {
             try at(terminal, @intCast(position.y), @min(position.x, width -| 1));
