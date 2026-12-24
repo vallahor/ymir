@@ -88,7 +88,7 @@ pub const Layout = struct {
 /// The version of the "dock" object: one of another version loads the default tree. Version
 /// 2 adds the floating windows ("floats"); a version 1 tree loads as it is, with none.
 pub const DOCK_VERSION: i64 = 2;
-const DOCK_VERSION_FIRST: i64 = 1;
+pub const DOCK_VERSION_FIRST: i64 = 1;
 
 /// The dock trees: the last one, restored at start, and the saved layouts with optional custom
 /// names (defaulting to `dock.LAYOUT_NAMES`). A tree that is absent or not whole is null.
@@ -991,7 +991,7 @@ pub fn read_docks(object: ObjectMap) Docks {
 
 /// {"root": n, "nodes": [node or null for a free node], "floats": [window]} (floats from
 /// version 2); the parents follow from the splits.
-fn read_tree(value: ?Value, version: i64) ?dock.Tree {
+pub fn read_tree(value: ?Value, version: i64) ?dock.Tree {
     const object = object_of(value) orelse return null;
     const root = whole(object.get("root") orelse return null) orelse return null;
     const nodes = object_list(object.get("nodes"));
@@ -1250,7 +1250,7 @@ pub fn write_docks(w: *std.json.Stringify, docks: *const Docks) std.Io.Writer.Er
     try w.endObject();
 }
 
-fn write_tree(w: *std.json.Stringify, tree: *const dock.Tree) std.Io.Writer.Error!void {
+pub fn write_tree(w: *std.json.Stringify, tree: *const dock.Tree) std.Io.Writer.Error!void {
     try w.beginObject();
     try w.objectField("root");
     try w.write(@backingInt(tree.root));

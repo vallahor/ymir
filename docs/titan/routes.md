@@ -3,7 +3,8 @@
 The route is one typed value that says what is on screen. `titan.route`
 (`ui/ymui/titan/route/route.zig`) makes the types of one app from its services, its drawing
 context and one tree. `ui/ymui/titan/route/notes/` is a small app with each part; its tree is in
-`notes/routes.zig`. The screens of `ui/app/` do not use a route tree yet.
+`notes/routes.zig`. The tree of ymir is in `ui/app/routes.zig`. Its window layout still draws the
+old screens through `ui/app/legacy.zig`; a screen leaves that file when it becomes a page.
 
 ## The four nodes
 

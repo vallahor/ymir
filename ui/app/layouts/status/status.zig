@@ -385,6 +385,8 @@ pub const Status = struct {
     disk_check_at_ms: u64 = 0,
     /// Most recently observed available bytes on the checked volume.
     disk_free_bytes: ?u64 = null,
+    /// Read in place of the volume: a scripted run must not show the disk of the machine.
+    disk_free_fixed: ?u64 = null,
 
     pub const DISK_CHECK_MS: u64 = 60_000;
 
@@ -410,7 +412,7 @@ pub const Status = struct {
             return null;
         }
         status.disk_check_at_ms = if (now_ms == 0) 1 else now_ms;
-        const free = free_disk_bytes(path) orelse return null;
+        const free = status.disk_free_fixed orelse free_disk_bytes(path) orelse return null;
         status.disk_free_bytes = free;
         return free;
     }
@@ -438,6 +440,7 @@ pub const Status = struct {
             .full_access_highlight_s = status.full_access_highlight_s,
             .disk_check_at_ms = status.disk_check_at_ms,
             .disk_free_bytes = status.disk_free_bytes,
+            .disk_free_fixed = status.disk_free_fixed,
         };
     }
 

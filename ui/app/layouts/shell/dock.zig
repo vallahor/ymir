@@ -84,7 +84,8 @@ pub const Axis = enum(u8) { horizontal, vertical };
 pub const Side = enum(u8) { left, right, top, bottom };
 
 pub const Leaf = struct {
-    items: [ITEMS_MAX]Item = undefined,
+    /// The places after `len` hold no panel; their value has no meaning.
+    items: [ITEMS_MAX]Item = @splat(.sidebar),
     len: u8 = 0,
     /// The stack slot that shows.
     active: u8 = 0,

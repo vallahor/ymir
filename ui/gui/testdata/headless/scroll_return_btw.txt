@@ -1,4 +1,5 @@
 # A visit to the /btw of the session: the main chat that the user scrolled up keeps its place.
+disk-free 100
 size 1400 900
 wait "ONE699" 20000
 wait-session sr_one 5000

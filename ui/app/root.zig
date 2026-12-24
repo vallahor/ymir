@@ -85,6 +85,8 @@ test {
     _ = @import("layouts/shell/dock_test.zig");
     _ = @import("layouts/shell/dock_app_test.zig");
     _ = @import("layouts/shell/drag_test.zig");
+    _ = @import("window/PageDock_test.zig");
+    _ = @import("routes_test.zig");
     _ = @import("tests/host_test.zig");
     _ = @import("services/link_test.zig");
     _ = @import("pages/chat/subagents/subagent_tab_test.zig");

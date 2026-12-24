@@ -29,5 +29,6 @@ click "=Terminal"
 wait "=Terminal 3"
 click "<Plus>"
 wait "=Terminal (3 of 3 open)"
+wait "ymir$" 10000
 shot build/headless-shots/uxa_work_terminal_limit.png
 quit
