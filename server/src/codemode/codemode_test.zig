@@ -11761,6 +11761,35 @@ test "codemode glob: no row for an ignored, missing or absolute folder gives the
     try testing.expect(std.mem.find(u8, honest.text, "note: ") == null);
 }
 
+test "codemode read: a long line of a home path is whole, and a cut that stays is told" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const arena = tree.memory.allocator();
+    const long: [3000]u8 = @splat('a');
+    const data = "[\"" ++ long ++ "\"]\n";
+    try tree.tmp.dir.writeFile(testing.io, .{ .sub_path = "long.json", .data = data });
+    const root = try tree.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const code =
+        \\local list = {"~/long.json"}
+        \\return list:map(function(p)
+        \\  local r = read{path=p}
+        \\  return #r.content .. " " .. #r.lines[1] .. " " .. json.encode(r.truncated)
+        \\end):join(",")
+    ;
+    // Without a home in the environment of the call, the whole line cannot be found.
+    const told = try run_streamed(arena, tree.session.tools(), &tree.stop, "l1", code);
+    errdefer std.debug.print("told: {s}\n", .{told.text});
+    try expect_has(told.text, " true");
+    try expect_has(told.text, "note: read{} cut a long line of ~/long.json");
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", root);
+    tree.session.codemode.env = env;
+    const whole = try run_streamed(arena, tree.session.tools(), &tree.stop, "l2", code);
+    errdefer std.debug.print("whole: {s}\n", .{whole.text});
+    try expect_has(whole.text, "3004 3004 null");
+}
+
 test "codemode edit: mixing positional fields with steps gives actionable mode error" {
     var tree: GrepTree = undefined;
     try tree.init();

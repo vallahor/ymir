@@ -14006,14 +14006,21 @@ fn wrap_delegated_read_text(
                     const file_lines: []const []const u8 = lines: {
                         const io = runner.options.io orelse break :lines &.{};
                         if (std.mem.find(u8, s, LINE_CUT_MARK) == null) break :lines &.{};
+                        const opened = try platform_paths.tool_path(
+                            scratch.allocator(),
+                            runner.options.root,
+                            home_env_of(runner.options.env),
+                            raw_path,
+                        );
                         const id = try unified_read.load_file_identity(
                             scratch.allocator(),
                             io,
                             runner.options.root,
-                            raw_path,
+                            opened,
                         );
                         break :lines if (id) |file| file.lines else &.{};
                     };
+                    var is_cut = false;
                     const body_start_search = at + "lines: ".len + eol;
                     if (std.mem.findPos(u8, s, body_start_search, "\ntext[")) |t_at| {
                         if (std.mem.findPos(u8, s, t_at, ":\n")) |hdr_end| {
@@ -14029,7 +14036,10 @@ fn wrap_delegated_read_text(
                                 else
                                     raw_num;
                                 const number = std.fmt.parseInt(u32, num_part, 10) catch break;
-                                const line = uncut_line(row[tab + 1 ..], number, file_lines);
+                                const shown = row[tab + 1 ..];
+                                const line = uncut_line(shown, number, file_lines);
+                                if (line.ptr == shown.ptr and
+                                    std.mem.find(u8, line, LINE_CUT_MARK) != null) is_cut = true;
                                 if (idx > 0) try content_buf.append(ev.arena, '\n');
                                 try content_buf.appendSlice(ev.arena, line);
                                 idx += 1;
@@ -14040,6 +14050,14 @@ fn wrap_delegated_read_text(
                     try set_val(ev, out, "lines", try recent_text.lines_list(ev, ltbl));
                     try set_str(ev, out, "content", content_buf.items);
                     try set_val(ev, out, "text", text_val);
+                    if (is_cut) {
+                        try set_val(ev, out, "truncated", value.bool_value(true));
+                        try add_data_note(runner, try runner.arena.print(
+                            "note: read{{}} cut a long line of {s}: .content and .lines do not " ++
+                                "hold it whole (truncated=true); read the file by its full path",
+                            .{raw_path},
+                        ));
+                    }
                     return helpers.checked_result(ev, out, .read_slice);
                 }
             }
