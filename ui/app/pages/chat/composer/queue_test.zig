@@ -101,6 +101,15 @@ const Screen = struct {
         }
         return error.TestUnexpectedResult;
     }
+    fn row_tag_id(s: *Screen, tag: []const u8, ordinal: u32) !titan.Id {
+        var index: u32 = 0;
+        for (s.ctx.tags.items) |entry| {
+            if (!std.mem.eql(u8, s.ctx.event_text(entry.tag), tag)) continue;
+            if (index == ordinal) return entry.id;
+            index += 1;
+        }
+        return error.TestUnexpectedResult;
+    }
 
     fn key(s: *Screen, code: titan.event.KeyCode, mods: titan.event.Modifiers) !void {
         try s.view.press_key(code, mods);
@@ -1932,4 +1941,306 @@ test "queue compacting: queues during compaction and drops duplicate composer pr
     );
     try s.dispatch();
     try s.requests(&.{&.{ "turn/start", "s_1", "second prompt" }});
+}
+
+test "queue: delivery_order, wire_next_id, handoff shift, and focus tracking" {
+    var q: queue.Queue = .{};
+    defer q.deinit(gpa);
+
+    try q.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer, .handoff = .offered },
+    });
+    // Steers first, then queued, preserving relative order within each mode.
+    try t.expectEqual(@as(u32, 4), q.count);
+    try t.expectEqualStrings("s_1", q.id(0));
+    try t.expectEqualStrings("s_2", q.id(1));
+    try t.expectEqualStrings("q_1", q.id(2));
+    try t.expectEqualStrings("q_2", q.id(3));
+    try t.expectEqual(queue.Handoff.waiting, q.handoffs[0]);
+    try t.expectEqual(queue.Handoff.offered, q.handoffs[1]);
+    // wire_next_id follows server/wire order (q_1 -> s_1 -> q_2 -> s_2 -> null), not display order.
+    try t.expectEqualStrings("q_2", q.wire_next_id(0).?);
+    try t.expectEqual(@as(?[]const u8, null), q.wire_next_id(1));
+    try t.expectEqualStrings("s_1", q.wire_next_id(2).?);
+    try t.expectEqualStrings("s_2", q.wire_next_id(3).?);
+    // remove() shifts handoffs and wire_pos alongside parallel arrays.
+    q.remove(0, .remote);
+    try t.expectEqualStrings("s_2", q.id(0));
+    try t.expectEqual(queue.Handoff.offered, q.handoffs[0]);
+    try t.expectEqualStrings("q_2", q.wire_next_id(1).?);
+    // Focus q_2 on move_up, then move q_2 to first queued slot -> flips to move_down.
+    q.note_focus("q_2", .move_up);
+    try q.load(gpa, &.{
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try t.expectEqualStrings("q_2", q.focused_id_slice());
+    try t.expectEqual(queue.FocusControl.move_down, q.focused_control);
+
+    // Removing q_2 moves focus to next row (q_1).
+    try q.load(gpa, &.{
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try t.expectEqualStrings("q_1", q.focused_id_slice());
+    try t.expect(!q.take_focus_lost_to_composer());
+
+    // Emptying queue returns focus to composer.
+    try q.load(gpa, &.{});
+    try t.expectEqualStrings("", q.focused_id_slice());
+    try t.expect(q.take_focus_lost_to_composer());
+}
+
+test "queue: queue/update sends mode/move, handles conflict notice, and guards Alt+Up/Down focus" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "st_1", .text = "steer one", .mode = .steer },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+    });
+    try s.frame();
+
+    // While composer holds focus, Alt+Up must NOT trigger a remote queue/update move.
+    s.app.focus = .composer;
+    try s.frame();
+    const id_before_alt = s.client.next_id;
+    try s.key(.up, .{ .alt = true });
+    try s.dispatch();
+    try t.expectEqual(id_before_alt, s.client.next_id);
+
+    // Move q_2 up via queue/update button click -> sends queue/update move=up.
+    try s.reply(0, "\"result\":{\"seq\":20,\"changed\":true}");
+    try s.click_row("queue_move_up", 1);
+    try s.dispatch();
+
+    // Send now on q_1 -> sends queue/update mode=steer.
+    try s.reply(0, "\"result\":{\"seq\":21,\"changed\":true}");
+    try s.click_row("queue_send", 0);
+    try s.dispatch();
+
+    // Back to queue on st_1 -> sends queue/update mode=queue.
+    try s.reply(0, "\"result\":{\"seq\":22,\"changed\":true}");
+    try s.click("steer_back");
+    try s.dispatch();
+
+    // Conflict error from queue/update shows notice to user.
+    try s.reply(
+        0,
+        "\"error\":{\"code\":-32009,\"message\":\"Already sent to the agent\"," ++
+            "\"data\":{\"kind\":\"conflict\"}}",
+    );
+    try s.click_row("queue_move_up", 1);
+    try s.dispatch();
+    try t.expect(std.mem.find(u8, s.app.composer.notice(), "Already sent to the agent") != null);
+
+    try s.requests(&.{
+        &.{ "queue/update", "s_1", "q_2", "up" },
+        &.{ "queue/update", "s_1", "q_1", "steer" },
+        &.{ "queue/update", "s_1", "st_1", "queue" },
+        &.{ "queue/update", "s_1", "q_2", "up" },
+    });
+}
+test "queue: focused row keeps focus across composer draw, Alt+Up/Down moves, and focus follows" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    s.app.focus = .composer;
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+    });
+    try s.frame();
+
+    // Simulate Tab focus landing on q_2's Move up button while app.focus == .composer.
+    const up_id = try s.row_tag_id("queue_move_up", 1);
+    s.ctx.focus = up_id;
+    try s.frame();
+    // Composer must NOT steal ctx.focus while a queue row control holds focus.
+    try t.expectEqual(up_id, s.ctx.focus);
+    try t.expect(s.app.pending.focus_seen);
+    try t.expectEqualStrings("q_2", s.app.pending.focused_id_slice());
+
+    // Pressing Alt+Up while q_2's control holds focus triggers queue/update move=up.
+    try s.reply(0, "\"result\":{\"seq\":30,\"changed\":true}");
+    try s.key(.up, .{ .alt = true });
+
+    // Server replies with q_2 now first (Move up disabled) -> focus follows q_2 to Move down
+    // and survives composer.draw.
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try t.expectEqualStrings("q_2", s.app.pending.focused_id_slice());
+    try t.expectEqual(queue.FocusControl.move_down, s.app.pending.focused_control);
+    try t.expect(s.app.pending.refocus_pending);
+    try s.frame();
+    try t.expect(!s.app.pending.refocus_pending);
+    const moved_down_id = try s.row_tag_id("queue_move_down", 0);
+    try t.expectEqual(moved_down_id, s.ctx.focus);
+    try t.expectEqualStrings("q_2", s.app.pending.focused_id_slice());
+    try t.expectEqual(queue.FocusControl.move_down, s.app.pending.focused_control);
+    try s.requests(&.{&.{ "queue/update", "s_1", "q_2", "up" }});
+}
+
+test "queue: remote edit preserves before slot, images, Escape via late_keys, and keep_queue_edit" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try s.frame();
+
+    // 1. Remote Edit on s_1 withdraws via queue/cancel with an image, then Save sends before=q_1.
+    try s.reply(
+        0,
+        "\"result\":{\"seq\":40,\"text\":\"steer one\"," ++
+            "\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"AAAA\",\"name\":\"a.png\"}]}",
+    );
+    try s.click("steer_edit");
+    try t.expect(s.app.remote_edit.active);
+    try t.expectEqualStrings("q_1", s.app.remote_edit.before_slice().?);
+    try t.expectEqual(@as(usize, 1), s.app.remote_edit.images.items.len);
+    s.app.composer.set_text("steer edited");
+    try s.reply(0, "\"result\":{\"item\":\"u_edit\",\"queued\":true,\"seq\":41}");
+    try s.key(.enter, .{});
+    try t.expect(!s.app.remote_edit.active);
+    try t.expectEqual(queue.Editor.none, s.app.composer.editing);
+
+    // 2. Remote Edit + Escape while focus is on timeline (late_keys) must re-send original.
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+    });
+    try s.frame();
+    try s.reply(
+        0,
+        "\"result\":{\"seq\":42,\"text\":\"steer two\"," ++
+            "\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"BBBB\",\"name\":\"b.png\"}]}",
+    );
+    try s.click("steer_edit");
+    try t.expect(s.app.remote_edit.active);
+    s.app.focus = .timeline;
+    try s.reply(0, "\"result\":{\"item\":\"u_cancel\",\"queued\":true,\"seq\":43}");
+    try s.key(.escape, .{});
+    try t.expect(!s.app.remote_edit.active);
+    try t.expectEqual(queue.Editor.none, s.app.composer.editing);
+    // 3. keep_queue_edit during an active remote edit saves text into local queue without error.
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "s_3", .text = "steer three", .mode = .steer },
+    });
+    try s.frame();
+    try s.reply(0, "\"result\":{\"seq\":44,\"text\":\"steer three\"}");
+    try s.click("steer_edit");
+    try t.expect(s.app.remote_edit.active);
+    s.app.composer.set_text("steer three edited");
+    try s.app.keep_queue_edit();
+    try t.expect(!s.app.remote_edit.active);
+    try t.expectEqual(queue.Editor.none, s.app.composer.editing);
+    const local_q = s.app.local_queue().?;
+    try t.expectEqual(@as(u32, 1), local_q.count);
+    try t.expectEqualStrings("steer three edited", local_q.text(0));
+    try t.expectEqual(wire.TurnMode.steer, local_q.modes[0]);
+
+    try s.requests(&.{
+        &.{ "queue/cancel", "s_1", "s_1" },
+        &.{ "turn/start", "s_1", "steer edited", "\"before\":\"q_1\"", "\"base64\":\"AAAA\"" },
+        &.{ "queue/cancel", "s_1", "s_2" },
+        &.{ "turn/start", "s_1", "steer two", "\"before\":\"q_2\"", "\"base64\":\"BBBB\"" },
+        &.{ "queue/cancel", "s_1", "s_3" },
+    });
+}
+
+test "queue: Send now and Back to queue clear refocus_pending and return typing to composer" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    s.app.focus = .composer;
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try s.frame();
+
+    // Click Send now on q_1 -> server reloads q_1 as steer.
+    try s.reply(0, "\"result\":{\"seq\":50,\"changed\":true}");
+    try s.click_row("queue_send", 0);
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .steer },
+    });
+    try s.frame();
+    try t.expect(!s.app.pending.refocus_pending);
+    try s.view.type_char('a');
+    try s.frame();
+    try t.expectEqualStrings("a", s.app.composer.text());
+
+    // Click Back to queue on q_1 -> server reloads q_1 as queued.
+    try s.reply(0, "\"result\":{\"seq\":51,\"changed\":true}");
+    try s.click("steer_back");
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try s.frame();
+    try t.expect(!s.app.pending.refocus_pending);
+    try s.view.type_char('b');
+    try s.frame();
+    try t.expectEqualStrings("ab", s.app.composer.text());
+
+    try s.requests(&.{
+        &.{ "queue/update", "s_1", "q_1", "steer" },
+        &.{ "queue/update", "s_1", "q_1", "queue" },
+    });
+}
+
+test "queue: pending steer header draws above dashed bubble and below timeline working row" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "st_1", .text = "Use the old parser", .mode = .steer },
+        .{ .id = "q_1", .text = "Follow-up queued first", .mode = .queue },
+    });
+    try s.frame();
+    try s.frame();
+
+    const hdr_id = s.ctx.find_tag("steer_header") orelse return error.NoSteerHeader;
+    const back_id = s.ctx.find_tag("steer_back") orelse return error.NoSteerBack;
+    const edit_id = s.ctx.find_tag("steer_edit") orelse return error.NoSteerEdit;
+    const tag_id = s.ctx.find_tag("steer_tag") orelse return error.NoSteerTag;
+    const send_id = s.ctx.find_tag("queue_send") orelse return error.NoQueueSend;
+    const list_id = s.ctx.find_tag("queue_list") orelse return error.NoQueueList;
+    const tl_id = s.ctx.find_tag("timeline") orelse return error.NoTimeline;
+
+    const hdr_box = s.ctx.box_of(hdr_id).?;
+    const back_box = s.ctx.box_of(back_id).?;
+    const edit_box = s.ctx.box_of(edit_id).?;
+    const tag_box = s.ctx.box_of(tag_id).?;
+    const send_box = s.ctx.box_of(send_id).?;
+    const list_box = s.ctx.box_of(list_id).?;
+    const tl_box = s.ctx.box_of(tl_id).?;
+
+    // Queue block sits below the timeline (and its Working indicator).
+    try t.expect(list_box.y >= tl_box.y + tl_box.height - 1);
+    // Steer header sits above queued actions: Back to queue left, Edit + Steer right.
+    try t.expect(hdr_box.y < send_box.y);
+    try t.expect(back_box.x < edit_box.x);
+    try t.expect(edit_box.x < tag_box.x);
+    try t.expect(s.ctx.find_tag("queue_remove") != null);
 }

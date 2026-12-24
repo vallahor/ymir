@@ -516,6 +516,7 @@ const RowLines = struct {
     notice_open: u32 = 0,
     user_more: u8 = 0,
     user_cut: bool = false,
+    user_can_full: bool = false,
     user_full_lines: u32 = 0,
     /// Notice raw-error `Details` open state cached for this row.
     details_open: bool = false,
@@ -3794,6 +3795,7 @@ pub const View = struct {
         entry.last_use = view.next_cache_tick();
         entry.rich_hash = view.rows.items[index].rich_hash;
         entry.user_cut = view.rows.items[index].user_cut;
+        entry.user_can_full = view.rows.items[index].user_can_full;
         entry.user_full_lines = view.rows.items[index].user_full_lines;
         for (view.cached.items[start..]) |line| {
             if (line.kind == .rich_block) view.rich_count += 1;
@@ -3959,6 +3961,9 @@ pub const View = struct {
                         if (shown < user_lines) {
                             view.cached.shrinkRetainingCapacity(user_start + shown);
                             view.rows.items[row.index].user_cut = true;
+                            const next_max_h = max_h +
+                                timeline_layout.USER_MORE_H * layout.pixel_scale;
+                            view.rows.items[row.index].user_can_full = full_h > next_max_h;
                         }
                     }
                     const has_fold = view.rows.items[row.index].user_cut or
@@ -10154,7 +10159,12 @@ const BUBBLE_FRACTION = 0.8;
 /// narrow bubble widens to keep its links under it.
 fn bubble_fold_width(ctx: *const Context, entry: RowLines) f32 {
     const can_less = entry.user_open or entry.user_more > 0;
-    const links = timeline_layout.user_fold_width(ctx, can_less, entry.user_cut);
+    const links = timeline_layout.user_fold_width(
+        ctx,
+        can_less,
+        entry.user_cut,
+        entry.user_can_full,
+    );
     if (links == 0) return 0;
     return links + bubble_padding(ctx);
 }
@@ -11621,6 +11631,7 @@ fn draw_line(
                 row.index,
                 can_less,
                 can_more,
+                entry.user_can_full,
                 ctx.metrics.chat.action_line,
             );
             if (fold_action != .none) view.user_fold_clicked = true;

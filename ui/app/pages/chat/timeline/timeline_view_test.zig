@@ -10499,3 +10499,81 @@ test "timeline scroll: a view scrolled up stays on its line when the rows above 
         try testing.expect(f.view.away);
     }
 }
+
+test "user_fold: bubble width caps at 0.8 column and aligns fold links to right edge" {
+    const widths = [_]f32{ 360, 700, 1200 };
+    for (widths) |col_w| {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = col_w, .height = 480 }, 1);
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{" ++
+            "\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"L01\\nL02\\nL03\\nL04\\nL05\\nL06\\nL07\\nL08\\nL09\\nL10\\n" ++
+            "L11\\nL12\\nL13\\nL14\\nL15\\nL16\\nL17\\nL18\\nL19\\nL20\\n" ++
+            "L21\\nL22\\nL23\\nL24\\nL25\\nL26\\nL27\\nL28\\nL29\\nL30\"}" ++
+            "}]}";
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+
+        const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+        const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+        const fold_id = f.ctx.find_tag("user_fold_bar") orelse return error.NoFoldBar;
+        const fold_box = f.ctx.box_of(fold_id) orelse return error.NoFoldBar;
+
+        try testing.expect(bubble_box.width <= f.view.wrap_width + 0.5);
+        if (col_w >= 700) {
+            const max_w = f.view.wrap_width * 0.8 + 0.5;
+            try testing.expect(bubble_box.width <= max_w);
+        }
+        const bubble_right = bubble_box.x + bubble_box.width;
+        const fold_right = fold_box.x + fold_box.width;
+        try testing.expectApproxEqAbs(bubble_right, fold_right, 1.0);
+    }
+}
+
+test "user_fold: single fold link when only one step remains hidden" {
+    // 14 short lines (~280px body): initial fold is 176px, remaining hidden is < 352px (one step).
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = 700, .height = 480 }, 1);
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{" ++
+            "\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"L01\\nL02\\nL03\\nL04\\nL05\\nL06\\nL07\\nL08\\nL09\\nL10\\n" ++
+            "L11\\nL12\\nL13\\nL14\"}" ++
+            "}]}";
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+        try testing.expect(f.ctx.find_tag("user_show_more") != null);
+        try testing.expect(f.ctx.find_tag("user_show_full") == null);
+    }
+    // 40 short lines (~800px body): more than one step (176 + 352 = 528px) remains hidden.
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = 700, .height = 480 }, 1);
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{" ++
+            "\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"L01\\nL02\\nL03\\nL04\\nL05\\nL06\\nL07\\nL08\\nL09\\nL10\\n" ++
+            "L11\\nL12\\nL13\\nL14\\nL15\\nL16\\nL17\\nL18\\nL19\\nL20\\n" ++
+            "L21\\nL22\\nL23\\nL24\\nL25\\nL26\\nL27\\nL28\\nL29\\nL30\\n" ++
+            "L31\\nL32\\nL33\\nL34\\nL35\\nL36\\nL37\\nL38\\nL39\\nL40\"}" ++
+            "}]}";
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+        try testing.expect(f.ctx.find_tag("user_show_more") != null);
+        try testing.expect(f.ctx.find_tag("user_show_full") != null);
+    }
+}

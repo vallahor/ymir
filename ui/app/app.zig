@@ -788,6 +788,9 @@ pub const App = struct {
     /// Bounded LRU cache of recent session timelines and 150 ms cold-switch hold state.
     warm_sessions: warm_sessions_mod.Pool,
     open_palette_due: bool = false,
+    /// Host advertises `queue/update`: server owns queue ordering, mode changes, and move.
+    queue_update: bool = false,
+    remote_edit: RemoteEdit = .{},
     /// The skills popover opened: its list is read again.
     skills_refresh_due: bool = false,
     palette_load: PaletteLoad = .{},
@@ -912,6 +915,115 @@ pub const App = struct {
         };
     }
 
+    pub const RemoteEdit = struct {
+        pub const OwnedImage = struct {
+            mime_type: []u8,
+            base64: []u8,
+            name: []u8,
+
+            pub fn deinit(img: OwnedImage, gpa: Allocator) void {
+                gpa.free(img.mime_type);
+                gpa.free(img.base64);
+                gpa.free(img.name);
+            }
+        };
+
+        active: bool = false,
+        mode: wire.TurnMode = .queue,
+        before_id: std.ArrayList(u8) = .empty,
+        original: std.ArrayList(u8) = .empty,
+        images: std.ArrayList(OwnedImage) = .empty,
+
+        pub fn before_slice(edit: *const RemoteEdit) ?[]const u8 {
+            return if (edit.before_id.items.len > 0) edit.before_id.items else null;
+        }
+
+        pub fn reserve(
+            edit: *RemoteEdit,
+            gpa: Allocator,
+            before_len: usize,
+            original_len: usize,
+        ) Allocator.Error!void {
+            try edit.before_id.ensureTotalCapacity(gpa, before_len);
+            try edit.original.ensureTotalCapacity(gpa, original_len);
+        }
+
+        pub fn begin_reserved(
+            edit: *RemoteEdit,
+            mode: wire.TurnMode,
+            before: []const u8,
+            original: []const u8,
+        ) void {
+            edit.original.clearRetainingCapacity();
+            edit.original.appendSliceAssumeCapacity(original);
+            edit.before_id.clearRetainingCapacity();
+            edit.before_id.appendSliceAssumeCapacity(before);
+            edit.mode = mode;
+            edit.active = true;
+        }
+
+        pub fn set_images(
+            edit: *RemoteEdit,
+            gpa: Allocator,
+            imgs: []const wire.Image,
+        ) Allocator.Error!void {
+            edit.clear_images(gpa);
+            if (imgs.len == 0) return;
+            try edit.images.ensureTotalCapacity(gpa, imgs.len);
+            for (imgs) |img| {
+                const mime = try gpa.dupe(u8, img.mime_type);
+                errdefer gpa.free(mime);
+                const b64 = try gpa.dupe(u8, img.base64);
+                errdefer gpa.free(b64);
+                const name = try gpa.dupe(u8, img.name);
+                errdefer gpa.free(name);
+                edit.images.appendAssumeCapacity(.{
+                    .mime_type = mime,
+                    .base64 = b64,
+                    .name = name,
+                });
+            }
+        }
+
+        pub fn merge_images(
+            edit: *const RemoteEdit,
+            arena: Allocator,
+            existing: ?[]const wire.Image,
+        ) Allocator.Error!?[]const wire.Image {
+            if (edit.images.items.len == 0) return existing;
+            const prev = existing orelse &.{};
+            const out = try arena.alloc(wire.Image, edit.images.items.len + prev.len);
+            for (edit.images.items, 0..) |img, idx| {
+                out[idx] = .{
+                    .mime_type = try arena.dupe(u8, img.mime_type),
+                    .base64 = try arena.dupe(u8, img.base64),
+                    .name = try arena.dupe(u8, img.name),
+                };
+            }
+            @memcpy(out[edit.images.items.len..], prev);
+            return out;
+        }
+
+        fn clear_images(edit: *RemoteEdit, gpa: Allocator) void {
+            for (edit.images.items) |img| img.deinit(gpa);
+            edit.images.clearRetainingCapacity();
+        }
+
+        pub fn clear(edit: *RemoteEdit, gpa: Allocator) void {
+            edit.active = false;
+            edit.before_id.clearRetainingCapacity();
+            edit.original.clearRetainingCapacity();
+            edit.clear_images(gpa);
+        }
+
+        pub fn deinit(edit: *RemoteEdit, gpa: Allocator) void {
+            edit.before_id.deinit(gpa);
+            edit.original.deinit(gpa);
+            edit.clear_images(gpa);
+            edit.images.deinit(gpa);
+        }
+    };
+
     /// Allocates and initializes an `App` on the heap so callers keep it off the call stack.
     pub noinline fn create(gpa: Allocator) Allocator.Error!*App {
         const app = try gpa.create(App);
@@ -962,6 +1074,7 @@ pub const App = struct {
         app.view.deinit(app.gpa);
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
+        app.remote_edit.deinit(app.gpa);
         app.direct_prompt.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.images.deinit(app.gpa);
@@ -2861,6 +2974,24 @@ pub const App = struct {
             .none => return,
             .queue, .steer => |value| value,
         };
+        if (app.remote_edit.active) {
+            const session = app.current() orelse {
+                app.remote_edit.clear(app.gpa);
+                app.composer.end_edit();
+                return;
+            };
+            const q = try app.queues.get(app.gpa, session);
+            const raw = app.composer.text();
+            const body = if (raw.len != 0) raw else app.remote_edit.original.items;
+            if (body.len != 0) {
+                try q.reserve_prompt(app.gpa, body);
+                _ = q.push(body);
+                q.modes[q.count - 1] = app.remote_edit.mode;
+            }
+            app.remote_edit.clear(app.gpa);
+            app.composer.end_edit();
+            return;
+        }
         const q = app.local_queue() orelse return error.InvalidQueue;
         const i = q.find(key) orelse return error.InvalidQueue;
         try q.replace(app.gpa, i, app.composer.text());
@@ -3278,6 +3409,7 @@ pub const App = struct {
         app.draft_mode = null;
         if (app.intent == .queue_action) app.intent = .none;
         try app.keep_queue_edit();
+        if (app.remote_edit.active) app.remote_edit.clear(app.gpa);
         if (app.current()) |old| {
             const in_flight = app.has_pending_turn_start(old);
             if (app.pending.count != 0 or in_flight) _ = try app.queues.get(app.gpa, old);
@@ -6980,11 +7112,32 @@ pub const App = struct {
         const late = app.late_prompt();
         const recover_lines: u16 = @intFromBool(restore and late == null and available > 0);
         const budget = available - recover_lines;
-        const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
+        const steer_cap = if (rows == 0) budget else budget / 2;
+        const steer_lines: u16 = @intCast(@min(steers, steer_cap));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
         const steer_gap = app.spacing.pixels(&ctx.metrics, .queue);
-        const steer_room = app.pending.gap_room(steer_lines, steer_gap);
+        const steer_room = if (pixels and app.queue_update)
+            0
+        else
+            app.pending.gap_room(steer_lines, steer_gap);
         const timeline_lines = room - steer_lines - queue_lines - recover_lines;
+        const flow_recover_h = @as(
+            f32,
+            @floatFromInt(center.timeline_lines - room + recover_lines),
+        ) * ctx.metrics.line;
+        const pending_max_h = @max(0, center.timeline_height - flow_recover_h);
+        const pixel_pending_h: f32 = if (!pixels)
+            0
+        else if (app.queue_update and steer_lines > 0)
+            app.pending.pixel_view_height_for(
+                ctx,
+                .remote,
+                .none,
+                &app.composer.images,
+                pending_max_h,
+            )
+        else
+            @as(f32, @floatFromInt(steer_lines)) * ctx.metrics.line + steer_room;
         const finding = app.view.find.shown;
         if (finding and (popup == .card or popup == .palette or popup == .skills or
             (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
@@ -7063,10 +7216,7 @@ pub const App = struct {
                     revisions[saved.index] = saved.revision;
                 }
             };
-            const pixel_other_h = @as(
-                f32,
-                @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
-            ) * ctx.metrics.line + steer_room;
+            const pixel_other_h = flow_recover_h + pixel_pending_h;
             const queue_max_h = @max(0, center.timeline_height - pixel_other_h);
             const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
                 local.?.pixel_view_height(ctx, queue_editing, &app.composer.images, queue_max_h)
@@ -7076,6 +7226,8 @@ pub const App = struct {
                 app.timeline.rows.len == 0 and app.active_subagent_tab() == null and
                 !app.timeline.busy() and app.status.model().len == 0 and
                 app.palette.providers.providers_none();
+            app.pending.focus_seen = false;
+            if (local) |q| q.focus_seen = false;
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height - pixel_queue_h - pixel_other_h) else null,
@@ -7187,7 +7339,7 @@ pub const App = struct {
                 .w(.{ .fixed = width }));
             tree.close();
         }
-        const steer = try pending.draw(
+        const steer = try pending.draw_with(
             ctx,
             @src(),
             session,
@@ -7199,18 +7351,27 @@ pub const App = struct {
             images,
             preview,
             thumbs,
-            null,
+            if (pixels and app.queue_update) pending_max_h else null,
+            .{ .queue_update = app.queue_update },
         );
-        if (steer) |action| app.ask(.{ .queue_action = action });
+        if (app.pending.refocus_pending) {
+            app.pending.clear_focus();
+            app.focus = .composer;
+        }
+        if (app.pending.take_focus_lost_to_composer()) app.focus = .composer;
+        if (!app.pending.focus_seen) app.pending.clear_focus();
+        if (steer) |action| {
+            if (action.kind == .cancel_edit and !app.remote_edit.active) {
+                app.composer.end_edit();
+                ctx.refresh(@src());
+            } else app.ask(.{ .queue_action = action });
+        }
         if (local) |q| {
             const editing: queue_file.Key = switch (app.composer.editing) {
                 .none => .none,
                 .queue, .steer => |key| key,
             };
-            const local_other_h = @as(
-                f32,
-                @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
-            ) * ctx.metrics.line + steer_room;
+            const local_other_h = flow_recover_h + pixel_pending_h;
             const local_max_h = @max(0, center.timeline_height - local_other_h);
             const action = try q.draw(
                 ctx,
@@ -7232,6 +7393,12 @@ pub const App = struct {
                     ctx.refresh(@src());
                 } else app.ask(.{ .queue_action = picked });
             }
+            if (q.refocus_pending) {
+                q.clear_focus();
+                app.focus = .composer;
+            }
+            if (q.take_focus_lost_to_composer()) app.focus = .composer;
+            if (!q.focus_seen) q.clear_focus();
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
@@ -7356,12 +7523,13 @@ pub const App = struct {
             null;
         const renaming = app.side.rename.take_drawn();
         app.composer.wall_ms = app.wall_ms;
+        const queue_row_focused = app.pending.focus_seen or (local != null and local.?.focus_seen);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
-            .focused = app.focus == .composer and !app.dialog_open() and !renaming and
-                !app.view.find.shown and !app.diff.body.comment_open and
+            .focused = app.focus == .composer and !queue_row_focused and !app.dialog_open() and
+                !renaming and !app.view.find.shown and !app.diff.body.comment_open and
                 !app.files.body.comment_open and
                 (popup == .none or (above and popup != .palette) or
                     (popup == .card and !app.card.armed and !app.card.ask.active() and
@@ -7573,22 +7741,37 @@ pub const App = struct {
     }
 
     fn queue_keys(app: *App, ctx: *Context) void {
-        const q = app.local_queue() orelse return;
+        const local_q = app.local_queue();
+        if (local_q == null and app.composer.editing == .none) return;
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;
             if (key.action != .press) continue;
             if (app.composer.editing != .none) {
                 if (key.code != .escape or !key.mods.is_none()) continue;
-                app.composer.end_edit();
-            } else if (q.count != 0 and key.code == .up and key.mods.eql(.{ .alt = true })) {
+                if (app.remote_edit.active) {
+                    app.ask(.{ .queue_action = .{
+                        .source = .remote,
+                        .key = .none,
+                        .kind = .cancel_edit,
+                    } });
+                } else {
+                    app.composer.end_edit();
+                }
+            } else if (local_q != null and local_q.?.count != 0 and
+                key.code == .up and key.mods.eql(.{ .alt = true }))
+            {
+                const q = local_q.?;
                 if (q.count - 1 >= q.shown()) q.all = true;
                 app.ask(.{ .queue_action = .{
                     .source = .local,
                     .key = q.keys[q.count - 1],
                     .kind = .edit,
                 } });
-            } else if (q.count != 0 and key.code == .enter and key.mods.shift) {
+            } else if (local_q != null and local_q.?.count != 0 and
+                key.code == .enter and key.mods.shift)
+            {
+                const q = local_q.?;
                 var mods = key.mods;
                 mods.shift = false;
                 if (!mods.is_command()) continue;
@@ -9323,7 +9506,15 @@ pub const App = struct {
             // edit must not make Esc stop the run (src/gui/app_center.odin:272).
             if (app.composer.editing != .none) {
                 ctx.handle(event, @src());
-                app.composer.end_edit();
+                if (app.remote_edit.active) {
+                    app.ask(.{ .queue_action = .{
+                        .source = .remote,
+                        .key = .none,
+                        .kind = .cancel_edit,
+                    } });
+                } else {
+                    app.composer.end_edit();
+                }
                 ctx.refresh(@src());
                 continue;
             }

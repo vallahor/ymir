@@ -1195,6 +1195,7 @@ fn open_warm(
     app.opening = null;
     app.warm_sessions.cancel_hold();
     app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
+    app.queue_update = client.serves(.@"queue/update");
     app.open_details = .of(id);
     app.open_palette_due = false;
     client.cancel_catalog();
@@ -1442,6 +1443,7 @@ fn show_opened(
         stash_warm(app, before, built, before_title, before_status);
     }
     app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
+    app.queue_update = client.serves(.@"queue/update");
     app.set_status(id, snapshot.session.status);
     try install_queue_snapshot(app, arena, snapshot);
     app.open_details = null;
@@ -3631,7 +3633,7 @@ fn submit(
         },
     }
     if (app.has_pending_turn_start(session) or
-        (mode == .queue and (app.turn_running() or app.command_running())))
+        (mode == .queue and (app.command_running() or (app.turn_running() and !app.queue_update))))
     {
         return queue_link.enqueue(app, session, mode);
     }
@@ -5753,6 +5755,9 @@ fn grammars_never(app: *App, client: *Client, arena: Allocator) Error!void {
     const notice = "grammars: no offer for this project; / grammars shows them";
     app.composer.set_notice(.info, notice, .{});
 }
+fn is_queue_retry_notice(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "the queue waits:");
+}
 
 /// An event of the open session goes into its timeline; its status goes to the list. On
 /// `resync` the caller calls `open` again for a new snapshot.
@@ -5855,7 +5860,13 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         const seq = event.seq orelse return .ignored;
         if (seq < app.pending.floor_seq) return .ignored;
         const rows = decode([]const wire.QueueEntry, scratch, event.data) orelse return .ignored;
+        const prev_count = app.pending.count;
         try app.pending.load(app.gpa, rows);
+        if ((rows.len == 0 or rows.len < prev_count) and
+            is_queue_retry_notice(app.composer.notice()))
+        {
+            app.composer.clear_failure_notice();
+        }
         if (app.local_queue()) |q| q.awaiting_steer = false;
         _ = try app.timeline.apply(scratch, event);
         return .applied;
@@ -5889,12 +5900,16 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         };
         app.agent_exited = false;
         // A status line (an extension's notify, a refused settings file) shows above the
-        // composer until the user dismisses it.
-        if (status.status_line) |line| if (line.len > 0) {
-            const failed = status.@"x-ymir/level" == .@"error";
-            const level: composer_file.NoticeLevel = if (failed) .failure else .info;
-            app.composer.set_notice(level, "{s}", .{line});
-        };
+        // composer until cleared by an empty status line or dismissed by the user.
+        if (status.status_line) |line| {
+            if (line.len > 0) {
+                const failed = status.@"x-ymir/level" == .@"error";
+                const level: composer_file.NoticeLevel = if (failed) .failure else .info;
+                app.composer.set_notice(level, "{s}", .{line});
+            } else if (is_queue_retry_notice(app.composer.notice())) {
+                app.composer.clear_failure_notice();
+            }
+        }
     }
     if (event.type == .@"subagent.updated") {
         const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse return .ignored;
@@ -5914,7 +5929,10 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     const was_compacting = app.timeline.running_compactions > 0;
     const draft_item = new_draft_item(app, event);
     const change = try app.timeline.apply(scratch, event);
-    if (change == .applied and event.type == .@"turn.started") app.agent_exited = false;
+    if (change == .applied and event.type == .@"turn.started") {
+        app.agent_exited = false;
+        if (is_queue_retry_notice(app.composer.notice())) app.composer.clear_failure_notice();
+    }
     const item_event = event.type == .@"item.started" or event.type == .@"item.completed";
     if (change == .applied and item_event) {
         if (event.item) |item| app.pending.delivered(item);

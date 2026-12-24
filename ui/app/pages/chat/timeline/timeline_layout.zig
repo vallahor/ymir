@@ -671,13 +671,15 @@ pub fn layout_item_height(
 pub const UserFoldAction = enum(u8) { none, less, more, full };
 
 /// Draws the stepped fold controls under a long user bubble in exact order:
-/// `Show less` (when stepped open or whole), `Show more` and `Show full message` (when cut).
+/// `Show less` (when stepped open or whole), `Show more` (when cut), and `Show full message`
+/// (only when more than one step remains hidden).
 /// reference: src/gui/app_layout.odin (user_more stepped fold).
 pub fn draw_user_fold_buttons(
     ctx: *Context,
     row_index: u32,
     can_less: bool,
     can_more: bool,
+    can_full: bool,
     height: f32,
 ) Error!UserFoldAction {
     if (!can_less and !can_more) return .none;
@@ -702,25 +704,27 @@ pub fn draw_user_fold_buttons(
             .variant = .link,
             .size = .compact,
         })) action = .more;
-        if (try titan.Button.draw(ctx, @src(), "Show full message", .{
-            .key = .{ .number = row_index },
-            .tag = "user_show_full",
-            .variant = .link,
-            .size = .compact,
-        })) action = .full;
+        if (can_full) {
+            if (try titan.Button.draw(ctx, @src(), "Show full message", .{
+                .key = .{ .number = row_index },
+                .tag = "user_show_full",
+                .variant = .link,
+                .size = .compact,
+            })) action = .full;
+        }
     }
     return action;
 }
 
 /// The width of the fold controls `draw_user_fold_buttons` draws for these flags: each link
 /// button's text and side padding, and the gaps between them; 0 with no control.
-pub fn user_fold_width(ctx: *const Context, can_less: bool, can_more: bool) f32 {
+pub fn user_fold_width(ctx: *const Context, can_less: bool, can_more: bool, can_full: bool) f32 {
     const link_style = ctx.options.theme.style_of(titan.Button.Variant.link.style());
     const border: f32 = @floatFromInt(ctx.metrics.border(link_style.border));
     const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const texts = [_][]const u8{ "Show less", "Show more", "Show full message" };
-    const shown = [_]bool{ can_less, can_more, can_more };
+    const shown = [_]bool{ can_less, can_more, can_more and can_full };
     var width: f32 = 0;
     var count: u32 = 0;
     for (texts, shown) |text, on| {

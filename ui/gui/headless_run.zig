@@ -2656,7 +2656,7 @@ const Runner = struct {
                     }
                     queue.remove(index, .local);
                 },
-                .back, .cancel_edit => {},
+                .back, .cancel_edit, .move_up, .move_down => {},
             }
             return;
         }
@@ -3560,6 +3560,11 @@ const Runner = struct {
             .message_start => |item| {
                 if (runner.scripted_current() == index and item.loaded_skill.len > 0) {
                     try runner.fill_palette();
+                }
+            },
+            .queue_update => {
+                if (std.mem.find(u8, runner.script_source, "# queue_update") != null) {
+                    runner.app.queue_update = true;
                 }
             },
             else => {},
