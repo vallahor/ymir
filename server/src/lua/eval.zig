@@ -171,6 +171,9 @@ pub const SoftNilNote = struct {
     message: []const u8,
     count: u32 = 1,
 };
+/// A column that a row computes, as store() writes it.
+pub const StoredColumn = struct { row: TableId, key: Value, value: Value };
+
 /// The parts the runtime has so far (no host, futures or tool state).
 pub const Eval = struct {
     /// The run allocator (engine.zig: the arena behind the memory guard).
@@ -276,6 +279,12 @@ pub const Eval = struct {
     /// A lazy result is made only to be printed, so its first rows are enough.
     lazy_shows: bool = false,
     on_lazy_distinct_keys: ?*const fn (ev: *Eval, target: TableId, key: []const u8) Error!?TableId = null,
+    /// The columns that the rows of a value compute, for store() to keep them with the rows.
+    on_store: ?*const fn (
+        ev: *Eval,
+        v: Value,
+        out: *std.ArrayList(StoredColumn),
+    ) Error!void = null,
     lazy_created: u32 = 0,
     lazy_store: ?*anyopaque = null,
     lazy_pending: u32 = 0,

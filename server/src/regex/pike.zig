@@ -2913,6 +2913,84 @@ pub fn create(arena: Allocator, pattern: []const u8, flags: Flags) Error!Program
     return create_diagnosed(arena, pattern, flags, &diagnostic);
 }
 
+/// The syntax tree of a pattern before the optimizer, for an analysis of its literals.
+pub const Tree = struct {
+    builder: Builder,
+    root: u32,
+
+    /// What a node means for the text that it matches. `letter`: an ASCII letter in both cases;
+    /// `wide` when it also matches its non-ASCII fold (LONG S, KELVIN SIGN). `repeated`: at
+    /// least one time. `other`: no statement.
+    pub const View = union(enum) {
+        empty,
+        byte: u8,
+        letter: struct { lower: u8, wide: bool },
+        inner: u32,
+        repeated: u32,
+        concat: []const u32,
+        alternation: [2]u32,
+        other,
+    };
+
+    /// Null when the pattern does not parse.
+    pub fn init(arena: Allocator, pattern: []const u8, flags: Flags) Allocator.Error!?Tree {
+        var b: Builder = .{
+            .arena = arena,
+            .flags = flags,
+            .t = .{ .ignore_whitespace = flags.ignore_whitespace, .src = "" },
+        };
+        const root = parse(&b, pattern) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnexpectedEof, error.BadRegex => return null,
+        };
+        return .{ .builder = b, .root = root };
+    }
+
+    pub fn view(tree: *const Tree, node: u32) View {
+        if (node == NONE) return .empty;
+        const b = &tree.builder;
+        const x = b.nodes.get(node);
+        return switch (x.tag) {
+            .code_point => switch (@as(i32, @bitCast(x.a))) {
+                0...0x7F => |r| .{ .byte = @intCast(r) },
+                else => .other,
+            },
+            .class => class_view(b, x),
+            .concat => .{ .concat = list(b, node) },
+            .alternation => .{ .alternation = .{ x.a, x.b } },
+            .repeat_one, .repeat_one_lazy => .{ .repeated = x.a },
+            .repeat_n => if (x.lower >= 1) .{ .repeated = x.a } else .other,
+            .group => .{ .inner = x.a },
+            .anchor, .word_boundary, .lookaround => .empty,
+            .wildcard,
+            .match_all,
+            .repeat_zero,
+            .repeat_zero_lazy,
+            .optional,
+            .optional_lazy,
+            => .other,
+        };
+    }
+
+    fn class_view(b: *const Builder, x: Node) View {
+        if (x.flag or x.d != 0) return .other;
+        var lower: ?u8 = null;
+        var wide = false;
+        for (b.code_points.items[x.a..][0..x.b]) |r| {
+            const letter: u8 = switch (r) {
+                'a'...'z', 'A'...'Z' => std.ascii.toLower(@intCast(r)),
+                0x017F => 's',
+                0x212A => 'k',
+                else => return .other,
+            };
+            if (r > 0x7F) wide = true;
+            if (lower != null and lower.? != letter) return .other;
+            lower = letter;
+        }
+        return .{ .letter = .{ .lower = lower orelse return .other, .wide = wide } };
+    }
+};
+
 /// create; on error.BadRegex or error.ProgramTooBig, diagnostic holds the reason.
 pub fn create_diagnosed(
     arena: Allocator,

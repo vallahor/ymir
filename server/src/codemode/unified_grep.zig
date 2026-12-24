@@ -27,6 +27,7 @@ const hit_role = @import("../harness/hit_role.zig");
 const model_text = @import("../harness/model_text.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const TestBlocks = @import("../syntax/test_blocks.zig");
+const FileStamp = @import("../scout/tree.zig").FileStamp;
 const universal = @import("../syntax/universal.zig");
 const ts = @import("../syntax/ts.zig");
 const context_budget = @import("context_budget.zig");
@@ -279,6 +280,8 @@ pub const GrepContext = struct {
     allows_read: ?ReadGate = null,
     /// Set by `execute` for its own scans.
     skips: ?*SkipLog = null,
+    /// Takes the state of each file at its read; null: no caller compares it later.
+    stamps: ?*StampLog = null,
     walk_dirs_max: u32 = WALK_DIRS_MAX,
     walk_files_max: u32 = WALK_FILES_MAX,
 };
@@ -331,6 +334,36 @@ pub const SkipCounts = struct {
         return counts.binary + counts.too_large + counts.unreadable;
     }
 };
+
+/// The state of each file at its read in one call. The scan workers add to it at the same time.
+/// It holds only files of a language with a test form: `test_block` of the others needs no read.
+pub const StampLog = struct {
+    gpa: Allocator,
+    mutex: Io.Mutex = .init,
+    files: std.hash_map.String(FileStamp) = .empty,
+
+    pub fn deinit(log: *StampLog) void {
+        log.files.deinit(log.gpa);
+    }
+
+    /// `path` must live as long as the log. The first read of a file counts.
+    fn add(log: *StampLog, io: Io, path: []const u8, st: Io.File.Stat) Allocator.Error!void {
+        if (!has_test_form(path)) return;
+        log.mutex.lockUncancelable(io);
+        defer log.mutex.unlock(io);
+        const entry = try log.files.getOrPut(log.gpa, path);
+        if (!entry.found_existing) entry.value_ptr.* = .{
+            .size = st.size,
+            .mtime = st.mtime.nanoseconds,
+            .ctime = st.ctime.nanoseconds,
+            .inode = st.inode,
+        };
+    }
+};
+
+/// A file with rows in one grep{} result: the count of its rows and its stamp at the search.
+pub const RowFile = struct { rows: u32 = 0, stamp: ?FileStamp = null };
+pub const RowFiles = std.array_hash_map.String(RowFile);
 
 /// The files one call left out, each once. The scan workers add to it at the same time. Only
 /// candidates that passed `allows_read` come here, so it names no denied file.
@@ -3685,6 +3718,7 @@ fn read_text(
     defer file.close(io);
 
     const st = file.stat(io) catch return null;
+    if (ctx.stamps) |stamps| try stamps.add(io, rel_path, st);
     if (st.size > FILE_BYTES_MAX) {
         var probe: [BINARY_PROBE_BYTES]u8 = undefined;
         const got = file.readPositionalAll(io, &probe, 0) catch |err| switch (err) {
@@ -3713,23 +3747,34 @@ fn read_text(
     return bytes;
 }
 
-/// The tests inside each file, by its path. A file that no syntax tree describes has no entry.
+/// The tests inside each file, by its path. A file that no syntax tree describes, or that changed
+/// since the search, has no entry.
 pub const BlockMap = std.StringHashMapUnmanaged(TestBlocks);
 
-/// The tests inside the files at `paths`, for the rows of a script that reads `test_block`. Only
-/// a file of a language with a test form inside a source file is parsed.
+/// Whether a file of this language can have a test inside a source file.
+fn has_test_form(path: []const u8) bool {
+    const builtin = universal.language_for_path(path).builtin orelse return false;
+    return TestBlocks.form_of(builtin) != null;
+}
+
+/// The tests inside `files`, for the rows of a script that reads `test_block`. Only a file of a
+/// language with a test form inside a source file is parsed.
 pub fn test_blocks_of(
     arena: Allocator,
-    ctx: *const GrepContext,
-    paths: []const []const u8,
+    given_ctx: *const GrepContext,
+    files: *const RowFiles,
 ) GrepError!BlockMap {
+    const paths = files.keys();
+    var stamps: StampLog = .{ .gpa = given_ctx.scratch_gpa orelse std.heap.smp_allocator };
+    defer stamps.deinit();
+    var read_ctx = given_ctx.*;
+    read_ctx.stamps = &stamps;
+    const ctx: *const GrepContext = &read_ctx;
     var map: BlockMap = .empty;
     try map.ensureTotalCapacity(arena, @intCast(paths.len));
     var parsed: std.ArrayList([]const u8) = .empty;
     for (paths) |path| {
-        const builtin = universal.language_for_path(path).builtin;
-        const has_form = if (builtin) |language| TestBlocks.form_of(language) != null else false;
-        if (has_form) {
+        if (has_test_form(path)) {
             try parsed.append(arena, path);
         } else {
             map.putAssumeCapacity(path, .{ .known = true, .ranges = &.{} });
@@ -3765,6 +3810,9 @@ pub fn test_blocks_of(
     try check_limits(ctx);
     for (parsed.items, results) |path, blocks| {
         if (!blocks.known) continue;
+        // The line numbers of the rows belong to the text that the search read.
+        const searched = files.get(path).?.stamp orelse continue;
+        if (!std.meta.eql(searched, stamps.files.get(path) orelse continue)) continue;
         map.putAssumeCapacity(path, .{
             .known = true,
             .ranges = try arena.dupe(TestBlocks.Range, blocks.ranges),
@@ -4606,6 +4654,35 @@ const RegexMatcher = struct {
     prefilter: []const u8 = "",
     alt_exact: regex.prefilter.MultiLiteral = .{},
     alt_ci: regex.prefilter.MultiLiteral = .{},
+    /// From the syntax tree, for the patterns that the text rules above say nothing about.
+    /// Null when they reject nothing: a line then pays one test, and the matcher stays small.
+    required: ?*const RequiredLiterals = null,
+
+    const RequiredLiterals = struct {
+        exact: regex.required.Required,
+        folded: regex.required.Required,
+
+        fn of(arena: Allocator, pattern: []const u8) Allocator.Error!?*const RequiredLiterals {
+            const found: RequiredLiterals = .{
+                .exact = try regex.required_of(arena, pattern, false, REGEX_OPTIONS),
+                .folded = try regex.required_of(arena, pattern, true, REGEX_OPTIONS),
+            };
+            if (!found.exact.literals.enabled and !found.folded.literals.enabled) return null;
+            const kept = try arena.create(RequiredLiterals);
+            kept.* = found;
+            return kept;
+        }
+    };
+
+    /// False only when no part of `bytes` can match.
+    fn may_match(r: *const RegexMatcher, bytes: []const u8, ignore_case: bool) bool {
+        if (r.prefilter.len > 0) return find_literal(bytes, r.prefilter, ignore_case) != null;
+        const alt = if (ignore_case) &r.alt_ci else &r.alt_exact;
+        if (alt.enabled) return alt.contains_any(bytes);
+        const required = r.required orelse return true;
+        const needed = if (ignore_case) &required.folded else &required.exact;
+        return needed.may_match(bytes);
+    }
 };
 
 /// How a content search matches a line: literal, word-bounded literal, alternatives, or regex.
@@ -4641,12 +4718,7 @@ const Matcher = union(enum) {
                 }
                 return false;
             },
-            .regex => |r| {
-                if (r.prefilter.len > 0) return find_literal(bytes, r.prefilter, ignore_case) != null;
-                const alt = if (ignore_case) &r.alt_ci else &r.alt_exact;
-                if (alt.enabled) return alt.contains_any(bytes);
-                return true;
-            },
+            .regex => |*r| return r.may_match(bytes, ignore_case),
         }
     }
 };
@@ -5118,8 +5190,14 @@ fn regex_matcher(arena: Allocator, pattern: []const u8) Allocator.Error!Matcher 
             .alt_ci = try regex.prefilter.MultiLiteral.init_alloc(arena, alts, true),
         } };
     }
-    return .{ .regex = .{ .pattern = pattern } };
+    return .{ .regex = .{
+        .pattern = pattern,
+        .required = try .of(arena, pattern),
+    } };
 }
+
+const REGEX_OPTIONS: regex.ExecOptions = .{ .hash_comments = false };
+
 fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.Error!Matcher {
     if (!use_regex) return .{ .literal = pattern };
     if (pattern.len > 4 and std.mem.startsWith(u8, pattern, "\\b") and
@@ -5370,12 +5448,8 @@ fn match_from(
             }
             return;
         },
-        .regex => |r| blk: {
-            if (r.prefilter.len > 0 and find_literal(line_text, r.prefilter, ignore_case) == null) {
-                return;
-            }
-            const alt = if (ignore_case) &r.alt_ci else &r.alt_exact;
-            if (alt.enabled and !alt.contains_any(line_text)) return;
+        .regex => |*r| blk: {
+            if (!r.may_match(line_text, ignore_case)) return;
             break :blk r.pattern;
         },
     };
@@ -6599,6 +6673,99 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
                 );
             }
         }
+    }
+}
+
+/// Adds a random pattern to `out`: nested groups, alternations, repeats and zero-width parts.
+fn random_pattern(random: std.Random, out: *std.Io.Writer, depth: u32) std.Io.Writer.Error!void {
+    const atoms = [_][]const u8{
+        "host",   "mail",    "re",       "k",    "s",
+        "é",
+        ".",      "\\w",     "[a-m]",    "[sS]", "\\b",
+        "^",      "$",       "1",        "_",    ".*",
+        "(?=ma)", "(?<!re)", "\\x73k",   "[^h]", "\\s",
+        "(?:)",   "[k]",     ".*",       ".*",   "(?i:ma)",
+        "\\Bs",   "HOST",    "(?-i:Ma)",
+    };
+    const repeats = [_][]const u8{ "*", "+", "?", "{2}", "{0,2}", "{,2}", "{1,}?", "{1,2}", "+?" };
+    const branches = 1 + random.uintLessThan(u32, 3);
+    for (0..branches) |branch| {
+        if (branch > 0) try out.writeByte('|');
+        for (0..random.uintAtMost(u32, 3)) |_| {
+            if (depth > 0 and random.uintLessThan(u32, 3) == 0) {
+                try out.writeAll(if (random.boolean()) "(" else "(?:");
+                try random_pattern(random, out, depth - 1);
+                try out.writeByte(')');
+            } else {
+                try out.writeAll(atoms[random.uintLessThan(usize, atoms.len)]);
+            }
+            if (random.uintLessThan(u32, 4) == 0) {
+                try out.writeAll(repeats[random.uintLessThan(usize, repeats.len)]);
+            }
+        }
+    }
+}
+
+test "unified_grep: the required literals of a regex reject no line that matches" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cache: regex.Cache = .init(testing.allocator);
+    defer cache.deinit();
+
+    const words = [_][]const u8{
+        "host", "HOST", "mail", "Mail",    "re",       "k", "K", "s", "S",
+        "ma",   "1",    "_",    " ",
+        "é",
+        "\xff", "h",    "x",    "\u{17F}", "\u{212A}",
+    };
+    const LINES_COUNT = 24;
+    const PATTERNS_COUNT = 1500;
+    var prng: std.Random.DefaultPrng = .init(0x5eed_2312);
+    const random = prng.random();
+    var rejected: u32 = 0;
+    var matched: u32 = 0;
+    for (0..PATTERNS_COUNT) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        var text: std.Io.Writer.Allocating = .init(arena);
+        if (random.boolean()) try text.writer.writeAll("(?i)");
+        try random_pattern(random, &text.writer, 2);
+        const pattern = text.written();
+        const slow: Matcher = .{ .regex = .{ .pattern = pattern } };
+        const fast: Matcher = .{ .regex = .{
+            .pattern = pattern,
+            .required = try .of(arena, pattern),
+        } };
+        const ignore_case = random.boolean();
+        for (0..LINES_COUNT) |_| {
+            var line: std.Io.Writer.Allocating = .init(arena);
+            for (0..random.uintAtMost(u32, 6)) |_| {
+                try line.writer.writeAll(words[random.uintLessThan(usize, words.len)]);
+            }
+            const bytes = line.written();
+            var expected: std.ArrayList(LineMatch) = .empty;
+            var actual: std.ArrayList(LineMatch) = .empty;
+            match_line_rich(arena, bytes, slow, ignore_case, &cache, true, &expected) catch break;
+            try match_line_rich(arena, bytes, fast, ignore_case, &cache, true, &actual);
+            errdefer std.debug.print("pattern: {s}\nline: {s}\n", .{ pattern, bytes });
+            try testing.expectEqualDeep(expected.items, actual.items);
+            if (expected.items.len > 0) matched += 1;
+            if (!fast.may_match(bytes, ignore_case)) rejected += 1;
+        }
+    }
+    try testing.expect(matched > 1000);
+    try testing.expect(rejected > 1000);
+
+    // The forms that had no literal before: each one now rejects a line without its literals.
+    const forms = [_][]const u8{
+        "(?i)(host.*restart|restart.*host)",
+        "(?i)(reattach|host.*restart)",
+        "(?i)(mail.*(hold|block)|(hold|block).*mail)",
+        "((alpha|beta)\\s+)+x?",
+    };
+    for (forms) |pattern| {
+        const matcher = try matcher_of(arena, pattern, true);
+        try testing.expect(!matcher.may_match("const value = other(1);", true));
     }
 }
 

@@ -1873,6 +1873,7 @@ fn lib_rename(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             const target_k = if (mapped.kind == .string) mapped else e.k;
             try value.raw_set(&ev.o, ev.arena, copy, target_k, e.v);
         }
+        try lazy_collection.keep_test_column(ev, copy, item.u.t);
         try push(ev, &out, "rename", value.table_value(copy));
     }
     return ret_out(ev, out);
@@ -4068,6 +4069,7 @@ fn extend_one_row(ev: *Eval, item: Value, spec_v: Value, idx: i64) Error!Value {
             }
         }
     }
+    if (item.kind == .table) try lazy_collection.keep_test_column(ev, copy, item.u.t);
     return value.table_value(copy);
 }
 
@@ -4441,6 +4443,8 @@ const JoinOpts = struct {
     select_cols: ?[]const []const u8 = null,
     drop_rk: bool = true,
     drop_rkeys: []const []const u8 = &.{},
+    /// The name of `test_block` of the right rows, with the prefix.
+    tests_name: []const u8 = TestScope.COLUMN,
 };
 
 fn is_in_list(haystack: []const []const u8, needle: []const u8) bool {
@@ -4484,6 +4488,17 @@ fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value, opts: JoinOp
             }
         }
     }
+    const takes_tests = if (opts.select_cols) |sc|
+        is_in_list(sc, TestScope.COLUMN)
+    else
+        !(opts.drop_rk and is_in_list(opts.drop_rkeys, TestScope.COLUMN));
+    try lazy_collection.keep_joined_columns(
+        ev,
+        out,
+        if (left_item.kind == .table) left_item.u.t else null,
+        if (right_item.kind == .table) right_item.u.t else null,
+        if (takes_tests) opts.tests_name else null,
+    );
     return value.table_value(out);
 }
 
@@ -4666,6 +4681,8 @@ fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode
         }
     }
     opts.drop_rkeys = drop_rkeys.items;
+    if (opts.prefix.len > 0)
+        opts.tests_name = try ev.arena.print("{s}{s}", .{ opts.prefix, TestScope.COLUMN });
 
     var right_opt: ?List = null;
     if (is_set_mode and r_sels.items.len == 1 and arg(args, 1).kind == .table and eval.is_lazy_table(ev, arg(args, 1).u.t)) {
@@ -5146,6 +5163,7 @@ fn lib_extract(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
                 );
             }
         }
+        try lazy_collection.keep_test_column(ev, copy, item.u.t);
         try push(ev, &out, "extract", value.table_value(copy));
     }
     return ret_out(ev, out);

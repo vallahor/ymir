@@ -247,12 +247,6 @@ pub fn execute(
     if (req.test_use != .none) {
         var scope: TestScope = .{};
         for (filtered_files) |file| scope.add(file.path);
-        if (req.test_use == .filters and scope.is_path_only()) {
-            return file_query.fail_result(try arena.print(
-                "Error: {s}",
-                .{try scope.refusal(arena)},
-            ));
-        }
         test_note = try scope.note(arena) orelse "";
     }
     var raw_rows: std.ArrayList(Row) = .empty;
@@ -506,12 +500,13 @@ fn append_notes(
     if (fallback_files == 0) return out;
     const base = std.mem.trimEnd(u8, out.text, "\n");
     out.text = try arena.print(
-        "{s}\nfallback: {d} {s} used line/text fallback ({s}); " ++ TestScope.NOT_KNOWN ++ "\n",
+        "{s}\nfallback: {d} {s} used line/text fallback ({s}); {s}\n",
         .{
             base,
             fallback_files,
             if (fallback_files == 1) "file" else "files",
             fallback_kind.detail(),
+            if (fallback_kind == .no_grammar) TestScope.NO_GRAMMAR else TestScope.NOT_KNOWN,
         },
     );
     return out;

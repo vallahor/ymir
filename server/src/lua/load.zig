@@ -514,7 +514,13 @@ fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         .array_items_max = json.ARRAY_ITEMS_MAX * 4,
         .object_keys_max = json.OBJECT_KEYS_MAX * 4,
     };
-    const encoded = json.encode_with_limits(ev, &.{v}, store_limits) catch |e| {
+    var columns: std.ArrayList(eval.StoredColumn) = .empty;
+    if (ev.on_store) |add| try add(ev, v, &columns);
+    for (columns.items) |c| try value.raw_set(&ev.o, ev.arena, c.row, c.key, c.value);
+    const encoding = json.encode_with_limits(ev, &.{v}, store_limits);
+    // The rows of the script print as before.
+    for (columns.items) |c| try value.raw_set(&ev.o, ev.arena, c.row, c.key, NIL);
+    const encoded = encoding catch |e| {
         if (e == error.LuaError) try origin.call_arg(ev, "store", 1, v);
         return e;
     };

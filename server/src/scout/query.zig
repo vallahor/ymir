@@ -661,6 +661,8 @@ pub const Source = struct {
     measured: bool = false,
     /// The file was over the file or source bound: its content is unknown.
     source_limit: bool = false,
+    /// The file refused the read (its mode, or a kind that no read opens): its content is unknown.
+    refused: bool = false,
     parsed: bool = false,
     parse_skipped: bool = false,
     /// Null: not parsed, or no definition finder for the language.
@@ -1060,7 +1062,10 @@ fn commit_read(
         scan.partial = true;
         return .retain;
     }
-    if (read.missing) return .retain;
+    if (read.missing) {
+        source.refused = read.refused;
+        return .retain;
+    }
     if (read.data.len > bytes_max) {
         source.source_limit = true;
         scan.partial = true;
