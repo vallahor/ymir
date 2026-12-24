@@ -1,13 +1,14 @@
-//! The layout of a codemode script for a reader: one statement or one table field on each line
-//! and two spaces for each level, with the colors of its tokens and the place of its statements.
+//! The layout of a codemode script for a reader: one statement on each line and two spaces for
+//! each level, with the colors of its tokens and the place of its statements. A table that fits in
+//! `LINE_COLUMNS_MAX` stays on its line; a longer one has one field on each line.
 //! Both clients draw it. Only white space changes: each token (a comment also) keeps its bytes
 //! and its place in the order. A source that does not parse has no layout, and the client then
 //! shows it as executed.
 //!
 //! The dialect is that of the server's Lua (`server/src/lua/lexer.zig`): Lua 5.4, the tagged
 //! long bracket `[=x[ ... ]=x]`, the compound assignments, and `!`, `!=`, `&&` and `||`.
-//! The place of a token depends on the tokens before it only, so a source that grows at its end
-//! keeps the lines that are already there.
+//! A source that grows at its end changes the last line of its layout only: an open table is on
+//! one line until a token shows that it does not fit.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,6 +23,8 @@ pub const TEXT_BYTES_MAX: u32 = 4 << 20;
 /// The open blocks, tables and brackets at one place at most.
 pub const DEPTH_MAX: u32 = 200;
 pub const INDENT_SPACES: u32 = 2;
+/// The columns of a line that ends with a table on that line, at most.
+pub const LINE_COLUMNS_MAX: u32 = 72;
 /// The letters of a long bracket's tag at most (`LONG_TAG_LEN_MAX` of the server's lexer).
 const TAG_BYTES_MAX: u32 = 32;
 
@@ -515,6 +518,8 @@ const Frame = struct {
     empty: bool = true,
     /// A table that is the argument of a call.
     call: bool = false,
+    /// A table with all its fields on one line.
+    is_inline: bool = false,
     /// A function that is a value, not a statement.
     value: bool = false,
 
@@ -557,6 +562,8 @@ const Layout = struct {
     called: bool = false,
     /// The function whose head is open is a value.
     function_value: bool = false,
+    /// The token that closes the outermost table on one line; the tables before it are in it.
+    inline_end: u32 = 0,
     /// The token of this step is the last one of its statement.
     closing: bool = false,
 
@@ -581,6 +588,10 @@ const Layout = struct {
             if (comment_open) place.gap = .line;
             comment_open = kind == .line_comment;
             const start = try layout.put(place, layout.source[token.start..token.end]);
+            if (kind == .brace_open) {
+                if (at >= layout.inline_end) layout.inline_end = layout.inline_close(at) orelse 0;
+                layout.top().is_inline = at < layout.inline_end;
+            }
             try layout.places.append(layout.arena, start);
             if (!comment) {
                 if (layout.statements.items.len > count) {
@@ -622,6 +633,51 @@ const Layout = struct {
         };
     }
 
+    /// The token that closes the table of brace `at`, the last token in the text, when the table
+    /// fits on the line; the end of the tokens for a table that is open and fits so far.
+    fn inline_close(layout: *const Layout, at: u32) ?u32 {
+        const tokens = layout.tokens.slice();
+        const kinds = tokens.items(.kind);
+        assert(kinds[at] == .brace_open);
+        const text = layout.text.items;
+        const line = if (std.mem.findScalarLast(u8, text, '\n')) |newline| newline + 1 else 0;
+        var columns = text.len - line;
+        var open: u32 = 1;
+        // Each token has a byte or more: LINE_COLUMNS_MAX bounds the loop.
+        for (at + 1..kinds.len) |index| {
+            const kind = kinds[index];
+            const token = tokens.get(index);
+            const bytes = layout.source[token.start..token.end];
+            switch (kind) {
+                .line_comment, .long_comment => return null,
+                .string, .open => if (std.mem.findScalar(u8, bytes, '\n') != null) return null,
+                .brace_close => {},
+                // The last token can still grow into another one.
+                else => if (index + 1 == kinds.len) break,
+            }
+            columns += bytes.len + @as(u32, switch (kind) {
+                .kw_function => return null,
+                .dot, .colon => if (token.before == .line) return null else 0,
+                .comma, .semicolon, .kw_not => 1,
+                .assign, .compound, .binary, .minus, .tilde, .less, .greater => 2,
+                .kw_and, .kw_or => 2,
+                .string, .open, .brace_open => switch (kinds[index - 1]) {
+                    .name, .string, .paren_close, .bracket_close, .brace_close => //
+                    @intFromBool(token.before != .nothing),
+                    else => 0,
+                },
+                else => 0,
+            });
+            if (columns > LINE_COLUMNS_MAX) return null;
+            switch (kind) {
+                .brace_open => open += 1,
+                .brace_close => open -= 1,
+                else => {},
+            }
+            if (open == 0) return @intCast(index);
+        }
+        return @intCast(kinds.len);
+    }
     /// Writes the white space of `place` and `bytes`; returns the offset of `bytes`.
     fn put(layout: *Layout, place: Place, bytes: []const u8) Error!u32 {
         const written = layout.text.items;
@@ -1059,10 +1115,13 @@ const Layout = struct {
         const frame = layout.top();
         assert(frame.kind == .table);
         if (kind == .brace_close) return layout.close_table();
-        const place: Place = .{ .gap = .line, .level = frame.level };
+        const place: Place = if (frame.is_inline)
+            .{ .gap = if (frame.empty) .none else .space, .level = frame.level }
+        else
+            .{ .gap = .line, .level = frame.level };
         frame.empty = false;
         // The operand opens its own brackets from the line that it starts.
-        layout.line_level = frame.level;
+        if (!frame.is_inline) layout.line_level = frame.level;
         const kinds = layout.tokens.items(.kind);
         if (kind == .bracket_open) {
             try layout.open_group(.key);
@@ -1082,7 +1141,8 @@ const Layout = struct {
         layout.callable = table.call;
         layout.called = table.call;
         layout.state = .operator;
-        return .{ .gap = if (table.empty) .none else .line, .level = table.level - 1 };
+        const on_line = table.empty or table.is_inline;
+        return .{ .gap = if (on_line) .none else .line, .level = table.level - 1 };
     }
 
     fn close_paren(layout: *Layout) Error!Place {

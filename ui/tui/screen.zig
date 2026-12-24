@@ -8129,6 +8129,32 @@ test "tui script card: a closed failure shows its reason and the statement that 
     }
 }
 
+test "tui script card: the statement that failed has its mark on each line of a long table" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name = @as([40]u8, @splat('n'));
+    var scene: ScriptScene = .init(arena);
+    defer scene.deinit();
+    try scene.add("s1", .failed, "{\"tool\":\"codemode\",\"args\":{\"code\":\"local a = 1\\n" ++
+        "text(git{x='" ++ name ++ "',y='" ++ name ++ "'})\"}," ++
+        "\"result\":{\"error_line\":2},\"error\":\"boom\"}");
+    try scene.load();
+    const closed = try scene.draw(79);
+    try testing.expectEqual(5, closed.len);
+    const preview = [_][]const u8{
+        "  ▌ text(git{",
+        "  ▌   x = '" ++ name ++ "',",
+        "  ▌   y = '" ++ name ++ "' …",
+    };
+    for (preview, closed[2..]) |expected, row| {
+        try testing.expectEqualStrings(expected, std.mem.trimEnd(u8, row, " "));
+    }
+    scene.app.tools_expanded = true;
+    try testing.expectEqual(4, test_rows_with(try scene.draw(79), "▌"));
+}
+
 test "tui script card: an open card has code, calls and output, cut until Alt+A" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -8145,12 +8171,12 @@ test "tui script card: an open card has code, calls and output, cut until Alt+A"
     scene.app.tools_expanded = true;
 
     const cut = try scene.draw(79);
-    const code = try test_row_of(cut, "Code · 16 of 60 lines");
+    const code = try test_row_of(cut, "Code · 40 of 60 lines");
     const calls = try test_row_of(cut, "Executed calls (40) · newest 8");
     const output_at = try test_row_of(cut, "Output · last 16 of 200 lines");
-    try testing.expectEqual(code + 1 + 16, calls);
+    try testing.expectEqual(code + 1 + 40, calls);
     try testing.expectEqual(calls + 1 + 8, output_at);
-    try testing.expectEqual(16, test_rows_with(cut, "text("));
+    try testing.expectEqual(40, test_rows_with(cut, "text("));
     try testing.expectEqual(output_at + 1, try test_row_of(cut, "out 185"));
     // The hints are the last row.
     try testing.expectEqual(output_at + 1 + 16 + 1, cut.len);

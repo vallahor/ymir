@@ -55,14 +55,10 @@ fn expect_layout(source: []const u8, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, again.text);
 }
 
-test "lua format: one statement or table field on each line" {
+test "lua format: one statement on each line, a table that fits on one line" {
     try expect_layout(
         "local a={1,b=2;['c']=f(3,-x)} if a then text(git{}) else return end",
-        \\local a = {
-        \\  1,
-        \\  b = 2;
-        \\  ['c'] = f(3, -x)
-        \\}
+        \\local a = {1, b = 2; ['c'] = f(3, -x)}
         \\if a then
         \\  text(git{})
         \\else
@@ -70,6 +66,22 @@ test "lua format: one statement or table field on each line" {
         \\end
         ,
     );
+    // regression: each number of `lines` had a line of its own (2026-12-24).
+    try expect_layout(LONG_TABLES,
+        \\return {
+        \\  brief = read{
+        \\    path = "server/src/runner/coordination.zig",
+        \\    lines = {{5085, 5175}}
+        \\  }.text,
+        \\  led = read{path = "a.zig", lines = {{385, 430}}}.text
+        \\}
+    );
+    // A table on one line ends at column LINE_COLUMNS_MAX at most.
+    const fits = "t = {'" ++ @as([64]u8, @splat('x')) ++ "'}";
+    try testing.expectEqual(lua_format.LINE_COLUMNS_MAX, fits.len);
+    try expect_layout(fits, fits);
+    const long = @as([65]u8, @splat('x'));
+    try expect_layout("t = {'" ++ long ++ "'}", "t = {\n  '" ++ long ++ "'\n}");
     try expect_layout(
         "for i,v in pairs(t) do while v do break end end repeat x.y[1]=2;n+=1 until not x",
         \\for i, v in pairs(t) do
@@ -106,9 +118,7 @@ test "lua format: long strings, comments, nested tables and chains keep their by
     );
     try expect_layout(
         "local r=files{path='a'}\n  :where(function(f) return f.lines>9 end) -- big\n  :limit(3)",
-        \\local r = files{
-        \\  path = 'a'
-        \\}
+        \\local r = files{path = 'a'}
         \\  :where(function(f)
         \\    return f.lines > 9
         \\  end) -- big
@@ -160,26 +170,32 @@ const SAMPLE =
     "local f = function(p, ...) for i = 1, #p do f(i) end return p end\n" ++
     "repeat x += 1; --[[ y ]] until x >= 3 return { [f] = a .. 'q', g{1, {2}} }\n";
 
+const LONG_TABLES =
+    "return { brief=read{path=\"server/src/runner/coordination.zig\", lines={{5085,5175}}}.text,\n" ++
+    "  led=read{path=\"a.zig\", lines={{385,430}}}.text }";
+
 test "lua format: the lines of a script that grows stay, and only its last line changes" {
     const gpa = testing.allocator;
-    var whole: Script = try .init(gpa, SAMPLE, &.{});
-    defer whole.deinit(gpa);
-    try testing.expect(whole.has_layout(false));
-    for (1..SAMPLE.len) |len| {
-        errdefer std.debug.print("start: {s}\n", .{SAMPLE[0..len]});
-        // A symbol of two bytes can be cut in the middle: the next byte repairs it.
-        var part: Script = try .init(gpa, SAMPLE[0..len], &.{});
-        defer part.deinit(gpa);
-        if (!part.has_layout(true)) continue;
-        try expect_same_tokens(SAMPLE[0..len], part.text);
-        const kept = std.mem.findScalarLast(u8, part.text, '\n') orelse continue;
-        try testing.expectStringStartsWith(whole.text, part.text[0..kept]);
+    for ([_][]const u8{ SAMPLE, LONG_TABLES }) |source| {
+        var whole: Script = try .init(gpa, source, &.{});
+        defer whole.deinit(gpa);
+        try testing.expect(whole.has_layout(false));
+        for (1..source.len) |len| {
+            errdefer std.debug.print("start: {s}\n", .{source[0..len]});
+            // A symbol of two bytes can be cut in the middle: the next byte repairs it.
+            var part: Script = try .init(gpa, source[0..len], &.{});
+            defer part.deinit(gpa);
+            if (!part.has_layout(true)) continue;
+            try expect_same_tokens(source[0..len], part.text);
+            const kept = std.mem.findScalarLast(u8, part.text, '\n') orelse continue;
+            try testing.expectStringStartsWith(whole.text, part.text[0..kept]);
+        }
     }
     var part: Script = try .init(gpa, "text(git{'a',\n  'b", &.{});
     defer part.deinit(gpa);
     try testing.expect(part.has_layout(true));
     try testing.expect(!part.has_layout(false));
-    try testing.expectEqualStrings("text(git{\n  'a',\n  'b", part.text);
+    try testing.expectEqualStrings("text(git{'a', 'b", part.text);
 }
 
 test "lua format: random sources do not crash and keep their tokens" {
@@ -222,7 +238,7 @@ test "lua format: the statement of a line, in both forms" {
     try expect_statement(source, 1, .executed, "local a = 1");
     // Line 4 starts no statement: the innermost one around it is the call.
     try expect_statement(source, 4, .executed, "text(git{\n    'x'})");
-    try expect_statement(source, 4, .formatted, "text(git{\n    'x'\n  })");
+    try expect_statement(source, 4, .formatted, "text(git{'x'})");
     try expect_statement(source, 5, .formatted, "b()");
     // Two statements on one line: the line does not tell which of them failed.
     try expect_statement(source, 9, .formatted, "d()\ne()");

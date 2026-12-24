@@ -25,7 +25,7 @@ const NO_OUTPUT = "(no output)";
 const REPAIRED_HEAD = "(repaired the ";
 
 /// The lines of the code and of the output, and the calls, that an open card shows at first.
-pub const CODE_LINES_SHOWN: u32 = 16;
+pub const CODE_LINES_SHOWN: u32 = 40;
 pub const OUTPUT_LINES_SHOWN: u32 = 16;
 pub const CALLS_SHOWN: u32 = 8;
 /// The lines of the failed statement under a closed card.

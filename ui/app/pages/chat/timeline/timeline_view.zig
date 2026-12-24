@@ -383,8 +383,9 @@ pub const LineKind = enum(u8) {
     ask_question,
     /// An answer line of an expanded `ask_user` row (`ask_pairs_block`).
     ask_answer,
-    /// The count of the calls of an open script that its list does not show.
-    earlier_calls,
+    /// Under a cut part of an open script, the button that shows its rest: the earlier calls, or
+    /// the other lines of the code (`Line.section`).
+    section_rest,
     /// Stepped fold buttons under a long user bubble (`Show less` / `Show more` / full).
     user_fold,
     /// Compact automatic notice / mail row (`x-ymir/notice`): the icon and header of a part.
@@ -2760,7 +2761,7 @@ pub const View = struct {
             const line = view.line_at(@intCast(index));
             if (line.row != script or !line.more) continue;
             full = full and switch (line.kind) {
-                .earlier_calls => view.calls_full.isSet(script),
+                .section_rest => view.calls_full.isSet(script),
                 .section => switch (line.section) {
                     .code => view.code_full.isSet(script),
                     .output => view.output_full.isSet(script),
@@ -3065,7 +3066,7 @@ pub const View = struct {
             .script_code,
             .ask_question,
             .ask_answer,
-            .earlier_calls,
+            .section_rest,
             .user_fold,
             .auto_notice,
             .auto_notice_body,
@@ -4198,11 +4199,18 @@ pub const View = struct {
         })) return false;
         if (closed) return true;
         const first = script_card.first_code_line(total, shown, failed_line);
-        return view.add_input_lines(gpa, row, layout, text, .{
+        if (!try view.add_input_lines(gpa, row, layout, text, .{
             .display = display,
             .wraps = view.out_wraps(row.index, true),
             .first = first,
             .count = shown,
+        })) return false;
+        if (total <= script_card.CODE_LINES_SHOWN) return true;
+        return view.add(gpa, .{
+            .row = row.index,
+            .kind = .section_rest,
+            .section = .code,
+            .len = total - script_card.CODE_LINES_SHOWN,
         });
     }
 
@@ -4223,7 +4231,7 @@ pub const View = struct {
         }
         return view.add(gpa, .{
             .row = script,
-            .kind = .earlier_calls,
+            .kind = .section_rest,
             .len = hidden,
             .more = true,
         });
@@ -7964,7 +7972,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .script_reason,
                 .script_code,
                 .output_bar,
-                .earlier_calls,
+                .section_rest,
                 => _ = row_box.items_center(),
                 else => {},
             }
@@ -10025,7 +10033,7 @@ fn part_of(line: Line, row: RowView) []const u8 {
         .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
         .more, .rich_failure, .card_head, .card_node => "",
-        .section, .nested, .output_bar, .no_output, .earlier_calls => "",
+        .section, .nested, .output_bar, .no_output, .section_rest => "",
         .turn_fold, .empty_response => "",
         else => row.body[line.start..][0..line.len],
     };
@@ -11389,7 +11397,7 @@ fn draw_line(
         .tool,
         .more,
         .output_bar,
-        .earlier_calls,
+        .section_rest,
         .user_fold,
         .note,
         .script_reason,
@@ -12270,20 +12278,23 @@ fn draw_line(
                     .whitespace_nowrap(),
             );
         },
-        .earlier_calls => {
+        .section_rest => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             var bytes: [48]u8 = undefined;
-            const noun = if (line.len == 1) "call" else "calls";
-            const caption = if (view.calls_full.isSet(line.row))
+            const code = line.section == .code;
+            const full = if (code) &view.code_full else &view.calls_full;
+            const noun = if (code) "more line" else "earlier call";
+            const plural = if (line.len == 1) "" else "s";
+            const caption = if (full.isSet(line.row))
                 "Show less"
             else
-                std.mem.print(&bytes, "Show {d} earlier {s}", .{ line.len, noun }) catch
+                std.mem.print(&bytes, "Show {d} {s}{s}", .{ line.len, noun, plural }) catch
                     unreachable;
             if (try titan.Button.draw_inline(ctx, @src(), caption, .{
-                .tag = "calls_all",
+                .tag = if (code) "code_rest" else "calls_all",
                 .tab = false,
             })) {
-                view.toggle_script(line.row, .calls_full);
+                view.toggle_script(line.row, if (code) .code_full else .calls_full);
                 ctx.refresh(@src());
             }
         },

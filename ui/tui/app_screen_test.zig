@@ -2327,7 +2327,7 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     // (├─ U+251C, └─ U+2514).
     const lua_kw = vt_find_ascii(&screen.terminal, "local b") orelse return error.MissingLuaKw;
     const lua_path = vt_find_ascii(&screen.terminal, "path = ") orelse return error.MissingLua;
-    try testing.expectEqual(lua_path.y + 2, lua_kw.y);
+    try testing.expectEqual(lua_path.y + 1, lua_kw.y);
     try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x12, 0x11, 0x12);
     try vt_expect_fg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0xa1, 0x49, 0x5c);
     try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") != null);
@@ -3562,18 +3562,14 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
         "one two three four five six seven END";
     try send_script(&rig, "s1", .failed, ",\"duration_ms\":1200," ++
         "\"result\":{\"error_line\":2},\"error\":\"[script error]\\nno x\\n" ++ long ++ "\"");
-    try rig.wait_for("  ▌   y = 2 …");
+    try rig.wait_for("  ▌ text(git{x = 1, y = 2})");
     const terminal = &rig.screen.terminal;
     // The preview of the closed card has one color, with no syntax colors on the tint.
     const closed = vt_find_ascii(terminal, "text(git{") orelse return error.MissingPreview;
     try testing.expect(vt_find_ascii(terminal, "local a") == null);
     const ink = vt_cell_style(terminal, closed.x, closed.y).fg_color.value();
-    for (0..3) |row| {
-        const y = closed.y + @as(u16, @intCast(row));
-        try expect_tinted_row(&rig, y, true);
-        const x = closed.x + @as(u16, if (row == 0) 5 else 2);
-        try testing.expectEqual(ink, vt_cell_style(terminal, x, y).fg_color.value());
-    }
+    try expect_tinted_row(&rig, closed.y, true);
+    try testing.expectEqual(ink, vt_cell_style(terminal, closed.x + 5, closed.y).fg_color.value());
     try write_all(rig.pty.master, "\x0f");
     // The hints are the card's last row: the frame is complete when they show.
     try rig.wait_for("Alt+W wrap · Alt+C copy code");
@@ -3583,10 +3579,7 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
             "    no x\n" ++
             "  Code\n" ++
             "    local a = 1\n" ++
-            "  ▌ text(git{\n" ++
-            "  ▌   x = 1,\n" ++
-            "  ▌   y = 2\n" ++
-            "  ▌ })\n" ++
+            "  ▌ text(git{x = 1, y = 2})\n" ++
             "    b()\n" ++
             "  Executed calls (1)\n" ++
             "  └─ • read a.zig\n" ++
@@ -3595,13 +3588,13 @@ test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement
             "    no x\n" ++
             "    boom one two three four five six seven one two three four five six seven E…\n" ++
             "                              Alt+E as executed · Alt+W wrap · Alt+C copy code\n",
-        try rig.card_rows(head.y, head.y + 15),
+        try rig.card_rows(head.y, head.y + 12),
     );
-    for (3..9) |row| {
-        try expect_tinted_row(&rig, head.y + @as(u16, @intCast(row)), row >= 4 and row <= 7);
+    for (3..6) |row| {
+        try expect_tinted_row(&rig, head.y + @as(u16, @intCast(row)), row == 4);
     }
     try vt_expect_fg_rgb(terminal, 4, head.y + 1, 171, 131, 134);
-    try vt_expect_fg_rgb(terminal, 4, head.y + 14, 171, 131, 134);
+    try vt_expect_fg_rgb(terminal, 4, head.y + 11, 171, 131, 134);
 
     // The source as it ran, with the same statement marked, and a long line on two rows.
     try write_all(rig.pty.master, "\x1be\x1bw");

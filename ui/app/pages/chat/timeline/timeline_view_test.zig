@@ -2685,7 +2685,7 @@ test "script card: the layout shows first, the switch and Copy give the exact so
         const expected = if (executed)
             code
         else
-            "local a = {\n  1,\n  b = [=x[ k  ]=x]\n} -- c\ntext(a)";
+            "local a = {1, b = [=x[ k  ]=x]} -- c\ntext(a)";
         // The end of the last line has no line of its own.
         try testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), shown.items);
         try show_actions(&f);
@@ -2738,8 +2738,8 @@ test "script card: the failed statement has its mark in both views, on all of it
     try open_group(&f);
     f.view.set_open(0, true);
     try show_actions(&f);
-    // text(git{ / x = 1, / y = 2 / })
-    try testing.expectEqual(4, try failed_lines(&f));
+    // text(git{x = 1, y = 2})
+    try testing.expectEqual(1, try failed_lines(&f));
     try click(&f, try label_center(&try f.frame(), "Show as executed"));
     try testing.expectEqual(2, try failed_lines(&f));
     // No line is known: no mark.
@@ -3527,7 +3527,7 @@ test "script card: a shows all of one card, then its limits again with the title
     const arena = setup.allocator();
     var data: std.ArrayList(u8) = .empty;
     try data.appendSlice(arena, "\"args\":{\"code\":\"");
-    for (1..41) |n| try data.print(arena, "text({d})\\n", .{n});
+    for (1..65) |n| try data.print(arena, "text({d})\\n", .{n});
     try data.appendSlice(arena, "\"},\"error\":\"line 1");
     for (2..201) |n| try data.print(arena, "\\nline {d}", .{n});
     try data.appendSlice(arena, "\"");
@@ -3536,10 +3536,15 @@ test "script card: a shows all of one card, then its limits again with the title
         try script_item(arena, "b", "failed", data.items),
     });
     defer f.deinit();
+    // Two cards of 40 and 16 lines are in view.
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 760, .height = 3200 }, 1));
+    f.lines = 180;
     for (0..2) |row| f.view.set_open(@intCast(row), true);
     f.view.cursor = 1;
     const cut = try f.record();
-    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Code · 16 of 40 lines\""));
+    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Code · 40 of 64 lines\""));
+    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Show 24 more lines\""));
     try testing.expectEqual(2, std.mem.count(u8, cut, "\"Output · last 16 of 200 lines\""));
     const first_lines = f.view.row_lines(0).len;
     const cut_lines = f.view.row_lines(1).len;
@@ -3554,6 +3559,43 @@ test "script card: a shows all of one card, then its limits again with the title
     _ = try f.record();
     try testing.expectEqual(cut_lines, f.view.row_lines(1).len);
     _ = try text_at(try f.record(), "\"Output · last 16 of 200 lines\"");
+}
+
+/// The lines of the code that the button under the code of `row` names; null with no button.
+fn code_rest(f: *MarkdownFrame, row: u32) ?u32 {
+    for (f.view.row_lines(row)) |line| {
+        if (line.kind == .section_rest and line.section == .code) return line.len;
+    }
+    return null;
+}
+
+// regression: a cut code ended with no sign in the code itself (2026-12-24).
+test "script card: a button under a cut code shows its other lines" {
+    var setup: std.heap.ArenaAllocator = .init(gpa);
+    defer setup.deinit();
+    const arena = setup.allocator();
+    for ([_]u32{ 40, 44 }) |count| {
+        var data: std.ArrayList(u8) = .empty;
+        try data.appendSlice(arena, "\"args\":{\"code\":\"");
+        for (0..count) |n| try data.print(arena, "text({d})\\n", .{n});
+        try data.appendSlice(arena, "\"},\"error\":\"boom\"");
+        var f = try script_chat(&.{try script_item(arena, "a", "failed", data.items)});
+        defer f.deinit();
+        f.view.set_open(0, true);
+        for (0..2) |_| _ = try f.record();
+        if (count == 40) {
+            try testing.expectEqual(null, code_rest(&f, 0));
+            continue;
+        }
+        const cut_lines = f.view.row_lines(0).len;
+        try testing.expectEqual(4, code_rest(&f, 0).?);
+        try click(&f, try label_center(&try f.frame(), "Show 4 more lines"));
+        _ = try f.record();
+        try testing.expectEqual(cut_lines + 4, f.view.row_lines(0).len);
+        try click(&f, try label_center(&try f.frame(), "Show less"));
+        _ = try f.record();
+        try testing.expectEqual(cut_lines, f.view.row_lines(0).len);
+    }
 }
 
 // reference: src/gui/app_tools.odin:736-748 (a tall output is a box that scrolls, starting
