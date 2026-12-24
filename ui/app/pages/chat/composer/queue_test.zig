@@ -5,6 +5,8 @@ const titan = @import("titan");
 const client_file = @import("ymir_client");
 const App = @import("../../../app.zig").App;
 const link = @import("../../../services/link.zig");
+const queue = @import("queue.zig");
+const queue_link = @import("queue_link.zig");
 const FakeHost = @import("../../../services/link_test.zig").FakeHost;
 const settle_open = @import("../../../services/link_test.zig").settle_open;
 const wire = client_file.wire;
@@ -816,6 +818,78 @@ test "queue controls: send now retains a refused row and steers only after accep
     try t.expectEqual(0, s.app.local_queue().?.count);
     const call: []const []const u8 = &.{ "turn/start", "\"mode\":\"steer\"", "one" };
     try s.requests(&.{ call, call });
+}
+
+test "own send: Send now goes to the end; an automatic start or a row in flight does not" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("one");
+    s.app.composer.set_text("two");
+    s.app.view.follow_requested = false;
+    try queue_link.enqueue(&s.app, "s_1", .queue);
+    try t.expect(s.app.view.follow_requested);
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    const first = q.keys[0];
+    const second = q.keys[1];
+    const Kind = @FieldType(queue.Action, "kind");
+    const Step = struct { kind: Kind, key: queue.Key, sends: bool, follows: bool };
+    const steps = [_]Step{
+        .{ .kind = .start, .key = first, .sends = true, .follows = false },
+        .{ .kind = .send, .key = first, .sends = false, .follows = false },
+        .{ .kind = .send, .key = second, .sends = true, .follows = true },
+        .{ .kind = .send, .key = second, .sends = false, .follows = false },
+    };
+    for (steps, 0..) |step, index| {
+        // The reply of the first row came: the second one can go.
+        if (index == 2) {
+            try s.reply(-1, ACCEPTED);
+            try s.dispatch();
+            while (s.app.has_pending_turn_start("s_1")) {
+                _ = try link.drain_async(&s.app, &s.client, s.arena.allocator(), .{ .id = "p" });
+            }
+        }
+        s.app.view.follow_requested = false;
+        const before = s.client.next_id;
+        const action: queue.Action = .{ .source = .local, .key = step.key, .kind = step.kind };
+        try queue_link.act(&s.app, &s.client, s.arena.allocator(), action);
+        try t.expectEqual(step.sends, s.client.next_id != before);
+        try t.expectEqual(step.follows, s.app.view.follow_requested);
+    }
+}
+
+test "own send: the queue starts its first row as no send of the user" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("one");
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    q.due = true;
+    s.app.timeline.turn_status = null;
+    s.app.intent = .none;
+    try s.frame();
+    switch (s.app.intent) {
+        .queue_action => |action| {
+            try t.expectEqual(.start, action.kind);
+            try t.expectEqual(q.keys[0], action.key);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "own send: the save of an edited steer goes to the end" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.pending();
+    try s.reply(0, CANCELLED);
+    try s.click("steer_edit");
+    s.app.composer.set_text("edited steer");
+    s.app.view.follow_requested = false;
+    const before = s.client.next_id;
+    try queue_link.save(&s.app, &s.client, s.arena.allocator());
+    try t.expect(s.client.next_id != before);
+    try t.expect(s.app.view.follow_requested);
 }
 
 test "queue controls: a press in one session cannot send a row in the next session" {

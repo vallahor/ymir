@@ -2126,11 +2126,11 @@ fn shows(f: *MarkdownFrame, text: []const u8) !bool {
 }
 
 // reference: headless jump_bottom.txt:12-34 (scrolled up, streamed text does not move the view;
-// the pill goes to the end and follows it again), app_layout.odin:914-920 (a sent prompt
-// follows the end).
+// the pill goes to the end and follows it again). User decision 2026-12-23: a prompt that comes
+// does not move a view that the user scrolled up; the own send does (`queue_link.follow_sent`).
 // no reference test: git ls-tree -r a0301b53d | grep jump_bottom finds no
 // file: the headless script above is not in the reference tree.
-test "timeline follow: scrolled up, new text stays below; Scroll to end and a prompt follow" {
+test "timeline follow: scrolled up, new text and a prompt stay below; at the end both follow" {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
@@ -2158,7 +2158,15 @@ test "timeline follow: scrolled up, new text stays below; Scroll to end and a pr
         \\{"seq":2,"session":"s","type":"item.started","data":{"id":"u2",
         \\ "kind":"user_message","status":"completed","data":{"text":"next prompt"}}}
     );
+    try testing.expect(!try shows(&f, "next prompt"));
+    try click(&f, try label_center(&try f.frame(), "Scroll to end"));
     try testing.expect(try shows(&f, "next prompt"));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+    try apply(&f.timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.started","data":{"id":"u3",
+        \\ "kind":"user_message","status":"completed","data":{"text":"prompt at the end"}}}
+    );
+    try testing.expect(try shows(&f, "prompt at the end"));
     try testing.expect(!try shows(&f, "Scroll to end"));
 }
 test "timeline follow: pointer cursor at bottom and downward wheel keep following streamed text" {

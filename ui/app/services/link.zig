@@ -2206,6 +2206,7 @@ fn perform_intent(
                     std.mem.trim(u8, row.body, " \t\r\n").len > 0)
                 {
                     try silent_command(client, arena, id, row.body);
+                    queue_link.follow_sent(app, id);
                 }
             }
         },

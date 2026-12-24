@@ -1,0 +1,86 @@
+# The host refuses six reads of the older messages at the return to a kept place: the nearest
+# loaded messages and one notice show at once, and a page that comes later moves nothing.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+click "=Show 10 more"
+wait "Filler M" 5000
+wheel "ONE699" 2000
+wait "ONE500" 10000
+wait 1000
+wheel "ONE500" 300
+wait 1000
+click "Filler A"
+wait-session sr_fill_A 10000
+wait "FILLA001" 10000
+click "Filler B"
+wait-session sr_fill_B 10000
+wait "FILLB001" 10000
+click "Filler C"
+wait-session sr_fill_C 10000
+wait "FILLC001" 10000
+click "Filler D"
+wait-session sr_fill_D 10000
+wait "FILLD001" 10000
+click "Filler E"
+wait-session sr_fill_E 10000
+wait "FILLE001" 10000
+click "Filler F"
+wait-session sr_fill_F 10000
+wait "FILLF001" 10000
+click "Filler G"
+wait-session sr_fill_G 10000
+wait "FILLG001" 10000
+click "Filler H"
+wait-session sr_fill_H 10000
+wait "FILLH001" 10000
+click "Filler I"
+wait-session sr_fill_I 10000
+wait "FILLI001" 10000
+click "Filler J"
+wait-session sr_fill_J 10000
+wait "FILLJ001" 10000
+click "Filler K"
+wait-session sr_fill_K 10000
+wait "FILLK001" 10000
+click "Filler L"
+wait-session sr_fill_L 10000
+wait "FILLL001" 10000
+click "Filler M"
+wait-session sr_fill_M 10000
+wait "FILLM001" 10000
+refuse-items 6
+click "Return one"
+wait-session sr_one 10000
+wait "Your place in this chat did not load" 5000
+expect "ONE500"
+shot build/headless-shots/scroll_return_refused-s2_notice.png
+density 1
+shot build/headless-shots/scroll_return_refused-s1_notice.png
+density 2
+advance 20000
+wait 700
+expect-not "Your place in this chat did not load"
+advance 20000
+wait 700
+advance 20000
+wait 700
+advance 20000
+wait 700
+advance 20000
+wait 700
+# All six reads were refused: no second notice, and the same messages show.
+refuse-items 0
+expect-not "Your place in this chat did not load"
+expect "ONE500"
+# The next read comes when the user goes back to the first line, and its page moves nothing.
+wheel "ONE50" -30
+wait 500
+expect-not "ONE500"
+wheel "ONE5" 60
+wait 1500
+expect "ONE500"
+expect-not "ONE499"
+wheel "ONE500" 20
+wait 500
+expect "ONE499"
