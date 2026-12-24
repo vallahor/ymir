@@ -21,6 +21,7 @@ const Scout = @import("../scout/tool.zig").Scout;
 const Store = @import("../scout/store.zig");
 const tree_module = @import("../scout/tree.zig");
 const GrammarStore = @import("../syntax/installer.zig");
+const import_config = @import("../syntax/import_config.zig");
 
 const Builder = builder_mod.Builder;
 
@@ -1241,4 +1242,27 @@ test "code_ir: disk cache invalidation reaches a queued record" {
     const hit = (try cache.get_by_content(arena, sample_key(7), content_hash, len)) orelse
         return error.TestExpectedHit;
     try testing.expectEqualSlices(u8, buffer, hit);
+}
+test "code_ir: disk cache names lock file after options.name and starts with zero compactions" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache = try DiskCache.open(testing.allocator, testing.io, tmp.dir, ".", .{
+        .name = "alpha.cache",
+    });
+    defer cache.close();
+    try testing.expectEqual(@as(u32, 0), cache.stats().compactions);
+    try tmp.dir.access(testing.io, "alpha.cache.lock", .{});
+    const wrong = tmp.dir.access(testing.io, ".lockalpha.cache", .{});
+    try testing.expectError(error.FileNotFound, wrong);
+}
+
+test "code_ir: schema_hash tracks runtime defaults.call_nodes for ruleless languages" {
+    const base_cfg: import_config.ImportConfig = .{};
+    var over_cfg: import_config.ImportConfig = .{};
+    over_cfg.defaults.call_nodes = &.{"custom_call_expression"};
+    var grammar = grammars.builtin_grammar(.zig);
+    grammar.name = "ruleless_lang";
+    const h_base = lower_v0.schema_hash(grammar, &base_cfg, .{});
+    const h_over = lower_v0.schema_hash(grammar, &over_cfg, .{});
+    try testing.expect(h_base != h_over);
 }

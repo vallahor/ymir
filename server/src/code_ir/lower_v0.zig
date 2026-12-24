@@ -776,6 +776,11 @@ pub fn schema_hash(
     else
         import_config.ImportConfig.default_rule(lang_id);
     hash_value(&hasher, ?import_config.LangRule, rule);
+    const default_lower = if (config) |cfg|
+        cfg.defaults
+    else
+        import_config.DEFAULT_CONFIG.defaults;
+    hash_value(&hasher, import_config.LowerRule, default_lower);
     return hasher.final();
 }
 

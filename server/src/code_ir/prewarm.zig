@@ -7,7 +7,6 @@
 const Prewarm = @This();
 
 const std = @import("std");
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 

@@ -236,7 +236,7 @@ pub fn open(
     errdefer dir.close(io);
     const name_len: u32 = @intCast(options.name.len);
     const lock_file = if (options.write)
-        try take_lock(io, dir, names[name_len..][0 .. name_len + ".lock".len])
+        try take_lock(io, dir, names[0 .. name_len + ".lock".len])
     else
         null;
     errdefer if (lock_file) |file| file.close(io);
@@ -417,7 +417,7 @@ fn file_name(cache: *const DiskCache) []const u8 {
 }
 
 fn tmp_name(cache: *const DiskCache) []const u8 {
-    const start = cache.name_len * 2 + ".lock".len;
+    const start = cache.name_len + ".lock".len;
     return cache.names[start..];
 }
 
@@ -812,6 +812,8 @@ fn append(cache: *DiskCache, items: []const Pending) !void {
         // A reserve can rehash the index: lookups read it under the shared lock.
         try cache.index.ensureUnusedCapacity(gpa, @intCast(items.len));
         cache.unmap();
+        // The synced bytes live up to `start + total` even if remapping fails.
+        cache.end = start + total;
         try cache.map_file(start + total);
         var offset = start;
         for (headers) |header| {
@@ -857,8 +859,6 @@ fn compact_when_due(cache: *DiskCache) void {
         log.warn("code_ir cache compaction: {t}", .{err});
     };
 }
-
-const Move = struct { path_hash: u64, offset: u64 };
 
 /// Writes the live records to the compaction file, syncs it, renames it over the cache file,
 /// then swaps the map and the index under the exclusive lock. Writer thread (or `open`, with
@@ -938,7 +938,7 @@ fn compact(cache: *DiskCache) !void {
     std.mem.swap(std.AutoHashMapUnmanaged(u64, Entry), &cache.index, &index);
     cache.live_bytes.store(live, .monotonic);
     cache.dead_bytes.store(dead, .monotonic);
-    cache.count(.compactions);
+    if (cache.index.count() > 0 or cache.stale_bytes > 0) cache.count(.compactions);
     // The file ends here even when the map fails (lookups then miss).
     cache.end = end;
     try cache.map_file(end);
