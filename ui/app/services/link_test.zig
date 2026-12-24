@@ -136,7 +136,7 @@ test "paste origin: native paste and field paste both submit a prompt" {
         );
         // The next prompt goes to the local queue while the start of this one has no reply.
         try testing.expect(try read_ready(&app, &client, arena.allocator(), .{ .id = "p" }));
-        try testing.expect(app.pending_turn_start == null);
+        try testing.expectEqual(0, app.queues.turn_starts());
         const Request = struct { method: wire.Method, params: wire.TurnStartParams };
         const request = try std.json.parseFromSliceLeaky(Request, arena.allocator(), line, .{
             .ignore_unknown_fields = true,
@@ -2556,6 +2556,7 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     , .{ .ignore_unknown_fields = true });
     try app.timeline.load(arena.allocator(), snapshot);
     app.intent = .{ .retry_turn = 0 };
+    app.view.follow_requested = false;
 
     try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
     try testing.expectEqualStrings("", app.composer.notice());
@@ -2567,6 +2568,8 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     try testing.expect(std.mem.find(u8, r1, "\"session\":\"s_1\"") != null);
     try testing.expect(std.mem.find(u8, r1, "\"text\":\"fix the parser\"") != null);
     try testing.expectEqualStrings("unsent draft", app.composer.text());
+    // Retry is a send of the user: a view scrolled up goes to the end.
+    try testing.expect(app.view.follow_requested);
 }
 
 test "diff comment prompt: send_prompt submits turn/start without altering composer draft" {
@@ -2982,6 +2985,10 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
     try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
     try testing.expectEqual(40, app.timeline.row_count());
 
+    // The user build shows no notice for a read that failed: the timeline tells about it.
+    app.composer.notice_policy = .release;
+    app.composer.clear_notice();
+
     // Bounded exponential backoff: 1s, 2s, 4s, 8s, 16s without scrolling away.
     const delays = [_]u64{ 1000, 2000, 4000, 8000, 16_000 };
     for (delays) |delay| {
@@ -2999,6 +3006,8 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
 
     // Retry cap reached: staying at the top no longer schedules retries.
     _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(0, app.toasts.count);
     t.clock_ms += 60_000;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent.none, app.intent);
@@ -5913,7 +5922,8 @@ test "link: cold submit does not block UI, queues follow-up, diff starts before 
     try testing.expect(std.mem.find(u8, turn_req, "first while cold") != null);
 
     // Runner replies to turn/start; drain_async settles first prompt and leaves second queued.
-    const turn_id = app.pending_turn_start.?.request_id;
+    const turn_slot = app.queues.slot_for(app.current().?).?;
+    const turn_id = turn_slot.turn_start.?.request_id;
     const reply_line = try std.fmt.allocPrint(
         arena,
         "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
@@ -6143,6 +6153,488 @@ test "link: late subscribes of sessions that nobody shows free their slots" {
     _ = try s.client.begin_async(.settings_read, .@"settings/read", params, .{ .tag = "s_0" });
 }
 
+fn submit_text(
+    s: *SilentHost,
+    arena: std.mem.Allocator,
+    text: []const u8,
+    mode: ymir_client.wire.TurnMode,
+) !void {
+    s.app.composer.set_text(text);
+    s.app.ask(.{ .submit = mode });
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+}
+
+/// The host answers the request `id`; `fields` starts at the result or the error.
+fn answer_late(s: *SilentHost, arena: std.mem.Allocator, id: i64, fields: []const u8) !void {
+    var writer = s.peer.writer(testing.io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},{s}}}\n", .{ id, fields });
+    const handle = s.client.wait_handle() orelse return error.NotConnected;
+    for (0..OPEN_FRAMES_MAX) |_| {
+        _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+        _ = try link.drain_async(&s.app, &s.client, arena, .{ .root = "/repo" });
+        if (!s.client.has_async_id(.turn_start, id)) return;
+    }
+    return error.Timeout;
+}
+
+const PROMPT_STARTED = "\"result\":{\"item\":\"u_1\",\"queued\":false,\"seq\":1}";
+const STEER_QUEUED = "\"result\":{\"item\":\"u_2\",\"queued\":true,\"seq\":2}";
+const PROMPT_UNCONFIRMED = "\"error\":{\"code\":-32603,\"message\":\"no answer\"," ++
+    "\"data\":{\"kind\":\"internal\"}}";
+const PROMPT_REFUSED = "\"error\":{\"code\":-32602,\"message\":\"bad input\"," ++
+    "\"data\":{\"kind\":\"invalid_params\"}}";
+
+fn two_sessions(s: *SilentHost) !void {
+    s.client.served.insert(.@"turn/start");
+    try s.app.set_sessions(&.{
+        .{ .id = "s_a", .title = "Session A", .status = .idle },
+        .{ .id = "s_b", .title = "Session B", .status = .idle },
+    });
+    try s.app.set_current("s_a");
+}
+
+test "link: a prompt that waits does not refuse the prompt of another session" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+
+    const first = s.client.next_id;
+    try submit_text(&s, arena, "prompt a", .queue);
+    try testing.expect(s.app.has_pending_turn_start("s_a"));
+    try s.app.set_current("s_b");
+    try testing.expect(!s.app.prompt_wait);
+    const second = s.client.next_id;
+    try submit_text(&s, arena, "prompt b", .queue);
+    try testing.expectEqual(second + 1, s.client.next_id);
+    try testing.expectEqualStrings("", s.app.composer.text());
+    try testing.expect(s.app.has_pending_turn_start("s_a"));
+    try testing.expect(s.app.has_pending_turn_start("s_b"));
+
+    // Each session shows its own waiting prompt when it opens again.
+    try s.app.set_current("s_a");
+    queue_link.show_turn_start(&s.app, arena);
+    try testing.expect(s.app.prompt_wait);
+    try testing.expectEqual(1, s.app.timeline.row_count());
+    try testing.expectEqualStrings("prompt a", s.app.timeline.row(0).body);
+    try s.app.set_current("s_b");
+    queue_link.show_turn_start(&s.app, arena);
+    try testing.expectEqual(1, s.app.timeline.row_count());
+    try testing.expectEqualStrings("prompt b", s.app.timeline.row(0).body);
+
+    // The refusal of A keeps the state of B, and A gets its text back.
+    try answer_late(&s, arena, first, PROMPT_REFUSED);
+    try testing.expect(!s.app.has_pending_turn_start("s_a"));
+    try testing.expect(s.app.has_pending_turn_start("s_b"));
+    try testing.expect(s.app.prompt_wait);
+    try testing.expectEqualStrings("", s.app.composer.text());
+    try testing.expectEqual(1, s.app.timeline.row_count());
+    try answer_late(&s, arena, second, PROMPT_STARTED);
+    try testing.expect(!s.app.prompt_wait);
+    try testing.expectEqualStrings("u_1", s.app.timeline.row(0).id);
+    try s.app.set_current("s_a");
+    try testing.expectEqualStrings("prompt a", s.app.composer.text());
+}
+
+/// Opens `session`. The host answers with an idle session, if its view is not already here.
+fn open_idle(s: *SilentHost, arena: std.mem.Allocator, session: []const u8) !void {
+    const project: link.Project = .{ .root = "/repo" };
+    s.app.ask(.{ .open = s.app.find_session(session) orelse return error.MissingSession });
+    try link.perform(&s.app, &s.client, arena, project);
+    const request = find_async_id(&s.client, .session_subscribe, session) orelse
+        return testing.expectEqualStrings(session, s.app.current() orelse "");
+    var writer = s.peer.writer(testing.io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":1," ++
+        "\"snapshot\":{{\"snapshot_seq\":1,\"session\":{{\"id\":\"{s}\",\"status\":\"idle\"," ++
+        "\"last_seq\":1}},\"items\":[]}}}}}}\n", .{ request, session });
+    try settle_open_in(&s.app, &s.client, arena, project);
+}
+
+test "link: the rows behind a refused prompt wait for the user when its session opens again" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    for ([_][]const u8{ PROMPT_REFUSED, PROMPT_UNCONFIRMED }, [_][]const u8{
+        "The server did not take a prompt in \"Session A\". " ++
+            "Open that session: its text is there.",
+        "The server did not confirm a prompt in \"Session A\". " ++
+            "Open that session and check before you send it again.",
+    }) |reply, toast| {
+        var s: SilentHost = undefined;
+        try s.init(TIMEOUT_MS);
+        defer s.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try two_sessions(&s);
+        const first = s.client.next_id;
+        try submit_text(&s, arena, "one", .queue);
+        try submit_text(&s, arena, "two", .queue);
+        try open_idle(&s, arena, "s_b");
+        try answer_late(&s, arena, first, reply);
+        const told = &s.app.toasts.history[s.app.toasts.history_count - 1];
+        try testing.expectEqualStrings(toast, told.text());
+
+        try open_idle(&s, arena, "s_a");
+        const q = s.app.local_queue() orelse return error.MissingQueue;
+        if (q.hold.kind != .none) {
+            // The user takes the uncertain text back to the draft.
+            s.app.composer.restore(testing.allocator, &q.hold.bytes, &q.hold.continuing);
+            q.hold.kind = .none;
+        }
+        try testing.expectEqualStrings("one", s.app.composer.text());
+        try testing.expect(q.due);
+        try testing.expectEqualStrings("two", q.text(0));
+        try testing.expectEqual(null, q.next_send(false));
+        try testing.expectEqual(.draft, q.paused);
+
+        // The next send of the user goes first, and the row goes after its turn.
+        const again = s.client.next_id;
+        s.app.ask(.{ .submit = .queue });
+        try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+        try answer_late(&s, arena, again, PROMPT_STARTED);
+        try testing.expectEqual(null, q.next_send(false));
+        q.due = true;
+        try testing.expectEqual(0, q.next_send(false));
+    }
+}
+
+test "link: a dropped link names the session of a prompt that is not on the screen" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    try submit_text(&s, arena, "one", .queue);
+    try s.app.set_current("s_b");
+    // A first prompt can fail before its session has a title.
+    try s.app.set_sessions(&.{
+        .{ .id = "s_a", .title = "", .status = .idle },
+        .{ .id = "s_b", .title = "Session B", .status = .idle },
+    });
+    queue_link.freeze_turn_starts(&s.app);
+    try testing.expectEqual(1, s.app.toasts.history_count);
+    try testing.expectEqualStrings(
+        "The server did not confirm a prompt in \"New session\". " ++
+            "Open that session and check before you send it again.",
+        s.app.toasts.history[0].text(),
+    );
+    const slot = s.app.queues.slot_for("s_a") orelse return error.MissingQueue;
+    try testing.expectEqualStrings("one", slot.queue.hold.bytes.items);
+}
+
+test "link: Send now of one row does not release the others before the failed prompt" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    try queue_link.enqueue_text(&s.app, "s_a", "two", .queue);
+    try queue_link.enqueue_text(&s.app, "s_a", "three", .queue);
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    // The text of the failed prompt is in the draft.
+    q.pause(.draft);
+    const first = s.client.next_id;
+    try queue_link.act(&s.app, &s.client, arena, .{
+        .source = .local,
+        .key = q.keys[0],
+        .kind = .send,
+    });
+    try testing.expectEqual(first + 1, s.client.next_id);
+    try testing.expectEqual(.draft, q.paused);
+    q.remove(0, .local);
+    try testing.expectEqualStrings("three", q.text(0));
+    try testing.expectEqual(null, q.next_send(false));
+}
+
+test "link: a saved steer keeps its mode, and a button prompt does not release the rows" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    try queue_link.enqueue_text(&s.app, "s_a", "two", .queue);
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    q.pause(.draft);
+    const first = s.client.next_id;
+    try queue_link.submit_direct(&s.app, &s.client, arena, "review", .queue);
+    try testing.expectEqual(first + 1, s.client.next_id);
+    try testing.expectEqual(.draft, q.paused);
+
+    // The user saves a steer while that prompt is in flight: the row goes after it, as a steer.
+    const started = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        arena,
+        "{\"session\":\"s_a\",\"type\":\"turn.started\",\"seq\":1," ++
+            "\"data\":{\"id\":\"t_1\",\"status\":\"running\"}}",
+        .{},
+    );
+    try testing.expectEqual(.applied, try link.apply(&s.app, arena, .{ .event = started }));
+    s.app.composer.begin_edit(testing.allocator, .{ .steer = q.keys[0] }, "two");
+    try queue_link.save(&s.app, &s.client, arena);
+    try testing.expectEqual(first + 1, s.client.next_id);
+    try testing.expectEqual(.steer, q.modes[0]);
+}
+
+test "link: a steer that waits for a prompt goes into the turn, before the queued rows" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    const first = s.client.next_id;
+    try submit_text(&s, arena, "one", .queue);
+    try submit_text(&s, arena, "two", .queue);
+    try submit_text(&s, arena, "three", .steer);
+    try submit_text(&s, arena, "four", .steer);
+    try s.app.set_current("s_b");
+    const q = &(s.app.queues.slot_for("s_a") orelse return error.MissingQueue).queue;
+    try testing.expectEqualSlices(
+        ymir_client.wire.TurnMode,
+        &.{ .queue, .steer, .steer },
+        q.modes[0..q.count],
+    );
+    // The reply comes before the start of the turn: nothing goes between them.
+    try answer_late(&s, arena, first, PROMPT_STARTED);
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqual(first + 1, s.client.next_id);
+    s.app.set_status("s_a", .running);
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqual(first + 2, s.client.next_id);
+    try answer_late(&s, arena, first + 1, STEER_QUEUED);
+    try testing.expectEqual(2, q.count);
+
+    // A refused steer keeps its row, and does not go again by itself.
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqual(first + 3, s.client.next_id);
+    try answer_late(&s, arena, first + 2, PROMPT_REFUSED);
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqual(first + 3, s.client.next_id);
+    try testing.expectEqualStrings("four", q.text(1));
+    try testing.expectEqual(.steer, q.modes[1]);
+    // A steer that cannot leave waits too: no new try at each frame.
+    q.paused = .none;
+    s.client.served.remove(.@"turn/start");
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqual(first + 3, s.client.next_id);
+    try testing.expectEqual(.row, q.paused);
+    try expect_prompts(&s, &.{ "one", "three", "four" }, &.{ .queue, .steer, .steer });
+}
+
+/// The next requests that the host reads are these prompts, in this order.
+fn expect_prompts(
+    s: *SilentHost,
+    texts: []const []const u8,
+    modes: []const ymir_client.wire.TurnMode,
+) !void {
+    var read_buf: [4096]u8 = undefined;
+    var reader = s.peer.reader(testing.io, &read_buf);
+    for (texts, modes) |text, mode| {
+        const line = try take_request(&reader);
+        var buf: [64]u8 = undefined;
+        for ([_][]const u8{ "text", "mode" }, [_][]const u8{ text, @tagName(mode) }) |key, value| {
+            const member = try std.mem.print(&buf, "\"{s}\":\"{s}\"", .{ key, value });
+            try testing.expect(std.mem.find(u8, line, member) != null);
+        }
+    }
+}
+
+test "link: a prompt that waits queues Enter and a steer, and they go once, steer first" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+
+    const first = s.client.next_id;
+    try submit_text(&s, arena, "one", .queue);
+    try submit_text(&s, arena, "two", .queue);
+    try testing.expectEqualStrings("", s.app.composer.text());
+    try submit_text(&s, arena, "three", .steer);
+    try testing.expectEqualStrings("", s.app.composer.text());
+    try testing.expectEqual(first + 1, s.client.next_id);
+    const own = s.app.local_queue() orelse return error.MissingQueue;
+    try testing.expectEqual(2, own.count);
+
+    // The end of the turn can come before the reply: the queue does not forget it.
+    own.due = true;
+    s.app.ask(.{ .queue_action = .{ .source = .local, .key = own.keys[0], .kind = .send } });
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expect(own.due);
+    try testing.expectEqual(first + 1, s.client.next_id);
+
+    // The session keeps its order in the background.
+    try s.app.set_current("s_b");
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    const slot = s.app.queues.slot_for("s_a") orelse return error.MissingQueue;
+    try testing.expect(slot.watching);
+    try testing.expectEqual(first + 1, s.client.next_id);
+    try answer_late(&s, arena, first, PROMPT_STARTED);
+    // No turn runs any more: the steer is the next prompt.
+    for (1..3) |sent| {
+        slot.queue.due = true;
+        const id = s.client.next_id;
+        try testing.expectEqual(first + @as(i64, @intCast(sent)), id);
+        try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+        try testing.expectEqual(id + 1, s.client.next_id);
+        try answer_late(&s, arena, id, PROMPT_STARTED);
+    }
+    try testing.expectEqual(0, slot.queue.count);
+    try expect_prompts(&s, &.{ "one", "three", "two" }, &.{ .queue, .queue, .queue });
+}
+
+test "link: a prompt that cannot leave stays in the draft with a plain reason" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    var slots: [ymir_client.client.ASYNC_SLOTS_MAX]i64 = undefined;
+    for (&slots) |*id| id.* = try s.client.begin_warm_subscribe(.{ .session = "s_a" });
+
+    try submit_text(&s, arena, "typed text", .queue);
+    try testing.expectEqualStrings("typed text", s.app.composer.text());
+    try testing.expect(std.mem.find(u8, s.app.composer.notice(), "Backlog") == null);
+    try testing.expect(std.mem.find(u8, s.app.composer.notice(), "Your text is kept") != null);
+    // Nothing left the app: there is no delivery to check.
+    const q = s.app.local_queue() orelse return error.MissingQueue;
+    try testing.expectEqual(.none, q.hold.kind);
+    try testing.expect(!s.app.has_pending_turn_start("s_a"));
+
+    // A direct prompt has no draft of its own: it goes after the text of the user.
+    try s.app.direct_prompt.appendSlice(testing.allocator, "about this diff");
+    s.app.ask(.send_prompt);
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqualStrings("typed text\n\nabout this diff", s.app.composer.text());
+    try testing.expectEqualStrings("", s.app.direct_prompt_text());
+
+    s.client.cancel_async_id(slots[0]);
+    s.app.ask(.{ .submit = .queue });
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    try testing.expectEqualStrings("", s.app.composer.text());
+    try testing.expect(s.app.has_pending_turn_start("s_a"));
+}
+
+test "link: a prompt that the host refuses goes after the draft that the user typed" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    const id = s.client.next_id;
+    try s.app.direct_prompt.appendSlice(testing.allocator, "about this diff");
+    s.app.ask(.send_prompt);
+    try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
+    s.app.composer.set_text("new draft");
+    try answer_late(&s, arena, id, PROMPT_REFUSED);
+    try testing.expectEqualStrings("new draft\n\nabout this diff", s.app.composer.text());
+
+    // The same for a prompt from the composer.
+    const next = s.client.next_id;
+    try submit_text(&s, arena, "sent", .queue);
+    s.app.composer.set_text("typed after");
+    try answer_late(&s, arena, next, PROMPT_REFUSED);
+    try testing.expectEqualStrings("typed after\n\nsent", s.app.composer.text());
+}
+
+test "link: a side question that cannot open its session stays in the draft" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    s.client.served.insert(.@"session/fork");
+    try s.peer.shutdown(testing.io, .both);
+    try testing.expectError(error.Closed, submit_text(&s, arena, "/btw why", .queue));
+    try testing.expectEqualStrings("/btw why", s.app.composer.text());
+}
+
+test "link: a lost link holds the waiting prompt of each session in that session" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const log_level = quiet_warnings();
+    defer testing.log_level = log_level;
+    var s: SilentHost = undefined;
+    try s.init(TIMEOUT_MS);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try two_sessions(&s);
+    try submit_text(&s, arena, "prompt a", .queue);
+    try s.app.set_current("s_b");
+    try submit_text(&s, arena, "prompt b", .queue);
+    // A withdrawal of B was already uncertain: its text stays too.
+    const other = s.app.local_queue() orelse return error.MissingQueue;
+    other.hold.kind = .cancel;
+    other.hold.bytes.clearRetainingCapacity();
+    try other.hold.bytes.appendSlice(testing.allocator, "withdrawn b");
+    link.freeze_deliveries(&s.app);
+    try testing.expect(!s.app.prompt_wait);
+    for ([_][]const u8{ "s_a", "s_b" }, [_][]const u8{
+        "prompt a",
+        "withdrawn b\n\nprompt b",
+    }) |session, text| {
+        try testing.expect(!s.app.has_pending_turn_start(session));
+        const slot = s.app.queues.slot_for(session) orelse return error.MissingQueue;
+        try testing.expect(slot.queue.hold.kind != .none);
+        try testing.expect(slot.queue.needs_snapshot);
+        try testing.expectEqualStrings(text, slot.queue.hold.bytes.items);
+    }
+}
+
 test "link: refused async submit removes optimistic user message and restores draft" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -6173,7 +6665,8 @@ test "link: refused async submit removes optimistic user message and restores dr
     try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
     try testing.expectEqualStrings("will be refused", app.timeline.row(0).body);
 
-    const turn_id = app.pending_turn_start.?.request_id;
+    const turn_slot = app.queues.slot_for(app.current().?).?;
+    const turn_id = turn_slot.turn_start.?.request_id;
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(try std.fmt.allocPrint(
         arena,

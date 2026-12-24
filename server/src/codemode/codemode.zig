@@ -650,7 +650,8 @@ pub const CallBudgetGuard = struct {
 /// A call that ended, for the failure summary or the "already ran" list.
 const Call = failure_module.Call;
 
-/// Why a run stopped before its end.
+/// Why a run stopped before its end. The details of the call send the tag as `stop_reason`; the
+/// clients read it as `StopReason` in ui/client/timeline.zig.
 const Stop = enum { cancelled, timed_out, steered, run_limit };
 
 /// The run's time limit, in milliseconds of the awake clock.
@@ -1495,13 +1496,44 @@ const STORE_KEY_MAX: usize = 1024;
 const STORE_KEY_PREFIX: usize = 900;
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
-/// call. `gpa` holds the parse and the run.
+/// call. `gpa` holds the parse and the run. When the code that ran is not `script`, the details
+/// say so, for the views that show it: `source` is the whole code after a repair (`error_line`
+/// is a line of it), and `resumed` says that `error_line` is a line of the kept script.
 pub fn run(
     gpa: Allocator,
     arena: Allocator,
     catalog: Catalog,
     script: []const u8,
     options: Options,
+) Allocator.Error!Result {
+    var ran: Ran = .{ .source = script };
+    var result = try run_source(gpa, arena, catalog, script, options, &ran);
+    const is_repaired = !std.mem.eql(u8, ran.source, script);
+    if (!is_repaired and !ran.is_resume) return result;
+    const details = result.details_json;
+    assert(details.len > 1 and details[details.len - 1] == '}');
+    result.details_json = try std.mem.concat(arena, u8, &.{
+        details[0 .. details.len - 1],
+        if (is_repaired) ",\"source\":" else "",
+        if (is_repaired) try std.json.Stringify.valueAlloc(arena, ran.source, .{}) else "",
+        if (ran.is_resume) ",\"resumed\":true}" else "}",
+    });
+    return result;
+}
+
+/// The code of one run: the arguments' code or its repair, and whether it resumed a kept run.
+const Ran = struct {
+    source: []const u8,
+    is_resume: bool = false,
+};
+
+fn run_source(
+    gpa: Allocator,
+    arena: Allocator,
+    catalog: Catalog,
+    script: []const u8,
+    options: Options,
+    ran: *Ran,
 ) Allocator.Error!Result {
     const budget_guard: ?WindowGuard = if (options.budget_inputs) |inputs|
         .enter_with_budget(inputs)
@@ -1517,6 +1549,7 @@ pub fn run(
         );
     }
     const repaired = try repair.escapes(arena, script);
+    ran.source = repaired;
     var kept: ?*resume_module.Kept = null;
     if (options.kept) |slot| {
         switch (try resume_module.parse_continue(gpa, arena, repaired)) {
@@ -1533,15 +1566,18 @@ pub fn run(
                 resume_module.CONTINUE_ALONE,
                 repaired.len,
             ),
-            .spec => |spec| return resume_run(
-                gpa,
-                arena,
-                catalog,
-                slot,
-                spec.to_args(),
-                repaired.len,
-                options,
-            ),
+            .spec => |spec| {
+                ran.is_resume = true;
+                return resume_run(
+                    gpa,
+                    arena,
+                    catalog,
+                    slot,
+                    spec.to_args(),
+                    repaired.len,
+                    options,
+                );
+            },
         }
         switch (try resume_module.form(gpa, arena, repaired)) {
             .other => {},
@@ -1557,15 +1593,18 @@ pub fn run(
                 resume_module.RESUME_ALONE,
                 repaired.len,
             ),
-            .args => |args| return resume_run(
-                gpa,
-                arena,
-                catalog,
-                slot,
-                args,
-                repaired.len,
-                options,
-            ),
+            .args => |args| {
+                ran.is_resume = true;
+                return resume_run(
+                    gpa,
+                    arena,
+                    catalog,
+                    slot,
+                    args,
+                    repaired.len,
+                    options,
+                );
+            },
         }
         kept = try resume_module.Kept.create(gpa, options.mem_limit);
     }
@@ -1623,6 +1662,7 @@ pub fn run(
         long_rep = try repair.long_strings(gpa, arena, err_source, err_message);
     }
     if (long_rep) |rep| {
+        ran.source = rep.fixed.source;
         if (options.kept) |slot| {
             var resumed: ?Result = null;
             switch (try resume_module.parse_continue(gpa, arena, rep.fixed.source)) {
@@ -1639,15 +1679,18 @@ pub fn run(
                     resume_module.CONTINUE_ALONE,
                     rep.fixed.source.len,
                 ),
-                .spec => |spec| resumed = try resume_run(
-                    gpa,
-                    arena,
-                    catalog,
-                    slot,
-                    spec.to_args(),
-                    rep.fixed.source.len,
-                    options,
-                ),
+                .spec => |spec| {
+                    ran.is_resume = true;
+                    resumed = try resume_run(
+                        gpa,
+                        arena,
+                        catalog,
+                        slot,
+                        spec.to_args(),
+                        rep.fixed.source.len,
+                        options,
+                    );
+                },
             }
             if (resumed == null) {
                 switch (try resume_module.form(gpa, arena, rep.fixed.source)) {
@@ -1664,15 +1707,18 @@ pub fn run(
                         resume_module.RESUME_ALONE,
                         rep.fixed.source.len,
                     ),
-                    .args => |args| resumed = try resume_run(
-                        gpa,
-                        arena,
-                        catalog,
-                        slot,
-                        args,
-                        rep.fixed.source.len,
-                        options,
-                    ),
+                    .args => |args| {
+                        ran.is_resume = true;
+                        resumed = try resume_run(
+                            gpa,
+                            arena,
+                            catalog,
+                            slot,
+                            args,
+                            rep.fixed.source.len,
+                            options,
+                        );
+                    },
                 }
             }
             if (resumed) |*result| {
@@ -1696,6 +1742,8 @@ pub fn run(
         );
         return result;
     }
+    // `source` can be in the kept memory, which goes with this call; `repaired` has its bytes.
+    if (err_source.ptr == script.ptr) ran.source = script;
     const body = if (err_message.len > 0) err_message else "the script does not parse";
     return read_ahead(arena, try syntax_refusal(arena, err_source, body, catalog, null), &options);
 }
@@ -2895,7 +2943,8 @@ fn refusal(
     code_bytes: usize,
 ) Allocator.Error!Result {
     const text = if (head.len > 0) try arena.print("[{s}]\n{s}", .{ head, body }) else body;
-    const details = try run_details(arena, null, "", code_bytes, text.len, error_line(body), 0);
+    const line = error_line(body);
+    const details = try run_details(arena, null, "", code_bytes, text.len, line, 0, null);
     return .{ .text = text, .details_json = details, .failed = true };
 }
 
@@ -2919,7 +2968,16 @@ fn syntax_refusal(
         line,
         catalog,
     );
-    const details = try run_details(arena, runner, "", source.len, text.len, line, open);
+    const details = try run_details(
+        arena,
+        runner,
+        "",
+        source.len,
+        text.len,
+        line,
+        open,
+        null,
+    );
     return .{ .text = text, .details_json = details, .failed = true };
 }
 
@@ -11830,6 +11888,7 @@ fn run_details(
     output_bytes: usize,
     line: u32,
     open: u32,
+    stop: ?Stop,
 ) Allocator.Error![]const u8 {
     // The codec keeps a growable byte buffer, not a fixed scratch arena. It does not track
     // scratch use separately. The job API does not expose a scheduler queue count.
@@ -11838,7 +11897,8 @@ fn run_details(
             "\"lua_peak_bytes\":{d},\"native_scratch_capacity\":{d}," ++
             "\"native_scratch_peak_used\":0," ++
             "\"job_arg_retained_peak\":{d},\"job_result_retained_peak\":{d},\"queued\":0," ++
-            "\"near_limits\":[{s}],\"error_line\":{d},\"open_line\":{d}}}",
+            "\"near_limits\":[{s}],\"error_line\":{d},\"open_line\":{d}," ++
+            "\"stop_reason\":{s}{s}{s}}}",
         .{
             executed_field,
             if (runner) |r| r.calls.items.len else 0,
@@ -11851,6 +11911,9 @@ fn run_details(
             if (runner) |r| try near_limits(arena, r) else "",
             line,
             open,
+            if (stop != null) "\"" else "",
+            if (stop) |reason| @tagName(reason) else "null",
+            if (stop != null) "\"" else "",
         },
     );
 }
@@ -12108,6 +12171,8 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
                 try w.appendSlice(arena, try hint_module.error_excerpt(arena, code, open, line));
             }
             if (try failure_of(runner, tool_failed)) |f| {
+                // A tool's error names no line: the details name the statement of its call.
+                if (tool_failed) line = f.stopped;
                 var out: std.Io.Writer.Allocating = .init(arena);
                 failure_module.render(&out.writer, f) catch return error.OutOfMemory;
                 try w.print(arena, "\n{s}", .{out.written()});
@@ -12225,7 +12290,16 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
             .{try std.json.Stringify.valueAlloc(arena, executed_text, .{})},
         );
     }
-    const details = try run_details(arena, runner, executed_field, code_bytes, text.len, line, open);
+    const details = try run_details(
+        arena,
+        runner,
+        executed_field,
+        code_bytes,
+        text.len,
+        line,
+        open,
+        if (end == .stopped) runner.stop orelse .cancelled else null,
+    );
     // A read missed and the script printed: the output is valid and the error is a part
     // of the text. The result is an error only when it has nothing else.
     const unflagged: catalog_module.Unflagged =

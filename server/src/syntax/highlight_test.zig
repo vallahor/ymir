@@ -836,6 +836,23 @@ test "highlight patches: each side of an edit is read apart, for the edit and in
     }
 }
 
+test "highlight: after a repair the spans of a script are offsets in the code that ran" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const ran = "local s = \"\\n\\n\\n\\n\\n\\n\\n\\n\"\nreturn s";
+    const found = try highlight.tool_highlights(&highlighter, arena, .{
+        .tool = "codemode",
+        .args = "{\"code\":\"local s = \\\"\\n\\n\\n\\n\\n\\n\\n\\n\\\"\\nreturn s\"}",
+        .details = try std.json.Stringify.valueAlloc(arena, .{ .source = ran }, .{}),
+    });
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqual(.@"result.source", found[0].field);
+    try expect_wire_sorted(found[0].spans, ran.len);
+    try testing.expectEqual(Role.keyword_control, wire_role_at(found[0].spans, ran, "return"));
+}
 /// The role that the item of script `code` gives the first `needle`; its spans are checked too.
 fn script_role(
     highlighter: *Highlighter,

@@ -11,7 +11,8 @@
 //!   result; a later user line that starts with `DIE` ends the fake with code 3, another is
 //!   added to `steers.txt` in the working folder; a line that starts with `quick` gets the
 //!   `reply` answer. An interrupt control request ends the working turn with an error result,
-//!   unless a user line that starts with `DEAF` came first;
+//!   unless a user line that starts with `DEAF` came first; a first user line that starts with
+//!   `TOOL` also starts a Bash call that never ends;
 //! - `tool`: asks `can_use_tool` for a Bash call first (the command is the user text) and
 //!   replies with the behavior of the answer.
 //! Each start adds a line `start` to `starts.txt` in the working folder, and each control
@@ -104,8 +105,12 @@ pub fn main(init: std.process.Init) !u8 {
                         MCP_CONNECTED ++ "}}",
                     .{std.json.fmt(session_id, .{})},
                 );
+                const tool = ",{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\"," ++
+                    "\"input\":{\"command\":\"make\"}}";
                 try send(out, a, "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\"," ++
-                    "\"content\":[{{\"type\":\"text\",\"text\":\"WORKING_1\"}}]}}}}", .{});
+                    "\"content\":[{{\"type\":\"text\",\"text\":\"WORKING_1\"}}{s}]}}}}", .{
+                    if (std.mem.startsWith(u8, text, "TOOL")) tool else "",
+                });
                 continue;
             },
             else => {},

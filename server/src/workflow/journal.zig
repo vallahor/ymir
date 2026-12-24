@@ -138,6 +138,45 @@ pub const StepGuard = struct {
     }
 };
 
+/// What a `check` step found. A project with no check command skips the step.
+pub const CheckStatus = enum { passed, failed, skipped };
+
+/// Maximum bytes of the check output that `check_note` shows.
+pub const CHECK_NOTE_BYTES_MAX: usize = 240;
+
+/// One line about the `check` step `n` that did not pass, from its stored `result`; "" when it
+/// passed. A result of an older server has no `status`: its `ok` decides.
+pub fn check_note(arena: Allocator, n: u32, result: []const u8) Allocator.Error![]const u8 {
+    if (result.len == 0) return "";
+    const parsed = std.json.parseFromSliceLeaky(
+        struct {
+            ok: bool = false,
+            status: ?CheckStatus = null,
+            summary: []const u8 = "",
+            exit: ?i32 = null,
+        },
+        arena,
+        result,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    const trimmed = std.mem.trim(u8, parsed.summary, &std.ascii.whitespace);
+    const line_end = std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len;
+    var end = @min(line_end, CHECK_NOTE_BYTES_MAX);
+    while (end > 0 and end < trimmed.len and trimmed[end] & 0xC0 == 0x80) end -= 1;
+    const line = std.mem.trimEnd(u8, trimmed[0..end], &std.ascii.whitespace);
+    return switch (parsed.status orelse if (parsed.ok) CheckStatus.passed else .failed) {
+        .passed => "",
+        .skipped => arena.print("check step {d} skipped: {s}", .{ n, line }),
+        .failed => if (parsed.exit) |exit|
+            arena.print("check step {d} failed (exit {d}): {s}", .{ n, exit, line })
+        else
+            arena.print("check step {d} failed: {s}", .{ n, line }),
+    };
+}
+
 pub const Step = struct {
     run: []const u8,
     n: u32,

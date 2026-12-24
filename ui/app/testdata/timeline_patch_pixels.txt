@@ -55,10 +55,10 @@ text 672,88 88x16 role=ui color=strong "Change them"
 border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
 text 240,154.75 16x16 role=ui color=muted "ϟ" icon=zap
 text 264,154.75 48x16 role=ui color=tool "Script"
-scissor_start 316,154.75 398x16
-text 320,154.75 304x16 role=mono color=text "edit{path=\"a.zig\",old=\"one\",new=\"two\"}"
+scissor_start 316,154.75 438x16
+text 316,154.75 160x16 role=ui color=muted "1 edit · 1 more call"
 scissor_end 0,0 0x0
-text 718,155.75 56x14 role=small color=faint_text "+1 lines"
+text 758,154.75 16x16 role=ui color=muted "›" icon=chevron_right
 text 256,175.5 40x16 role=bold color=strong "a.zig"
 text 256,197 120x16 role=mono color=faint "@@ -1,3 +1,3 @@"
 text 272,218.5 96x16 role=mono color=text "const a = 0;"

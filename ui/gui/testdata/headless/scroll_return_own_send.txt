@@ -1,0 +1,25 @@
+# A queued prompt that starts does not move a chat that the user scrolled up; the next send of
+# the user goes to the end.
+size 1400 900
+wait "ONE699" 20000
+wait-session sr_one 5000
+type "first question"
+key enter
+wait "first question" 10000
+type "queued question"
+key enter
+wait 300
+wheel "ONE699" 60
+wait 300
+expect "queued question"
+expect-not "ONE699"
+# The queue is empty: the prompt started, and then its answer ended.
+wait-gone "queued question" 20000
+wait 10000
+expect-not "queued question"
+expect-not "NEWREPLY has come."
+expect-not "ONE699"
+type "own question"
+key enter
+wait "own question" 5000
+wait "NEWREPLY has come." 10000

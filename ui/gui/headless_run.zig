@@ -722,6 +722,10 @@ const Runner = struct {
     simulated_host_build_len: u8 = 0,
     mic_result: ?headless.Span = null,
     simulated_host_wire: bool = false,
+    /// The attention notices that the app gave the window.
+    alerts: u32 = 0,
+    /// The reads that `refuse-items` still has to refuse.
+    items_refusals: u32 = 0,
     /// The places of `place-watch`; null: a free slot.
     places: [PLACES_MAX]?WatchedPlace = @splat(null),
     host_stale_active: bool = false,
@@ -2167,6 +2171,7 @@ const Runner = struct {
         };
         if (runner.script.roles or runner.linting) try runner.read_frame(&frame);
         try runner.check_places();
+        if (runner.app.take_alert() != null) runner.alerts += 1;
         if (@import("skill_install.zig").perform(
             runner.app,
             runner.io,
@@ -2483,12 +2488,13 @@ const Runner = struct {
             // The agent cannot hand one steer back: it gives back all of them.
             .queue_action => |action| {
                 if (action.source == .local) {
-                    if (action.kind != .send or app.composer.editing != .none) return .{};
+                    const sends = action.kind == .send or action.kind == .start;
+                    if (!sends or app.composer.editing != .none) return .{};
                     const queue = app.local_queue() orelse return .{};
                     const index = queue.find(action.key) orelse return .{};
                     return runner.log_prompt(queue.text(index), app.turn_running());
                 }
-                if (action.kind == .send) return .{};
+                if (action.kind == .send or action.kind == .start) return .{};
                 if (app.current() == null) return .{};
                 try runner.log_sent(.clear_queue, "{\"type\":\"clear_queue\"}");
                 return .{ .command = .clear_queue };
@@ -2612,7 +2618,7 @@ const Runner = struct {
                     try ymir_app.queue_link.edit_local(app, queue, index);
                 },
                 .remove => queue.remove(index, .local),
-                .send => {
+                .send, .start => {
                     if (app.turn_running()) {
                         const arena = runner.arena_state.allocator();
                         const body = queue.text(index);
@@ -2625,7 +2631,7 @@ const Runner = struct {
             }
             return;
         }
-        if (action.kind == .send) return;
+        if (action.kind == .send or action.kind == .start) return;
         const q = &app.pending;
         const i = q.find(action.key) orelse return;
         const arena = runner.arena_state.allocator();
@@ -2686,6 +2692,25 @@ const Runner = struct {
         };
         try app.paths.receive(app.gpa, found.paths);
     }
+    /// `perform` on the real host while `refuse-items` waits: a read of older items carries the
+    /// cursor 0, which the host refuses.
+    fn perform_refused(runner: *Runner, real: *HostConnection) void {
+        const app = runner.app;
+        const arena = runner.arena_state.allocator();
+        const timeline = &app.timeline;
+        const asks = app.intent == .older_items and app.intent.older_items == .session;
+        const session = app.current() orelse "";
+        const tag: u8 = @backingInt(@as(@TypeOf(app.intent.older_items), .session));
+        const cursor = timeline.history_bytes;
+        const swap = asks and timeline.history_len > 0 and
+            !real.client.has_async_tag_u8(.session_items, session, tag);
+        if (swap) @memset(timeline.history_bytes[0..timeline.history_len], '0');
+        real.perform(app, arena, runner.now_ms());
+        if (!swap) return;
+        timeline.history_bytes = cursor;
+        if (real.client.has_async_tag_u8(.session_items, session, tag)) runner.items_refusals -= 1;
+    }
+
     /// Logs what the frame asks as the agent command it stands for, then does it: on the real
     /// host through the app's link, else here.
     fn perform(runner: *Runner) !void {
@@ -2704,6 +2729,7 @@ const Runner = struct {
             }
         }
         if (runner.real) |real| {
+            if (runner.items_refusals > 0) return runner.perform_refused(real);
             real.perform(app, arena, runner.now_ms());
             return;
         }
@@ -2964,7 +2990,7 @@ const Runner = struct {
                     std.mem.trim(u8, app.composer.text(), " \t\r\n").len != 0)
                 {
                     const session = app.current() orelse return;
-                    return ymir_app.queue_link.enqueue(app, session);
+                    return ymir_app.queue_link.enqueue(app, session, .queue);
                 }
                 const typed_raw = app.composer.text();
                 switch (ymir_app.SandboxView.parse_command(typed_raw)) {
@@ -3020,7 +3046,10 @@ const Runner = struct {
                 }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
                 if (asked.command == .prompt) {
-                    if (app.current()) |cur| app.btw.mark_asked(cur, sent_input.text);
+                    if (app.current()) |cur| {
+                        app.btw.mark_asked(cur, sent_input.text);
+                        ymir_app.queue_link.follow_sent(app, cur);
+                    }
                 }
                 app.composer.sent();
             },
@@ -3032,15 +3061,19 @@ const Runner = struct {
                     std.mem.trim(u8, body, " \t\r\n").len != 0)
                 {
                     const session = app.current() orelse return;
-                    return ymir_app.queue_link.enqueue_text(app, session, body);
+                    return ymir_app.queue_link.enqueue_text(app, session, body, .queue);
                 }
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
-                if (app.current()) |cur| app.btw.mark_asked(cur, body);
+                if (app.current()) |cur| {
+                    app.btw.mark_asked(cur, body);
+                    ymir_app.queue_link.follow_sent(app, cur);
+                }
             },
             .retry_turn => {
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
+                if (app.current()) |cur| ymir_app.queue_link.follow_sent(app, cur);
             },
             .respond => {
                 const open = runner.scripted_current() orelse return;
@@ -4406,6 +4439,15 @@ const Runner = struct {
             },
             .place_watch => |item| try runner.place_watch(item.needle, item.tolerance),
             .place_end => |needle| try runner.place_end(needle),
+            .refuse_items => |reads| {
+                if (runner.items_refusals > 0) return runner.fail(
+                    try runner.scratch().print("{d} reads not refused", .{runner.items_refusals}),
+                );
+                runner.items_refusals = reads;
+            },
+            .expect_alerts => |want| if (runner.alerts != want) return runner.fail(
+                try runner.scratch().print("{d} alerts, want {d}", .{ runner.alerts, want }),
+            ),
             .agent_sent => {
                 for (0..runner.sent.len) |index| {
                     try runner.out.print("{s}\n", .{runner.sent_text(@intCast(index))});
@@ -5243,7 +5285,7 @@ test "headless run: btw forks side session, keeps mode, isolates queue" {
     const main_idx = try runner.scripted_add("main", true);
     try runner.open_session(main_idx, .existing);
     try runner.setting_update(main_idx, .session, "mode", "full");
-    try ymir_app.queue_link.enqueue_text(&app, "main", "main row");
+    try ymir_app.queue_link.enqueue_text(&app, "main", "main row", .queue);
     try std.testing.expectEqual(1, app.local_queue().?.count);
     try std.testing.expectEqualStrings(
         "full",
@@ -5308,4 +5350,17 @@ test "headless run: btw forks side session, keeps mode, isolates queue" {
     app.intent = .btw_leave;
     try runner.perform();
     try std.testing.expectEqualStrings("", app.composer.text());
+
+    // A send of the user moves the view to the end, as with a real host.
+    app.view.follow_requested = false;
+    app.composer.set_text("own prompt");
+    app.intent = .{ .submit = .queue };
+    try runner.perform();
+    try std.testing.expectEqualStrings("", app.composer.text());
+    try std.testing.expect(app.view.follow_requested);
+    app.view.follow_requested = false;
+    try app.direct_prompt.appendSlice(gpa, "direct prompt");
+    app.intent = .send_prompt;
+    try runner.perform();
+    try std.testing.expect(app.view.follow_requested);
 }

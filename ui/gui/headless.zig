@@ -435,6 +435,8 @@ pub const CommandKind = enum(u8) {
     @"client-state",
     @"place-watch",
     @"place-end",
+    @"expect-alerts",
+    @"refuse-items",
     @"agent-sent",
     clip,
     include,
@@ -569,6 +571,11 @@ pub const Command = union(enum) {
     place_watch: struct { needle: Span, tolerance: f32 },
     /// `place-end "text"`: frames drew the watched place again, and none drew another one.
     place_end: Span,
+    /// `expect-alerts N`: the window got N attention notices since the script started.
+    expect_alerts: u32,
+    /// `refuse-items N`: the real host refuses the next N `session/items` reads of the open
+    /// session; each goes out with a bad cursor. It fails when an earlier one did not refuse all.
+    refuse_items: u32,
     agent_sent,
     clip,
     /// `advance MS`: the app's clock jumps MS ahead.
@@ -1371,6 +1378,8 @@ fn decode(
             .tolerance = try number_or(f32, args, 1, PLACE_TOLERANCE),
         } },
         .@"place-end" => .{ .place_end = try script.add_text(gpa, argument(args, 0)) },
+        .@"expect-alerts" => .{ .expect_alerts = try number_of(u32, argument(args, 0)) },
+        .@"refuse-items" => .{ .refuse_items = try number_of(u32, argument(args, 0)) },
         .@"agent-sent" => .agent_sent,
         .clip => .clip,
         .advance => .{ .advance = try number_of(u32, argument(args, 0)) },

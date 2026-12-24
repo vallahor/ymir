@@ -301,7 +301,8 @@ Notes on the served methods:
   Optional `workflow` appears on runs with `role` / `agent` `"workflow"` and carries the workflow
   progress from its last `workflow_step` row in `project.db`: `name`, `step` (the 1-based step
   number `n`), `verb` (the step verb enum name), `state` (`pending`, `running`, `done`, `failed`),
-  and `reason` (the failure error text or cause when `state` is `failed`, empty otherwise).
+  and `reason`: the failure error text or cause when `state` is `failed`, otherwise one line about the
+  last ended `check` step when it failed or was skipped, else empty.
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
@@ -652,6 +653,22 @@ both. A string `result.patch` declares a patch; `args.path` selects its optional
 No command name, file extension in stdout, or empty span list changes stdout into source.
 This metadata does not change the text returned to the model.
 
+The `result` of a `codemode` call has these fields when they apply:
+
+| Field | Meaning |
+|---|---|
+| `stop_reason` | Why the call ended before its script did. See the values below. |
+| `error_line` | The line of the code that ran at which the script failed. |
+| `source` | The whole code that ran, only when the server repaired `args.code`. |
+| `resumed` | `true`: the call resumed a kept script; `error_line` is a line of that script. |
+
+When a turn ends with an open tool call of any tool, the call fails with the error `interrupted`
+and a `stop_reason`. `cancelled` (the user) and `steered` (a message) are stops that a person asked
+for. The others are failures: `turn_failed`, `turn_ended`, `backend_ended`, `run_limit`,
+`replaced`, `host_closed` and `host_ended`. An older server gave no `stop_reason` with this error:
+a client then does not know who ended the call. A client shows a reason that it does not know
+as a failure.
+
 ### Code spans
 
 The server colours code; a client only draws. `x-ymir/highlight` is a list of entries
@@ -660,6 +677,7 @@ The server colours code; a client only draws. `x-ymir/highlight` is a list of en
 | `field` | The text | When |
 |---|---|---|
 | `args.code` | a codemode call's script | the language of the script (Lua) |
+| `result.source` | the whole code of a codemode call that the server repaired; replaces `args.code` | the language of the script (Lua) |
 | `output` | numbered `read` lines or declared source output | the grammar of the source path |
 | `result.patch` | a tool's typed patch | the path's grammar, on `+`, `-` and context lines |
 | `x-ymir/nested` | record `index` of a script's `x-ymir/nested` calls (`index` absent: 0) | the grammar of the record's path; offsets in the record's `details.patch` |

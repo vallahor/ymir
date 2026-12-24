@@ -342,6 +342,7 @@ fn expect_fresh_equal(
     defer fresh.deinit(gpa);
     var open_it = incremental.open.iterator(.{});
     while (open_it.next()) |open_row| fresh.set_open(@intCast(open_row), true);
+    fresh.calls_open = incremental.calls_open;
     try fresh.build(gpa, timeline, layout);
     try testing.expectEqual(fresh.line_count(), incremental.line_count());
     for (0..timeline.row_count()) |row_usize| {
@@ -601,9 +602,11 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
     var t: Testing = .init(gpa, .cells(80, 24));
     defer t.deinit();
     const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 9, .user_mark = 2 };
+    // The nested edit shows its own diff in the open list: its parent has no patch yet.
+    view.set_open(1, true);
+    view.calls_open.set(1);
     try view.build(gpa, &timeline, layout);
     try expect_fresh_equal(&view, &timeline, layout);
-    // The nested edit shows its own diff: its parent has no patch yet.
     try testing.expect(count_kind(&view, 2, .diff_add) > 0);
 
     // A streamed delta of the last row: it wraps again in its own place.
@@ -2123,11 +2126,11 @@ fn shows(f: *MarkdownFrame, text: []const u8) !bool {
 }
 
 // reference: headless jump_bottom.txt:12-34 (scrolled up, streamed text does not move the view;
-// the pill goes to the end and follows it again), app_layout.odin:914-920 (a sent prompt
-// follows the end).
+// the pill goes to the end and follows it again). User decision 2026-12-23: a prompt that comes
+// does not move a view that the user scrolled up; the own send does (`queue_link.follow_sent`).
 // no reference test: git ls-tree -r a0301b53d | grep jump_bottom finds no
 // file: the headless script above is not in the reference tree.
-test "timeline follow: scrolled up, new text stays below; Scroll to end and a prompt follow" {
+test "timeline follow: scrolled up, new text and a prompt stay below; at the end both follow" {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
@@ -2155,7 +2158,15 @@ test "timeline follow: scrolled up, new text stays below; Scroll to end and a pr
         \\{"seq":2,"session":"s","type":"item.started","data":{"id":"u2",
         \\ "kind":"user_message","status":"completed","data":{"text":"next prompt"}}}
     );
+    try testing.expect(!try shows(&f, "next prompt"));
+    try click(&f, try label_center(&try f.frame(), "Scroll to end"));
     try testing.expect(try shows(&f, "next prompt"));
+    try testing.expect(!try shows(&f, "Scroll to end"));
+    try apply(&f.timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.started","data":{"id":"u3",
+        \\ "kind":"user_message","status":"completed","data":{"text":"prompt at the end"}}}
+    );
+    try testing.expect(try shows(&f, "prompt at the end"));
     try testing.expect(!try shows(&f, "Scroll to end"));
 }
 test "timeline follow: pointer cursor at bottom and downward wheel keep following streamed text" {
@@ -2424,31 +2435,30 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     defer f.deinit();
     try open_group(&f);
     const closed = try f.record();
-    try testing.expect(std.mem.find(u8, closed, "\"+2 lines\"") != null);
-    try testing.expect(std.mem.find(u8, closed, "local b") == null);
+    _ = try text_at(closed, "\"local a = 1\"");
+    try testing.expect(std.mem.find(u8, closed, "\"local\"") == null);
     try testing.expect(std.mem.find(u8, closed, "more line") == null);
     const header = try label_center(&try f.frame(), "Script");
     try click(&f, header);
     const open = try f.record();
-    try testing.expect(std.mem.find(u8, open, "local b") != null);
-    try testing.expect(std.mem.find(u8, open, "\"+2 lines\"") == null);
+    try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
     try testing.expect(f.ctx.find_tag("markdown_fence") != null);
-    try f.renderer.move_to(f.ctx, "markdown_fence");
+    try show_actions(&f);
+    try click(&f, try Testing.center_of(f.ctx, "code_copy"));
     _ = try f.record();
-    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
     try testing.expectEqualStrings(code, f.renderer.clipboard_text());
     try click(&f, header);
     const again = try f.record();
-    try testing.expect(std.mem.find(u8, again, "local b") == null);
-    try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
+    try testing.expect(std.mem.find(u8, again, "\"local\"") == null);
+    _ = try text_at(again, "\"local a = 1\"");
 }
 
 test "timeline selection: copy the displayed script and its output separately" {
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"x=1\"},\"executed\":\"expanded\"," ++
-            "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
-            "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}," ++
+        // A color at the end keeps the lines before it in one run each.
+        "\"args\":{\"code\":\"x=1\\ny=2\\nz()\"}," ++
+            "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[8,3,5]]}]," ++
             "\"output\":\"\\u001b[32mresult\\u001b[0m\"",
         "completed",
     );
@@ -2459,9 +2469,9 @@ test "timeline selection: copy the displayed script and its output separately" {
     try expect_tool_selection(&f, "x = 1", 0, 5, false);
     // Only the interior bytes of the green span: neither ANSI escapes nor script bytes.
     try expect_tool_selection(&f, "result", 1, 5, true);
-    const drawn = try f.frame();
-    try click(&f, try label_center(&drawn, "Show as executed"));
-    try expect_tool_selection(&f, "expanded", 1, 7, false);
+    try show_actions(&f);
+    try click(&f, try label_center(&try f.frame(), "Show as executed"));
+    try expect_tool_selection(&f, "y=2", 0, 3, false);
     // A mode switch without a pointer press must not reuse the old byte offsets.
     f.view.input_executed.unset(0);
     const sources = f.view.selection_sources(&f.timeline);
@@ -2582,126 +2592,247 @@ fn expect_tool_selection(
     try testing.expect(selected);
 }
 
-// reference: src/gui/app_lua_display_test.odin:37 (the open input shows the display; the Copy
-// button copies the original script, `c.text`, never `c.shown`)
-test "lua display: an open script shows the server's display and Copy keeps the script" {
-    const display = "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
-        "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}";
+/// Scripts wrap their output from the start; this draws its lines uncut, as `w` does.
+fn unwrap_output(f: *MarkdownFrame, row: u32) void {
+    f.view.output_wrap_set.set(row);
+    f.view.output_wrap.unset(row);
+}
+
+/// Scrolls the chat down, with the pointer at `margin`, until the whole box of the output shows.
+fn scroll_to_output(f: *MarkdownFrame, margin: titan.metrics.Point) !void {
+    const list = try tag_box(f, "timeline");
+    for (0..80) |_| {
+        if (f.ctx.find_tag("tool_output") != null) {
+            const box = try tag_box(f, "tool_output");
+            if (box.y + box.height < list.y + list.height - 1) return;
+        }
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 1 } } });
+        for (0..2) |_| _ = try f.frame();
+    }
+    return error.OutputNotShown;
+}
+
+/// Puts the pointer on the title of the code of an open script, which shows its actions.
+fn show_actions(f: *MarkdownFrame) !void {
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "script_section");
+    for (0..2) |_| _ = try f.record();
+}
+
+// The default view is the layout of the script; the switch and Copy give the source that ran.
+test "script card: the layout shows first, the switch and Copy give the exact source" {
+    const code = "local a={1,b=[=x[ k  ]=x]}  -- c\n\n\ttext(a)\n";
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"x=1\"}," ++ display ++ ",\"output\":\"done\"",
+        // `executed` is the server's own form of the statements: it is not the source.
+        "\"args\":{\"code\":\"local a={1,b=[=x[ k  ]=x]}  -- c\\n\\n\\ttext(a)\\n\"}," ++
+            "\"executed\":\"other()\",\"output\":\"done\"",
         "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    for ([_]bool{ false, true, false }) |executed| {
+        _ = try f.record();
+        var shown: std.ArrayList(u8) = .empty;
+        defer shown.deinit(gpa);
+        const source = f.view.input_source(f.timeline.row(0));
+        const text = f.view.selection_text(f.timeline.row(0), source).?;
+        for (f.view.row_lines(0)) |line| {
+            if (line.kind != .code or !line.input) continue;
+            if (shown.items.len > 0) try shown.append(gpa, '\n');
+            try shown.appendSlice(gpa, text[line.start..][0..line.len]);
+        }
+        const expected = if (executed)
+            code
+        else
+            "local a = {\n  1,\n  b = [=x[ k  ]=x]\n} -- c\ntext(a)";
+        // The end of the last line has no line of its own.
+        try testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), shown.items);
+        try show_actions(&f);
+        try click(&f, try Testing.center_of(f.ctx, "code_copy"));
+        _ = try f.record();
+        try testing.expectEqualStrings(code, f.renderer.clipboard_text());
+        const label = if (executed) "Show formatted" else "Show as executed";
+        try click(&f, try label_center(&try f.frame(), label));
+    }
+}
+
+test "script card: a source with a syntax error shows as executed, with no switch" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a={\\nx = = 1\"},\"output\":\"done\"",
+        "failed",
     );
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
     const open = try f.record();
-    // The header keeps the script's first line; the fence shows the display.
-    try testing.expectEqual(1, std.mem.count(u8, open, "\"x = 1\""));
-    try testing.expectEqual(1, std.mem.count(u8, open, "\"x=1\""));
-    try f.renderer.move_to(f.ctx, "markdown_fence");
-    _ = try f.record();
-    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
-    try testing.expectEqualStrings("x=1", f.renderer.clipboard_text());
-    // A display of another script is refused: the script shows as it is.
-    const stale = try std.mem.replaceOwned(
-        u8,
-        gpa,
-        display,
-        "\"source\":\"x=1\"",
-        "\"source\":\"x=2\"",
+    _ = try text_at(open, "x = = 1");
+    // The other actions show, so the switch would show too.
+    try show_actions(&f);
+    const actions = try f.record();
+    _ = try text_at(actions, "\"No wrap\"");
+    try testing.expect(std.mem.find(u8, actions, "Show as executed") == null);
+}
+
+/// The lines of the fence of row 0 that have the bar of a failed statement.
+fn failed_lines(f: *MarkdownFrame) !u32 {
+    const result = try f.frame();
+    const card = try tag_box(f, "markdown_fence");
+    var bars: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind == .text or cmd.box.width != 3 or cmd.box.height < 8) continue;
+        if (cmd.box.y >= card.y and cmd.box.y < card.y + card.height) bars += 1;
+    }
+    return bars;
+}
+
+test "script card: the failed statement has its mark in both views, on all of its lines" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a = 1\\ntext(git{x=1,\\n y=2})\\nb()\"}," ++
+            "\"result\":{\"error_line\":2,\"stopped\":false},\"error\":\"boom\"",
+        "failed",
     );
-    defer gpa.free(stale);
-    const fields = try std.mem.concat(gpa, u8, &.{ "\"args\":{\"code\":\"x=1\"},", stale });
-    defer gpa.free(fields);
-    var g = try MarkdownFrame.init_tool("codemode", fields, "completed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    try show_actions(&f);
+    // text(git{ / x = 1, / y = 2 / })
+    try testing.expectEqual(4, try failed_lines(&f));
+    try click(&f, try label_center(&try f.frame(), "Show as executed"));
+    try testing.expectEqual(2, try failed_lines(&f));
+    // No line is known: no mark.
+    var g = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"text(1)\"},\"result\":{\"error_line\":0},\"error\":\"boom\"",
+        "failed",
+    );
     defer g.deinit();
     try open_group(&g);
     g.view.set_open(0, true);
-    const raw = try g.record();
-    try testing.expectEqual(2, std.mem.count(u8, raw, "\"x=1\""));
-    try testing.expectEqual(0, std.mem.count(u8, raw, "\"x = 1\""));
+    _ = try g.record();
+    try testing.expectEqual(0, try failed_lines(&g));
 }
 
-test "lua display: live running codemode row updates on item.updated before item.completed" {
-    const display = "\"x-ymir/lua_display\":{\"version\":1," ++
-        "\"source\":\"run{cmd=[=[a\\nb]=]}\"," ++
-        "\"text\":\"run {\\n  cmd = [=[a\\nb]=]\\n}\"," ++
-        "\"map\":[[4,0,1],[2,3,1],[3,4,0],[3,5,1],[2,7,1],[10,8,1],[2,17,1]]," ++
-        "\"colors\":[]}";
-    var f = try MarkdownFrame.init_tool(
-        "codemode",
-        "\"args\":{\"code\":\"run{cmd=[=[a\\nb]=]}\"}",
-        "running",
-    );
-    defer f.deinit();
-    try open_group(&f);
-    f.view.set_open(0, true);
-    const before = try f.record();
-    try testing.expect(std.mem.find(u8, before, "run {") == null);
-    try testing.expect(std.mem.find(u8, before, "cmd = [=[a") == null);
-
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const upd_json =
-        "{\"session\":\"s\",\"type\":\"item.updated\",\"data\":{\"item\":\"t\"," ++
-        display ++ "}}";
-    const upd = try std.json.parseFromSliceLeaky(
-        wire.Event,
-        arena,
-        upd_json,
-        .{ .ignore_unknown_fields = true },
-    );
-    try testing.expectEqual(.applied, try f.timeline.apply(arena, upd));
-    try testing.expectEqual(.running, f.timeline.row(0).state);
-    const after = try f.record();
-    try testing.expect(std.mem.find(u8, after, "run {") != null);
-    try testing.expect(std.mem.find(u8, after, "cmd = [=[a") != null);
-    try testing.expect(std.mem.find(u8, after, "b]=]") != null);
-}
-
-// no reference test: user report 2026-12-04, a two-line run script card lost its second
-// line and its closing brace.
-test "lua display: a two-line run script card shows both lines and the closing brace" {
-    // The server's display of `run{cmd=[=[a\nb]=]}` (lua_display_wire.encode).
-    const display = "\"x-ymir/lua_display\":{\"version\":1," ++
-        "\"source\":\"run{cmd=[=[a\\nb]=]}\"," ++
-        "\"text\":\"run {\\n  cmd = [=[a\\nb]=]\\n}\"," ++
-        "\"map\":[[4,0,1],[2,3,1],[3,4,0],[3,5,1],[2,7,1],[10,8,1],[2,17,1]]," ++
-        "\"colors\":[]}";
-    var f = try MarkdownFrame.init_tool(
-        "codemode",
-        "\"args\":{\"code\":\"run{cmd=[=[a\\nb]=]}\"}," ++ display ++
-            ",\"output\":\"done\"",
-        "completed",
-    );
-    defer f.deinit();
-    try open_group(&f);
-    f.view.set_open(0, true);
-    _ = try f.record();
-    const result = try f.frame();
-    const card = try tag_box(&f, "markdown_fence");
-    var shown: std.ArrayList(u8) = .empty;
-    defer shown.deinit(gpa);
-    for (result.commands) |cmd| {
-        if (cmd.kind != .text) continue;
-        if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
-        try shown.appendSlice(gpa, result.bytes(cmd.kind.text.text));
-        try shown.append(gpa, '|');
+test "script card: a stop is quiet, a time limit or a run limit is a failure with its reason" {
+    const Case = struct { result: []const u8, word: ?[]const u8, failure: bool };
+    const cases = [_]Case{
+        .{
+            .result = "\"stop_reason\":\"cancelled\"",
+            .word = "color=muted \"stopped\"",
+            .failure = false,
+        },
+        .{
+            .result = "\"stop_reason\":\"steered\"",
+            .word = "color=muted \"stopped\"",
+            .failure = false,
+        },
+        .{
+            .result = "\"stop_reason\":\"timed_out\"",
+            .word = "color=danger \"timed out\"",
+            .failure = true,
+        },
+        .{
+            .result = "\"stop_reason\":\"run_limit\"",
+            .word = "color=danger \"limit reached\"",
+            .failure = true,
+        },
+        // No reason, a reason of a newer server and a value of another type: a plain failure.
+        .{ .result = "\"stop_reason\":null", .word = null, .failure = true },
+        .{ .result = "\"ms\":1", .word = null, .failure = true },
+        .{ .result = "\"stop_reason\":\"new_reason\"", .word = null, .failure = true },
+        .{ .result = "\"stop_reason\":true", .word = null, .failure = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.result});
+        const fields = try gpa.print(
+            "\"args\":{{\"code\":\"text(1)\"}},\"result\":{{{s}}},\"error\":\"why\"",
+            .{case.result},
+        );
+        defer gpa.free(fields);
+        var f = try MarkdownFrame.init_tool("codemode", fields, "failed");
+        defer f.deinit();
+        _ = try f.record();
+        f.view.set_open(0, true);
+        const drawn = try f.record();
+        errdefer std.debug.print("{s}\n", .{drawn});
+        try testing.expectEqual(case.failure, std.mem.find(u8, drawn, "icon=close") != null);
+        const output = if (case.failure) "color=danger_text \"why\"" else "color=muted \"why\"";
+        try testing.expect(std.mem.find(u8, drawn, output) != null);
+        if (case.word) |word| {
+            try testing.expect(std.mem.find(u8, drawn, word) != null);
+        } else for ([_][]const u8{ "stopped", "timed out", "limit reached" }) |word| {
+            try testing.expect(std.mem.find(u8, drawn, word) == null);
+        }
     }
-    try testing.expect(std.mem.find(u8, shown.items, "run {|") != null);
-    try testing.expect(std.mem.find(u8, shown.items, "cmd = [=[a|") != null);
-    try testing.expect(std.mem.find(u8, shown.items, "|b]=]|") != null);
-    try testing.expect(std.mem.find(u8, shown.items, "|}|") != null);
-    // Copy keeps the script's bytes.
-    try f.renderer.move_to(f.ctx, "markdown_fence");
-    _ = try f.record();
-    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
-    try testing.expectEqualStrings(
-        "run{cmd=[=[a\nb]=]}",
-        f.renderer.clipboard_text(),
+}
+
+test "script card: an old call that the end of its turn closed does not say who stopped it" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"text(1)\"},\"error\":\"interrupted\"",
+        "failed",
     );
+    defer f.deinit();
+    const drawn = try f.record();
+    try testing.expect(std.mem.find(u8, drawn, "\"stopped\"") == null);
+    try testing.expect(std.mem.find(u8, drawn, "color=danger \"failed\"") != null);
+    // The header has its chevron with no pointer on the row.
+    try testing.expect(std.mem.find(u8, drawn, "icon=chevron_right") != null);
+}
+
+test "script card: an open script whose layout was dropped has its code when it comes back" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const count: u32 = timeline_view.LUA_DISPLAYS_MAX + 12;
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try json.writer.writeAll("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1},\"items\":[");
+    // A failed call is not folded into a group.
+    for (0..count) |index| try json.writer.print(
+        "{s}{{\"id\":\"t{d}\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{{" ++
+            "\"tool\":\"codemode\",\"args\":{{\"code\":\"local code_{d}={{1}}\"}}," ++
+            "\"error\":\"why\"}}}}",
+        .{ if (index == 0) "" else ",", index, index },
+    );
+    try json.writer.writeAll("]}");
+    try f.load(json.written());
+    _ = try f.record();
+    for (0..count) |index| f.view.set_open(@intCast(index), true);
+    _ = try f.record();
+    try testing.expect(!f.view.lua_displays.contains(0));
+
+    f.view.goto_row(0);
+    _ = try f.record();
+    const drawn = try f.record();
+    errdefer std.debug.print("{s}\n", .{drawn});
+    // The space is of the layout: the source has none.
+    try testing.expect(std.mem.find(u8, drawn, "\"code_0 \"") != null);
+    try testing.expect(f.view.lua_displays.count() <= timeline_view.LUA_DISPLAYS_MAX);
+}
+
+test "script card: a script is laid out once for each source, not for each frame" {
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(gpa);
+    try code.appendSlice(gpa, "\"args\":{\"code\":\"");
+    for (0..2000) |i| try code.print(gpa, "text({d})\\n", .{i});
+    try code.appendSlice(gpa, "\"},\"output\":\"done\"");
+    var f = try MarkdownFrame.init_tool("codemode", code.items, "completed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    const shown = f.view.lua_displays.getPtr(0) orelse return error.NoLayout;
+    try testing.expectEqual(2000, std.mem.count(u8, shown.script.text, "\n") + 1);
+    // A new layout would not have this range, so it shows that the entry stays.
+    const marker: ymir_client.lua_format.Range = .{ .start = 7, .end = 9 };
+    shown.failed.set(.formatted, marker);
+    for (0..3) |_| _ = try f.record();
+    const after = f.view.lua_displays.getPtr(0) orelse return error.NoLayout;
+    try testing.expectEqualDeep(@as(?@TypeOf(marker), marker), after.failed.get(.formatted));
 }
 
 /// A codemode row with a script of two lines, an output, and one nested edit whose patch has
@@ -2741,7 +2872,7 @@ test "tool card: a click on a patch's hidden-line count shows the patch, not the
     const shown = try f.record();
     try testing.expect(std.mem.find(u8, shown, "\"x30\"") != null);
     try testing.expect(std.mem.find(u8, shown, "more lines") == null);
-    try testing.expect(std.mem.find(u8, shown, "local b") == null);
+    try testing.expect(std.mem.find(u8, shown, "\"local\"") == null);
     try testing.expect(std.mem.find(u8, shown, "Build Summary") == null);
 }
 
@@ -2800,7 +2931,7 @@ test "tool card: a click on a patched script row's line still opens the whole ro
     try open_group(&f);
     try click(&f, try label_center(&try f.frame(), "Script"));
     const open = try f.record();
-    try testing.expect(std.mem.find(u8, open, "local b") != null);
+    try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
     try testing.expect(std.mem.find(u8, open, "Build Summary") != null);
     try testing.expect(std.mem.find(u8, open, "\"x30\"") != null);
     try testing.expect(std.mem.find(u8, open, "more lines") == null);
@@ -2832,37 +2963,37 @@ fn text_at(output: []const u8, text: []const u8) !usize {
     return std.mem.find(u8, output, text) orelse error.TextNotShown;
 }
 
-// The order and the two section titles are the user's decisions in lessons 126 and 132:
-// code, 'Executed calls (N)', 'Output', each collapsible. Calls as dot rows (tool_dot,
-// tool_label, faint title); output surface with Copy and Show all (i18n.odin:862, 2331).
-// reference: src/gui/app_layout.odin:710-731, app_tools.odin:705-731 and 886-915
-test "script card: code, then Executed calls (N) with a dot row per call, then Output" {
+// The titles of the calls and of the output are the user's decisions in lessons 126 and 132; the
+// order and the closed list of calls are the user's decision of 2026-12-23.
+test "script card: Code, then Executed calls (N) that starts closed, then Output" {
     var f = try script_card_frame(2, "one done");
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
     const open = try f.record();
-    const code = try text_at(open, "local a");
+    const code_title = try text_at(open, "\"Code\"");
+    const code = try text_at(open, "\"local\"");
     const calls = try text_at(open, "\"Executed calls (2)\"");
-    const first = try text_at(open, "\"f1.zig\"");
-    const second = try text_at(open, "\"f2.zig\"");
     const title = try text_at(open, "\"Output\"");
     const body = try text_at(open, "\"one done\"");
-    const copy = try text_at(open, "\"Copy\"");
-    try testing.expect(code < calls and calls < first and first < second);
-    try testing.expect(second < title and title < body and body < copy);
-    try testing.expectEqual(2, std.mem.count(u8, open, "icon=dot"));
-    // A short output shows whole: no Show all.
+    try testing.expect(code_title < code and code < calls);
+    try testing.expect(calls < title and title < body);
+    try testing.expectEqual(0, std.mem.count(u8, open, "icon=dot"));
+    // Nothing is cut and the pointer is not on the card: no action shows.
     try testing.expect(std.mem.find(u8, open, "\"Show all\"") == null);
+    try testing.expect(std.mem.find(u8, open, "\"Copy\"") == null);
     try click(&f, try label_center(&try f.frame(), "Executed calls (2)"));
-    const calls_closed = try f.record();
-    try testing.expect(std.mem.find(u8, calls_closed, "\"f1.zig\"") == null);
-    _ = try text_at(calls_closed, "\"one done\"");
+    const calls_open = try f.record();
+    const first = try text_at(calls_open, "\"f1.zig\"");
+    const second = try text_at(calls_open, "\"f2.zig\"");
+    try testing.expect(first < second);
+    try testing.expect(second < try text_at(calls_open, "\"Output\""));
+    try testing.expectEqual(2, std.mem.count(u8, calls_open, "icon=dot"));
+    _ = try text_at(calls_open, "\"one done\"");
     try click(&f, try label_center(&try f.frame(), "Output"));
     const output_closed = try f.record();
     try testing.expect(std.mem.find(u8, output_closed, "\"one done\"") == null);
     _ = try text_at(output_closed, "\"Executed calls (2)\"");
-    try testing.expect(std.mem.find(u8, output_closed, "\"Copy\"") == null);
 }
 
 // reference: src/gui/app_tool_groups.odin:29-31 (groupable: a tool item; its nested calls live
@@ -2880,25 +3011,42 @@ test "script card: the calls of a script that is not in a group stay under it" {
     const closed = try f.record();
     try testing.expect(std.mem.find(u8, closed, "Work · 0 tools") == null);
     try testing.expect(std.mem.find(u8, closed, "Show Work") == null);
-    _ = try text_at(closed, "\"f1.zig\"");
-    _ = try text_at(closed, "\"make\"");
-    try testing.expectEqual(2, std.mem.count(u8, closed, "icon=dot"));
+    // Closed, the line of the script says what its calls did.
+    _ = try text_at(closed, "\"1 command · 1 read\"");
+    try testing.expectEqual(0, std.mem.count(u8, closed, "icon=dot"));
+    f.view.set_open(0, true);
+    f.view.calls_open.set(0);
+    const open = try f.record();
+    _ = try text_at(open, "\"f1.zig\"");
+    _ = try text_at(open, "\"make\"");
+    try testing.expectEqual(2, std.mem.count(u8, open, "icon=dot"));
 }
 
-// reference: src/gui/app_layout.odin:710-716 (NESTED_SHOWN = 8, app_layout.odin:28; a closed row
-// lists its newest calls under "%d earlier calls", i18n.odin:824)
-test "script card: a closed script lists its newest 8 calls under the count of the others" {
+test "script card: an open script lists its newest 8 calls, then the count of the others" {
     var f = try script_card_frame(10, "x");
     defer f.deinit();
-    f.lines = 40;
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1000 }, 1));
+    f.lines = 60;
     try open_group(&f);
+    f.view.set_open(0, true);
     const closed = try f.record();
-    _ = try text_at(closed, "\"2 earlier calls\"");
-    try testing.expect(std.mem.find(u8, closed, "\"f2.zig\"") == null);
-    _ = try text_at(closed, "\"f3.zig\"");
-    _ = try text_at(closed, "\"f10.zig\"");
-    try testing.expectEqual(8, std.mem.count(u8, closed, "icon=dot"));
-    try testing.expect(std.mem.find(u8, closed, "Executed calls") == null);
+    try testing.expectEqual(0, std.mem.count(u8, closed, "icon=dot"));
+    try testing.expect(std.mem.find(u8, closed, "earlier calls") == null);
+    try click(&f, try label_center(&try f.frame(), "Executed calls (10)"));
+    const newest = try f.record();
+    const last = try text_at(newest, "\"f10.zig\"");
+    const others = try text_at(newest, "\"Show 2 earlier calls\"");
+    try testing.expect(last < others and others < try text_at(newest, "\"Output\""));
+    try testing.expect(std.mem.find(u8, newest, "\"f2.zig\"") == null);
+    _ = try text_at(newest, "\"f3.zig\"");
+    try testing.expectEqual(8, std.mem.count(u8, newest, "icon=dot"));
+    try click(&f, try label_center(&try f.frame(), "Show 2 earlier calls"));
+    const all = try f.record();
+    _ = try text_at(all, "\"f1.zig\"");
+    try testing.expectEqual(10, std.mem.count(u8, all, "icon=dot"));
+    try click(&f, try label_center(&try f.frame(), "Show less"));
+    try testing.expectEqual(8, std.mem.count(u8, try f.record(), "icon=dot"));
 }
 
 // reference: src/gui/app_tools.odin:715-718 (taller than TOOL_OUT_MAX_H: Show all, then
@@ -2917,7 +3065,7 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     f.view.set_open(0, true);
     const short = try f.record();
     try testing.expect(std.mem.find(u8, short, "\"Executed calls") == null);
-    _ = try text_at(short, "\"Output\"");
+    _ = try text_at(short, "\"Output · last 16 of 40 lines\"");
     _ = try text_at(short, "\"line 25\"");
     _ = try text_at(short, "\"line 40\"");
     try testing.expect(std.mem.find(u8, short, "\"line 24\"") == null);
@@ -2926,11 +3074,447 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     const full = try f.record();
     _ = try text_at(full, "\"line 1\"");
     _ = try text_at(full, "\"Show less\"");
-    try click(&f, try label_center(&try f.frame(), "Copy"));
+    // The pointer is on the card, so its other actions show too.
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "output_copy"));
+    _ = try f.record();
     // The test renderer keeps the start of a copy.
     const kept = @min(lines.items.len, titan.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(lines.items[0..kept], f.renderer.clipboard_text());
     _ = try text_at(try f.record(), "\"Copied\"");
+}
+
+/// The JSON of a script item: `data` has its fields after `tool`.
+fn script_item(
+    arena: std.mem.Allocator,
+    id: []const u8,
+    status: []const u8,
+    data: []const u8,
+) ![]const u8 {
+    return arena.print("{{\"id\":\"{s}\",\"kind\":\"tool_call\",\"status\":\"{s}\"," ++
+        "\"data\":{{\"tool\":\"codemode\",{s}}}}}", .{ id, status, data });
+}
+
+/// A chat of `items` in a window with room for two open cards.
+fn script_chat(items: []const []const u8) !MarkdownFrame {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    errdefer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 760, .height = 1400 }, 1));
+    f.lines = 80;
+    const arena = f.arena.allocator();
+    try f.load(try arena.print("{{\"snapshot_seq\":1,\"session\":" ++
+        "{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}},\"items\":[{s}]}}", .{
+        try std.mem.join(arena, ",", items),
+    }));
+    return f;
+}
+
+/// How often `text` draws as one run between the heights `top` and `bottom`.
+fn count_text(f: *MarkdownFrame, text: []const u8, top: f32, bottom: f32) !u32 {
+    const drawn = try f.frame();
+    var count: u32 = 0;
+    for (drawn.commands) |cmd| {
+        if (cmd.kind != .text or !std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), text)) continue;
+        if (cmd.box.y >= top and cmd.box.y < bottom) count += 1;
+    }
+    return count;
+}
+
+test "script card: closed, each state is one line, and a failure adds its reason and code" {
+    const Case = struct {
+        status: []const u8,
+        data: []const u8,
+        shows: []const []const u8,
+        hides: []const []const u8 = &.{},
+        lines: u32 = 1,
+    };
+    const code = "\"args\":{\"code\":\"local a = 1\\nfail(a)\"}";
+    const cases = [_]Case{
+        .{
+            .status = "running",
+            .data = code,
+            .shows = &.{ "color=muted \"running\"", "\"local a = 1\"" },
+            .hides = &.{ "icon=close", "icon=square" },
+        },
+        .{
+            .status = "completed",
+            .data = code ++ ",\"output\":\"fine\",\"duration_ms\":1200",
+            .shows = &.{ "\"1.2s\"", "\"local a = 1\"" },
+            .hides = &.{ "script_state", "icon=close", "\"fine\"" },
+        },
+        .{
+            .status = "failed",
+            .data = code ++ ",\"result\":{\"error_line\":2}," ++
+                "\"error\":\"my text\\n\\n[script error]\\nline 2: no a\"",
+            .shows = &.{
+                "color=danger \"failed\"",
+                "icon=close",
+                "color=danger_text \"line 2: no a\"",
+                "role=mono color=text \"fail(a)\"",
+            },
+            .hides = &.{"\"my text\""},
+            .lines = 3,
+        },
+        .{
+            .status = "failed",
+            .data = code ++ ",\"result\":{\"stop_reason\":\"timed_out\"}," ++
+                "\"error\":\"my text\\n\\n[stopped]\\ntimed out after 30 s\"",
+            .shows = &.{
+                "color=danger \"timed out\"",
+                "color=danger_text \"timed out after 30 s\"",
+            },
+            .hides = &.{"\"my text\""},
+            .lines = 2,
+        },
+        .{
+            .status = "failed",
+            .data = code ++ ",\"result\":{\"stop_reason\":\"run_limit\"}," ++
+                "\"error\":\"[stopped]\\nthe run limit\"",
+            .shows = &.{ "color=danger \"limit reached\"", "color=danger_text \"the run limit\"" },
+            .lines = 2,
+        },
+        .{
+            .status = "failed",
+            .data = code ++ ",\"result\":{\"stop_reason\":\"cancelled\"}," ++
+                "\"error\":\"[stopped]\\nby the user\"",
+            .shows = &.{ "color=muted \"stopped\"", "icon=square" },
+            .hides = &.{ "icon=close", "\"by the user\"" },
+        },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var f = try MarkdownFrame.init_tool("codemode", case.data, case.status);
+        defer f.deinit();
+        _ = try f.record();
+        try open_group(&f);
+        const drawn = try f.record();
+        errdefer std.debug.print("{s}\n", .{drawn});
+        for (case.shows) |text| _ = try text_at(drawn, text);
+        for (case.hides) |text| {
+            errdefer std.debug.print("shown: {s}\n", .{text});
+            try testing.expect(std.mem.find(u8, drawn, text) == null);
+        }
+        try testing.expectEqual(case.lines, f.view.row_lines(0).len);
+    }
+}
+
+test "script card: Up and Down stop only on the calls that show" {
+    var f = try script_card_frame(10, "x");
+    defer f.deinit();
+    f.lines = 60;
+    try open_group(&f);
+    f.view.cursor = 0;
+    f.view.key(&f.timeline, .down);
+    // Closed, no call shows: the cursor passes all ten to the end of the chat.
+    try testing.expectEqual(null, f.view.cursor);
+    f.view.key(&f.timeline, .up);
+    try testing.expectEqual(0, f.view.cursor.?);
+    f.view.set_open(0, true);
+    f.view.calls_open.set(0);
+    _ = try f.frame();
+    f.view.key(&f.timeline, .down);
+    try testing.expectEqual(3, f.view.cursor.?);
+    f.view.key(&f.timeline, .up);
+    try testing.expectEqual(0, f.view.cursor.?);
+    // The list closes under the cursor: the script has it.
+    f.view.cursor = 5;
+    f.view.calls_open.unset(0);
+    _ = try f.frame();
+    try testing.expectEqual(0, f.view.cursor.?);
+}
+
+test "script card: the actions show in the one card that has the pointer or the keyboard" {
+    var setup: std.heap.ArenaAllocator = .init(gpa);
+    defer setup.deinit();
+    const data = "\"args\":{\"code\":\"local a={1}\"},\"error\":\"one\\ntwo\"";
+    var f = try script_chat(&.{
+        try script_item(setup.allocator(), "a", "failed", data),
+        try script_item(setup.allocator(), "b", "failed", data),
+    });
+    defer f.deinit();
+    for (0..2) |row| f.view.set_open(@intCast(row), true);
+    for (0..2) |_| _ = try f.record();
+    var heads: [2]f32 = undefined;
+    var head_count: u32 = 0;
+    const drawn = try f.frame();
+    var last_line: titan.metrics.Rect = undefined;
+    for (drawn.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), "Script")) {
+            heads[head_count] = cmd.box.y;
+            head_count += 1;
+        }
+        if (std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), "two")) last_line = cmd.box;
+    }
+    try testing.expectEqual(2, head_count);
+    const end = 1400;
+    const title = try tag_box(&f, "script_section");
+    try testing.expectEqual(0, try count_text(&f, "Copy", 0, end));
+
+    // The last line of the output of the second card.
+    try f.renderer.push(.{ .motion = .{ .position = last_line.center() } });
+    for (0..2) |_| _ = try f.record();
+    try testing.expectEqual(0, try count_text(&f, "Copy", heads[0], heads[1]));
+    try testing.expectEqual(2, try count_text(&f, "Copy", heads[1], end));
+    try testing.expectEqual(1, try count_text(&f, "Show as executed", heads[1], end));
+    try testing.expectEqual(0, try count_text(&f, "S", heads[1], end));
+
+    // The pointer leaves, and the cursor is on the first card.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1390 } } });
+    f.focused = true;
+    f.view.cursor = 0;
+    for (0..2) |_| _ = try f.record();
+    try testing.expectEqual(2, try count_text(&f, "Copy", heads[0], heads[1]));
+    try testing.expectEqual(0, try count_text(&f, "Copy", heads[1], end));
+    for ([_][]const u8{ "E", "S", "C" }) |key| {
+        try testing.expectEqual(1, try count_text(&f, key, heads[0], heads[1]));
+    }
+    // No action moves the title, and each target is 24 px high.
+    try testing.expectEqual(title, try tag_box(&f, "script_section"));
+    try testing.expect((try tag_box(&f, "code_copy")).height >= 24);
+    try testing.expect((try tag_box(&f, "code_copy")).width >= 24);
+}
+
+test "script card: s copies the source, c the output, and an empty output copies nothing" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a={1}\"},\"error\":\"one\\ntwo\"",
+        "failed",
+    );
+    defer f.deinit();
+    f.focused = true;
+    f.view.cursor = 0;
+    f.view.set_open(0, true);
+    _ = try f.record();
+    f.view.key(&f.timeline, .copy_code);
+    _ = try f.record();
+    try testing.expectEqualStrings("local a={1}", f.renderer.clipboard_text());
+    _ = try text_at(try f.record(), "\"Copied\"");
+    f.view.key(&f.timeline, .copy);
+    _ = try f.record();
+    try testing.expectEqualStrings("one\ntwo", f.renderer.clipboard_text());
+
+    var g = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"local a={1}\"},\"output\":\"(no output)\"",
+        "completed",
+    );
+    defer g.deinit();
+    try open_group(&g);
+    g.focused = true;
+    g.view.cursor = 0;
+    g.view.set_open(0, true);
+    const open = try g.record();
+    _ = try text_at(open, "\"Output (none)\"");
+    try testing.expect(std.mem.find(u8, open, "\"(no output)\"") == null);
+    g.view.key(&g.timeline, .copy_code);
+    _ = try g.record();
+    g.view.key(&g.timeline, .copy);
+    _ = try g.record();
+    try testing.expectEqualStrings("local a={1}", g.renderer.clipboard_text());
+}
+
+test "script card: a running script with no output yet has no output section" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"text(1)\"}",
+        "running",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const open = try f.record();
+    _ = try text_at(open, "\"Code\"");
+    try testing.expect(std.mem.find(u8, open, "\"Output") == null);
+}
+
+/// The frame of the running script at the end of the chat, in a window of the final size.
+fn running_script_frame(f: *MarkdownFrame) ![]const u8 {
+    f.renderer.frame_metrics = .pixels(.{ .width = 560, .height = 700 }, 1);
+    f.lines = 32;
+    f.view.key(&f.timeline, .follow);
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
+    for (0..6) |_| _ = try f.record();
+    return f.record();
+}
+
+/// Sends `text` as the next delta of the output of the script `a`; `all` is that output.
+fn add_output(
+    f: *MarkdownFrame,
+    arena: std.mem.Allocator,
+    all: *std.ArrayList(u8),
+    text: []const u8,
+) !void {
+    try apply(&f.timeline, arena, try arena.print(
+        "{{\"session\":\"s\",\"type\":\"item.delta\",\"data\":{{\"item\":\"a\"," ++
+            "\"field\":\"output\",\"offset\":{d},\"text\":{f}}}}}",
+        .{ all.items.len, std.json.fmt(text, .{}) },
+    ));
+    try all.appendSlice(arena, text);
+}
+test "script card: a running script after deltas, scroll and resize draws as in a new view" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const line = "a long output line that wraps in a narrow window, one two three four five six";
+    const code = "\"args\":{\"code\":\"local a={1}\\ntext(a)\"}," ++
+        "\"x-ymir/call_id\":\"c1\",\"output\":\"";
+    const call = "{\"id\":\"n1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":" ++
+        "{\"tool\":\"read\",\"parent\":\"c1\",\"args\":{\"path\":\"a.zig\"}}}";
+    var others: std.ArrayList(u8) = .empty;
+    for (0..60) |n| try others.print(arena, ",{{\"id\":\"m{d}\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"completed\",\"data\":{{\"text\":\"message {d}\"}}}}", .{ n, n });
+    const head = others.items[1..];
+    var all: std.ArrayList(u8) = .empty;
+    try all.appendSlice(arena, line);
+    var f = try script_chat(&.{
+        head,
+        try script_item(arena, "a", "running", code ++ line ++ "\""),
+        call,
+    });
+    defer f.deinit();
+    f.view.groups_open.set(60);
+    f.view.set_open(60, true);
+    f.view.calls_open.set(60);
+    for (0..3) |_| _ = try f.record();
+    for (0..12) |round| {
+        try add_output(&f, arena, &all, try arena.print("\n{d} {s}", .{ round, line }));
+        // The script leaves the window with a delta to come, and shows again.
+        if (round % 3 == 1) f.view.goto_row(0) else f.view.key(&f.timeline, .follow);
+        f.view.calls_open.setValue(60, round % 2 == 1);
+        f.renderer.frame_metrics = .pixels(.{
+            .width = if (round % 4 < 2) 760 else 420,
+            .height = 900,
+        }, 1);
+        f.view.output_wrap_set.set(60);
+        if (round % 2 == 0) f.view.output_wrap.unset(60) else f.view.output_wrap.set(60);
+        _ = try f.record();
+        if (round != 1 and round != 11) continue;
+        // One more delta in the final window, with nothing else that changes the layout.
+        _ = try running_script_frame(&f);
+        try add_output(&f, arena, &all, try arena.print("\nlast {d}", .{round}));
+        const warm = try arena.dupe(u8, try running_script_frame(&f));
+        errdefer std.debug.print("round {d}\n{s}\n", .{ round, warm });
+        _ = try text_at(warm, try arena.print("last {d}", .{round}));
+
+        const output = try arena.print("{f}", .{std.json.fmt(all.items, .{})});
+        var g = try script_chat(&.{
+            head,
+            try script_item(arena, "a", "running", try std.mem.concat(arena, u8, &.{
+                code, output[1..],
+            })),
+            call,
+        });
+        defer g.deinit();
+        g.view.groups_open.set(60);
+        g.view.set_open(60, true);
+        g.view.calls_open.set(60);
+        g.view.output_wrap_set.set(60);
+        g.view.output_wrap.set(60);
+        try testing.expectEqualStrings(try running_script_frame(&g), warm);
+    }
+}
+
+test "script card: after a repair both views show, mark and copy the code of that view" {
+    const raw = "local s = \"a\nb\"\nfail(s)\nc()";
+    const ran = "local s = \"a\\nb\"\nfail(s)\nc()";
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const fields = try arena_state.allocator().print(
+        "\"args\":{{\"code\":{f}}},\"result\":{{\"error_line\":2,\"source\":{f}}}," ++
+            "\"error\":\"(repaired the quotes: 1)\\nboom\"",
+        .{ std.json.fmt(raw, .{}), std.json.fmt(ran, .{}) },
+    );
+    var f = try MarkdownFrame.init_tool("codemode", fields, "failed");
+    defer f.deinit();
+    f.focused = true;
+    f.view.cursor = 0;
+    f.view.set_open(0, true);
+    try show_actions(&f);
+    for ([_][]const u8{ "Show as executed", "Show formatted" }, [_][]const u8{ raw, ran }) |
+        action,
+        copied,
+    | {
+        errdefer std.debug.print("before {s}\n{s}\n", .{ action, f.renderer.recorded() });
+        try testing.expectEqual(1, try failed_lines(&f));
+        const card = try tag_box(&f, "markdown_fence");
+        const drawn = try f.frame();
+        const failed = try label_box(&drawn, "fail");
+        for (drawn.commands) |cmd| {
+            if (cmd.kind == .text or cmd.box.width != 3 or cmd.box.height < 8) continue;
+            if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+            try testing.expect(cmd.box.y <= failed.center().y);
+            try testing.expect(cmd.box.y + cmd.box.height >= failed.center().y);
+        }
+        try testing.expect(std.mem.find(u8, try f.record(), "a\\\\nb") != null);
+        f.view.key(&f.timeline, .copy_code);
+        _ = try f.record();
+        try testing.expectEqualStrings(copied, f.renderer.clipboard_text());
+        try click(&f, try label_center(&try f.frame(), action));
+    }
+}
+
+test "script card: a failed resume call marks no line, its error is of the kept script" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"resume{\\n run='r1',\\n from=2}\"}," ++
+            "\"result\":{\"error_line\":2,\"resumed\":true},\"error\":\"boom\"",
+        "failed",
+    );
+    defer f.deinit();
+    f.view.set_open(0, true);
+    try show_actions(&f);
+    try testing.expectEqual(0, try failed_lines(&f));
+    try click(&f, try label_center(&try f.frame(), "Show as executed"));
+    try testing.expectEqual(0, try failed_lines(&f));
+}
+test "script card: a repair that an older server saved with no source marks no line" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"text(1)\\ntext(2)\"},\"result\":{\"error_line\":2}," ++
+            "\"error\":\"(repaired the quotes: 1)\\none\\ntwo\"",
+        "failed",
+    );
+    defer f.deinit();
+    f.view.set_open(0, true);
+    _ = try text_at(try f.record(), "\"Code · repaired before the run\"");
+    try testing.expectEqual(0, try failed_lines(&f));
+}
+
+test "script card: a shows all of one card, then its limits again with the title in view" {
+    var setup: std.heap.ArenaAllocator = .init(gpa);
+    defer setup.deinit();
+    const arena = setup.allocator();
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendSlice(arena, "\"args\":{\"code\":\"");
+    for (1..41) |n| try data.print(arena, "text({d})\\n", .{n});
+    try data.appendSlice(arena, "\"},\"error\":\"line 1");
+    for (2..201) |n| try data.print(arena, "\\nline {d}", .{n});
+    try data.appendSlice(arena, "\"");
+    var f = try script_chat(&.{
+        try script_item(arena, "a", "failed", data.items),
+        try script_item(arena, "b", "failed", data.items),
+    });
+    defer f.deinit();
+    for (0..2) |row| f.view.set_open(@intCast(row), true);
+    f.view.cursor = 1;
+    const cut = try f.record();
+    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Code · 16 of 40 lines\""));
+    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Output · last 16 of 200 lines\""));
+    const first_lines = f.view.row_lines(0).len;
+    const cut_lines = f.view.row_lines(1).len;
+    f.view.key(&f.timeline, .show_all);
+    _ = try f.record();
+    try testing.expectEqual(first_lines, f.view.row_lines(0).len);
+    try testing.expectEqual(cut_lines + 24 + 184, f.view.row_lines(1).len);
+    f.view.key(&f.timeline, .follow);
+    for (0..2) |_| _ = try f.record();
+    f.view.cursor = 1;
+    f.view.key(&f.timeline, .show_all);
+    _ = try f.record();
+    try testing.expectEqual(cut_lines, f.view.row_lines(1).len);
+    _ = try text_at(try f.record(), "\"Output · last 16 of 200 lines\"");
 }
 
 // reference: src/gui/app_tools.odin:736-748 (a tall output is a box that scrolls, starting
@@ -3077,13 +3661,12 @@ test "script card: vertical bar hides at 16 lines with trailing newline and afte
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
-    _ = try f.record();
-    try click(&f, try label_center(&try f.frame(), "Wrap"));
+    // A script wraps its output from the start.
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
-    _ = try f.record();
+    for (0..2) |_| _ = try f.record();
     try testing.expect(f.ctx.find_tag("output_vbar") != null);
-    try click(&f, try label_center(&try f.frame(), "No wrap"));
+    try click(&f, try Testing.center_of(f.ctx, "output_wrap"));
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.record();
@@ -3106,6 +3689,7 @@ test "script card: a sideways wheel over a wide output moves it without the curs
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
+    unwrap_output(&f, 0);
     const before = try f.record();
     _ = try text_at(before, "BEGIN");
     try f.renderer.move_to(f.ctx, "tool_output");
@@ -3129,6 +3713,7 @@ fn wide_output_frame(wide: *[168]u8) !MarkdownFrame {
     errdefer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
+    unwrap_output(&f, 0);
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.record();
@@ -3192,6 +3777,7 @@ test "script card: a wide output only scrolls vertically when it hides lines" {
         defer f.deinit();
         try open_group(&f);
         f.view.set_open(0, true);
+        unwrap_output(&f, 0);
         _ = try f.record();
         try f.renderer.move_to(f.ctx, "tool_output");
         _ = try f.record();
@@ -4271,19 +4857,20 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
 
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"local a = 1\"},\"executed\":\"text(1)\"," ++
+        "\"args\":{\"code\":\"local a = 1\"}," ++
             "\"output\":\"\\u001b[32mok\\u001b[0m\"",
         "completed",
     );
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
+    try show_actions(&f);
     const first = try f.frame();
     _ = try label_box(&first, "Show as executed");
     _ = try label_box(&first, "ok");
     try click(&f, try label_center(&first, "Show as executed"));
     const second = try f.frame();
-    _ = try label_box(&second, "Show the script");
+    _ = try label_box(&second, "Show formatted");
 }
 
 // reference: src/gui/app_turn_md.odin:14-88, app_msg_actions.odin:84 (Copy turn as Markdown)
@@ -4408,9 +4995,9 @@ test "script card: a long script line wraps inside the card under its indent" {
     // The first row starts after its 4-column indent; a continuation row 2 columns further.
     try testing.expectApproxEqAbs(head.x + 2 * column, tail.x, 0.01);
     // Copy keeps the script's bytes.
-    try f.renderer.move_to(f.ctx, "markdown_fence");
+    try show_actions(&f);
+    try click(&f, try Testing.center_of(f.ctx, "code_copy"));
     _ = try f.record();
-    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
     const code = try std.mem.concat(gpa, u8, &.{
         "edit{path=\"a.zig\", old=[=[\n", line.items, "\n]=]}",
     });
@@ -7100,6 +7687,9 @@ test "tool row marker: nested tool call draws Icon.dot, not circle_dot" {
         "{\"id\":\"r1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{\"tool\":" ++
         "\"read\",\"args\":{\"path\":\"/tmp/m-full122.log\"},\"parent\":\"t\"}}]}");
     _ = try f.frame();
+    f.view.set_open(0, true);
+    f.view.calls_open.set(0);
+    _ = try f.frame();
     var saw_dot = false;
     var saw_circle_dot = false;
     for (f.ctx.commands.items) |cmd| {
@@ -7215,19 +7805,10 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         _ = try f.frame();
         try open_group(&f);
         f.view.set_open(2, true);
+        unwrap_output(&f, 2);
         _ = try f.frame();
         _ = try f.frame();
-        var down_step: usize = 0;
-        while (down_step < 40) : (down_step += 1) {
-            if (f.ctx.find_tag("tool_output") != null and
-                f.ctx.find_tag("output_wrap") != null) break;
-            try f.renderer.push(.{ .wheel = .{
-                .position = list_margin,
-                .delta = .{ .x = 0, .y = 2 },
-            } });
-            _ = try f.frame();
-            _ = try f.frame();
-        }
+        try scroll_to_output(&f, list_margin);
         _ = try f.frame();
         _ = try f.frame();
         try f.renderer.move_to(f.ctx, "tool_output");
@@ -7245,13 +7826,26 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         // 1. Output scrollbar and timeline scrollbar never share x.
         try testing.expect(out_box.x + out_box.width <= vbar_grab_left);
         try testing.expect(out_vbar.x + out_vbar.width < vbar_grab_left);
-        // 2. Footer controls stay clear of the timeline scrollbar and below output_vbar.
+        // 2. The actions of the title stay clear of the timeline scrollbar and above output_vbar.
         try testing.expect(wrap_box.x + wrap_box.width <= vbar_grab_left);
         try testing.expect(all_box.x + all_box.width <= vbar_grab_left);
         try testing.expect(copy_box.x + copy_box.width <= vbar_grab_left);
         try testing.expect(out_vbar.y >= out_box.y);
         try testing.expect(out_vbar.y + out_vbar.height <= out_box.y + out_box.height);
-        try testing.expect(out_vbar.y + out_vbar.height <= wrap_box.y);
+        try testing.expect(wrap_box.y + wrap_box.height <= out_vbar.y);
+        // At the first line of the output the thumb is at its highest.
+        for ([_]f32{ -100, 100 }) |delta| {
+            try f.renderer.push(.{ .wheel = .{
+                .position = out_box.center(),
+                .delta = .{ .x = 0, .y = delta },
+            } });
+            _ = try f.frame();
+            _ = try f.frame();
+            const thumb = try tag_box(&f, "output_vbar");
+            try testing.expect(if (delta < 0) thumb.y < out_vbar.y else thumb.y == out_vbar.y);
+            try testing.expect(thumb.y >= out_box.y);
+            try testing.expect(wrap_box.y + wrap_box.height <= thumb.y);
+        }
 
         // 3. Unwrapped output text is clipped to the left of output_vbar.
         var clip_stack: [16]f32 = undefined;
@@ -7300,7 +7894,8 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         }
         try testing.expect(saw_wrapped);
 
-        // 5. Partial tool output (1 visible line above footer): output_vbar stays inside card.
+        // 5. Partial tool output (its last line shows): output_vbar stays inside the card, and
+        // the title above it is out of the view.
         var step: usize = 0;
         while (step < 40) : (step += 1) {
             const cur = try tag_box(&f, "tool_output");
@@ -7319,10 +7914,9 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         _ = try f.frame();
         if (f.ctx.find_tag("output_vbar")) |id| {
             const short_vbar = f.ctx.box_of(id) orelse return error.BoxNotFound;
-            const short_wrap = try tag_box(&f, "output_wrap");
             try testing.expect(short_vbar.y >= short_out.y);
             try testing.expect(short_vbar.y + short_vbar.height <= short_out.y + short_out.height);
-            try testing.expect(short_vbar.y + short_vbar.height <= short_wrap.y);
+            try testing.expect(f.ctx.find_tag("output_wrap") == null);
         }
     }
 }
@@ -7398,23 +7992,16 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
     f.view.set_open(12, true);
     _ = try f.frame();
     _ = try f.frame();
-    step = 0;
-    while (step < 40) : (step += 1) {
-        if (f.ctx.find_tag("tool_output") != null and
-            f.ctx.find_tag("output_wrap") != null) break;
-        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 2 } } });
-        _ = try f.frame();
-        _ = try f.frame();
-    }
+    try scroll_to_output(&f, margin);
     try testing.expect(f.view.last_first > 0);
     const out_pt = (try tag_box(&f, "tool_output")).center();
 
     // 1. Output starts at bottom (back=0): wheel DOWN over output must chain to outer timeline.
-    const first_before_down = f.view.last_first;
+    const top_before_down = (try tag_box(&f, "tool_output")).y;
     try f.renderer.push(.{ .wheel = .{ .position = out_pt, .delta = .{ .x = 0, .y = 2 } } });
     _ = try f.frame();
     _ = try f.frame();
-    try testing.expect(f.view.last_first > first_before_down);
+    try testing.expect((try tag_box(&f, "tool_output")).y < top_before_down);
 
     // 2. Wheel UP over output scrolls output up only; outer timeline stays fixed.
     const out_pt2 = (try tag_box(&f, "tool_output")).center();
@@ -7434,10 +8021,11 @@ test "timeline scroll: tool output wheel chains to outer timeline at top and bot
 
     // 4. Output is now at top: wheel UP over output must chain to outer timeline.
     f.renderer.clock_ms += 300; // A pause ends the wheel gesture.
+    const top_before_up = (try tag_box(&f, "tool_output")).y;
     try f.renderer.push(.{ .wheel = .{ .position = out_pt2, .delta = .{ .x = 0, .y = -2 } } });
     _ = try f.frame();
     _ = try f.frame();
-    try testing.expect(f.view.last_first < first_fixed);
+    try testing.expect((try tag_box(&f, "tool_output")).y > top_before_up);
 
     // 5. Wheel DOWN over output scrolls output down only; outer timeline stays fixed.
     const out_pt3 = (try tag_box(&f, "tool_output")).center();
@@ -7596,9 +8184,11 @@ test "timeline scroll: Choices.exchange keeps script flags and folds across shif
     // Expand script s_2 (row 4) and toggle script flags with no frame before exchange.
     f.view.set_open(4, true);
     f.view.output_full.set(4);
-    f.view.calls_closed.set(4);
+    f.view.calls_open.set(4);
     f.view.output_closed.set(4);
     f.view.input_executed.set(4);
+    const script_sets = .{ "calls_full", "code_closed", "code_full" };
+    inline for (script_sets) |name| @field(f.view, name).set(4);
 
     // Exchange choices out (simulating switch away), reset live view, then restore.
     var saved: timeline_view.Choices = .{};
@@ -7623,14 +8213,19 @@ test "timeline scroll: Choices.exchange keeps script flags and folds across shif
     // Script s_2's expanded/show flags remapped to row 1 and cleared from stale row 4.
     try testing.expect(f.view.open.isSet(1));
     try testing.expect(f.view.output_full.isSet(1));
-    try testing.expect(f.view.calls_closed.isSet(1));
+    try testing.expect(f.view.calls_open.isSet(1));
     try testing.expect(f.view.output_closed.isSet(1));
     try testing.expect(f.view.input_executed.isSet(1));
     try testing.expect(!f.view.open.isSet(4));
     try testing.expect(!f.view.output_full.isSet(4));
-    try testing.expect(!f.view.calls_closed.isSet(4));
+    try testing.expect(!f.view.calls_open.isSet(4));
     try testing.expect(!f.view.output_closed.isSet(4));
     try testing.expect(!f.view.input_executed.isSet(4));
+    inline for (script_sets) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        try testing.expect(@field(f.view, name).isSet(1));
+        try testing.expect(!@field(f.view, name).isSet(4));
+    }
 
     // Prepending older turn 1 shifts turn 2 back to relative turn 2 and s_2 back to row 4.
     try f.load(try make_turns(arena, 1, 4));
@@ -7643,6 +8238,11 @@ test "timeline scroll: Choices.exchange keeps script flags and folds across shif
     try testing.expect(f.view.open.isSet(4));
     try testing.expect(f.view.output_full.isSet(4));
     try testing.expect(!f.view.open.isSet(1));
+    inline for (script_sets) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        try testing.expect(@field(f.view, name).isSet(4));
+        try testing.expect(!@field(f.view, name).isSet(1));
+    }
 }
 
 test "timeline scroll: mid-history anchor survives tail shift and evicts cleanly" {
@@ -8070,16 +8670,10 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
     _ = try f.frame();
     try open_group(&f);
     f.view.set_open(0, true);
+    unwrap_output(&f, 0);
     _ = try f.frame();
     _ = try f.frame();
-    var seek: usize = 0;
-    while (seek < 40) : (seek += 1) {
-        if (f.ctx.find_tag("tool_output") != null and
-            f.ctx.find_tag("output_wrap") != null) break;
-        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 2 } } });
-        _ = try f.frame();
-        _ = try f.frame();
-    }
+    try scroll_to_output(&f, margin);
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.frame();
 
@@ -8190,18 +8784,11 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
 
     // 3. Partial top clip: wheeling past the bottom of tool_output chains to the timeline
     // while keeping the pointer over the card; output_vbar stays visible on that very frame,
-    // fits inside the shrunken card height, and clears both the footer and chat vbar.
+    // fits inside the shrunken card height, and clears the chat vbar; the title is out of view.
     try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -500 } } });
     _ = try f.frame();
     _ = try f.frame();
-    var step: usize = 0;
-    while (step < 40) : (step += 1) {
-        if (f.ctx.find_tag("tool_output") != null and
-            f.ctx.find_tag("output_wrap") != null) break;
-        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 1 } } });
-        _ = try f.frame();
-        _ = try f.frame();
-    }
+    try scroll_to_output(&f, margin);
     const full_out = try tag_box(&f, "tool_output");
     // Near the top edge: the card moves up under the pointer, which stays over the output.
     const over_out: titan.Point = .{ .x = full_out.center().x, .y = full_out.y + 4 };
@@ -8225,11 +8812,10 @@ test "timeline vbar: output_vbar stays clear on resize, partial top clip, and in
     try testing.expect(clipped_out.height < full_out.height);
     const clipped_out_vbar = try tag_box(&f, "output_vbar");
     const clipped_vbar = try tag_box(&f, "vbar_thumb");
-    const clipped_wrap = try tag_box(&f, "output_wrap");
     try testing.expect(clipped_out_vbar.y >= clipped_out.y);
     try testing.expect(clipped_out_vbar.y + clipped_out_vbar.height <=
         clipped_out.y + clipped_out.height);
-    try testing.expect(clipped_out_vbar.y + clipped_out_vbar.height <= clipped_wrap.y);
+    try testing.expect(f.ctx.find_tag("output_wrap") == null);
     try testing.expect(clipped_out_vbar.x + clipped_out_vbar.width < clipped_vbar.x - 3);
 }
 
@@ -8427,8 +9013,7 @@ test "timeline_view: P2 cache eviction preserves on-screen markdown grids and sc
         try sbuf.writer.print(
             "{{\"id\":\"c{d}\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
                 "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"x=1\"}}," ++
-                "\"x-ymir/lua_display\":{{\"version\":1,\"source\":\"x=1\",\"text\":\"x = 1\"," ++
-                "\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}},\"output\":\"done\"}}}}",
+                "\"output\":\"done\"}}}}",
             .{i},
         );
     }

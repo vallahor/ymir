@@ -2193,9 +2193,9 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     defer h.deinit();
 
     var pty: Pty = undefined;
-    try pty.open(120, 46);
+    try pty.open(120, 60);
     defer pty.close();
-    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 46 }) };
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 60 }) };
     defer screen.terminal.deinit(gpa);
     var stream = screen.terminal.vtStream();
     defer stream.deinit();
@@ -2280,19 +2280,14 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     try wait_for_text_event(&screen, &stream, &pty, &tui, "err8");
     try vt_expect_no_inverse(&screen.terminal, 34);
 
-    // 1. Codemode card: 3 calls + 142ms, 4-line collapsed Lua, nested tree children.
-    try testing.expect(vt_find_ascii(&screen.terminal, "codemode") != null);
-    try testing.expect(vt_find_ascii(&screen.terminal, "3 calls") != null);
-    try testing.expect(vt_find_ascii(&screen.terminal, "142ms") != null);
-    const lua_kw = vt_find_ascii(&screen.terminal, "local") orelse return error.MissingLuaKw;
-    try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x19, 0x13, 0x19);
-    try vt_expect_fg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0xa1, 0x49, 0x5c);
-    try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") != null);
-    try testing.expect(vt_find_ascii(&screen.terminal, "\"line5\"") == null);
+    // 1. The closed script card says what the script did, with no code and no calls.
+    try testing.expect(vt_find_ascii(&screen.terminal, "Script") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "1 edit") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "1 failed call") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "1 read") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "local b") == null);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) == null);
     try testing.expect(vt_find_ascii(&screen.terminal, "Ctrl+O to expand") != null);
-    // Nested children use tree connectors (├─ U+251C, └─ U+2514), not flat col-0 peers.
-    try testing.expect(vt_find_codepoint(&screen.terminal, 0x251C) != null);
-    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null);
 
     // 2. Standalone read output: collapsed to 6 lines + output highlight span.
     const rd_kw = vt_find_ascii(&screen.terminal, "pub") orelse return error.MissingReadKw;
@@ -2328,6 +2323,16 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     try write_all(pty.master, "\x0f");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "err1");
     try testing.expect(vt_find_ascii(&screen.terminal, "r_line8") != null);
+    // The open script card has the formatted Lua with its colors, then its calls as a tree
+    // (├─ U+251C, └─ U+2514).
+    const lua_kw = vt_find_ascii(&screen.terminal, "local b") orelse return error.MissingLuaKw;
+    const lua_path = vt_find_ascii(&screen.terminal, "path = ") orelse return error.MissingLua;
+    try testing.expectEqual(lua_path.y + 2, lua_kw.y);
+    try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x12, 0x11, 0x12);
+    try vt_expect_fg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0xa1, 0x49, 0x5c);
+    try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") != null);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x251C) != null);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null);
     try write_all(pty.master, "\x0f");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "err1");
 
@@ -2390,7 +2395,7 @@ test "tui u2 tools: 80x24 single-child codemode dedup and failed codemode error"
         "{\"id\":\"cm_err\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{" ++
         "\"tool\":\"codemode\",\"duration_ms\":9," ++
         "\"args\":{\"code\":\"bad()\"}," ++
-        "\"error\":\"attempt to call nil\\nstack 2\\nstack 3\\nstack 4\\n" ++
+        "\"error\":\"[script error]\\nattempt to call nil\\nstack 2\\nstack 3\\nstack 4\\n" ++
         "stack 5\\nstack 6\\nstack 7\\nstack 8\"}}]}}";
     try exchange(peer, arena, .@"session/subscribe", snap);
     try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_t80", "Tools80"));
@@ -2409,9 +2414,9 @@ test "tui u2 tools: 80x24 single-child codemode dedup and failed codemode error"
     try wait_for_text_event(&screen, &stream, &pty, &tui, "attempt to call nil");
     try vt_expect_no_inverse(&screen.terminal, 18);
 
-    // Single-child codemode groups child under the card without repeating the command text.
+    // The closed line of a script with one call has the command, and no row repeats it.
     try testing.expectEqual(@as(usize, 1), vt_count_ascii(&screen.terminal, "asdf current"));
-    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null); // └─
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) == null); // └─
 
     // Failed codemode displays the first line of the error in danger_text (#ab8386).
     const err_pos = vt_find_ascii(&screen.terminal, "attempt to call nil") orelse
@@ -3513,6 +3518,221 @@ test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T 
     try rig.quit();
 }
 
+const SCRIPT_CODE = "local a = 1\\ntext(git{x=1,\\n\\ty=2})\\nb()";
+
+/// Sends a script item with `fields` after its code, and one call that it made.
+fn send_script(
+    rig: *RequestRig,
+    id: []const u8,
+    status: enum { completed, failed, running },
+    fields: []const u8,
+) !void {
+    const arena = rig.arena_state.allocator();
+    const kind = if (status == .running) "item.started" else "item.completed";
+    try rig.event(kind, try arena.print(
+        "{{\"id\":\"{s}\",\"kind\":\"tool_call\",\"status\":\"{t}\",\"data\":{{" ++
+            "\"tool\":\"codemode\",\"args\":{{\"code\":\"{s}\"}}{s}}}}}",
+        .{ id, status, SCRIPT_CODE, fields },
+    ));
+    try rig.event("item.completed", try arena.print(
+        "{{\"id\":\"{s}_call\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{{" ++
+            "\"tool\":\"read\",\"parent\":\"{s}\",\"args\":{{\"path\":\"a.zig\"}}}}}}",
+        .{ id, id },
+    ));
+}
+
+/// Every cell of `row` in the box has the tint of a removed line; the last column of the screen
+/// is not part of the chat.
+fn expect_tinted_row(rig: *RequestRig, row: u16, tinted: bool) !void {
+    for (2..rig.screen.terminal.cols - 1) |column| {
+        const x: u16 = @intCast(column);
+        if (tinted) {
+            try vt_expect_bg_rgb(&rig.screen.terminal, x, row, 0x2e, 0x15, 0x1b);
+        } else try vt_expect_bg_rgb(&rig.screen.terminal, x, row, 0x12, 0x11, 0x12);
+    }
+}
+
+test "tui script card: 80x24 layout, switch, wrap, copy and the failed statement" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const long = "boom " ++ "one two three four five six seven " ++
+        "one two three four five six seven END";
+    try send_script(&rig, "s1", .failed, ",\"duration_ms\":1200," ++
+        "\"result\":{\"error_line\":2},\"error\":\"[script error]\\nno x\\n" ++ long ++ "\"");
+    try rig.wait_for("  ▌   y = 2 …");
+    const terminal = &rig.screen.terminal;
+    // The preview of the closed card has one color, with no syntax colors on the tint.
+    const closed = vt_find_ascii(terminal, "text(git{") orelse return error.MissingPreview;
+    try testing.expect(vt_find_ascii(terminal, "local a") == null);
+    const ink = vt_cell_style(terminal, closed.x, closed.y).fg_color.value();
+    for (0..3) |row| {
+        const y = closed.y + @as(u16, @intCast(row));
+        try expect_tinted_row(&rig, y, true);
+        const x = closed.x + @as(u16, if (row == 0) 5 else 2);
+        try testing.expectEqual(ink, vt_cell_style(terminal, x, y).fg_color.value());
+    }
+    try write_all(rig.pty.master, "\x0f");
+    // The hints are the card's last row: the frame is complete when they show.
+    try rig.wait_for("Alt+W wrap · Alt+C copy code");
+    const head = vt_find_ascii(terminal, "Script") orelse return error.MissingCard;
+    try testing.expectEqualStrings(
+        "≡ Script  Read a.zig                                         failed · 1.2s ✗ ▾\n" ++
+            "    no x\n" ++
+            "  Code\n" ++
+            "    local a = 1\n" ++
+            "  ▌ text(git{\n" ++
+            "  ▌   x = 1,\n" ++
+            "  ▌   y = 2\n" ++
+            "  ▌ })\n" ++
+            "    b()\n" ++
+            "  Executed calls (1)\n" ++
+            "  └─ • read a.zig\n" ++
+            "  Output\n" ++
+            "    [script error]\n" ++
+            "    no x\n" ++
+            "    boom one two three four five six seven one two three four five six seven E…\n" ++
+            "                              Alt+E as executed · Alt+W wrap · Alt+C copy code\n",
+        try rig.card_rows(head.y, head.y + 15),
+    );
+    for (3..9) |row| {
+        try expect_tinted_row(&rig, head.y + @as(u16, @intCast(row)), row >= 4 and row <= 7);
+    }
+    try vt_expect_fg_rgb(terminal, 4, head.y + 1, 171, 131, 134);
+    try vt_expect_fg_rgb(terminal, 4, head.y + 14, 171, 131, 134);
+
+    // The source as it ran, with the same statement marked, and a long line on two rows.
+    try write_all(rig.pty.master, "\x1be\x1bw");
+    try rig.wait_for("Alt+E formatted · Alt+W no wrap · Alt+C copy code");
+    try testing.expectEqualStrings(
+        "  Code\n" ++
+            "    local a = 1\n" ++
+            "  ▌ text(git{x=1,\n" ++
+            "  ▌     y=2})\n" ++
+            "    b()\n" ++
+            "  Executed calls (1)\n" ++
+            "  └─ • read a.zig\n" ++
+            "  Output\n" ++
+            "    [script error]\n" ++
+            "    no x\n" ++
+            "    boom one two three four five six seven one two three four five six seven EN\n" ++
+            "    D\n" ++
+            "                             Alt+E formatted · Alt+W no wrap · Alt+C copy code\n",
+        try rig.card_rows(head.y + 2, head.y + 14),
+    );
+
+    // Copy gives the bytes that ran, in either view: the server repaired nothing.
+    const source = "local a = 1\ntext(git{x=1,\n\ty=2})\nb()";
+    var buffer: [128]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&buffer, source);
+    try write_all(rig.pty.master, "\x1be\x1bc");
+    try rig.wait_for("Copied the last script");
+    try testing.expect(std.mem.find(u8, rig.screen.clipboard(), encoded) != null);
+    try rig.wait_for("Alt+E as executed");
+    try rig.quit();
+}
+
+test "tui script card: after a repair both views show, mark and copy the code of that view" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const raw = "local s = \"a\nb\"\nfail(s)\nc()";
+    const ran = "local s = \"a\\nb\"\nfail(s)\nc()";
+    try rig.event("item.completed", try rig.arena_state.allocator().print(
+        "{{\"id\":\"s1\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{{" ++
+            "\"tool\":\"codemode\",\"args\":{{\"code\":{f}}}," ++
+            "\"result\":{{\"error_line\":2,\"source\":{f}}},\"error\":\"boom\"}}}}",
+        .{ std.json.fmt(raw, .{}), std.json.fmt(ran, .{}) },
+    ));
+    try rig.wait_for("failed ✗ ▸");
+    try write_all(rig.pty.master, "\x0f");
+    const terminal = &rig.screen.terminal;
+    const views = [_]struct { hint: []const u8, copied: []const u8 }{
+        .{ .hint = "Alt+E as executed", .copied = raw },
+        .{ .hint = "Alt+E formatted", .copied = ran },
+    };
+    for (views, 0..) |view, index| {
+        errdefer std.debug.print("{s}\n", .{view.hint});
+        if (index > 0) try write_all(rig.pty.master, "\x1be");
+        try rig.wait_for(view.hint);
+        _ = vt_find_ascii(terminal, "local s = \"a\\nb\"") orelse return error.NotTheCodeThatRan;
+        try testing.expectEqual(null, vt_find_ascii(terminal, "c()  ▌"));
+        const failed = vt_find_ascii(terminal, "fail(s)") orelse return error.NoFailedLine;
+        try expect_tinted_row(&rig, failed.y, true);
+        try expect_tinted_row(&rig, failed.y - 1, false);
+        try expect_tinted_row(&rig, failed.y + 1, false);
+        var buffer: [128]u8 = undefined;
+        const encoded = std.base64.standard.Encoder.encode(&buffer, view.copied);
+        try write_all(rig.pty.master, "\x1bc");
+        for (0..200) |_| {
+            if (std.mem.find(u8, rig.screen.clipboard(), encoded) != null) break;
+            try rig.wait_for(view.hint);
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.NotCopied;
+    }
+    try rig.quit();
+}
+test "tui script card: a stop is quiet, a time limit or a run limit is a failure" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const Case = struct { reason: []const u8, header: []const u8, failure: bool };
+    const cases = [_]Case{
+        .{ .reason = "\"cancelled\"", .header = "stopped ■ ▸", .failure = false },
+        .{ .reason = "\"steered\"", .header = "stopped ■ ▸", .failure = false },
+        .{ .reason = "\"timed_out\"", .header = "timed out ✗ ▸", .failure = true },
+        .{ .reason = "\"run_limit\"", .header = "limit reached ✗ ▸", .failure = true },
+        // A reason of a newer server, and none: a plain failure.
+        .{ .reason = "\"new_reason\"", .header = "failed ✗ ▸", .failure = true },
+        .{ .reason = "null", .header = "failed ✗ ▸", .failure = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.reason});
+        var rig: RequestRig = undefined;
+        try rig.start();
+        defer rig.deinit();
+        const fields = try rig.arena_state.allocator().print(
+            ",\"result\":{{\"stop_reason\":{s}}},\"error\":\"why\"",
+            .{case.reason},
+        );
+        try send_script(&rig, "s1", .failed, fields);
+        try rig.wait_for(case.header);
+        // Only a failure says why below the closed line; the output of a stop is in the open card.
+        const terminal = &rig.screen.terminal;
+        try testing.expectEqual(case.failure, vt_find_ascii(terminal, "why") != null);
+        if (!case.failure) try write_all(rig.pty.master, "\x0f");
+        try rig.wait_for("why");
+        const at = vt_find_ascii(terminal, "why") orelse return error.MissingOutput;
+        const color = vt_cell_style(terminal, at.x, at.y).fg_color.value();
+        const danger = color == .rgb and
+            color.rgb.r == 171 and color.rgb.g == 131 and color.rgb.b == 134;
+        try testing.expectEqual(case.failure, danger);
+        try rig.quit();
+    }
+}
+
+test "tui script card: a call that passes, runs or was stopped has no failure mark" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try send_script(&rig, "s1", .completed, ",\"output\":\"done\"");
+    try rig.wait_for("✓ ▸");
+    const stop = ",\"result\":{\"stop_reason\":\"cancelled\"},\"error\":\"interrupted\"";
+    try send_script(&rig, "s2", .failed, stop);
+    try rig.wait_for("stopped ■ ▸");
+    try send_script(&rig, "s3", .running, "");
+    try rig.wait_for("… ▸");
+    const shown = try rig.card_rows(0, REQUEST_ROWS);
+    try testing.expect(std.mem.find(u8, shown, "✗") == null);
+    try testing.expect(std.mem.find(u8, shown, "▌ text(") == null);
+    try rig.quit();
+}
+
 test "tui reasoning: 80x24 live thinking, redacted thinking, and codemode turn with duration" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3563,7 +3783,7 @@ test "tui reasoning: 80x24 live thinking, redacted thinking, and codemode turn w
             "\"args\":{\"code\":\"read{path='ui/tui/screen.zig'}\"},\"output\":\"ok\"}}}}\n",
     );
     try rig.wait_for("▸ Thinking (5s) · Checking build graph");
-    try rig.wait_for("codemode");
+    try rig.wait_for("Script");
 
     // 4. Redacted/empty completed reasoning followed by an assistant answer renders duration.
     try send(

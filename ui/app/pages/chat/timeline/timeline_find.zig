@@ -377,7 +377,12 @@ pub const Find = struct {
         // scrolls the output's box to the hit (src/gui/app_tools.odin:733-738).
         if (find.go and !view.output_full.isSet(row)) {
             for (view.row_lines(row)) |line| {
-                if (line.kind != .output_bar or line.len == 0) continue;
+                const is_cut = switch (line.kind) {
+                    .output_bar => line.len > 0,
+                    .section => line.section == .output and line.more,
+                    else => false,
+                };
+                if (!is_cut) continue;
                 view.output_full.set(row);
                 view.check_from = @min(view.check_from, row);
                 ctx.refresh(@src());
