@@ -10647,7 +10647,8 @@ test "steer: pending steer tail states and equal rect at delivery" {
                 try testing.expect(f.ctx.find_tag("pending_steer_down") != null);
             }
 
-            // State 2: single pending steer marked offered via wire handoff -> no actions.
+            // State 2: single pending steer marked offered via wire handoff -> still not read yet,
+            // with Back to queue and Edit actions (no Move buttons when only 1 steer).
             try q.load(gpa, &.{
                 .{ .id = "st_1", .text = case.text, .mode = .steer, .handoff = .offered },
             });
@@ -10655,9 +10656,9 @@ test "steer: pending steer tail states and equal rect at delivery" {
             _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
             _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe2);
             const rec2 = f.renderer.recorded();
-            try testing.expect(std.mem.find(u8, rec2, "Steer · sent to the agent") != null);
-            try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
-            try testing.expect(f.ctx.find_tag("pending_steer_edit") == null);
+            try testing.expect(std.mem.find(u8, rec2, "Steer · not read yet") != null);
+            try testing.expect(f.ctx.find_tag("pending_steer_back") != null);
+            try testing.expect(f.ctx.find_tag("pending_steer_edit") != null);
             try testing.expect(f.ctx.find_tag("pending_steer_up") == null);
 
             const pending_id = f.ctx.find_tag("pending_steer_bubble") orelse
@@ -10679,7 +10680,6 @@ test "steer: pending steer tail states and equal rect at delivery" {
             _ = try titan.renderer.run_frame(f.ctx, &f.renderer, probe3);
             const rec3 = f.renderer.recorded();
             try testing.expect(std.mem.find(u8, rec3, "Steer · not read yet") == null);
-            try testing.expect(std.mem.find(u8, rec3, "Steer · sent to the agent") == null);
             try testing.expect(std.mem.find(u8, rec3, "Steer") != null);
             try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
             const delivered_id = f.ctx.find_tag("user_bubble") orelse

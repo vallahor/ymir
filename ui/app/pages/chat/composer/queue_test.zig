@@ -2165,3 +2165,45 @@ test "queue: remote edit preserves before slot, images, Escape via late_keys, an
         &.{ "queue/cancel", "s_1", "s_3" },
     });
 }
+
+test "queue: Send now and Back to queue clear refocus_pending and return typing to composer" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.queue_update = true;
+    s.client.served.insert(.@"queue/update");
+    s.app.focus = .composer;
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try s.frame();
+
+    // Click Send now on q_1 -> server reloads q_1 as steer.
+    try s.reply(0, "\"result\":{\"seq\":50,\"changed\":true}");
+    try s.click_row("queue_send", 0);
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .steer },
+    });
+    try s.frame();
+    try t.expect(!s.app.pending.refocus_pending);
+    try s.view.type_char('a');
+    try s.frame();
+    try t.expectEqualStrings("a", s.app.composer.text());
+
+    // Click Back to queue on q_1 -> server reloads q_1 as queued.
+    try s.reply(0, "\"result\":{\"seq\":51,\"changed\":true}");
+    try s.click("pending_steer_back");
+    try s.app.pending.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try s.frame();
+    try t.expect(!s.app.pending.refocus_pending);
+    try s.view.type_char('b');
+    try s.frame();
+    try t.expectEqualStrings("ab", s.app.composer.text());
+
+    try s.requests(&.{
+        &.{ "queue/update", "s_1", "q_1", "steer" },
+        &.{ "queue/update", "s_1", "q_1", "queue" },
+    });
+}

@@ -7378,8 +7378,12 @@ pub const App = struct {
                 .queue_update = app.queue_update,
             },
         );
+        if (app.pending.refocus_pending) {
+            app.pending.clear_focus();
+            app.focus = .composer;
+        }
         if (app.pending.take_focus_lost_to_composer()) app.focus = .composer;
-        if (!app.pending.focus_seen and !app.pending.refocus_pending) app.pending.clear_focus();
+        if (!app.pending.focus_seen) app.pending.clear_focus();
         if (steer) |action| {
             if (action.kind == .cancel_edit and !app.remote_edit.active) {
                 app.composer.end_edit();
@@ -7413,7 +7417,12 @@ pub const App = struct {
                     ctx.refresh(@src());
                 } else app.ask(.{ .queue_action = picked });
             }
-            if (!q.focus_seen and !q.refocus_pending) q.clear_focus();
+            if (q.refocus_pending) {
+                q.clear_focus();
+                app.focus = .composer;
+            }
+            if (q.take_focus_lost_to_composer()) app.focus = .composer;
+            if (!q.focus_seen) q.clear_focus();
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
@@ -7538,8 +7547,7 @@ pub const App = struct {
             null;
         const renaming = app.side.rename.take_drawn();
         app.composer.wall_ms = app.wall_ms;
-        const queue_row_focused = app.pending.focus_seen or app.pending.refocus_pending or
-            (local != null and (local.?.focus_seen or local.?.refocus_pending));
+        const queue_row_focused = app.pending.focus_seen or (local != null and local.?.focus_seen);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,

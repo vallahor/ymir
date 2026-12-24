@@ -635,22 +635,41 @@ pub const Queue = struct {
         return null;
     }
 
+    fn reconcile_control(
+        mode: wire.TurnMode,
+        ctrl: FocusControl,
+        bounds: ModeBounds,
+    ) ?FocusControl {
+        return switch (ctrl) {
+            .send, .remove => if (mode == .queue) ctrl else null,
+            .back => if (mode == .steer) .back else null,
+            .move_up => if (bounds.first)
+                (if (bounds.count >= 2) .move_down else .none)
+            else
+                .move_up,
+            .move_down => if (bounds.last)
+                (if (bounds.count >= 2) .move_up else .none)
+            else
+                .move_down,
+            .edit, .none => ctrl,
+        };
+    }
+
     fn reconcile_focus(q: *Queue, prev_index: ?u32) void {
         if (q.focused_id_len == 0) return;
         if (q.find_by_id(q.focused_id_slice())) |idx| {
             const bounds = q.mode_bounds(idx);
-            if (q.focused_control == .move_up and bounds.first) {
-                q.focused_control = if (bounds.count >= 2) .move_down else .none;
-            } else if (q.focused_control == .move_down and bounds.last) {
-                q.focused_control = if (bounds.count >= 2) .move_up else .none;
-            }
+            const next_ctrl = reconcile_control(q.modes[idx], q.focused_control, bounds) orelse {
+                q.clear_focus();
+                q.focus_lost_to_composer = true;
+                return;
+            };
+            q.focused_control = next_ctrl;
             q.refocus_pending = true;
             return;
         }
         if (q.count == 0) {
-            q.focused_id_len = 0;
-            q.focused_control = .none;
-            q.refocus_pending = false;
+            q.clear_focus();
             q.focus_lost_to_composer = true;
             return;
         }
@@ -664,14 +683,15 @@ pub const Queue = struct {
             q.focus_lost_to_composer = true;
             return;
         }
+        const bounds = q.mode_bounds(fallback);
+        const next_ctrl = reconcile_control(q.modes[fallback], q.focused_control, bounds) orelse {
+            q.clear_focus();
+            q.focus_lost_to_composer = true;
+            return;
+        };
         @memcpy(q.focused_id[0..fid.len], fid);
         q.focused_id_len = @intCast(fid.len);
-        const bounds = q.mode_bounds(fallback);
-        if (q.focused_control == .move_up and bounds.first) {
-            q.focused_control = if (bounds.count >= 2) .move_down else .none;
-        } else if (q.focused_control == .move_down and bounds.last) {
-            q.focused_control = if (bounds.count >= 2) .move_up else .none;
-        }
+        q.focused_control = next_ctrl;
         q.refocus_pending = true;
     }
 

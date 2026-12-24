@@ -185,7 +185,9 @@ pub fn draw(
         const idx: u32 = @intCast(i);
         const key = q.keys[i];
         const entry_id = q.id(idx);
-        const handoff = q.handoffs[i];
+        const can_act = switch (q.handoffs[i]) {
+            .waiting, .offered => true,
+        };
         const edited = key != .none and key == opts.editing;
         const bounds = q.mode_bounds(idx);
         const raw_key = @backingInt(key);
@@ -214,7 +216,7 @@ pub fn draw(
                     .variant = .subtle,
                     .size = .compact,
                 })) action = .{ .source = .remote, .key = key, .kind = .cancel_edit };
-            } else if (handoff != .offered) {
+            } else if (can_act) {
                 if (try q.draw_button_action(
                     ctx,
                     @src(),
@@ -290,10 +292,9 @@ pub fn draw(
                 defer sp_tree.close();
                 try sp_tree.lower(ctx, div().with_id(sp_id).w(.grow));
             }
-            const tag_text = if (handoff == .offered)
-                "Steer · sent to the agent"
-            else
-                "Steer · not read yet";
+            const tag_text = switch (q.handoffs[i]) {
+                .waiting, .offered => "Steer · not read yet",
+            };
             {
                 const tag_key: titan.id.Key = .{ .number = raw_key + 3 * queue_file.ROWS_MAX };
                 const tag_id = try ctx.make_id(@src(), tag_key);
@@ -311,7 +312,7 @@ pub fn draw(
             hdr.end(ctx);
         }
 
-        if (action == null and opts.queue_update and handoff != .offered and !edited and
+        if (action == null and opts.queue_update and can_act and !edited and
             bounds.count >= 2 and row_has_focus)
         {
             if (queue_file.Queue.take_alt_arrow(ctx, .up)) {
