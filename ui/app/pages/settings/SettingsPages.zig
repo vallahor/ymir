@@ -769,10 +769,9 @@ pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
 /// (reference: src/gui/app_settings.odin:574-598).
 pub fn draw_projects(
     ctx: *Context,
-    gpa: Allocator,
     cs: *ClientSettings,
     hidden_projects: *state.StringList,
-) Error!void {
+) Error!?[]const u8 {
     {
         const row = try SettingsRow.new("New projects at the end")
             .description("A project opened for the first time joins the sidebar at the end " ++
@@ -799,7 +798,7 @@ pub fn draw_projects(
             .variant(.compact)
             .tag("no_hidden")
             .show(ctx, @src());
-        return;
+        return null;
     }
     var unhide: ?usize = null;
     for (hidden_projects.items, 0..) |cwd, idx| {
@@ -815,9 +814,11 @@ pub fn draw_projects(
         SettingsRow.end(ctx);
     }
     if (unhide) |idx| {
-        gpa.free(hidden_projects.orderedRemove(idx));
+        const removed = hidden_projects.orderedRemove(idx);
         ctx.refresh(@src());
+        return removed;
     }
+    return null;
 }
 
 /// Status bar hidden items section with Show action (reference: src/gui/app_settings.odin:602-622).
@@ -1201,7 +1202,7 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
             try draw_appearance(c, &p.cs, &p.contrast);
             try draw_chat(c, &p.cs);
             try draw_security_local(c, &p.cs);
-            try draw_projects(c, gpa, &p.cs, p.hidden_projects);
+            if (try draw_projects(c, &p.cs, p.hidden_projects)) |cwd| gpa.free(cwd);
             try draw_status_hidden(c, gpa, p.hidden_status);
             try draw_advanced_local(c, &p.cs, p.toasts);
             try draw_auto_skills(

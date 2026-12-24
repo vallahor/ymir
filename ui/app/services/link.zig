@@ -430,7 +430,7 @@ fn list_folder_root(
     root: []const u8,
 ) (@import("../pages/chat/composer/queue.zig").Error || error{TooManyProjects})!void {
     try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
-    try state_file.add_project(app.gpa, &app.ui_state, root);
+    try app.unhide_project(root);
     _ = try sidebar.add_project_group(app, root);
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
@@ -465,7 +465,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     // The saved order lists the first folder, then the opened one on top
     // (src/state/state.odin:940-954, seed_projects and add_project).
     try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
-    try state_file.add_project(app.gpa, &app.ui_state, root);
+    try app.unhide_project(root);
     const group = try sidebar.add_project_group(app, root);
     try install_group(app, page, group);
     if (left) |before| if (left_rows) |rows| replace_roster(app, app.btw.parent_of(before), rows);
@@ -2703,7 +2703,7 @@ fn start_chat(app: *App, client: *Client, arena: Allocator, project: Project) Er
         ) catch scratch;
         app.set_no_project_root(real_scratch);
         try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
-        try state_file.add_project(app.gpa, &app.ui_state, real_scratch);
+        try app.unhide_project(real_scratch);
         const group = sidebar.add_project_group(app, real_scratch) catch null;
         if (group) |idx| app.side.projects[idx].loose = true;
         app.set_project_root(real_scratch);

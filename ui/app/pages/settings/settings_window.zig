@@ -228,6 +228,8 @@ pub const Window = struct {
     about_state: settings_about.State = .{},
     /// About's Show in Finder, asked by a click; the GUI loop reveals the state folder.
     reveal_state: bool = false,
+    /// Project path removed from Hidden projects via Unhide; drained by App.
+    unhidden_project: ?[]const u8 = null,
     /// The catalog item that a search jumped to.
     anchor: ?u32 = null,
     /// The row of the anchor, from the last frame.
@@ -366,6 +368,7 @@ pub const Window = struct {
     pub fn deinit(window: *Window, gpa: std.mem.Allocator) void {
         window.search_undo.deinit(gpa);
         window.prices.deinit(gpa);
+        if (window.unhidden_project) |cwd| gpa.free(cwd);
         window.* = undefined;
     }
 
@@ -393,6 +396,7 @@ pub const Window = struct {
         const saved_exe_bytes = window.about_exe_bytes;
         const saved_exe_len = window.about_exe_len;
         const saved_grammars = window.about_grammars;
+        const saved_unhidden = window.unhidden_project;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
@@ -400,12 +404,17 @@ pub const Window = struct {
             .about_exe_bytes = saved_exe_bytes,
             .about_exe_len = saved_exe_len,
             .about_grammars = saved_grammars,
+            .unhidden_project = saved_unhidden,
         };
     }
 
     pub fn take_reveal_state(window: *Window) bool {
         defer window.reveal_state = false;
         return window.reveal_state;
+    }
+    pub fn take_unhidden_project(window: *Window) ?[]const u8 {
+        defer window.unhidden_project = null;
+        return window.unhidden_project;
     }
 
     /// Keeps the GUI's executable path for the About page, with `home` shown as ~. A path
@@ -1320,7 +1329,14 @@ pub const Window = struct {
                 const picked = try window.schema_rows(ctx, palette, status, page);
                 if (action == null) action = picked;
             }
-            try SettingsPages.draw_projects(ctx, gpa, client_settings, hidden_projects);
+            if (try SettingsPages.draw_projects(
+                ctx,
+                client_settings,
+                hidden_projects,
+            )) |cwd| {
+                if (window.unhidden_project) |old| gpa.free(old);
+                window.unhidden_project = cwd;
+            }
             return action;
         }
         if (page == .status_bar and pixel) {

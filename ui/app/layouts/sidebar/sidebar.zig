@@ -1845,6 +1845,11 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     for (app.ui_state.hidden_projects.items) |hp| {
         try merged.hidden_projects.append(arena, hp);
     }
+    for (app.hidden_projects.items) |hp| {
+        if (!state_file.is_pinned(merged.hidden_projects.items, hp)) {
+            try merged.hidden_projects.append(arena, hp);
+        }
+    }
     var fold_it = app.ui_state.folded.iterator();
     while (fold_it.next()) |kv| {
         try merged.folded.put(arena, kv.key_ptr.*, kv.value_ptr.*);
@@ -5220,8 +5225,10 @@ fn session_menu(app: *App, ctx: *Context, hit: titan.element.Interaction, index:
 pub fn hide_project(app: *App, cwd: []const u8, now_ms: u64) std.mem.Allocator.Error!void {
     const projects = &app.ui_state.projects;
     if (std.mem.eql(u8, cwd, app.project_root())) return;
-    if (!state_file.is_pinned(projects.items, cwd)) return;
-    var at: u32 = 0;
+    const listed = state_file.is_pinned(projects.items, cwd);
+    const in_sidebar = find_project_by_key(app, cwd) != null;
+    if (!listed and !in_sidebar) return;
+    var at: u32 = @intCast(projects.items.len);
     for (projects.items, 0..) |p, i| {
         if (std.mem.eql(u8, p, cwd)) at = @intCast(i);
     }
@@ -5233,9 +5240,10 @@ pub fn hide_project(app: *App, cwd: []const u8, now_ms: u64) std.mem.Allocator.E
     @memcpy(text_buffer[0..prefix.len], prefix);
     @memcpy(text_buffer[prefix.len..][0..base_len], base[0..base_len]);
     const text = text_buffer[0 .. prefix.len + base_len];
-    // The toast keeps its own copy: toggle_pin frees cwd when cwd is the list's item.
+    // Copy cwd before toggle_pin may free it when cwd aliases an item in projects.
     app.toasts.push_undo(text, .unhide_project, cwd, "", at, now_ms);
-    _ = try state_file.toggle_pin(app.gpa, projects, cwd);
+    try state_file.add_pin(app.gpa, &app.hidden_projects, cwd);
+    if (listed) _ = try state_file.toggle_pin(app.gpa, projects, cwd);
 }
 
 /// Format the inline branch/worktree badge shown when Alt is held over the sidebar.
@@ -5860,13 +5868,24 @@ test "sidebar: Hide project takes it off the list and Undo puts it back in place
     const gpa = testing.allocator;
     var app: App = .init(gpa);
     defer app.deinit();
+    app.set_project_root("/a");
     for ([_][]const u8{ "/a", "/b", "/c" }) |p| {
         try state_file.add_pin(gpa, &app.ui_state.projects, p);
+        _ = try add_project_group(&app, p);
     }
     try hide_project(&app, "/b", 100);
     try testing.expectEqual(2, app.ui_state.projects.items.len);
+    try testing.expectEqual(1, app.hidden_projects.items.len);
+    try testing.expectEqualStrings("/b", app.hidden_projects.items[0]);
     try testing.expectEqual(1, app.toasts.count);
     try testing.expectEqualStrings("Hidden project b", app.toasts.list[0].text());
+    plan(&app);
+    for (app.side.items[0..app.side.item_count]) |item| {
+        if (item.line == .project) {
+            const root = project_key(&app, item.line.project.project);
+            try testing.expect(!std.mem.eql(u8, root, "/b"));
+        }
+    }
     // A text field has the keys: ⌘Z is its own.
     try testing.expectEqual(toasts_file.Action.none, app.toasts.undo_key(false));
     const action = app.toasts.undo_key(true);
@@ -5875,8 +5894,25 @@ test "sidebar: Hide project takes it off the list and Undo puts it back in place
         .unhide_project => |p| try app.undo_hide_project(p.cwd.slice(), p.index),
         else => return error.TestUnexpectedResult,
     }
+    try testing.expectEqual(0, app.hidden_projects.items.len);
     try testing.expectEqual(3, app.ui_state.projects.items.len);
     try testing.expectEqualStrings("/b", app.ui_state.projects.items[1]); // back where it was
+    plan(&app);
+    var restored = false;
+    for (app.side.items[0..app.side.item_count]) |item| {
+        if (item.line == .project and
+            std.mem.eql(u8, project_key(&app, item.line.project.project), "/b"))
+        {
+            restored = true;
+        }
+    }
+    try testing.expect(restored);
+    // Hiding again and unhiding via Settings/Cmd+O removes from hidden_projects and restores.
+    try hide_project(&app, "/b", 200);
+    try testing.expectEqual(1, app.hidden_projects.items.len);
+    try app.unhide_project("/b");
+    try testing.expectEqual(0, app.hidden_projects.items.len);
+    try testing.expect(state_file.is_pinned(app.ui_state.projects.items, "/b"));
 }
 
 // reference: src/gui/app_state.odin:209 (the open project and one not listed stay as they are)

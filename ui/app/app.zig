@@ -4050,11 +4050,31 @@ pub const App = struct {
     /// Puts a hidden project back at its old place in the sidebar's list
     /// (src/gui/app_toasts.odin:125-130).
     pub fn undo_hide_project(app: *App, cwd: []const u8, index: u32) Allocator.Error!void {
+        if (state_file.is_pinned(app.hidden_projects.items, cwd)) {
+            _ = try state_file.toggle_pin(app.gpa, &app.hidden_projects, cwd);
+        }
+        if (state_file.is_pinned(app.ui_state.hidden_projects.items, cwd)) {
+            _ = try state_file.toggle_pin(app.gpa, &app.ui_state.hidden_projects, cwd);
+        }
         const projects = &app.ui_state.projects;
         if (state_file.is_pinned(projects.items, cwd)) return;
         const owned = try app.gpa.dupe(u8, cwd);
         errdefer app.gpa.free(owned);
         try projects.insert(app.gpa, @min(index, projects.items.len), owned);
+    }
+
+    /// Removes `cwd` from hidden projects and puts it back in the sidebar's project list.
+    pub fn unhide_project(app: *App, cwd: []const u8) Allocator.Error!void {
+        if (cwd.len == 0) return;
+        if (state_file.is_pinned(app.hidden_projects.items, cwd)) {
+            _ = try state_file.toggle_pin(app.gpa, &app.hidden_projects, cwd);
+        }
+        if (state_file.is_pinned(app.ui_state.hidden_projects.items, cwd)) {
+            _ = try state_file.toggle_pin(app.gpa, &app.ui_state.hidden_projects, cwd);
+        }
+        app.ui_state.settings.projects_last = app.client_settings.projects_last;
+        try state_file.add_project(app.gpa, &app.ui_state, cwd);
+        _ = sidebar.add_project_group(app, cwd) catch {};
     }
 
     /// Applies a toast action (Open Storage, Reopen Session, or Undo reversal)
@@ -8202,6 +8222,12 @@ pub const App = struct {
         }
         if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
         if (action) |chosen| try app.palette_action(ctx, chosen);
+        if (app.settings_window.take_unhidden_project()) |cwd| {
+            defer app.gpa.free(cwd);
+            app.unhide_project(cwd) catch |err|
+                app.toasts.push_error(@errorName(err), ctx.now_ms);
+            ctx.refresh(@src());
+        }
         if (app.intent == .open) {
             app.settings_window.reset();
             app.palette.close();
