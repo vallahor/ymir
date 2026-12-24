@@ -669,23 +669,76 @@ fn bench_orm_scripts(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !vo
         }
     }
 }
+fn bench_dep_graph_into(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
+    try out.print("\n=== DEP_GRAPH INTO= ({d} reps, best-of-N) ===\n", .{reps});
+    var root = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer root.close(io);
+    const IntoCase = struct { into: []const u8, kind: dep_graph.IntoKind };
+    const cases = [_]IntoCase{
+        .{ .into = "ui/ymui", .kind = .refs },
+        .{ .into = "ui/ymui", .kind = .calls },
+        .{ .into = "server/src/codemode", .kind = .refs },
+        .{ .into = "server/src/codemode", .kind = .callers },
+    };
+    const runs: u32 = @max(reps, 1);
+    for (cases) |case| {
+        var best_ms: f64 = std.math.floatMax(f64);
+        var total: usize = 0;
+        var files: usize = 0;
+        for (0..runs) |_| {
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            const start = Io.Timestamp.now(io, .awake);
+            const res = try dep_graph.execute(io, arena_state.allocator(), root, .{
+                .table = .callers,
+                .path = ".",
+                .into = case.into,
+                .into_kind = case.kind,
+            }, .{});
+            best_ms = @min(best_ms, elapsed_ms(io, start));
+            if (res.failed) {
+                try out.print("  FAIL into={s} kind={t}\n", .{ case.into, case.kind });
+                return error.BenchFailed;
+            }
+            total = res.total;
+            files = res.files_scanned;
+        }
+        try out.print(
+            "  into={s:<22} kind={t:<7} best_ms={d:>8.1} rows={d:<7} files={d}\n",
+            .{ case.into, case.kind, best_ms, total, files },
+        );
+    }
+}
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const reps: u32 = if (args.len > 1) std.fmt.parseInt(u32, args[1], 10) catch 2 else 2;
-    const only_db = args.len > 2 and std.mem.eql(u8, args[2], "--db-only");
-    const only_orm = args.len > 2 and std.mem.eql(u8, args[2], "--orm-only");
+    const BenchMode = enum { all, db_only, orm_only, into_only };
+    const mode_map = std.StaticStringMap(BenchMode).initComptime(.{
+        .{ "--db-only", .db_only },
+        .{ "--orm-only", .orm_only },
+        .{ "--into-only", .into_only },
+    });
+    const mode: BenchMode = if (args.len > 2) mode_map.get(args[2]) orelse .all else .all;
+    const only_db = mode == .db_only;
 
     var stdout_buf: [8192]u8 = undefined;
     var stdout_file = Io.File.stdout().writer(io, &stdout_buf);
     const out = &stdout_file.interface;
     defer out.flush() catch {};
 
-    if (only_orm) {
-        try bench_orm_scripts(io, gpa, out, reps);
-        return 0;
+    switch (mode) {
+        .orm_only => {
+            try bench_orm_scripts(io, gpa, out, reps);
+            return 0;
+        },
+        .into_only => {
+            try bench_dep_graph_into(io, gpa, out, reps);
+            return 0;
+        },
+        .all, .db_only => {},
     }
 
     if (!only_db) {

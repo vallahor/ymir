@@ -1556,3 +1556,62 @@ test "universal: NameFilter extra_name_set and AST ref member qualifiers" {
         try std.testing.expect(saw_return_ctx and saw_comment_send);
     }
 }
+test "universal: walk_into_facts + extract_calls_with_aliases matches baseline" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\const kit = @import("kit.zig");
+        \\const ui = kit;
+        \\const draw_alias = ui.draw;
+        \\pub fn run() void {
+        \\    const draw_alias = kit.draw_inner;
+        \\    draw_alias(); ui.open(); kit.close();
+        \\}
+        \\
+    ;
+    const tree = universal.parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const base_facts = try universal.extract_into_facts(
+        arena,
+        "app.zig",
+        src,
+        tree,
+        .zig,
+        &.{},
+        null,
+    );
+    const base_calls = try universal.extract_calls_with_config(
+        arena,
+        "app.zig",
+        src,
+        tree,
+        &.{},
+        .{},
+        null,
+    );
+
+    const walk = try universal.walk_into_facts(arena, "app.zig", src, tree, .zig, null);
+    const reused_calls = try universal.extract_calls_with_aliases(
+        arena,
+        "app.zig",
+        src,
+        tree,
+        &.{},
+        .{},
+        &walk.aliases,
+    );
+    const fused_facts = try universal.finish_into_facts(arena, src, &walk, &.{});
+
+    try std.testing.expectEqual(base_facts.imports.len, fused_facts.imports.len);
+    try std.testing.expectEqual(base_facts.bindings.len, fused_facts.bindings.len);
+    try std.testing.expectEqual(base_facts.aliases.len, fused_facts.aliases.len);
+    try std.testing.expectEqual(base_calls.rows.len, reused_calls.rows.len);
+    for (base_calls.rows, reused_calls.rows) |expected, actual| {
+        try std.testing.expectEqual(expected.line, actual.line);
+        try std.testing.expectEqualStrings(expected.callee, actual.callee);
+        try std.testing.expectEqualStrings(expected.resolved_callee, actual.resolved_callee);
+    }
+}

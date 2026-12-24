@@ -132,6 +132,7 @@ pub extern fn ts_node_prev_sibling(self: Node) Node;
 pub extern fn ts_node_eq(self: Node, other: Node) bool;
 
 pub extern fn ts_tree_cursor_new(node: Node) TreeCursor;
+pub extern fn ts_tree_cursor_reset(self: *TreeCursor, node: Node) void;
 pub extern fn ts_tree_cursor_delete(self: *TreeCursor) void;
 pub extern fn ts_tree_cursor_current_node(self: *const TreeCursor) Node;
 pub extern fn ts_tree_cursor_current_field_name(self: *const TreeCursor) ?[*:0]const u8;

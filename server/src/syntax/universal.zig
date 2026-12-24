@@ -237,7 +237,7 @@ const AliasTarget = struct {
     is_module: bool = false,
 };
 
-const FileAliasMap = struct {
+pub const FileAliasMap = struct {
     entries: std.hash_map.String(AliasTarget) = .empty,
 
     fn put_alias(
@@ -614,12 +614,13 @@ fn extract_alias_binding(
     node: ts.Node,
     source: []const u8,
     alias_rules: *const import_config.AliasRules,
+    cursor: *ts.TreeCursor,
 ) ?AliasBinding {
     if (ts.ts_node_child_count(node) < 3) return null;
 
-    var cursor = ts.ts_tree_cursor_new(node);
-    defer ts.ts_tree_cursor_delete(&cursor);
-    if (!ts.ts_tree_cursor_goto_first_child(&cursor)) return null;
+    // One cursor for the whole walk: a new cursor allocates its stack again for each node.
+    ts.ts_tree_cursor_reset(cursor, node);
+    if (!ts.ts_tree_cursor_goto_first_child(cursor)) return null;
 
     var eq_start: u32 = 0;
     var eq_end: u32 = 0;
@@ -629,7 +630,7 @@ fn extract_alias_binding(
     var has_kw_after_eq = false;
 
     while (true) {
-        const ch = ts.ts_tree_cursor_current_node(&cursor);
+        const ch = ts.ts_tree_cursor_current_node(cursor);
         const is_named = ts.ts_node_is_named(ch);
         if (!found_eq) {
             if (!is_named) {
@@ -654,7 +655,7 @@ fn extract_alias_binding(
                 break;
             }
         }
-        if (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) break;
+        if (!ts.ts_tree_cursor_goto_next_sibling(cursor)) break;
     }
 
     if (!found_eq or has_kw_after_eq) return null;
@@ -697,6 +698,34 @@ fn extract_alias_binding(
     return .{ .alias = lhs_name, .rhs_node = rhs_node };
 }
 
+fn collect_file_alias(
+    arena: Allocator,
+    map: *FileAliasMap,
+    file_path: []const u8,
+    source: []const u8,
+    node: ts.Node,
+    alias_rules: *const import_config.AliasRules,
+    cursor: *ts.TreeCursor,
+) Allocator.Error!void {
+    const binding = extract_alias_binding(node, source, alias_rules, cursor) orelse return;
+    if (try extract_ast_import_call(arena, binding.rhs_node, source, alias_rules)) |imp| {
+        try record_import_alias(
+            arena,
+            map,
+            file_path,
+            binding.alias,
+            imp.arg,
+            imp.member,
+            imp.is_relative,
+        );
+    } else {
+        const rhs_text = std.mem.trim(u8, ts.text(binding.rhs_node, source), " \t\r\n");
+        if (is_dotted_expr(rhs_text)) {
+            try map.put_alias(arena, binding.alias, .{ .name = rhs_text });
+        }
+    }
+}
+
 fn extract_file_aliases_from_tree(
     arena: Allocator,
     file_path: []const u8,
@@ -707,27 +736,12 @@ fn extract_file_aliases_from_tree(
     var map: FileAliasMap = .{};
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
+    var child_cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&child_cursor);
     var visited: u32 = 0;
     walk: while (visited < NODES_MAX and map.entries.count() < FILE_ALIASES_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
-        if (extract_alias_binding(node, source, alias_rules)) |binding| {
-            if (try extract_ast_import_call(arena, binding.rhs_node, source, alias_rules)) |imp| {
-                try record_import_alias(
-                    arena,
-                    &map,
-                    file_path,
-                    binding.alias,
-                    imp.arg,
-                    imp.member,
-                    imp.is_relative,
-                );
-            } else {
-                const rhs_text = std.mem.trim(u8, ts.text(binding.rhs_node, source), " \t\r\n");
-                if (is_dotted_expr(rhs_text)) {
-                    try map.put_alias(arena, binding.alias, .{ .name = rhs_text });
-                }
-            }
-        }
+        try collect_file_alias(arena, &map, file_path, source, node, alias_rules, &child_cursor);
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
@@ -1211,16 +1225,30 @@ pub fn extract_calls_with_config(
     filter: NameFilter,
     config: ?*const import_config.ImportConfig,
 ) Allocator.Error!CallsExtract {
-    var rows: std.ArrayList(CallRow) = .empty;
-    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
-    defer ts.ts_tree_cursor_delete(&cursor);
-    var enc: EnclosingCursor = .init(defs);
-    const blocks = try test_blocks_of(arena, path, source, tree);
     const alias_rules = if (config) |cfg|
         &cfg.alias_rules
     else
         &import_config.DEFAULT_CONFIG.alias_rules;
     const aliases = try extract_file_aliases(arena, path, source, tree, alias_rules);
+    return extract_calls_with_aliases(arena, path, source, tree, defs, filter, &aliases);
+}
+
+/// The call rows of a file with the aliases that `walk_into_facts` found: a caller that has the
+/// facts of the file does not walk the tree again for its aliases.
+pub fn extract_calls_with_aliases(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+    aliases: *const FileAliasMap,
+) Allocator.Error!CallsExtract {
+    var rows: std.ArrayList(CallRow) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var enc: EnclosingCursor = .init(defs);
+    const blocks = try test_blocks_of(arena, path, source, tree);
     const file_mod = try file_module_name(arena, path);
     var local_top_fns: std.hash_map.String(void) = .empty;
     if (file_mod.len > 0 and defs.len > 0) {
@@ -1512,6 +1540,12 @@ pub const IntoFacts = struct {
 };
 
 const DECLARATION_DEPTH_MAX: u32 = 8;
+/// The imports, the bindings and the aliases of a file, from one walk of its tree.
+pub const IntoWalk = struct {
+    imports: []const ImportRow = &.{},
+    bindings: []const Binding = &.{},
+    aliases: FileAliasMap = .{},
+};
 
 /// The imports of a file with the names that they bind, and the names that `type_nodes` (the
 /// `@type` captures of its highlight query) give a type.
@@ -1524,6 +1558,20 @@ pub fn extract_into_facts(
     type_nodes: []const ts.Node,
     config: ?*const import_config.ImportConfig,
 ) Allocator.Error!IntoFacts {
+    const walk = try walk_into_facts(arena, path, source, tree, builtin, config);
+    return finish_into_facts(arena, source, &walk, type_nodes);
+}
+
+/// The walk part of `extract_into_facts`. A caller keeps it to give its aliases to
+/// `extract_calls_with_aliases`, then calls `finish_into_facts`.
+pub fn walk_into_facts(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    builtin: grammars.Builtin,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error!IntoWalk {
     var imports: std.ArrayList(ImportRow) = .empty;
     var bindings: std.ArrayList(Binding) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
@@ -1532,44 +1580,65 @@ pub fn extract_into_facts(
         cfg.get(@tagName(builtin))
     else
         import_config.ImportConfig.default_rule(@tagName(builtin));
+    const rule_ptr: ?*const import_config.LangRule = if (alias_rule) |*r| r else null;
+    const alias_rules = if (config) |cfg|
+        &cfg.alias_rules
+    else
+        &import_config.DEFAULT_CONFIG.alias_rules;
+    // One walk gives the imports and the aliases: the same rows as one walk for each.
+    var aliases: FileAliasMap = .{};
+    var child_cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&child_cursor);
     var visited: u32 = 0;
-    walk: while (visited < NODES_MAX and imports.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+    walk: while (visited < NODES_MAX) : (visited += 1) {
+        const imports_open = imports.items.len < ROWS_PER_FILE_MAX;
+        const aliases_open = aliases.entries.count() < FILE_ALIASES_MAX;
+        if (!imports_open and !aliases_open) break;
         const node = ts.ts_tree_cursor_current_node(&cursor);
-        const rule_ptr: ?*const import_config.LangRule = if (alias_rule) |*r| r else null;
-        if (try extract_import_node(
-            arena,
-            path,
-            source,
-            node,
-            ts.kind(node),
-            builtin,
-            rule_ptr,
-        )) |found| {
-            var row = found;
-            if (rule_ptr) |rule| {
-                if (row.alias.len == 0) apply_import_alias_rule(node, source, &row, rule);
-                row.target = normalize_import_target(row.target, rule);
+        if (imports_open) {
+            if (try extract_import_node(
+                arena,
+                path,
+                source,
+                node,
+                ts.kind(node),
+                builtin,
+                rule_ptr,
+            )) |found| {
+                var row = found;
+                if (rule_ptr) |rule| {
+                    if (row.alias.len == 0) apply_import_alias_rule(node, source, &row, rule);
+                    row.target = normalize_import_target(row.target, rule);
+                }
+                const index: u32 = @intCast(imports.items.len);
+                try imports.append(arena, row);
+                try bind_import(arena, source, node, row, index, &bindings);
             }
-            const index: u32 = @intCast(imports.items.len);
-            try imports.append(arena, row);
-            try bind_import(arena, source, node, row, index, &bindings);
+        }
+        if (aliases_open) {
+            try collect_file_alias(arena, &aliases, path, source, node, alias_rules, &child_cursor);
         }
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
         }
     }
-    const alias_rules = if (config) |cfg|
-        &cfg.alias_rules
-    else
-        &import_config.DEFAULT_CONFIG.alias_rules;
-    const aliases = try extract_file_aliases(arena, path, source, tree, alias_rules);
-    const typed = try extract_declared_types_with_map(arena, source, type_nodes, &aliases);
+    return .{ .imports = imports.items, .bindings = bindings.items, .aliases = aliases };
+}
+
+/// The facts of `walk` with the names that `type_nodes` give a type.
+pub fn finish_into_facts(
+    arena: Allocator,
+    source: []const u8,
+    walk: *const IntoWalk,
+    type_nodes: []const ts.Node,
+) Allocator.Error!IntoFacts {
+    const typed = try extract_declared_types_with_map(arena, source, type_nodes, &walk.aliases);
     var file_aliases: std.ArrayList(FileAlias) = .empty;
-    var alias_it = aliases.entries.iterator();
+    var alias_it = walk.aliases.entries.iterator();
     while (alias_it.next()) |entry| {
         if (entry.value_ptr.name.len == 0) continue;
-        const resolved = try aliases.resolve(arena, entry.key_ptr.*);
+        const resolved = try walk.aliases.resolve(arena, entry.key_ptr.*);
         try file_aliases.append(arena, .{
             .name = entry.key_ptr.*,
             .raw = entry.value_ptr.name,
@@ -1579,8 +1648,8 @@ pub fn extract_into_facts(
         });
     }
     return .{
-        .imports = imports.items,
-        .bindings = bindings.items,
+        .imports = walk.imports,
+        .bindings = walk.bindings,
         .typed = typed,
         .aliases = file_aliases.items,
     };
@@ -3280,6 +3349,8 @@ fn classify_comment(kind: []const u8, text: []const u8) CommentKind {
     return .line;
 }
 
+/// An import row for an import node, with its line facts. The line facts scan the line, so they
+/// are made only for a node that is an import: this runs for every node of a tree.
 fn extract_import_node(
     arena: Allocator,
     path: []const u8,
@@ -3289,18 +3360,32 @@ fn extract_import_node(
     builtin: grammars.Builtin,
     rule: ?*const import_config.LangRule,
 ) Allocator.Error!?ImportRow {
-    const start_line = ts.ts_node_start_point(node).row + 1;
-    const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
+    var row = (try import_node_row(arena, path, source, node, kind, builtin, rule)) orelse
+        return null;
+    row.line = ts.ts_node_start_point(node).row + 1;
+    row.text = line_text_at_byte(source, ts.ts_node_start_byte(node));
+    return row;
+}
+
+fn import_node_row(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    node: ts.Node,
+    kind: []const u8,
+    builtin: grammars.Builtin,
+    rule: ?*const import_config.LangRule,
+) Allocator.Error!?ImportRow {
     if (rule) |r| {
         if (r.has_import_node(kind)) {
             const target = (try extract_rule_import_target(arena, node, source, r)) orelse
                 return null;
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = target,
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .import,
             };
         }
@@ -3331,10 +3416,10 @@ fn extract_import_node(
             const alias = zig_import_alias(node, source);
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = target,
                 .alias = alias,
-                .text = line_txt,
+                .text = "",
                 .kind = .zig_import,
             };
         },
@@ -3345,10 +3430,10 @@ fn extract_import_node(
             const name_node = ts.ts_node_child_by_field_name(node, "name", 4);
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = try unquote_string(arena, ts.text(path_node, source)),
                 .alias = if (!ts.ts_node_is_null(name_node)) ts.text(name_node, source) else "",
-                .text = line_txt,
+                .text = "",
                 .kind = .import,
             };
         },
@@ -3361,10 +3446,10 @@ fn extract_import_node(
                 ts.text(node, source);
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = std.mem.trim(u8, raw, " \t\r\n;"),
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .use,
             };
         },
@@ -3377,10 +3462,10 @@ fn extract_import_node(
                     ts.text(node, source);
                 return .{
                     .path = path,
-                    .line = start_line,
+                    .line = 0,
                     .target = std.mem.trim(u8, raw, " \t\r\n"),
                     .alias = "",
-                    .text = line_txt,
+                    .text = "",
                     .kind = .import,
                 };
             }
@@ -3392,10 +3477,10 @@ fn extract_import_node(
                     ts.text(node, source);
                 return .{
                     .path = path,
-                    .line = start_line,
+                    .line = 0,
                     .target = std.mem.trim(u8, raw, " \t\r\n"),
                     .alias = "",
-                    .text = line_txt,
+                    .text = "",
                     .kind = .import,
                 };
             }
@@ -3407,10 +3492,10 @@ fn extract_import_node(
                 if (ts.ts_node_is_null(src_n)) return null;
                 return .{
                     .path = path,
-                    .line = start_line,
+                    .line = 0,
                     .target = try unquote_string(arena, ts.text(src_n, source)),
                     .alias = "",
-                    .text = line_txt,
+                    .text = "",
                     .kind = if (import_kind == .export_statement) .export_from else .import,
                 };
             }
@@ -3425,10 +3510,10 @@ fn extract_import_node(
                 const target = try first_string_child(arena, node, source) orelse return null;
                 return .{
                     .path = path,
-                    .line = start_line,
+                    .line = 0,
                     .target = target,
                     .alias = "",
-                    .text = line_txt,
+                    .text = "",
                     .kind = callee_kind,
                 };
             }
@@ -3441,10 +3526,10 @@ fn extract_import_node(
             const raw = std.mem.trim(u8, ts.text(path_n, source), " \t\"<>");
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = raw,
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .include,
             };
         },
@@ -3455,10 +3540,10 @@ fn extract_import_node(
             const target = try first_string_child(arena, node, source) orelse return null;
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = target,
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .require,
             };
         },
@@ -3466,10 +3551,10 @@ fn extract_import_node(
             if (import_kind != .import_declaration) return null;
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .import,
             };
         },
@@ -3477,10 +3562,10 @@ fn extract_import_node(
             if (import_kind != .using_directive) return null;
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .using,
             };
         },
@@ -3488,10 +3573,10 @@ fn extract_import_node(
             if (import_kind != .namespace_use_declaration) return null;
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .use,
             };
         },
@@ -3503,10 +3588,10 @@ fn extract_import_node(
             const target = try first_string_child(arena, node, source) orelse return null;
             return .{
                 .path = path,
-                .line = start_line,
+                .line = 0,
                 .target = target,
                 .alias = "",
-                .text = line_txt,
+                .text = "",
                 .kind = .require,
             };
         },

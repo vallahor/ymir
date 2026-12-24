@@ -2789,8 +2789,28 @@ fn extract_calls_with_parser(
                 }
                 return result;
             }
+            // One walk gives the imports, bindings and aliases; the calls reuse its aliases.
+            var walk: ?universal.IntoWalk = null;
+            if (want.highlighter != null) {
+                walk = try universal.walk_into_facts(
+                    arena,
+                    path,
+                    bounded,
+                    tree,
+                    builtin,
+                    want.import_cfg,
+                );
+            }
             if (want.read == .calls) {
-                const calls = try universal.extract_calls_with_config(
+                const calls = if (walk) |*w| try universal.extract_calls_with_aliases(
+                    arena,
+                    path,
+                    bounded,
+                    tree,
+                    defs,
+                    filter,
+                    &w.aliases,
+                ) else try universal.extract_calls_with_config(
                     arena,
                     path,
                     bounded,
@@ -2803,21 +2823,18 @@ fn extract_calls_with_parser(
                 result.truncated = calls.truncated;
             }
             if (want.highlighter) |highlighter| {
-                const type_nodes = if (want.needs_types(result.rows)) try highlighter.type_nodes(
-                    arena,
-                    grammars.builtin_grammar(builtin),
-                    bounded,
-                    tree,
-                ) else &.{};
-                result.facts = try universal.extract_into_facts(
-                    arena,
-                    path,
-                    bounded,
-                    tree,
-                    builtin,
-                    type_nodes,
-                    want.import_cfg,
-                );
+                if (walk) |*w| {
+                    const type_nodes = if (want.needs_types(result.rows))
+                        try highlighter.type_nodes(
+                            arena,
+                            grammars.builtin_grammar(builtin),
+                            bounded,
+                            tree,
+                        )
+                    else
+                        &.{};
+                    result.facts = try universal.finish_into_facts(arena, bounded, w, type_nodes);
+                }
             }
             if (want.read == .refs) {
                 const base_names = want.ref_names;
