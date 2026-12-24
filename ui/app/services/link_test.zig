@@ -6799,3 +6799,74 @@ test "link: subagent.updated routes by authoritative sup:<session> parent_id" {
     try testing.expectEqual(@as(u32, 0), app.subagent_count());
     try testing.expectEqual(@as(u32, 2), app.side.background.range("s_1").count);
 }
+
+test "link: queue retry error notice clears on empty status_line, empty queue.updated, or turn.started" {
+    const gpa = testing.allocator;
+    var app = try App.create(gpa);
+    defer app.destroy();
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "Session 1", .status = .idle }});
+    try app.set_current("s_1");
+    const err_ev = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"seq\":1,\"type\":\"status.updated\"," ++
+            "\"data\":{\"busy\":false,\"status_line\":\"the queue waits: the next message did not start (Busy); new attempt in 2 s\",\"x-ymir/level\":\"error\"}}",
+        .{},
+    );
+    _ = try link.apply(app, scratch, .{ .event = err_ev });
+    try testing.expect(app.composer.notice().len > 0);
+    try testing.expectEqual(.failure, app.composer.notice_level);
+
+    // Case 1: empty status_line clears the notice automatically.
+    const clear_ev = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"seq\":2,\"type\":\"status.updated\"," ++
+            "\"data\":{\"busy\":false,\"status_line\":\"\"}}",
+        .{},
+    );
+    _ = try link.apply(app, scratch, .{ .event = clear_ev });
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    // Case 2: empty queue.updated clears a stuck queue retry error notice.
+    const err_ev2 = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"seq\":3,\"type\":\"status.updated\"," ++
+            "\"data\":{\"busy\":false,\"status_line\":\"the queue waits: the next message did not start (Busy); new attempt in 2 s\",\"x-ymir/level\":\"error\"}}",
+        .{},
+    );
+    _ = try link.apply(app, scratch, .{ .event = err_ev2 });
+    try testing.expect(app.composer.notice().len > 0);
+    const q_empty = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"seq\":4,\"type\":\"queue.updated\",\"data\":[]}",
+        .{},
+    );
+    try testing.expectEqual(.applied, try link.apply(app, scratch, .{ .event = q_empty }));
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    // Case 3: turn.started clears a stuck queue retry error notice.
+    const err_ev3 = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"seq\":5,\"type\":\"status.updated\"," ++
+            "\"data\":{\"busy\":false,\"status_line\":\"the queue waits: the next message did not start (Busy); new attempt in 2 s\",\"x-ymir/level\":\"error\"}}",
+        .{},
+    );
+    _ = try link.apply(app, scratch, .{ .event = err_ev3 });
+    try testing.expect(app.composer.notice().len > 0);
+    const turn_ev = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"seq\":6,\"type\":\"turn.started\",\"data\":{\"id\":\"t_1\",\"status\":\"running\"}}",
+        .{},
+    );
+    try testing.expectEqual(.applied, try link.apply(app, scratch, .{ .event = turn_ev }));
+    try testing.expectEqualStrings("", app.composer.notice());
+}

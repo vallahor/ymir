@@ -90,7 +90,11 @@ test "queue controls: a real host delivers the steer in this turn and keeps the 
         }
     }
     try testing.expect(delivered);
-    try testing.expectEqualStrings("follow-up", app.local_queue().?.text(0));
+    const queued_text = if (app.queue_update)
+        app.pending.text(0)
+    else
+        app.local_queue().?.text(0);
+    try testing.expectEqualStrings("follow-up", queued_text);
 }
 
 // The host gives its runners YMIR_STATE_DB (server/src/host/serve.zig state_db_entry), so the

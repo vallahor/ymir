@@ -1933,3 +1933,46 @@ test "queue compacting: queues during compaction and drops duplicate composer pr
     try s.dispatch();
     try s.requests(&.{&.{ "turn/start", "s_1", "second prompt" }});
 }
+
+test "queue: delivery_order puts steers before queued and tracks focus by entry id across move and removal" {
+    var q: queue.Queue = .{};
+    defer q.deinit(gpa);
+
+    try q.load(gpa, &.{
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+    });
+    // Steers first, then queued, preserving relative order within each mode.
+    try t.expectEqual(@as(u32, 4), q.count);
+    try t.expectEqualStrings("s_1", q.id(0));
+    try t.expectEqualStrings("s_2", q.id(1));
+    try t.expectEqualStrings("q_1", q.id(2));
+    try t.expectEqualStrings("q_2", q.id(3));
+
+    // Focus q_2 on move_up, then move q_2 to first queued slot -> move_up disabled, focus flips to move_down.
+    q.note_focus("q_2", .move_up);
+    try q.load(gpa, &.{
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+        .{ .id = "q_2", .text = "queued two", .mode = .queue },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try t.expectEqualStrings("q_2", q.focused_id_slice());
+    try t.expectEqual(queue.FocusControl.move_down, q.focused_control);
+
+    // Removing q_2 moves focus to next row (q_1).
+    try q.load(gpa, &.{
+        .{ .id = "s_1", .text = "steer one", .mode = .steer },
+        .{ .id = "s_2", .text = "steer two", .mode = .steer },
+        .{ .id = "q_1", .text = "queued one", .mode = .queue },
+    });
+    try t.expectEqualStrings("q_1", q.focused_id_slice());
+    try t.expect(!q.take_focus_lost_to_composer());
+
+    // Emptying queue returns focus to composer.
+    try q.load(gpa, &.{});
+    try t.expectEqualStrings("", q.focused_id_slice());
+    try t.expect(q.take_focus_lost_to_composer());
+}

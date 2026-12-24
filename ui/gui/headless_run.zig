@@ -2656,7 +2656,7 @@ const Runner = struct {
                     }
                     queue.remove(index, .local);
                 },
-                .back, .cancel_edit => {},
+                .back, .cancel_edit, .move_up, .move_down => {},
             }
             return;
         }

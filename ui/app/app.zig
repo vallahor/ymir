@@ -788,6 +788,9 @@ pub const App = struct {
     /// Bounded LRU cache of recent session timelines and 150 ms cold-switch hold state.
     warm_sessions: warm_sessions_mod.Pool,
     open_palette_due: bool = false,
+    /// Host advertises `queue/update`: server owns queue ordering, mode changes, and move.
+    queue_update: bool = false,
+    remote_edit: RemoteEdit = .{},
     /// The skills popover opened: its list is read again.
     skills_refresh_due: bool = false,
     palette_load: PaletteLoad = .{},
@@ -912,6 +915,44 @@ pub const App = struct {
         };
     }
 
+    pub const RemoteEdit = struct {
+        active: bool = false,
+        mode: wire.TurnMode = .queue,
+        before_id: [128]u8 = undefined,
+        before_len: u8 = 0,
+        original: std.ArrayList(u8) = .empty,
+
+        pub fn before_slice(edit: *const RemoteEdit) ?[]const u8 {
+            return if (edit.before_len > 0) edit.before_id[0..edit.before_len] else null;
+        }
+
+        pub fn begin(
+            edit: *RemoteEdit,
+            gpa: Allocator,
+            mode: wire.TurnMode,
+            before: []const u8,
+            original: []const u8,
+        ) Allocator.Error!void {
+            edit.original.clearRetainingCapacity();
+            try edit.original.appendSlice(gpa, original);
+            const n = @min(before.len, edit.before_id.len);
+            @memcpy(edit.before_id[0..n], before[0..n]);
+            edit.before_len = @intCast(n);
+            edit.mode = mode;
+            edit.active = true;
+        }
+
+        pub fn clear(edit: *RemoteEdit) void {
+            edit.active = false;
+            edit.before_len = 0;
+            edit.original.clearRetainingCapacity();
+        }
+
+        pub fn deinit(edit: *RemoteEdit, gpa: Allocator) void {
+            edit.original.deinit(gpa);
+        }
+    };
+
     /// Allocates and initializes an `App` on the heap so callers keep it off the call stack.
     pub noinline fn create(gpa: Allocator) Allocator.Error!*App {
         const app = try gpa.create(App);
@@ -962,6 +1003,7 @@ pub const App = struct {
         app.view.deinit(app.gpa);
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
+        app.remote_edit.deinit(app.gpa);
         app.direct_prompt.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.images.deinit(app.gpa);
@@ -7103,6 +7145,12 @@ pub const App = struct {
                     .off,
                 .first_run = show_first_run,
                 .first_run_project = app.project_name(),
+                .pending_steers = if (pixels and app.queue_update and app.pending.steer_count() > 0)
+                    &app.pending
+                else
+                    null,
+                .pending_steers_editing = queue_editing,
+                .queue_update = app.queue_update,
             });
             if (app.view.older_wanted) {
                 if (app.intent == .none) {
@@ -7112,6 +7160,13 @@ pub const App = struct {
             }
             app.report_lost_place(&app.view, ctx.now_ms);
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
+            if (app.view.take_pending_steer_action()) |picked| {
+                if (picked.kind == .cancel_edit and !app.remote_edit.active) {
+                    app.composer.end_edit();
+                    ctx.refresh(@src());
+                } else app.ask(.{ .queue_action = picked });
+            }
+            if (app.pending.take_focus_lost_to_composer()) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
             if (app.view.take_open_diff()) |request| {
                 app.open_turn_diff(ctx, request.turn, request.path);
@@ -7187,7 +7242,7 @@ pub const App = struct {
                 .w(.{ .fixed = width }));
             tree.close();
         }
-        const steer = try pending.draw(
+        const steer = try pending.draw_with(
             ctx,
             @src(),
             session,
@@ -7195,13 +7250,22 @@ pub const App = struct {
             steers,
             steer_lines,
             steer_gap,
-            .none,
+            queue_editing,
             images,
             preview,
             thumbs,
             null,
+            .{
+                .mode_filter = if (pixels and app.queue_update) .queue else null,
+                .queue_update = app.queue_update,
+            },
         );
-        if (steer) |action| app.ask(.{ .queue_action = action });
+        if (steer) |action| {
+            if (action.kind == .cancel_edit and !app.remote_edit.active) {
+                app.composer.end_edit();
+                ctx.refresh(@src());
+            } else app.ask(.{ .queue_action = action });
+        }
         if (local) |q| {
             const editing: queue_file.Key = switch (app.composer.editing) {
                 .none => .none,
@@ -7573,22 +7637,37 @@ pub const App = struct {
     }
 
     fn queue_keys(app: *App, ctx: *Context) void {
-        const q = app.local_queue() orelse return;
+        const local_q = app.local_queue();
+        if (local_q == null and app.composer.editing == .none) return;
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;
             if (key.action != .press) continue;
             if (app.composer.editing != .none) {
                 if (key.code != .escape or !key.mods.is_none()) continue;
-                app.composer.end_edit();
-            } else if (q.count != 0 and key.code == .up and key.mods.eql(.{ .alt = true })) {
+                if (app.remote_edit.active) {
+                    app.ask(.{ .queue_action = .{
+                        .source = .remote,
+                        .key = .none,
+                        .kind = .cancel_edit,
+                    } });
+                } else {
+                    app.composer.end_edit();
+                }
+            } else if (local_q != null and local_q.?.count != 0 and
+                key.code == .up and key.mods.eql(.{ .alt = true }))
+            {
+                const q = local_q.?;
                 if (q.count - 1 >= q.shown()) q.all = true;
                 app.ask(.{ .queue_action = .{
                     .source = .local,
                     .key = q.keys[q.count - 1],
                     .kind = .edit,
                 } });
-            } else if (q.count != 0 and key.code == .enter and key.mods.shift) {
+            } else if (local_q != null and local_q.?.count != 0 and
+                key.code == .enter and key.mods.shift)
+            {
+                const q = local_q.?;
                 var mods = key.mods;
                 mods.shift = false;
                 if (!mods.is_command()) continue;

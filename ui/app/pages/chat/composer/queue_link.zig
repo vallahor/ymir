@@ -124,6 +124,24 @@ pub fn follow_sent(app: *App, session: []const u8) void {
 }
 
 pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.remote_edit.active) {
+        const session = app.current() orelse return;
+        const q = try app.queues.get(app.gpa, session);
+        if (q.needs_snapshot) return error.CheckDelivery;
+        const body = try arena.dupe(u8, app.composer.text());
+        const input = try app.composer.input_for(arena, body);
+        const mode = app.remote_edit.mode;
+        const before_opt: ?[]const u8 = if (app.remote_edit.before_slice()) |b|
+            try arena.dupe(u8, b)
+        else
+            null;
+        if (mode == .queue) try q.reserve_prompt(app.gpa, body);
+        try begin_turn_start(app, client, arena, session, q, body, input, mode, true, .none, before_opt);
+        app.remote_edit.clear();
+        app.composer.end_edit();
+        follow_sent(app, session);
+        return;
+    }
     const editor = app.composer.editing;
     try save_local(app);
     const running = app.turn_running();
@@ -207,6 +225,7 @@ fn begin_turn_start(
     mode: wire.TurnMode,
     from_composer: bool,
     local_key: queue.Key,
+    before: ?[]const u8,
 ) Error!void {
     if (app.turn_start_blocked(session)) return error.Backlog;
     const slot = app.queues.slot_for(session) orelse return error.InvalidQueue;
@@ -230,6 +249,7 @@ fn begin_turn_start(
             .session = session,
             .input = input,
             .mode = mode,
+            .before = before,
             .client_request_id = &q.hold.request,
         },
         .{ .tag = session },
@@ -492,7 +512,7 @@ fn send(
     const body = q.text(i);
     const key = q.keys[i];
     const input = try app.composer.input_for(arena, body);
-    try begin_turn_start(app, client, arena, session, q, body, input, mode, false, key);
+    try begin_turn_start(app, client, arena, session, q, body, input, mode, false, key, null);
 }
 
 /// Sends a queued row on the order of the user: the view goes to the end if the row went.
@@ -556,10 +576,21 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
     if (q.needs_snapshot) return error.CheckDelivery;
     const body = app.composer.text();
     const input = try app.composer.input_for(arena, body);
+    if (app.queue_update and app.turn_running()) {
+        try q.hold.begin(client.io, app.gpa, body.len);
+        _ = try client.call(arena, .@"turn/start", .{
+            .session = session,
+            .input = input,
+            .mode = mode,
+            .client_request_id = &q.hold.request,
+        });
+        app.composer.sent();
+        return;
+    }
     // Reserve space in the local queue so a race cancellation can recover the prompt without
     // losing text, while showing the in-flight send as a normal user bubble (not queued).
     if (mode == .queue) try q.reserve_prompt(app.gpa, body);
-    try begin_turn_start(app, client, arena, session, q, body, input, mode, true, .none);
+    try begin_turn_start(app, client, arena, session, q, body, input, mode, true, .none, null);
     app.composer.sent();
 }
 
@@ -586,11 +617,28 @@ pub fn submit_direct(
         mode,
         false,
         .none,
+        null,
     );
 }
 
 pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!void {
     const session = app.current() orelse return;
+    if (a.source == .remote and a.kind == .cancel_edit and app.remote_edit.active) {
+        const q = try app.queues.get(app.gpa, session);
+        if (q.needs_snapshot) return error.CheckDelivery;
+        const body = try arena.dupe(u8, app.remote_edit.original.items);
+        const input = try app.composer.input_for(arena, body);
+        const mode = app.remote_edit.mode;
+        const before_opt: ?[]const u8 = if (app.remote_edit.before_slice()) |b|
+            try arena.dupe(u8, b)
+        else
+            null;
+        if (mode == .queue) try q.reserve_prompt(app.gpa, body);
+        try begin_turn_start(app, client, arena, session, q, body, input, mode, true, .none, before_opt);
+        app.remote_edit.clear();
+        app.composer.end_edit();
+        return;
+    }
     if (app.composer.editing != .none) return error.FinishEdit;
     switch (a.source) {
         .local => {
@@ -609,13 +657,84 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 },
                 .edit => try edit_local(app, q, i),
                 .back => q.modes[i] = .queue,
-                .cancel_edit => return,
+                .cancel_edit, .move_up, .move_down => return,
             }
         },
         .remote => {
             const q = &app.pending;
             const i = q.find(a.key) orelse return;
-            if (a.kind == .send or a.kind == .start) return;
+            if (app.queue_update) {
+                switch (a.kind) {
+                    .send => {
+                        const reply = try client.call(arena, .@"queue/update", .{
+                            .session = session,
+                            .id = q.id(i),
+                            .mode = .steer,
+                        });
+                        q.floor_seq = @max(q.floor_seq, reply.seq);
+                        return;
+                    },
+                    .back => {
+                        const reply = try client.call(arena, .@"queue/update", .{
+                            .session = session,
+                            .id = q.id(i),
+                            .mode = .queue,
+                        });
+                        q.floor_seq = @max(q.floor_seq, reply.seq);
+                        return;
+                    },
+                    .move_up, .move_down => {
+                        const reply = try client.call(arena, .@"queue/update", .{
+                            .session = session,
+                            .id = q.id(i),
+                            .move = if (a.kind == .move_up) .up else .down,
+                        });
+                        q.floor_seq = @max(q.floor_seq, reply.seq);
+                        return;
+                    },
+                    .edit => {
+                        const body = q.text(i);
+                        const held = try app.queues.get(app.gpa, session);
+                        const raw_len = held.steered_raw_len(body) orelse body.len;
+                        if (raw_len > composer.TEXT_BYTES_MAX) return error.DraftTooLarge;
+                        try app.composer.stash.ensureTotalCapacity(app.gpa, composer.TEXT_BYTES_MAX);
+                        const before_id: []const u8 = if (i + 1 < q.count) q.id(i + 1) else "";
+                        const mode = q.modes[i];
+                        try held.hold.begin(client.io, app.gpa, body.len);
+                        const reply = client.call(arena, .@"queue/cancel", .{
+                            .session = session,
+                            .id = q.id(i),
+                            .client_request_id = &held.hold.request,
+                        }) catch |err| {
+                            if (!refused(client, err)) {
+                                held.hold.kind = .cancel;
+                                held.hold.bytes.appendSliceAssumeCapacity(body);
+                                q.remove(i, .remote);
+                            }
+                            return err;
+                        };
+                        const restored = (held.take_steered_raw(
+                            arena,
+                            body,
+                            &app.composer.images,
+                        ) catch null) orelse body;
+                        try app.remote_edit.begin(app.gpa, mode, before_id, restored);
+                        const editor: queue.Editor = if (mode == .steer)
+                            .{ .steer = .none }
+                        else
+                            .{ .queue = .none };
+                        app.composer.begin_edit(app.gpa, editor, restored);
+                        app.focus = .composer;
+                        q.floor_seq = reply.seq;
+                        q.remove(i, .remote);
+                        return;
+                    },
+                    .start, .cancel_edit => return,
+                    .remove => {},
+                }
+            }
+            if (a.kind == .send or a.kind == .start or a.kind == .move_up or
+                a.kind == .move_down or a.kind == .cancel_edit) return;
             const body = q.text(i);
             const held = try app.queues.get(app.gpa, session);
             const raw_len = held.steered_raw_len(body) orelse body.len;

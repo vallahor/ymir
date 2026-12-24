@@ -2,6 +2,7 @@
 //! local key, not an index into a list that another client can change.
 const std = @import("std");
 const wire = @import("ymir_client").wire;
+const queue_order = @import("ymir_client").queue_order;
 const titan = @import("titan");
 const Images = @import("../../../services/Images.zig");
 const ImagePipeline = @import("../../../services/ImagePipeline.zig");
@@ -30,7 +31,14 @@ pub const Action = struct {
     source: Source,
     key: Key,
     /// `send` is a choice of the user; `start` is the queue that starts its first prompt.
-    kind: enum { remove, send, start, back, edit, cancel_edit },
+    kind: enum { remove, send, start, back, edit, cancel_edit, move_up, move_down },
+};
+pub const Handoff = enum { waiting, offered, sent };
+pub const FocusControl = enum { none, send, back, edit, remove, move_up, move_down };
+pub const ModeBounds = struct { count: u32, first: bool, last: bool };
+pub const DrawOpts = struct {
+    mode_filter: ?wire.TurnMode = null,
+    queue_update: bool = false,
 };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 /// Why the rows wait for the user. `row`: the prompt that failed is still a row. `draft`: its
@@ -93,6 +101,12 @@ pub const Queue = struct {
     texts: [ROWS_MAX]Span = undefined,
     modes: [ROWS_MAX]wire.TurnMode = undefined,
     image_counts: [ROWS_MAX]u8 = undefined,
+    handoffs: [ROWS_MAX]Handoff = @splat(.waiting),
+    focused_id: [128]u8 = undefined,
+    focused_id_len: u8 = 0,
+    focused_control: FocusControl = .none,
+    refocus_pending: bool = false,
+    focus_lost_to_composer: bool = false,
     expanded: [ROWS_MAX]bool = undefined,
     folded: [ROWS_MAX]bool = @splat(false),
     bubble_scroll: [ROWS_MAX]f32 = @splat(0),
@@ -376,6 +390,17 @@ pub const Queue = struct {
         for (q.keys[0..q.count], 0..) |other, i| if (other == key) return @intCast(i);
         return null;
     }
+    pub fn take_alt_arrow(ctx: *titan.Context, code: titan.event.KeyCode) bool {
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const k = event.data.key;
+            if (k.action != .press or k.code != code or !k.mods.eql(.{ .alt = true })) continue;
+            ctx.handle(event, @src());
+            ctx.refresh(@src());
+            return true;
+        }
+        return false;
+    }
 
     pub fn id(q: *const Queue, i: u32) []const u8 {
         const s = q.ids[i];
@@ -386,23 +411,143 @@ pub const Queue = struct {
         const s = q.texts[i];
         return q.bytes.items[s.at..][0..s.len];
     }
+    pub fn set_handoff(q: *Queue, i: u32, h: Handoff) void {
+        if (i < q.count) q.handoffs[i] = h;
+    }
+
+    pub fn steer_count(q: *const Queue) u32 {
+        var n: u32 = 0;
+        for (0..q.count) |i| {
+            if (q.modes[i] == .steer) n += 1;
+        }
+        return n;
+    }
+
+    pub fn queued_count(q: *const Queue) u32 {
+        var n: u32 = 0;
+        for (0..q.count) |i| {
+            if (q.modes[i] == .queue) n += 1;
+        }
+        return n;
+    }
+
+    pub fn mode_bounds(q: *const Queue, index: u32) ModeBounds {
+        if (index >= q.count) return .{ .count = 0, .first = true, .last = true };
+        const mode = q.modes[index];
+        var count: u32 = 0;
+        var first_idx: u32 = index;
+        var last_idx: u32 = index;
+        for (0..q.count) |i| {
+            if (q.modes[i] != mode) continue;
+            const u: u32 = @intCast(i);
+            if (count == 0) first_idx = u;
+            last_idx = u;
+            count += 1;
+        }
+        return .{ .count = count, .first = index == first_idx, .last = index == last_idx };
+    }
+
+    pub fn focused_id_slice(q: *const Queue) []const u8 {
+        return q.focused_id[0..q.focused_id_len];
+    }
+
+    pub fn focused_matches(q: *const Queue, entry_id: []const u8) bool {
+        return q.focused_id_len > 0 and std.mem.eql(u8, q.focused_id_slice(), entry_id);
+    }
+
+    pub fn note_focus(q: *Queue, entry_id: []const u8, control_kind: FocusControl) void {
+        const n = @min(entry_id.len, q.focused_id.len);
+        @memcpy(q.focused_id[0..n], entry_id[0..n]);
+        q.focused_id_len = @intCast(n);
+        q.focused_control = control_kind;
+        q.focus_lost_to_composer = false;
+    }
+
+    pub fn clear_focus(q: *Queue) void {
+        q.focused_id_len = 0;
+        q.focused_control = .none;
+        q.refocus_pending = false;
+    }
+
+    pub fn take_focus_lost_to_composer(q: *Queue) bool {
+        const lost = q.focus_lost_to_composer;
+        q.focus_lost_to_composer = false;
+        return lost;
+    }
+
+    pub fn find_by_id(q: *const Queue, entry_id: []const u8) ?u32 {
+        for (0..q.count) |i| {
+            const u: u32 = @intCast(i);
+            if (std.mem.eql(u8, q.id(u), entry_id)) return u;
+        }
+        return null;
+    }
+
+    fn reconcile_focus(q: *Queue, prev_index: ?u32) void {
+        if (q.focused_id_len == 0) return;
+        if (q.find_by_id(q.focused_id_slice())) |idx| {
+            const bounds = q.mode_bounds(idx);
+            if (q.focused_control == .move_up and bounds.first) {
+                q.focused_control = if (bounds.count >= 2) .move_down else .none;
+            } else if (q.focused_control == .move_down and bounds.last) {
+                q.focused_control = if (bounds.count >= 2) .move_up else .none;
+            }
+            q.refocus_pending = true;
+            return;
+        }
+        if (q.count == 0) {
+            q.focused_id_len = 0;
+            q.focused_control = .none;
+            q.refocus_pending = false;
+            q.focus_lost_to_composer = true;
+            return;
+        }
+        const fallback: u32 = if (prev_index) |pi|
+            if (pi < q.count) pi else q.count - 1
+        else
+            0;
+        const fid = q.id(fallback);
+        const n = @min(fid.len, q.focused_id.len);
+        @memcpy(q.focused_id[0..n], fid[0..n]);
+        q.focused_id_len = @intCast(n);
+        const bounds = q.mode_bounds(fallback);
+        if (q.focused_control == .move_up and bounds.first) {
+            q.focused_control = if (bounds.count >= 2) .move_down else .none;
+        } else if (q.focused_control == .move_down and bounds.last) {
+            q.focused_control = if (bounds.count >= 2) .move_up else .none;
+        }
+        q.refocus_pending = true;
+    }
 
     pub fn load(q: *Queue, gpa: Allocator, rows: []const wire.QueueEntry) Error!void {
         if (rows.len > ROWS_MAX) return error.QueueTooLarge;
+        const prev_focus_idx: ?u32 = if (q.focused_id_len > 0)
+            q.find_by_id(q.focused_id_slice())
+        else
+            null;
+        var order_buf: [ROWS_MAX]u32 = undefined;
+        const ordered = queue_order.delivery_order(rows, order_buf[0..rows.len]);
         var keys: [ROWS_MAX]Key = undefined;
+        var handoffs: [ROWS_MAX]Handoff = @splat(.waiting);
         var expanded: [ROWS_MAX]bool = @splat(false);
         var folded: [ROWS_MAX]bool = @splat(false);
         var bscroll: [ROWS_MAX]f32 = @splat(0);
         var brem: [ROWS_MAX]f32 = @splat(0);
         var total: usize = 0;
         var next = q.next;
-        for (rows, 0..) |row, i| {
+        for (ordered, 0..) |src_idx, i| {
+            const row = rows[src_idx];
             if (row.id.len == 0) return error.InvalidQueue;
-            for (rows[0..i]) |prior| {
-                if (std.mem.eql(u8, row.id, prior.id)) return error.InvalidQueue;
+            for (ordered[0..i]) |prior_idx| {
+                if (std.mem.eql(u8, row.id, rows[prior_idx].id)) return error.InvalidQueue;
             }
             total += row.id.len + row.text.len;
             if (total > wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
+            if (@hasField(wire.QueueEntry, "handoff")) {
+                if (row.handoff) |h| {
+                    handoffs[i] = std.meta.stringToEnum(Handoff, @tagName(h)) orelse .waiting;
+                }
+            }
             for (0..q.count) |j| {
                 if (!std.mem.eql(u8, q.id(@intCast(j)), row.id)) continue;
                 keys[i] = q.keys[j];
@@ -410,6 +555,7 @@ pub const Queue = struct {
                 folded[i] = q.folded[j];
                 bscroll[i] = q.bubble_scroll[j];
                 brem[i] = q.bubble_scroll_rem[j];
+                if (!@hasField(wire.QueueEntry, "handoff")) handoffs[i] = q.handoffs[j];
                 break;
             } else {
                 if (next == std.math.maxInt(u32)) return error.QueueTooLarge;
@@ -420,7 +566,8 @@ pub const Queue = struct {
         try q.bytes.ensureTotalCapacity(gpa, total);
         errdefer comptime unreachable;
         q.bytes.clearRetainingCapacity();
-        for (rows, 0..) |row, i| {
+        for (ordered, 0..) |src_idx, i| {
+            const row = rows[src_idx];
             q.ids[i] = q.append(row.id);
             q.texts[i] = q.append(row.text);
             q.modes[i] = row.mode;
@@ -429,12 +576,14 @@ pub const Queue = struct {
         q.count = @intCast(rows.len);
         q.next = next;
         q.keys = keys;
+        q.handoffs = handoffs;
         q.expanded = expanded;
         q.folded = folded;
         q.bubble_scroll = bscroll;
         q.bubble_scroll_rem = brem;
         q.width = -1;
         if (q.count <= GROUP_LIMIT) q.all = false;
+        q.reconcile_focus(prev_focus_idx);
     }
 
     fn append(q: *Queue, bytes: []const u8) Span {
@@ -636,17 +785,52 @@ pub const Queue = struct {
         thumbs: Thumbs,
         max_pixel_height: ?f32,
     ) ImagePreview.DrawError!?Action {
+        return q.draw_with(
+            ctx,
+            src,
+            session,
+            source,
+            lines,
+            budget,
+            gap,
+            editing,
+            images,
+            preview,
+            thumbs,
+            max_pixel_height,
+            .{},
+        );
+    }
+
+    pub fn draw_with(
+        q: *Queue,
+        ctx: *titan.Context,
+        src: std.lang.SourceLocation,
+        session: []const u8,
+        source: Source,
+        lines: u32,
+        budget: u16,
+        gap: f32,
+        editing: Key,
+        images: *Images,
+        preview: *ImagePreview,
+        thumbs: Thumbs,
+        max_pixel_height: ?f32,
+        opts: DrawOpts,
+    ) ImagePreview.DrawError!?Action {
         if (budget == 0) return null;
-        if (source == .local and ctx.metrics.unit == .pixel) {
+        if (ctx.metrics.unit == .pixel and (source == .local or opts.queue_update)) {
             return q.draw_pixel_local(
                 ctx,
                 src,
                 session,
+                source,
                 editing,
                 images,
                 preview,
                 thumbs,
                 max_pixel_height,
+                opts,
             );
         }
         const window = try titan.scroll.scroll_list_begin(ctx, src, lines, .{
@@ -794,7 +978,20 @@ pub const Queue = struct {
         images: *const Images,
         max_height: ?f32,
     ) f32 {
-        if (q.count == 0) return 0;
+        return q.pixel_view_height_filtered(ctx, editing, images, max_height, null);
+    }
+
+    pub fn pixel_view_height_filtered(
+        q: *const Queue,
+        ctx: *const titan.Context,
+        editing: Key,
+        images: *const Images,
+        max_height: ?f32,
+        mode_filter: ?wire.TurnMode,
+    ) f32 {
+        var match_buf: [ROWS_MAX]u32 = undefined;
+        const matching = q.collect_matching(mode_filter, &match_buf);
+        if (matching.len == 0) return 0;
         const line_h = ctx.metrics.line;
         const scale = line_h / 20;
         const chip_h = timeline_layout.image_chip_height(ctx);
@@ -802,8 +999,15 @@ pub const Queue = struct {
         const raw_cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
         const cap = if (max_height) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
         if (cap <= 0) return 0;
-        const shown_n = q.shown_for(editing);
-        const content_h = q.pixel_content_height(shown_n, line_h, scale, chip_h, images);
+        const visible = q.shown_slice(matching, editing);
+        const content_h = q.pixel_content_height(
+            visible,
+            @intCast(matching.len),
+            line_h,
+            scale,
+            chip_h,
+            images,
+        );
         return if (content_h > cap) cap else content_h;
     }
 
@@ -974,21 +1178,44 @@ pub const Queue = struct {
 
     fn pixel_content_height(
         q: *const Queue,
-        shown_n: u32,
+        indices: []const u32,
+        total_matching: u32,
         line_h: f32,
         scale: f32,
         chip_h: f32,
         images: *const Images,
     ) f32 {
         var h: f32 = 8 * scale;
-        for (0..shown_n) |i| {
-            h += q.pixel_row_height(i, line_h, scale, chip_h, images);
+        for (indices) |idx| {
+            h += q.pixel_row_height(idx, line_h, scale, chip_h, images);
         }
-        if (q.count > GROUP_LIMIT) h += 24 * scale + 4 * scale;
+        if (total_matching > GROUP_LIMIT) h += 24 * scale + 4 * scale;
         return h;
     }
 
-    /// Draws the local queue in pixel mode: long messages show whole by default, "Show less"
+    fn collect_matching(q: *const Queue, mode_filter: ?wire.TurnMode, out: *[ROWS_MAX]u32) []u32 {
+        var n: usize = 0;
+        for (0..q.count) |i| {
+            if (mode_filter) |m| {
+                if (q.modes[i] != m) continue;
+            }
+            out[n] = @intCast(i);
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn shown_slice(q: *const Queue, matching: []const u32, editing: Key) []const u32 {
+        if (matching.len <= GROUP_LIMIT or q.all) return matching;
+        if (editing != .none) {
+            for (matching, 0..) |idx, pos| {
+                if (q.keys[idx] == editing and pos >= GROUP_LIMIT - 1) return matching;
+            }
+        }
+        return matching[0 .. GROUP_LIMIT - 1];
+    }
+
+    /// Draws the queue in pixel mode: long messages show whole by default, "Show less"
     /// folds a message to `QUEUE_BUBBLE_LINES` with an inner scroll area, and a queue taller
     /// than `QUEUE_MAX_SHARE` of the timeline scrolls in a box kept at its end
     /// (`app_queue.odin:342`).
@@ -997,12 +1224,17 @@ pub const Queue = struct {
         ctx: *titan.Context,
         src: std.lang.SourceLocation,
         session: []const u8,
+        source: Source,
         editing: Key,
         images: *Images,
         preview: *ImagePreview,
         thumbs: Thumbs,
         max_height: ?f32,
+        opts: DrawOpts,
     ) ImagePreview.DrawError!?Action {
+        var match_buf: [ROWS_MAX]u32 = undefined;
+        const matching = q.collect_matching(opts.mode_filter, &match_buf);
+        if (matching.len == 0) return null;
         const line_h = ctx.metrics.line;
         const scale = line_h / 20;
         const chip_h = timeline_layout.image_chip_height(ctx);
@@ -1010,21 +1242,22 @@ pub const Queue = struct {
         const raw_cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
         const cap = if (max_height) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
         if (cap <= 0) return null;
-        const shown_n = q.shown_for(editing);
-        for (0..shown_n) |i| {
-            const measured = try q.draw_thumbs(ctx, i, images, thumbs, false);
-            if (measured != q.thumb_heights[i]) {
-                q.thumb_heights[i] = measured;
+        const visible = q.shown_slice(matching, editing);
+        for (visible) |idx| {
+            const measured = try q.draw_thumbs(ctx, idx, images, thumbs, false);
+            if (measured != q.thumb_heights[idx]) {
+                q.thumb_heights[idx] = measured;
                 ctx.refresh(@src());
             }
         }
-        const content_h = q.pixel_content_height(shown_n, line_h, scale, chip_h, images);
+        const total_matching: u32 = @intCast(matching.len);
+        const content_h = q.pixel_content_height(visible, total_matching, line_h, scale, chip_h, images);
         const scrolls = content_h > cap;
         const view_h = if (scrolls) cap else content_h;
         const max_scroll = @max(0, content_h - view_h);
-        if (q.count != q.box_seen) {
-            if (q.count > q.box_seen) q.box_scroll = max_scroll;
-            q.box_seen = q.count;
+        if (total_matching != q.box_seen) {
+            if (total_matching > q.box_seen) q.box_scroll = max_scroll;
+            q.box_seen = total_matching;
         }
         // The edited row scrolls into view only while it is edited. The reference moves the
         // offset only when a row comes (src/gui/app_queue.odin:360-365), so the end of the
@@ -1035,12 +1268,16 @@ pub const Queue = struct {
             if (editing == .none) {
                 q.box_scroll = q.box_edit_scroll;
             } else {
-                if (q.find(editing)) |idx| {
-                    var top: f32 = 8 * scale;
-                    for (0..idx) |k| top += q.pixel_row_height(k, line_h, scale, chip_h, images);
-                    const bottom = top + q.pixel_row_height(idx, line_h, scale, chip_h, images);
-                    if (q.box_scroll < bottom - view_h) q.box_scroll = bottom - view_h;
-                    if (q.box_scroll > top) q.box_scroll = top;
+                var top: f32 = 8 * scale;
+                for (visible) |idx| {
+                    const rh = q.pixel_row_height(idx, line_h, scale, chip_h, images);
+                    if (q.keys[idx] == editing) {
+                        const bottom = top + rh;
+                        if (q.box_scroll < bottom - view_h) q.box_scroll = bottom - view_h;
+                        if (q.box_scroll > top) q.box_scroll = top;
+                        break;
+                    }
+                    top += rh;
                 }
             }
         }
@@ -1060,7 +1297,8 @@ pub const Queue = struct {
         try Gap.put_h(ctx, @src(), 8 * scale);
         var action: ?Action = null;
         var y_pos: f32 = 8 * scale;
-        for (0..shown_n) |i| {
+        for (visible) |idx| {
+            const i: usize = idx;
             const key = q.keys[i];
             const chip_count = q.above_chip_count(i, images);
             if (chip_count > 0) {
@@ -1195,7 +1433,7 @@ pub const Queue = struct {
                 (y_pos + 24 * scale > q.box_scroll + 0.5 and
                     y_pos < q.box_scroll + view_h - 0.5);
             if (act_vis) {
-                if (try q.draw_local_actions(ctx, i, key, editing, scale)) |picked| {
+                if (try q.draw_local_actions(ctx, i, key, source, editing, scale, opts.queue_update)) |picked| {
                     action = picked;
                 }
             } else {
@@ -1206,23 +1444,23 @@ pub const Queue = struct {
             }
             y_pos += act_h;
         }
-        if (q.count > GROUP_LIMIT) {
+        if (total_matching > GROUP_LIMIT) {
             const grp_h = 24 * scale;
             const grp_vis = !scrolls or
                 (y_pos + grp_h > q.box_scroll + 0.5 and
                     y_pos < q.box_scroll + view_h - 0.5);
             var group_buf: [32]u8 = undefined;
-            const title = if (shown_n >= q.count)
+            const title = if (visible.len >= matching.len)
                 "Show fewer"
             else
-                std.mem.print(&group_buf, "Show all {d} queued", .{q.count}) catch unreachable;
+                std.mem.print(&group_buf, "Show all {d} queued", .{total_matching}) catch unreachable;
             var group_tree = elements.open(ctx);
             const group = try group_tree.begin_free(ctx, div().at(@src()).h(.{ .fixed = grp_h })
                 .w(.grow).bg(.surface));
             try titan.spacer(ctx, @src(), .none);
             if (grp_vis) {
                 if (try control(ctx, @src(), title, "queue_group")) {
-                    q.all = shown_n < q.count;
+                    q.all = visible.len < matching.len;
                     if (q.all) q.box_scroll = std.math.floatMax(f32);
                     ctx.refresh(@src());
                 }
@@ -1244,12 +1482,14 @@ pub const Queue = struct {
     }
 
     fn draw_local_actions(
-        q: *const Queue,
+        q: *Queue,
         ctx: *titan.Context,
         i: usize,
         key: Key,
+        source: Source,
         editing: Key,
         scale: f32,
+        queue_update: bool,
     ) titan.context.Error!?Action {
         var action: ?Action = null;
         const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
@@ -1259,9 +1499,14 @@ pub const Queue = struct {
         const row = try row_tree.begin_free(ctx, div().with_id(row_id).h(.{ .fixed = 24 * scale })
             .w(.grow).gap(.sm).items_center().bg(.surface).overflow_x_hidden());
         try titan.spacer(ctx, @src(), .none);
+        const idx_u32: u32 = @intCast(i);
+        const entry_id = q.id(idx_u32);
         const steer = q.modes[i] == .steer;
-        const waits = q.waits_for_user();
+        const waits = source == .local and q.waits_for_user();
         const edited = key != .none and key == editing;
+        const bounds = q.mode_bounds(idx_u32);
+        const show_move = queue_update and bounds.count >= 2 and !edited;
+        const num_key: titan.id.Key = .{ .number = @backingInt(key) };
         if (waits and !edited)
             _ = try titan.label(ctx, @src(), WAITS, .{ .role = .small, .color = .accent_text });
         if (edited) {
@@ -1271,51 +1516,131 @@ pub const Queue = struct {
                 .wrap = .none,
             });
             if (try control(ctx, @src(), "Cancel", "queue_cancel_edit"))
-                action = .{ .source = .local, .key = key, .kind = .cancel_edit };
+                action = .{ .source = source, .key = key, .kind = .cancel_edit };
         } else if (steer) {
-            if (waits and try draw_control(ctx, @src(), .none, "Send now", .{
+            if (show_move) {
+                if (try IconButton.button(ctx, @src(), .chevron_up, .{
+                    .key = num_key,
+                    .tag = "queue_move_up",
+                    .accessible_label = "Move up",
+                    .tooltip_text = "Move up",
+                    .tooltip_options = .{ .side = .above },
+                    .icon_size = .small,
+                    .disabled = bounds.first,
+                })) {
+                    q.note_focus(entry_id, .move_up);
+                    action = .{ .source = source, .key = key, .kind = .move_up };
+                }
+                if (try IconButton.button(ctx, @src(), .chevron_down, .{
+                    .key = num_key,
+                    .tag = "queue_move_down",
+                    .accessible_label = "Move down",
+                    .tooltip_text = "Move down",
+                    .tooltip_options = .{ .side = .above },
+                    .icon_size = .small,
+                    .disabled = bounds.last,
+                })) {
+                    q.note_focus(entry_id, .move_down);
+                    action = .{ .source = source, .key = key, .kind = .move_down };
+                }
+            }
+            if (waits and try draw_control(ctx, @src(), num_key, "Send now", .{
                 .tag = "queue_send",
                 .icon = .arrow_up,
                 .tip = send_tip(q),
-            })) action = .{ .source = .local, .key = key, .kind = .send };
-            const back_tip = steer_back_tip(.local, waits);
-            if (try draw_control(ctx, @src(), .none, "Back to queue", .{
+            })) {
+                q.note_focus(entry_id, .send);
+                action = .{ .source = source, .key = key, .kind = .send };
+            }
+            const back_tip = steer_back_tip(source, waits);
+            if (try draw_control(ctx, @src(), num_key, "Back to queue", .{
                 .tag = "steer_back",
                 .icon = .arrow_down,
                 .tip = back_tip,
-            })) action = .{ .source = .local, .key = key, .kind = .back };
-            const tip = steer_edit_tip(.local);
+            })) {
+                q.note_focus(entry_id, .back);
+                action = .{ .source = source, .key = key, .kind = .back };
+            }
+            const tip = steer_edit_tip(source);
             if (try IconButton.button(ctx, @src(), .pencil, .{
+                .key = num_key,
                 .tag = "steer_edit",
                 .accessible_label = tip,
                 .tooltip_text = tip,
                 .tooltip_options = .{ .side = .above },
                 .icon_size = .small,
-            })) action = .{ .source = .local, .key = key, .kind = .edit };
+            })) {
+                q.note_focus(entry_id, .edit);
+                action = .{ .source = source, .key = key, .kind = .edit };
+            }
             if (!waits) _ = try titan.label(ctx, @src(), "Steer", .{
                 .role = .small,
                 .color = .accent_text,
             });
         } else {
-            if (try draw_control(ctx, @src(), .none, "Send now", .{
+            if (show_move) {
+                if (try IconButton.button(ctx, @src(), .chevron_up, .{
+                    .key = num_key,
+                    .tag = "queue_move_up",
+                    .accessible_label = "Move up",
+                    .tooltip_text = "Move up",
+                    .tooltip_options = .{ .side = .above },
+                    .icon_size = .small,
+                    .disabled = bounds.first,
+                })) {
+                    q.note_focus(entry_id, .move_up);
+                    action = .{ .source = source, .key = key, .kind = .move_up };
+                }
+                if (try IconButton.button(ctx, @src(), .chevron_down, .{
+                    .key = num_key,
+                    .tag = "queue_move_down",
+                    .accessible_label = "Move down",
+                    .tooltip_text = "Move down",
+                    .tooltip_options = .{ .side = .above },
+                    .icon_size = .small,
+                    .disabled = bounds.last,
+                })) {
+                    q.note_focus(entry_id, .move_down);
+                    action = .{ .source = source, .key = key, .kind = .move_down };
+                }
+            }
+            if (try draw_control(ctx, @src(), num_key, "Send now", .{
                 .tag = "queue_send",
                 .icon = .arrow_up,
                 .tip = send_tip(q),
-            })) action = .{ .source = .local, .key = key, .kind = .send };
+            })) {
+                q.note_focus(entry_id, .send);
+                action = .{ .source = source, .key = key, .kind = .send };
+            }
             if (try IconButton.button(ctx, @src(), .pencil, .{
+                .key = num_key,
                 .tag = "queue_edit",
                 .accessible_label = "Edit",
                 .tooltip_text = "Edit",
                 .tooltip_options = .{ .side = .above },
                 .icon_size = .small,
-            })) action = .{ .source = .local, .key = key, .kind = .edit };
+            })) {
+                q.note_focus(entry_id, .edit);
+                action = .{ .source = source, .key = key, .kind = .edit };
+            }
             if (try IconButton.button(ctx, @src(), .close, .{
+                .key = num_key,
                 .tag = "queue_remove",
                 .accessible_label = "Remove",
                 .tooltip_text = "Remove",
                 .tooltip_options = .{ .side = .above },
                 .icon_size = .small,
-            })) action = .{ .source = .local, .key = key, .kind = .remove };
+            })) {
+                q.note_focus(entry_id, .remove);
+                action = .{ .source = source, .key = key, .kind = .remove };
+            }
+        }
+        if (action == null and show_move and q.focused_matches(entry_id)) {
+            if (take_alt_arrow(ctx, .up)) {
+                if (!bounds.first) action = .{ .source = source, .key = key, .kind = .move_up };
+            } else if (take_alt_arrow(ctx, .down)) {
+                if (!bounds.last) action = .{ .source = source, .key = key, .kind = .move_down };
+            }
         }
         row.end(ctx);
         const gap_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + ROWS_MAX });

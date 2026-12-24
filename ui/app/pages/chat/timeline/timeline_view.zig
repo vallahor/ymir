@@ -51,6 +51,8 @@ const diff_view = @import("../../diff/diff_view.zig");
 const DiffView = diff_view.DiffView;
 const mention_file = @import("../composer/mention.zig");
 const plan_view = @import("../../plan/plan_view.zig");
+const queue_file = @import("../composer/queue.zig");
+const pending_steers = @import("pending_steers.zig");
 const Spacing = @import("../../../layouts/shell/spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
@@ -516,6 +518,7 @@ const RowLines = struct {
     notice_open: u32 = 0,
     user_more: u8 = 0,
     user_cut: bool = false,
+    user_can_full: bool = false,
     user_full_lines: u32 = 0,
     /// Notice raw-error `Details` open state cached for this row.
     details_open: bool = false,
@@ -1116,6 +1119,8 @@ pub const View = struct {
     /// The open parts of each automatic notice row (`RowLines.notice_open`).
     notice_open: std.hash_map.Auto(u32, u32) = .empty,
     user_fold_clicked: bool = false,
+    pending_steers_height: f32 = 0,
+    pending_steer_action: ?queue_file.Action = null,
     /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Per-row dismissed state for error and extension warning notices.
@@ -1577,6 +1582,11 @@ pub const View = struct {
         const clicked = view.user_fold_clicked;
         view.user_fold_clicked = false;
         return clicked;
+    }
+    pub fn take_pending_steer_action(view: *View) ?queue_file.Action {
+        const act = view.pending_steer_action;
+        view.pending_steer_action = null;
+        return act;
     }
 
     fn request_open_image(view: *View, path: []const u8) void {
@@ -3794,6 +3804,7 @@ pub const View = struct {
         entry.last_use = view.next_cache_tick();
         entry.rich_hash = view.rows.items[index].rich_hash;
         entry.user_cut = view.rows.items[index].user_cut;
+        entry.user_can_full = view.rows.items[index].user_can_full;
         entry.user_full_lines = view.rows.items[index].user_full_lines;
         for (view.cached.items[start..]) |line| {
             if (line.kind == .rich_block) view.rich_count += 1;
@@ -3959,6 +3970,8 @@ pub const View = struct {
                         if (shown < user_lines) {
                             view.cached.shrinkRetainingCapacity(user_start + shown);
                             view.rows.items[row.index].user_cut = true;
+                            const next_max_h = max_h + timeline_layout.USER_MORE_H * layout.pixel_scale;
+                            view.rows.items[row.index].user_can_full = full_h > next_max_h;
                         }
                     }
                     const has_fold = view.rows.items[row.index].user_cut or
@@ -6087,6 +6100,12 @@ pub const DrawOptions = struct {
     first_run: bool = false,
     /// Project name heading shown on the empty first-run screen when `first_run` is set.
     first_run_project: []const u8 = "",
+    /// Pending server queue whose steer entries draw as tail bubbles before the "Working" line.
+    pending_steers: ?*queue_file.Queue = null,
+    /// Key of the pending steer currently edited in the composer, if any.
+    pending_steers_editing: queue_file.Key = .none,
+    /// Whether the host supports `queue/update` (enables Move controls on pending steers).
+    queue_update: bool = false,
 };
 
 fn scroll_state_key(subagent_view: bool, id: ?[]const u8) titan.id.Key {
@@ -6184,7 +6203,10 @@ const Band = struct {
 /// separator before a message has no ink; the preceding action row or run owns its gap.
 fn band(view: *const View, ctx: *const Context, index: u32) Band {
     const n = view.line_count();
-    if (index == n) return .{ .body = ctx.metrics.line };
+    if (index == n and view.pending_steers_height > 0) {
+        return .{ .body = view.pending_steers_height };
+    }
+    if (index >= n) return .{ .body = ctx.metrics.line };
     const line = view.line_at(index);
     const rich_height = if (line.kind == .rich_block)
         rich_view.height(ctx, view.wrap_width, line.rich.block.info)
@@ -6722,7 +6744,24 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         view.working_since_ms = null;
         view.working_turn_hash = 0;
     }
-    var count = message_count + @intFromBool(running);
+    const preceded_by_non_user = message_count > 0 and view.line_at(message_count - 1).kind != .user;
+    const pending_opts: pending_steers.DrawOptions = .{
+        .width = width,
+        .editing = options.pending_steers_editing,
+        .queue_update = options.queue_update,
+        .preceded_by_non_user = preceded_by_non_user,
+    };
+    const tail_pending_h = if (!cells)
+        pending_steers.measure(ctx, options.pending_steers, pending_opts)
+    else
+        0;
+    const has_pending_steers = tail_pending_h > 0;
+    const pending_slot: u32 = @intFromBool(has_pending_steers);
+    if (tail_pending_h != view.pending_steers_height) {
+        view.pending_steers_height = tail_pending_h;
+        view.invalidate_offset(message_count);
+    }
+    var count = message_count + pending_slot + @intFromBool(running);
     // Rows that an open did not lay out yet show no lines: they are laid out below first.
     if (count == 0 and !view.has_stale_width()) {
         return draw_empty(view, ctx, timeline, options, height);
@@ -6843,7 +6882,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 }
             }
             message_count = view.line_count();
-            count = message_count + @intFromBool(running);
+            count = message_count + pending_slot + @intFromBool(running);
         }
         if (!from_bottom) pre_relayed_row = target_row;
     }
@@ -6885,7 +6924,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 }
             }
             message_count = view.line_count();
-            count = message_count + @intFromBool(running);
+            count = message_count + pending_slot + @intFromBool(running);
         }
     }
     if (count == 0) return draw_empty(view, ctx, timeline, options, height);
@@ -6909,7 +6948,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 &fill_budget,
             )) {
                 message_count = view.line_count();
-                count = message_count + @intFromBool(running);
+                count = message_count + pending_slot + @intFromBool(running);
                 last_first = last_top(view, ctx, count, height).row;
             }
         }
@@ -7162,7 +7201,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const new_start = view.line_starts.items[first_row];
                 const new_total = view.line_starts.items[first_row + 1] - new_start;
                 message_count = view.line_count();
-                count = message_count + @intFromBool(running);
+                count = message_count + pending_slot + @intFromBool(running);
                 last_first = if (measured_rows)
                     last_top(view, ctx, count, height).row
                 else
@@ -7201,7 +7240,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     )) {
                         view.sum_starts(timeline);
                         message_count = view.line_count();
-                        count = message_count + @intFromBool(running);
+                        count = message_count + pending_slot + @intFromBool(running);
                         pin_relayed = true;
                     }
                 }
@@ -7247,7 +7286,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                             prev_delta += delta;
                             prev_relayed = true;
                             message_count = view.line_count();
-                            count = message_count + @intFromBool(running);
+                            count = message_count + pending_slot + @intFromBool(running);
                         }
                     }
                 }
@@ -7344,7 +7383,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     )) {
                         view.sum_starts(timeline);
                         message_count = view.line_count();
-                        count = message_count + @intFromBool(running);
+                        count = message_count + pending_slot + @intFromBool(running);
                         vis_relayed = true;
                     }
                 }
@@ -7681,14 +7720,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         rich_scale(ctx)
                 else
                     0;
-                const bubble_w = @min(width, @max(
-                    bubble_fold_width(ctx, entry),
-                    @min(
-                        width * BUBBLE_FRACTION,
+                const bubble_w = @min(
+                    width * BUBBLE_FRACTION,
+                    @max(
+                        bubble_fold_width(ctx, entry),
                         ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
                             bubble_padding(ctx),
                     ),
-                ));
+                );
                 const top_edge = bubble_edge(ctx, line.first);
                 const trail_height = trailing.after - if (last) bottom else 0;
                 const trail_actions = trailing.user_actions;
@@ -8068,7 +8107,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         try vertical_gap(ctx, @src(), index, tail.after - padding - images_height);
     }
-    if (running and window.end > end) {
+    if (has_pending_steers and window.end > message_count) {
+        if (try pending_steers.draw(ctx, options.pending_steers.?, pending_opts)) |act| {
+            view.pending_steer_action = act;
+        }
+    }
+    if (running and window.end > message_count + pending_slot) {
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
         if (view.retry_seen != timeline.retry_rev) {
@@ -10154,7 +10198,12 @@ const BUBBLE_FRACTION = 0.8;
 /// narrow bubble widens to keep its links under it.
 fn bubble_fold_width(ctx: *const Context, entry: RowLines) f32 {
     const can_less = entry.user_open or entry.user_more > 0;
-    const links = timeline_layout.user_fold_width(ctx, can_less, entry.user_cut);
+    const links = timeline_layout.user_fold_width(
+        ctx,
+        can_less,
+        entry.user_cut,
+        entry.user_can_full,
+    );
     if (links == 0) return 0;
     return links + bubble_padding(ctx);
 }
@@ -11621,6 +11670,7 @@ fn draw_line(
                 row.index,
                 can_less,
                 can_more,
+                entry.user_can_full,
                 ctx.metrics.chat.action_line,
             );
             if (fold_action != .none) view.user_fold_clicked = true;

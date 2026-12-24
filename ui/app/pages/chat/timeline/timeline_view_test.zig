@@ -10499,3 +10499,166 @@ test "timeline scroll: a view scrolled up stays on its line when the rows above 
         try testing.expect(f.view.away);
     }
 }
+
+test "user_fold: bubble width caps at 0.8 column at 360, 700, 1200 px and aligns fold links to bubble right edge" {
+    const widths = [_]f32{ 360, 700, 1200 };
+    for (widths) |col_w| {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = col_w, .height = 480 }, 1);
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{" ++
+            "\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"L01\\nL02\\nL03\\nL04\\nL05\\nL06\\nL07\\nL08\\nL09\\nL10\\n" ++
+            "L11\\nL12\\nL13\\nL14\\nL15\\nL16\\nL17\\nL18\\nL19\\nL20\\n" ++
+            "L21\\nL22\\nL23\\nL24\\nL25\\nL26\\nL27\\nL28\\nL29\\nL30\"}" ++
+            "}]}";
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+
+        const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+        const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+        const fold_id = f.ctx.find_tag("user_fold_bar") orelse return error.NoFoldBar;
+        const fold_box = f.ctx.box_of(fold_id) orelse return error.NoFoldBar;
+
+        const max_w = f.view.wrap_width * 0.8 + 0.5;
+        try testing.expect(bubble_box.width <= max_w);
+        const bubble_right = bubble_box.x + bubble_box.width;
+        const fold_right = fold_box.x + fold_box.width;
+        try testing.expectApproxEqAbs(bubble_right, fold_right, 1.0);
+    }
+}
+
+test "user_fold: single fold link when only one step remains hidden" {
+    // 14 short lines (~280px body): initial fold is 176px, remaining hidden is < 352px (one step).
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = 700, .height = 480 }, 1);
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{" ++
+            "\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"L01\\nL02\\nL03\\nL04\\nL05\\nL06\\nL07\\nL08\\nL09\\nL10\\n" ++
+            "L11\\nL12\\nL13\\nL14\"}" ++
+            "}]}";
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+        try testing.expect(f.ctx.find_tag("user_show_more") != null);
+        try testing.expect(f.ctx.find_tag("user_show_full") == null);
+    }
+    // 40 short lines (~800px body): more than one step (176 + 352 = 528px) remains hidden.
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = 700, .height = 480 }, 1);
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{" ++
+            "\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"L01\\nL02\\nL03\\nL04\\nL05\\nL06\\nL07\\nL08\\nL09\\nL10\\n" ++
+            "L11\\nL12\\nL13\\nL14\\nL15\\nL16\\nL17\\nL18\\nL19\\nL20\\n" ++
+            "L21\\nL22\\nL23\\nL24\\nL25\\nL26\\nL27\\nL28\\nL29\\nL30\\n" ++
+            "L31\\nL32\\nL33\\nL34\\nL35\\nL36\\nL37\\nL38\\nL39\\nL40\"}" ++
+            "}]}";
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+        try testing.expect(f.ctx.find_tag("user_show_more") != null);
+        try testing.expect(f.ctx.find_tag("user_show_full") != null);
+    }
+}
+
+test "steer: pending steer tail states and equal rect at delivery" {
+    const queue_mod = @import("../composer/queue.zig");
+    var q: queue_mod.Queue = .{};
+    defer q.deinit(gpa);
+
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 20 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 700, .height = 420 }, 1);
+    const snap =
+        "{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"running\",\"last_seq\":1}," ++
+        "\"items\":[" ++
+        "{\"id\":\"u0\",\"turn\":\"t1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Use the old parser\"}}," ++
+        "{\"id\":\"a1\",\"turn\":\"t1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Working on the parser now.\"}" ++
+        "}]}";
+    try f.load(snap);
+
+    // State 1: pending steer not read yet (2 steers -> Move chevrons shown).
+    try q.load(gpa, &.{
+        .{ .id = "st_1", .text = "Use the old parser", .mode = .steer },
+        .{ .id = "st_2", .text = "Keep tests green", .mode = .steer },
+    });
+    const TailProbe = struct {
+        f: *MarkdownFrame,
+        q: ?*queue_mod.Queue,
+        queue_update: bool,
+        pub fn run(self: @This(), ctx: *Context) !void {
+            if (self.q) |pq| _ = try pq.prepare(gpa, ctx, ctx.metrics.size.width);
+            try timeline_view.draw(&self.f.view, gpa, &self.f.timeline, ctx, .{
+                .lines = self.f.lines,
+                .focused = false,
+                .open = true,
+                .width = ctx.metrics.size.width,
+                .pending_steers = self.q,
+                .queue_update = self.queue_update,
+            });
+        }
+    };
+    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = &q, .queue_update = true });
+    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = &q, .queue_update = true });
+    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · not read yet") != null);
+    try testing.expect(f.ctx.find_tag("pending_steer_back") != null);
+    try testing.expect(f.ctx.find_tag("pending_steer_edit") != null);
+    try testing.expect(f.ctx.find_tag("pending_steer_up") != null);
+    try testing.expect(f.ctx.find_tag("pending_steer_down") != null);
+
+    // State 2: single pending steer marked sent -> "Steer · sent to the agent", no actions.
+    try q.load(gpa, &.{
+        .{ .id = "st_1", .text = "Use the old parser", .mode = .steer },
+    });
+    q.set_handoff(0, .sent);
+    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = &q, .queue_update = true });
+    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · sent to the agent") != null);
+    try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
+    try testing.expect(f.ctx.find_tag("pending_steer_edit") == null);
+    try testing.expect(f.ctx.find_tag("pending_steer_up") == null);
+
+    // Measure pending steer bubble rect before delivery.
+    const pending_id = f.ctx.find_tag("pending_steer_bubble") orelse return error.NoPendingBubble;
+    const pending_box = f.ctx.box_of(pending_id) orelse return error.NoPendingBubble;
+
+    // State 3: delivered as user_message with steer: true -> equal bubble width & right edge, "Steer" only.
+    try apply(
+        &f.timeline,
+        f.arena.allocator(),
+        "{\"seq\":2,\"session\":\"s\",\"turn\":\"t1\",\"type\":\"item.completed\",\"item\":\"st_1\"," ++
+            "\"data\":{\"id\":\"st_1\",\"turn\":\"t1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Use the old parser\",\"mode\":\"steer\"}}}",
+    );
+    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = null, .queue_update = true });
+    _ = try titan.renderer.run_frame(f.ctx, &f.renderer, TailProbe{ .f = &f, .q = null, .queue_update = true });
+    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · not read yet") == null);
+    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer · sent to the agent") == null);
+    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "Steer") != null);
+    try testing.expect(f.ctx.find_tag("pending_steer_back") == null);
+    const delivered_id = f.ctx.find_tag("user_bubble") orelse return error.NoDeliveredBubble;
+    const delivered_box = f.ctx.box_of(delivered_id) orelse return error.NoDeliveredBubble;
+    try testing.expectApproxEqAbs(pending_box.width, delivered_box.width, 1.0);
+    try testing.expectApproxEqAbs(pending_box.height, delivered_box.height, 1.0);
+    try testing.expectApproxEqAbs(
+        pending_box.x + pending_box.width,
+        delivered_box.x + delivered_box.width,
+        1.0,
+    );
+}
