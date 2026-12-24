@@ -135,6 +135,12 @@ const ScriptAction = enum {
             .all => if (on) "Show less" else "Show all",
         };
     }
+    /// In pixel mode, Wrap and Copy show icon-only (labels live in hover tooltips);
+    /// Show all / Show less keeps its visible text label, and Copy briefly flashes "Copied".
+    /// Cell mode (TUI) always keeps text labels.
+    fn shows_caption(action: ScriptAction, pixel: bool, on: bool) bool {
+        return !pixel or action == .all or (action == .copy and on);
+    }
 
     fn icon(action: ScriptAction, on: bool) titan.command.Icon {
         return switch (action) {
@@ -11277,18 +11283,31 @@ fn action_width(
     has_key: bool,
 ) f32 {
     const pixel = ctx.metrics.unit == .pixel;
+    const show_text = action.shows_caption(pixel, on);
     const pad_x: f32 = if (pixel) ctx.metrics.gap(.sm) else 1;
     const item_gap: f32 = if (pixel) ctx.metrics.gap(.xs) else 1;
-    const icon_w: f32 = if (pixel)
-        titan.command.IconSize.small.pixels(action.icon(on)) * rich_scale(ctx) + item_gap
+    const icon_px: f32 = if (pixel)
+        titan.command.IconSize.small.pixels(action.icon(on)) * rich_scale(ctx)
     else
         0;
-    const label_w = ctx.text_size(.small, action.caption(on)).width;
-    const key_w: f32 = if (has_key)
-        item_gap + ctx.text_size(.small, action.key_text(section)).width
-    else
-        0;
-    return 2 * pad_x + icon_w + label_w + key_w;
+    const label_w: f32 = if (show_text) ctx.text_size(.small, action.caption(on)).width else 0;
+    const key_w: f32 = if (has_key) ctx.text_size(.small, action.key_text(section)).width else 0;
+    var content_w: f32 = 0;
+    var parts: u32 = 0;
+    if (icon_px > 0) {
+        content_w += icon_px;
+        parts += 1;
+    }
+    if (label_w > 0) {
+        content_w += label_w;
+        parts += 1;
+    }
+    if (key_w > 0) {
+        content_w += key_w;
+        parts += 1;
+    }
+    if (parts > 1) content_w += @as(f32, @floatFromInt(parts - 1)) * item_gap;
+    return 2 * pad_x + content_w;
 }
 
 fn draw_script_action(
@@ -11325,12 +11344,17 @@ fn draw_script_action(
         box = box.child(elements.text(icon.glyph()).icon(icon).icon_size(.small)
             .text_color(fg).whitespace_nowrap());
     }
-    box = box.child(small_text(elements.text(action.caption(on)), fg));
+    if (action.shows_caption(pixel, on)) {
+        box = box.child(small_text(elements.text(action.caption(on)), fg));
+    }
     if (has_key) box = box.child(small_text(elements.text(action.key_text(section)), .faint_text));
     try tree.lower(ctx, box);
     var tip_buffer: [64]u8 = undefined;
-    const tip = std.mem.print(&tip_buffer, "{s} ({s})", .{ name, action.key_text(section) }) catch
-        unreachable;
+    const tip = if (action == .copy and on)
+        "Copied"
+    else
+        std.mem.print(&tip_buffer, "{s} ({s})", .{ name, action.key_text(section) }) catch
+            unreachable;
     try titan.Tooltip.new(id).text(tip).side(.above).show(ctx);
     if (!hit.fired()) return;
     switch (action) {

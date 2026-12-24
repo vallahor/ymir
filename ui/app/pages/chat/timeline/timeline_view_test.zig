@@ -2700,7 +2700,8 @@ test "script card: a source with a syntax error shows as executed, with no switc
     // The other actions show, so the switch would show too.
     try show_actions(&f);
     const actions = try f.record();
-    _ = try text_at(actions, "\"No wrap\"");
+    try testing.expect(f.ctx.find_tag("output_wrap") != null);
+    try testing.expect(std.mem.find(u8, actions, "\"No wrap\"") == null);
     try testing.expect(std.mem.find(u8, actions, "Show as executed") == null);
 }
 
@@ -3276,13 +3277,16 @@ test "script card: the actions show in the one card that has the pointer or the 
     try testing.expectEqual(2, head_count);
     const end = 1400;
     const title = try tag_box(&f, "script_section");
-    try testing.expectEqual(0, try count_text(&f, "Copy", 0, end));
+    const copy_glyph = titan.command.Icon.copy.glyph();
+    try testing.expectEqual(0, try count_text(&f, copy_glyph, 0, end));
 
     // The last line of the output of the second card.
     try f.renderer.push(.{ .motion = .{ .position = last_line.center() } });
     for (0..2) |_| _ = try f.record();
-    try testing.expectEqual(0, try count_text(&f, "Copy", heads[0], heads[1]));
-    try testing.expectEqual(2, try count_text(&f, "Copy", heads[1], end));
+    try testing.expectEqual(0, try count_text(&f, copy_glyph, heads[0], heads[1]));
+    try testing.expectEqual(2, try count_text(&f, copy_glyph, heads[1], end));
+    try testing.expectEqual(0, try count_text(&f, "Copy", heads[1], end));
+    try testing.expectEqual(0, try count_text(&f, "No wrap", heads[1], end));
     try testing.expectEqual(0, try count_text(&f, "Show as executed", heads[1], end));
     try testing.expectEqual(0, try count_text(&f, "S", heads[1], end));
     // Hovering a card keeps the section title stable.
@@ -3293,8 +3297,8 @@ test "script card: the actions show in the one card that has the pointer or the 
     f.focused = true;
     f.view.cursor = 0;
     for (0..2) |_| _ = try f.record();
-    try testing.expectEqual(2, try count_text(&f, "Copy", heads[0], heads[1]));
-    try testing.expectEqual(0, try count_text(&f, "Copy", heads[1], end));
+    try testing.expectEqual(2, try count_text(&f, copy_glyph, heads[0], heads[1]));
+    try testing.expectEqual(0, try count_text(&f, copy_glyph, heads[1], end));
     for ([_][]const u8{ "S", "C" }) |key| {
         try testing.expectEqual(1, try count_text(&f, key, heads[0], heads[1]));
     }
@@ -4926,7 +4930,8 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
     f.view.set_open(0, true);
     try show_actions(&f);
     const first = try f.frame();
-    _ = try label_box(&first, "No wrap");
+    _ = try tag_box(&f, "output_wrap");
+    try testing.expect(std.mem.find(u8, try f.record(), "\"No wrap\"") == null);
     _ = try label_box(&first, "ok");
     try testing.expect(std.mem.find(u8, try f.record(), "Show as executed") == null);
 }

@@ -13,10 +13,9 @@ agent {"type":"tool_execution_end","toolCallId":"nat1","toolName":"codemode","re
 call end_turn
 click "1 tool"
 click "local a = read"
-# the formatted script shows with Wrap and Copy actions, and no "Show as executed" toggle
-wait "=No wrap"
-expect "=text"
+# the formatted script shows icon-only Wrap and Copy actions, and no "Show as executed" toggle
+wait "=text"
+expect-not "No wrap"
 expect-not "Show as executed"
 expect-not "parallel:"
-dump "No wrap"
-dump "Copy"
+dump "text"
