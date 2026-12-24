@@ -3300,12 +3300,17 @@ fn request_answer(
             collect.text.items,
         );
         const had_effects = try collect.publish_cut_stream();
-        try collect.abort_streamed_tools("cancelled");
         if (outcome) |result| {
             if (result.end) |end| if (!had_effects and end.exhausted and native.fallback_route() != null) {
                 switch (end.class) {
-                    .transient => return .{ .fallback = .transient },
-                    .auth => return .{ .fallback = .auth },
+                    .transient => {
+                        try collect.abort_streamed_tools("cancelled");
+                        return .{ .fallback = .transient };
+                    },
+                    .auth => {
+                        try collect.abort_streamed_tools("cancelled");
+                        return .{ .fallback = .auth };
+                    },
                     .quota, .permanent => {},
                 }
             };
