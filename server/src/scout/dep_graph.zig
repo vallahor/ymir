@@ -662,7 +662,12 @@ const IntoIndex = struct {
 
     /// The definition of `name` declared in `file` (or in the type `owner` declared in `file`).
     /// Never falls back to another file under `into`.
-    fn find(index: *const IntoIndex, name: []const u8, owner: []const u8, target: ResolvedImport) ?Place {
+    fn find(
+        index: *const IntoIndex,
+        name: []const u8,
+        owner: []const u8,
+        target: ResolvedImport,
+    ) ?Place {
         const places = index.inside.getPtr(name) orelse return null;
         if (index.find_method(name, owner, target)) |place| return place;
         for (places.items) |place| {
@@ -950,7 +955,8 @@ const IntoJoin = struct {
                         file.names_place(from, proof.place);
                     if (!is_static and !is_type(proof.place.kind)) return null;
                     const owner = if (is_static) proof.place.owner else proof.name;
-                    const found = join.index.find_method(leaf, owner, ResolvedImport.file(proof.place.path)) orelse
+                    const file_target = ResolvedImport.file(proof.place.path);
+                    const found = join.index.find_method(leaf, owner, file_target) orelse
                         return null;
                     if (found.owner.len == 0) return null;
                     return .{ .via = .chain, .place = found, .name = leaf };
@@ -1008,7 +1014,8 @@ const IntoJoin = struct {
         else blk: {
             if (file.bindings.contains(t.type_name)) return null;
             const seen = join.visible(file, t.type_name) orelse return null;
-            break :blk index.find_method(leaf, t.type_name, ResolvedImport.file(seen.path)) orelse return null;
+            const seen_target = ResolvedImport.file(seen.path);
+            break :blk index.find_method(leaf, t.type_name, seen_target) orelse return null;
         };
         return .{ .via = .type, .place = place, .name = leaf };
     }
@@ -1931,7 +1938,7 @@ const ImportResolverState = struct {
     go_module_prefix: []const u8 = "",
 
     tsconfig_loaded: bool = false,
-    ts_base_url: []const u8 = "",
+    ts_base_url: ?[]const u8 = null,
     ts_paths: []const PathMapping = &.{},
 
     pkg_json_loaded: bool = false,
@@ -1966,10 +1973,11 @@ fn resolve_import_target(
     const base_dir = dir_name(importer_path);
     const importer_base = std.fs.path.basename(importer_path);
     const is_index = rule.is_index_file(importer_base);
+    const needs_stem = rule.self_prefixes.len > 0 and !is_index;
     const cache_key = try std.fmt.allocPrint(arena, "{s}\x1f{s}\x1f{s}\x1f{s}\x1f{s}\x1f{d}", .{
         lang_id,
         base_dir,
-        if (is_index) "" else std.fs.path.stem(importer_base),
+        if (needs_stem) std.fs.path.stem(importer_base) else "",
         target,
         @tagName(kind),
         @intFromBool(is_index),
@@ -2010,6 +2018,7 @@ fn resolve_import_uncached(
     }
 
     for (rule.styles) |style| {
+        if (is_rel and !style.is_relative()) continue;
         const hit: ?ResolvedImport = switch (style) {
             .relative_path => if (is_rel)
                 try probe_target(io, arena, root_dir, rule, base_dir, target)
@@ -2110,7 +2119,7 @@ fn resolve_prefixed_module(
         if (prefix.len > 0 and std.mem.startsWith(u8, target, prefix)) {
             const rest = target[prefix.len..];
             if (try crate_src_dir_for(arena, tree, base_dir, rule, state)) |src_dir| {
-                if (try probe_segments(io, arena, root_dir, rule, src_dir, rest)) |found| return found;
+                return probe_segments(io, arena, root_dir, rule, src_dir, rest);
             }
             return resolve_rooted_path(io, arena, root_dir, rule, rest);
         }
@@ -2128,7 +2137,9 @@ fn resolve_prefixed_module(
                     try std.fmt.allocPrint(arena, "{s}/{s}", .{ base_dir, stem })
                 else
                     stem;
-                if (try probe_segments(io, arena, root_dir, rule, sub_dir, rest)) |found| return found;
+                if (try probe_segments(io, arena, root_dir, rule, sub_dir, rest)) |found| {
+                    return found;
+                }
             }
             return probe_segments(io, arena, root_dir, rule, base_dir, rest);
         }
@@ -2210,9 +2221,25 @@ fn resolve_via_manifests(
             .zig_build => try resolve_zig_build(io, arena, root_dir, tree, target, state),
             .go_mod => try resolve_go_mod(io, arena, root_dir, tree, target, rule, state),
             .tsconfig => try resolve_tsconfig(io, arena, root_dir, tree, target, rule, state),
-            .package_json => try resolve_package_json(io, arena, root_dir, tree, target, rule, state),
+            .package_json => try resolve_package_json(
+                io,
+                arena,
+                root_dir,
+                tree,
+                target,
+                rule,
+                state,
+            ),
             .cargo_toml => try resolve_cargo_toml(io, arena, root_dir, tree, target, rule, state),
-            .composer_json => try resolve_composer_json(io, arena, root_dir, tree, target, rule, state),
+            .composer_json => try resolve_composer_json(
+                io,
+                arena,
+                root_dir,
+                tree,
+                target,
+                rule,
+                state,
+            ),
         };
         if (hit) |found| return found;
     }
@@ -2289,16 +2316,19 @@ fn resolve_tsconfig(
         const names = [_][]const u8{ "tsconfig.json", "jsconfig.json" };
         for (names) |name| {
             const read = try tree.read_text(arena, name, MANIFEST_BYTES_MAX);
-            if (read.missing or read.refused or read.too_big or read.binary or read.data.len == 0) continue;
+            const unreadable = read.missing or read.refused or read.too_big or
+                read.binary or read.data.len == 0;
+            if (unreadable) continue;
             try parse_tsconfig_json(arena, read.data, &state.ts_base_url, &state.ts_paths);
             break;
         }
     }
-    if (try apply_path_mappings(io, arena, root_dir, rule, state.ts_base_url, state.ts_paths, target)) |found| {
+    const base = state.ts_base_url orelse "";
+    if (try apply_path_mappings(io, arena, root_dir, rule, base, state.ts_paths, target)) |found| {
         return found;
     }
-    if (state.ts_base_url.len > 0) {
-        if (try probe_target(io, arena, root_dir, rule, state.ts_base_url, target)) |found| return found;
+    if (state.ts_base_url) |base_url| {
+        if (try probe_target(io, arena, root_dir, rule, base_url, target)) |found| return found;
     }
     return null;
 }
@@ -2315,14 +2345,20 @@ fn resolve_package_json(
     if (!state.pkg_json_loaded) {
         state.pkg_json_loaded = true;
         const read = try tree.read_text(arena, "package.json", MANIFEST_BYTES_MAX);
-        if (!read.missing and !read.refused and !read.too_big and !read.binary and read.data.len > 0) {
+        const ok = !read.missing and !read.refused and !read.too_big and
+            !read.binary and read.data.len > 0;
+        if (ok) {
             try parse_package_json(arena, read.data, &state.pkg_mappings);
         }
     }
     return apply_path_mappings(io, arena, root_dir, rule, "", state.pkg_mappings, target);
 }
 
-fn ensure_cargo_loaded(arena: Allocator, tree: tree_module.Tree, state: *ImportResolverState) Allocator.Error!void {
+fn ensure_cargo_loaded(
+    arena: Allocator,
+    tree: tree_module.Tree,
+    state: *ImportResolverState,
+) Allocator.Error!void {
     if (state.cargo_loaded) return;
     state.cargo_loaded = true;
     const read = try tree.read_text(arena, "Cargo.toml", MANIFEST_BYTES_MAX);
@@ -2338,7 +2374,9 @@ fn ensure_cargo_loaded(arena: Allocator, tree: tree_module.Tree, state: *ImportR
         const clean_member = try join_confined_rel(arena, "", member) orelse continue;
         const member_toml = try std.fmt.allocPrint(arena, "{s}/Cargo.toml", .{clean_member});
         const mread = try tree.read_text(arena, member_toml, MANIFEST_BYTES_MAX);
-        if (mread.missing or mread.refused or mread.too_big or mread.binary or mread.data.len == 0) continue;
+        const unreadable = mread.missing or mread.refused or mread.too_big or
+            mread.binary or mread.data.len == 0;
+        if (unreadable) continue;
         var dummy: std.ArrayList([]const u8) = .empty;
         if (try parse_cargo_toml(arena, mread.data, clean_member, &dummy)) |mcrate| {
             try crates.append(arena, mcrate);
@@ -2361,12 +2399,16 @@ fn resolve_cargo_toml(
     for (state.cargo_crates) |crate| {
         if (crate.name.len == 0) continue;
         if (std.mem.eql(u8, target, crate.name)) {
-            if (try probe_target(io, arena, root_dir, rule, "", crate.src_dir)) |found| return found;
+            if (try probe_target(io, arena, root_dir, rule, "", crate.src_dir)) |found| {
+                return found;
+            }
         } else if (std.mem.startsWith(u8, target, crate.name) and
             std.mem.startsWith(u8, target[crate.name.len..], sep))
         {
             const rest = target[crate.name.len + sep.len ..];
-            if (try probe_segments(io, arena, root_dir, rule, crate.src_dir, rest)) |found| return found;
+            if (try probe_segments(io, arena, root_dir, rule, crate.src_dir, rest)) |found| {
+                return found;
+            }
         }
     }
     return null;
@@ -2454,7 +2496,11 @@ fn unquote_toml_string(val: []const u8) []const u8 {
     return "";
 }
 
-fn collect_quoted_strings(arena: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+fn collect_quoted_strings(
+    arena: Allocator,
+    text: []const u8,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         if (text[i] != '"' and text[i] != '\'') continue;
@@ -2480,7 +2526,9 @@ fn resolve_composer_json(
     if (!state.composer_loaded) {
         state.composer_loaded = true;
         const read = try tree.read_text(arena, "composer.json", MANIFEST_BYTES_MAX);
-        if (!read.missing and !read.refused and !read.too_big and !read.binary and read.data.len > 0) {
+        const ok = !read.missing and !read.refused and !read.too_big and
+            !read.binary and read.data.len > 0;
+        if (ok) {
             try parse_composer_json(arena, read.data, &state.composer_psr4);
         }
     }
@@ -2503,7 +2551,7 @@ fn resolve_composer_json(
 fn parse_tsconfig_json(
     arena: Allocator,
     source: []const u8,
-    base_url_out: *[]const u8,
+    base_url_out: *?[]const u8,
     paths_out: *[]const PathMapping,
 ) Allocator.Error!void {
     const clean = try strip_json_comments(arena, source);
@@ -2548,9 +2596,12 @@ fn parse_package_json(
             var it = imp_val.object.iterator();
             while (it.next()) |entry| {
                 var targets: std.ArrayList([]const u8) = .empty;
-                try collect_json_targets(arena, entry.value_ptr.*, &targets);
+                try collect_json_targets(arena, entry.value_ptr.*, &targets, 0);
                 if (targets.items.len > 0) {
-                    try list.append(arena, .{ .pattern = entry.key_ptr.*, .targets = targets.items });
+                    try list.append(arena, .{
+                        .pattern = entry.key_ptr.*,
+                        .targets = targets.items,
+                    });
                 }
             }
         }
@@ -2561,10 +2612,10 @@ fn parse_package_json(
             if (val.object.get("exports")) |exp_val| {
                 if (exp_val == .object) {
                     if (exp_val.object.get(".")) |dot_val| {
-                        try collect_json_targets(arena, dot_val, &targets);
+                        try collect_json_targets(arena, dot_val, &targets, 0);
                     }
                 } else {
-                    try collect_json_targets(arena, exp_val, &targets);
+                    try collect_json_targets(arena, exp_val, &targets, 0);
                 }
             }
             for ([_][]const u8{ "module", "main" }) |field| {
@@ -2596,7 +2647,7 @@ fn parse_composer_json(
         var it = psr4.object.iterator();
         while (it.next()) |entry| {
             var targets: std.ArrayList([]const u8) = .empty;
-            try collect_json_targets(arena, entry.value_ptr.*, &targets);
+            try collect_json_targets(arena, entry.value_ptr.*, &targets, 0);
             if (targets.items.len > 0) {
                 try list.append(arena, .{ .pattern = entry.key_ptr.*, .targets = targets.items });
             }
@@ -2605,7 +2656,13 @@ fn parse_composer_json(
     mappings_out.* = list.items;
 }
 
-fn collect_json_targets(arena: Allocator, val: JsonValue, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+fn collect_json_targets(
+    arena: Allocator,
+    val: JsonValue,
+    out: *std.ArrayList([]const u8),
+    depth: u8,
+) Allocator.Error!void {
+    if (depth >= 16) return;
     switch (val) {
         .string => |s| if (s.len > 0) try out.append(arena, s),
         .array => |arr| for (arr.items) |item| {
@@ -2613,7 +2670,7 @@ fn collect_json_targets(arena: Allocator, val: JsonValue, out: *std.ArrayList([]
         },
         .object => |obj| {
             for ([_][]const u8{ "types", "import", "default", "require" }) |k| {
-                if (obj.get(k)) |v| try collect_json_targets(arena, v, out);
+                if (obj.get(k)) |v| try collect_json_targets(arena, v, out, depth + 1);
             }
         },
         else => {},
@@ -2650,7 +2707,9 @@ fn strip_json_comments(arena: Allocator, source: []const u8) Allocator.Error![]c
         }
         if (c == '/' and i + 1 < source.len and source[i + 1] == '*') {
             i += 2;
-            while (i + 1 < source.len and !(source[i] == '*' and source[i + 1] == '/')) : (i += 1) {}
+            while (i + 1 < source.len and
+                !(source[i] == '*' and source[i + 1] == '/')) : (i += 1)
+            {}
             if (i + 1 < source.len) i += 2;
             continue;
         }
@@ -2674,18 +2733,28 @@ fn apply_path_mappings(
             const pre = mapping.pattern[0..star];
             const suf = mapping.pattern[star + 1 ..];
             if (target.len < pre.len + suf.len) continue;
-            if (!std.mem.startsWith(u8, target, pre) or !std.mem.endsWith(u8, target, suf)) continue;
+            const match_ends = std.mem.startsWith(u8, target, pre) and
+                std.mem.endsWith(u8, target, suf);
+            if (!match_ends) continue;
             const mid = target[pre.len .. target.len - suf.len];
             for (mapping.targets) |tpl| {
                 const expanded = if (std.mem.findScalar(u8, tpl, '*')) |tstar|
-                    try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ tpl[0..tstar], mid, tpl[tstar + 1 ..] })
+                    try std.fmt.allocPrint(
+                        arena,
+                        "{s}{s}{s}",
+                        .{ tpl[0..tstar], mid, tpl[tstar + 1 ..] },
+                    )
                 else
                     tpl;
-                if (try probe_target(io, arena, root_dir, rule, base_url, expanded)) |found| return found;
+                if (try probe_target(io, arena, root_dir, rule, base_url, expanded)) |found| {
+                    return found;
+                }
             }
         } else if (std.mem.eql(u8, target, mapping.pattern)) {
             for (mapping.targets) |tpl| {
-                if (try probe_target(io, arena, root_dir, rule, base_url, tpl)) |found| return found;
+                if (try probe_target(io, arena, root_dir, rule, base_url, tpl)) |found| {
+                    return found;
+                }
             }
         }
     }
@@ -2741,8 +2810,11 @@ fn probe_segments(
 
     if (rule.drop_last_segment) {
         if (segments.items.len > 1) {
-            const parent_rel = try std.mem.join(arena, "/", segments.items[0 .. segments.items.len - 1]);
-            if (try probe_target(io, arena, root_dir, rule, base_dir, parent_rel)) |found| return found;
+            const parent_segs = segments.items[0 .. segments.items.len - 1];
+            const parent_rel = try std.mem.join(arena, "/", parent_segs);
+            if (try probe_target(io, arena, root_dir, rule, base_dir, parent_rel)) |found| {
+                return found;
+            }
         } else if (base_dir.len > 0) {
             if (try probe_target(io, arena, root_dir, rule, "", base_dir)) |found| return found;
         }
@@ -2763,7 +2835,8 @@ fn probe_target(
         if (kind == .file) return ResolvedImport.file(cand);
         if (kind == .directory) {
             for (rule.index_files) |idx| {
-                const idx_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ cand, idx });
+                if (!import_config.is_safe_path_token(idx)) continue;
+                const idx_path = try join_confined_rel(arena, cand, idx) orelse continue;
                 if (is_regular_file(io, root_dir, idx_path)) {
                     return ResolvedImport.file(idx_path);
                 }
@@ -2774,17 +2847,22 @@ fn probe_target(
         }
     }
     for (rule.extensions) |ext| {
-        const with_ext = try std.fmt.allocPrint(arena, "{s}{s}", .{ cand, ext });
+        if (!import_config.is_safe_path_token(ext)) continue;
+        const raw_ext = try std.fmt.allocPrint(arena, "{s}{s}", .{ cand, ext });
+        const with_ext = try join_confined_rel(arena, "", raw_ext) orelse continue;
         if (is_regular_file(io, root_dir, with_ext)) {
             return ResolvedImport.file(with_ext);
         }
     }
     for (rule.extensions) |old_ext| {
-        if (old_ext.len > 0 and std.mem.endsWith(u8, cand, old_ext)) {
+        if (!import_config.is_safe_path_token(old_ext)) continue;
+        if (std.mem.endsWith(u8, cand, old_ext)) {
             const stem = cand[0 .. cand.len - old_ext.len];
             for (rule.extensions) |new_ext| {
+                if (!import_config.is_safe_path_token(new_ext)) continue;
                 if (std.mem.eql(u8, old_ext, new_ext)) continue;
-                const swapped = try std.fmt.allocPrint(arena, "{s}{s}", .{ stem, new_ext });
+                const raw_swapped = try std.fmt.allocPrint(arena, "{s}{s}", .{ stem, new_ext });
+                const swapped = try join_confined_rel(arena, "", raw_swapped) orelse continue;
                 if (is_regular_file(io, root_dir, swapped)) {
                     return ResolvedImport.file(swapped);
                 }

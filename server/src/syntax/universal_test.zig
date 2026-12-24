@@ -802,13 +802,15 @@ test "universal: extract_imports populates alias across Rust, Python, TS/JS, Go,
 
     // Rust
     {
-        const src = "use crate::kit::pack as p;\nuse crate::kit::other;\n";
+        const src =
+            "use crate::kit::pack as p;\nuse crate::kit::other;\nuse crate::kit::{a as b};\n";
         const rows = try universal.extract_imports_with_fallback(arena, "src/main.rs", src, null);
-        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        try std.testing.expectEqual(@as(usize, 3), rows.len);
         try std.testing.expectEqualStrings("crate::kit::pack", rows[0].target);
         try std.testing.expectEqualStrings("p", rows[0].alias);
         try std.testing.expectEqualStrings("crate::kit::other", rows[1].target);
         try std.testing.expectEqualStrings("", rows[1].alias);
+        try std.testing.expectEqualStrings("", rows[2].alias);
     }
 
     // Python
@@ -819,7 +821,7 @@ test "universal: extract_imports populates alias across Rust, Python, TS/JS, Go,
         try std.testing.expectEqualStrings("pkg.util", rows[0].target);
         try std.testing.expectEqualStrings("u", rows[0].alias);
         try std.testing.expectEqualStrings("pkg.mod", rows[1].target);
-        try std.testing.expectEqualStrings("fa", rows[1].alias);
+        try std.testing.expectEqualStrings("", rows[1].alias);
     }
 
     // TS/JS
@@ -835,7 +837,7 @@ test "universal: extract_imports populates alias across Rust, Python, TS/JS, Go,
         try std.testing.expectEqualStrings("./kit", rows[0].target);
         try std.testing.expectEqualStrings("kit", rows[0].alias);
         try std.testing.expectEqualStrings("./alpha", rows[1].target);
-        try std.testing.expectEqualStrings("beta", rows[1].alias);
+        try std.testing.expectEqualStrings("", rows[1].alias);
         try std.testing.expectEqualStrings("./ns", rows[2].target);
         try std.testing.expectEqualStrings("ns", rows[2].alias);
     }
@@ -851,9 +853,12 @@ test "universal: extract_imports populates alias across Rust, Python, TS/JS, Go,
 
     // PHP
     {
-        const src = "<?php\nuse App\\Http\\Controller as Ctrl;\n";
+        const src = "<?php\nuse App\\Http\\Controller as Ctrl;\nuse App\\Http\\{A, B};\n";
         const rows = try universal.extract_imports_with_fallback(arena, "index.php", src, null);
-        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        try std.testing.expectEqualStrings("App\\Http\\Controller", rows[0].target);
         try std.testing.expectEqualStrings("Ctrl", rows[0].alias);
+        try std.testing.expect(std.mem.find(u8, rows[1].target, "App\\Http") != null);
+        try std.testing.expectEqualStrings("", rows[1].alias);
     }
 }

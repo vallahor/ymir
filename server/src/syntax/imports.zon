@@ -33,6 +33,10 @@
             .parent_prefixes = .{"super::"},
             .drop_last_segment = true,
             .strip_trailing_group = true,
+            .alias_fields = .{"alias"},
+            .alias_stop_nodes = .{"use_list"},
+            .target_fields = .{"path"},
+            .unwrap_alias_target = true,
         },
         .{
             .lang = "python",
@@ -42,6 +46,10 @@
             .index_files = .{"__init__.py"},
             .search_roots = .{ "", "src" },
             .relative_prefixes = .{"."},
+            .alias_fields = .{"alias"},
+            .alias_stop_nodes = .{"import_from_statement"},
+            .target_fields = .{"name"},
+            .unwrap_alias_target = true,
         },
         .{
             .lang = "typescript",
@@ -49,8 +57,11 @@
             .manifests = .{ .tsconfig, .package_json },
             .separator = "/",
             .extensions = .{ ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs" },
-            .index_files = .{ "index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs" },
+            .index_files = .{
+                "index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs",
+            },
             .relative_prefixes = .{ "./", "../" },
+            .alias_nodes = .{ "namespace_import", "namespace_export" },
         },
         .{
             .lang = "tsx",
@@ -58,8 +69,11 @@
             .manifests = .{ .tsconfig, .package_json },
             .separator = "/",
             .extensions = .{ ".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs" },
-            .index_files = .{ "index.tsx", "index.ts", "index.jsx", "index.js", "index.mjs", "index.cjs" },
+            .index_files = .{
+                "index.tsx", "index.ts", "index.jsx", "index.js", "index.mjs", "index.cjs",
+            },
             .relative_prefixes = .{ "./", "../" },
+            .alias_nodes = .{ "namespace_import", "namespace_export" },
         },
         .{
             .lang = "javascript",
@@ -67,8 +81,11 @@
             .manifests = .{ .tsconfig, .package_json },
             .separator = "/",
             .extensions = .{ ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx" },
-            .index_files = .{ "index.js", "index.jsx", "index.mjs", "index.cjs", "index.ts", "index.tsx" },
+            .index_files = .{
+                "index.js", "index.jsx", "index.mjs", "index.cjs", "index.ts", "index.tsx",
+            },
             .relative_prefixes = .{ "./", "../" },
+            .alias_nodes = .{ "namespace_import", "namespace_export" },
         },
         .{
             .lang = "lua",
@@ -99,6 +116,10 @@
             .search_roots = .{ "", "src" },
             .strip_prefixes = .{ "use function ", "use const ", "use " },
             .drop_last_segment = true,
+            .strip_trailing_group = true,
+            .alias_fields = .{"alias"},
+            .alias_stop_nodes = .{"namespace_use_group"},
+            .unwrap_alias_target = true,
         },
         .{
             .lang = "c",

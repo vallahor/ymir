@@ -19,7 +19,7 @@ pub const OVERRIDE_REL_PATH = OVERRIDE_REL_DIR ++ "/" ++ OVERRIDE_FILE_NAME;
 pub const FILE_BYTES_MAX: u32 = 256 * 1024;
 
 pub const PathStyle = enum {
-    /// Relative to importer's directory when target matches `relative_prefixes` or `relative_suffixes`.
+    /// Relative to importer dir when target matches `relative_prefixes`/`relative_suffixes`.
     relative_path,
     /// Relative to importer's directory directly (e.g. `util.zig`, `local.h`).
     base_dir_path,
@@ -31,6 +31,12 @@ pub const PathStyle = enum {
     prefixed_module,
     /// Consult configured `manifests` in order.
     manifest,
+    pub fn is_relative(style: PathStyle) bool {
+        return switch (style) {
+            .relative_path, .base_dir_path, .leading_dots, .prefixed_module => true,
+            .rooted_path, .manifest => false,
+        };
+    }
 };
 
 pub const ManifestKind = enum {
@@ -61,6 +67,16 @@ pub const LangRule = struct {
     allow_dir: bool = false,
     drop_last_segment: bool = false,
     strip_trailing_group: bool = false,
+    /// AST field names on an import node or its descendants that hold a module alias.
+    alias_fields: []const []const u8 = &.{},
+    /// AST node kinds whose first named child is a module alias (e.g. namespace imports).
+    alias_nodes: []const []const u8 = &.{},
+    /// AST node kinds to skip when searching for a module alias (e.g. member import lists).
+    alias_stop_nodes: []const []const u8 = &.{},
+    /// AST field names on an aliased node that hold the underlying module target.
+    target_fields: []const []const u8 = &.{},
+    /// When true and an alias field matches, unwrap via `target_fields` or first named child.
+    unwrap_alias_target: bool = false,
 
     pub fn is_relative_target(rule: *const LangRule, target: []const u8) bool {
         for (rule.relative_prefixes) |prefix| {
@@ -98,6 +114,13 @@ pub const ImportConfig = struct {
         return config.rules.get(lang_id);
     }
 
+    /// Loads only the embedded default config (no filesystem I/O).
+    pub fn load_default(arena: Allocator) Allocator.Error!ImportConfig {
+        var config: ImportConfig = .{};
+        try config.merge_zon(arena, DEFAULT_ZON);
+        return config;
+    }
+
     /// Loads embedded default, then merges optional user (`~/.ymir/syntax/imports.zon`)
     /// and project (`<repo>/.ymir/syntax/imports.zon`) overrides.
     pub fn load(
@@ -121,7 +144,9 @@ pub const ImportConfig = struct {
         }
 
         const proj_read = try tree.read_text(arena, OVERRIDE_REL_PATH, FILE_BYTES_MAX);
-        if (!proj_read.missing and !proj_read.refused and !proj_read.too_big and !proj_read.binary and proj_read.data.len > 0) {
+        const proj_ok = !proj_read.missing and !proj_read.refused and
+            !proj_read.too_big and !proj_read.binary and proj_read.data.len > 0;
+        if (proj_ok) {
             const proj_z = try arena.dupeSentinel(u8, proj_read.data, 0);
             try config.merge_zon(arena, proj_z);
         }
@@ -129,7 +154,11 @@ pub const ImportConfig = struct {
         return config;
     }
 
-    fn merge_zon(config: *ImportConfig, arena: Allocator, source_z: [:0]const u8) Allocator.Error!void {
+    fn merge_zon(
+        config: *ImportConfig,
+        arena: Allocator,
+        source_z: [:0]const u8,
+    ) Allocator.Error!void {
         var diag: std.zon.parse.Diagnostics = undefined;
         const parsed = std.zon.parse.fromSlice(ConfigFile, .{
             .gpa = arena,
@@ -179,4 +208,13 @@ fn is_confined_under(candidate: []const u8, root: []const u8) bool {
     if (candidate.len <= root.len) return false;
     if (!std.mem.startsWith(u8, candidate, root)) return false;
     return candidate[root.len] == '/' or candidate[root.len] == '\\';
+}
+/// Returns true only for a single path component or extension with no separators or traversal.
+pub fn is_safe_path_token(token: []const u8) bool {
+    if (token.len == 0) return false;
+    if (std.mem.eql(u8, token, ".") or std.mem.eql(u8, token, "..")) return false;
+    for (token) |ch| {
+        if (ch == '/' or ch == '\\' or ch == 0) return false;
+    }
+    return std.mem.find(u8, token, "..") == null;
 }

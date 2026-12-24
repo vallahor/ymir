@@ -1,6 +1,8 @@
 const std = @import("std");
 const testing = std.testing;
 const dep_graph = @import("dep_graph.zig");
+const import_config = @import("../syntax/import_config.zig");
+const tree_module = @import("tree.zig");
 
 fn write_file(io: std.Io, dir: std.Io.Dir, rel: []const u8, content: []const u8) !void {
     if (std.mem.lastIndexOfScalar(u8, rel, '/')) |slash| {
@@ -1358,13 +1360,13 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
     }
 }
 
-test "dep_graph: cross-language import resolution, D8 is_external, folder targets, and dynamic zon overrides" {
+test "dep_graph: cross-language imports, D8 is_external, folders, and dynamic zon overrides" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // 1. Go: go.mod module prefix -> package folder, resolved_dir == resolved_path, into= via=import
+    // 1. Go: go.mod module prefix -> package folder, resolved_dir == resolved_path, into=
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1418,7 +1420,8 @@ test "dep_graph: cross-language import resolution, D8 is_external, folder target
             "{\"from\":\"calls\",\"path\":\"cmd/main.go\",\"into\":\"pkg/kit\"}",
         );
         try testing.expect(!into_res.failed);
-        try testing.expect(std.mem.find(u8, into_res.rows_text, "import pkg/kit/pack.Pack\n") != null);
+        const hit_pack = std.mem.find(u8, into_res.rows_text, "import pkg/kit/pack.Pack\n");
+        try testing.expect(hit_pack != null);
         try testing.expect(std.mem.find(u8, into_res.rows_text, "sub/other") == null);
     }
 
@@ -1634,7 +1637,12 @@ test "dep_graph: cross-language import resolution, D8 is_external, folder target
             \\}
             \\
         );
-        try write_file(io, tmp.dir, "src/Http/Controller.php", "<?php\nnamespace App\\Http;\nclass Controller {}\n");
+        try write_file(
+            io,
+            tmp.dir,
+            "src/Http/Controller.php",
+            "<?php\nnamespace App\\Http;\nclass Controller {}\n",
+        );
         try write_file(io, tmp.dir, "index.php", "<?php\nuse App\\Http\\Controller as Ctrl;\n");
         try write_file(io, tmp.dir, "Core.cs", "namespace MyApp.Core { public class X {} }\n");
         try write_file(io, tmp.dir, "Program.cs", "using MyApp.Core;\nclass Program {}\n");
@@ -1711,7 +1719,185 @@ test "dep_graph: cross-language import resolution, D8 is_external, folder target
         }, .{});
         try testing.expect(!after.failed);
         try testing.expectEqual(@as(usize, 1), after.total);
-        try testing.expectEqualStrings("vendor_lua/custom/mod.lua", after.rows[0].get("resolved_path").?.string);
+        const after_rp = after.rows[0].get("resolved_path").?.string;
+        try testing.expectEqualStrings("vendor_lua/custom/mod.lua", after_rp);
         try testing.expect(!after.rows[0].get("is_external").?.boolean);
+    }
+}
+test "dep_graph: negative import guards (relative, confinement, workspace, baseUrl, user tier)" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Blocker 1: relative imports never fall back to non-relative styles
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "missing.py", "X = 1\n");
+        try write_file(io, tmp.dir, "pkg/a.py", "from .missing import X\n");
+        try write_file(io, tmp.dir, "tsconfig.json",
+            \\{ "compilerOptions": { "baseUrl": ".", "paths": { "*": ["src/*"] } } }
+            \\
+        );
+        try write_file(io, tmp.dir, "src/missing.ts", "export const x = 1;\n");
+        try write_file(io, tmp.dir, "rootmod.ts", "export const r = 2;\n");
+        try write_file(io, tmp.dir, "src/sub/a.ts",
+            \\import "./missing";
+            \\import "rootmod";
+            \\
+        );
+
+        const py_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "pkg/a.py",
+        }, .{});
+        try testing.expect(!py_res.failed);
+        try testing.expectEqual(@as(usize, 1), py_res.total);
+        try testing.expectEqualStrings("", py_res.rows[0].get("resolved_path").?.string);
+        try testing.expect(!py_res.rows[0].get("is_external").?.boolean);
+
+        const ts_res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "src/sub/a.ts",
+        }, .{});
+        try testing.expect(!ts_res.failed);
+        try testing.expectEqual(@as(usize, 2), ts_res.total);
+        var saw_missing = false;
+        var saw_rootmod = false;
+        for (ts_res.rows) |r| {
+            const t = r.get("target").?.string;
+            const rp = r.get("resolved_path").?.string;
+            if (std.mem.eql(u8, t, "./missing")) {
+                try testing.expectEqualStrings("", rp);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_missing = true;
+            } else if (std.mem.eql(u8, t, "rootmod")) {
+                // baseUrl "." resolves root-level module
+                try testing.expectEqualStrings("rootmod.ts", rp);
+                try testing.expect(!r.get("is_external").?.boolean);
+                saw_rootmod = true;
+            }
+        }
+        try testing.expect(saw_missing and saw_rootmod);
+    }
+
+    // 2. Blocker 2: malicious index_files/extensions in imports.zon cannot escape repo root
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "sub/keep.txt", "ok\n");
+        try write_file(io, tmp.dir, "app.ts",
+            \\import "./sub";
+            \\import "./nope";
+            \\
+        );
+        try write_file(io, tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "typescript",
+            \\            .styles = .{ .relative_path },
+            \\            .separator = "/",
+            \\            .extensions = .{ "/../../../../etc/hosts", "../sub/keep.txt" },
+            \\            .index_files = .{ "../../../../etc/hosts", "../app.ts" },
+            \\            .relative_prefixes = .{ "./", "../" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "app.ts",
+        }, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 2), res.total);
+        for (res.rows) |r| {
+            try testing.expectEqualStrings("", r.get("resolved_path").?.string);
+        }
+    }
+
+    // 3. Blocker 4: Cargo workspace member crate::x does not fall back to repo-root src/x.rs
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "Cargo.toml",
+            \\[workspace]
+            \\members = ["crates/a"]
+            \\
+        );
+        try write_file(io, tmp.dir, "src/shared.rs", "pub fn wrong() {}\n");
+        try write_file(io, tmp.dir, "crates/a/Cargo.toml",
+            \\[package]
+            \\name = "crate_a"
+            \\version = "0.1.0"
+            \\
+        );
+        try write_file(io, tmp.dir, "crates/a/src/lib.rs", "use crate::shared::wrong;\n");
+
+        const res = try dep_graph.execute(io, arena, tmp.dir, .{
+            .table = .imports,
+            .path = "crates/a/src/lib.rs",
+        }, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), res.total);
+        try testing.expectEqualStrings("", res.rows[0].get("resolved_path").?.string);
+        try testing.expect(!res.rows[0].get("is_external").?.boolean);
+    }
+
+    // 4. User-tier override (~/.ymir/syntax/imports.zon) applies and project-tier wins over it
+    {
+        var home_tmp = testing.tmpDir(.{});
+        defer home_tmp.cleanup();
+        var repo_tmp = testing.tmpDir(.{});
+        defer repo_tmp.cleanup();
+
+        try write_file(io, home_tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "lua",
+            \\            .styles = .{ .rooted_path },
+            \\            .separator = ".",
+            \\            .extensions = .{ ".lua" },
+            \\            .search_roots = .{ "user_lua" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+
+        var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const home_len = try home_tmp.dir.realPath(io, &home_buf);
+        const home_path = home_buf[0..home_len];
+        var disk: tree_module.DiskTree = .{ .io = io, .root = repo_tmp.dir };
+        const tree = disk.tree();
+
+        const user_only = try import_config.ImportConfig.load(io, arena, tree, home_path);
+        const lua_user = user_only.get("lua").?;
+        try testing.expectEqual(@as(usize, 1), lua_user.search_roots.len);
+        try testing.expectEqualStrings("user_lua", lua_user.search_roots[0]);
+
+        try write_file(io, repo_tmp.dir, ".ymir/syntax/imports.zon",
+            \\.{
+            \\    .languages = .{
+            \\        .{
+            \\            .lang = "lua",
+            \\            .styles = .{ .rooted_path },
+            \\            .separator = ".",
+            \\            .extensions = .{ ".lua" },
+            \\            .search_roots = .{ "project_lua" },
+            \\        },
+            \\    },
+            \\}
+            \\
+        );
+
+        const both = try import_config.ImportConfig.load(io, arena, tree, home_path);
+        const lua_proj = both.get("lua").?;
+        try testing.expectEqual(@as(usize, 1), lua_proj.search_roots.len);
+        try testing.expectEqualStrings("project_lua", lua_proj.search_roots[0]);
     }
 }
