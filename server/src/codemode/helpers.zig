@@ -1761,7 +1761,10 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
     const into_val = get(ev, t, "into");
     if (into_val.kind != .nil) {
         if (into_val.kind != .string or value.as_str(&ev.o, into_val).len == 0) {
-            return eval.throw_at_caller(ev, "symbols{}: into must be one folder or file (a string)");
+            return eval.throw_at_caller(
+                ev,
+                "symbols{}: into must be one folder or file (a string)",
+            );
         }
         switch (kind) {
             .calls, .imports, .refs => {},

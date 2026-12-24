@@ -408,7 +408,13 @@ pub fn execute(
                 },
                 disc_bounds,
             );
-            return append_notes(arena, result, fallback_files, fallback_kind, try into_note(arena, into_counts, test_note));
+            return append_notes(
+                arena,
+                result,
+                fallback_files,
+                fallback_kind,
+                try into_note(arena, into_counts, test_note),
+            );
         },
         .callers => {
             const body_cap = disc_bounds.effective_body_bytes();
@@ -673,7 +679,10 @@ const IntoIndex = struct {
         var best_rank: u2 = 0;
         var is_many = false;
         for (places.items) |place| {
-            const type_name = if (place.owner.len > 0) place.owner else std.fs.path.stem(place.path);
+            const type_name = if (place.owner.len > 0)
+                place.owner
+            else
+                std.fs.path.stem(place.path);
             if (!std.mem.eql(u8, type_name, owner)) continue;
             const rank: u2 = if (std.mem.eql(u8, place.path, file))
                 2

@@ -774,3 +774,319 @@ test "dep_graph: imports emit module + totals, callers emit test_block, calls re
     try testing.expectEqualStrings("vim.keymap.set", calls[0].resolved_callee);
     try testing.expectEqualStrings("vim.api.nvim_create_autocmd", calls[1].resolved_callee);
 }
+fn into_summary(arena: std.mem.Allocator, dir: std.Io.Dir, request: []const u8) !struct {
+    failed: bool,
+    text: []const u8,
+    rows_text: []const u8,
+    note: []const u8,
+    rows: []const dep_graph.Row,
+} {
+    const json = try parse_json(arena, request);
+    const result = try dep_graph.execute_json(testing.io, arena, dir, null, json, .{});
+    if (result.failed) {
+        return .{ .failed = true, .text = result.text, .rows_text = "", .note = "", .rows = &.{} };
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (result.rows) |row| {
+        if (row.get("via")) |via| {
+            const target = row.get("target").?;
+            try out.print(arena, "{s} {s}\n", .{
+                via.string,
+                if (target == .string) target.string else "nil",
+            });
+        } else if (row.get("name")) |name| {
+            try out.print(arena, "{s} {d}\n", .{ name.string, row.get("line").?.int });
+        } else {
+            try out.print(arena, "{s}\n", .{row.get("resolved_path").?.string});
+        }
+    }
+    return .{
+        .failed = false,
+        .text = result.text,
+        .rows_text = out.items,
+        .note = result.test_note,
+        .rows = result.rows,
+    };
+}
+
+test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, errors" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. TypeScript: import, type (param & local), chain, unproved, refs, imports, where/agg.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/box.ts",
+            \\export class Box {
+            \\  static make(): Box { return new Box(); }
+            \\  pack() {}
+            \\}
+            \\export function helper() {}
+            \\export function shared() {}
+            \\export function unique_fn() {}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "other.ts", "export function shared() {}\n");
+        try write_file(testing.io, tmp.dir, "app.ts",
+            \\import { helper as h, Box } from "./kit/box";
+            \\import * as kit from "./kit/box";
+            \\import { extFn } from "external_pkg";
+            \\function run(box: Box, other: kit.Box, anyVal, obj) {
+            \\  h();
+            \\  kit.helper();
+            \\  Box.make().pack();
+            \\  box.pack();
+            \\  other.pack();
+            \\  anyVal.pack();
+            \\  anyVal.shared();
+            \\  extFn();
+            \\  const local: Box = anyVal;
+            \\  local.pack();
+            \\  obj.h = 1;
+            \\  return h;
+            \\}
+            \\
+        );
+
+        const calls = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!calls.failed);
+        try testing.expect(std.mem.find(u8, calls.rows_text, "import kit/box.helper\n") != null);
+        try testing.expect(std.mem.find(u8, calls.rows_text, "import Box.make\n") != null);
+        try testing.expect(std.mem.find(u8, calls.rows_text, "chain Box.pack\n") != null);
+        try testing.expect(std.mem.find(u8, calls.rows_text, "type Box.pack\n") != null);
+        // `anyVal.shared()` is ambiguous (kit/box.ts & other.ts): no row, reported in footer.
+        try testing.expect(std.mem.find(u8, calls.rows_text, "shared") == null);
+        try testing.expect(std.mem.find(u8, calls.note, "into: calls with no row") != null);
+        try testing.expect(std.mem.find(u8, calls.note, "shared") != null);
+
+        // Pushdown where on `via` and `target`.
+        const via_chain = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"," ++
+                "\"where\":{\"via\":\"chain\"}}",
+        );
+        try testing.expect(!via_chain.failed);
+        try testing.expectEqualStrings("chain Box.pack\n", via_chain.rows_text);
+
+        const by_target = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"," ++
+                "\"where\":{\"target\":\"kit/box.helper\"}}",
+        );
+        try testing.expect(!by_target.failed);
+        try testing.expectEqual(@as(usize, 2), by_target.rows.len);
+
+        // Pushdown agg on `target`.
+        const agg_json = try parse_json(
+            arena,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"," ++
+                "\"group\":[\"target\"],\"agg\":{\"n\":\"count\"}}",
+        );
+        const agg_res = try dep_graph.execute_json(testing.io, arena, tmp.dir, null, agg_json, .{});
+        try testing.expect(!agg_res.failed);
+        try testing.expect(agg_res.rows.len >= 3);
+
+        // `imports` with `into`.
+        const imps = try into_summary(arena, tmp.dir, "{\"from\":\"imports\",\"into\":\"kit\"}");
+        try testing.expect(!imps.failed);
+        try testing.expectEqualStrings("kit/box.ts\nkit/box.ts\n", imps.rows_text);
+
+        // `refs` with `into`: `h` in `return h` is included, `obj.h` member access is excluded.
+        const refs = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!refs.failed);
+        try testing.expect(std.mem.find(u8, refs.rows_text, "h 16\n") != null);
+        try testing.expect(std.mem.find(u8, refs.rows_text, "h 15\n") == null);
+
+        // Unknown `into` path returns error naming it.
+        const bad = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"into\":\"no_such_dir\"}",
+        );
+        try testing.expect(bad.failed);
+        try testing.expect(std.mem.find(u8, bad.text, "no_such_dir") != null);
+
+        // Plain `imports` without `into` has no `via` column.
+        const plain_json = try parse_json(arena, "{\"from\":\"imports\",\"path\":\"app.ts\"}");
+        const plain = try dep_graph.execute_json(testing.io, arena, tmp.dir, null, plain_json, .{});
+        try testing.expect(!plain.failed);
+        try testing.expect(plain.rows.len >= 2);
+        try testing.expectEqual(@as(?dep_graph.CellValue, null), plain.rows[0].get("via"));
+    }
+
+    // 2. Zig: import, type, chain, test_block, glob, and single-file `into`.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/box.zig",
+            \\pub const Box = struct {
+            \\    pub fn make() Box { return .{}; }
+            \\    pub fn pack(_: Box) void {}
+            \\};
+            \\pub fn helper() void {}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "app.zig",
+            \\const kit = @import("kit/box.zig");
+            \\const Box = kit.Box;
+            \\pub fn run(box: *const kit.Box) void {
+            \\    kit.helper();
+            \\    Box.make().pack();
+            \\    box.pack();
+            \\}
+            \\test "in test" {
+            \\    kit.helper();
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.zig\",\"into\":\"kit/box.zig\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "import kit/box.helper\n") != null);
+        try testing.expect(std.mem.find(u8, res.rows_text, "chain Box.pack\n") != null);
+        try testing.expect(std.mem.find(u8, res.rows_text, "type Box.pack\n") != null);
+        var saw_prod = false;
+        var saw_test = false;
+        for (res.rows) |row| {
+            const tb = row.get("test_block").?.boolean;
+            if (tb) saw_test = true else saw_prod = true;
+        }
+        try testing.expect(saw_prod and saw_test);
+    }
+
+    // 3. Python: import, type, chain.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/box.py",
+            \\class Box:
+            \\    def pack(self):
+            \\        pass
+            \\def helper():
+            \\    pass
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "app.py",
+            \\from .kit.box import helper as h, Box
+            \\def run(item: Box):
+            \\    h()
+            \\    Box().pack()
+            \\    item.pack()
+            \\
+        );
+        const py = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.py\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!py.failed);
+        try testing.expect(std.mem.find(u8, py.rows_text, "import kit/box.helper\n") != null);
+        try testing.expect(std.mem.find(u8, py.rows_text, "chain Box.pack\n") != null);
+        try testing.expect(std.mem.find(u8, py.rows_text, "type Box.pack\n") != null);
+    }
+
+    // 4. TSX refs (JSX tag + value ref).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/ui.tsx",
+            \\export function Widget() { return null; }
+            \\export function click_only() {}
+            \\
+        );
+        try write_file(testing.io, tmp.dir, "page.tsx",
+            \\import { Widget, click_only } from "./kit/ui";
+            \\export const Page = () => <Widget onClick={click_only} />;
+            \\
+        );
+        const refs = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"page.tsx\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!refs.failed);
+        try testing.expect(std.mem.find(u8, refs.rows_text, "Widget 2\n") != null);
+        try testing.expect(std.mem.find(u8, refs.rows_text, "click_only 2\n") != null);
+    }
+
+    // 5. via=name (sole def in repo) and via=text (no grammar).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(testing.io, tmp.dir, "kit/box.go",
+            \\package kit
+            \\func SoleFn() {}
+            \\func SharedFn() {}
+            \\
+        );
+        try write_file(
+            testing.io,
+            tmp.dir,
+            "other/other.go",
+            "package other\nfunc SharedFn() {}\n",
+        );
+        try write_file(testing.io, tmp.dir, "app.go",
+            \\package main
+            \\import "example.com/app/kit"
+            \\func main() {
+            \\    kit.SoleFn()
+            \\    kit.SharedFn()
+            \\}
+            \\
+        );
+        const sole_res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.go\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!sole_res.failed);
+        try testing.expect(std.mem.find(u8, sole_res.rows_text, "name kit/box.SoleFn\n") != null);
+        try testing.expect(std.mem.find(u8, sole_res.rows_text, "SharedFn") == null);
+        try testing.expect(std.mem.find(u8, sole_res.note, "SharedFn") != null);
+    }
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(
+            testing.io,
+            tmp.dir,
+            "kit/box.kt",
+            "fun sole_kt() {}\nfun shared_kt() {}\n",
+        );
+        try write_file(testing.io, tmp.dir, "other.kt", "fun shared_kt() {}\n");
+        try write_file(
+            testing.io,
+            tmp.dir,
+            "app.kt",
+            "fun run() {\n    sole_kt()\n    shared_kt()\n}\n",
+        );
+        const kt = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.kt\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!kt.failed);
+        try testing.expect(std.mem.find(u8, kt.rows_text, "text kit/box.sole_kt\n") != null);
+        try testing.expect(std.mem.find(u8, kt.rows_text, "text nil\n") != null);
+        try testing.expect(
+            std.mem.find(u8, kt.note, "via=\"text\", not proved, no grammar:") != null,
+        );
+        try testing.expect(std.mem.find(u8, kt.note, "kotlin") != null);
+    }
+}

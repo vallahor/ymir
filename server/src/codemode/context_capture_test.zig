@@ -698,7 +698,10 @@ test "workflow context: symbols{kind=\"calls\", into=...} is stored and re-run a
     defer agent.deinit();
     const arena = agent.memory.allocator();
     try agent.write("lib/kit.ts", "export function helper() { return 1; }\n");
-    try agent.write("src/use.ts", "import { helper } from \"../lib/kit\";\nexport function run() { return helper(); }\n");
+    try agent.write(
+        "src/use.ts",
+        "import { helper } from \"../lib/kit\";\nexport function run() { return helper(); }\n",
+    );
     _ = try agent.run(
         "workflow.start{name=\"lane\", context={uses=symbols{kind=\"calls\", into=\"lib\"}}}",
     );
