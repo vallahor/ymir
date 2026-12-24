@@ -22,6 +22,8 @@ const fold_module = @import("../agent/fold.zig");
 const Guide = @import("../agent/guide.zig");
 const created_paths = @import("../subagent/created_paths.zig");
 const prompt = @import("../agent/prompt.zig");
+const census_module = @import("../syntax/census.zig");
+const GrammarJobs = @import("grammar_jobs.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
@@ -2120,6 +2122,8 @@ pub fn run(
     defer runner.end_jobs();
     // The project's languages for the grammar offer: counted off the loop from the open on.
     try runner.grammars_census_start();
+    // The system tail's Syntax line reads the census; the jobs end after `models.halt`.
+    parts_feed.jobs.store(runner.grammar_jobs, .release);
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
     defer {
@@ -3582,6 +3586,20 @@ const PartsFeed = struct {
     clock: Clock,
     launch: []const u8,
     home: []const u8,
+    /// The session's grammar jobs, set once the census starts. They live until the runner ends
+    /// them, after `models.halt`: the agent's thread and the runner's read them until then.
+    jobs: std.atomic.Value(?*GrammarJobs) = .init(null),
+    /// The first prefix waits once for the census: a subagent asks at once.
+    census_waited: std.atomic.Value(bool) = .init(false),
+    syntax_state: std.atomic.Value(SyntaxState) = .init(.idle),
+    /// The Syntax line, written once before `syntax_state` is `ready`.
+    syntax_buffer: [census_module.CAPABILITIES_BYTES_MAX]u8 = undefined,
+    syntax_length: u32 = 0,
+
+    const SyntaxState = enum(u8) { idle, writing, ready };
+    /// The first prefix waits at most CENSUS_POLLS_MAX * CENSUS_POLL_MS for the census.
+    const CENSUS_POLL_MS = 25;
+    const CENSUS_POLLS_MAX: u32 = 40;
 
     fn source(feed: *PartsFeed) Native.PartsSource {
         return .{ .context = feed, .fresh_fn = fresh };
@@ -3602,6 +3620,46 @@ const PartsFeed = struct {
         var date_buffer: [24]u8 = undefined;
         const stamp = session.rfc3339_ms(&date_buffer, feed.clock.wall_ms());
         parts.date = try arena.dupe(u8, stamp[0..10]);
+        parts.syntax_capabilities = feed.syntax_line();
+    }
+
+    /// The Syntax line of the census; "": none yet, or the census has no language.
+    fn syntax_line(feed: *PartsFeed) []const u8 {
+        switch (feed.syntax_state.load(.acquire)) {
+            .ready => return feed.syntax_buffer[0..feed.syntax_length],
+            .writing => return "",
+            .idle => {},
+        }
+        const jobs = feed.jobs.load(.acquire) orelse return "";
+        if (!feed.census_ended(jobs)) return "";
+        if (feed.syntax_state.cmpxchgStrong(.idle, .writing, .acq_rel, .acquire)) |state| {
+            return switch (state) {
+                .ready => feed.syntax_buffer[0..feed.syntax_length],
+                .idle, .writing => "",
+            };
+        }
+        // The census thread wrote `jobs.census` before its state was `ended`.
+        const line = census_module.format_capabilities(&feed.syntax_buffer, jobs.census);
+        feed.syntax_length = @intCast(line.len);
+        feed.syntax_state.store(.ready, .release);
+        return line;
+    }
+
+    /// Whether the census ended; the first call waits a bounded time for it.
+    fn census_ended(feed: *PartsFeed, jobs: *GrammarJobs) bool {
+        if (jobs.census_state.load(.acquire) == .ended) return true;
+        if (feed.census_waited.swap(true, .acq_rel)) return false;
+        var polls: u32 = 0;
+        while (polls < CENSUS_POLLS_MAX) : (polls += 1) {
+            feed.io.sleep(.fromMilliseconds(CENSUS_POLL_MS), .awake) catch |err| switch (err) {
+                error.Canceled => {
+                    feed.io.recancel();
+                    return false;
+                },
+            };
+            if (jobs.census_state.load(.acquire) == .ended) return true;
+        }
+        return false;
     }
 };
 

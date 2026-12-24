@@ -160,6 +160,9 @@ pub const Parts = struct {
     model: []const u8 = "",
     instructions: []const Instruction = &.{},
     skills: []const u8 = "",
+    /// The project's syntax capabilities (`census.format_capabilities`); "": no Syntax line.
+    /// Not a user part: the line changes with the pin only (a new session, a fold, a rewind).
+    syntax_capabilities: []const u8 = "",
 };
 
 /// The tail text: the working folder, the date and each instruction file once.
@@ -176,6 +179,9 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
     }
     try w.print("\nDate: {s}", .{parts.date});
     try prompts.write_active_model(w, parts.model);
+    if (parts.syntax_capabilities.len > 0) {
+        try w.print("\nSyntax: {s}", .{parts.syntax_capabilities});
+    }
     try w.writeByte('\n');
     for (parts.instructions, 0..) |instruction, index| {
         var seen = false;
@@ -939,4 +945,50 @@ test "agent prompt: the head omits language_style and keeps the MUST and ONLY ru
         try testing.expect(std.mem.find(u8, head, "silent breaks") == null);
         try testing.expect(std.mem.find(u8, head, "Locate unknown paths") == null);
     }
+}
+
+test "agent prompt: the Syntax line only when set, and it keeps the pin until a fold" {
+    var with_syntax: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer with_syntax.deinit();
+    const parts: Parts = .{
+        .cwd = "/p",
+        .date = "2026-12-24",
+        .model = "m/x",
+        .syntax_capabilities = "AST: zig; approximate (no grammar): hs",
+    };
+    try write_tail(&with_syntax.writer, parts);
+    try testing.expectEqualStrings(
+        "\n\nWorking directory: /p\nDate: 2026-12-24\nModel: m/x\n" ++
+            "Syntax: AST: zig; approximate (no grammar): hs\n",
+        with_syntax.written(),
+    );
+    var without_syntax: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer without_syntax.deinit();
+    var plain = parts;
+    plain.syntax_capabilities = "";
+    try write_tail(&without_syntax.writer, plain);
+    try testing.expectEqualStrings(
+        "\n\nWorking directory: /p\nDate: 2026-12-24\nModel: m/x\n",
+        without_syntax.written(),
+    );
+    // A changed census keeps the pin across turns; a fold adopts the fresh tail.
+    try testing.expectEqual(user_digest(parts), user_digest(plain));
+    const tools = [_]types.ToolSchema{.{ .name = "bash", .description = "Run.", .schema = "{}" }};
+    const held: Prefix = .{
+        .model = "m/x",
+        .user = user_digest(plain),
+        .parts = user_parts_of(plain),
+        .head = "H",
+        .tail = without_syntax.written(),
+        .tools = &tools,
+    };
+    var pin = try Pin.of(testing.allocator, held);
+    defer pin.deinit();
+    var fresh = held;
+    fresh.user = user_digest(parts);
+    fresh.parts = user_parts_of(parts);
+    fresh.tail = with_syntax.written();
+    try testing.expect(decide(&pin, fresh, .{}) == null);
+    try testing.expectEqualStrings(without_syntax.written(), pin.tail);
+    try testing.expectEqual(Why.rewrite, decide(&pin, fresh, .{ .rewrite = .fold }).?);
 }
