@@ -11780,6 +11780,67 @@ test "codemode glob: no row for an ignored, missing or absolute folder gives the
     );
     errdefer std.debug.print("missing: {s}\n", .{missing.text});
     try expect_has(missing.text, "nope/deep does not exist");
+    // The note gives a call outside the project, or for an absolute path in it, only when that
+    // place is there.
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    try other.dir.createDirPath(io, "deep");
+    try other.dir.writeFile(io, .{ .sub_path = "deep/far.py", .data = "alpha\n" });
+    const outside = try other.dir.realPathFileAlloc(io, ".", arena);
+    const Far = struct { glob: []const u8, reason: []const u8, works: []const u8 = "" };
+    const far = [_]Far{
+        .{
+            .glob = try arena.print("{s}/deep/*.py", .{outside}),
+            .reason = "does not exist in the project",
+            .works = try arena.print("path=\"{s}/deep\", glob=\"*.py\"", .{outside}),
+        },
+        .{
+            .glob = try arena.print("{s}/deep/far.py", .{outside}),
+            .reason = "does not exist in the project",
+            .works = try arena.print("path=\"{s}/deep/far.py\"", .{outside}),
+        },
+        .{
+            .glob = try arena.print("{s}/d*/far.py", .{outside}),
+            .reason = "does not exist in the project",
+            .works = try arena.print("path=\"{s}\", glob=\"d*/far.py\"", .{outside}),
+        },
+        .{
+            .glob = try arena.print("{s}/deep/far.py/*", .{outside}),
+            .reason = "does not exist in the project",
+        },
+        .{ .glob = "/nope/deep/*", .reason = "nope/deep does not exist in the project" },
+        .{ .glob = "/nope/deep.py", .reason = "nope/deep.py does not exist in the project" },
+        .{
+            .glob = try arena.print("{s}/lost/*.py", .{root}),
+            .reason = "is an absolute path, and the project has no folder lost",
+        },
+        .{
+            .glob = try arena.print("{s}/src/kept.py/*", .{root}),
+            .reason = "is an absolute path, and the project has no folder src/kept.py",
+        },
+        .{
+            .glob = try arena.print("{s}/src/lost.py", .{root}),
+            .reason = "is an absolute path, and the project has no path src/lost.py",
+        },
+    };
+    for (far, 0..) |case, at| for (calls[0..2], 0..) |call, index| {
+        const id = try arena.print("o{d}{d}", .{ at, index });
+        const code = try arena.print("return {s}glob=\"{s}\"}}:count()", .{ call, case.glob });
+        const none = try run_streamed(arena, tools, &tree.stop, id, code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, none.text });
+        try testing.expect(!none.is_error);
+        try expect_has(none.text, case.reason);
+        if (case.works.len == 0) {
+            try testing.expect(std.mem.find(u8, none.text, "path=\"") == null);
+            continue;
+        }
+        try expect_has(none.text, case.works);
+        const next_id = try arena.print("w{d}{d}", .{ at, index });
+        const next = try arena.print("return \"rows \" .. {s}{s}}}:count()", .{ call, case.works });
+        const some = try run_streamed(arena, tools, &tree.stop, next_id, next);
+        errdefer std.debug.print("{s}\n{s}\n", .{ next, some.text });
+        try expect_has(some.text, "rows 1");
+    };
     const honest = try run_streamed(arena, tools, &tree.stop, "n2",
         \\return files{glob="src/*.go"}:count() + grep{pattern="alpha", glob="src/*.go"}:count()
     );
@@ -11824,11 +11885,7 @@ test "codemode glob: no row for an ignored, missing or absolute folder gives the
             .reason = out,
             .works = "path=\"zig-out/bin\", glob=\"zig-out/bin/*\"",
         },
-        .{
-            .call = "files{glob=\"/nope/deep/*\"}",
-            .reason = "nope/deep does not exist",
-            .works = "path=\"/nope/deep\", glob=\"*\"",
-        },
+        .{ .call = "files{glob=\"/nope/deep/*\"}", .reason = "nope/deep does not exist" },
         .{ .call = "grep{pattern=\"zebra\", glob=\"kept.py\"}" },
         .{ .call = "grep{pattern=\"zebra\", glob=\"**/lost/*.py\"}" },
     };

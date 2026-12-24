@@ -13468,10 +13468,19 @@ fn glob_reason(
     pattern: []const u8,
 ) Allocator.Error!?[]const u8 {
     const arena = runner.arena;
-    if (path_below(runner.options.root, pattern)) |inside| return try arena.print(
-        "is an absolute path, and a glob matches paths of the project. Use {s}",
-        .{try GlobPlace.of(inside).works(arena)},
-    );
+    const root = runner.options.root;
+    if (path_below(root, pattern)) |inside| {
+        const place: GlobPlace = .of(inside);
+        if (try place.is_there(arena, io, root)) return try arena.print(
+            "is an absolute path, and a glob matches paths of the project. Use {s}",
+            .{try place.works(arena)},
+        );
+        const kind = if (place.rest.len == 0) "path" else "folder";
+        return try arena.print(
+            "is an absolute path, and the project has no {s} {s}",
+            .{ kind, place.path },
+        );
+    }
     var missing: ?[]const u8 = null;
     var is_open = false;
     for (folders) |folder| switch (try glob_entry(runner, io, folder, pattern)) {
@@ -13503,6 +13512,18 @@ const GlobPlace = struct {
             .path = std.mem.trimEnd(u8, pattern[0..slash], "/"),
             .rest = pattern[slash + 1 ..],
         };
+    }
+
+    /// Whether a call can search this place: a folder, or also a file when no pattern is left.
+    fn is_there(
+        place: GlobPlace,
+        arena: Allocator,
+        io: std.Io,
+        root: []const u8,
+    ) Allocator.Error!bool {
+        const full = try std.fs.path.resolve(arena, &.{ root, place.path });
+        const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch return false;
+        return place.rest.len == 0 or stat.kind == .directory;
     }
 
     /// The arguments that search this place.
@@ -13542,14 +13563,16 @@ fn glob_entry(
         if (err != error.FileNotFound or is_any_depth) return .open;
         const reason = "names a path that is not there: {s} does not exist";
         if (pattern[0] != '/') return .{ .missing = try arena.print(reason, .{path}) };
+        const absent = try arena.print(reason ++ " in the project", .{path});
         const outside: GlobPlace = .of(pattern);
+        if (!try outside.is_there(arena, io, root)) return .{ .missing = absent };
         const filter = if (outside.rest.len == 0)
             ""
         else
             try arena.print(", glob=\"{s}\"", .{outside.rest});
         return .{ .missing = try arena.print(
-            reason ++ " in the project. For a folder outside it use path=\"{s}\"{s}",
-            .{ path, outside.path, filter },
+            "{s}. For a folder outside it use path=\"{s}\"{s}",
+            .{ absent, outside.path, filter },
         ) };
     };
 
