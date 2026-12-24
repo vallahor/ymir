@@ -15425,7 +15425,7 @@ test "codemode fine-tuning: tail freshness, boundary edits, empty pick, callers 
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("0|false", r.result.text);
 
-    // 4. symbols{kind="callers", glob="*.zig"} keeps path and glob; kind="calls" maps bare name->leaf, qualified->callee.
+    // 4. callers keeps path/glob; kind="calls" maps bare name->leaf, qualified->callee.
     try r.go("symbols{kind='callers', name='parse', path='src', glob='*.zig'}", o);
     try testing.expect(!r.result.failed);
     try testing.expect(std.mem.find(u8, coord.last_args(), "\"path\":\"src\"") != null);

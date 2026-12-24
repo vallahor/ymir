@@ -9113,7 +9113,8 @@ fn build_zero_hit_fallback(
             const note = if (total_matched > matched.items.len)
                 try std.fmt.allocPrint(
                     arena,
-                    "0 exact hits; showing {d} of {d} case-insensitive match(es) in scope (partial sample)",
+                    "0 exact hits; showing {d} of {d} case-insensitive match(es) " ++
+                        "in scope (partial sample)",
                     .{ matched.items.len, total_matched },
                 )
             else

@@ -1875,7 +1875,12 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                     if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", name_val);
                 },
                 .imports => try merge_where_field(ev, t, "target", name_val),
-                .calls => try merge_where_field(ev, t, calls_name_col_val(ev, name_val), name_val),
+                .calls => try merge_where_field(
+                    ev,
+                    t,
+                    calls_name_col_val(ev, name_val),
+                    name_val,
+                ),
                 .defs, .refs => try merge_where_field(ev, t, "name", name_val),
             }
         }
@@ -1887,7 +1892,12 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
                     if (get(ev, t, "callee").kind == .nil) try put(ev, t, "callee", names_val);
                 },
                 .imports => try merge_where_field(ev, t, "target", names_val),
-                .calls => try merge_where_field(ev, t, calls_name_col_val(ev, names_val), names_val),
+                .calls => try merge_where_field(
+                    ev,
+                    t,
+                    calls_name_col_val(ev, names_val),
+                    names_val,
+                ),
                 .defs, .refs => try merge_where_field(ev, t, "name", names_val),
             }
         } else {
