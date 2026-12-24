@@ -533,10 +533,7 @@ fn unwrap_single_ident(node: ts.Node, source: []const u8) ?[]const u8 {
             return null;
         }
         if (ts.ts_node_named_child_count(cur) != 1) return null;
-        const k = ts.kind(cur);
-        if (!std.mem.endsWith(u8, k, "_list") and !std.mem.endsWith(u8, k, "_pattern")) {
-            return null;
-        }
+        if (!std.mem.endsWith(u8, ts.kind(cur), "_list")) return null;
         cur = ts.ts_node_named_child(cur, 0);
     }
     return null;
@@ -547,9 +544,6 @@ const AliasBinding = struct { alias: []const u8, rhs: []const u8 };
 fn extract_alias_binding(node: ts.Node, source: []const u8) ?AliasBinding {
     const count = ts.ts_node_child_count(node);
     if (count < 3) return null;
-    if (is_non_alias_node_kind(ts.kind(node))) return null;
-    const parent = ts.ts_node_parent(node);
-    if (!ts.ts_node_is_null(parent) and is_non_alias_parent_kind(ts.kind(parent))) return null;
 
     var eq_start: u32 = 0;
     var eq_end: u32 = 0;
@@ -566,7 +560,9 @@ fn extract_alias_binding(node: ts.Node, source: []const u8) ?AliasBinding {
         }
     }
     if (!found_eq) return null;
-
+    if (is_non_alias_node_kind(ts.kind(node))) return null;
+    const parent = ts.ts_node_parent(node);
+    if (!ts.ts_node_is_null(parent) and is_non_alias_parent_kind(ts.kind(parent))) return null;
     const lhs_name = blk: {
         const lhs_fields = [_][]const u8{ "name", "pattern", "declarator", "left" };
         for (lhs_fields) |field| {
@@ -600,6 +596,16 @@ fn extract_alias_binding(node: ts.Node, source: []const u8) ?AliasBinding {
         break :blk null;
     } orelse return null;
 
+    const rhs_start = ts.ts_node_start_byte(rhs_node);
+    for (0..count) |i| {
+        const ch = ts.ts_node_child(node, @intCast(i));
+        if (ts.ts_node_is_named(ch)) continue;
+        const start = ts.ts_node_start_byte(ch);
+        if (start >= eq_end and start < rhs_start) {
+            const tok = ts.text(ch, source);
+            if (tok.len > 0 and is_ident_start(tok[0])) return null;
+        }
+    }
     if (std.mem.endsWith(u8, ts.kind(rhs_node), "_list")) {
         if (ts.ts_node_named_child_count(rhs_node) != 1) return null;
         rhs_node = ts.ts_node_named_child(rhs_node, 0);
@@ -1368,6 +1374,7 @@ pub const TypedName = struct {
 /// What `symbols{into=...}` reads of one file besides its rows.
 pub const FileAlias = struct {
     name: []const u8,
+    raw: []const u8 = "",
     resolved: []const u8,
     resolved_path: []const u8 = "",
     is_module: bool = false,
@@ -1466,6 +1473,7 @@ pub fn extract_into_facts(
         const resolved = try aliases.resolve(arena, entry.key_ptr.*);
         try file_aliases.append(arena, .{
             .name = entry.key_ptr.*,
+            .raw = entry.value_ptr.name,
             .resolved = resolved.name,
             .resolved_path = resolved.path,
             .is_module = resolved.is_module,
@@ -1511,6 +1519,13 @@ fn bind_import(
                 }
                 if (ts.ts_node_start_byte(parent) != start) break;
                 cur = parent;
+            }
+            if (row.alias.len > 0) {
+                return bindings.append(arena, .{
+                    .name = row.alias,
+                    .original = row.alias,
+                    .import = index,
+                });
             }
             return;
         },

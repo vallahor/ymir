@@ -617,7 +617,12 @@ fn into_path_error(arena: Allocator, into: []const u8) Allocator.Error!QueryResu
 
 /// The definitions of the repository, as `symbols{into=...}` needs them.
 const IntoIndex = struct {
-    const Place = struct { path: []const u8, owner: []const u8, kind: Finder.DefKind };
+    const Place = struct {
+        path: []const u8,
+        owner: []const u8,
+        name: []const u8,
+        kind: Finder.DefKind,
+    };
     const ReexportEdge = struct {
         /// Exported symbol name in the barrel file; `""` is a wildcard (`export * from "..."`).
         name: []const u8,
@@ -667,9 +672,48 @@ const IntoIndex = struct {
         path: []const u8,
         alias: universal.FileAlias,
         bindings_map: *const std.hash_map.String(universal.Binding),
+        aliases_map: *const std.hash_map.String(universal.FileAlias),
         imported: []const ResolvedImport,
         modules: *repo_query.LazyModules,
     ) Allocator.Error!?ReexportEdge {
+        if (bindings_map.get(alias.name)) |binding| {
+            const target = imported[binding.import];
+            if (index.covers(target.path)) {
+                return .{
+                    .name = alias.name,
+                    .original = if (alias.is_module) "" else binding.original,
+                    .target = target,
+                };
+            }
+        }
+        const raw_expr = if (alias.raw.len > 0) alias.raw else alias.resolved;
+        var head = first_name(raw_expr);
+        for (0..REEXPORT_DEPTH_MAX) |_| {
+            if (head.len == 0) break;
+            if (bindings_map.get(head)) |binding| {
+                const target = imported[binding.import];
+                if (index.covers(target.path)) {
+                    const parts = universal.split_callee_parts(raw_expr);
+                    const orig = if (alias.is_module)
+                        ""
+                    else if (parts.receiver.len == 0)
+                        binding.original
+                    else
+                        parts.leaf;
+                    return .{
+                        .name = alias.name,
+                        .original = orig,
+                        .target = target,
+                    };
+                }
+                break;
+            }
+            const next_alias = aliases_map.get(head) orelse break;
+            const next_raw = if (next_alias.raw.len > 0) next_alias.raw else next_alias.resolved;
+            const next_head = first_name(next_raw);
+            if (std.mem.eql(u8, next_head, head)) break;
+            head = next_head;
+        }
         if (alias.resolved_path.len > 0) {
             const mod_path = try modules.file_of(arena, path, alias.resolved_path);
             if (index.covers(mod_path) and std.fs.path.extension(mod_path).len > 0) {
@@ -746,11 +790,14 @@ const IntoIndex = struct {
         var aliases_map: std.hash_map.String(universal.FileAlias) = .empty;
         for (extracted.facts.aliases) |alias| {
             _ = try aliases_map.getOrPutValue(arena, alias.name, alias);
+        }
+        for (extracted.facts.aliases) |alias| {
             if (try index.resolve_alias_inside(
                 arena,
                 path,
                 alias,
                 &bindings_map,
+                &aliases_map,
                 imported,
                 modules,
             )) |edge| {
@@ -781,6 +828,7 @@ const IntoIndex = struct {
                         path,
                         alias,
                         &bindings_map,
+                        &aliases_map,
                         imported,
                         modules,
                     )) |edge| {
@@ -794,6 +842,7 @@ const IntoIndex = struct {
             try slot.value_ptr.append(arena, .{
                 .path = path,
                 .owner = def.parent,
+                .name = name,
                 .kind = def.kind,
             });
         }
@@ -818,6 +867,7 @@ const IntoIndex = struct {
             try slot.value_ptr.append(arena, .{
                 .path = path,
                 .owner = def.parent,
+                .name = name,
                 .kind = def.kind,
             });
         }
@@ -861,13 +911,21 @@ const IntoIndex = struct {
     /// The definition of `name` declared in `target` (or in the type `owner` declared in `target`),
     /// following explicit AST-proven re-export edges inside `into`.
     /// Never falls back to an unrelated file under `into`.
+    fn is_visited(visited: []const []const u8, path: []const u8) bool {
+        for (visited) |seen| {
+            if (std.mem.eql(u8, seen, path)) return true;
+        }
+        return false;
+    }
+
     fn find(
         index: *const IntoIndex,
         name: []const u8,
         owner: []const u8,
         target: ResolvedImport,
     ) ?Place {
-        return index.find_depth(name, owner, target, 0);
+        var visited_buf: [REEXPORT_DEPTH_MAX][]const u8 = undefined;
+        return index.find_depth(name, owner, target, &visited_buf, 0);
     }
 
     fn find_depth(
@@ -875,6 +933,7 @@ const IntoIndex = struct {
         name: []const u8,
         owner: []const u8,
         target: ResolvedImport,
+        visited_buf: *[REEXPORT_DEPTH_MAX][]const u8,
         depth: usize,
     ) ?Place {
         if (index.find_method_direct(name, owner, target)) |place| return place;
@@ -886,15 +945,26 @@ const IntoIndex = struct {
         }
         if (depth >= REEXPORT_DEPTH_MAX) return null;
         if (!target.is_dir) {
+            if (is_visited(visited_buf[0..depth], target.path)) return null;
             if (index.reexports.getPtr(target.path)) |edges| {
-                return index.follow_find_edges(edges.items, name, owner, depth);
+                visited_buf[depth] = target.path;
+                return index.follow_find_edges(edges.items, name, owner, visited_buf, depth + 1);
             }
             return null;
         }
         var it = index.reexports.iterator();
         while (it.next()) |entry| {
-            if (!matches_resolved_target(entry.key_ptr.*, target)) continue;
-            if (index.follow_find_edges(entry.value_ptr.items, name, owner, depth)) |place| {
+            const barrel_path = entry.key_ptr.*;
+            if (!matches_resolved_target(barrel_path, target)) continue;
+            if (is_visited(visited_buf[0..depth], barrel_path)) continue;
+            visited_buf[depth] = barrel_path;
+            if (index.follow_find_edges(
+                entry.value_ptr.items,
+                name,
+                owner,
+                visited_buf,
+                depth + 1,
+            )) |place| {
                 return place;
             }
         }
@@ -906,23 +976,48 @@ const IntoIndex = struct {
         edges: []const ReexportEdge,
         name: []const u8,
         owner: []const u8,
-        depth: usize,
+        visited_buf: *[REEXPORT_DEPTH_MAX][]const u8,
+        next_depth: usize,
     ) ?Place {
-        for (edges) |edge| {
-            if (edge.name.len == 0) {
-                if (index.find_depth(name, owner, edge.target, depth + 1)) |place| return place;
-            } else if (std.mem.eql(u8, edge.name, name) and edge.original.len > 0) {
-                if (index.find_depth(edge.original, "", edge.target, depth + 1)) |place| {
-                    return place;
-                }
-            } else if (owner.len > 0 and std.mem.eql(u8, edge.name, owner)) {
-                if (edge.original.len == 0) {
-                    if (index.find_depth(name, "", edge.target, depth + 1)) |place| return place;
-                } else {
-                    if (index.find_method_depth(name, edge.original, edge.target, depth + 1)) |place| {
-                        return place;
+        if (owner.len > 0) {
+            for (edges) |edge| {
+                if (std.mem.eql(u8, edge.name, owner)) {
+                    if (edge.original.len == 0) {
+                        const hit = index.find_depth(
+                            name,
+                            "",
+                            edge.target,
+                            visited_buf,
+                            next_depth,
+                        );
+                        if (hit) |place| return place;
+                    } else {
+                        const hit = index.find_method_depth(
+                            name,
+                            edge.original,
+                            edge.target,
+                            visited_buf,
+                            next_depth,
+                        );
+                        if (hit) |place| return place;
                     }
                 }
+            }
+        }
+        for (edges) |edge| {
+            if (edge.name.len == 0) {
+                if (index.find_depth(name, owner, edge.target, visited_buf, next_depth)) |place| {
+                    return place;
+                }
+            } else if (std.mem.eql(u8, edge.name, name) and edge.original.len > 0) {
+                const hit = index.find_depth(
+                    edge.original,
+                    "",
+                    edge.target,
+                    visited_buf,
+                    next_depth,
+                );
+                if (hit) |place| return place;
             }
         }
         return null;
@@ -937,7 +1032,8 @@ const IntoIndex = struct {
         owner: []const u8,
         target: ResolvedImport,
     ) ?Place {
-        return index.find_method_depth(name, owner, target, 0);
+        var visited_buf: [REEXPORT_DEPTH_MAX][]const u8 = undefined;
+        return index.find_method_depth(name, owner, target, &visited_buf, 0);
     }
 
     fn find_method_direct(
@@ -964,21 +1060,33 @@ const IntoIndex = struct {
         name: []const u8,
         owner: []const u8,
         target: ResolvedImport,
+        visited_buf: *[REEXPORT_DEPTH_MAX][]const u8,
         depth: usize,
     ) ?Place {
         if (owner.len == 0) return null;
         if (index.find_method_direct(name, owner, target)) |place| return place;
         if (depth >= REEXPORT_DEPTH_MAX) return null;
         if (!target.is_dir) {
+            if (is_visited(visited_buf[0..depth], target.path)) return null;
             if (index.reexports.getPtr(target.path)) |edges| {
-                return index.follow_method_edges(edges.items, name, owner, depth);
+                visited_buf[depth] = target.path;
+                return index.follow_method_edges(edges.items, name, owner, visited_buf, depth + 1);
             }
             return null;
         }
         var it = index.reexports.iterator();
         while (it.next()) |entry| {
-            if (!matches_resolved_target(entry.key_ptr.*, target)) continue;
-            if (index.follow_method_edges(entry.value_ptr.items, name, owner, depth)) |place| {
+            const barrel_path = entry.key_ptr.*;
+            if (!matches_resolved_target(barrel_path, target)) continue;
+            if (is_visited(visited_buf[0..depth], barrel_path)) continue;
+            visited_buf[depth] = barrel_path;
+            if (index.follow_method_edges(
+                entry.value_ptr.items,
+                name,
+                owner,
+                visited_buf,
+                depth + 1,
+            )) |place| {
                 return place;
             }
         }
@@ -990,18 +1098,29 @@ const IntoIndex = struct {
         edges: []const ReexportEdge,
         name: []const u8,
         owner: []const u8,
-        depth: usize,
+        visited_buf: *[REEXPORT_DEPTH_MAX][]const u8,
+        next_depth: usize,
     ) ?Place {
         for (edges) |edge| {
             if (edge.name.len == 0) {
-                if (index.find_method_depth(name, owner, edge.target, depth + 1)) |place| {
-                    return place;
-                }
+                const hit = index.find_method_depth(
+                    name,
+                    owner,
+                    edge.target,
+                    visited_buf,
+                    next_depth,
+                );
+                if (hit) |place| return place;
             } else if (std.mem.eql(u8, edge.name, owner)) {
                 const next_owner = if (edge.original.len > 0) edge.original else owner;
-                if (index.find_method_depth(name, next_owner, edge.target, depth + 1)) |place| {
-                    return place;
-                }
+                const hit = index.find_method_depth(
+                    name,
+                    next_owner,
+                    edge.target,
+                    visited_buf,
+                    next_depth,
+                );
+                if (hit) |place| return place;
             }
         }
         return null;
@@ -1296,12 +1415,12 @@ const IntoJoin = struct {
         }
         if (try join.reach(file, text, call.resolved_callee, call.resolved_path)) |to| {
             if (index.find(to.name, to.owner, to.target)) |place| {
-                return .{ .via = .import, .place = place, .name = to.name };
+                return .{ .via = .import, .place = place, .name = place.name };
             }
         }
         if (receiver.len == 0 and !is_bound) {
             const place = join.visible(file, leaf) orelse return null;
-            return .{ .via = .import, .place = place, .name = leaf };
+            return .{ .via = .import, .place = place, .name = place.name };
         }
         // A type of the same file, or a name with a declared type.
         const typed = file.type_of(receiver, call.line, call.start_byte);

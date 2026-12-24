@@ -1267,7 +1267,8 @@ test "universal: generic AST alias expansion resolves Lua, Python, JS/TS, Go, an
             \\f2();
             \\
         ;
-        const tree = universal.parse_tree(.typescript, src) orelse return error.TestUnexpectedResult;
+        const tree = universal.parse_tree(.typescript, src) orelse
+            return error.TestUnexpectedResult;
         defer ts.ts_tree_delete(tree);
         const calls = try universal.extract_calls_filtered(arena, "app.ts", src, tree, &.{}, .{});
         try std.testing.expectEqual(@as(usize, 2), calls.len);
@@ -1303,7 +1304,14 @@ test "universal: generic AST alias expansion resolves Lua, Python, JS/TS, Go, an
         ;
         const tree = universal.parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
         defer ts.ts_tree_delete(tree);
-        const calls = try universal.extract_calls_filtered(arena, "kit/app.zig", src, tree, &.{}, .{});
+        const calls = try universal.extract_calls_filtered(
+            arena,
+            "kit/app.zig",
+            src,
+            tree,
+            &.{},
+            .{},
+        );
         var saw_work = false;
         for (calls) |c| {
             if (std.mem.eql(u8, c.callee, "m.work")) {
@@ -1313,5 +1321,63 @@ test "universal: generic AST alias expansion resolves Lua, Python, JS/TS, Go, an
             }
         }
         try std.testing.expect(saw_work);
+    }
+}
+test "universal: destructuring and range clauses are not recorded as whole-rhs aliases" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // JS/TS object and array destructuring must keep bare callee names.
+    {
+        const src =
+            \\const { readFile } = require("fs");
+            \\const { helper } = require("./lib/util");
+            \\const [first] = mod.items;
+            \\readFile(p);
+            \\helper();
+            \\first();
+            \\
+        ;
+        const tree = universal.parse_tree(.typescript, src) orelse
+            return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "app.ts", src, tree, &.{}, .{});
+        var saw_read = false;
+        var saw_helper = false;
+        var saw_first = false;
+        for (calls) |c| {
+            if (std.mem.eql(u8, c.callee, "readFile")) {
+                try std.testing.expectEqualStrings("readFile", c.resolved_callee);
+                try std.testing.expectEqualStrings("", c.resolved_path);
+                saw_read = true;
+            } else if (std.mem.eql(u8, c.callee, "helper")) {
+                try std.testing.expectEqualStrings("helper", c.resolved_callee);
+                try std.testing.expectEqualStrings("", c.resolved_path);
+                saw_helper = true;
+            } else if (std.mem.eql(u8, c.callee, "first")) {
+                try std.testing.expectEqualStrings("first", c.resolved_callee);
+                saw_first = true;
+            }
+        }
+        try std.testing.expect(saw_read and saw_helper and saw_first);
+    }
+
+    // Go `for v := range a.b` must not alias `v` to `a.b`.
+    {
+        const src =
+            \\package main
+            \\func main() {
+            \\    for v := range a.b {
+            \\        v()
+            \\    }
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.go, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const calls = try universal.extract_calls_filtered(arena, "main.go", src, tree, &.{}, .{});
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("v", calls[0].resolved_callee);
     }
 }

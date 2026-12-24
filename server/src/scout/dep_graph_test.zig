@@ -2237,3 +2237,121 @@ test "dep_graph: into= follows proven barrel re-exports and excludes external al
         try testing.expectEqual(@as(usize, 0), res.rows.len);
     }
 }
+test "dep_graph: into= follows require aliases, renamed re-exports, and wildcard cycles" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. JS CommonJS require + local alias inside `into` keeps the re-export edge.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/box.js",
+            \\function pack() {}
+            \\module.exports = { pack };
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/index.js",
+            \\const box = require("./box");
+            \\const pack = box.pack;
+            \\module.exports = { pack };
+            \\
+        );
+        try write_file(io, tmp.dir, "app.js",
+            \\const kit = require("./kit/index");
+            \\kit.pack();
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.js\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "import kit/box.pack\n") != null);
+    }
+
+    // 2. Lua require + local alias inside `into` keeps the re-export edge.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/box.lua",
+            \\local M = {}
+            \\function M.pack() end
+            \\return M
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/init.lua",
+            \\local box = require("kit.box")
+            \\local pack = box.pack
+            \\return { pack = pack }
+            \\
+        );
+        try write_file(io, tmp.dir, "app.lua",
+            \\local kit = require("kit")
+            \\kit.pack()
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.lua\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "import kit/box.pack\n") != null);
+    }
+
+    // 3. TS renamed re-export `export { Box as Panel, pack as run_pack } from "./box"`.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/box.ts",
+            \\export class Box {
+            \\  pack() {}
+            \\}
+            \\export function pack() {}
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/index.ts",
+            \\export { Box as Panel, pack as run_pack } from "./box";
+            \\
+        );
+        try write_file(io, tmp.dir, "app.ts",
+            \\import { Panel, run_pack } from "./kit/index";
+            \\export function run(p: Panel) {
+            \\  p.pack();
+            \\  run_pack();
+            \\}
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.rows_text, "type Box.pack\n") != null);
+        try testing.expect(std.mem.find(u8, res.rows_text, "import kit/box.pack\n") != null);
+    }
+
+    // 4. Cyclic wildcard re-export barrels terminate cleanly with 0 rows.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/a.ts", "export * from \"./b\";\n");
+        try write_file(io, tmp.dir, "kit/b.ts", "export * from \"./a\";\n");
+        try write_file(io, tmp.dir, "app.ts",
+            \\import { missing } from "./kit/a";
+            \\missing();
+            \\
+        );
+        const res = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"calls\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 0), res.rows.len);
+    }
+}
