@@ -326,6 +326,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
             .ctx = project,
             .run_check = run_workflow_check,
             .dispatch_remote = dispatch_workflow_remote,
+            .is_remote_active = is_workflow_remote_active,
         },
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
@@ -594,6 +595,10 @@ fn dispatch_workflow_remote(
         .parent_id = parent.id,
         .session = parent.session,
     }, target, spec);
+}
+fn is_workflow_remote_active(context: *anyopaque, run_id: []const u8) bool {
+    const project: *Project = @ptrCast(@alignCast(context));
+    return project.remote.is_active(run_id);
 }
 
 /// Whether a `request` row's `sender` or `run` belongs to this host's sessions or subagents.

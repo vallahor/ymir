@@ -1324,11 +1324,12 @@ fn execute_unix_inner(arena: Allocator, job: *const Job, task: *CancelableTask) 
         ) catch "unix flush failed";
         return .{ .ok = false, .err_msg = msg };
     };
-    stream.shutdown(io, .send) catch |err| {
-        std.log.warn(
+    stream.shutdown(io, .send) catch |err| switch (err) {
+        error.Canceled => return watch_outcome(arena, job, .stopped).?,
+        else => std.log.warn(
             "workflow remote_dispatch: unix shutdown(send) for {s} failed: {t}",
             .{ job.target_name, err },
-        );
+        ),
     };
 
     var read_buf: [4096]u8 = undefined;

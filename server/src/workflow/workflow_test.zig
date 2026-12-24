@@ -8878,3 +8878,100 @@ test "workflow.remote: concurrency cap refuses excess dispatches fail-closed" {
     dispatcher.deinit(rig.t.db);
     deinitialized = true;
 }
+
+test "workflow.remote: spawn policy deny refuses dispatch_remote before invoking hook" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ymir/local");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/settings.json",
+        .data = "{\"policy_enabled\":\"on\"}",
+    });
+
+    const HookProbe = struct {
+        called: bool = false,
+        fn on_remote(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            spec: runtime.RemoteSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.called = true;
+            return .{ .ok = switch (spec) {
+                .child => |c| c.id,
+                .workflow => |w| w.id,
+            } };
+        }
+    };
+    var probe: HookProbe = .{};
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    s.options.io = io;
+    s.options.project_root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    s.options.workflow_hooks = .{
+        .ctx = &probe,
+        .dispatch_remote = HookProbe.on_remote,
+    };
+
+    var wf = try make_workflow(
+        "yw_0000000000000901",
+        "sup:s1",
+        "remote-policy-wf",
+        \\return subagent.start{task="remote slice", target="cloud-box", model="p/big-1",
+        \\  worktree=false, query_skip="workflow test"}.run
+        ,
+    );
+    try wf.set(testing.allocator, "policy", "{\"rules\":[{\"deny\":\"spawn * model=*big*\"}]}");
+    const index = try s.start(wf);
+    const run = s.actor.get(index);
+    try testing.expect(!probe.called);
+    try testing.expectEqual(run_module.State.failed, run.state);
+    try testing.expect(std.mem.find(u8, run.@"error", "deny spawn * model=*big*") != null);
+}
+
+test "workflow.remote: scheduler adopt skips active remote runs" {
+    const gpa = testing.allocator;
+    const ActiveProbe = struct {
+        active_id: []const u8,
+        fn is_active(raw: *anyopaque, run_id: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return std.mem.eql(u8, self.active_id, run_id);
+        }
+    };
+    var probe: ActiveProbe = .{ .active_id = "yw_remote_active01" };
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    s.options.workflow_hooks = .{
+        .ctx = &probe,
+        .is_remote_active = ActiveProbe.is_active,
+    };
+
+    const row: run_module.Run = .{
+        .id = "yw_remote_active01",
+        .parent = "yw_parent_remote01",
+        .name = "remote-stage",
+        .task = "run remotely",
+        .role = .subagent,
+        .state = .running,
+        .restart = .temporary,
+        .created_ms = 1000,
+    };
+    try subagents_db.run_put(rig.t.db, gpa, &row, "s1", null);
+
+    const adopted = try s.adopt();
+    try testing.expectEqual(@as(u32, 0), adopted);
+    try testing.expect(s.actor.find("yw_remote_active01") == null);
+    var loaded = (try subagents_db.run_get(rig.t.db, gpa, "yw_remote_active01")).?;
+    defer loaded.deinit(gpa);
+    try testing.expectEqual(run_module.State.running, loaded.state);
+}

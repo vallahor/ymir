@@ -360,6 +360,7 @@ pub const WorkflowHooks = struct {
         target: []const u8,
         spec: workflow_runtime.RemoteSpec,
     ) workflow_runtime.CallbackError!workflow_runtime.StartResult = null,
+    is_remote_active: ?*const fn (ctx: *anyopaque, run_id: []const u8) bool = null,
 };
 
 pub const CancelMode = enum { guarded, forced, internal };
@@ -4799,6 +4800,22 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             spec: workflow_runtime.RemoteSpec,
         ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            const coord = try self.coordinator_of(arena);
+            const spawn_role: run_module.Role = switch (spec) {
+                .workflow => .workflow,
+                .child => .subagent,
+            };
+            const spawn_model: []const u8 = switch (spec) {
+                .workflow => self.model,
+                .child => |c| if (c.model.len > 0) c.model else self.model,
+            };
+            const spawn_wt: bool = switch (spec) {
+                .workflow => false,
+                .child => |c| c.worktree,
+            };
+            if (try coord.chain_spawn_refusal(arena, spawn_role, spawn_model, spawn_wt)) |why| {
+                return .{ .refused = try arena.print("dispatch_remote: {s}", .{why}) };
+            }
             const hooks = self.scheduler.options.workflow_hooks orelse return .{
                 .refused = "remote target requested but no remote dispatch transport is wired",
             };
@@ -5978,7 +5995,11 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
     var adopted: u32 = 0;
     for (rows) |*row| {
         const live = row.state.live() or row.retry_at != 0;
-        if (!live or scheduler.actor.find(row.id) != null) {
+        const remote_active = if (scheduler.options.workflow_hooks) |hooks|
+            if (hooks.is_remote_active) |f| f(hooks.ctx, row.id) else false
+        else
+            false;
+        if (!live or remote_active or scheduler.actor.find(row.id) != null) {
             row.deinit(gpa);
             taken += 1;
             continue;
