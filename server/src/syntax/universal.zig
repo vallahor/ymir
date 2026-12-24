@@ -1188,7 +1188,7 @@ fn bind_import(
     index: u32,
     bindings: *std.ArrayList(Binding),
 ) Allocator.Error!void {
-    if (row.alias.len > 0) {
+    if (row.kind == .zig_import and row.alias.len > 0) {
         return bindings.append(arena, .{
             .name = row.alias,
             .original = row.alias,
@@ -2594,15 +2594,19 @@ fn extract_import_node(
         .rust => {
             if (import_kind != .use_declaration) return null;
             const arg = ts.ts_node_child_by_field_name(node, "argument", 8);
-            const raw = if (!ts.ts_node_is_null(arg))
-                ts.text(arg, source)
-            else
-                ts.text(node, source);
+            const target_node = if (!ts.ts_node_is_null(arg)) blk: {
+                const has_alias = !ts.ts_node_is_null(ts.ts_node_child_by_field_name(arg, "alias", 5));
+                if (has_alias) {
+                    const path_n = ts.ts_node_child_by_field_name(arg, "path", 4);
+                    if (!ts.ts_node_is_null(path_n)) break :blk path_n;
+                }
+                break :blk arg;
+            } else node;
             return .{
                 .path = path,
                 .line = start_line,
-                .target = std.mem.trim(u8, raw, " \t\r\n;"),
-                .alias = "",
+                .target = std.mem.trim(u8, ts.text(target_node, source), " \t\r\n;"),
+                .alias = extract_import_alias(node, source),
                 .text = line_txt,
                 .kind = .use,
             };
@@ -2610,15 +2614,15 @@ fn extract_import_node(
         .python => {
             if (import_kind == .import_statement) {
                 const name_n = ts.ts_node_child_by_field_name(node, "name", 4);
-                const raw = if (!ts.ts_node_is_null(name_n))
-                    ts.text(name_n, source)
-                else
-                    ts.text(node, source);
+                const target_node = if (!ts.ts_node_is_null(name_n)) blk: {
+                    const inner = ts.ts_node_child_by_field_name(name_n, "name", 4);
+                    break :blk if (!ts.ts_node_is_null(inner)) inner else name_n;
+                } else node;
                 return .{
                     .path = path,
                     .line = start_line,
-                    .target = std.mem.trim(u8, raw, " \t\r\n"),
-                    .alias = "",
+                    .target = std.mem.trim(u8, ts.text(target_node, source), " \t\r\n"),
+                    .alias = extract_import_alias(node, source),
                     .text = line_txt,
                     .kind = .import,
                 };
@@ -2633,7 +2637,7 @@ fn extract_import_node(
                     .path = path,
                     .line = start_line,
                     .target = std.mem.trim(u8, raw, " \t\r\n"),
-                    .alias = "",
+                    .alias = extract_import_alias(node, source),
                     .text = line_txt,
                     .kind = .import,
                 };
@@ -2648,7 +2652,7 @@ fn extract_import_node(
                     .path = path,
                     .line = start_line,
                     .target = try unquote_string(arena, ts.text(src_n, source)),
-                    .alias = "",
+                    .alias = extract_import_alias(node, source),
                     .text = line_txt,
                     .kind = if (import_kind == .export_statement) .export_from else .import,
                 };
@@ -2725,11 +2729,18 @@ fn extract_import_node(
         },
         .php => {
             if (import_kind != .namespace_use_declaration) return null;
+            const clause = first_descendant_of_kind(node, "namespace_use_clause");
+            const target_node = if (clause) |c|
+                first_descendant_of_kind(c, "qualified_name") orelse
+                    first_descendant_of_kind(c, "name") orelse
+                    c
+            else
+                node;
             return .{
                 .path = path,
                 .line = start_line,
-                .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
-                .alias = "",
+                .target = std.mem.trim(u8, ts.text(target_node, source), " \t\r\n;"),
+                .alias = extract_import_alias(node, source),
                 .text = line_txt,
                 .kind = .use,
             };
@@ -2751,6 +2762,49 @@ fn extract_import_node(
         },
         else => return null,
     }
+}
+
+fn extract_import_alias(node: ts.Node, source: []const u8) []const u8 {
+    var cursor = ts.ts_tree_cursor_new(node);
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    walk: while (visited < 32) : (visited += 1) {
+        const cur = ts.ts_tree_cursor_current_node(&cursor);
+        const alias_n = ts.ts_node_child_by_field_name(cur, "alias", 5);
+        if (!ts.ts_node_is_null(alias_n)) {
+            return std.mem.trim(u8, ts.text(alias_n, source), " \t\r\n");
+        }
+        const cur_kind = ts.kind(cur);
+        if (std.mem.eql(u8, cur_kind, "namespace_import") or
+            std.mem.eql(u8, cur_kind, "namespace_export"))
+        {
+            if (first_descendant_of_kind(cur, "identifier")) |id_n| {
+                return std.mem.trim(u8, ts.text(id_n, source), " \t\r\n");
+            }
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+            if (ts.ts_node_eq(ts.ts_tree_cursor_current_node(&cursor), node)) break :walk;
+        }
+    }
+    return "";
+}
+
+fn first_descendant_of_kind(node: ts.Node, want_kind: []const u8) ?ts.Node {
+    var cursor = ts.ts_tree_cursor_new(node);
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    walk: while (visited < 32) : (visited += 1) {
+        const cur = ts.ts_tree_cursor_current_node(&cursor);
+        if (!ts.ts_node_eq(cur, node) and std.mem.eql(u8, ts.kind(cur), want_kind)) return cur;
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+            if (ts.ts_node_eq(ts.ts_tree_cursor_current_node(&cursor), node)) break :walk;
+        }
+    }
+    return null;
 }
 
 fn first_string_child(
