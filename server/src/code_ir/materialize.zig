@@ -436,24 +436,32 @@ pub fn into_facts(arena: Allocator, view: View, source: SourceView) Error!?unive
     const import_rows = try imports(arena, view, source);
     for (import_rows) |*row| row.test_block = null;
     const ordinal = try arena.alloc(u32, view.node_count());
+    @memset(ordinal, std.math.maxInt(u32));
     {
         var it: NodeIterator = .init(view, .import);
         var index: u32 = 0;
         while (it.next()) |node| : (index += 1) ordinal[node] = index;
     }
-    const bindings = try arena.alloc(universal.Binding, count_of(view, .binding));
+    const bindings_all = try arena.alloc(universal.Binding, count_of(view, .binding));
+    var bindings_len: usize = 0;
     {
         var it: NodeIterator = .init(view, .binding);
-        var index: usize = 0;
-        while (it.next()) |node| : (index += 1) {
+        while (it.next()) |node| {
             const data = view.datas[node];
-            bindings[index] = .{
+            // A binding with no import node has no row: `Binding.import` indexes the imports.
+            if (data.b == @backingInt(CodeIr.NodeIndex.none)) continue;
+            assert(view.tags[data.b] == .import);
+            const import_index = ordinal[data.b];
+            assert(import_index < import_rows.len);
+            bindings_all[bindings_len] = .{
                 .name = view.string(view.names[node]),
                 .original = view.string(@fromBackingInt(data.a)),
-                .import = if (data.b < view.node_count()) ordinal[data.b] else 0,
+                .import = import_index,
             };
+            bindings_len += 1;
         }
     }
+    const bindings = bindings_all[0..bindings_len];
     const typed = try arena.alloc(universal.TypedName, count_of(view, .typed));
     {
         var it: NodeIterator = .init(view, .typed);

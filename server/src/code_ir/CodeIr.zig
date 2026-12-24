@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 
-pub const MAGIC: [8]u8 = "YMIRCIR\x00".*;
+pub const MAGIC: [8]u8 = "YMIRCIR\x01".*;
 pub const FORMAT_VERSION: u16 = 1;
 pub const ENDIAN_LITTLE: u8 = 1;
 pub const HEADER_BYTES: u32 = 288;
@@ -72,14 +72,14 @@ pub const SubRange = extern struct { start: u32, end: u32 };
 pub const Tag = enum(u8) {
     file,
     def,
-    call,
-    ref,
     import,
-    string,
-    comment,
     binding,
     alias,
     typed,
+    call,
+    ref,
+    string,
+    comment,
 };
 pub const TAG_COUNT: u32 = @typeInfo(Tag).@"enum".field_names.len;
 

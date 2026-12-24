@@ -245,8 +245,11 @@ fn murmur64(input: u64) u64 {
     return h;
 }
 
+/// The build marks a free slot with hash 0, so no key may hash to 0: 0 becomes 1 in the build
+/// and in the probe alike.
 fn mix_split(key: u64, seed: u64) u64 {
-    return murmur64(key +% seed);
+    const hash = murmur64(key +% seed);
+    return if (hash == 0) 1 else hash;
 }
 
 fn fingerprint(hash: u64) u64 {

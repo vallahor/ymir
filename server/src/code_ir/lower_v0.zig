@@ -28,7 +28,11 @@ pub const Input = struct {
     path: []const u8,
     content: []const u8,
     tree: *const ts.Tree,
-    builtin: grammars.Builtin,
+    /// The grammar of `tree`: built in, or installed by the user.
+    grammar: grammars.Grammar,
+    /// Set for a built-in grammar: the import and `into=` extractors of S1 read a built-in
+    /// id. Null: the file has no import rows and no `into=` facts.
+    builtin: ?grammars.Builtin = null,
     /// The outline defs with metadata (`defs_from_tree_with_metadata`).
     defs: []const Finder.Def,
     /// The test blocks for the symbol rows.
@@ -54,6 +58,7 @@ pub const Legacy = struct {
 };
 
 pub fn extract_legacy(arena: Allocator, input: Input) Allocator.Error!Legacy {
+    if (input.builtin) |builtin| assert(builtin_of(input.grammar) == builtin);
     const cfg = input.import_config;
     const symbols = try universal.extract_symbols(
         arena,
@@ -81,16 +86,27 @@ pub fn extract_legacy(arena: Allocator, input: Input) Allocator.Error!Legacy {
         cfg,
     );
     var into: ?universal.IntoFacts = null;
-    if (input.type_nodes) |type_nodes| {
-        const walk = try universal.walk_into_facts(
+    var imports: []const universal.ImportRow = &.{};
+    if (input.builtin) |builtin| {
+        if (input.type_nodes) |type_nodes| {
+            const walk = try universal.walk_into_facts(
+                arena,
+                input.path,
+                input.content,
+                input.tree,
+                builtin,
+                cfg,
+            );
+            into = try universal.finish_into_facts(arena, input.content, &walk, type_nodes);
+        }
+        imports = try universal.extract_imports_with_config(
             arena,
             input.path,
             input.content,
             input.tree,
-            input.builtin,
+            builtin,
             cfg,
         );
-        into = try universal.finish_into_facts(arena, input.content, &walk, type_nodes);
     }
     return .{
         .symbols = symbols,
@@ -98,14 +114,7 @@ pub fn extract_legacy(arena: Allocator, input: Input) Allocator.Error!Legacy {
         .calls_truncated = calls.truncated,
         .refs = refs.rows,
         .refs_truncated = refs.truncated,
-        .imports = try universal.extract_imports_with_config(
-            arena,
-            input.path,
-            input.content,
-            input.tree,
-            input.builtin,
-            cfg,
-        ),
+        .imports = imports,
         .strings = try universal.extract_strings(
             arena,
             input.path,
@@ -189,16 +198,20 @@ pub fn lower_rows(
     const first = try builder.finish(gpa, meta);
     var patches: std.ArrayList(Patch) = .empty;
     var into_ok = true;
-    const exact = try collect_patches(
-        arena,
-        &builder,
-        first,
-        input,
-        legacy,
-        encoded,
-        &patches,
-        &into_ok,
-    );
+    const exact = exact: {
+        // Scoped: `first` is freed by hand below, before the second `finish`.
+        errdefer gpa.free(first);
+        break :exact try collect_patches(
+            arena,
+            &builder,
+            first,
+            input,
+            legacy,
+            encoded,
+            &patches,
+            &into_ok,
+        );
+    };
     if (!exact) {
         gpa.free(first);
         return null;
@@ -208,6 +221,7 @@ pub fn lower_rows(
     meta.patches = patches.items;
     meta.flags.into_known = meta.flags.into_known and into_ok;
     const second = try builder.finish(gpa, meta);
+    errdefer gpa.free(second);
     var again: std.ArrayList(Patch) = .empty;
     var into_again = true;
     const still = try collect_patches(
@@ -651,42 +665,92 @@ fn into_matches(
     return true;
 }
 
-/// The identity and ABI of a grammar: its id, ABI version and symbol table. A grammar that a
-/// user installs (or updates) under the same id gets a new hash when its symbols change.
+extern fn ts_language_field_count(self: *const ts.Language) u32;
+extern fn ts_language_field_name_for_id(self: *const ts.Language, id: u16) ?[*:0]const u8;
+
+/// The identity and ABI of a grammar: its id, ABI version, symbol table (id, type, name),
+/// field names, and for a built-in grammar the sha256 of its sources. A grammar that a user
+/// installs (or updates) under the same id gets a new hash when its tables change.
 pub fn grammar_hash(grammar: grammars.Grammar) u64 {
     var hasher: std.hash.Wyhash = .init(0x67_72_61_6d);
     hash_bytes(&hasher, grammar.name);
-    const abi = ts.ts_language_abi_version(grammar.language);
-    const symbol_count = ts.ts_language_symbol_count(grammar.language);
+    const language = grammar.language;
+    const abi = ts.ts_language_abi_version(language);
     hasher.update(std.mem.asBytes(&abi));
+    // Symbol and field ids are u16 in the Tree-sitter ABI.
+    const ids_max: u32 = std.math.maxInt(u16);
+    const symbol_count = @min(ts.ts_language_symbol_count(language), ids_max);
     hasher.update(std.mem.asBytes(&symbol_count));
-    const symbols_max: u32 = std.math.maxInt(u16);
-    var symbol: u32 = 0;
-    while (symbol < @min(symbol_count, symbols_max)) : (symbol += 1) {
-        const name = ts.ts_language_symbol_name(grammar.language, @intCast(symbol)) orelse continue;
+    for (0..symbol_count) |symbol_index| {
+        const symbol: u16 = @intCast(symbol_index);
+        const symbol_type: u8 = @truncate(@as(u32, @bitCast(@backingInt(
+            ts.ts_language_symbol_type(language, symbol),
+        ))));
+        hasher.update(std.mem.asBytes(&symbol));
+        hasher.update(&.{symbol_type});
+        const name = ts.ts_language_symbol_name(language, symbol) orelse "";
         hash_bytes(&hasher, std.mem.span(name));
+    }
+    const field_count = @min(ts_language_field_count(language), ids_max);
+    hasher.update(std.mem.asBytes(&field_count));
+    // Field id 0 is "no field": the names are ids 1 to field_count.
+    for (1..field_count + 1) |field_index| {
+        const name = ts_language_field_name_for_id(language, @intCast(field_index)) orelse "";
+        hash_bytes(&hasher, std.mem.span(name));
+    }
+    if (builtin_of(grammar)) |_| {
+        const package_prefix = "grammar_";
+        for (grammars.MANIFEST) |entry| {
+            if (!std.mem.startsWith(u8, entry.package, package_prefix)) continue;
+            if (!std.mem.eql(u8, entry.package[package_prefix.len..], grammar.name)) continue;
+            hash_bytes(&hasher, entry.sha256);
+        }
     }
     return hasher.final();
 }
 
-/// The lowering schema: the format version, the active outline query (built in or the user's
-/// `outline.scm`) and the merged import rules (embedded, `~/.ymir/` and `<repo>/.ymir/`).
+/// The built-in grammar that `grammar` is: the same id and the same compiled language. A user
+/// grammar under a built-in id is not built in.
+fn builtin_of(grammar: grammars.Grammar) ?grammars.Builtin {
+    const builtin = std.meta.stringToEnum(grammars.Builtin, grammar.name) orelse return null;
+    if (grammars.builtin_grammar(builtin).language != grammar.language) return null;
+    return builtin;
+}
+
+pub const SchemaOptions = struct {
+    /// False: the line finder gives the defs (no outline query), so its buffers never share
+    /// a key with the buffers of the syntax finder.
+    tree_finder: bool = true,
+};
+
+/// The lowering schema: the format version, the finder, the active outline query (built in or
+/// the user's `outline.scm`), the highlight query (its `@type` captures give the `into=`
+/// facts), the test block form, and the merged import rules (embedded, `~/.ymir/` and
+/// `<repo>/.ymir/`).
 pub fn schema_hash(
-    outline: []const u8,
-    lang_id: []const u8,
+    grammar: grammars.Grammar,
     config: ?*const import_config.ImportConfig,
+    options: SchemaOptions,
 ) u64 {
     var hasher: std.hash.Wyhash = .init(0x73_63_68_65);
     const version: u16 = CodeIr.FORMAT_VERSION;
     hasher.update(std.mem.asBytes(&version));
     hasher.update(&.{@backingInt(CodeIr.Frontend.lower_v0)});
-    hash_bytes(&hasher, outline);
+    hasher.update(&.{@intFromBool(options.tree_finder)});
+    const lang_id = grammar.name;
+    hash_bytes(&hasher, grammar.outline);
+    hash_bytes(&hasher, grammar.highlights);
+    hasher.update(&.{@intFromBool(grammar.invalid_custom_outline)});
+    const tests_form: ?TestBlocks.Form = if (builtin_of(grammar)) |builtin|
+        (if (TestBlocks.form_of(builtin)) |form| form.* else null)
+    else
+        null;
+    hash_value(&hasher, ?TestBlocks.Form, tests_form);
     const alias_rules = if (config) |cfg|
         cfg.alias_rules
     else
         import_config.DEFAULT_CONFIG.alias_rules;
     hash_value(&hasher, import_config.AliasRules, alias_rules);
-    hash_bytes(&hasher, lang_id);
     const rule: ?import_config.LangRule = if (config) |cfg|
         cfg.get(lang_id)
     else

@@ -159,7 +159,10 @@ Each section starts at an 8-byte aligned offset. A `u8` column is padded.
 pub const FORMAT_VERSION: u16 = 1;
 pub const SECTION_COUNT = 15;
 pub const Section = extern struct { offset: u32, len: u32 };
-pub const Frontend = enum(u8) { tree_sitter, approx, native };
+// lower_v0: the S1 bridge that encodes the rows of the existing extractors (§11).
+pub const Frontend = enum(u8) { lower_v0 = 0, tree_sitter = 1, approximate = 2 };
+// Sections, in buffer order: tags, flags, subs, names, starts, parents, subtree_ends,
+// datas, extra, string_offsets, string_bytes, string_hashes, line_starts, test_ranges, filter.
 
 pub const Zone = extern struct {          // 64 B
     min_line: u32,
@@ -169,32 +172,33 @@ pub const Zone = extern struct {          // 64 B
     ref_kind_mask: u8,
     comment_kind_mask: u8,
     zone_flags: u32,                      // has_test_block, has_reexport, has_member_ref, ...
-    counts: [10]u32,                      // def, import, binding, alias, typed, call, ref,
-                                          // string, comment, test_range
+    counts: [TAG_COUNT]u32,               // nodes of each Tag, in Tag order (10 tags)
 };
 
 pub const Header = extern struct {        // 288 B
     magic: [8]u8,                         // "YMIRCIR\x01"
-    format_version: u16,
+    version: u16,
     endian: u8,                           // 1 = little; anything else: reject
-    frontend: Frontend,
-    flags: u32,                           // proved, test_known, truncated bit per role (§7.5)
-    schema_hash: u64,                     // effective merged lowering schema (§4.4)
-    grammar_hash: u64,                    // grammar MANIFEST sha256 prefix + ts ABI
+    frontend: u8,                         // Frontend; an unknown value is rejected
+    flags: u32,                           // proved, test_known, into_known, truncated bit per
+                                          // role (§7.5); the padding bits must be 0
+    schema_hash: u64,                     // merged lowering schema + active queries (§4.4)
+    grammar_hash: u64,                    // grammar id, ABI, symbol and field tables,
+                                          // MANIFEST sha256 for a built-in grammar
     content_hash: u64,                    // Wyhash(content)
     item_hash: u64,                       // hash of imports, exports, top-level def names+kinds
     content_len: u32,
+    total_len: u32,
     node_count: u32,
     string_count: u32,
-    string_bytes: u32,
     extra_len: u32,
     line_count: u32,
+    test_range_count: u32,
     filter_len: u32,
-    total_len: u32,
     sections: [SECTION_COUNT]Section,     // 120 B
     zone: Zone,                           // 64 B
-    body_checksum: u64,                   // XXH3/Wyhash over bytes [288..total_len)
-    _reserved: [8]u8,
+    body_checksum: u64,                   // Wyhash over bytes [288..total_len)
+    _reserved: [16]u8,                    // pads the header to 288 B; written as 0
 };
 comptime {
     std.debug.assert(@sizeOf(Zone) == 64);

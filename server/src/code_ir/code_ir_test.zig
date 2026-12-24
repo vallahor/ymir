@@ -182,6 +182,47 @@ test "code_ir: builder sorts nodes into pre-order and derives parents and subtre
     try testing.expectError(error.SourceMismatch, materialize.calls(gpa, view, other));
 }
 
+test "code_ir: binary fuse filter finds a key whose mixed hash is 0" {
+    const gpa = testing.allocator;
+    var keys: [40]u64 = undefined;
+    for (&keys, 0..) |*key, i| key.* = std.hash.Wyhash.hash(7, std.mem.asBytes(&i));
+    keys[0] = 0;
+    var probe: std.ArrayList(u8) = .empty;
+    defer probe.deinit(gpa);
+    var copy = keys;
+    try binary_fuse.build(gpa, &copy, &probe);
+    // The seed is in the header; key `0 -% seed` mixes to murmur64(0) == 0, the free mark.
+    const seed = std.mem.readInt(u64, probe.items[8..16], .little);
+    keys[1] = 0 -% seed;
+    copy = keys;
+    var filter: std.ArrayList(u8) = .empty;
+    defer filter.deinit(gpa);
+    try binary_fuse.build(gpa, &copy, &filter);
+    try binary_fuse.validate(filter.items);
+    for (keys) |key| try testing.expect(binary_fuse.maybe_contains(filter.items, key));
+}
+
+fn build_strings(gpa: std.mem.Allocator, content: []const u8) ![]align(8) u8 {
+    var b: Builder = .empty;
+    defer b.deinit(gpa);
+    const a_value = @backingInt(try b.intern(gpa, "a"));
+    const b_value = @backingInt(try b.intern(gpa, "b"));
+    _ = try b.leaf(gpa, .{ .tag = .string, .start_byte = 4, .end_byte = 4, .data = .{
+        .a = a_value,
+        .b = 7,
+    } });
+    _ = try b.leaf(gpa, .{ .tag = .string, .start_byte = 0, .end_byte = 0, .data = .{
+        .a = b_value,
+        .b = 3,
+    } });
+    return b.finish(gpa, .{
+        .frontend = .lower_v0,
+        .schema_hash = 0,
+        .grammar_hash = 0,
+        .content = content,
+    });
+}
+
 test "code_ir: rows come back in emission order when it differs from pre-order" {
     const gpa = testing.allocator;
     const content = "\"b\" \"a\"\n";
@@ -281,11 +322,66 @@ test "code_ir: validate admits no random corruption that reads out of bounds" {
         _ = try materialize.strings(arena, view, source);
         _ = try materialize.comments(arena, view, source);
         _ = try materialize.imports(arena, view, source);
+        _ = try materialize.into_facts(arena, view, source);
     }
     try testing.expect(admitted > 0);
 }
 
-const Case = struct { builtin: grammars.Builtin, path: []const u8, source: []const u8 };
+test "code_ir: validate rejects a binding whose import node is not an import" {
+    const gpa = testing.allocator;
+    var b: Builder = .empty;
+    defer b.deinit(gpa);
+    const def_extra = try b.add_extra(gpa, &.{ 4, 0, 0, 0 });
+    const def_node = try b.leaf(gpa, .{
+        .tag = .def,
+        .name = try b.intern(gpa, "f"),
+        .start_byte = 0,
+        .end_byte = 4,
+        .data = .{ .a = 3, .b = @backingInt(def_extra) },
+    });
+    const original = try b.intern(gpa, "y");
+    _ = try b.leaf(gpa, .{
+        .tag = .binding,
+        .name = try b.intern(gpa, "x"),
+        .start_byte = 1,
+        .end_byte = 1,
+        .data = .{ .a = @backingInt(original), .b = def_node },
+    });
+    const buffer = try b.finish(gpa, .{
+        .frontend = .lower_v0,
+        .schema_hash = 0,
+        .grammar_hash = 0,
+        .content = "abcd\n",
+    });
+    defer gpa.free(buffer);
+    try testing.expectError(error.BadNode, validate.validate(gpa, buffer));
+}
+
+test "code_ir: validate rejects a node listed twice in an emission order" {
+    const gpa = testing.allocator;
+    const content = "\"b\" \"a\"\n";
+    const buffer = try build_strings(gpa, content);
+    defer gpa.free(buffer);
+    try validate.validate(gpa, buffer);
+    const copy = try gpa.alignedAlloc(u8, .@"8", buffer.len);
+    defer gpa.free(copy);
+    @memcpy(copy, buffer);
+    const order = CodeIr.View.init(copy).order(.string);
+    try testing.expectEqual(2, order.len);
+    const at = @divExact(@intFromPtr(order.ptr) - @intFromPtr(copy.ptr), @sizeOf(u32));
+    const words: [*]u32 = @ptrCast(copy.ptr);
+    words[at + 1] = words[at];
+    reseal(copy);
+    try testing.expectError(error.BadExtra, validate.validate(gpa, copy));
+}
+
+const Case = struct {
+    builtin: grammars.Builtin,
+    path: []const u8,
+    source: []const u8,
+    /// Set: the file is lowered as this grammar, with no built-in id (a user grammar).
+    grammar: ?grammars.Grammar = null,
+};
 
 fn check_lowering(case: Case) !void {
     const gpa = testing.allocator;
@@ -296,7 +392,7 @@ fn check_lowering(case: Case) !void {
     defer ts.ts_tree_delete(tree);
     var tree_finder: TreeFinder = .{ .io = testing.io };
     defer tree_finder.deinit();
-    const grammar = grammars.builtin_grammar(case.builtin);
+    const grammar = case.grammar orelse grammars.builtin_grammar(case.builtin);
     const defs = (try TreeFinder.defs_from_tree_with_metadata(
         tree_finder.finder(),
         arena,
@@ -309,12 +405,13 @@ fn check_lowering(case: Case) !void {
         .path = case.path,
         .content = case.source,
         .tree = tree,
-        .builtin = case.builtin,
+        .grammar = grammar,
+        .builtin = if (case.grammar == null) case.builtin else null,
         .defs = defs,
         .tests = try .find(arena, case.builtin, tree, case.source),
         .import_config = null,
         .grammar_hash = lower_v0.grammar_hash(grammar),
-        .schema_hash = lower_v0.schema_hash(grammar.outline, grammar.name, null),
+        .schema_hash = lower_v0.schema_hash(grammar, null, .{}),
         .type_nodes = &.{},
     };
     const legacy = try lower_v0.extract_legacy(arena, input);
@@ -347,6 +444,46 @@ fn check_lowering(case: Case) !void {
         try expect_rows_equal(universal.FileAlias, want.aliases, into.aliases);
         try testing.expectEqual(want.imports.len, into.imports.len);
     }
+    if (case.grammar != null) {
+        try testing.expectEqual(0, legacy.imports.len);
+        try testing.expectEqual(null, legacy.into);
+    }
+    // Every allocation failure of a small file: no leak, no double free.
+    if (case.source.len <= 1024) {
+        try testing.checkAllAllocationFailures(gpa, lower_all, .{ input, legacy });
+    }
+}
+
+fn lower_all(gpa: std.mem.Allocator, input: lower_v0.Input, legacy: lower_v0.Legacy) !void {
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const lowered = try lower_v0.lower_rows(gpa, scratch_state.allocator(), input, legacy);
+    gpa.free(lowered orelse return error.NotLowered);
+}
+
+const USER_SOURCE =
+    \\const kit = @import("kit");
+    \\fn run() void {
+    \\    kit.go("now"); // soon
+    \\}
+    \\
+;
+
+test "code_ir: lower_v0 lowers a user grammar with its own id and outline query" {
+    // A grammar that a user installs: an id with no built-in grammar and its own outline.scm.
+    var user_grammar = grammars.builtin_grammar(.zig);
+    user_grammar.name = "user_lang";
+    user_grammar.outline = "(function_declaration name: (identifier) @name) @definition.function";
+    try check_lowering(.{
+        .builtin = .zig,
+        .path = "src/user.zig",
+        .source = USER_SOURCE,
+        .grammar = user_grammar,
+    });
+    const zig_grammar = grammars.builtin_grammar(.zig);
+    try testing.expect(lower_v0.grammar_hash(user_grammar) != lower_v0.grammar_hash(zig_grammar));
+    const user_schema = lower_v0.schema_hash(user_grammar, null, .{});
+    try testing.expect(user_schema != lower_v0.schema_hash(zig_grammar, null, .{}));
 }
 
 test "code_ir: lower_v0 rows match the legacy extractors across languages" {
@@ -438,10 +575,22 @@ test "code_ir: grammar and schema hashes follow the grammar, outline and config"
     const python_grammar = grammars.builtin_grammar(.python);
     try testing.expectEqual(lower_v0.grammar_hash(zig_grammar), lower_v0.grammar_hash(zig_grammar));
     try testing.expect(lower_v0.grammar_hash(zig_grammar) != lower_v0.grammar_hash(python_grammar));
-    const base = lower_v0.schema_hash("(a) @x", "zig", null);
-    try testing.expectEqual(base, lower_v0.schema_hash("(a) @x", "zig", null));
-    try testing.expect(base != lower_v0.schema_hash("(b) @x", "zig", null));
-    try testing.expect(base != lower_v0.schema_hash("(a) @x", "python", null));
+    var grammar = zig_grammar;
+    grammar.outline = "(a) @x";
+    const base = lower_v0.schema_hash(grammar, null, .{});
+    try testing.expectEqual(base, lower_v0.schema_hash(grammar, null, .{}));
+    try testing.expect(base != lower_v0.schema_hash(grammar, null, .{ .tree_finder = false }));
+    var other = grammar;
+    other.outline = "(b) @x";
+    try testing.expect(base != lower_v0.schema_hash(other, null, .{}));
+    other = grammar;
+    other.highlights = "(identifier) @type";
+    try testing.expect(base != lower_v0.schema_hash(other, null, .{}));
+    other = grammar;
+    other.name = "python";
+    try testing.expect(base != lower_v0.schema_hash(other, null, .{}));
     // A grammar that a user installs has no built-in id: it hashes like any other.
-    try testing.expect(base != lower_v0.schema_hash("(a) @x", "haskell", null));
+    other.name = "haskell";
+    try testing.expect(base != lower_v0.schema_hash(other, null, .{}));
+    try testing.expect(lower_v0.grammar_hash(other) != lower_v0.grammar_hash(zig_grammar));
 }

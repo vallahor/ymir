@@ -47,6 +47,7 @@ pub fn validate(scratch: Allocator, bytes: []const u8) Error!void {
     }
     if (header.extra_len > CodeIr.EXTRA_MAX) return error.BadLength;
     try check_sections(&header);
+    if (header.header_flags().padding != 0) return error.BadLength;
     const checksum = std.hash.Wyhash.hash(0, bytes[CodeIr.HEADER_BYTES..]);
     if (checksum != header.body_checksum) return error.BadChecksum;
 
@@ -57,7 +58,7 @@ pub fn validate(scratch: Allocator, bytes: []const u8) Error!void {
     binary_fuse.validate(view.filter) catch return error.BadFilter;
     try check_nodes(view);
     try check_tree(scratch, view);
-    try check_file_record(view);
+    try check_file_record(scratch, view);
 }
 
 fn expected_count(header: *const CodeIr.Header, id: CodeIr.SectionId) u64 {
@@ -128,6 +129,13 @@ fn check_node_ref(view: CodeIr.View, value: u32, allow_none: bool) Error!void {
     if (value >= view.node_count()) return error.BadNode;
 }
 
+/// A call or binding names the import node it came from, or `.none`.
+fn check_import_ref(view: CodeIr.View, value: u32) Error!void {
+    if (value == @backingInt(NodeIndex.none)) return;
+    if (value >= view.node_count()) return error.BadNode;
+    if (view.tags[value] != .import) return error.BadNode;
+}
+
 fn check_extra(view: CodeIr.View, at: u32, words: u32) Error!void {
     if (@as(u64, at) + words > view.extra.len) return error.BadExtra;
 }
@@ -164,7 +172,7 @@ fn check_nodes(view: CodeIr.View) Error!void {
             .def => try check_extra(view, data.b, CodeIr.DEF_EXTRA_WORDS),
             .call => {
                 try check_string(view, data.a);
-                try check_node_ref(view, data.b, true);
+                try check_import_ref(view, data.b);
             },
             .ref, .import => try check_string(view, data.a),
             .string => {
@@ -178,7 +186,7 @@ fn check_nodes(view: CodeIr.View) Error!void {
             },
             .binding => {
                 try check_string(view, data.a);
-                try check_node_ref(view, data.b, true);
+                try check_import_ref(view, data.b);
             },
             .alias => {
                 try check_string(view, data.a);
@@ -190,7 +198,7 @@ fn check_nodes(view: CodeIr.View) Error!void {
             },
         }
         switch (tag) {
-            .def => try check_def_extra(view, data.b),
+            .def => try check_def_extra(view, data.b, view.starts[i]),
             .typed => {
                 const record = view.extra[data.b..][0..CodeIr.TYPED_EXTRA_WORDS];
                 try check_string(view, record[0]);
@@ -201,8 +209,10 @@ fn check_nodes(view: CodeIr.View) Error!void {
     }
 }
 
-fn check_def_extra(view: CodeIr.View, at: u32) Error!void {
+fn check_def_extra(view: CodeIr.View, at: u32, start_byte: u32) Error!void {
     const record = view.extra[at..][0..CodeIr.DEF_EXTRA_WORDS];
+    // record[0] is the end byte of the def.
+    if (record[0] < start_byte or record[0] > view.header.content_len) return error.BadExtra;
     if (record[1] == CodeIr.SIGNATURE_IN_STRING) return check_string(view, record[3]);
     if (@as(u64, record[1]) + record[2] > view.header.content_len) return error.BadExtra;
 }
@@ -234,7 +244,7 @@ fn check_tree(scratch: Allocator, view: CodeIr.View) Error!void {
     }
 }
 
-fn check_file_record(view: CodeIr.View) Error!void {
+fn check_file_record(scratch: Allocator, view: CodeIr.View) Error!void {
     const record = view.extra[view.datas[0].a..][0..CodeIr.FILE_RECORD_WORDS];
     const patch_words = @as(u64, record[1]) * CodeIr.PATCH_WORDS;
     if (record[0] + patch_words > view.extra.len) return error.BadExtra;
@@ -248,8 +258,21 @@ fn check_file_record(view: CodeIr.View) Error!void {
         const field_raw: u8 = @truncate(patches[index + 1]);
         const value_raw: u8 = @truncate(patches[index + 1] >> 8);
         if (patches[index + 1] >> 16 != 0) return error.BadExtra;
-        _ = std.enums.fromInt(CodeIr.PatchField, field_raw) orelse return error.BadExtra;
-        const value = std.enums.fromInt(CodeIr.PatchValue, value_raw) orelse return error.BadExtra;
+        const field = std.enums.fromInt(CodeIr.PatchField, field_raw) orelse
+            return error.BadExtra;
+        const value = std.enums.fromInt(CodeIr.PatchValue, value_raw) orelse
+            return error.BadExtra;
+        // A line or test_block patch is a number; a text patch is a string or a source range.
+        switch (field) {
+            .line => if (value != .number) return error.BadExtra,
+            .test_block => {
+                if (value != .number) return error.BadExtra;
+                if (patches[index + 2] > 2) return error.BadExtra;
+            },
+            .enclosing, .enclosing_type, .text, .resolved_path => {
+                if (value == .number) return error.BadExtra;
+            },
+        }
         switch (value) {
             .string => try check_string(view, patches[index + 2]),
             .range => {
@@ -259,6 +282,10 @@ fn check_file_record(view: CodeIr.View) Error!void {
             .number => {},
         }
     }
+    // A node has one tag, so one table finds a node listed twice in any order.
+    const listed = try scratch.alloc(bool, view.node_count());
+    defer scratch.free(listed);
+    @memset(listed, false);
     for (0..CodeIr.TAG_COUNT) |tag_index| {
         const at = record[2 + 2 * tag_index];
         const len = record[3 + 2 * tag_index];
@@ -268,6 +295,8 @@ fn check_file_record(view: CodeIr.View) Error!void {
         for (view.extra[at..][0..len]) |node| {
             if (node >= view.node_count()) return error.BadExtra;
             if (@backingInt(view.tags[node]) != tag_index) return error.BadExtra;
+            if (listed[node]) return error.BadExtra;
+            listed[node] = true;
         }
     }
 }

@@ -134,6 +134,8 @@ pub const Builder = struct {
     /// Adds a node with no children of its own; returns its builder index.
     pub fn leaf(b: *Builder, gpa: Allocator, node: BuildNode) Error!u32 {
         assert(node.start_byte <= node.end_byte);
+        // `finish` adds the one file node.
+        assert(node.tag != .file);
         if (b.nodes.len + 1 >= CodeIr.NODES_MAX) return error.TooLarge;
         try b.nodes.append(gpa, node);
         return @intCast(b.nodes.len - 1);
@@ -521,8 +523,13 @@ fn build_filter(
                 if (name != .empty) try keys.append(scratch, strings.hashes[@backingInt(name)]);
                 if (data.a != 0) try keys.append(scratch, strings.hashes[data.a]);
             },
-            .def, .ref, .binding, .alias, .typed => {
+            .def, .ref, .binding, .typed => {
                 if (name != .empty) try keys.append(scratch, strings.hashes[@backingInt(name)]);
+            },
+            .alias => {
+                // A name query finds the alias by its own name and by its target.
+                if (name != .empty) try keys.append(scratch, strings.hashes[@backingInt(name)]);
+                if (data.b != 0) try keys.append(scratch, strings.hashes[data.b]);
             },
         }
     }
