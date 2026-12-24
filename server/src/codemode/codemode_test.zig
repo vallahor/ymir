@@ -8605,7 +8605,7 @@ test "codemode symbols: a large key list, `not` in count_if and a definition kin
     try testing.expect(!got.is_error);
     try expect_has(got.text, "fns 2 dead dead live used part 1");
 }
-test "codemode: test_block of a grep row, and the refusal where no file can hold a test" {
+test "codemode: test_block of a grep row, and the note where no file can hold a test" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -8629,10 +8629,127 @@ test "codemode: test_block of a grep row, and the refusal where no file can hold
         \\return grep{pattern="mark", path=".", glob="*.go"}:where{test_block=false}:count()
     );
     errdefer std.debug.print("only_go: {s}\n", .{only_go.text});
-    try testing.expect(only_go.is_error);
-    try expect_has(only_go.text, "test_block: Go has no test form inside a source file");
-    try expect_has(only_go.text, "Next step: select by path, glob=\"*_test.go\"");
+    try testing.expect(!only_go.is_error);
+    try testing.expect(std.mem.startsWith(u8, only_go.text, "1"));
+    try expect_has(only_go.text, "test_block is false for each Go row");
+    try expect_has(only_go.text, "select those by path, glob=\"*_test.go\"");
 }
+/// The text of a streamed script over the files `mark.zig` and `mark_test.go`, and the number of
+/// files whose tests it looked for.
+fn expect_streamed_marks(text: []const u8, files: u32, script: []const u8) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mark.zig",
+        .data = "const mark = 1;\ntest \"t\" {\n    _ = mark;\n}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mark_test.go", .data = "package m // mark\n" });
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var disk: Stage2aDiskCatalog = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .root = try tmp.dir.realPathFileAlloc(io, ".", arena),
+    };
+    defer disk.deinit();
+    var options = r.opts();
+    options.io = io;
+    options.root = disk.root;
+    var pieces: Pieces = .{ .text = script, .ends = &.{}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(
+        testing.allocator,
+        arena,
+        disk.catalog(),
+        pieces.source(),
+        options,
+        null,
+        &s,
+    );
+    const result = try codemode.stream_report(&s, arena, script);
+    errdefer std.debug.print("{s}\n{s}\n", .{ script, result.text });
+    try testing.expect(!result.failed);
+    try expect_has(result.text, text);
+    try testing.expectEqual(files, s.runner.grep_test_files);
+}
+
+test "codemode stream: only a read of test_block looks for the tests of grep rows, one time" {
+    try expect_streamed_marks("rows 3", 0,
+        \\local g = grep{pattern="mark", path="."}
+        \\return "rows " .. g:where{line={ge=1}}:count()
+    );
+    // The word alone, or the column of a symbol, does not read a grep row.
+    try expect_streamed_marks("rows 3 test_block", 0,
+        \\return "rows " .. grep{pattern="mark", path="."}:count() .. " test_block"
+    );
+    try expect_streamed_marks("mark.zig1,mark_test.go1", 2,
+        \\local g = grep{pattern="mark", path="."}:where{test_block=false}
+        \\return g:map(function(r) return r.path .. r.line end):join(",")
+    );
+    try expect_streamed_marks("in 1 out 2 read 1", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\local inside = g:where{test_block=true}:count()
+        \\local outside = g:where{test_block=false}:count()
+        \\local read = g:map(function(r) return r.test_block and 1 or 0 end):sum()
+        \\return "in " .. inside .. " out " .. outside .. " read " .. read
+    );
+    // Only the files of the rows.
+    try expect_streamed_marks("false true", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\return g:map(function(r) return r.test_block and "true" or "false" end):join(" ")
+    );
+    try expect_streamed_marks("test_block is false for each Go row", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\return g:where(function(r) return not r.test_block end):count()
+    );
+    try expect_streamed_marks("test_block is not known for 2 rows", 2,
+        \\local g = grep{pattern="mark", path="."}
+        \\local rows = g.rows
+        \\write{path="mark.zig", content="\0\0"}
+        \\return rows[1].test_block == nil
+    );
+}
+
+test "codemode resume: a grep row of the kept run still gives test_block" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark.zig",
+        .data = "const mark = 1;\ntest \"t\" {\n    _ = mark;\n}\n",
+    });
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var disk: Stage2aDiskCatalog = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    defer disk.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    var options = r.opts();
+    options.io = testing.io;
+    options.root = disk.root;
+    options.kept = &slot;
+    const script = "local g = grep{pattern=\"mark\", path=\".\"}\nlocal n = #g.rows\n" ++
+        "error(\"boom\")\nprint(n)" ++ PAD;
+    const failed = try codemode.run(testing.allocator, arena, disk.catalog(), script, options);
+    try testing.expect(failed.failed);
+    const resumed = try codemode.run(
+        testing.allocator,
+        arena,
+        disk.catalog(),
+        "resume{run=\"r1\", code=[[print(\"inside \" .. g:where{test_block=true}:count())]]}",
+        options,
+    );
+    errdefer std.debug.print("{s}\n{s}\n", .{ failed.text, resumed.text });
+    try testing.expect(!resumed.failed);
+    try expect_has(resumed.text, "inside 1");
+}
+
 test "codemode: a grep that only smart case matched adds a note, an explicit case does not" {
     var tree: GrepTree = undefined;
     try tree.init();
@@ -16095,7 +16212,11 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
                     .text = "summary: calls (1 row)\n",
                     .details_json = try a.dupe(
                         u8,
-                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"build.addArg\",\"calls\":4}],\"count\":1,\"total\":1,\"more\":true,\"partial\":true,\"partial_reason\":\"scan_rows_max\",\"files_scanned\":12}",
+                        "{\"from\":\"calls\",\"rows\":[{\"resolved_callee\":\"build.addArg\"," ++
+                            "\"calls\":4}],\"count\":1,\"total\":1," ++
+                            "\"more\":true,\"partial\":true," ++
+                            "\"partial_reason\":\"scan_rows_max\",\"files_unread\":30," ++
+                            "\"files_scanned\":12}",
                     ),
                 },
                 .next_file_all => if (std.mem.find(u8, args_json, "\"_start_file\":283") != null) .{
@@ -16155,7 +16276,11 @@ test "codemode lazy pushdown: reject operator negation merge, partial scan warni
     , o);
     errdefer std.debug.print("partial_agg res: {s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
-    try expect_has(r.result.text, "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, more=true; calls)");
+    try expect_has(
+        r.result.text,
+        "note: partial scan: symbols stopped early (scan_rows_max; 12 files scanned, " ++
+            "30 not read, more=true; calls)",
+    );
 
     // 3. :all() advances via _start_file when page 1 has next_file (no offset duplication).
     coord.mode = .next_file_all;

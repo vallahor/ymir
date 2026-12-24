@@ -777,8 +777,14 @@ pub fn test_blocks_of(
     source: []const u8,
     tree: *const ts.Tree,
 ) Allocator.Error!TestBlocks {
-    const builtin = language_for_path(path).builtin orelse return .unknown;
+    const builtin = language_for_path(path).builtin orelse return .without_tree(null);
     return .find(arena, builtin, tree, source);
+}
+
+/// Sets `test_block` of rows that the line scan gave.
+fn mark_without_tree(comptime RowType: type, path: []const u8, rows: []RowType) void {
+    const blocks: TestBlocks = .without_tree(language_for_path(path).builtin);
+    for (rows) |*row| row.test_block = blocks.at(row.line);
 }
 
 /// Converts `Finder.Def` list into normalized `SymbolRow` slices.
@@ -790,6 +796,10 @@ pub fn extract_symbols(
     blocks: TestBlocks,
 ) Allocator.Error![]const SymbolRow {
     if (defs.len == 0) return &.{};
+    const tests: TestBlocks = if (blocks.known)
+        blocks
+    else
+        .without_tree(language_for_path(path).builtin);
     const line_index = try LineIndex.build(arena, source);
     var rows: std.ArrayList(SymbolRow) = .empty;
     try rows.ensureTotalCapacity(arena, defs.len);
@@ -804,7 +814,7 @@ pub fn extract_symbols(
             .enclosing = def.parent,
             .signature = sig,
             .text = sig,
-            .test_block = blocks.at(decl_line_indexed(&line_index, def)),
+            .test_block = tests.at(decl_line_indexed(&line_index, def)),
         });
     }
     return rows.items;
@@ -2989,6 +2999,7 @@ pub fn fallback_extract_symbols(
             });
         }
     }
+    mark_without_tree(SymbolRow, path, generic_rows.items);
     const guessed = try line_finder.guess_defs(arena, source);
     if (guessed.len == 0) return generic_rows.items;
     const guessed_rows = try extract_symbols(arena, path, source, guessed, .unknown);
@@ -3368,6 +3379,7 @@ pub fn fallback_extract_calls_filtered(
         const defs = try fallback_extract_symbols(arena, path, source);
         assign_enclosing_symbols(CallRow, defs, rows.items);
     }
+    mark_without_tree(CallRow, path, rows.items);
     return rows.items;
 }
 
@@ -3692,6 +3704,7 @@ pub fn fallback_extract_imports(
             }
         }
     }
+    mark_without_tree(ImportRow, path, rows.items);
     return rows.items;
 }
 
@@ -3836,6 +3849,7 @@ pub fn fallback_extract_refs_filtered(
         const defs = try fallback_extract_symbols(arena, path, source);
         assign_enclosing_symbols(RefRow, defs, rows.items);
     }
+    mark_without_tree(RefRow, path, rows.items);
     return rows.items;
 }
 

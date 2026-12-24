@@ -800,8 +800,10 @@ const Runner = struct {
     /// Tools mounted dynamically when a pending MCP namespace becomes `.ready`.
     dynamic_mcp_tools: std.ArrayList(DynamicMcpTool) = .empty,
     prefetch_source: []const u8 = "",
-    /// The script has the word `test_block`: only then a grep parses the files of its rows.
+    /// The script has the word `test_block`, so a function of it can read the column of a symbol.
     names_test_block: bool = false,
+    /// The files whose tests a read of `test_block` of a grep row looked for.
+    grep_test_files: u32 = 0,
     local_prefetched: []Prefetched = &.{},
     file_lease: file_cache.Lease = .none,
     catalog: Catalog,
@@ -4017,6 +4019,16 @@ fn lazy_note_partial(
         const reason_v = value.raw_get_str(&ev.o, tbl, "partial_reason");
         const reason = if (reason_v.kind == .string) value.as_str(&ev.o, reason_v) else "limit";
         const scanned_v = value.raw_get_str(&ev.o, tbl, "files_scanned");
+        const unread_v = value.raw_get_str(&ev.o, tbl, "files_unread");
+        if (scanned_v.kind == .int and scanned_v.u.i > 0 and
+            unread_v.kind == .int and unread_v.u.i > 0)
+        {
+            break :blk try runner.arena.print(
+                "note: partial scan: {s} stopped early ({s}; {d} files scanned, " ++
+                    "{d} not read, more=true; {s}) -- narrow path/glob or refine filters",
+                .{ @tagName(helper), reason, scanned_v.u.i, unread_v.u.i, scope },
+            );
+        }
         if (scanned_v.kind == .int and scanned_v.u.i > 0) {
             break :blk try runner.arena.print(
                 "note: partial scan: {s} stopped early ({s}; {d} files scanned, more=true; {s}) -- narrow path/glob or refine filters",
@@ -4165,7 +4177,9 @@ fn pipe_empty_edit(ev: *Eval, src: ?TableId, op_name: []const u8) LuaFailure!Val
     var is_partial = false;
     if (src) |t| {
         const uv = value.raw_get_str(&ev.o, t, "files_unread");
-        if (uv.kind == .int and uv.u.i > 0) unread = uv.u.i;
+        // With `next_file` the scan stopped early: no byte limit skipped those files.
+        const stopped = value.raw_get_str(&ev.o, t, "next_file").kind == .int;
+        if (uv.kind == .int and uv.u.i > 0 and !stopped) unread = uv.u.i;
         const pv = value.raw_get_str(&ev.o, t, "partial");
         if (pv.kind == .bool and pv.u.b) is_partial = true;
     }
@@ -17613,7 +17627,7 @@ fn execute_unified_grep(
                 .text = "summary: 0 occurrences in 0 files\nshown: none\n",
             };
             _ = try empty_res.register_handle(store, out_qid, "{}");
-            return lib.ret1(ev, try grep_result_to_lua(ev, empty_res, out_qid, null));
+            return lib.ret1(ev, try grep_result_to_lua(ev, empty_res, out_qid));
         }
         const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
         var k = NIL;
@@ -17652,17 +17666,8 @@ fn execute_unified_grep(
         var scratch_arena: std.heap.ArenaAllocator = .init(backing);
         defer scratch_arena.deinit();
         var read_filter: capability.ReadFilter = undefined;
-        const scratch = scratch_arena.allocator();
-        const allows_read = try grep_read_gate(runner, scratch, &read_filter);
-        const ctx: unified_grep.GrepContext = .{
-            .io = runner.options.io.?,
-            .root_path = runner.options.root,
-            .finder = if (runner.options.explore) |ex| ex.finder else null,
-            .stop = runner.options.stop,
-            .deadline_ms = scan_deadline_ms(runner),
-            .scratch_gpa = backing,
-            .allows_read = allows_read,
-        };
+        const allows_read = try grep_read_gate(runner, scratch_arena.allocator(), &read_filter);
+        const ctx = grep_context(runner, runner.options.io.?, backing, allows_read);
         const err_path = if (req.path.len > 0)
             req.path
         else if (req.paths.len > 0)
@@ -17735,18 +17740,7 @@ fn execute_unified_grep(
         const store = runner.handle_store();
         const qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});
         _ = try res.register_handle(store, qid, encoded);
-        const blocks: ?unified_grep.BlockMap = if (runner.names_test_block and res.mode == .content)
-            unified_grep.test_blocks_of(scratch, &ctx, res.unique_paths) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                try eval.check_stop(ev, 0);
-                return eval.throw_at_caller(
-                    ev,
-                    try unified_grep.format_error_with_context(ev.arena, &ctx, err, err_path),
-                );
-            }
-        else
-            null;
-        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid, blocks));
+        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid));
     }
 
     // Fallback when running over a fake catalog without a real workspace root.
@@ -17771,11 +17765,122 @@ fn execute_unified_grep(
     return eval.throw(ev, "grep: tool is not available");
 }
 
+fn grep_context(
+    runner: *Runner,
+    io: std.Io,
+    scratch_gpa: Allocator,
+    allows_read: @FieldType(unified_grep.GrepContext, "allows_read"),
+) unified_grep.GrepContext {
+    return .{
+        .io = io,
+        .root_path = runner.options.root,
+        .finder = if (runner.options.explore) |ex| ex.finder else null,
+        .stop = runner.options.stop,
+        .deadline_ms = scan_deadline_ms(runner),
+        .scratch_gpa = scratch_gpa,
+        .allows_read = allows_read,
+    };
+}
+
+/// The key of the metatable of grep rows with the index of their result in `Store.grep_tests`.
+const GREP_TESTS_KEY = "_tests";
+
+/// The metatable that gives `test_block` to the rows of one result; `.none` when no row has a line.
+fn grep_row_metatable(ev: *Eval, res: unified_grep.GrepResult) LuaFailure!TableId {
+    const store = lazy_store_of(ev) orelse return .none;
+    if (res.mode != .content or res.rows.len() == 0) return .none;
+    var files: std.array_hash_map.String(u32) = .empty;
+    try count_grep_rows(ev.arena, &files, res.rows, 1);
+    // The limit of the result can cut a row that its pattern group has: only its file counts.
+    for (res.groups) |group| try count_grep_rows(ev.arena, &files, group.rows, 0);
+    const index: i64 = @intCast(store.grep_tests.items.len);
+    try store.grep_tests.append(ev.arena, .{ .files = files });
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try set_val(ev, mt, "__index", try lib.builtin(ev, "__index", grep_row_index));
+    try set_val(ev, mt, GREP_TESTS_KEY, value.int_value(index));
+    return mt;
+}
+
+fn count_grep_rows(
+    arena: Allocator,
+    files: *std.array_hash_map.String(u32),
+    rows: unified_grep.Rows,
+    weight: u32,
+) Allocator.Error!void {
+    for (rows.content) |row| {
+        const entry = try files.getOrPut(arena, row.path);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = 0;
+            entry.key_ptr.* = try arena.dupe(u8, row.path);
+        }
+        entry.value_ptr.* += weight;
+    }
+}
+
+/// `test_block` of a grep row. The first read of a result finds the tests in the files of its rows.
+fn grep_row_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const row = lib.arg(args, 0);
+    const key = lib.arg(args, 1);
+    if (row.kind != .table or key.kind != .string) return lib.ret1(ev, NIL);
+    if (!std.mem.eql(u8, value.as_str(&ev.o, key), TestScope.COLUMN)) return lib.ret1(ev, NIL);
+    const path = value.raw_get_str(&ev.o, row.u.t, "path");
+    const line = value.raw_get_str(&ev.o, row.u.t, "line");
+    const mt = ev.o.tables.items(.mt)[@backingInt(row.u.t)];
+    // A script can call the metamethod on a table of its own.
+    if (path.kind != .string or line.kind != .int or mt == .none) return lib.ret1(ev, NIL);
+    const held = value.raw_get_str(&ev.o, mt, GREP_TESTS_KEY);
+    const store = lazy_store_of(ev) orelse return lib.ret1(ev, NIL);
+    if (held.kind != .int) return lib.ret1(ev, NIL);
+    const index = std.math.cast(usize, held.u.i) orelse return lib.ret1(ev, NIL);
+    if (index >= store.grep_tests.items.len) return lib.ret1(ev, NIL);
+    const tests = &store.grep_tests.items[index];
+    if (tests.blocks == null) tests.blocks = try find_grep_tests(ev, &tests.files);
+    const in_file = tests.blocks.?.get(value.as_str(&ev.o, path)) orelse return lib.ret1(ev, NIL);
+    const at = std.math.cast(u32, line.u.i) orelse return lib.ret1(ev, NIL);
+    const inside = in_file.at(at) orelse return lib.ret1(ev, NIL);
+    return lib.ret1(ev, value.bool_value(inside));
+}
+
+/// The tests in the files of one grep{} result, and the notes on what `test_block` cannot say.
+fn find_grep_tests(
+    ev: *Eval,
+    files: *const std.array_hash_map.String(u32),
+) LuaFailure!unified_grep.BlockMap {
+    const runner = runner_of(ev);
+    const io = runner.options.io orelse return .empty;
+    const backing = runner.gpa orelse runner.arena;
+    var scratch: std.heap.ArenaAllocator = .init(backing);
+    defer scratch.deinit();
+    var read_filter: capability.ReadFilter = undefined;
+    const allows_read = try grep_read_gate(runner, scratch.allocator(), &read_filter);
+    const ctx = grep_context(runner, io, backing, allows_read);
+    const blocks = unified_grep.test_blocks_of(ev.arena, &ctx, files.keys()) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try eval.check_stop(ev, 0);
+        return eval.throw_at_caller(
+            ev,
+            try unified_grep.format_error_with_context(ev.arena, &ctx, err, files.keys()[0]),
+        );
+    };
+    runner.grep_test_files += @intCast(files.count());
+    var scope: TestScope = .{};
+    var not_known: u32 = 0;
+    for (files.keys(), files.values()) |path, rows| {
+        scope.add(path);
+        if (!blocks.contains(path)) not_known += rows;
+    }
+    if (try scope.note(runner.arena)) |note| try add_data_note(runner, note);
+    if (not_known > 0) try add_data_note(runner, try runner.arena.print(
+        TestScope.NOT_KNOWN ++ " for {d} rows: no syntax tree describes their files",
+        .{not_known},
+    ));
+    return blocks;
+}
+
 fn grep_result_to_lua(
     ev: *Eval,
     res: unified_grep.GrepResult,
     qid: []const u8,
-    blocks: ?unified_grep.BlockMap,
 ) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "mode", @tagName(res.mode));
@@ -17813,6 +17918,7 @@ fn grep_result_to_lua(
     }
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
 
+    const row_mt = try grep_row_metatable(ev, res);
     try set_val(
         ev,
         out,
@@ -17822,7 +17928,7 @@ fn grep_result_to_lua(
             res.rows,
             res.group_names,
             res.has_named_groups,
-            blocks,
+            row_mt,
         )),
     );
     if (res.groups.len > 0) {
@@ -17840,7 +17946,7 @@ fn grep_result_to_lua(
                 ev,
                 gt,
                 "rows",
-                value.table_value(try grep_rows_to_lua(ev, grp.rows, @splat(null), false, blocks)),
+                value.table_value(try grep_rows_to_lua(ev, grp.rows, @splat(null), false, row_mt)),
             );
             try set_idx(ev, groups_tbl, gidx + 1, value.table_value(gt));
         }
@@ -17894,7 +18000,7 @@ fn grep_rows_to_lua(
     rows: unified_grep.Rows,
     group_names: @TypeOf(@as(unified_grep.GrepResult, undefined).group_names),
     has_named: bool,
-    blocks: ?unified_grep.BlockMap,
+    row_mt: TableId,
 ) LuaFailure!TableId {
     const rows_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     switch (rows) {
@@ -17902,8 +18008,7 @@ fn grep_rows_to_lua(
             const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
             try set_str(ev, rt, "path", row.path);
             try set_str(ev, rt, "dir", @import("../scout/repo_query.zig").file_dir(row.path));
-            if (blocks) |map| if (map.get(row.path)) |in_file| if (in_file.at(row.line)) |inside|
-                try set_val(ev, rt, TestScope.COLUMN, value.bool_value(inside));
+            ev.o.tables.items(.mt)[@backingInt(rt)] = row_mt;
             try set_val(ev, rt, "line", value.int_value(@intCast(row.line)));
             if (row.end_line > 0 and row.end_line != row.line) {
                 try set_val(ev, rt, "end_line", value.int_value(@intCast(row.end_line)));
