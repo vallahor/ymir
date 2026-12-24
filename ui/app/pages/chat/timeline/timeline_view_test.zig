@@ -672,7 +672,8 @@ test "timeline_view: a row with no lines lays out after the row before it got sh
     defer timeline.deinit();
     const json =
         \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
-        \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"one two three four"}},
+        \\ {"id":"i_1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"one two three four"}},
         \\ {"id":"i_2","kind":"agent_message","status":"running","data":{"text":""}}]}
     ;
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -687,12 +688,14 @@ test "timeline_view: a row with no lines lays out after the row before it got sh
     const lines_before = view.cached.items.len;
 
     try apply(&timeline, arena,
-        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"user_message","status":"completed","data":{"text":"one"}}}
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_1",
+        \\ "kind":"user_message","status":"completed","data":{"text":"one"}}}
     );
     try view.build(gpa, &timeline, layout);
     try testing.expect(view.cached.items.len < lines_before);
     try apply(&timeline, arena,
-        \\{"session":"s","type":"item.delta","data":{"item":"i_2","field":"text","offset":0,"text":"next"}}
+        \\{"session":"s","type":"item.delta",
+        \\ "data":{"item":"i_2","field":"text","offset":0,"text":"next"}}
     );
     try view.build(gpa, &timeline, layout);
     try testing.expect(view.rows.items[1].count > 0);
