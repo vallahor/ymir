@@ -161,7 +161,7 @@ not checked: hover (the chip has no hover state)
 - K5. Before and after a conversion, record the frame of the old code and of the new code
   (`titan.testing` `record`, `Testing.recorded`) at s1 and s2, rest and hover.
   **Pass**: the diff is empty; a difference needs a cited reason.
-- K6. For a change on the element path, run `zig build bench_elements -Doptimize=ReleaseFast --
+- K6. For a change on the element path, run `zig build bench_elements --
   100 200`. Report the ns per frame, and 0 allocations per frame for each row.
 
 ## 6. Default rules for every screen

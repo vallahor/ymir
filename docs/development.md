@@ -167,8 +167,8 @@ full gate does not hold the merge (user decision 2026-12-03,
   user's previous working binary untouched until the user chooses to switch.
 - When a change is done: run its tests once with `zig build test -Dfilter=NAME` (or the area step
   printed by `zig build verify_table -Dbase=<base>`).
-- Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. Every speed claim requires a
-  `ReleaseFast` measurement.
+- `zig build -Doptimize=ReleaseFast` only when the user asks for it (user decision 2026-12-23), also
+  for benchmarks and profiling. Report a speed measured in Debug as a Debug measurement.
 - Gate builds ([docs/gate.md](gate.md)):
   - `zig build gate -- REV` runs the gate in a clean clone and writes `.ymir/local/runs/gate-SHA/`.
 - Background gate lifecycle: the gate runs after merge on the `main` tip in the background. A tip

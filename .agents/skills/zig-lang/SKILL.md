@@ -81,7 +81,7 @@ Each line has its std citations, its use and its pitfall in std-patterns.md, by 
   through it (a fault on Linux, where the const is read-only); `debug/Pdb.zig` copies
   `.ending_instance` into a `var` and uses that copy.
 - Release modes: `zig build -Doptimize=ReleaseFast` (or `--release=fast`), `zig test
-  -OReleaseFast`. A performance claim needs a measurement in a release mode, never in Debug.
+  -OReleaseFast`. In this project, only when the user asks for it; name the mode of each measurement.
 
 ## Wrong (old Zig) → right (0.18)
 
