@@ -98,6 +98,7 @@ const project_notes = @import("../harness/project_notes.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const confine = @import("../search/confine.zig");
+const Ignore = @import("../search/ignore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
 const tree_print = @import("../agent/tree_print.zig");
@@ -3489,6 +3490,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         .enrich = lazy_enrich_tabular,
         .exec_grep = lazy_exec_grep,
         .note_partial = lazy_note_partial,
+        .note_scope = lazy_note_scope,
         .on_soft_error = lazy_on_soft_error,
         .note = lazy_note,
         .names_test_block = runner.names_test_block,
@@ -13378,6 +13380,114 @@ const PathSplit = struct {
     }
 };
 
+/// Notes for a scan with no row: each pattern of its `glob` that names a folder the scan does
+/// not enter, and the call that works.
+fn lazy_note_scope(ev: *Eval, tbl: TableId, fields: TableId) LuaFailure!void {
+    const totals = value.raw_get_str(&ev.o, tbl, "totals");
+    const counted = if (totals.kind == .table)
+        value.raw_get_str(&ev.o, totals.u.t, "rows")
+    else
+        value.raw_get_str(&ev.o, tbl, "total");
+    if (counted.kind != .int or counted.u.i != 0) return;
+    const runner = runner_of(ev);
+    const paths = try scope_texts(ev, value.raw_get_str(&ev.o, fields, "path"));
+    for (try scope_texts(ev, value.raw_get_str(&ev.o, fields, "glob"))) |glob|
+        try note_unentered_glob(runner, paths, glob);
+}
+
+/// The texts of a `path` or `glob` field: one string, or a list.
+fn scope_texts(ev: *Eval, field: Value) LuaFailure![]const []const u8 {
+    if (field.kind == .table) return lua_string_list(ev, field.u.t);
+    if (field.kind != .string) return &.{};
+    return ev.arena.dupe([]const u8, &.{value.as_str(&ev.o, field)});
+}
+
+fn note_unentered_glob(
+    runner: *Runner,
+    paths: []const []const u8,
+    glob: []const u8,
+) Allocator.Error!void {
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0) return;
+    const bases: []const []const u8 = if (paths.len == 0) &.{""} else paths;
+    var patterns: @import("../scout/repo_query.zig").GlobPatterns = .{ .rest = glob };
+    while (patterns.next()) |pattern| {
+        if (pattern[0] == '!') continue;
+        for (bases) |base| {
+            const note = try unentered_glob_note(runner, io, base, pattern) orelse continue;
+            try add_data_note(runner, note);
+            break;
+        }
+    }
+}
+
+/// Why the scan of the folder `base` finds nothing with `pattern`, from the folder that the
+/// pattern names before its first wildcard. Null: a scan can enter that folder.
+fn unentered_glob_note(
+    runner: *Runner,
+    io: std.Io,
+    base: []const u8,
+    pattern: []const u8,
+) Allocator.Error!?[]const u8 {
+    const arena = runner.arena;
+    const root = runner.options.root;
+    const wildcard = std.mem.findAny(u8, pattern, "*?[{");
+    const literal = pattern[0 .. wildcard orelse pattern.len];
+    const slash = std.mem.findScalarLast(u8, literal, '/');
+    const named = if (wildcard == null) literal else literal[0 .. slash orelse 0];
+    const rest = if (wildcard == null) "" else pattern[if (slash) |at| at + 1 else 0..];
+    const is_absolute = std.fs.path.isAbsolute(pattern);
+    if (named.len == 0 and !is_absolute) return null;
+    if (base.len > 0 and base[0] == '~') return null;
+
+    const is_from_root = std.mem.startsWith(u8, named, base) and
+        (named.len == base.len or named[base.len] == '/');
+    const from = if (is_from_root) "" else base;
+    const full = if (is_absolute)
+        try std.fs.path.resolve(arena, &.{ "/", named })
+    else
+        try std.fs.path.resolve(arena, &.{ root, from, named });
+    const is_inside = full.len > root.len + 1 and std.mem.startsWith(u8, full, root) and
+        full[root.len] == '/';
+    const path = if (is_inside) full[root.len + 1 ..] else full;
+    if (try is_missing_path(runner, io, path)) return try arena.print(
+        "note: no row: glob \"{s}\" names a path that is not there: {s} does not exist",
+        .{ pattern, path },
+    );
+    const works = if (rest.len == 0)
+        try arena.print("path=\"{s}\"", .{path})
+    else if (is_inside)
+        try arena.print("path=\"{s}\", glob=\"{s}/{s}\"", .{ path, path, rest })
+    else
+        try arena.print("path=\"{s}\", glob=\"{s}\"", .{ path, rest });
+    if (is_absolute) return try arena.print(
+        "note: no row: glob \"{s}\" is an absolute path, and a glob matches paths of the " ++
+            "project. Use {s}",
+        .{ pattern, works },
+    );
+    if (!is_inside) return null;
+
+    var end: usize = 0;
+    while (end < path.len) {
+        end = std.mem.findScalarPos(u8, path, end + 1, '/') orelse path.len;
+        // The rules of an entry are those of the folders above it, not of deeper ones.
+        var ignore: Ignore = .{};
+        const rules = try ignore.above_levels(arena, io, root, path[0..end], .file);
+        const is_folder = end < path.len or wildcard != null;
+        const why = ignore.leaves_out(rules.levels, path[0..end], is_folder) orelse continue;
+        const reason = switch (why) {
+            .ignored => "the ignore files leave out",
+            .hidden => "a scan does not enter the hidden",
+            .dependency => "a scan does not enter the dependency folder",
+        };
+        return try arena.print(
+            "note: no row: {s} {s}, and glob \"{s}\" does not open it. Use {s}",
+            .{ reason, path[0..end], pattern, works },
+        );
+    }
+    return null;
+}
+
 /// The first `path` of a scan's fields that does not exist, or null.
 fn missing_scope_path(ev: *Eval, runner: *Runner, fields: TableId) Allocator.Error!?[]const u8 {
     const io = runner.options.io orelse return null;
@@ -17792,6 +17902,11 @@ fn execute_unified_grep(
         try record_native_read_call(runner, ev, gate_tool, err_path, false);
         if (unified_grep.case_note(req, res)) |note|
             try add_data_note(runner, note);
+        if (res.total == 0) if (req.glob) |glob| {
+            const one = [_][]const u8{req.path};
+            const paths = if (req.path.len > 0) &one else req.paths;
+            try note_unentered_glob(runner, paths, glob);
+        };
         if (try res.unentered.note(runner.arena)) |note| try add_data_note(runner, note);
         // A number or a list made from the rows does not show what the search left out.
         if (try res.unentered.partial_note(runner.arena)) |note| try add_data_note(runner, note);

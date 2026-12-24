@@ -11687,6 +11687,80 @@ test "codemode missing path: a list gives the rows of the paths that exist and b
     }
 }
 
+test "codemode glob: no row for an ignored, missing or absolute folder gives the call that works" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const arena = tree.memory.allocator();
+    const tools = tree.session.tools();
+    const dir = tree.tmp.dir;
+    try dir.createDirPath(io, ".git");
+    try dir.createDirPath(io, "zig-out/bin");
+    try dir.createDirPath(io, "src");
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "zig-out/\n" });
+    try dir.writeFile(io, .{ .sub_path = "zig-out/bin/tool.py", .data = "alpha\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/kept.py", .data = "alpha\n" });
+    try dir.createDirPath(io, "src/gen");
+    try dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "gen/\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/gen/made.py", .data = "alpha\n" });
+    const root = try dir.realPathFileAlloc(io, ".", arena);
+
+    const ignored = "zig-out/bin/*";
+    const absolute = try arena.print("{s}/src/*.py", .{root});
+    const Case = struct { glob: []const u8, reason: []const u8, works: []const u8 };
+    const cases = [_]Case{
+        .{
+            .glob = ignored,
+            .reason = "the ignore files leave out zig-out",
+            .works = "path=\"zig-out/bin\", glob=\"zig-out/bin/*\"",
+        },
+        .{
+            .glob = "zig-out/bin/tool.py",
+            .reason = "the ignore files leave out zig-out",
+            .works = "path=\"zig-out/bin/tool.py\"",
+        },
+        .{
+            .glob = "src/gen/*.py",
+            .reason = "the ignore files leave out src/gen",
+            .works = "path=\"src/gen\", glob=\"src/gen/*.py\"",
+        },
+        .{
+            .glob = absolute,
+            .reason = "is an absolute path",
+            .works = "path=\"src\", glob=\"src/*.py\"",
+        },
+    };
+    const calls = [_][]const u8{ "files{", "grep{pattern=\"alpha\", ", "symbols{" };
+    for (cases, 0..) |case, at| for (calls, 0..) |call, index| {
+        for ([_][]const u8{ ":count()", "" }, 0..) |sink, form| {
+            const id = try arena.print("g{d}{d}{d}", .{ at, index, form });
+            const code = try arena.print("return {s}glob=\"{s}\"}}{s}", .{ call, case.glob, sink });
+            const none = try run_streamed(arena, tools, &tree.stop, id, code);
+            errdefer std.debug.print("{s}\n{s}\n", .{ code, none.text });
+            try testing.expect(!none.is_error);
+            try expect_has(none.text, case.reason);
+            try expect_has(none.text, case.works);
+        }
+        if (index == 2) continue;
+        const id = try arena.print("h{d}{d}", .{ at, index });
+        const code = try arena.print("return \"rows \" .. {s}{s}}}:count()", .{ call, case.works });
+        const some = try run_streamed(arena, tools, &tree.stop, id, code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, some.text });
+        try expect_has(some.text, "rows 1");
+    };
+    const missing = try run_streamed(arena, tools, &tree.stop, "n1",
+        \\return files{glob="nope/deep/*.py"}:count()
+    );
+    errdefer std.debug.print("missing: {s}\n", .{missing.text});
+    try expect_has(missing.text, "nope/deep does not exist");
+    const honest = try run_streamed(arena, tools, &tree.stop, "n2",
+        \\return files{glob="src/*.go"}:count() + grep{pattern="alpha", glob="src/*.go"}:count()
+    );
+    errdefer std.debug.print("honest: {s}\n", .{honest.text});
+    try testing.expect(std.mem.find(u8, honest.text, "note: ") == null);
+}
+
 test "codemode edit: mixing positional fields with steps gives actionable mode error" {
     var tree: GrepTree = undefined;
     try tree.init();
