@@ -2029,6 +2029,14 @@ test "query: files contains names the files it did not read" {
     const note = "note: contains did not read 2 files over the file byte bound: app.db, " ++
         "src/app.zig";
     try testing.expect(std.mem.find(u8, r.text, note) != null);
+
+    // app.db is binary: a scan of the symbols misses nothing in it.
+    const defs = try fx.coord.query(arena, "{\"from\":\"symbols\"}");
+    errdefer std.debug.print("{s}\n", .{defs.text});
+    try testing.expect(!defs.failed);
+    try testing.expect(std.mem.find(u8, defs.text, "files_unread=1") != null);
+    try testing.expect(std.mem.find(u8, defs.text, "src/app.zig") != null);
+    try testing.expect(std.mem.find(u8, defs.text, "app.db") == null);
 }
 
 test "query: churn pipe to logs on mentions keeps churn" {

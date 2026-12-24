@@ -4441,7 +4441,8 @@ fn join_key_bytes(ev: *Eval, raw: Value, buf: *[value.NUMBER_TEXT_MAX]u8) ?[]con
 const JoinOpts = struct {
     prefix: []const u8 = "",
     select_cols: ?[]const []const u8 = null,
-    drop_rk: bool = true,
+    /// null: a left join keeps the right key, which tells a row with no match (nil).
+    drop_rk: ?bool = null,
     drop_rkeys: []const []const u8 = &.{},
     /// The name of `test_block` of the right rows, with the prefix.
     tests_name: []const u8 = TestScope.COLUMN,
@@ -4473,7 +4474,7 @@ fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value, opts: JoinOp
                 const kname = value.as_str(&ev.o, e.k);
                 if (opts.select_cols) |sc| {
                     if (!is_in_list(sc, kname)) continue;
-                } else if (opts.drop_rk and is_in_list(opts.drop_rkeys, kname)) {
+                } else if (is_in_list(opts.drop_rkeys, kname)) {
                     continue;
                 }
                 const out_k = if (opts.prefix.len > 0)
@@ -4491,7 +4492,7 @@ fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value, opts: JoinOp
     const takes_tests = if (opts.select_cols) |sc|
         is_in_list(sc, TestScope.COLUMN)
     else
-        !(opts.drop_rk and is_in_list(opts.drop_rkeys, TestScope.COLUMN));
+        !is_in_list(opts.drop_rkeys, TestScope.COLUMN);
     try lazy_collection.keep_joined_columns(
         ev,
         out,
@@ -4681,7 +4682,7 @@ fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode
             }
         }
     }
-    opts.drop_rkeys = drop_rkeys.items;
+    if (opts.drop_rk orelse (mode != .left)) opts.drop_rkeys = drop_rkeys.items;
     if (opts.prefix.len > 0)
         opts.tests_name = try ev.arena.print("{s}{s}", .{ opts.prefix, TestScope.COLUMN });
 

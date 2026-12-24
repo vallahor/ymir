@@ -531,6 +531,8 @@ pub const ContentRow = struct {
     text: []const u8,
     match: []const u8 = "",
     captures: []const ?[]const u8 = &.{},
+    /// The pattern of the match, an index into `GrepResult.names`.
+    pattern_index: u32 = 0,
     symbol: ?[]const u8 = null,
     kind: ?[]const u8 = null,
     /// The tag of the whole line when `text` is an excerpt of it.
@@ -585,6 +587,61 @@ pub const Rows = union(GrepMode) {
     }
 };
 
+/// The columns that a content row has without a named group.
+const RowColumn = enum {
+    path,
+    dir,
+    line,
+    end_line,
+    test_block,
+    col,
+    text,
+    match,
+    captures,
+    cap1,
+    cap2,
+    cap3,
+    cap4,
+    cap5,
+    cap6,
+    cap7,
+    cap8,
+    cap9,
+    symbol,
+    kind,
+    role,
+    enclosing,
+    before,
+    after,
+};
+
+/// The named groups of one pattern; a row has a column for each.
+pub const PatternNames = struct {
+    by_group: regex.GroupNames = @splat(null),
+    has_named: bool = false,
+
+    /// Refuses a group with the name of a row column: the row cannot keep both values.
+    fn of(
+        gpa: Allocator,
+        pattern: []const u8,
+        is_regex: bool,
+        ignore_case: bool,
+    ) GrepError!PatternNames {
+        if (!is_regex) return .{};
+        const flags: []const u8 = if (ignore_case) "i" else "";
+        const found = regex.extract_group_names(gpa, pattern, flags, .{
+            .hash_comments = false,
+        }) catch return .{};
+        for (found.names) |group| {
+            const name = group orelse continue;
+            if (std.meta.stringToEnum(RowColumn, name)) |column| {
+                return fail_invalid(.{ .group_is_column = column });
+            }
+        }
+        return .{ .by_group = found.names, .has_named = found.has_named };
+    }
+};
+
 /// One pattern's slice inside a multi-pattern `grep{patterns={...}}` result.
 pub const PatternGroup = struct {
     pattern: []const u8,
@@ -606,8 +663,8 @@ pub const GrepResult = struct {
     rows_truncated: bool = false,
     text: []const u8,
     groups: []const PatternGroup = &.{},
-    group_names: regex.GroupNames = @splat(null),
-    has_named_groups: bool = false,
+    /// The named groups of each pattern.
+    names: []const PatternNames = &.{.{}},
     /// The files with no search: they may hold matches.
     skipped: SkipCounts = .{},
     unentered: Unentered = .{},
@@ -665,6 +722,7 @@ const InvalidRequestDetail = union(enum) {
     mutually_exclusive: struct { a: RequestField, b: RequestField },
     count_without_pattern,
     invalid_lines,
+    group_is_column: RowColumn,
     /// The field needs the whole text of a file that is searched a window at a time.
     needs_whole_file: struct { field: RequestField, path: []const u8 },
     fn format(self: InvalidRequestDetail, buf: []u8) []const u8 {
@@ -713,6 +771,13 @@ const InvalidRequestDetail = union(enum) {
             ) catch "mutually exclusive fields",
             .count_without_pattern => "count=true requires pattern or patterns",
             .invalid_lines => "lines must be {first, last} with 1 <= first <= last",
+            .group_is_column => |column| std.fmt.bufPrint(
+                buf,
+                "the group (?<{t}>...) has the name of a row column, " ++
+                    "and a row cannot keep both. " ++
+                    "Next step: give the group another name, for example (?<{t}_>...)",
+                .{ column, column },
+            ) catch "a named group has the name of a row column; give it another name",
             .needs_whole_file => |nw| switch (nw.field) {
                 .multiline => std.fmt.bufPrint(
                     buf,
@@ -1421,6 +1486,8 @@ pub fn execute(
             .content => content: {
                 const pattern = effective_req.pattern.?;
                 const matcher = try matcher_of(arena, pattern, effective_req.regex);
+                const names = try arena.alloc(PatternNames, 1);
+                names[0] = try .of(scratch_gpa, pattern, effective_req.regex, ignore_case);
                 const use_fff = !resolve_multiline(effective_req, pattern);
                 const filtered_cands = if (use_fff)
                     try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ignore_case)
@@ -1455,18 +1522,7 @@ pub fn execute(
                     out_budget,
                     &res,
                 );
-                if (effective_req.regex) {
-                    const ic_flag: []const u8 = if (ignore_case) "i" else "";
-                    if (regex.extract_group_names(
-                        scratch_gpa,
-                        pattern,
-                        ic_flag,
-                        .{ .hash_comments = false },
-                    )) |gm| {
-                        res.group_names = gm.names;
-                        res.has_named_groups = gm.has_named;
-                    } else |_| {}
-                }
+                res.names = names;
                 break :content res;
             },
             .count => count: {
@@ -1703,6 +1759,11 @@ fn run_multi_pattern(
     assert(req.patterns.len > 0);
     assert(mode == .content or mode == .count);
     const groups = try arena.alloc(PatternGroup, req.patterns.len);
+    const names = try arena.alloc(PatternNames, req.patterns.len);
+    for (req.patterns, names) |pattern, *own| own.* = if (mode == .content)
+        try .of(scratch_gpa, pattern, req.regex, resolve_ignore_case(req.case, pattern))
+    else
+        .{};
     var combined_content: std.ArrayList(ContentRow) = .empty;
     var combined_count: std.ArrayList(CountRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
@@ -1805,7 +1866,11 @@ fn run_multi_pattern(
             if (!seen.found_existing) try unique.append(arena, p);
         }
         switch (sub.rows) {
-            .content => |items| try combined_content.appendSlice(arena, items),
+            .content => |items| {
+                const first = combined_content.items.len;
+                try combined_content.appendSlice(arena, items);
+                for (combined_content.items[first..]) |*row| row.pattern_index = @intCast(idx);
+            },
             .count => |items| try combined_count.appendSlice(arena, items),
             .files => unreachable,
         }
@@ -1825,6 +1890,7 @@ fn run_multi_pattern(
         .rows_truncated = any_rows_truncated,
         .text = out_text.items,
         .groups = groups,
+        .names = names,
     };
 }
 
@@ -8318,8 +8384,8 @@ test "unified_grep: match, captures, extract, multiline, kinds, and exclude" {
     );
     const res1 = try execute(arena, &ctx, r1);
     try testing.expectEqual(@as(u32, 2), res1.total);
-    try testing.expect(res1.has_named_groups);
-    try testing.expectEqualStrings("err", res1.group_names[1].?);
+    try testing.expect(res1.names[0].has_named);
+    try testing.expectEqualStrings("err", res1.names[0].by_group[1].?);
     try testing.expectEqualStrings("Alpha", res1.rows.content[0].captures[0].?);
     try testing.expectEqualStrings("Beta", res1.rows.content[1].captures[0].?);
 

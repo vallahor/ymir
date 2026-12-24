@@ -8304,6 +8304,76 @@ test "codemode: grep rejects removed legacy fields and supports collection-first
     try testing.expectEqualStrings("1", r_take.text);
 }
 
+test "codemode grep: the rows of a list of patterns have the named groups of their pattern" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.expect_text("x,-;-,y;z,-",
+        \\local words = {"^alpha (?<low>[xz])", "^Alpha (?<up>\\w)"}
+        \\local g = grep{pattern=words, path={"a.txt", "b.zig"}}
+        \\return g:order_by{"path", "line"}
+        \\  :map(function(r) return (r.low or "-") .. "," .. (r.up or "-") end):join(";")
+    );
+    try tree.expect_text("2",
+        \\return grep{pattern={"^alpha (?<low>[xz])", "^Alpha (?<up>\\w)"}, path="."}
+        \\  :where{low={one_of={"x", "z"}}}:count()
+    );
+}
+
+test "codemode grep: a named group with the name of a row column is refused" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    for ([_][]const u8{ "kind", "after", "text", "cap2" }) |name| {
+        const arena = tree.memory.allocator();
+        for ([_][]const u8{
+            try arena.print("\"alpha (?<{s}>x)\"", .{name}),
+            try arena.print("{{\"deep\", \"alpha (?<{s}>x)\"}}", .{name}),
+        }) |pattern| {
+            const code = try arena.print(
+                "return grep{{pattern={s}, path=\".\"}}:where{{{s}=\"x\"}}:count()",
+                .{ pattern, name },
+            );
+            const result = try tree.run(code);
+            errdefer std.debug.print("{s}\n{s}\n", .{ code, result.text });
+            try testing.expect(result.is_error);
+            try expect_has(result.text, try arena.print("the group (?<{s}>...)", .{name}));
+        }
+    }
+}
+
+test "codemode joins: a left join keeps the right key, which is nil in a row with no match" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const rows = "local j = ({{k=\"x\"},{k=\"y\"}}):left_join({{b=\"x\",w=1}}, {on={k=\"b\"}";
+    try tree.expect_text("1", rows ++ "})\n" ++
+        "return j:where(function(r) return r.b == nil end):count()");
+    try tree.expect_text("2", rows ++ ", drop_rk=true})\n" ++
+        "return j:where(function(r) return r.b == nil end):count()");
+}
+
+test "codemode symbols: body=true gives the body of a file outside the workspace" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    try other.dir.writeFile(testing.io, .{
+        .sub_path = "far.zig",
+        .data = "fn far() u32 {\n    return 41;\n}\n",
+    });
+    const arena = tree.memory.allocator();
+    const root = try other.dir.realPathFileAlloc(testing.io, ".", arena);
+    const result = try tree.run(try arena.print(
+        "return symbols{{path=\"{s}\", name=\"far\", body=true}}:first().body",
+        .{root},
+    ));
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    try expect_has(result.text, "return 41;");
+}
+
 /// One small tree for the glob contract. Each source file defines, calls and imports `mark`.
 const GLOB_TREE = [_][]const u8{
     "top.zig",            "top_test.zig",     "tests/root.zig", "src/main.zig",
@@ -8724,11 +8794,11 @@ test "codemode stream: the rows of a join keep the test_block of both sides" {
         \\local inside = both:where{test_block=true}
         \\return "left " .. inside:map(function(r) return r.path .. r.line end):join(",")
     );
-    // The other name of the key takes `path` out of the joined row.
+    // `drop_rk` takes `path` out of the joined row.
     try expect_streamed_marks("right 3 out 1 other 1", 2,
         \\local names = {{file="mark.zig"}, {file="none.zig"}}
         \\local g = grep{pattern="mark", path="."}
-        \\local both = ({names[1], names[2]}):left_join(g, {on={file="path"}})
+        \\local both = ({names[1], names[2]}):left_join(g, {on={file="path"}, drop_rk=true})
         \\local inside = both:where{test_block=true}:map(function(r) return r.line end):join(",")
         \\local out = both:where{test_block=false}:count()
         \\local other = both:where(function(r) return r.test_block == nil end):count()
@@ -16193,9 +16263,9 @@ test "codemode lazy collections: pushdown, shared-scan batching, dead-plan elim,
     try testing.expect(std.mem.find(u8, coord.last(), "\"bytes\":\"sum(bytes)\"") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "zig: 5") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "all: 9") != null);
-    // A match= that only a regular expression can mean is one, without its letter case.
+    // A match= that only a regular expression can mean is one, as in :where{name={match=}}.
     try r.go("return symbols{path='src', match='^New'}", o);
-    try expect_has(coord.last(), "\"name\":{\"match\":\"(?i)^New\"}");
+    try expect_has(coord.last(), "\"name\":{\"match\":\"^New\"}");
     try r.go("return symbols{path='src', match='new|old'}", o);
     try expect_has(coord.last(), "\"name\":{\"icontains\":[\"new\",\"old\"]}");
     // One that does not compile is an error, not a result with no rows.
@@ -18981,6 +19051,25 @@ test "codemode huge file: grep and read find the lines, and a search names what 
         .{
             .code = "return grep{path=\"big.log\", pattern=\"xx\"}:count()",
             .has = &.{"truncated input: grep gave 50000 of 140000 rows"},
+        },
+        // A filter that did not see each row does not say that a row is absent.
+        .{
+            .code = "return grep{path=\"big.log\", pattern=\"^\\\\d+\", extract=true}" ++
+                ":where{match=\"0139999\"}:count()",
+            .is_error = true,
+            .has = &.{ ":where needs every row", "50000 of 140000 rows were read" },
+        },
+        .{
+            .code = "local w = grep{path=\"big.log\", pattern=\"^\\\\d+\", extract=true}\n" ++
+                "return ({{n=\"0139999\"}}):where{n={not_in=w:pluck(\"match\")}}:count()",
+            .is_error = true,
+            .has = &.{"50000 of 140000 rows were read"},
+        },
+        // The rows that were read are enough for the limit.
+        .{
+            .code = "return grep{path=\"big.log\", pattern=\"^\\\\d+\", extract=true}" ++
+                ":where{match=\"0000002\"}:limit(1):count()",
+            .has = &.{"1"},
         },
         .{
             .code = "return grep{pattern=\"needle\", huge=true}:count()",

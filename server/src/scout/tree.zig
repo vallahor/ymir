@@ -293,7 +293,7 @@ pub const DiskTree = struct {
         };
         defer file.close(disk.io);
         if (file.stat(disk.io)) |st| {
-            if (st.size > bytes_max) return .{ .too_big = true };
+            if (st.size > bytes_max and content == .any) return .{ .too_big = true };
             const stamp = FileStamp.from_stat(st);
             if (st.size == 0) return .{ .data = "", .stamp = stamp };
             const exact_len: usize = @intCast(st.size);
@@ -302,7 +302,11 @@ pub const DiskTree = struct {
             const probe_len = if (content == .text) @min(exact_len, probe.len) else 0;
             const probed = reader.interface.readSliceShort(probe[0..probe_len]) catch
                 return .{ .missing = true, .refused = true };
-            if (is_binary(probe[0..probed])) return .{ .binary = true, .stamp = stamp };
+            const too_big = st.size > bytes_max;
+            if (is_binary(probe[0..probed])) {
+                return .{ .binary = true, .too_big = too_big, .stamp = stamp };
+            }
+            if (too_big) return .{ .too_big = true };
             const buf = try arena.alloc(u8, exact_len);
             @memcpy(buf[0..probed], probe[0..probed]);
             const rest = reader.interface.readSliceShort(buf[probed..]) catch
@@ -345,6 +349,9 @@ test "scout tree: a text read of a binary file allocates nothing" {
     const binary = try tree.read_text(testing.failing_allocator, "a.bin", bytes.len);
     try testing.expect(binary.binary);
     try testing.expectEqual(0, binary.data.len);
+    // A file over the limit says that it is binary too.
+    const big = try tree.read_text(testing.failing_allocator, "a.bin", bytes.len - 1);
+    try testing.expect(big.binary and big.too_big);
     const cut = try tree.read_text(testing.failing_allocator, "a.txt", bytes.len - 1);
     try testing.expect(cut.too_big);
     const text = try tree.read_text(testing.allocator, "a.txt", bytes.len);

@@ -56,8 +56,12 @@ pub const Language = enum {
         return switch (language) {
             .go => &.{"*_test.go"},
             .python => &.{ "**/tests/**", "test_*.py", "*_test.py" },
-            .javascript => &.{ "*.test.js", "*.spec.js", "**/__tests__/**" },
-            .typescript => &.{ "*.test.ts", "*.spec.ts", "**/__tests__/**" },
+            .javascript => &.{
+                "*.test.js", "*.spec.js", "*.test.jsx", "*.spec.jsx", "**/__tests__/**",
+            },
+            .typescript => &.{
+                "*.test.ts", "*.spec.ts", "*.test.tsx", "*.spec.tsx", "**/__tests__/**",
+            },
             .java, .kotlin => &.{"**/src/test/**"},
             .csharp => &.{ "*Test.cs", "*Tests.cs" },
             .ruby => &.{ "*_test.rb", "*_spec.rb" },
@@ -251,6 +255,10 @@ test "a set of files names the glob of each language without a test block" {
         "test_block is false for each row: no file here has a test form in a syntax tree",
         (try scope.note(arena)).?,
     );
+    var web: TestScope = .{};
+    web.add("ui/view.tsx");
+    const web_note = (try web.note(arena)).?;
+    try std.testing.expect(std.mem.find(u8, web_note, "!*.test.tsx,!*.spec.tsx") != null);
     scope.add("cmd/main.go");
     scope.add("src/lib.rs");
     scope.add("django/db/models.py");
