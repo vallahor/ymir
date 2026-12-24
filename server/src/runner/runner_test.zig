@@ -1390,6 +1390,80 @@ test "runner: the wait of a failed step ends when its turn is stopped and a new 
     }
 }
 
+test "runner: a turn that failed keeps its failure when the store refuses its end" {
+    const stop = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params\":{" ++
+        "\"session\":\"s_1\"";
+    const End = enum { wait, stop, stop_then };
+    // The store refuses the message of the failure, or the end of the calls after it.
+    for ([_][:0]const u8{ "agent_message", "tool_call" }) |kind| {
+        for (std.enums.values(End)) |end| {
+            errdefer std.debug.print("{s} {t}\n", .{ kind, end });
+            const fixture = try Fixture.init();
+            defer fixture.deinit();
+            fixture.fake.put_guide(try testing.allocator.dupe(u8, "the provider failed"));
+            var script: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &OPEN_CALLS };
+            var options = fixture.options(fixture.root, null);
+            options.agent = script.agent();
+            var runner = try Runner.open(
+                testing.allocator,
+                testing.io,
+                &fixture.out.writer,
+                options,
+            );
+            defer runner.close();
+            const db = runner.writer.db;
+            try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+            for (OPEN_CALLS) |_| try runner.step();
+            try testing.expectEqual(OPEN_CALLS.len, runner.open_tools.items.len);
+            // A plan continuation that would start the next turn.
+            runner.continuation.state = .Waiting;
+            var buffer: [160]u8 = undefined;
+            try db.exec(try std.mem.printSentinel(&buffer, "CREATE TEMP TRIGGER refused " ++
+                "BEFORE INSERT ON main.item WHEN NEW.kind = '{s}' " ++
+                "BEGIN SELECT RAISE(ABORT, 'refused'); END", .{kind}, 0));
+            if (runner.step()) |_| return error.StepWorked else |_| {}
+            try testing.expect(runner.busy());
+            try testing.expect(!runner.wants_step());
+            // The agent gave its last output: a stop finds no run there.
+            try testing.expect(!runner.agent.abort());
+            try db.exec("DROP TRIGGER refused");
+            switch (end) {
+                .wait => {
+                    fixture.clock.advance_ns(runner.retry_wait_ns() orelse return error.NoWait);
+                    try runner.step();
+                },
+                .stop => try runner.handle_line(stop ++ "}}"),
+                .stop_then => try runner.handle_line(stop ++ ",\"then\":{\"text\":\"new\"}}}"),
+            }
+            try testing.expectEqual(end == .stop_then, runner.busy());
+            try testing.expectEqual(@as(u32, if (end == .stop_then) 2 else 1), runner.turns);
+            try testing.expectEqual(.Paused, runner.continuation.state);
+            try testing.expectEqual(.Provider_Error, runner.continuation.cause);
+            for ([_]struct { [:0]const u8, i64 }{
+                .{ "item WHERE kind = 'agent_message'", 1 },
+                .{ "item WHERE kind = 'agent_message' AND instr(data, 'the provider failed')", 1 },
+                .{ "item WHERE kind = 'tool_call' AND instr(data, '\"turn_failed\"')", 2 },
+                .{ "event WHERE type = 'turn.completed'", 1 },
+                .{ "event WHERE type = 'turn.completed' AND instr(data, '\"failed\"')", 1 },
+                .{
+                    "item WHERE kind = 'user_message' AND instr(data, '\"new\"')",
+                    @intFromBool(end == .stop_then),
+                },
+            }) |row| {
+                errdefer std.debug.print("{s}\n", .{row[0]});
+                var sql: [160]u8 = undefined;
+                var statement = try db.prepare(
+                    try std.mem.printSentinel(&sql, "SELECT count(*) FROM {s}", .{row[0]}, 0),
+                );
+                defer statement.finalize();
+                try testing.expect(try statement.step());
+                try testing.expectEqual(row[1], statement.column_int(0));
+            }
+        }
+    }
+}
+
 test "runner: a direct prompt whose user item is refused leaves no row for the next open" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

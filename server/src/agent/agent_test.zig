@@ -10814,6 +10814,86 @@ test "direct prompt: a kill before its row or after its item starts nothing at t
     }
 }
 
+test "queued prompt: the item of the prompt before it is stored late, and it keeps its own text" {
+    var rig: SteerRig = undefined;
+    try rig.open(&.{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    }, null);
+    defer rig.close();
+    try rig.start_held();
+    try rig.queue("queue", "text q1");
+    try rig.queue("queue", "text q2");
+    try rig.queue("queue", "text q3");
+    const id = try testing.allocator.dupe(u8, rig.runner.queue.entries.items[1].id);
+    defer testing.allocator.free(id);
+    const db = rig.runner.writer.db;
+    try db.exec("CREATE TEMP TRIGGER no_item BEFORE INSERT ON main.item " ++
+        "WHEN NEW.kind = 'user_message' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    rig.release.set(testing.io);
+    for (0..SteerRig.STEPS_MAX) |_| {
+        if (rig.runner.turns == 2) break;
+        _ = try step_runner(&rig.runner, &rig.h.wake);
+    }
+    // The turn of q1 ends with its item missing, and the turn of q2 does not start.
+    try db.exec("CREATE TEMP TRIGGER no_turn BEFORE INSERT ON main.event " ++
+        "WHEN NEW.type = 'turn.started' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    try rig.settle();
+    try testing.expectEqual(2, rig.runner.turns);
+    try rig.expect_queue(&.{ "text q1", "text q2", "text q3" });
+    try db.exec("DROP TRIGGER no_item; DROP TRIGGER no_turn");
+    rig.h.clock.advance_ns(rig.runner.retry_wait_ns() orelse return error.NoWait);
+    try rig.settle();
+    try rig.h.finish();
+    try testing.expectEqual(0, rig.runner.queue.len());
+    inline for (.{ "text q1", "text q2", "text q3" }) |text| {
+        try testing.expectEqual(1, try rig.shown(text));
+    }
+    try testing.expectEqual(1, try rig.rows(
+        "SELECT count(*) FROM item WHERE instr(data, 'text q2') > 0 AND id = ?",
+        id,
+    ));
+    const bodies = rig.h.server.bodies.items;
+    try testing.expectEqual(5, bodies.len);
+    try testing.expectEqual(1, std.mem.count(u8, bodies[3], "text q2"));
+    try testing.expectEqual(0, std.mem.count(u8, bodies[3], "text q3"));
+    try testing.expectEqual(1, std.mem.count(u8, bodies[4], "text q3"));
+}
+
+test "turn/interrupt: a failed turn that waits for the store ends, and its then-input starts" {
+    for ([_]bool{ false, true }) |has_then| {
+        var rig: SteerRig = undefined;
+        try rig.open(&.{
+            .{ .status = .{ .code = 400, .body = "{\"error\":{\"message\":\"bad call\"}}" } },
+            .{ .script = .{ .text = "done" } },
+        }, null);
+        defer rig.close();
+        const db = rig.runner.writer.db;
+        try db.exec("CREATE TEMP TRIGGER refused BEFORE INSERT ON main.item " ++
+            "WHEN NEW.kind = 'agent_message' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+        try rig.runner.handle_line(SteerRig.START ++ "\"first\"}}}");
+        if (rig.settle()) |_| return error.ItemSaved else |_| {}
+        try testing.expect(rig.runner.busy());
+        try testing.expect(!rig.runner.wants_step());
+        try db.exec("DROP TRIGGER refused");
+        if (has_then) {
+            try rig.runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/interrupt\"," ++
+                "\"id\":2,\"params\":{\"session\":\"s_test\",\"then\":{\"text\":\"new text\"}}}");
+        } else try rig.interrupt();
+        try testing.expectEqual(has_then, rig.runner.busy());
+        try testing.expectEqual(1, try rig.rows("SELECT count(*) FROM event WHERE " ++
+            "type = 'turn.completed' AND instr(data, ?) > 0", "\"failed\""));
+        try testing.expectEqual(1, try rig.rows("SELECT count(*) FROM item WHERE " ++
+            "kind = 'agent_message' AND instr(data, ?) > 0", "bad call"));
+        try rig.settle();
+        try testing.expectEqual(@intFromBool(has_then), try rig.shown("new text"));
+        try testing.expectEqual(@intFromBool(has_then), rig.requests("new text"));
+    }
+}
+
 test "pending steer: a user item that cannot be saved stays queued, and a later step saves it" {
     var rig: SteerRig = undefined;
     try rig.open(&.{
