@@ -3784,8 +3784,9 @@ pub const View = struct {
         entry.image_chips = row.kind == .user_message and row.image_count > 0 and
             Images.sent_marker(row.body, 0) == null;
         entry.group = old.group;
-        entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
+        // A row with no lines has no place: the list can get shorter than `start` later.
+        entry.start = if (entry.count > 0) start else 0;
         if (row.kind == .user_message and layout.pixel_scale > 0) {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
@@ -4637,7 +4638,7 @@ pub const View = struct {
         for (view.rows.items) |*entry| {
             const start: u32 = @intCast(fresh.items.len);
             fresh.appendSliceAssumeCapacity(view.cached.items[entry.start..][0..entry.count]);
-            entry.start = start;
+            if (entry.count > 0) entry.start = start;
         }
         assert(fresh.items.len == live);
         view.cached.deinit(gpa);
