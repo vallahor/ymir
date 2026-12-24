@@ -13324,6 +13324,60 @@ fn record_shown_from_text(
     try flush_shown_map(runner, scratch, &map, scope);
 }
 
+/// Whether nothing is at `path` of the project. A home path (`~`) is for the tool to open.
+fn is_missing_path(runner: *Runner, io: std.Io, path: []const u8) Allocator.Error!bool {
+    if (path.len == 0 or path[0] == '~') return false;
+    const full = try std.fs.path.resolve(runner.arena, &.{ runner.options.root, path });
+    std.Io.Dir.cwd().access(io, full, .{}) catch |err| return switch (err) {
+        error.FileNotFound => true,
+        else => false,
+    };
+    return false;
+}
+
+/// The paths of one call, split by whether they exist.
+const PathSplit = struct {
+    present: []const []const u8,
+    missing: []const []const u8 = &.{},
+
+    /// Splits a list that has both kinds. Any other list stays whole in `present`: with no path
+    /// that exists the call fails and names the first one.
+    fn of(runner: *Runner, paths: []const []const u8) Allocator.Error!PathSplit {
+        const io = runner.options.io orelse return .{ .present = paths };
+        if (runner.options.root.len == 0 or paths.len < 2) return .{ .present = paths };
+        var present: std.ArrayList([]const u8) = .empty;
+        var missing: std.ArrayList([]const u8) = .empty;
+        for (paths) |path| {
+            const list = if (try is_missing_path(runner, io, path)) &missing else &present;
+            try list.append(runner.arena, path);
+        }
+        if (present.items.len == 0) return .{ .present = paths };
+        return .{ .present = present.items, .missing = missing.items };
+    }
+
+    /// Tells that `result` has only the rows of the paths that exist. Outside try() it is a
+    /// failed read for the calls that write.
+    fn mark(split: PathSplit, ev: *Eval, tool: []const u8, result: TableId) LuaFailure!void {
+        assert(split.missing.len > 0);
+        const runner = runner_of(ev);
+        const names = try std.mem.join(runner.arena, ", ", split.missing);
+        const reason = try runner.arena.print("path not found: {s}", .{names});
+        try set_val(ev, result, "partial", value.bool_value(true));
+        if (value.raw_get_str(&ev.o, result, "partial_reason").kind == .nil)
+            try set_str(ev, result, "partial_reason", reason);
+        try add_data_note(runner, try runner.arena.print(
+            "note: {s} -- {s}{{}} gave the rows of the other paths only (partial=true)",
+            .{ reason, tool },
+        ));
+        const args = try std.json.Stringify.valueAlloc(
+            ev.arena,
+            .{ .path = split.missing[0] },
+            .{},
+        );
+        _ = try lazy_on_soft_error(ev, 0, tool, args, reason);
+    }
+};
+
 /// The first `path` of a scan's fields that does not exist, or null.
 fn missing_scope_path(ev: *Eval, runner: *Runner, fields: TableId) Allocator.Error!?[]const u8 {
     const io = runner.options.io orelse return null;
@@ -13337,12 +13391,7 @@ fn missing_scope_path(ev: *Eval, runner: *Runner, fields: TableId) Allocator.Err
             path_v;
         if (item.kind != .string) continue;
         const text = value.as_str(&ev.o, item);
-        if (text.len == 0 or text[0] == '~') continue;
-        const full = try std.fs.path.resolve(runner.arena, &.{ runner.options.root, text });
-        std.Io.Dir.cwd().access(io, full, .{}) catch |err| switch (err) {
-            error.FileNotFound => return try runner.arena.dupe(u8, text),
-            else => {},
-        };
+        if (try is_missing_path(runner, io, text)) return try runner.arena.dupe(u8, text);
     }
     return null;
 }
@@ -14284,6 +14333,11 @@ fn execute_unified_read(
         const line = try access_check(access, ev.arena, .read, p);
         if (line.len > 0) return eval.throw(ev, line);
     }
+    const split: PathSplit = try .of(runner, gate_paths.items);
+    if (split.missing.len > 0) {
+        req.qid = null;
+        req.paths = split.present;
+    }
 
     // Native unified_read path when a workspace root and Io are available.
     if (runner.options.root.len > 0 and runner.options.io != null) {
@@ -14391,6 +14445,8 @@ fn execute_unified_read(
         {
             try record_truncated_table(ev, runner, lua_val.u.t, "read");
         }
+        if (split.missing.len > 0 and lua_val.kind == .table)
+            try split.mark(ev, "read", lua_val.u.t);
         return lib.ret1(ev, lua_val);
     }
 
@@ -17482,7 +17538,39 @@ fn named_huge_file(ev: *Eval, runner: *Runner, fields: TableId) LuaFailure!?[]co
     return null;
 }
 
+/// Runs grep{} over the paths of the call that exist, and tells of the missing ones.
 fn exec_grep_normalized(
+    ev: *Eval,
+    runner: *Runner,
+    fields_in: Value,
+    args: []const Value,
+    func: FuncId,
+    agg_scan: bool,
+    had_explicit_limit: bool,
+) LuaFailure![]const Value {
+    const given = value.raw_get_str(&ev.o, fields_in.u.t, "paths");
+    const split: PathSplit = try .of(runner, try grep_paths(ev, runner, given) orelse &.{});
+    var fields = fields_in;
+    if (split.missing.len > 0) {
+        const kept = try copy_table_without(ev, fields_in.u.t, "paths");
+        try set_val(ev, kept, "paths", try helpers.string_list_table(ev, split.present));
+        fields = value.table_value(kept);
+    }
+    const out = try exec_grep_present(
+        ev,
+        runner,
+        fields,
+        args,
+        func,
+        agg_scan,
+        had_explicit_limit,
+    );
+    if (split.missing.len > 0 and out.len > 0 and out[0].kind == .table)
+        try split.mark(ev, "grep", out[0].u.t);
+    return out;
+}
+
+fn exec_grep_present(
     ev: *Eval,
     runner: *Runner,
     fields_in: Value,
