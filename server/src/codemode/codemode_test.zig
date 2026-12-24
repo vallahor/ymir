@@ -8751,6 +8751,64 @@ test "codemode stream: the rows of a join keep the test_block of both sides" {
     );
 }
 
+test "codemode stream: a join or select that names test_block makes it a key of the row" {
+    try expect_streamed_marks("rows 2 of 2", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\local both = names:inner_join(g, {on="path", select={"test_block"}})
+        \\return "rows " .. both:distinct():count() .. " of " .. both:count()
+    );
+    try expect_streamed_marks("\"r_test_block\":true", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\return json.encode(names:inner_join(g, {on="path", prefix="r_", select={"test_block"}}))
+    );
+    try expect_streamed_marks("test_block", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\return names:inner_join(g, {on="path", select={"test_block"}})
+    );
+    try expect_streamed_marks("rows 2 of 2", 1,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local rows = g:select{"path", "test_block"}
+        \\return "rows " .. rows:distinct():count() .. " of " .. rows:count()
+    );
+    // Both rows are equal when the select leaves the column out.
+    try expect_streamed_marks("rows 1", 0,
+        \\local g = grep{pattern="mark", path=".", glob="*.zig"}
+        \\local names = {{path="mark.zig"}}
+        \\local both = names:inner_join(g, {on="path", select={"path"}})
+        \\return "rows " .. both:distinct():count()
+    );
+}
+
+test "codemode: only symbol and grep rows have test_block, not db and files rows with a path" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "mark.zig",
+        .data = "fn mark() void {}\ntest \"t\" {\n    mark();\n}\n",
+    });
+    const stored = try tree.run(
+        \\store("db", db{sql="select 'mark.zig' as path"}.rows)
+        \\store("files", files{path="mark.zig"}.rows)
+        \\return "stored"
+    );
+    errdefer std.debug.print("stored: {s}\n", .{stored.text});
+    try testing.expect(!stored.is_error);
+    try testing.expectEqual(null, std.mem.find(u8, stored.text, "test_block"));
+    const joined = try tree.run(
+        \\local g = grep{pattern="mark", path="."}
+        \\local both = db{sql="select 'mark.zig' as path"}:inner_join(g, {on="path"})
+        \\local out = both:where{test_block=false}:count()
+        \\return "in " .. both:where{test_block=true}:count() .. " out " .. out
+    );
+    errdefer std.debug.print("joined: {s}\n", .{joined.text});
+    try testing.expect(!joined.is_error);
+    try expect_has(joined.text, "in 1 out 1");
+}
+
 test "codemode stream: a copy of a grep row with another path or line keeps its test_block" {
     try expect_streamed_marks("extract 1 of 3", 2,
         \\local g = grep{pattern="mark", path="."}:extract("text", "(?<word>mark)")

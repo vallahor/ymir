@@ -341,6 +341,8 @@ pub const StampLog = struct {
     gpa: Allocator,
     mutex: Io.Mutex = .init,
     files: std.hash_map.String(FileStamp) = .empty,
+    /// Each read takes the state again after the text: a file that changed between has no stamp.
+    checks_after: bool = false,
 
     pub fn deinit(log: *StampLog) void {
         log.files.deinit(log.gpa);
@@ -352,7 +354,20 @@ pub const StampLog = struct {
         log.mutex.lockUncancelable(io);
         defer log.mutex.unlock(io);
         const entry = try log.files.getOrPut(log.gpa, path);
-        if (!entry.found_existing) entry.value_ptr.* = .{
+        if (!entry.found_existing) entry.value_ptr.* = stamp_of(st);
+    }
+
+    /// `st` is the state of the file after its text was read; null: it is not known.
+    fn check_after(log: *StampLog, io: Io, path: []const u8, st: ?Io.File.Stat) void {
+        log.mutex.lockUncancelable(io);
+        defer log.mutex.unlock(io);
+        const before = log.files.get(path) orelse return;
+        if (st) |after| if (std.meta.eql(before, stamp_of(after))) return;
+        _ = log.files.remove(path);
+    }
+
+    fn stamp_of(st: Io.File.Stat) FileStamp {
+        return .{
             .size = st.size,
             .mtime = st.mtime.nanoseconds,
             .ctime = st.ctime.nanoseconds,
@@ -3744,6 +3759,9 @@ fn read_text(
     if (std.mem.findScalar(u8, probe, 0) != null) {
         return skip_file(ctx, rel_path, .binary, st.size);
     }
+    if (ctx.stamps) |stamps| {
+        if (stamps.checks_after) stamps.check_after(io, rel_path, file.stat(io) catch null);
+    }
     return bytes;
 }
 
@@ -3765,7 +3783,10 @@ pub fn test_blocks_of(
     files: *const RowFiles,
 ) GrepError!BlockMap {
     const paths = files.keys();
-    var stamps: StampLog = .{ .gpa = given_ctx.scratch_gpa orelse std.heap.smp_allocator };
+    var stamps: StampLog = .{
+        .gpa = given_ctx.scratch_gpa orelse std.heap.smp_allocator,
+        .checks_after = true,
+    };
     defer stamps.deinit();
     var read_ctx = given_ctx.*;
     read_ctx.stamps = &stamps;
@@ -8414,4 +8435,48 @@ test "unified_grep: icase=true parses insensitive mode and matches literal multi
     const res = try execute(arena, &ctx, parsed);
     try testing.expectEqual(@as(u32, 2), res.total);
     try testing.expectEqual(@as(usize, 2), res.rows.content.len);
+}
+
+test "unified_grep: a file that changes while the test_block worker reads it is not known" {
+    const Changing = struct {
+        var stats: u32 = 0;
+        /// The read of the state that gives a later time; 0: none.
+        var changed_at: u32 = 0;
+
+        fn stat(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
+            var st = try testing.io.vtable.fileStat(userdata, file);
+            stats += 1;
+            if (stats == changed_at) st.mtime.nanoseconds += 1;
+            return st;
+        }
+    };
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try fx.write("mark.zig", "test \"t\" {\n    _ = mark;\n}\n");
+
+    var stamps: StampLog = .{ .gpa = testing.allocator };
+    defer stamps.deinit();
+    var ctx = fx.ctx();
+    ctx.stamps = &stamps;
+    _ = try execute(arena, &ctx, .{ .pattern = "mark", .path = "mark.zig" });
+    var row_files: RowFiles = .empty;
+    try row_files.put(arena, "mark.zig", .{ .rows = 1, .stamp = stamps.files.get("mark.zig") });
+    var vtable = testing.io.vtable.*;
+    vtable.fileStat = Changing.stat;
+    ctx.io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    Changing.stats = 0;
+    Changing.changed_at = 0;
+    const still = try test_blocks_of(arena, &ctx, &row_files);
+    try testing.expect(still.contains("mark.zig"));
+
+    // Only the last read, after the text, finds the change.
+    Changing.changed_at = Changing.stats;
+    Changing.stats = 0;
+    const changed = try test_blocks_of(arena, &ctx, &row_files);
+    try testing.expectEqual(Changing.changed_at, Changing.stats);
+    try testing.expect(!changed.contains("mark.zig"));
 }

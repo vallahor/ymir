@@ -1375,7 +1375,7 @@ pub const Store = struct {
         if (decoded.kind == .table) {
             try helpers.rows_without_null(ev, decoded.u.t);
             try ensure_tabular_fields(ev, decoded.u.t);
-            try add_derived_columns(ev, decoded.u.t);
+            try add_derived_columns(ev, decoded.u.t, target.source.helper);
             if (target.adapt == .raw_source or target.source.symbols_body or target.source.symbols_context > 0) {
                 try cbs.enrich(
                     ev,
@@ -3018,7 +3018,7 @@ const DerivedColumn = enum {
 /// `:where{leaf=...}` compares. The rows print as before, because no key is added to them. The
 /// `resolved_path` and `test_block` of a row move from their hidden keys to the metatable: one
 /// for each pair of values.
-pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
+pub fn add_derived_columns(ev: *Eval, tbl: TableId, helper: helpers.Helper) LuaFailure!void {
     const rows = value.raw_get_str(&ev.o, tbl, "rows");
     if (rows.kind != .table) return;
     const count = value.raw_len(&ev.o, rows.u.t);
@@ -3030,7 +3030,7 @@ pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
     var bare: [3]TableId = undefined;
     var by_path: [3]TableId = undefined;
     for (&bare, &by_path, 0..) |*mt, *group, state| {
-        mt.* = try derived_metatable(ev, index, state);
+        mt.* = try derived_metatable(ev, index, state, helper);
         group.* = try value.new_table(&ev.o, ev.arena, 0, .none);
     }
     var i: i64 = 1;
@@ -3049,7 +3049,7 @@ pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
             if (known.kind == .table) {
                 row_mt = known.u.t;
             } else {
-                row_mt = try derived_metatable(ev, index, state);
+                row_mt = try derived_metatable(ev, index, state, helper);
                 try value.raw_set_str(&ev.o, ev.arena, row_mt, hidden_key, import);
                 const entry = value.table_value(row_mt);
                 try value.raw_set(&ev.o, ev.arena, by_path[state], import, entry);
@@ -3060,10 +3060,17 @@ pub fn add_derived_columns(ev: *Eval, tbl: TableId) LuaFailure!void {
 }
 
 /// `state` is the `test_block` of the rows: 0 not known, 1 false, 2 true.
-fn derived_metatable(ev: *Eval, index: Value, state: usize) LuaFailure!TableId {
+fn derived_metatable(
+    ev: *Eval,
+    index: Value,
+    state: usize,
+    helper: helpers.Helper,
+) LuaFailure!TableId {
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", index);
     try value.raw_set_str(&ev.o, ev.arena, mt, DEFINED_KEY, value.bool_value(false));
+    if (helper == .symbols)
+        try value.raw_set_str(&ev.o, ev.arena, mt, SYMBOL_KEY, value.bool_value(true));
     if (state > 0) {
         const block = value.bool_value(state == 2);
         try value.raw_set_str(&ev.o, ev.arena, mt, repo_query.HIDDEN_BLOCK_KEY, block);
@@ -3084,6 +3091,8 @@ fn row_block(ev: *Eval, row: TableId) Value {
 /// In a derived metatable: false, or the metatable with the same values for a row with a column
 /// that the script defined under a removed name.
 const DEFINED_KEY = "_defined";
+/// In the metatable of a symbols{} row: `test_block` is a column of it, also when not known.
+const SYMBOL_KEY = "_symbol";
 
 /// The script gave `row` a column under a removed name, and its value is nil: a read of it gives
 /// nil, not the refusal of the removed name.
@@ -3097,7 +3106,11 @@ pub fn accept_defined_column(ev: *Eval, row: TableId) LuaFailure!void {
         const index = try lib.builtin(ev, "__index", defined_index);
         const made = try value.new_table(&ev.o, ev.arena, 0, .none);
         try value.raw_set_str(&ev.o, ev.arena, made, "__index", index);
-        for ([_][]const u8{ repo_query.HIDDEN_BLOCK_KEY, repo_query.HIDDEN_PATH_KEY }) |key| {
+        for ([_][]const u8{
+            repo_query.HIDDEN_BLOCK_KEY,
+            repo_query.HIDDEN_PATH_KEY,
+            SYMBOL_KEY,
+        }) |key| {
             const held = value.raw_get_str(&ev.o, mt, key);
             if (held.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, made, key, held);
         }
@@ -3123,12 +3136,9 @@ fn has_test_column(ev: *Eval, row: TableId) bool {
         if (value.raw_get_str(&ev.o, at, TestScope.COLUMN).kind != .nil) return true;
         const mt = ev.o.tables.items(.mt)[@backingInt(at)];
         if (mt == .none) return false;
-        for ([_][]const u8{ GREP_TESTS_KEY, repo_query.HIDDEN_BLOCK_KEY }) |key| {
+        for ([_][]const u8{ GREP_TESTS_KEY, SYMBOL_KEY }) |key| {
             if (value.raw_get_str(&ev.o, mt, key).kind != .nil) return true;
         }
-        // Of the rows with computed columns, only a files{} row has `ext`.
-        if (value.raw_get_str(&ev.o, mt, DEFINED_KEY).kind != .nil)
-            return value.raw_get_str(&ev.o, at, "ext").kind == .nil;
         const name = value.raw_get_str(&ev.o, mt, RIGHT_NAME_KEY);
         if (name.kind == .string and
             std.mem.eql(u8, value.as_str(&ev.o, name), TestScope.COLUMN)) return true;
@@ -3185,13 +3195,15 @@ fn source_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Va
 }
 
 /// Gives the row of a join the columns that its two rows compute. `right_name` is the name of
-/// `test_block` of the right row in the joined one; null: the join leaves that column out.
+/// `test_block` of the right row in the joined one; null: the join leaves that column out. With
+/// `is_named` the script asked for the column by name, so its value is a key of the row now.
 pub fn keep_joined_columns(
     ev: *Eval,
     row: TableId,
     left: ?TableId,
     right: ?TableId,
     right_name: ?[]const u8,
+    is_named: bool,
 ) LuaFailure!void {
     const left_mt = if (left) |t| ev.o.tables.items(.mt)[@backingInt(t)] else .none;
     ev.o.tables.items(.mt)[@backingInt(row)] = left_mt;
@@ -3202,6 +3214,11 @@ pub fn keep_joined_columns(
     if (value.raw_get_str(&ev.o, row, name).kind != .nil) return;
     if (std.mem.eql(u8, name, TestScope.COLUMN)) {
         if (left) |t| if (has_test_column(ev, t)) return;
+    }
+    if (is_named) {
+        const column = try value.str_copy(&ev.o, ev.arena, TestScope.COLUMN);
+        const block = try eval.index_value(ev, value.table_value(from), column, null);
+        if (block.kind != .nil) return value.raw_set_str(&ev.o, ev.arena, row, name, block);
     }
     try set_sources(ev, row, if (left_mt == .none) .none else left.?, from, name);
 }

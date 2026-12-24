@@ -4498,6 +4498,7 @@ fn merge_row_tables(ev: *Eval, left_item: Value, right_item: Value, opts: JoinOp
         if (left_item.kind == .table) left_item.u.t else null,
         if (right_item.kind == .table) right_item.u.t else null,
         if (takes_tests) opts.tests_name else null,
+        opts.select_cols != null,
     );
     return value.table_value(out);
 }
