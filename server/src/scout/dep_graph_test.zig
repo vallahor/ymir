@@ -790,14 +790,21 @@ fn into_summary(arena: std.mem.Allocator, dir: std.Io.Dir, request: []const u8) 
     }
     var out: std.ArrayList(u8) = .empty;
     for (result.rows) |row| {
-        if (row.get("via")) |via| {
+        if (row.get("name")) |name| {
+            const via = row.get("via").?.string;
+            const target = row.get("target").?;
+            try out.print(arena, "{s} {d} {s} {s}\n", .{
+                name.string,
+                row.get("line").?.int,
+                via,
+                if (target == .string) target.string else "nil",
+            });
+        } else if (row.get("via")) |via| {
             const target = row.get("target").?;
             try out.print(arena, "{s} {s}\n", .{
                 via.string,
                 if (target == .string) target.string else "nil",
             });
-        } else if (row.get("name")) |name| {
-            try out.print(arena, "{s} {d}\n", .{ name.string, row.get("line").?.int });
         } else {
             try out.print(arena, "{s}\n", .{row.get("resolved_path").?.string});
         }
@@ -908,8 +915,10 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
             "{\"from\":\"refs\",\"path\":\"app.ts\",\"into\":\"kit\"}",
         );
         try testing.expect(!refs.failed);
-        try testing.expect(std.mem.find(u8, refs.rows_text, "h 16\n") != null);
-        try testing.expect(std.mem.find(u8, refs.rows_text, "h 15\n") == null);
+        try testing.expect(
+            std.mem.find(u8, refs.rows_text, "h 16 import kit/box.helper\n") != null,
+        );
+        try testing.expect(std.mem.find(u8, refs.rows_text, "h 15 ") == null);
 
         // Unknown `into` path returns error naming it.
         const bad = try into_summary(
@@ -1022,8 +1031,12 @@ test "dep_graph: symbols into covers all via kinds, refs, imports, where, agg, e
             "{\"from\":\"refs\",\"path\":\"page.tsx\",\"into\":\"kit\"}",
         );
         try testing.expect(!refs.failed);
-        try testing.expect(std.mem.find(u8, refs.rows_text, "Widget 2\n") != null);
-        try testing.expect(std.mem.find(u8, refs.rows_text, "click_only 2\n") != null);
+        try testing.expect(
+            std.mem.find(u8, refs.rows_text, "Widget 2 import kit/ui.Widget\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, refs.rows_text, "click_only 2 import kit/ui.click_only\n") != null,
+        );
     }
 
     // 5. via=name (sole def in repo) and via=text (no grammar).
@@ -2429,4 +2442,371 @@ test "dep_graph: into= rejects multi-level and hopped dotted aliases without gue
     try testing.expect(!res.failed);
     try testing.expect(std.mem.find(u8, res.rows_text, "kit/root.Box") == null);
     try testing.expect(std.mem.find(u8, res.rows_text, "kit/root.Options") == null);
+}
+
+test "dep_graph: refs into= resolves member, alias, intra-module, and typed refs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    // 1. Zig: qualified mod.Context, mod.CONST, mod.send, ctx.refresh, local alias, intra-module,
+    // and negative guard for unrelated obj.Context / obj.CONST.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/context.zig",
+            \\pub const CONST: u32 = 7;
+            \\pub const Context = struct {
+            \\    pub fn refresh(self: *const Context) void {
+            \\        _ = self;
+            \\    }
+            \\};
+            \\pub fn send(ctx: *const Context) void {
+            \\    ctx.refresh();
+            \\}
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/root.zig",
+            \\const ctx_mod = @import("context.zig");
+            \\pub const Context = ctx_mod.Context;
+            \\pub const CONST = ctx_mod.CONST;
+            \\pub const send = ctx_mod.send;
+            \\
+        );
+        try write_file(io, tmp.dir, "app.zig",
+            \\const mod = @import("kit/root.zig");
+            \\const LocalCtx = mod.Context;
+            \\pub fn run(ctx: *const mod.Context, obj: anytype) u32 {
+            \\    ctx.refresh();
+            \\    mod.send(ctx);
+            \\    const c: *const LocalCtx = ctx;
+            \\    _ = c;
+            \\    _ = obj.Context;
+            \\    _ = obj.CONST;
+            \\    return mod.CONST;
+            \\}
+            \\
+        );
+        const app_refs = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"app.zig\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!app_refs.failed);
+        try testing.expect(
+            std.mem.find(u8, app_refs.rows_text, "Context 2 import kit/context.Context\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, app_refs.rows_text, "Context 3 import kit/context.Context\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, app_refs.rows_text, "refresh 4 type Context.refresh\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, app_refs.rows_text, "send 5 import kit/context.send\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, app_refs.rows_text, "LocalCtx 6 import kit/context.Context\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, app_refs.rows_text, "CONST 10 import kit/context.CONST\n") != null,
+        );
+        // Module binding `mod` itself targets the barrel file.
+        try testing.expect(
+            std.mem.find(u8, app_refs.rows_text, "mod 1 import kit/root.zig\n") != null,
+        );
+        // Unrelated `obj.Context` (line 8) and `obj.CONST` (line 9) must be excluded.
+        try testing.expect(std.mem.find(u8, app_refs.rows_text, "Context 8 ") == null);
+        try testing.expect(std.mem.find(u8, app_refs.rows_text, "CONST 9 ") == null);
+
+        // Pushdown `where` on `target` and `via` works for refs + into=.
+        const typed_only = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"app.zig\",\"into\":\"kit\"," ++
+                "\"where\":{\"via\":\"type\",\"target\":\"Context.refresh\"}}",
+        );
+        try testing.expect(!typed_only.failed);
+        try testing.expectEqualStrings("refresh 4 type Context.refresh\n", typed_only.rows_text);
+
+        // Intra-module refs inside `kit/context.zig` resolve canonically.
+        const intra_refs = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"kit/context.zig\",\"into\":\"kit\"," ++
+                "\"where\":{\"name\":\"Context\"}}",
+        );
+        try testing.expect(!intra_refs.failed);
+        try testing.expect(std.mem.find(
+            u8,
+            intra_refs.rows_text,
+            "Context 2 import kit/context.Context\n",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            intra_refs.rows_text,
+            "Context 7 import kit/context.Context\n",
+        ) != null);
+    }
+
+    // 2. TypeScript: namespace + barrel re-exports, qualified member type/const/method refs,
+    // negative guard on unrelated obj.Context / obj.h.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/context.ts",
+            \\export const CONST = 42;
+            \\export class Context {
+            \\  refresh() {}
+            \\}
+            \\export function h() {}
+            \\
+        );
+        try write_file(io, tmp.dir, "kit/index.ts",
+            \\export { Context, CONST, h } from "./context";
+            \\
+        );
+        try write_file(io, tmp.dir, "app.ts",
+            \\import * as mod from "./kit/index";
+            \\export function run(ctx: mod.Context, obj: any) {
+            \\  ctx.refresh();
+            \\  const x = obj.Context;
+            \\  const y = obj.h;
+            \\  return mod.CONST + (x ? 1 : 0) + (y ? 1 : 0);
+            \\}
+            \\
+        );
+        const ts_refs = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"app.ts\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!ts_refs.failed);
+        try testing.expect(
+            std.mem.find(u8, ts_refs.rows_text, "Context 2 import kit/context.Context\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, ts_refs.rows_text, "refresh 3 type Context.refresh\n") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, ts_refs.rows_text, "CONST 6 import kit/context.CONST\n") != null,
+        );
+        try testing.expect(std.mem.find(u8, ts_refs.rows_text, "Context 4 ") == null);
+        try testing.expect(std.mem.find(u8, ts_refs.rows_text, "h 5 ") == null);
+    }
+}
+
+test "dep_graph: callers into= filters via barrels and emits zero-target hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/ops.zig",
+        \\pub fn send() void {}
+        \\pub fn draw() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "kit/root.zig",
+        \\const ops = @import("ops.zig");
+        \\pub const send = ops.send;
+        \\pub const draw = ops.draw;
+        \\
+    );
+    try write_file(io, tmp.dir, "other/ops.zig",
+        \\pub fn send() void {}
+        \\pub fn outside_only() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/worker.zig",
+        \\const kit = @import("../kit/root.zig");
+        \\const other = @import("../other/ops.zig");
+        \\pub const Worker = struct {
+        \\    pub fn run() void {
+        \\        kit.send();
+        \\        kit.draw();
+        \\        other.send();
+        \\        other.outside_only();
+        \\    }
+        \\};
+        \\
+    );
+
+    // 1. callers + into= + callee="send" keeps only kit.send, excludes other.send and kit.draw.
+    const callers_res = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"callers\",\"callee\":\"send\",\"path\":\".\",\"into\":\"kit\"}",
+    );
+    try testing.expect(!callers_res.failed);
+    try testing.expectEqual(@as(usize, 1), callers_res.rows.len);
+    const row = callers_res.rows[0];
+    try testing.expectEqualStrings("app/worker.zig", row.get("path").?.string);
+    try testing.expectEqual(@as(i64, 5), row.get("line").?.int);
+    try testing.expectEqualStrings("run", row.get("enclosing").?.string);
+    try testing.expectEqualStrings("Worker", row.get("enclosing_type").?.string);
+    try testing.expectEqualStrings("kit.send", row.get("callee").?.string);
+    try testing.expectEqualStrings("kit/ops.send", row.get("target").?.string);
+    try testing.expectEqualStrings("import", row.get("via").?.string);
+    try testing.expectEqualStrings("app", row.get("dir").?.string);
+
+    // 2. Zero-target hint when symbol is defined outside `into` and not inside `into`.
+    const callers_miss = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"callers\",\"callee\":\"outside_only\",\"path\":\".\",\"into\":\"kit\"}",
+    );
+    try testing.expect(!callers_miss.failed);
+    try testing.expectEqual(@as(usize, 0), callers_miss.rows.len);
+    const expected_hint = "note: no definitions of \"outside_only\" under \"kit\"; " ++
+        "definitions exist outside \"kit\"";
+    try testing.expect(std.mem.find(u8, callers_miss.note, expected_hint) != null);
+
+    const refs_miss = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"refs\",\"path\":\".\",\"into\":\"kit\"," ++
+            "\"where\":{\"name\":\"outside_only\"}}",
+    );
+    try testing.expect(!refs_miss.failed);
+    try testing.expectEqual(@as(usize, 0), refs_miss.rows.len);
+    try testing.expect(std.mem.find(u8, refs_miss.note, expected_hint) != null);
+
+    // 3. No false hint when symbol does not exist outside `into` either.
+    const nowhere = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"callers\",\"callee\":\"never_defined\",\"path\":\".\",\"into\":\"kit\"}",
+    );
+    try testing.expect(!nowhere.failed);
+    try testing.expectEqual(@as(usize, 0), nowhere.rows.len);
+    try testing.expect(std.mem.find(u8, nowhere.note, "no definitions of") == null);
+}
+test "dep_graph: refs into= AST return types, comment periods, nested guards, truncation" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    // 1. Rust: `fn f() -> Context` is NOT dropped, comment `.` before `send(x)` is NOT a
+    // qualifier, and nested/chained unrelated member accesses are excluded.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "src/lib.rs", "pub mod kit;\npub mod app;\n");
+        try write_file(io, tmp.dir, "Cargo.toml",
+            \\[package]
+            \\name = "demo"
+            \\version = "0.1.0"
+            \\
+        );
+        try write_file(io, tmp.dir, "src/kit.rs",
+            \\pub struct Context;
+            \\pub fn send(_: i32) {}
+            \\
+        );
+        try write_file(io, tmp.dir, "src/app.rs",
+            \\use crate::kit::Context;
+            \\use crate::kit::send;
+            \\// Comment ending in a period.
+            \\pub fn make(obj: i32) -> Context {
+            \\    // Another trailing period.
+            \\    send(obj);
+            \\    let _ = obj.inner.Context;
+            \\    let _ = get_obj().Context;
+            \\    Context
+            \\}
+            \\
+        );
+        const rs = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"src/app.rs\",\"into\":\"src/kit.rs\"}",
+        );
+        try testing.expect(!rs.failed);
+        try testing.expect(std.mem.find(
+            u8,
+            rs.rows_text,
+            "Context 4 import src/kit.Context\n",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            rs.rows_text,
+            "send 6 import src/kit.send\n",
+        ) != null);
+        try testing.expect(std.mem.find(u8, rs.rows_text, "Context 7 ") == null);
+        try testing.expect(std.mem.find(u8, rs.rows_text, "Context 8 ") == null);
+    }
+
+    // 2. Python: `def f() -> Context:` is NOT dropped, comment `.` before `send(x)` is NOT a
+    // qualifier, and nested member `obj.inner.Context` / `other.kit.send` are excluded.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/__init__.py", "");
+        try write_file(io, tmp.dir, "kit/ctx.py",
+            \\class Context:
+            \\    pass
+            \\def send(x):
+            \\    return x
+            \\
+        );
+        try write_file(io, tmp.dir, "app.py",
+            \\from kit.ctx import Context, send
+            \\# Comment ending with a dot.
+            \\def make(obj) -> Context:
+            \\    # Trigger call.
+            \\    send(obj)
+            \\    _ = obj.inner.Context
+            \\    _ = other.kit.send
+            \\    return Context()
+            \\
+        );
+        const py = try into_summary(
+            arena,
+            tmp.dir,
+            "{\"from\":\"refs\",\"path\":\"app.py\",\"into\":\"kit\"}",
+        );
+        try testing.expect(!py.failed);
+        try testing.expect(std.mem.find(
+            u8,
+            py.rows_text,
+            "Context 3 import kit/ctx.Context\n",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            py.rows_text,
+            "send 5 import kit/ctx.send\n",
+        ) != null);
+        try testing.expect(std.mem.find(u8, py.rows_text, "Context 6 ") == null);
+        try testing.expect(std.mem.find(u8, py.rows_text, "send 7 ") == null);
+    }
+
+    // 3. Truncated scan suppresses the zero-target footer hint.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try write_file(io, tmp.dir, "kit/a.zig", "pub fn alpha() void {}\n");
+        try write_file(io, tmp.dir, "kit/b.zig", "pub fn beta() void {}\n");
+        try write_file(io, tmp.dir, "other.zig", "pub fn beta() void {}\n");
+        const parsed = try parse_json(
+            arena,
+            "{\"from\":\"callers\",\"callee\":\"beta\",\"path\":\"other.zig\",\"into\":\"kit\"}",
+        );
+        const res = try dep_graph.execute_json(
+            io,
+            arena,
+            tmp.dir,
+            null,
+            parsed,
+            .{ .files_max = 1 },
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(res.truncated);
+        try testing.expectEqual(@as(usize, 0), res.rows.len);
+        try testing.expect(std.mem.find(u8, res.text, "no definitions of") == null);
+    }
 }

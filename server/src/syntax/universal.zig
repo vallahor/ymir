@@ -123,6 +123,12 @@ pub const RefRow = struct {
     test_block: ?bool = null,
     /// The first byte of the name in its source.
     start_byte: u32 = 0,
+    /// True when the ref identifier is the right-hand member/field/property/scoped child of a
+    /// member/scoped-access AST node (or a receiver-qualified call node).
+    is_member: bool = false,
+    /// Qualifier AST text immediately preceding the member access (e.g. `ymui`, `a.b`,
+    /// `kit::sub`), or empty when bare or when the receiver is not a pure qualifier chain.
+    qualifier: []const u8 = "",
 };
 
 pub const HeadingRow = struct {
@@ -799,6 +805,8 @@ pub const NameFilter = struct {
     suffix_match: bool = false,
     /// Optional O(1) lookup sets populated by callers when `names`/`leaves` has >= 8 items.
     name_set: ?*const std.hash_map.String(void) = null,
+    /// Optional small per-file supplement checked alongside `name_set` without copying it.
+    extra_name_set: ?*const std.hash_map.String(void) = null,
     leaf_set: ?*const std.hash_map.String(void) = null,
 
     pub fn active(self: NameFilter) bool {
@@ -812,8 +820,13 @@ pub const NameFilter = struct {
     pub fn matches(self: NameFilter, candidate: []const u8) bool {
         if (self.names.len > 0) {
             if (!self.suffix_match) {
-                if (self.name_set) |ns| {
-                    if (!ns.contains(candidate)) return false;
+                if (self.name_set != null or self.extra_name_set != null) {
+                    const in_base = if (self.name_set) |ns| ns.contains(candidate) else false;
+                    const in_extra = if (self.extra_name_set) |es|
+                        es.contains(candidate)
+                    else
+                        false;
+                    if (!in_base and !in_extra) return false;
                 } else {
                     var ok = false;
                     for (self.names) |wanted| {
@@ -1969,6 +1982,7 @@ pub fn extract_refs_filtered_status_with_config(
                 if (name.len > 0 and filter.matches(name)) {
                     const start_line = ts.ts_node_start_point(node).row + 1;
                     const kind: RefKind = classify_ref(node, defs, start_line, name, rule_ptr);
+                    const member = ref_member_info(node, source, rule_ptr);
                     const enc_info = enc.lookup_info(start_line);
                     try rows.append(arena, .{
                         .path = path,
@@ -1980,6 +1994,8 @@ pub fn extract_refs_filtered_status_with_config(
                         .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
                         .test_block = blocks.at(start_line),
                         .start_byte = ts.ts_node_start_byte(node),
+                        .is_member = member.is_member,
+                        .qualifier = member.qualifier,
                     });
                 }
             }
@@ -2790,6 +2806,201 @@ const MEMBER_EXPR_KINDS = std.StaticStringMap(void).initComptime(.{
     .{ "navigation_expression", {} },
     .{ "method_expression", {} },
 });
+const REF_MEMBER_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "field_expression", {} },
+    .{ "member_expression", {} },
+    .{ "attribute", {} },
+    .{ "selector_expression", {} },
+    .{ "scoped_identifier", {} },
+    .{ "scoped_type_identifier", {} },
+    .{ "qualified_identifier", {} },
+    .{ "qualified_type", {} },
+    .{ "qualified_name", {} },
+    .{ "nested_type_identifier", {} },
+    .{ "nested_identifier", {} },
+    .{ "field_access", {} },
+    .{ "member_access_expression", {} },
+    .{ "nullsafe_member_access_expression", {} },
+    .{ "scoped_property_access_expression", {} },
+    .{ "class_constant_access_expression", {} },
+    .{ "dot_index_expression", {} },
+    .{ "method_index_expression", {} },
+    .{ "navigation_expression", {} },
+    .{ "method_expression", {} },
+    .{ "scope_resolution", {} },
+});
+
+const UNARY_MEMBER_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "enum_literal", {} },
+    .{ "implicit_selector_expression", {} },
+});
+
+const MEMBER_SUFFIX_WRAPPER_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "member_binding_expression", {} },
+    .{ "navigation_suffix", {} },
+});
+
+const REF_QUALIFIER_DEPTH_MAX: u8 = 8;
+const REF_QUALIFIER_BYTES_MAX: usize = 256;
+
+const RefMemberInfo = struct {
+    is_member: bool = false,
+    qualifier: []const u8 = "",
+};
+
+const MemberParts = struct {
+    lhs: ts.Node,
+    rhs: ts.Node,
+};
+
+fn is_comment_node(node: ts.Node) bool {
+    return std.mem.find(u8, ts.kind(node), "comment") != null;
+}
+
+fn has_comment_child(node: ts.Node) bool {
+    const count = ts.ts_node_named_child_count(node);
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        if (is_comment_node(ts.ts_node_named_child(node, i))) return true;
+    }
+    return false;
+}
+
+fn member_node_parts(parent: ts.Node) ?MemberParts {
+    const rhs_fields = [_][]const u8{
+        "member", "field", "property", "attribute", "name", "method",
+    };
+    const lhs_fields = [_][]const u8{
+        "object", "value",   "argument",   "operand",   "path",  "scope",
+        "module", "package", "expression", "qualifier", "table", "receiver",
+    };
+    var rhs: ?ts.Node = null;
+    for (rhs_fields) |f| {
+        const ch = ts.ts_node_child_by_field_name(parent, f.ptr, @intCast(f.len));
+        if (!ts.ts_node_is_null(ch)) {
+            rhs = ch;
+            break;
+        }
+    }
+    var lhs: ?ts.Node = null;
+    for (lhs_fields) |f| {
+        const ch = ts.ts_node_child_by_field_name(parent, f.ptr, @intCast(f.len));
+        if (!ts.ts_node_is_null(ch)) {
+            lhs = ch;
+            break;
+        }
+    }
+    if (lhs == null or rhs == null) {
+        const count = ts.ts_node_named_child_count(parent);
+        var first: ?ts.Node = null;
+        var last: ?ts.Node = null;
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            const ch = ts.ts_node_named_child(parent, i);
+            if (is_comment_node(ch)) continue;
+            if (first == null) first = ch;
+            last = ch;
+        }
+        if (lhs == null) lhs = first;
+        if (rhs == null) rhs = last;
+    }
+    const l = lhs orelse return null;
+    const r = rhs orelse return null;
+    if (ts.ts_node_eq(l, r)) return null;
+    return .{ .lhs = l, .rhs = r };
+}
+
+fn is_pure_qualifier_node(
+    node: ts.Node,
+    rule: ?*const import_config.LangRule,
+    depth: u8,
+) bool {
+    if (depth >= REF_QUALIFIER_DEPTH_MAX) return false;
+    const k = ts.kind(node);
+    if (is_identifier_node(node, k, rule)) return true;
+    if (!REF_MEMBER_KINDS.has(k)) return false;
+    if (has_comment_child(node)) return false;
+    const parts = member_node_parts(node) orelse return false;
+    const rk = ts.kind(parts.rhs);
+    if (!is_identifier_node(parts.rhs, rk, rule)) return false;
+    return is_pure_qualifier_node(parts.lhs, rule, depth + 1);
+}
+
+fn qualifier_text_of(
+    lhs: ts.Node,
+    source: []const u8,
+    rule: ?*const import_config.LangRule,
+) []const u8 {
+    const target = unwrap_callee_target(lhs);
+    if (!is_pure_qualifier_node(target, rule, 0)) return "";
+    const text = ts.text(target, source);
+    if (text.len == 0 or text.len > REF_QUALIFIER_BYTES_MAX) return "";
+    if (std.mem.findAny(u8, text, " \t\r\n") != null) return "";
+    return text;
+}
+
+/// Extracts AST-based member qualifier info for an identifier ref without scanning raw text.
+fn ref_member_info(
+    node: ts.Node,
+    source: []const u8,
+    rule: ?*const import_config.LangRule,
+) RefMemberInfo {
+    const parent = ts.ts_node_parent(node);
+    if (ts.ts_node_is_null(parent)) return .{};
+    const pk = ts.kind(parent);
+
+    if (UNARY_MEMBER_KINDS.has(pk)) return .{ .is_member = true, .qualifier = "" };
+
+    if (MEMBER_SUFFIX_WRAPPER_KINDS.has(pk)) {
+        const gp = ts.ts_node_parent(parent);
+        if (!ts.ts_node_is_null(gp)) {
+            if (member_node_parts(gp)) |parts| {
+                if (ts.ts_node_eq(parts.rhs, parent)) {
+                    return .{
+                        .is_member = true,
+                        .qualifier = qualifier_text_of(parts.lhs, source, rule),
+                    };
+                }
+            }
+        }
+        return .{ .is_member = true, .qualifier = "" };
+    }
+
+    if (REF_MEMBER_KINDS.has(pk)) {
+        const parts = member_node_parts(parent) orelse
+            return .{ .is_member = true, .qualifier = "" };
+        if (!ts.ts_node_eq(parts.rhs, node)) return .{};
+        return .{
+            .is_member = true,
+            .qualifier = qualifier_text_of(parts.lhs, source, rule),
+        };
+    }
+
+    if (CALL_NODE_KINDS.has(pk)) {
+        const recv_fields = [_][]const u8{ "object", "scope", "receiver" };
+        const method_fields = [_][]const u8{ "name", "method" };
+        var is_method = false;
+        for (method_fields) |mf| {
+            const ch = ts.ts_node_child_by_field_name(parent, mf.ptr, @intCast(mf.len));
+            if (!ts.ts_node_is_null(ch) and ts.ts_node_eq(ch, node)) {
+                is_method = true;
+                break;
+            }
+        }
+        if (!is_method) return .{};
+        for (recv_fields) |rf| {
+            const recv = ts.ts_node_child_by_field_name(parent, rf.ptr, @intCast(rf.len));
+            if (!ts.ts_node_is_null(recv) and !ts.ts_node_eq(recv, node)) {
+                return .{
+                    .is_member = true,
+                    .qualifier = qualifier_text_of(recv, source, rule),
+                };
+            }
+        }
+    }
+
+    return .{};
+}
 
 const CALLEE_UNWRAP_DEPTH_MAX: u32 = 8;
 

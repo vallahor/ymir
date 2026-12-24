@@ -44,6 +44,7 @@ pub const GraphTable = enum {
 pub const IntoKind = enum {
     none,
     calls,
+    callers,
     imports,
     refs,
 };
@@ -146,14 +147,15 @@ pub fn execute_json(
                         into_kind = .imports;
                         break :blk .imports;
                     },
-                    .calls, .refs => {
+                    .calls, .callers, .refs => {
                         into_kind = ik;
                         break :blk .callers;
                     },
                     .none => {},
                 };
                 return file_query.fail_result(try arena.print(
-                    "Error: symbols: into= is only valid with kind=\"calls\", kind=\"imports\", or kind=\"refs\" (got \"{s}\").\n" ++
+                    "Error: symbols: into= is only valid with kind=\"calls\", kind=\"callers\", " ++
+                        "kind=\"imports\", or kind=\"refs\" (got \"{s}\").\n" ++
                         "Next step: symbols{{kind=\"calls\", into=\"{s}\"}}",
                     .{ from_val.string, into },
                 ));
@@ -306,7 +308,7 @@ pub fn execute(
         test_note = try scope.note(arena) orelse "";
     }
     if (req.into.len > 0) switch (req.into_kind) {
-        .calls, .refs => return execute_into(
+        .calls, .callers, .refs => return execute_into(
             io,
             arena,
             root_dir,
@@ -570,8 +572,13 @@ const CALLS_INTO_COLUMNS = [_][]const u8{
     "enclosing",       "enclosing_type", "text",       "leaf", "receiver",
     "resolved_callee", "resolved_path",  "test_block", "dir",  "is_external",
 };
+const CALLERS_INTO_COLUMNS = [_][]const u8{
+    "path", "line", "enclosing", "enclosing_type", "callee", "target", "via", "test_block",
+    "text", "dir",
+};
 const REFS_INTO_COLUMNS = [_][]const u8{
-    "path", "line", "name", "enclosing", "enclosing_type", "kind", "text", "test_block", "dir",
+    "path",       "line", "target", "via", "name", "enclosing", "enclosing_type", "kind", "text",
+    "test_block", "dir",
 };
 const INTO_ROWS_MAX: usize = 262_144;
 const INTO_NAMES_SHOWN_MAX: usize = 3;
@@ -639,8 +646,12 @@ const IntoIndex = struct {
     outside: std.hash_map.String(void) = .empty,
     /// Proven AST re-export edges per file inside `into`.
     reexports: std.hash_map.String(std.ArrayList(ReexportEdge)) = .empty,
+    /// Exported names of all proven re-export edges inside `into`.
+    reexport_names: std.hash_map.String(void) = .empty,
     /// All code files of the repository are in the index; without it no name is a proof.
     is_complete: bool = false,
+    /// True when any file indexed inside `into` hit an extraction cap.
+    truncated: bool = false,
 
     fn covers(index: *const IntoIndex, path: []const u8) bool {
         return path.len > 0 and repo_query.root_covers_path(index.into, path);
@@ -664,6 +675,7 @@ const IntoIndex = struct {
             }
         }
         try slot.value_ptr.append(arena, edge);
+        if (edge.name.len > 0) try index.reexport_names.put(arena, edge.name, {});
     }
 
     fn resolve_alias_inside(
@@ -906,6 +918,7 @@ const IntoIndex = struct {
             .import_cfg = import_cfg,
         }, stop);
         for (files, read) |file, one| {
+            if (one.truncated) index.truncated = true;
             const imported = try arena.alloc(ResolvedImport, one.facts.imports.len);
             for (one.facts.imports, imported) |imp, *slot| slot.* = try resolve_import_target(
                 io,
@@ -1180,7 +1193,7 @@ fn target_of(
 }
 
 fn first_name(text: []const u8) []const u8 {
-    const end = std.mem.findAny(u8, text, ".:-") orelse return text;
+    const end = std.mem.findAny(u8, text, ".:-?") orelse return text;
     return text[0..end];
 }
 
@@ -1212,6 +1225,8 @@ const IntoFile = struct {
     imported: []const ResolvedImport,
     /// Its first import of each name that imports bind.
     bindings: std.hash_map.String(universal.Binding) = .empty,
+    /// Its first alias of each local name.
+    aliases: std.hash_map.String(universal.FileAlias) = .empty,
     /// Its definitions by name; a type goes before a variable of the same name.
     defined: std.hash_map.String(Finder.DefKind) = .empty,
     /// The declarations with a type, by name.
@@ -1229,6 +1244,9 @@ const IntoFile = struct {
         var file: IntoFile = .{ .path = path, .extracted = extracted, .imported = imported };
         for (extracted.facts.bindings) |binding| {
             _ = try file.bindings.getOrPutValue(arena, binding.name, binding);
+        }
+        for (extracted.facts.aliases) |alias| {
+            _ = try file.aliases.getOrPutValue(arena, alias.name, alias);
         }
         for (extracted.defs) |def| {
             if (!is_target(def.kind)) continue;
@@ -1298,7 +1316,12 @@ const IntoFile = struct {
     /// or an alias of the file makes of it.
     fn may_hit(file: *const IntoFile, index: *const IntoIndex, call: universal.CallRow) bool {
         const leaf = universal.split_callee_parts(call.callee).leaf;
-        if (index.inside.contains(leaf) or file.bindings.contains(leaf)) return true;
+        if (index.inside.contains(leaf) or
+            index.reexport_names.contains(leaf) or
+            file.bindings.contains(leaf))
+        {
+            return true;
+        }
         return index.inside.contains(universal.split_callee_parts(call.resolved_callee).leaf);
     }
     /// False when an import binds the first name of `text`, the resolver has no file for it, and
@@ -1321,6 +1344,7 @@ const IntoFile = struct {
 };
 
 const Proof = struct { via: Via, place: IntoIndex.Place, name: []const u8 };
+const RefProof = struct { target: []const u8, via: Via };
 
 /// The join of `symbols{kind="calls", into=...}` for one call at a time.
 const IntoJoin = struct {
@@ -1448,30 +1472,43 @@ const IntoJoin = struct {
             const place = join.visible(file, leaf) orelse return null;
             return .{ .via = .import, .place = place, .name = place.name };
         }
-        // A type of the same file, or a name with a declared type.
-        const typed = file.type_of(receiver, call.line, call.start_byte);
+        return join.typed_member_proof(file, receiver, leaf, call.line, call.start_byte);
+    }
+
+    /// Proves a member access `receiver.member` via a same-file type/object or a declared receiver
+    /// type whose definition lives in `into`.
+    fn typed_member_proof(
+        join: IntoJoin,
+        file: *const IntoFile,
+        receiver: []const u8,
+        member: []const u8,
+        line: u32,
+        start_byte: u32,
+    ) Allocator.Error!?Proof {
+        const index = join.index;
+        const typed = file.type_of(receiver, line, start_byte);
         const type_name = if (typed) |t| t.type_name else receiver;
         if (index.covers(file.path)) if (file.defined.get(type_name)) |kind| {
-            const own = index.find_method(leaf, type_name, ResolvedImport.file(file.path));
+            const own = index.find_method(member, type_name, ResolvedImport.file(file.path));
             if (own) |place| {
                 // An object, `const kit = { pack() {} }`, or a name for the type of the file.
                 const is_in_file = std.mem.eql(u8, place.path, file.path);
                 const is_object = kind == .constant or typed != null;
                 if (is_type(kind) or (is_in_file and is_object)) {
-                    return .{ .via = .type, .place = place, .name = leaf };
+                    return .{ .via = .type, .place = place, .name = place.name };
                 }
             } else if (is_type(kind)) return null;
         };
         const t = typed orelse return null;
         const place = if (try join.reach(file, t.type_name, t.resolved_type, t.resolved_path)) |to|
-            index.find_method(leaf, to.name, to.target) orelse return null
+            index.find_method(member, to.name, to.target) orelse return null
         else blk: {
             if (file.bindings.contains(t.type_name)) return null;
             const seen = join.visible(file, t.type_name) orelse return null;
             const seen_target = ResolvedImport.file(seen.path);
-            break :blk index.find_method(leaf, t.type_name, seen_target) orelse return null;
+            break :blk index.find_method(member, t.type_name, seen_target) orelse return null;
         };
-        return .{ .via = .type, .place = place, .name = leaf };
+        return .{ .via = .type, .place = place, .name = place.name };
     }
     /// The proof by the name: nothing outside `into` defines it, and no type or import of the call
     /// names another place. A method of the language or of a library can have the same name, so a
@@ -1516,6 +1553,127 @@ const IntoJoin = struct {
         }
         return .{ .via = .name, .place = place, .name = leaf };
     }
+
+    fn ref_proof(
+        join: IntoJoin,
+        file: *const IntoFile,
+        ref: universal.RefRow,
+    ) Allocator.Error!?RefProof {
+        if (!ref.is_member) return join.bare_ref_proof(file, ref);
+        return join.qualified_ref_proof(file, ref.qualifier, ref);
+    }
+
+    fn bare_ref_proof(
+        join: IntoJoin,
+        file: *const IntoFile,
+        ref: universal.RefRow,
+    ) Allocator.Error!?RefProof {
+        const index = join.index;
+        if (file.bindings.get(ref.name)) |binding| {
+            const imp = file.imported[binding.import];
+            if (!index.covers(imp.path)) return null;
+            const is_mod = if (file.aliases.get(ref.name)) |a| a.is_module else false;
+            if (!is_mod and binding.original.len > 0) {
+                if (index.find(binding.original, "", imp)) |place| {
+                    return .{
+                        .target = try target_of(join.arena, place, place.name),
+                        .via = .import,
+                    };
+                }
+            }
+            return .{ .target = imp.path, .via = .import };
+        }
+        if (file.aliases.get(ref.name)) |alias| {
+            const expr = if (alias.raw.len > 0 and file.bindings.contains(first_name(alias.raw)))
+                alias.raw
+            else
+                alias.resolved;
+            if (try join.reach(file, expr, alias.resolved, alias.resolved_path)) |to| {
+                if (alias.is_module) {
+                    return .{ .target = to.target.path, .via = .import };
+                }
+                if (index.find(to.name, to.owner, to.target)) |place| {
+                    return .{
+                        .target = try target_of(join.arena, place, place.name),
+                        .via = .import,
+                    };
+                }
+            }
+            if (file.bindings.get(first_name(expr))) |b| {
+                if (!index.covers(file.imported[b.import].path)) return null;
+            }
+        }
+        if (index.covers(file.path)) {
+            const file_target = ResolvedImport.file(file.path);
+            if (index.find(ref.name, ref.enclosing_type, file_target)) |place| {
+                if (std.mem.eql(u8, place.path, file.path) or
+                    index.has_named_reexport(file.path, ref.name))
+                {
+                    return .{
+                        .target = try target_of(join.arena, place, place.name),
+                        .via = .import,
+                    };
+                }
+            }
+        }
+        if (!file.defined.contains(ref.name)) {
+            if (join.visible(file, ref.name)) |place| {
+                return .{
+                    .target = try target_of(join.arena, place, place.name),
+                    .via = .import,
+                };
+            }
+        }
+        return null;
+    }
+
+    fn qualified_ref_proof(
+        join: IntoJoin,
+        file: *const IntoFile,
+        qualifier: []const u8,
+        ref: universal.RefRow,
+    ) Allocator.Error!?RefProof {
+        if (qualifier.len == 0) return null;
+        const index = join.index;
+        const head = first_name(qualifier);
+        const full_text = try join.arena.print("{s}.{s}", .{ qualifier, ref.name });
+        var reach_text = full_text;
+        var resolved_text = full_text;
+        var resolved_path: []const u8 = "";
+        if (file.aliases.get(head)) |alias| {
+            const tail = qualifier[head.len..];
+            resolved_text = try join.arena.print(
+                "{s}{s}.{s}",
+                .{ alias.resolved, tail, ref.name },
+            );
+            resolved_path = alias.resolved_path;
+            if (!file.bindings.contains(head) and
+                resolved_path.len == 0 and
+                file.bindings.contains(first_name(resolved_text)))
+            {
+                reach_text = resolved_text;
+            }
+        }
+        if (try join.reach(file, reach_text, resolved_text, resolved_path)) |to| {
+            if (index.find(to.name, to.owner, to.target)) |place| {
+                return .{
+                    .target = try target_of(join.arena, place, place.name),
+                    .via = .import,
+                };
+            }
+        }
+        const proof = try join.typed_member_proof(
+            file,
+            qualifier,
+            ref.name,
+            ref.line,
+            ref.start_byte,
+        ) orelse return null;
+        return .{
+            .target = try target_of(join.arena, proof.place, proof.name),
+            .via = proof.via,
+        };
+    }
 };
 
 fn covers_whole_repo(req: QueryRequest) bool {
@@ -1556,57 +1714,64 @@ fn execute_into(
     };
 
     var index: IntoIndex = .{ .into = into };
-    if (req.into_kind == .calls) {
-        if (covers_whole_repo(req) and !found.truncated) {
-            index.is_complete = true;
-            var inside: std.ArrayList(file_query.DiscoveredFile) = .empty;
-            for (found.files) |file| {
-                if (index.covers(file.path)) try inside.append(arena, file);
-            }
-            try index.add_files(
-                io,
-                arena,
-                root_dir,
-                tree,
-                &worker_arenas,
-                inside.items,
-                &import_cfg,
-                &modules,
-                &resolver,
-                req.stop,
-            );
-        } else {
-            const into_found = try discover_path(
-                io,
-                arena,
-                root_dir,
-                .{ .table = req.table, .tree = req.tree },
-                into,
-                bounds,
-            );
-            if (into_found.error_text.len > 0) {
-                return file_query.fail_result(into_found.error_text);
-            }
-            truncated = truncated or into_found.truncated;
-            try index.add_files(
-                io,
-                arena,
-                root_dir,
-                tree,
-                &worker_arenas,
-                into_found.files,
-                &import_cfg,
-                &modules,
-                &resolver,
-                req.stop,
-            );
+    if (covers_whole_repo(req) and !found.truncated) {
+        index.is_complete = true;
+        var inside: std.ArrayList(file_query.DiscoveredFile) = .empty;
+        for (found.files) |file| {
+            if (index.covers(file.path)) try inside.append(arena, file);
         }
+        try index.add_files(
+            io,
+            arena,
+            root_dir,
+            tree,
+            &worker_arenas,
+            inside.items,
+            &import_cfg,
+            &modules,
+            &resolver,
+            req.stop,
+        );
+    } else {
+        const into_found = try discover_path(
+            io,
+            arena,
+            root_dir,
+            .{ .table = req.table, .tree = req.tree },
+            into,
+            bounds,
+        );
+        if (into_found.error_text.len > 0) {
+            return file_query.fail_result(into_found.error_text);
+        }
+        truncated = truncated or into_found.truncated;
+        try index.add_files(
+            io,
+            arena,
+            root_dir,
+            tree,
+            &worker_arenas,
+            into_found.files,
+            &import_cfg,
+            &modules,
+            &resolver,
+            req.stop,
+        );
+    }
+    truncated = truncated or index.truncated;
+    var ref_names: std.hash_map.String(void) = .empty;
+    if (req.into_kind == .refs) {
+        var inside_it = index.inside.keyIterator();
+        while (inside_it.next()) |k| try ref_names.put(arena, k.*, {});
+        var reexp_it = index.reexport_names.keyIterator();
+        while (reexp_it.next()) |k| try ref_names.put(arena, k.*, {});
     }
     const files = found.files;
     const extracted = try extract_calls_parallel(io, arena, &worker_arenas, files, &.{}, .{}, .{
         .read = if (req.into_kind == .refs) .refs else .calls,
         .highlighter = &highlighter,
         .index = &index,
+        .ref_names = if (req.into_kind == .refs) &ref_names else null,
         .import_cfg = &import_cfg,
     }, req.stop);
     for (files, extracted) |file, one| {
@@ -1634,12 +1799,8 @@ fn execute_into(
             if (imp.path.len == 0) try IntoCounts.add(arena, &counts.no_file, language);
         }
         for (one.refs) |ref| {
-            const binding = file.bindings.get(ref.name) orelse continue;
-            if (!index.covers(imported[binding.import].path)) continue;
-            // `x.name` uses a member, not the imported binding.
-            const before = std.mem.trimEnd(u8, source_file.content[0..ref.start_byte], " \t\r\n");
-            if (before.len > 0 and before[before.len - 1] == '.') continue;
-            const row = try ref_into_row(arena, file.path, ref);
+            const proof = try join.ref_proof(&file, ref) orelse continue;
+            const row = try ref_into_row(arena, file.path, ref, proof.target, proof.via);
             if (!file_query.matches_where_precheck(row, req.where)) continue;
             if (rows.items.len >= INTO_ROWS_MAX) {
                 truncated = true;
@@ -1663,6 +1824,11 @@ fn execute_into(
                 target = try target_of(arena, proof.place, proof.name);
             } else {
                 if (places == null) continue;
+                if (req.into_kind == .callers and
+                    !callers_into_matches(call.callee, leaf, null, req.callee, req.callees))
+                {
+                    continue;
+                }
                 const receiver = receiver_text(source_file.content, call, leaf);
                 // The file, or a module outside the repository, defines another one.
                 const is_own = file.defined.contains(leaf) and !index.covers(file.path);
@@ -1682,7 +1848,15 @@ fn execute_into(
                 } else try names.append(arena, try arena.dupe(u8, leaf));
                 continue;
             }
-            const row = try call_into_row(join, file.path, call, target, via);
+            if (req.into_kind == .callers and
+                !callers_into_matches(call.callee, leaf, target, req.callee, req.callees))
+            {
+                continue;
+            }
+            const row = if (req.into_kind == .callers)
+                try caller_into_row(arena, file.path, call, target, via)
+            else
+                try call_into_row(join, file.path, call, target, via);
             if (!file_query.matches_where_precheck(row, req.where)) continue;
             if (rows.items.len >= INTO_ROWS_MAX) {
                 truncated = true;
@@ -1692,12 +1866,21 @@ fn execute_into(
             if (via == .text) try IntoCounts.add(arena, &counts.text, language);
         }
     }
-    const is_refs = req.into_kind == .refs;
+    const cols: []const []const u8 = switch (req.into_kind) {
+        .refs => &REFS_INTO_COLUMNS,
+        .callers => &CALLERS_INTO_COLUMNS,
+        else => &CALLS_INTO_COLUMNS,
+    };
+    const source_name: []const u8 = switch (req.into_kind) {
+        .refs => "refs",
+        .callers => "callers",
+        else => "calls",
+    };
     const result = try file_query.run_pipeline(
         arena,
         rows.items,
-        if (is_refs) &REFS_INTO_COLUMNS else &CALLS_INTO_COLUMNS,
-        if (is_refs) "refs" else "calls",
+        cols,
+        source_name,
         found.files.len,
         truncated,
         .{
@@ -1714,12 +1897,67 @@ fn execute_into(
         },
         bounds,
     );
+    const zero_hint = if (result.rows.len == 0 and !truncated) blk: {
+        if (wanted_into_symbol(req)) |sym| {
+            if (!index.inside.contains(sym) and
+                !index.reexport_names.contains(sym) and
+                index.outside.contains(sym))
+            {
+                break :blk try arena.print(
+                    "note: no definitions of \"{s}\" under \"{s}\"; " ++
+                        "definitions exist outside \"{s}\"",
+                    .{ sym, into, into },
+                );
+            }
+        }
+        break :blk "";
+    } else "";
     const note = try join_notes(
         arena,
-        try into_note(arena, counts, test_note),
+        try join_notes(arena, try into_note(arena, counts, test_note), zero_hint),
         try import_cfg.fault_note(arena),
     );
     return append_notes(arena, result, 0, .none, note);
+}
+
+fn callers_into_matches(
+    callee: []const u8,
+    leaf: []const u8,
+    target: ?[]const u8,
+    wanted: []const u8,
+    wanted_list: []const []const u8,
+) bool {
+    if (wanted.len == 0 and wanted_list.len == 0) return true;
+    if (callee_matches_request(callee, wanted, wanted_list)) return true;
+    if (callee_matches_request(leaf, wanted, wanted_list)) return true;
+    if (target) |t| {
+        if (callee_matches_request(t, wanted, wanted_list)) return true;
+    }
+    return false;
+}
+
+fn wanted_into_symbol(req: QueryRequest) ?[]const u8 {
+    if (req.callee.len > 0) return universal.split_callee_parts(req.callee).leaf;
+    if (req.callees.len == 1 and req.callees[0].len > 0) {
+        return universal.split_callee_parts(req.callees[0]).leaf;
+    }
+    const w = req.where orelse return null;
+    if (w != .object) return null;
+    const cols = [_][]const u8{ "name", "leaf", "callee" };
+    for (cols) |col| {
+        const cv = w.object.get(col) orelse continue;
+        if (cv == .string and cv.string.len > 0) {
+            return universal.split_callee_parts(cv.string).leaf;
+        }
+        if (cv == .object) {
+            if (cv.object.get("eq")) |eqv| {
+                if (eqv == .string and eqv.string.len > 0) {
+                    return universal.split_callee_parts(eqv.string).leaf;
+                }
+            }
+        }
+    }
+    return null;
 }
 
 fn join_notes(arena: Allocator, a: []const u8, b: []const u8) Allocator.Error![]const u8 {
@@ -1728,16 +1966,45 @@ fn join_notes(arena: Allocator, a: []const u8, b: []const u8) Allocator.Error![]
     return arena.print("{s}\n{s}", .{ a, b });
 }
 
-fn ref_into_row(arena: Allocator, path: []const u8, ref: universal.RefRow) Allocator.Error!Row {
+fn ref_into_row(
+    arena: Allocator,
+    path: []const u8,
+    ref: universal.RefRow,
+    target: []const u8,
+    via: Via,
+) Allocator.Error!Row {
     var row: Row = .empty;
     try row.put(arena, "path", .{ .string = path });
     try row.put(arena, "line", .{ .int = ref.line });
+    try row.put(arena, "target", .{ .string = target });
+    try row.put(arena, "via", .{ .string = @tagName(via) });
     try row.put(arena, "name", .{ .string = try arena.dupe(u8, ref.name) });
     try row.put(arena, "enclosing", .{ .string = try arena.dupe(u8, ref.enclosing) });
     try row.put(arena, "enclosing_type", .{ .string = try arena.dupe(u8, ref.enclosing_type) });
     try row.put(arena, "kind", .{ .string = @tagName(ref.kind) });
     try row.put(arena, "text", .{ .string = try arena.dupe(u8, ref.text) });
     try row.put(arena, "test_block", repo_query.block_cell(ref.test_block));
+    try row.put(arena, "dir", .{ .string = repo_query.file_dir(path) });
+    return row;
+}
+
+fn caller_into_row(
+    arena: Allocator,
+    path: []const u8,
+    call: universal.CallRow,
+    target: ?[]const u8,
+    via: Via,
+) Allocator.Error!Row {
+    var row: Row = .empty;
+    try row.put(arena, "path", .{ .string = path });
+    try row.put(arena, "line", .{ .int = call.line });
+    try row.put(arena, "enclosing", .{ .string = try arena.dupe(u8, call.enclosing) });
+    try row.put(arena, "enclosing_type", .{ .string = try arena.dupe(u8, call.enclosing_type) });
+    try row.put(arena, "callee", .{ .string = try arena.dupe(u8, call.callee) });
+    try row.put(arena, "target", if (target) |text| .{ .string = text } else .null);
+    try row.put(arena, "via", .{ .string = @tagName(via) });
+    try row.put(arena, "test_block", repo_query.block_cell(call.test_block));
+    try row.put(arena, "text", .{ .string = try arena.dupe(u8, call.text) });
     try row.put(arena, "dir", .{ .string = repo_query.file_dir(path) });
     return row;
 }
@@ -1887,10 +2154,13 @@ const ExtractWant = struct {
     highlighter: ?*Highlighter = null,
     /// The declared types are read only in a file with a call to a name in it.
     index: ?*const IntoIndex = null,
+    /// Precomputed candidate ref names from `index` when `.read == .refs`.
+    ref_names: ?*const std.hash_map.String(void) = null,
     /// Preloaded import config for runtime-overridable alias extraction.
     import_cfg: ?*const import_config.ImportConfig = null,
     fn needs_types(want: ExtractWant, calls: []const universal.CallRow) bool {
         const index = want.index orelse return false;
+        if (want.read == .refs) return index.inside.count() > 0;
         for (calls) |call| {
             const parts = universal.split_callee_parts(call.callee);
             if (parts.receiver.len > 0 and index.inside.contains(parts.leaf)) return true;
@@ -2162,16 +2432,35 @@ fn extract_calls_with_parser(
                 );
             }
             if (want.read == .refs) {
-                if (result.facts.bindings.len == 0) return result;
-                var names: std.hash_map.String(void) = .empty;
-                for (result.facts.bindings) |binding| try names.put(arena, binding.name, {});
+                const base_names = want.ref_names;
+                var extra_names: std.hash_map.String(void) = .empty;
+                for (result.facts.bindings) |b| {
+                    if (b.name.len > 0 and
+                        (base_names == null or !base_names.?.contains(b.name)))
+                    {
+                        try extra_names.put(arena, b.name, {});
+                    }
+                }
+                for (result.facts.aliases) |a| {
+                    if (a.name.len > 0 and
+                        (base_names == null or !base_names.?.contains(a.name)))
+                    {
+                        try extra_names.put(arena, a.name, {});
+                    }
+                }
+                const base_count: u32 = if (base_names) |bn| bn.count() else 0;
+                if (base_count == 0 and extra_names.count() == 0) return result;
                 const refs = try universal.extract_refs_filtered_status_with_config(
                     arena,
                     path,
                     bounded,
                     tree,
                     defs,
-                    .{ .names = &.{""}, .name_set = &names },
+                    .{
+                        .names = &.{""},
+                        .name_set = if (base_count > 0) base_names else null,
+                        .extra_name_set = if (extra_names.count() > 0) &extra_names else null,
+                    },
                     want.import_cfg,
                 );
                 result.refs = refs.rows;

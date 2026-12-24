@@ -138,6 +138,11 @@ const REFS_COLS = [_]ColDef{
     .{ .name = "test_block", .ty = .bool },
     .{ .name = "dir", .ty = .str },
 };
+/// `symbols{kind="refs", into=...}`.
+const REFS_INTO_COLS = REFS_COLS ++ [_]ColDef{
+    .{ .name = "target", .ty = .str },
+    .{ .name = "via", .ty = .str },
+};
 
 const IMPORTS_COLS = [_]ColDef{
     .{ .name = "path", .ty = .str },
@@ -160,6 +165,19 @@ const CALLERS_COLS = [_]ColDef{
     .{ .name = "callee", .ty = .str },
     .{ .name = "test_block", .ty = .bool },
     .{ .name = "snippet", .ty = .str },
+    .{ .name = "text", .ty = .str },
+    .{ .name = "dir", .ty = .str },
+};
+/// `symbols{kind="callers", into=...}`.
+const CALLERS_INTO_COLS = [_]ColDef{
+    .{ .name = "path", .ty = .str },
+    .{ .name = "line", .ty = .int },
+    .{ .name = "enclosing", .ty = .str },
+    .{ .name = "enclosing_type", .ty = .str },
+    .{ .name = "callee", .ty = .str },
+    .{ .name = "target", .ty = .str },
+    .{ .name = "via", .ty = .str },
+    .{ .name = "test_block", .ty = .bool },
     .{ .name = "text", .ty = .str },
     .{ .name = "dir", .ty = .str },
 };
@@ -317,11 +335,17 @@ const Checker = struct {
                     else
                         .{ .closed = &CALLS_COLS };
                 } else if (std.mem.eql(u8, ks, "refs")) {
-                    base = .{ .closed = &REFS_COLS };
+                    base = if (self.table_field(arg0, "into") != null)
+                        .{ .closed = &REFS_INTO_COLS }
+                    else
+                        .{ .closed = &REFS_COLS };
                 } else if (std.mem.eql(u8, ks, "imports")) {
                     base = .{ .closed = &IMPORTS_COLS };
                 } else if (std.mem.eql(u8, ks, "callers")) {
-                    base = .{ .closed = &CALLERS_COLS };
+                    base = if (self.table_field(arg0, "into") != null)
+                        .{ .closed = &CALLERS_INTO_COLS }
+                    else
+                        .{ .closed = &CALLERS_COLS };
                 } else {
                     return .unknown;
                 }

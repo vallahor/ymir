@@ -789,6 +789,28 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!
             return .{ .text = rule.text, .details_json = rule.details, .failed = rule.failed };
         }
     }
+    if (std.mem.eql(u8, name, "query") and std.mem.find(u8, args, "\"into\":\"kit\"") != null) {
+        if (std.mem.find(u8, args, "\"from\":\"refs\"") != null) {
+            return .{
+                .text = "summary: refs",
+                .details_json = "{\"rows\":[{\"path\":\"app.zig\",\"line\":2," ++
+                    "\"name\":\"Context\",\"enclosing\":\"run\",\"enclosing_type\":\"\"," ++
+                    "\"kind\":\"use\",\"target\":\"kit/ctx.Context\",\"via\":\"import\"," ++
+                    "\"text\":\"mod.Context\",\"dir\":\".\"}]," ++
+                    "\"count\":1,\"total\":1,\"more\":false}",
+            };
+        }
+        if (std.mem.find(u8, args, "\"from\":\"callers\"") != null) {
+            return .{
+                .text = "summary: callers",
+                .details_json = "{\"rows\":[{\"path\":\"app.zig\",\"line\":5," ++
+                    "\"enclosing\":\"run\",\"enclosing_type\":\"Worker\"," ++
+                    "\"callee\":\"kit.send\",\"target\":\"kit/ops.send\"," ++
+                    "\"via\":\"import\",\"text\":\"kit.send()\",\"dir\":\".\"}]," ++
+                    "\"count\":1,\"total\":1,\"more\":false}",
+            };
+        }
+    }
     // As the host tool: its refusal of the arguments, else a JSON result with its text.
     if (std.mem.eql(u8, name, "git_state")) {
         const tool = try state_tool.call(arena, testing.io, null, "/", args);
@@ -7511,4 +7533,86 @@ test "codemode regex payload features: unicode props, lookbehind, inline flags, 
         "café,naïve,αλφα,résumé|TOKEN:abc123,secret:xyz9|12.34.56|swap(b, a) swap(y, x)#2|src/ab12.zig,src/f00d_ok.zig|1:0:2|2026/12/20,2025/01/05|true",
         res.text,
     );
+}
+
+test "codemode helpers: symbols callers/refs into= schema validation and dispatch" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const query_tools = TOOLS ++ [_]Tool{
+        .{ .name = "query", .description = "", .schema_json = "{}", .effect = .read },
+    };
+    var fake: Fake = .{ .arena = arena, .tools = &query_tools };
+
+    const ok_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\return symbols{kind="callers", name="send", into="kit"}
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("callers into err: {s}\n", .{ok_res.text});
+    try testing.expect(!ok_res.failed);
+    try testing.expect(std.mem.find(u8, fake.calls.items, "\"from\":\"callers\"") != null);
+    try testing.expect(std.mem.find(u8, fake.calls.items, "\"callee\":\"send\"") != null);
+    try testing.expect(std.mem.find(u8, fake.calls.items, "\"into\":\"kit\"") != null);
+
+    var fake2: Fake = .{ .arena = arena, .tools = &query_tools };
+    const bad_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake2.catalog(),
+        \\return symbols{kind="defs", into="kit"}
+    ,
+        .{ .stop = &stop },
+    );
+    try testing.expect(bad_res.failed);
+    try testing.expect(std.mem.find(u8, bad_res.text, "\"callers\"") != null);
+    // Schema validation passes for refs+into and callers+into column pipelines.
+    var fake3: Fake = .{ .arena = arena, .tools = &query_tools };
+    const refs_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake3.catalog(),
+        \\local a = symbols{kind="refs", into="kit"}
+        \\  :where{via="import"}:select{"name", "target", "via"}
+        \\local b = symbols{kind="refs", into="kit"}:agg("target", {n="count"})
+        \\local c = symbols{kind="callers", into="kit", name="send"}:select{
+        \\  "enclosing", "enclosing_type", "target", "via"
+        \\}
+        \\return {a=a, b=b, c=c}
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("refs/callers into pipeline err: {s}\n", .{refs_res.text});
+    try testing.expect(!refs_res.failed);
+    try testing.expect(std.mem.find(u8, fake3.calls.items, "\"from\":\"refs\"") != null);
+    try testing.expect(std.mem.find(u8, fake3.calls.items, "\"from\":\"callers\"") != null);
+
+    // Without into=, schema_check must still reject `via` on refs and `target` on callers.
+    var fake4: Fake = .{ .arena = arena, .tools = &query_tools };
+    const bad_refs = try codemode.run(
+        testing.allocator,
+        arena,
+        fake4.catalog(),
+        \\return symbols{kind="refs"}:where{via="import"}
+    ,
+        .{ .stop = &stop },
+    );
+    try testing.expect(bad_refs.failed);
+    try testing.expect(std.mem.find(u8, bad_refs.text, "via") != null);
+
+    var fake5: Fake = .{ .arena = arena, .tools = &query_tools };
+    const bad_callers = try codemode.run(
+        testing.allocator,
+        arena,
+        fake5.catalog(),
+        \\return symbols{kind="callers", name="send"}:select{"enclosing","target"}
+    ,
+        .{ .stop = &stop },
+    );
+    try testing.expect(bad_callers.failed);
+    try testing.expect(std.mem.find(u8, bad_callers.text, "target") != null);
 }

@@ -1443,3 +1443,116 @@ test "universal: extract_calls_with_config applies runtime alias_rules override"
     }
     try std.testing.expect(saw_run);
 }
+test "universal: NameFilter extra_name_set and AST ref member qualifiers" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. NameFilter checks base name_set + small per-file extra_name_set without copying.
+    var base: std.hash_map.String(void) = .empty;
+    try base.put(arena, "Context", {});
+    var extra: std.hash_map.String(void) = .empty;
+    try extra.put(arena, "local_alias", {});
+    const filter: universal.NameFilter = .{
+        .names = &.{""},
+        .name_set = &base,
+        .extra_name_set = &extra,
+    };
+    try std.testing.expect(filter.matches("Context"));
+    try std.testing.expect(filter.matches("local_alias"));
+    try std.testing.expect(!filter.matches("unrelated"));
+
+    // 2. Rust return type `-> Context` is bare; `kit::Context` is qualified; comment `.` ignored.
+    {
+        const src =
+            \\use crate::kit::{Context, send};
+            \\// Trailing period in comment.
+            \\pub fn make() -> Context {
+            \\    send(1);
+            \\    let _ = kit::Context;
+            \\    let _ = obj.inner.Context;
+            \\    let _ = get_obj().Context;
+            \\}
+            \\
+        ;
+        const tree = universal.parse_tree(.rust, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const res = try universal.extract_refs_filtered_status_with_config(
+            arena,
+            "app.rs",
+            src,
+            tree,
+            &.{},
+            .{},
+            null,
+        );
+        var saw_return_ctx = false;
+        var saw_comment_send = false;
+        var saw_scoped_ctx = false;
+        var saw_nested_ctx = false;
+        var saw_call_ctx = false;
+        for (res.rows) |r| {
+            if (r.line == 3 and std.mem.eql(u8, r.name, "Context")) {
+                try std.testing.expect(!r.is_member);
+                try std.testing.expectEqualStrings("", r.qualifier);
+                saw_return_ctx = true;
+            } else if (r.line == 4 and std.mem.eql(u8, r.name, "send")) {
+                try std.testing.expect(!r.is_member);
+                try std.testing.expectEqualStrings("", r.qualifier);
+                saw_comment_send = true;
+            } else if (r.line == 5 and std.mem.eql(u8, r.name, "Context")) {
+                try std.testing.expect(r.is_member);
+                try std.testing.expectEqualStrings("kit", r.qualifier);
+                saw_scoped_ctx = true;
+            } else if (r.line == 6 and std.mem.eql(u8, r.name, "Context")) {
+                try std.testing.expect(r.is_member);
+                try std.testing.expectEqualStrings("obj.inner", r.qualifier);
+                saw_nested_ctx = true;
+            } else if (r.line == 7 and std.mem.eql(u8, r.name, "Context")) {
+                try std.testing.expect(r.is_member);
+                try std.testing.expectEqualStrings("", r.qualifier);
+                saw_call_ctx = true;
+            }
+        }
+        try std.testing.expect(
+            saw_return_ctx and saw_comment_send and saw_scoped_ctx and
+                saw_nested_ctx and saw_call_ctx,
+        );
+    }
+
+    // 3. Python return annotation `-> Context:` is bare and comment `.` does not qualify `send`.
+    {
+        const src =
+            \\from kit import Context, send
+            \\# Call helper.
+            \\def make() -> Context:
+            \\    send(1)
+            \\
+        ;
+        const tree = universal.parse_tree(.python, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const res = try universal.extract_refs_filtered_status_with_config(
+            arena,
+            "app.py",
+            src,
+            tree,
+            &.{},
+            .{},
+            null,
+        );
+        var saw_return_ctx = false;
+        var saw_comment_send = false;
+        for (res.rows) |r| {
+            if (r.line == 3 and std.mem.eql(u8, r.name, "Context")) {
+                try std.testing.expect(!r.is_member);
+                try std.testing.expectEqualStrings("", r.qualifier);
+                saw_return_ctx = true;
+            } else if (r.line == 4 and std.mem.eql(u8, r.name, "send")) {
+                try std.testing.expect(!r.is_member);
+                try std.testing.expectEqualStrings("", r.qualifier);
+                saw_comment_send = true;
+            }
+        }
+        try std.testing.expect(saw_return_ctx and saw_comment_send);
+    }
+}

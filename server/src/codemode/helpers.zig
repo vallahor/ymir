@@ -1788,10 +1788,11 @@ fn normalize_symbols_args(ev: *Eval, t: TableId) LuaFailure!void {
             );
         }
         switch (kind) {
-            .calls, .imports, .refs => {},
+            .calls, .callers, .imports, .refs => {},
             else => return eval.throw_at_caller(ev, try ev.arena.print(
                 "symbols{{}}: into= does not go with kind=\"{t}\"; use " ++
-                    "symbols{{kind=\"calls\", into=\"{s}\"}}, or kind=\"imports\" or \"refs\"",
+                    "symbols{{kind=\"calls\", into=\"{s}\"}}, or kind=\"callers\", " ++
+                    "\"imports\", or \"refs\"",
                 .{ kind, value.as_str(&ev.o, into_val) },
             )),
         }

@@ -20254,6 +20254,19 @@ test "codemode: symbols{into=...} pushdown vs Lua parity, schema_check, and vali
     const bad_col = try tree.stream("return symbols{kind=\"calls\"}:where{via=\"import\"}");
     try testing.expect(bad_col.failed);
     try expect_has(bad_col.text, "via");
+    // Real end-to-end refs+into and callers+into with schema_check and column projection.
+    const refs_callers = try tree.stream(
+        \\local r = symbols{kind="refs", path="app.ts", into="kit"}
+        \\  :where{via="import"}:select{"name", "target", "via"}
+        \\local c = symbols{kind="callers", path="app.ts", into="kit", name="helper"}
+        \\  :select{"enclosing", "enclosing_type", "target", "via"}
+        \\return {rn = r:count(), cn = c:count(), ct = c[1].target, cv = c[1].via}
+    );
+    errdefer std.debug.print("refs/callers e2e err: {s}\n", .{refs_callers.text});
+    try testing.expect(!refs_callers.failed);
+    try expect_has(refs_callers.text, "cn: 1");
+    try expect_has(refs_callers.text, "ct: kit/box.helper");
+    try expect_has(refs_callers.text, "cv: import");
 }
 
 test "codemode grep: enclosing_type works in where, agg, and select with pushdown/Lua parity" {
