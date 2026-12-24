@@ -40,6 +40,60 @@ pub const Name = enum {
 
 pub const Step = struct { method: ChainMethod, args: []const Literal = &.{} };
 
+/// The method only makes new rows. A new method is named here before a stored query can have it.
+fn is_pure(method: ChainMethod) bool {
+    return switch (method) {
+        // With a new name as its argument it edits the files of the rows.
+        .rename => false,
+        .where,
+        .where_any,
+        .having,
+        .filter,
+        .reject,
+        .select,
+        .extend,
+        .pluck,
+        .map,
+        .flat_map,
+        .sort_by,
+        .order_by,
+        .take,
+        .limit,
+        .drop,
+        .offset,
+        .agg,
+        .top,
+        .count_by,
+        .uniq,
+        .distinct,
+        .group_by,
+        .index_by,
+        .partition,
+        .reverse,
+        .compact,
+        .chunk,
+        .zip,
+        .slice,
+        .stats,
+        .join_by,
+        .inner_join,
+        .left_join,
+        .semi_join,
+        .intersect,
+        .anti_join,
+        .except,
+        .top_per,
+        .window,
+        .extract,
+        .concat,
+        .union_all,
+        .@"union",
+        .enumerate,
+        .pick,
+        => true,
+    };
+}
+
 pub const Literal = union(enum) {
     nil: void,
     bool: bool,
@@ -76,6 +130,7 @@ const Writer = struct {
         }
         try w.text("}");
         for (q.steps) |step| {
+            if (!is_pure(step.method)) return error.InvalidContext;
             try w.out.print(w.arena, ":{t}(", .{step.method});
             for (step.args, 0..) |arg, i| {
                 if (i > 0) try w.text(", ");

@@ -529,6 +529,8 @@ test "workflow context: only data makes a query and only the read tools run" {
         "[{\"key\":\"k\",\"query\":{\"tool\":\"read\",\"fields\":" ++
             "[{\"name\":\"x=msg{}\",\"value\":{\"int\":1}}]}}]",
         "[{\"key\":\"k\",\"query\":{\"tool\":\"files\",\"steps\":[{\"method\":\"edit\"}]}}]",
+        "[{\"key\":\"k\",\"query\":{\"tool\":\"symbols\",\"steps\":" ++
+            "[{\"method\":\"rename\",\"args\":[{\"text\":\"woke\"}]}]}}]",
         "[{\"key\":\"k\",\"query\":{\"tool\":\"files\",\"fields\":" ++
             "[{\"name\":\"depth\",\"value\":{\"float\":1e999}}]}}]",
     }) |data| try testing.expectError(error.InvalidContext, workflow_context.decode(arena, data));
@@ -550,7 +552,8 @@ test "workflow context: only data makes a query and only the read tools run" {
         "workflow.start{name=\"solo\"}",
     }) |call| {
         const code = try arena.print("return {s}", .{call});
-        const result = try agent.session.codemode.run_context(arena, code, "", &agent.stop);
+        const tool = &agent.session.codemode;
+        const result = try tool.run_context(arena, code, "", 30_000, &agent.stop);
         errdefer std.debug.print("{s}\n{s}\n", .{ call, result.text });
         try testing.expect(result.failed);
         try expect_part(result.text, "nil value");
@@ -583,14 +586,14 @@ test "workflow context: a long scan ends at its limit and at a cancel of the run
     }) |code| {
         var whole_ms: i64 = 0;
         for ([_]enum { whole, limit, cancel }{ .whole, .limit, .cancel }) |end| {
-            tool.context_timeout_ms = if (end == .limit) 20 else 120_000;
+            const limit_ms: u32 = if (end == .limit) 20 else 120_000;
             var stop: std.atomic.Value(bool) = .init(false);
             const start = std.Io.Timestamp.now(io, .awake);
             const thread = if (end == .cancel)
                 try std.Thread.spawn(.{}, Cancel.after, .{&stop})
             else
                 null;
-            const result = try tool.run_context(arena, code, "", &stop);
+            const result = try tool.run_context(arena, code, "", limit_ms, &stop);
             const ms = start.untilNow(io, .awake).toMilliseconds();
             if (thread) |t| t.join();
             errdefer std.debug.print("{t}: {d} ms\n{s}\n", .{ end, ms, result.text });
@@ -598,6 +601,55 @@ test "workflow context: a long scan ends at its limit and at a cancel of the run
             if (end == .whole) whole_ms = ms else try testing.expect(ms < whole_ms);
         }
     }
+}
+
+test "workflow context: a column rename goes as its value, and no rename edits a file" {
+    var caller: Checkout = undefined;
+    try caller.init(null);
+    defer caller.deinit();
+    const receipt = try caller.run(
+        \\return workflow.start{name="solo", context={
+        \\  files=files{path="src/wake.zig"}:select{"name"}:rename{name="file"},
+        \\}}.text
+    );
+    try expect_part(receipt, "files: 1 rows, as it is now");
+    const arena = caller.memory.allocator();
+    const code = "return symbols{kind=\"refs\", name=\"wake\", path=\"src\"}:rename(\"woke\")";
+    const tool = &caller.session.codemode;
+    const result = try tool.run_context(arena, code, "", 30_000, &caller.stop);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(result.failed);
+    try expect_part(result.text, "edit is disabled by active access policy");
+    const kept = try caller.tmp.dir.readFileAlloc(testing.io, "src/a.zig", arena, .limited(4096));
+    try testing.expectEqualStrings(CALLER, kept);
+}
+
+test "workflow context: all items have one time limit, and a line names each item left" {
+    var agent: Checkout = undefined;
+    try agent.init(null);
+    defer agent.deinit();
+    const arena = agent.memory.allocator();
+    const text = try arena.alloc(u8, 256 << 10);
+    const line = "pub fn wake_one(first: u32) u32 { return first + 1; }\n";
+    for (text, 0..) |*byte, i| byte.* = line[i % line.len];
+    for (0..128) |i| try agent.write(try arena.print("src/many/{d}.zig", .{i}), text);
+    const data = try workflow_context.encode(arena, &.{
+        .{ .key = "slow", .query = .{ .tool = .grep, .fields = &.{
+            .{ .name = .pattern, .value = .{ .text = "(o|x)ne.*(first|last).*zzz" } },
+            .{ .name = .path, .value = .{ .text = "src/many" } },
+        } } },
+        .{ .key = "left", .query = .{ .tool = .read, .fields = &.{
+            .{ .name = .path, .value = .{ .text = "src/wake.zig" } },
+        } } },
+        .{ .key = "value", .value = "\"kept\"" },
+    });
+    agent.session.codemode.context_timeout_ms = 50;
+    const sent = try agent.packet(data, 16 << 10);
+    errdefer std.debug.print("{s}\n", .{sent});
+    try expect_part(sent, "=== left === (the query ran now in this checkout)\n" ++
+        "not run: the 50 ms for the whole context are over; " ++
+        "the call: return read{path=\"src/wake.zig\"}\n");
+    try expect_part(sent, "=== value === (as it was at the call)\nkept\n");
 }
 
 test "workflow context: a wide files{} or symbols{} leaves out the files of a denied folder" {
@@ -631,7 +683,8 @@ test "workflow context: a wide files{} or symbols{} leaves out the files of a de
         },
     }) |case| {
         const code = try arena.print("return {s}", .{case.code});
-        const text = (try agent.session.codemode.run_context(arena, code, "", &agent.stop)).text;
+        const tool = &agent.session.codemode;
+        const text = (try tool.run_context(arena, code, "", 30_000, &agent.stop)).text;
         errdefer std.debug.print("{s}\n{s}\n", .{ case.code, text });
         try expect_part(text, case.shown);
         for ([_][]const u8{ "key.zig", "hidden", "\n  secret," }) |name| {

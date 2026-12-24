@@ -90,7 +90,7 @@ spec: SpecTests = .{},
 test_harness: ?*@import("../harness/harness.zig") = null,
 /// The caller is a consultant run: it never speculates.
 consultant: bool = false,
-/// The limit of one item of the workflow `context`.
+/// The limit of all items of the workflow `context` together.
 context_timeout_ms: u32 = CONTEXT_TIMEOUT_MS,
 
 /// The initial preference and the last setting published during the session.
@@ -233,7 +233,7 @@ pub fn subagent_evidence(
     return tool.start_targets(arena, mapped, stop, targets);
 }
 
-/// The time of one item of the workflow `context`: the agent starts after the last one.
+/// The time of the whole workflow `context`: the agent starts after the last item.
 const CONTEXT_TIMEOUT_MS: u32 = 30_000;
 
 /// Runs one item of the workflow `context` at the start of the agent, as a call of the agent.
@@ -242,6 +242,7 @@ pub fn run_context(
     arena: Allocator,
     code: []const u8,
     params_json: []const u8,
+    timeout_ms: u32,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!codemode.Result {
     const id = "workflow_context";
@@ -268,7 +269,7 @@ pub fn run_context(
         .stop = stop,
         .parent_call_id = id,
         .io = tool.io,
-        .timeout_ms = tool.context_timeout_ms,
+        .timeout_ms = timeout_ms,
         .gate = gate.evaluator_gate(),
         .coordination = link,
         .virtual_handles = tool.virtual_handles,

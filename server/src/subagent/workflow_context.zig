@@ -117,9 +117,23 @@ fn sections(
     if (items.len == 0) return "";
     var sources: [ITEMS_MAX][]const u8 = @splat("");
     var texts: [ITEMS_MAX][]const u8 = undefined;
-    for (items, sources[0..items.len], texts[0..items.len]) |item, *source, *text| {
-        if (item.query) |query| source.* = try workflow_query.lua_text(arena, query);
-        text.* = try render(arena, tool, item, source.*, stop);
+    const start = std.Io.Timestamp.now(tool.io, .awake);
+    // The values go first: the agent can run a query again, but only the caller has a value.
+    for ([_]bool{ false, true }) |queries| {
+        for (items, sources[0..items.len], texts[0..items.len]) |item, *source, *text| {
+            if ((item.query != null) != queries) continue;
+            if (item.query) |query| source.* = try workflow_query.lua_text(arena, query);
+            const used_ms = start.untilNow(tool.io, .awake).toMilliseconds();
+            const left_ms = tool.context_timeout_ms - used_ms;
+            text.* = if (left_ms > 0)
+                try render(arena, tool, item, source.*, @intCast(left_ms), stop)
+            else
+                try arena.print("not run: the {d} ms for the whole context are over{s}{s}", .{
+                    tool.context_timeout_ms,
+                    if (queries) "; the call: return " else "",
+                    source.*,
+                });
+        }
     }
     var shares: [ITEMS_MAX]usize = undefined;
     share(texts[0..items.len], shares[0..items.len], bytes_max);
@@ -159,6 +173,7 @@ fn render(
     tool: *AgentTool,
     item: Item,
     source: []const u8,
+    timeout_ms: u32,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error![]const u8 {
     if (source.len == 0 and item.value.len == 0) return "";
@@ -170,7 +185,7 @@ fn render(
         ""
     else
         try arena.print("{{\"value\":{s}}}", .{item.value});
-    const result = try tool.run_context(arena, code, params, stop);
+    const result = try tool.run_context(arena, code, params, timeout_ms, stop);
     const text = if (result.failed)
         try arena.print("failed: {s}; the call: return {s}", .{
             try data_helpers.compact_error_text(arena, result.text),

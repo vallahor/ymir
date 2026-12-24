@@ -672,6 +672,110 @@ test "runner process: an orchestrator on a plan step starts and ends its first t
     try testing.expectEqual(1, provider.bodies.items.len);
 }
 
+test "runner process: the workflow context is stored at the first turn and not sent again" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const checkout = try @import("../subagent/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(checkout) orelse return error.TestUnexpectedResult;
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, try arena.printSentinel(
+        "{s}/.ymir/local/project.db",
+        .{root},
+        0,
+    ), .read_write, &refusal);
+    defer db.close();
+
+    const fake = @import("../providers/fake.zig");
+    var replies: [2]fake.Reply = @splat(.{ .script = .{ .text = "done" } });
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var iso = try safe_root.IsolatedRoot.create(gpa, io);
+    defer iso.deinit(gpa, io);
+    var url: [64]u8 = undefined;
+    var env_cfg = iso.env();
+    env_cfg.extra_env = &.{
+        .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+        .{ .name = SUBAGENTS_DIR_ENV, .value = try arena.print("{s}/.ymir/local", .{root}) },
+    };
+
+    const workflow_context = @import("../subagent/workflow_context.zig");
+    const owner: SubagentRun = .{
+        .id = "yw_owner",
+        .role = .workflow,
+        .worktree = false,
+        .workflow_context = try workflow_context.encode(arena, &.{
+            .{ .key = "note", .value = "\"from the caller\"" },
+        }),
+    };
+    try subagent_db.run_put(db, arena, &owner, "s_test", null);
+    const id = "yw_agent";
+    var row: SubagentRun = .{
+        .id = id,
+        .parent = owner.id,
+        .workflow_id = owner.id,
+        .task = "Do the step.",
+        .worktree = false,
+    };
+    const session_db = try arena.printSentinel("{s}/{s}.db", .{ root, id }, 0);
+    var first_at: ?i64 = null;
+    for (0..2) |turn| {
+        if (turn == 1) row.resume_text = "Go on.";
+        try subagent_db.run_put(db, arena, &row, id, null);
+        const child = try safe_root.run_isolated(arena, io, env_cfg, .{
+            .argv = &.{
+                try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+                "--run",
+                "--subagent",
+                "--cwd",
+                checkout,
+                "--session",
+                id,
+                "--model",
+                "fake/m",
+                "--session-db",
+                session_db,
+            },
+            .cwd = .{ .path = checkout },
+            .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }) },
+        });
+        errdefer std.debug.print("turn {d}:\n{s}\n{s}\n", .{ turn, child.stdout, child.stderr });
+        try testing.expect(child.term.eql(.success));
+        var kept = try store.open(.session, session_db, .read_write, &refusal);
+        defer kept.close();
+        var message_log: @import("message_log.zig") = .{ .db = kept };
+        const at = try message_log.notice_at(workflow_context.HEAD);
+        try testing.expect(at != null);
+        if (turn == 0) first_at = at else try testing.expectEqual(first_at, at);
+    }
+    try serving.await(io);
+
+    const Request = struct { messages: []const struct { content: []const u8 = "" } };
+    try testing.expectEqual(2, provider.bodies.items.len);
+    for (provider.bodies.items) |body| {
+        const request = try codec.decode(Request, arena, body, null);
+        var packets: usize = 0;
+        for (request.messages) |message| {
+            packets += std.mem.count(u8, message.content, workflow_context.HEAD);
+        }
+        try testing.expectEqual(1, packets);
+    }
+}
+
 test "runner process: standalone claim grants without a scheduler" {
     try test_headless_claim(.empty);
 }
