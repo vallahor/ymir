@@ -428,7 +428,11 @@ test "dialogs: notify_step and notify_tick_session respect attention_only" {
     try testing.expectEqual(@as(u64, 0), w.done_at);
     try testing.expectEqual(
         dialogs.NotifyKind.none,
-        dialogs.notify_step(&w, .{ .settled = 1, .attention_only = true }, 1000 + dialogs.NOTIFY_DONE_MS + 500),
+        dialogs.notify_step(
+            &w,
+            .{ .settled = 1, .attention_only = true },
+            1000 + dialogs.NOTIFY_DONE_MS + 500,
+        ),
     );
     // Pending approval/question dialog still notifies immediately.
     try testing.expectEqual(
@@ -438,14 +442,26 @@ test "dialogs: notify_step and notify_tick_session respect attention_only" {
     // Failed turn still notifies immediately.
     try testing.expectEqual(
         dialogs.NotifyKind.failed,
-        dialogs.notify_step(&w, .{ .settled = 2, .dialogs = 1, .failed = true, .attention_only = true }, 6000),
+        dialogs.notify_step(
+            &w,
+            .{ .settled = 2, .dialogs = 1, .failed = true, .attention_only = true },
+            6000,
+        ),
     );
     // notify_tick_session suppresses done notices under attention_only.
     var w2: dialogs.NotifyWatch = .{};
     _ = dialogs.notify_tick_session(&w2, .{ .attention_only = true }, 0, "proj", "", false, null);
     try testing.expectEqual(
         @as(?dialogs.AlertNotice, null),
-        dialogs.notify_tick_session(&w2, .{ .settled = 1, .attention_only = true }, 1000, "proj", "", false, null),
+        dialogs.notify_tick_session(
+            &w2,
+            .{ .settled = 1, .attention_only = true },
+            1000,
+            "proj",
+            "",
+            false,
+            null,
+        ),
     );
     try testing.expectEqual(
         @as(?dialogs.AlertNotice, null),

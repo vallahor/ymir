@@ -300,7 +300,8 @@ pub fn prune_old_tool_outputs(
     var event_updates: std.ArrayList(PrunedEvent) = .empty;
     if (updates.items.len > 0) {
         var ev_stmt = try db.prepare(
-            "SELECT seq, data FROM event WHERE item = ?1 AND type = 'item.completed' AND length(data) >= ?2",
+            "SELECT seq, data FROM event " ++
+                "WHERE item = ?1 AND type = 'item.completed' AND length(data) >= ?2",
         );
         defer ev_stmt.finalize();
         for (updates.items) |row| {
@@ -310,7 +311,12 @@ pub fn prune_old_tool_outputs(
             while (try ev_stmt.step()) {
                 const seq = ev_stmt.column_int(0);
                 const raw = ev_stmt.column_text(1);
-                var parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch continue;
+                var parsed = std.json.parseFromSlice(
+                    std.json.Value,
+                    arena,
+                    raw,
+                    .{},
+                ) catch continue;
                 defer parsed.deinit();
                 if (parsed.value != .object) continue;
                 const item_val = parsed.value.object.getPtr("data") orelse continue;
@@ -1406,7 +1412,8 @@ test "store: fresh databases enable incremental auto_vacuum and reclaim incremen
     @memset(payload, 'A');
     try db.begin_immediate();
     var ins = try db.prepare(
-        "INSERT INTO run (id, parent, name, state, created, data) VALUES (?, 's1', 'n', 'done', 1, ?)",
+        "INSERT INTO run (id, parent, name, state, created, data) " ++
+            "VALUES (?, 's1', 'n', 'done', 1, ?)",
     );
     defer ins.finalize();
     for (0..80) |i| {
@@ -1504,29 +1511,38 @@ test "store: prune_old_tool_outputs clears oversized payloads while keeping meta
     // Row 0: large args, small output (must NOT starve pruning of later rows when rows_max = 1).
     const large_args_item = try std.fmt.allocPrint(
         arena,
-        "{{\"id\":\"t0\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{{\"tool\":\"edit\",\"args\":{{\"replace\":\"{s}\"}},\"output\":\"ok\",\"x-ymir/call_id\":\"c0\"}}}}",
+        "{{\"id\":\"t0\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"edit\",\"args\":{{\"replace\":\"{s}\"}}," ++
+            "\"output\":\"ok\",\"x-ymir/call_id\":\"c0\"}}}}",
         .{big_args},
     );
-    // Row 1: real session.Writer wire.Item in item.data and double-wrapped wire.Event in event.data.
+    // Row 1: real session.Writer wire.Item in item.data and wrapped wire.Event in event.data.
     const item_json = try std.fmt.allocPrint(
         arena,
-        "{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{{\"tool\":\"bash\",\"args\":{{\"command\":\"ls\"}},\"output\":\"{s}\",\"x-ymir/call_id\":\"c1\",\"duration_ms\":42}}}}",
+        "{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"bash\",\"args\":{{\"command\":\"ls\"}}," ++
+            "\"output\":\"{s}\",\"x-ymir/call_id\":\"c1\",\"duration_ms\":42}}}}",
         .{big_out},
     );
     const event_json = try std.fmt.allocPrint(
         arena,
-        "{{\"seq\":1,\"session\":\"sess-old\",\"turn\":\"u1\",\"item\":\"t1\",\"type\":\"item.completed\",\"data\":{s}}}",
+        "{{\"seq\":1,\"session\":\"sess-old\",\"turn\":\"u1\",\"item\":\"t1\"," ++
+            "\"type\":\"item.completed\",\"data\":{s}}}",
         .{item_json},
     );
-    // Row 2: oversized result-only payload (no output field) to exercise map insertion under parsed.arena.
+    // Row 2: oversized result-only payload (no output field) to exercise map insertion.
     const res_only_item = try std.fmt.allocPrint(
         arena,
-        "{{\"id\":\"t2\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{{\"tool\":\"read\",\"args\":{{}},\"result\":\"{s}\",\"x-ymir/call_id\":\"c2\"}}}}",
+        "{{\"id\":\"t2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"read\",\"args\":{{}}," ++
+            "\"result\":\"{s}\",\"x-ymir/call_id\":\"c2\"}}}}",
         .{big_out},
     );
 
     {
-        var ins_item = try db.prepare("INSERT INTO item (id, seq, kind, data) VALUES (?1, ?2, 'tool_call', ?3)");
+        var ins_item = try db.prepare(
+            "INSERT INTO item (id, seq, kind, data) VALUES (?1, ?2, 'tool_call', ?3)",
+        );
         defer ins_item.finalize();
         try ins_item.bind_text(1, "t0");
         try ins_item.bind_int(2, 1);
@@ -1547,7 +1563,8 @@ test "store: prune_old_tool_outputs clears oversized payloads while keeping meta
     }
     {
         var ins_ev = try db.prepare(
-            "INSERT INTO event (type, turn, item, author, at, data) VALUES ('item.completed', 'u1', 't1', 'assistant', ?, ?)",
+            "INSERT INTO event (type, turn, item, author, at, data) " ++
+                "VALUES ('item.completed', 'u1', 't1', 'assistant', ?, ?)",
         );
         defer ins_ev.finalize();
         try ins_ev.bind_int(1, old_ms);

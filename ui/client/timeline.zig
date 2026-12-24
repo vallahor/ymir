@@ -2783,37 +2783,68 @@ test "timeline: live args item.delta streams into pending tool_call row before e
     var timeline: Timeline = .init(testing.allocator);
     defer timeline.deinit();
 
-    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"seq":1,"session":"s","type":"item.started","data":{"id":"t_1","kind":"tool_call","status":"running","data":{"tool":"edit","args":{},"x-ymir/pending":true,"x-ymir/call_id":"c1"}}}
+    try testing.expectEqual(.applied, try apply_text(
+        &timeline,
+        arena,
+        "{\"seq\":1,\"session\":\"s\",\"type\":\"item.started\"," ++
+            "\"data\":{\"id\":\"t_1\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+            "\"data\":{\"tool\":\"edit\",\"args\":{}," ++
+            "\"x-ymir/pending\":true,\"x-ymir/call_id\":\"c1\"}}}",
     ));
     try testing.expectEqual(@as(u32, 1), timeline.row_count());
     try testing.expectEqual(State.pending, timeline.row(0).state);
     try testing.expectEqualStrings("{}", timeline.row(0).extra);
 
     // Live arg deltas replace the initial "{}" placeholder and grow incrementally.
-    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"seq":2,"session":"s","type":"item.delta","data":{"item":"t_1","field":"args","offset":0,"text":"{\"path\":\"a.zig\","}}
+    try testing.expectEqual(.applied, try apply_text(
+        &timeline,
+        arena,
+        "{\"seq\":2,\"session\":\"s\",\"type\":\"item.delta\"," ++
+            "\"data\":{\"item\":\"t_1\",\"field\":\"args\",\"offset\":0," ++
+            "\"text\":\"{\\\"path\\\":\\\"a.zig\\\",\"}}",
     ));
     try testing.expectEqualStrings("{\"path\":\"a.zig\",", timeline.row(0).extra);
 
-    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"seq":3,"session":"s","type":"item.delta","data":{"item":"t_1","field":"args","offset":16,"text":"\"replace\":\"ok\"}"}}
+    try testing.expectEqual(.applied, try apply_text(
+        &timeline,
+        arena,
+        "{\"seq\":3,\"session\":\"s\",\"type\":\"item.delta\"," ++
+            "\"data\":{\"item\":\"t_1\",\"field\":\"args\",\"offset\":16," ++
+            "\"text\":\"\\\"replace\\\":\\\"ok\\\"}\"}}",
     ));
-    try testing.expectEqualStrings("{\"path\":\"a.zig\",\"replace\":\"ok\"}", timeline.row(0).extra);
+    try testing.expectEqualStrings(
+        "{\"path\":\"a.zig\",\"replace\":\"ok\"}",
+        timeline.row(0).extra,
+    );
 
     // Transition to running keeps the row and updates to canonical args.
-    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"seq":4,"session":"s","type":"item.started","data":{"id":"t_1","kind":"tool_call","status":"running","data":{"tool":"edit","args":{"path":"a.zig","replace":"ok"},"x-ymir/call_id":"c1"}}}
+    try testing.expectEqual(.applied, try apply_text(
+        &timeline,
+        arena,
+        "{\"seq\":4,\"session\":\"s\",\"type\":\"item.started\"," ++
+            "\"data\":{\"id\":\"t_1\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+            "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.zig\",\"replace\":\"ok\"}," ++
+            "\"x-ymir/call_id\":\"c1\"}}}",
     ));
     try testing.expectEqual(@as(u32, 1), timeline.row_count());
     try testing.expectEqual(State.running, timeline.row(0).state);
-    try testing.expectEqualStrings("{\"path\":\"a.zig\",\"replace\":\"ok\"}", timeline.row(0).extra);
+    try testing.expectEqualStrings(
+        "{\"path\":\"a.zig\",\"replace\":\"ok\"}",
+        timeline.row(0).extra,
+    );
     // Non-tool rows ignore field="args" deltas without corrupting extra.
-    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"seq":5,"session":"s","type":"item.started","data":{"id":"a_1","kind":"agent_message","status":"running","data":{"text":"hi"}}}
+    try testing.expectEqual(.applied, try apply_text(
+        &timeline,
+        arena,
+        "{\"seq\":5,\"session\":\"s\",\"type\":\"item.started\"," ++
+            "\"data\":{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"running\"," ++
+            "\"data\":{\"text\":\"hi\"}}}",
     ));
-    try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
-        \\{"seq":6,"session":"s","type":"item.delta","data":{"item":"a_1","field":"args","offset":0,"text":"bad"}}
+    try testing.expectEqual(.ignored, try apply_text(
+        &timeline,
+        arena,
+        "{\"seq\":6,\"session\":\"s\",\"type\":\"item.delta\"," ++
+            "\"data\":{\"item\":\"a_1\",\"field\":\"args\",\"offset\":0,\"text\":\"bad\"}}",
     ));
     try testing.expectEqualStrings("", timeline.row(1).extra);
 }

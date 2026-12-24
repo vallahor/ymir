@@ -6298,7 +6298,11 @@ const Collect = struct {
             now_ns -| call.last_delta_ns >= TOOL_ARGS_DELTA_MIN_NS;
         if (!due) return;
         const chunk = call.streamed.items[call.emitted_args_len..];
-        var item = try Item.copy(collect.native.gpa, .tool_args_delta, &.{ call.id, call.name, chunk });
+        var item = try Item.copy(
+            collect.native.gpa,
+            .tool_args_delta,
+            &.{ call.id, call.name, chunk },
+        );
         item.offset = call.emitted_args_len;
         try collect.native.push(item);
         call.emitted_args_len = call.streamed.items.len;
@@ -6306,7 +6310,10 @@ const Collect = struct {
         collect.native.wake.call();
     }
 
-    fn abort_streamed_tools(collect: *Collect, reason: []const u8) error{ OutOfMemory, QueueFull }!void {
+    fn abort_streamed_tools(
+        collect: *Collect,
+        reason: []const u8,
+    ) error{ OutOfMemory, QueueFull }!void {
         var last_streamed: ?usize = null;
         for (collect.calls[0..collect.call_count], 0..) |call, index| {
             if (call.emitted_args_len > 0) last_streamed = index;
@@ -6402,7 +6409,8 @@ const Collect = struct {
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index != end.index) continue;
                     if (collect.stream and call.id.len > 0 and call.name.len > 0 and
-                        call.emitted_args_len > 0 and call.streamed.items.len > call.emitted_args_len)
+                        call.emitted_args_len > 0 and
+                        call.streamed.items.len > call.emitted_args_len)
                     {
                         try collect.maybe_push_tool_args_delta(call, true);
                     }
@@ -8552,7 +8560,10 @@ test "agent: Collect throttles and flushes live tool_args_delta before tool_end"
     try testing.expectEqual(@as(usize, 1), native.queue.items.len);
 
     // Final tool_end flushes the buffered tail.
-    try collect.take(.{ .tool_end = .{ .index = 0, .text = "{\"path\":\"a.zig\",\"replace\":\"x\"}" } });
+    try collect.take(.{ .tool_end = .{
+        .index = 0,
+        .text = "{\"path\":\"a.zig\",\"replace\":\"x\"}",
+    } });
     try testing.expectEqual(@as(usize, 2), native.queue.items.len);
 
     const first = native.queue.items[0].output();
@@ -8567,7 +8578,7 @@ test "agent: Collect throttles and flushes live tool_args_delta before tool_end"
     try testing.expectEqual(@as(usize, "{\"path\":\"a.zig\",".len), second.tool_args_delta.offset);
     try testing.expectEqualStrings("\"replace\":\"x\"", second.tool_args_delta.text);
 
-    // Mid-stream retry (end_attempt) closes pending streamed tool calls and signals message boundary.
+    // Mid-stream retry (end_attempt) closes pending streamed tool calls cleanly.
     try collect.end_attempt();
     try testing.expectEqual(@as(usize, 3), native.queue.items.len);
     const aborted = native.queue.items[2].output();

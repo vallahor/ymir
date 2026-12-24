@@ -571,10 +571,15 @@ test "mcp cli: edit merges partial JSON in place and revokes trust" {
     try environ.put("HOME", home);
 
     const flag = "--project";
-    const initial = "{\"transport\":\"http\",\"url\":\"https://example.com/mcp\",\"headers\":{\"Authorization\":\"TOK_1\"}}";
-    try testing.expectEqual(@as(u8, 0), (try call(arena, &environ, &.{ "install", "web", initial, flag, project })).code);
-    try testing.expectEqual(@as(u8, 0), (try call(arena, &environ, &.{ "trust", "web", flag, project })).code);
-    try testing.expectEqual(@as(u8, 0), (try call(arena, &environ, &.{ "enable", "web", flag, project })).code);
+    const initial =
+        "{\"transport\":\"http\",\"url\":\"https://example.com/mcp\"," ++
+        "\"headers\":{\"Authorization\":\"TOK_1\"}}";
+    const r_inst = try call(arena, &environ, &.{ "install", "web", initial, flag, project });
+    try testing.expectEqual(@as(u8, 0), r_inst.code);
+    const r_tr = try call(arena, &environ, &.{ "trust", "web", flag, project });
+    try testing.expectEqual(@as(u8, 0), r_tr.code);
+    const r_en = try call(arena, &environ, &.{ "enable", "web", flag, project });
+    try testing.expectEqual(@as(u8, 0), r_en.code);
 
     // Partial edit updates only headers and revokes trust/enabled.
     const edited = try call(arena, &environ, &.{
@@ -591,6 +596,10 @@ test "mcp cli: edit merges partial JSON in place and revokes trust" {
     }, edited);
 
     // Unknown server returns exit 1.
-    const unknown = try call(arena, &environ, &.{ "edit", "nope", "{\"url\":\"https://example.com/v2\"}", flag, project });
+    const unknown = try call(
+        arena,
+        &environ,
+        &.{ "edit", "nope", "{\"url\":\"https://example.com/v2\"}", flag, project },
+    );
     try testing.expectEqual(@as(u8, 1), unknown.code);
 }

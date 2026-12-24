@@ -1134,5 +1134,8 @@ test "ask card: collect_typed_text returns empty when nothing typed and preserve
 
     try screen.t.press_key(.escape, .none);
     try screen.settle();
-    try testing.expectEqualStrings("existing draft\ncustom answer note", screen.app.composer.text());
+    try testing.expectEqualStrings(
+        "existing draft\ncustom answer note",
+        screen.app.composer.text(),
+    );
 }

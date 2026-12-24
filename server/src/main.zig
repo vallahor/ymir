@@ -14,7 +14,7 @@ const USAGE =
     \\       ymir-server prompts export|check|trust [--user|--project] [--root DIR] [--state DIR]
     \\       ymir-server pool [--state DIR] <action> [ARG...]
     \\       ymir-server storage-cleanup DIR [--prune-tools [DAYS]]
-    \\       ymir-server usage [--window 24h|7d|30d|90d|all] [--group model|day|hour|project|session|provider] [--scope global|project] [--project DIR] [--state DIR] [--json]
+    \\       ymir-server usage [--window W] [--group G] [--scope S] [--project DIR] [--json]
     \\       ymir-server vault set|list|delete|grant|revoke|status [ARG...] (vault help)
     \\       ymir-server mcp ... (mcp --help)
     \\       ymir-server --mcp-stdio SOCKET

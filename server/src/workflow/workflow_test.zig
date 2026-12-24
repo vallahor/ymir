@@ -7401,17 +7401,18 @@ test "project_workflows: is_template_path_for_name and is_template_name cover al
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    try testing.expect(project_workflows.is_template_path_for_name(".ymir/workflows/zig_lane.zon", "zig_lane"));
-    try testing.expect(project_workflows.is_template_path_for_name("./.ymir/workflows/zig_lane.lua", "zig_lane"));
-    try testing.expect(project_workflows.is_template_path_for_name("~/.ymir/workflows/my_wf.zon", "my_wf"));
-    try testing.expect(project_workflows.is_template_path_for_name("bundled:lane.zon", "lane"));
-    try testing.expect(!project_workflows.is_template_path_for_name(".ymir/workflows/zig_lane.zon", "other"));
-    try testing.expect(!project_workflows.is_template_path_for_name("workflows/deploy.lua", "deploy"));
-    try testing.expect(!project_workflows.is_template_path_for_name("", "zig_lane"));
-    try testing.expect(!project_workflows.is_template_path_for_name(".ymir/workflows/sub/foo.lua", "sub/foo"));
-    try testing.expect(!project_workflows.is_template_path_for_name("./bundled:lane.zon", "lane"));
-    try testing.expect(!project_workflows.is_template_path_for_name("./~/.ymir/workflows/my_wf.lua", "my_wf"));
-    try testing.expect(!project_workflows.is_template_path_for_name("bundled:bogus.zon", "bogus"));
+    const check_path = project_workflows.is_template_path_for_name;
+    try testing.expect(check_path(".ymir/workflows/zig_lane.zon", "zig_lane"));
+    try testing.expect(check_path("./.ymir/workflows/zig_lane.lua", "zig_lane"));
+    try testing.expect(check_path("~/.ymir/workflows/my_wf.zon", "my_wf"));
+    try testing.expect(check_path("bundled:lane.zon", "lane"));
+    try testing.expect(!check_path(".ymir/workflows/zig_lane.zon", "other"));
+    try testing.expect(!check_path("workflows/deploy.lua", "deploy"));
+    try testing.expect(!check_path("", "zig_lane"));
+    try testing.expect(!check_path(".ymir/workflows/sub/foo.lua", "sub/foo"));
+    try testing.expect(!check_path("./bundled:lane.zon", "lane"));
+    try testing.expect(!check_path("./~/.ymir/workflows/my_wf.lua", "my_wf"));
+    try testing.expect(!check_path("bundled:bogus.zon", "bogus"));
 
     var ws_tmp = testing.tmpDir(.{});
     defer ws_tmp.cleanup();
@@ -7435,9 +7436,10 @@ test "project_workflows: is_template_path_for_name and is_template_name cover al
     const ws_path = try arena.print(".zig-cache/tmp/{s}", .{&ws_tmp.sub_path});
     const home_path = try arena.print(".zig-cache/tmp/{s}", .{&home_tmp.sub_path});
 
-    try testing.expect(try project_workflows.is_template_name(gpa, io, ws_path, home_path, "zig_lane"));
-    try testing.expect(try project_workflows.is_template_name(gpa, io, ws_path, home_path, "user_wf"));
-    try testing.expect(try project_workflows.is_template_name(gpa, io, ws_path, home_path, "lane"));
-    try testing.expect(!try project_workflows.is_template_name(gpa, io, ws_path, home_path, "ad_hoc_inline"));
-    try testing.expect(!try project_workflows.is_template_name(gpa, io, ws_path, home_path, "../escape"));
+    const is_tpl = project_workflows.is_template_name;
+    try testing.expect(try is_tpl(gpa, io, ws_path, home_path, "zig_lane"));
+    try testing.expect(try is_tpl(gpa, io, ws_path, home_path, "user_wf"));
+    try testing.expect(try is_tpl(gpa, io, ws_path, home_path, "lane"));
+    try testing.expect(!try is_tpl(gpa, io, ws_path, home_path, "ad_hoc_inline"));
+    try testing.expect(!try is_tpl(gpa, io, ws_path, home_path, "sub/zig_lane"));
 }

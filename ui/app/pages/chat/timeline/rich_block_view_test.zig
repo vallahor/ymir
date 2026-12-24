@@ -433,7 +433,9 @@ test "rich_block_view: sticky_copy_offset clamps for un-scrolled, mid-scrolled, 
 test "rich_block_view: sticky Copy button stays inside visible viewport when scrolled" {
     var screen: Screen = .{};
     defer screen.deinit();
-    const body = CHART ++ "\n\nLine 1\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n\nLine 6\n\nLine 7\n\nLine 8\n\nLine 9\n\nLine 10";
+    const body = CHART ++
+        "\n\nLine 1\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5" ++
+        "\n\nLine 6\n\nLine 7\n\nLine 8\n\nLine 9\n\nLine 10";
     try screen.load(body, .completed);
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);

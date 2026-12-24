@@ -854,7 +854,8 @@ test "acp translator ignores tool argument deltas for tracked and untracked item
         arena,
         "s_abc",
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":1,\"session\":\"s_abc\"," ++
-            "\"turn\":\"t1\",\"type\":\"item.started\",\"at\":\"T\",\"data\":{\"id\":\"tc_args\"," ++
+            "\"turn\":\"t1\",\"type\":\"item.started\",\"at\":\"T\"," ++
+            "\"data\":{\"id\":\"tc_args\"," ++
             "\"turn\":\"t1\",\"kind\":\"tool_call\",\"status\":\"running\",\"at\":\"T\"," ++
             "\"data\":{\"tool\":\"read\",\"args\":{},\"x-ymir/pending\":true}}}}",
     );
@@ -863,7 +864,8 @@ test "acp translator ignores tool argument deltas for tracked and untracked item
         "s_abc",
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":2,\"session\":\"s_abc\"," ++
             "\"turn\":\"t1\",\"type\":\"item.delta\",\"at\":\"T\"," ++
-            "\"data\":{\"item\":\"tc_args\",\"field\":\"args\",\"offset\":0,\"text\":\"{\\\"path\\\":\\\"a.zig\\\"}\" }}}",
+            "\"data\":{\"item\":\"tc_args\",\"field\":\"args\",\"offset\":0," ++
+            "\"text\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}}",
     );
     try testing.expectEqual(@as(usize, 0), tracked.acp_lines.len);
     try testing.expect(!tr.items.get("tc_args").?.emitted_delta);
@@ -874,7 +876,8 @@ test "acp translator ignores tool argument deltas for tracked and untracked item
         "s_abc",
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":3,\"session\":\"s_abc\"," ++
             "\"turn\":\"t1\",\"type\":\"item.delta\",\"at\":\"T\"," ++
-            "\"data\":{\"item\":\"tc_missing\",\"field\":\"args\",\"offset\":0,\"text\":\"{\\\"k\\\":1}\" }}}",
+            "\"data\":{\"item\":\"tc_missing\",\"field\":\"args\",\"offset\":0," ++
+            "\"text\":\"{\\\"k\\\":1}\"}}}",
     );
     try testing.expectEqual(@as(usize, 0), untracked.acp_lines.len);
 }

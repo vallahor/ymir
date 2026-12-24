@@ -3260,7 +3260,7 @@ fn new_workflow_run(
     return run;
 }
 
-test "subagents scheduler workflow: Tier-1 project and Tier-2 user templates allow concurrent runs" {
+test "subagents scheduler workflow: Tier-1 and Tier-2 templates allow concurrent runs" {
     var rig = try Rig.init();
     defer rig.deinit();
 
@@ -3295,7 +3295,7 @@ test "subagents scheduler workflow: Tier-1 project and Tier-2 user templates all
 
     const sleep_code = "sleep{ms=60000}";
 
-    // Tier-1 project template with canonical workflow_path: concurrent same-session & cross-session runs.
+    // Tier-1 project template with canonical workflow_path: same-session & cross-session.
     const t1_a = try s.start(try new_workflow_run(
         "yw_t1_a",
         "sup:s1",
@@ -3389,7 +3389,7 @@ test "subagents scheduler workflow: Tier-3 bundled templates continue to allow c
     try testing.expect(s.actor.get(b2).state.live());
 }
 
-test "subagents scheduler workflow: inline named workflows enforce singleton and clean up on failure" {
+test "subagents scheduler workflow: inline named workflows enforce singleton cleanly" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler();

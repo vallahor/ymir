@@ -500,7 +500,7 @@ pub fn change(
 
 const PatchField = enum { transport, command, args, env, url, headers };
 
-/// Merges a partial JSON object (`patch_json`) onto an existing stored server JSON (`existing_json`)
+/// Merges a partial JSON object (`patch_json`) onto an existing stored server JSON
 /// and validates + canonically encodes the merged configuration via `encode_input`.
 pub fn merge_patch(
     arena: std.mem.Allocator,
@@ -831,7 +831,8 @@ test "mcp config: edit merges partial fields, rejects unknown server, and revoke
     // Install, trust, and enable a stdio server.
     const initial = try encode_input(
         arena,
-        "{\"transport\":\"stdio\",\"command\":\"/usr/bin/mcp-srv\",\"args\":[\"--port\",\"1\"],\"env\":{\"A\":\"VAR_A\"}}",
+        "{\"transport\":\"stdio\",\"command\":\"/usr/bin/mcp-srv\"," ++
+            "\"args\":[\"--port\",\"1\"],\"env\":{\"A\":\"VAR_A\"}}",
     );
     try change(db, root, "srv", .install, initial);
     try change(db, root, "srv", .trust, "");

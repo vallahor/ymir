@@ -2271,7 +2271,11 @@ pub fn secret_chip_name(tok: []const u8) ?[]const u8 {
 pub fn secret_chip_display(tok: []const u8, buf: *[LABEL_BYTES_MAX]u8) []const u8 {
     if (is_vault_handle(tok)) {
         const hex = tok[SECRET_HANDLE_PREFIX.len..];
-        return std.mem.print(buf, "secret:{s}…{s}", .{ hex[0..6], hex[hex.len - 4 ..] }) catch tok;
+        return std.mem.print(
+            buf,
+            "secret:{s}…{s}",
+            .{ hex[0..6], hex[hex.len - 4 ..] },
+        ) catch tok;
     }
     if (secret_chip_name(tok)) |name| {
         return std.mem.print(buf, "secret:{s}", .{name}) catch name;

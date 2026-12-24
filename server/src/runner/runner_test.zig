@@ -10847,13 +10847,28 @@ test "runner: layered settings JSON <-> DB live sync on write and external disk 
     try testing.expectEqualStrings("\"off\"", (try read_db_setting(arena, db_file, "sandbox")).?);
 }
 
-test "runner: live tool_args_delta opens pending tool_call and emits item.delta args before execution" {
+test "runner: live tool_args_delta opens pending tool_call before execution" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const outputs = [_]agent_seam.Output{
-        .{ .tool_args_delta = .{ .call_id = "c1", .name = "raw_edit", .offset = 0, .text = "{\"path\":\"a.zig\"," } },
-        .{ .tool_args_delta = .{ .call_id = "c1", .name = "raw_edit", .offset = 16, .text = "\"replace\":\"ok\"}" } },
-        .{ .tool_start = .{ .call_id = "c1", .name = "edit", .args = "{\"path\":\"a.zig\",\"replace\":\"ok\"}", .pending = false } },
+        .{ .tool_args_delta = .{
+            .call_id = "c1",
+            .name = "raw_edit",
+            .offset = 0,
+            .text = "{\"path\":\"a.zig\",",
+        } },
+        .{ .tool_args_delta = .{
+            .call_id = "c1",
+            .name = "raw_edit",
+            .offset = 16,
+            .text = "\"replace\":\"ok\"}",
+        } },
+        .{ .tool_start = .{
+            .call_id = "c1",
+            .name = "edit",
+            .args = "{\"path\":\"a.zig\",\"replace\":\"ok\"}",
+            .pending = false,
+        } },
         .{ .tool_end = .{ .call_id = "c1", .output = "done" } },
     };
     var script: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
@@ -10877,12 +10892,22 @@ test "runner: live tool_args_delta opens pending tool_call and emits item.delta 
     try testing.expect(std.mem.find(u8, text, "\"type\":\"item.completed\"") != null);
 }
 
-test "runner: live tool_args_delta opens agent message before tool and closes cleanly on abort before fallback" {
+test "runner: live tool_args_delta closes message cleanly on abort before fallback" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const outputs = [_]agent_seam.Output{
-        .{ .tool_args_delta = .{ .call_id = "c1", .name = "bash", .offset = 0, .text = "{\"command\":\"ls\"}" } },
-        .{ .tool_end = .{ .call_id = "c1", .output = "cancelled", .is_error = true, .closes_message = true } },
+        .{ .tool_args_delta = .{
+            .call_id = "c1",
+            .name = "bash",
+            .offset = 0,
+            .text = "{\"command\":\"ls\"}",
+        } },
+        .{ .tool_end = .{
+            .call_id = "c1",
+            .output = "cancelled",
+            .is_error = true,
+            .closes_message = true,
+        } },
         .message_start,
         .{ .delta = "fallback answer" },
         .{ .message_end = "fallback answer" },
@@ -10902,8 +10927,10 @@ test "runner: live tool_args_delta opens agent message before tool and closes cl
         try runner.step();
     }
     const text = out.written();
-    const agent_started = std.mem.find(u8, text, "\"kind\":\"agent_message\"") orelse return error.TestUnexpectedResult;
-    const tool_started = std.mem.find(u8, text, "\"kind\":\"tool_call\"") orelse return error.TestUnexpectedResult;
+    const agent_started = std.mem.find(u8, text, "\"kind\":\"agent_message\"") orelse
+        return error.TestUnexpectedResult;
+    const tool_started = std.mem.find(u8, text, "\"kind\":\"tool_call\"") orelse
+        return error.TestUnexpectedResult;
     try testing.expect(agent_started < tool_started);
     try testing.expect(std.mem.find(u8, text, "fallback answer") != null);
 }

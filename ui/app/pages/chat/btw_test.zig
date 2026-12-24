@@ -914,7 +914,7 @@ test "btw: clear_notice drops focused side-session notice before switching back 
     btw.set_attention("b_side", true, true);
     btw.clear_notice("b_side");
 
-    // Switching back to main must not emit a spurious background alert for the already-viewed event.
+    // Switching back to main must not emit a spurious background alert for the viewed event.
     try testing.expectEqual(@as(?Btw.Notice, null), btw.take_notice("s_main", false));
     try testing.expectEqual(@as(?Btw.Notice, null), btw.take_notice("s_main", true));
 }

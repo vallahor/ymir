@@ -304,7 +304,10 @@ pub fn draw_general(
     }
     SettingsRow.end(ctx);
     const attention_row = try SettingsRow.new("Only when attention is needed")
-        .description("Skip alerts for normal completed turns; still notify for approvals, questions, and failures")
+        .description(
+            "Skip alerts for normal completed turns; still notify for approvals, " ++
+                "questions, and failures",
+        )
         .dirty(cs.notify_attention_only)
         .begin(ctx, @src());
     if (attention_row.reset) {

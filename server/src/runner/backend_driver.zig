@@ -4925,7 +4925,7 @@ test "backend_driver: read-only streak nudge fires for edit roles and skips read
         try testing.expectEqualStrings("", try post_call_envelope_cb(&ro_drv, arena));
     }
 }
-test "backend_driver: send_notice before vt_prompt delivers notices in order, logs ymirNotice, and does not resend" {
+test "backend_driver: send_notice before vt_prompt delivers notices in order once" {
     const testing = std.testing;
     const FakeClock = @import("../clock.zig").FakeClock;
     const store = @import("../store/store.zig");
@@ -4981,7 +4981,7 @@ test "backend_driver: send_notice before vt_prompt delivers notices in order, lo
     const stored_at = try message_log.notice_at(workflow_context.HEAD);
     try testing.expectEqual(@as(?i64, 123_456), stored_at);
 
-    // First prompt drains pending_notices in order ahead of input blocks and does not duplicate via handoff.
+    // First prompt drains pending_notices in order ahead of input blocks without handoff dup.
     try agent_iface.prompt(.{ .text = "Do the task." });
     try testing.expectEqual(@as(usize, 0), drv.pending_notices.items.len);
     try testing.expectEqual(@as(usize, 0), drv.session.pending_handoff.len);
@@ -5058,7 +5058,7 @@ test "backend_driver: send_notice while turn_active queues non-urgent steer and 
     try testing.expectEqual(@as(?i64, 200_000), stored_at);
 }
 
-test "backend_driver: send_notice before vt_prompt preserves prior log handoff without duplicating notice" {
+test "backend_driver: send_notice before vt_prompt keeps prior handoff without dup" {
     const testing = std.testing;
     const FakeClock = @import("../clock.zig").FakeClock;
     const store = @import("../store/store.zig");
@@ -5118,7 +5118,9 @@ test "backend_driver: send_notice before vt_prompt preserves prior log handoff w
     try agent_iface.prompt(.{ .text = "Continue work." });
 
     // Handoff keeps the prior turn and does NOT duplicate the pending notice.
-    try testing.expect(std.mem.find(u8, drv.session.pending_handoff, "Earlier turn before switch.") != null);
+    try testing.expect(
+        std.mem.find(u8, drv.session.pending_handoff, "Earlier turn before switch.") != null,
+    );
     try testing.expect(std.mem.find(u8, drv.session.pending_handoff, "Fresh notice") == null);
 
     // The prompt itself carries the notice ahead of the new input.

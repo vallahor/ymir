@@ -163,7 +163,11 @@ fn prune_project_tool_outputs(
             if (entry.kind != .directory) continue;
             _ = db_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             const scratch = db_arena.allocator();
-            const db_path = paths.join(scratch, .native, &.{ folder_path, entry.name, "session.db" }) catch {
+            const db_path = paths.join(
+                scratch,
+                .native,
+                &.{ folder_path, entry.name, "session.db" },
+            ) catch {
                 report.databases_failed += 1;
                 continue;
             };
@@ -178,7 +182,11 @@ fn prune_project_tool_outputs(
             }
             seen += 1;
 
-            var writer_lock = session_lock.WriterLock.acquire(scratch, io, db_path_z) catch |lock_err| switch (lock_err) {
+            var writer_lock = session_lock.WriterLock.acquire(
+                scratch,
+                io,
+                db_path_z,
+            ) catch |lock_err| switch (lock_err) {
                 error.Busy => {
                     report.databases_live += 1;
                     continue;
@@ -236,14 +244,30 @@ test "storage cleanup: the command folds ended runs and refuses a folder with no
     var err: Writer.Allocating = .init(arena);
     try testing.expectEqual(
         @as(u8, 1),
-        try cleanup(testing.io, arena, testing.allocator, fixture.root, null, &out.writer, &err.writer),
+        try cleanup(
+            testing.io,
+            arena,
+            testing.allocator,
+            fixture.root,
+            null,
+            &out.writer,
+            &err.writer,
+        ),
     );
     try testing.expectEqualStrings("", out.written());
     const path = try fixture.killed_run("r_1");
     const before = fixture.disk(path).total();
     try testing.expectEqual(
         @as(u8, 0),
-        try cleanup(testing.io, arena, testing.allocator, fixture.root, null, &out.writer, &err.writer),
+        try cleanup(
+            testing.io,
+            arena,
+            testing.allocator,
+            fixture.root,
+            null,
+            &out.writer,
+            &err.writer,
+        ),
     );
     const text = try arena.print(
         "runs: 1 folded, 0 live, 0 busy, 0 failed, 0 left; {d} bytes came back\n" ++
@@ -264,15 +288,24 @@ test "storage cleanup: parse_args supports optional --prune-tools [DAYS]" {
     const default_days = (try parse_args(&.{ "/tmp/proj", "--prune-tools" }, &err_buf.writer)).?;
     try testing.expectEqual(@as(?u32, DEFAULT_PRUNE_DAYS), default_days.prune_tools_days);
 
-    const custom_days = (try parse_args(&.{ "/tmp/proj", "--prune-tools", "14" }, &err_buf.writer)).?;
+    const custom_days = (try parse_args(
+        &.{ "/tmp/proj", "--prune-tools", "14" },
+        &err_buf.writer,
+    )).?;
     try testing.expectEqual(@as(?u32, 14), custom_days.prune_tools_days);
 
     const before_dir = (try parse_args(&.{ "--prune-tools", "7", "/tmp/proj" }, &err_buf.writer)).?;
     try testing.expectEqualStrings("/tmp/proj", before_dir.dir);
     try testing.expectEqual(@as(?u32, 7), before_dir.prune_tools_days);
 
-    try testing.expectEqual(@as(?Options, null), try parse_args(&.{"--prune-tools"}, &err_buf.writer));
-    try testing.expectEqual(@as(?Options, null), try parse_args(&.{ "/tmp/proj", "--bogus" }, &err_buf.writer));
+    try testing.expectEqual(
+        @as(?Options, null),
+        try parse_args(&.{"--prune-tools"}, &err_buf.writer),
+    );
+    try testing.expectEqual(
+        @as(?Options, null),
+        try parse_args(&.{ "/tmp/proj", "--bogus" }, &err_buf.writer),
+    );
 }
 
 test "storage cleanup: --prune-tools prunes old tool_call payloads end-to-end" {
@@ -287,31 +320,39 @@ test "storage cleanup: --prune-tools prunes old tool_call payloads end-to-end" {
         var db = try sqlite.Db.open(db_path_z, .read_write);
         defer db.close();
         try db.exec(
-            "CREATE TABLE IF NOT EXISTS meta (k INTEGER PRIMARY KEY, id TEXT, created INTEGER);" ++
-                "CREATE TABLE IF NOT EXISTS item (id TEXT PRIMARY KEY, seq INTEGER, kind TEXT, data TEXT);" ++
+            "CREATE TABLE IF NOT EXISTS meta " ++
+                "(k INTEGER PRIMARY KEY, id TEXT, created INTEGER);" ++
+                "CREATE TABLE IF NOT EXISTS item " ++
+                "(id TEXT PRIMARY KEY, seq INTEGER, kind TEXT, data TEXT);" ++
                 "DROP TABLE IF EXISTS event;" ++
-                "CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, turn TEXT, item TEXT, author TEXT, at INTEGER, data TEXT);",
+                "CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, " ++
+                "type TEXT, turn TEXT, item TEXT, author TEXT, at INTEGER, data TEXT);",
         );
         try db.exec("INSERT INTO meta (k, id, created) VALUES (0, 'r_old', 1000)");
         const big_out = try arena.alloc(u8, 8192);
         @memset(big_out, 'Z');
         const item_json = try std.fmt.allocPrint(
             arena,
-            "{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{{\"tool\":\"bash\",\"args\":{{}},\"output\":\"{s}\"}}}}",
+            "{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                "\"data\":{{\"tool\":\"bash\",\"args\":{{}},\"output\":\"{s}\"}}}}",
             .{big_out},
         );
         const event_json = try std.fmt.allocPrint(
             arena,
-            "{{\"seq\":1,\"session\":\"r_old\",\"item\":\"t1\",\"type\":\"item.completed\",\"data\":{s}}}",
+            "{{\"seq\":1,\"session\":\"r_old\",\"item\":\"t1\"," ++
+                "\"type\":\"item.completed\",\"data\":{s}}}",
             .{item_json},
         );
-        var ins_item = try db.prepare("INSERT INTO item (id, seq, kind, data) VALUES ('t1', 1, 'tool_call', ?)");
+        var ins_item = try db.prepare(
+            "INSERT INTO item (id, seq, kind, data) VALUES ('t1', 1, 'tool_call', ?)",
+        );
         defer ins_item.finalize();
         try ins_item.bind_text(1, item_json);
         _ = try ins_item.step();
 
         var ins_ev = try db.prepare(
-            "INSERT INTO event (type, turn, item, author, at, data) VALUES ('item.completed', 'u1', 't1', 'assistant', 1000, ?)",
+            "INSERT INTO event (type, turn, item, author, at, data) " ++
+                "VALUES ('item.completed', 'u1', 't1', 'assistant', 1000, ?)",
         );
         defer ins_ev.finalize();
         try ins_ev.bind_text(1, event_json);
@@ -322,7 +363,17 @@ test "storage cleanup: --prune-tools prunes old tool_call payloads end-to-end" {
     var err: Writer.Allocating = .init(arena);
     try testing.expectEqual(
         @as(u8, 0),
-        try cleanup(testing.io, arena, testing.allocator, fixture.root, 30, &out.writer, &err.writer),
+        try cleanup(
+            testing.io,
+            arena,
+            testing.allocator,
+            fixture.root,
+            30,
+            &out.writer,
+            &err.writer,
+        ),
     );
-    try testing.expect(std.mem.find(u8, out.written(), "pruned: 1 tool outputs across 1 databases") != null);
+    try testing.expect(
+        std.mem.find(u8, out.written(), "pruned: 1 tool outputs across 1 databases") != null,
+    );
 }

@@ -3748,9 +3748,15 @@ test "composer: vault secret handle mentions and opaque handle chips" {
     const subagents: mention.SubagentRoster = .{};
     try mention.scan_inline_chips(gpa, &chips, prompt, &state_file.TRIGGERS_DEFAULT, &subagents);
     try testing.expectEqual(mention.ChipKind.secret, chips.items[0].kind);
-    try testing.expectEqualStrings(valid_handle, prompt[chips.items[0].range.start..chips.items[0].range.end]);
+    try testing.expectEqualStrings(
+        valid_handle,
+        prompt[chips.items[0].range.start..chips.items[0].range.end],
+    );
     try testing.expectEqual(mention.ChipKind.secret, chips.items[1].kind);
-    try testing.expectEqualStrings("@secret:db_prod", prompt[chips.items[1].range.start..chips.items[1].range.end]);
+    try testing.expectEqualStrings(
+        "@secret:db_prod",
+        prompt[chips.items[1].range.start..chips.items[1].range.end],
+    );
     try testing.expect(!chips.items[0].from_mention);
     try testing.expect(chips.items[1].from_mention);
 
@@ -3765,7 +3771,14 @@ test "composer: vault secret handle mentions and opaque handle chips" {
     );
     try testing.expectEqual(
         @as(?mention.InlineChip, null),
-        mention.next_inline_chip(typing, 0, &state_file.TRIGGERS_DEFAULT, &subagents, 0, @intCast(typing.len)),
+        mention.next_inline_chip(
+            typing,
+            0,
+            &state_file.TRIGGERS_DEFAULT,
+            &subagents,
+            0,
+            @intCast(typing.len),
+        ),
     );
     const closed_chip = cache.next_from(0, null, @intCast(typing.len)).?;
     try testing.expectEqual(mention.ChipKind.secret, closed_chip.kind);

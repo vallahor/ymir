@@ -12,7 +12,7 @@ const SettingsRow = titan.components.SettingsRow;
 
 pub const Size = union(enum) { bytes: u64, missing, unreadable, limit };
 pub const Sizes = struct { state: Size, pastes: Size, tool_outputs: ?Size = null };
-/// A folder of the page that can be revealed on disk: the global state root, or its `pastes` folder.
+/// A folder of the page that can be revealed on disk: global state root or `pastes`.
 pub const Item = enum { sessions, pastes };
 /// Storage rows shown on the page.
 const Row = enum { sessions, pastes, tool_outputs };
@@ -212,7 +212,8 @@ fn draw_question(page: *StoragePage, ctx: *titan.Context) titan.context.Error!vo
         .tool_outputs => .{
             "Prune old tool outputs?",
             "Prune",
-            "Old cached tool outputs are removed. Active sessions stay intact. You cannot undo this.",
+            "Old cached tool outputs are removed. Active sessions stay intact. " ++
+                "You cannot undo this.",
         },
         .finished => blk: {
             const done = page.finished_total();

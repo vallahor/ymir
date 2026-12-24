@@ -100,7 +100,10 @@ pub fn parse(args: []const []const u8, err: *Writer) Writer.Error!?Options {
                     return null;
                 }
                 const parsed = std.meta.stringToEnum(WindowArg, args[i]) orelse {
-                    try err.print("usage: invalid --window '{s}' (expected 24h|7d|30d|90d|all)\n{s}", .{ args[i], USAGE });
+                    try err.print(
+                        "usage: invalid --window '{s}' (expected 24h|7d|30d|90d|all)\n{s}",
+                        .{ args[i], USAGE },
+                    );
                     return null;
                 };
                 options.window = parsed.to_window();
@@ -113,7 +116,11 @@ pub fn parse(args: []const []const u8, err: *Writer) Writer.Error!?Options {
                     return null;
                 }
                 options.group_by = std.meta.stringToEnum(usage_summary.GroupBy, args[i]) orelse {
-                    try err.print("usage: invalid --group '{s}' (expected model|day|hour|project|session|provider)\n{s}", .{ args[i], USAGE });
+                    try err.print(
+                        "usage: invalid --group '{s}' " ++
+                            "(expected model|day|hour|project|session|provider)\n{s}",
+                        .{ args[i], USAGE },
+                    );
                     return null;
                 };
             },
@@ -124,7 +131,10 @@ pub fn parse(args: []const []const u8, err: *Writer) Writer.Error!?Options {
                     return null;
                 }
                 const parsed_scope = std.meta.stringToEnum(ScopeKind, args[i]) orelse {
-                    try err.print("usage: invalid --scope '{s}' (expected global|project)\n{s}", .{ args[i], USAGE });
+                    try err.print(
+                        "usage: invalid --scope '{s}' (expected global|project)\n{s}",
+                        .{ args[i], USAGE },
+                    );
                     return null;
                 };
                 explicit_scope = parsed_scope;
@@ -151,7 +161,10 @@ pub fn parse(args: []const []const u8, err: *Writer) Writer.Error!?Options {
     if (options.project != null) {
         if (explicit_scope) |scope| {
             if (scope == .global) {
-                try err.print("usage: --project cannot be combined with --scope global\n{s}", .{USAGE});
+                try err.print(
+                    "usage: --project cannot be combined with --scope global\n{s}",
+                    .{USAGE},
+                );
                 return null;
             }
         } else {
@@ -198,7 +211,11 @@ pub fn run(
     const now_ms = sys_clock.clock().wall_ms();
     return execute(arena, io, &layout, project_dir, options, now_ms, &.{}, out, err);
 }
-fn resolve_project_scope(arena: Allocator, io: std.Io, project_dir: []const u8) Allocator.Error![]const u8 {
+fn resolve_project_scope(
+    arena: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+) Allocator.Error![]const u8 {
     if (project.resolve(arena, io, project_dir, false)) |resolved| {
         var owned = resolved;
         defer owned.deinit(arena);
@@ -360,7 +377,8 @@ pub fn format_table(
         },
     );
     try out.print(
-        "Cost:   total=${d:.4} (input=${d:.4} output=${d:.4} cache_read=${d:.4} cache_write=${d:.4} other=${d:.4} saved=${d:.4})\n",
+        "Cost:   total=${d:.4} (input=${d:.4} output=${d:.4} " ++
+            "cache_read=${d:.4} cache_write=${d:.4} other=${d:.4} saved=${d:.4})\n",
         .{
             summary.cost.total,
             summary.cost.input,
@@ -451,9 +469,18 @@ test "usage_cli: parse accepts defaults, all valid flags, and rejects invalid ar
     try testing.expectEqualStrings("/tmp/state", parsed.state.?);
     try testing.expect(parsed.json);
 
-    try testing.expectEqual(@as(?Options, null), try parse(&.{ "--window", "99d" }, &err_buf.writer));
-    try testing.expectEqual(@as(?Options, null), try parse(&.{ "--group", "unknown" }, &err_buf.writer));
-    try testing.expectEqual(@as(?Options, null), try parse(&.{ "--scope", "session" }, &err_buf.writer));
+    try testing.expectEqual(
+        @as(?Options, null),
+        try parse(&.{ "--window", "99d" }, &err_buf.writer),
+    );
+    try testing.expectEqual(
+        @as(?Options, null),
+        try parse(&.{ "--group", "unknown" }, &err_buf.writer),
+    );
+    try testing.expectEqual(
+        @as(?Options, null),
+        try parse(&.{ "--scope", "session" }, &err_buf.writer),
+    );
     try testing.expectEqual(@as(?Options, null), try parse(&.{"--bogus"}, &err_buf.writer));
     try testing.expectEqual(@as(?Options, null), try parse(&.{"--window"}, &err_buf.writer));
 
@@ -461,8 +488,14 @@ test "usage_cli: parse accepts defaults, all valid flags, and rejects invalid ar
     try testing.expectEqual(ScopeKind.project, implied_project.scope);
     try testing.expectEqualStrings("/tmp/proj", implied_project.project.?);
 
-    try testing.expectEqual(@as(?Options, null), try parse(&.{ "--project", "/tmp/proj", "--scope", "global" }, &err_buf.writer));
-    try testing.expectEqual(@as(?Options, null), try parse(&.{ "--scope", "global", "--project", "/tmp/proj" }, &err_buf.writer));
+    try testing.expectEqual(
+        @as(?Options, null),
+        try parse(&.{ "--project", "/tmp/proj", "--scope", "global" }, &err_buf.writer),
+    );
+    try testing.expectEqual(
+        @as(?Options, null),
+        try parse(&.{ "--scope", "global", "--project", "/tmp/proj" }, &err_buf.writer),
+    );
 }
 
 test "usage_cli: format_table and format_json render summary rows and provider limits" {
@@ -470,7 +503,12 @@ test "usage_cli: format_table and format_json render summary rows and provider l
         .key = "claude-opus-5-6",
         .label = "claude-opus-5-6",
         .provider = "anthropic",
-        .totals = .{ .input_tokens = 1000, .output_tokens = 500, .total_tokens = 1500, .records = 2 },
+        .totals = .{
+            .input_tokens = 1000,
+            .output_tokens = 500,
+            .total_tokens = 1500,
+            .records = 2,
+        },
         .cost = .{ .total = 0.0525, .input = 0.015, .output = 0.0375 },
         .records = 2,
         .sessions_count = 1,
@@ -512,9 +550,15 @@ test "usage_cli: format_table and format_json render summary rows and provider l
     var json_buf: std.Io.Writer.Allocating = .init(testing.allocator);
     defer json_buf.deinit();
     try format_json(testing.allocator, summary, &limits, &json_buf.writer);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_buf.written(), .{});
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        json_buf.written(),
+        .{},
+    );
     defer parsed.deinit();
-    try testing.expectEqual(@as(i64, 1500), parsed.value.object.get("totals").?.object.get("total_tokens").?.integer);
+    const totals_obj = parsed.value.object.get("totals").?.object;
+    try testing.expectEqual(@as(i64, 1500), totals_obj.get("total_tokens").?.integer);
     const lims = parsed.value.object.get("provider_limits").?.array.items;
     try testing.expectEqual(@as(usize, 1), lims.len);
     try testing.expectEqualStrings("anthropic", lims[0].object.get("provider").?.string);
@@ -573,10 +617,17 @@ test "usage_cli: execute reads usage_ledger from ymir.db" {
     );
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectEqualStrings("", err_buf.written());
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out_buf.written(), .{});
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        out_buf.written(),
+        .{},
+    );
     defer parsed.deinit();
-    try testing.expectEqual(@as(i64, 1_100_000), parsed.value.object.get("totals").?.object.get("total_tokens").?.integer);
-    try testing.expectApproxEqAbs(@as(f64, 4.5), parsed.value.object.get("cost").?.object.get("total").?.float, 1e-6);
+    const totals_obj = parsed.value.object.get("totals").?.object;
+    try testing.expectEqual(@as(i64, 1_100_000), totals_obj.get("total_tokens").?.integer);
+    const cost_obj = parsed.value.object.get("cost").?.object;
+    try testing.expectApproxEqAbs(@as(f64, 4.5), cost_obj.get("total").?.float, 1e-6);
 }
 test "usage_cli: project scope resolves project.json id distinct from directory path" {
     var tmp = testing.tmpDir(.{});
@@ -638,7 +689,13 @@ test "usage_cli: project scope resolves project.json id distinct from directory 
     );
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectEqualStrings("", err_buf.written());
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out_buf.written(), .{});
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        out_buf.written(),
+        .{},
+    );
     defer parsed.deinit();
-    try testing.expectEqual(@as(i64, 300_000), parsed.value.object.get("totals").?.object.get("total_tokens").?.integer);
+    const totals_obj = parsed.value.object.get("totals").?.object;
+    try testing.expectEqual(@as(i64, 300_000), totals_obj.get("total_tokens").?.integer);
 }
