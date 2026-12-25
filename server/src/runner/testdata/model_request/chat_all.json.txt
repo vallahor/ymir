@@ -104,9 +104,9 @@ dit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}}, regex?=
 ect = total replacements across all steps/files). edit{} throws on a tag/find mismatch: no `if not e
 .ok` branch after it.\n- write{path, content} | write{path, append=\"text\"} | FS utils (help{load=\
 "fs\"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"statu
-s\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; lines->rows: 
-.stdout:split(\"\\n\"):reduce(...)->:entries():order_by(\"-value\"):inner_join(files{...},{on=\"path
-\"}); help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"a
+s\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"g
+it\"}; lines->rows: .stdout:split(\"\\n\"):reduce(...)->:entries():order_by(\"-value\"):inner_join(f
+iles{...},{on=\"path\"})).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"a
 ny\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (no .stdout; ok iff exit==0; jobs: help{load=\"w
 aits\"}).\n- Lua & Regex (RE2+lookaround; help{load=\"regex\"}): skill{load=\"name\"}->str, json.enc
 ode(v), try(json.decode(s)):or_else(fb), re.match/find/find_all/gsub (s:re_gsub->str; `.` matches \\

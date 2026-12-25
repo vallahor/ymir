@@ -123,8 +123,8 @@ ind=..., with=..., steps?={{find,with,regex?}}, regex?=false, expect?} (expect =
 across all steps/files). edit{} throws on a tag/find mismatch: no `if not e.ok` branch after it.\n- 
 write{path, content} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|c
 hmod|ln|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={.
-..}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; lines->rows: .stdout:split(\"\\n\"):re
-duce(...)->:entries():order_by(\"-value\"):inner_join(files{...},{on=\"path\"}); help{load=\"git\"})
+..}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}; lines->rows: .stdo
+ut:split(\"\\n\"):reduce(...)->:entries():order_by(\"-value\"):inner_join(files{...},{on=\"path\"}))
 .\n- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exi
 t,state,text,tail,ms,job?} (no .stdout; ok iff exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex 
 (RE2+lookaround; help{load=\"regex\"}): skill{load=\"name\"}->str, json.encode(v), try(json.decode(s

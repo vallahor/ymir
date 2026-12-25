@@ -60,8 +60,8 @@ st #tag; seen=true only for check/lint/diff lines). Or anchor/bulk: edit{path?, 
  all steps/files). edit{} throws on a tag/find mismatch: no `if not e.ok` branch after it.\n- write{
 path, content} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|l
 n|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, d
-ir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; lines->rows: .stdout:split(\"\\n\"):reduce(.
-..)->:entries():order_by(\"-value\"):inner_join(files{...},{on=\"path\"}); help{load=\"git\"}).\n- r
+ir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}; lines->rows: .stdout:spl
+it(\"\\n\"):reduce(...)->:entries():order_by(\"-value\"):inner_join(files{...},{on=\"path\"})).\n- r
 un{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,stat
 e,text,tail,ms,job?} (no .stdout; ok iff exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex (RE2+l
 ookaround; help{load=\"regex\"}): skill{load=\"name\"}->str, json.encode(v), try(json.decode(s)):or_

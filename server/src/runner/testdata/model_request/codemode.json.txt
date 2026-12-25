@@ -79,8 +79,8 @@ diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?
 ag/find mismatch: no `if not e.ok` branch after it.\n- write{path, content} | write{path, append=\"t
 ext\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|which|
 diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,s
-tderr} (.stdout; lines->rows: .stdout:split(\"\\n\"):reduce(...)->:entries():order_by(\"-value\"):in
-ner_join(files{...},{on=\"path\"}); help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, b
+tderr} (.stdout; help{load=\"git\"}; lines->rows: .stdout:split(\"\\n\"):reduce(...)->:entries():ord
+er_by(\"-value\"):inner_join(files{...},{on=\"path\"})).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, b
 ackground?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (no .stdout; ok if
 f exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround; help{load=\"regex\"}): skill
 {load=\"name\"}->str, json.encode(v), try(json.decode(s)):or_else(fb), re.match/find/find_all/gsub (
