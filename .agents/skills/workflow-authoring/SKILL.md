@@ -51,11 +51,11 @@ models={<stage_or_branch_id>="..."}, context={...}}`.
 
 | Kind | Required fields | Key optional fields | `result` in `.validate`/`.next` & `{stage.<id>}` |
 |---|---|---|---|
-| `.agent` | `id`, `role`, `task` | `of`, `model`, `effort`, `worktree`, `target`, `specialization`, `instructions`, `prompt_mode` (`.append`/`.replace`), `commands`, `skills`, `timeout_ms` | `result`=run table; `{stage.<id>}`=summary. Roles: `.code`/`.fix`/`.review`/`.investigate`/`.design`/`.docs`/`.integrate`/`.eval`/`.summarize`. Rework resumes `.code`/`.fix`/`.design`/`.docs` branch; `.review`/`.eval` start fresh. |
+| `.agent` | `id`, `role`, `task` (**+ `of` REQUIRED when `role = .eval`**) | `of` (seed `ctx.runs.<id> = args.existing` for `verify_only`), `model`, `effort`, `worktree`, `target`, `specialization`, `instructions`, `prompt_mode` (`.append`/`.replace`), `commands`, `skills`, `timeout_ms` | `result`=run table; `{stage.<id>}`=summary. Roles: `.code`/`.fix`/`.review`/`.investigate`/`.design`/`.docs`/`.integrate`/`.eval`/`.summarize`. Rework resumes `.code`/`.fix`/`.design`/`.docs` branch; `.review`/`.eval` start fresh. |
 | `.workflow` | `id`, `workflow` | `args` (Lua expr returning table), `target` | `result`=child run table; `{stage.<id>}`=child output. Depth cap 8. |
 | `.check` | `id` | `of` (stage ID to check; default `_last_run`) | `result`=`{ok, status, summary, exit?}`. **`ok` param is ALREADY `true` when `status=="skipped"`** (even though `result.ok==false`); omit `.validate` to let skipped pass. |
 | `.gate` | `id`, `question` | `options` (max 8), `approve` (default `options[0]` or `approve`/`yes`/`ok`) | `result`=chosen answer; `{stage.<id>}`=answer text. |
-| `.parallel` | `id`, `branches` (max 16) | `policy` (`.all_ok` default / `.any_ok`), `cancel_losers`, `timeout_ms`, `target` | `result`=`{[branch_id]=run}`; sets `{stage.<parallel_id>}` AND `{stage.<branch_id>}`. Branch: `id` + (`role`+`task` OR `workflow`+`args`). Keep branch IDs globally unique for `models={}`. |
+| `.parallel` | `id`, `branches` (max 16) | `policy` (`.all_ok` default = wait all; `.any_ok` = race, returns on 1st winner!), `cancel_losers`, `timeout_ms`, `target` | `result`=`{[branch_id]=run}`; sets `{stage.<parallel_id>}` AND `{stage.<branch_id>}`. Branch: `id` + (`role`+`task` OR `workflow`+`args`). Keep branch IDs globally unique for `models={}`. |
 | `.script` | `id`, `script` | `before`, `validate`, `next`, `on_ok`, `on_fail` | Return `bool`, `{ok=bool, output="..."}`, or value (`nil`->ok). `output` sets `{stage.<id>}`/`{prev}` AND final workflow `output` when routing to `"done"`. |
 | `.loop` | `id` + (`foreach` OR `while_expr`/`until_expr`) + body (`workflow` OR `role`+`task` OR `script`) | `max_iterations` (default 10, max 64), `args`, `model`, `effort`, `worktree`, `skills`, `instructions`, `target` | 1-based `ctx.index`/`ctx.iteration`; empty `foreach`->`ok=true`; list > `max_iterations` truncates cleanly; `{stage.<id>}`=joined outputs. `.validate` runs per iteration; `.next` runs once at end with `result`=list. |
 
@@ -64,7 +64,7 @@ Templates in `.task`/`.question`: `{task}`, `{prev}`, `{feedback}`, `{item}` (ta
 
 ## 3. Execution order & deterministic Lua rules
 
-- **Transition precedence:** per-stage revision check -> `.before(ctx, args, cb)` -> stage body -> `.validate(ctx, result, ok, cb)` (`ok = (val == true)`) -> `.next(ctx, result, ok, cb)` (non-empty string wins; `nil`/`""` falls back to `on_ok`/`on_fail`).
+- **Transition precedence:** per-stage revision check -> `.before(ctx, args, cb)` (string return persists into `{task}` for later stages, not re-templated) -> stage body -> `.validate(ctx, result, ok, cb)` (`ok = (val == true)`) -> `.next(ctx, result, ok, cb)` (non-empty string wins; `nil`/`""` falls back to `on_ok`/`on_fail`).
 - **Expression vs. block:** every inline Lua snippet is parsed as an expression first (auto-wrapped in `return (...)`), else as a statement block (must `return`).
 - **`ctx` fields:** `task`, `prev`, `feedback`, `last_run`, `runs`, `outputs`, `stage`, `revisions`, `item`, `index`, `iteration` (plus custom keys persisted across stages).
 - **Workflow VM globals:** `args`, `ctx`, `cb`, `json`, `re`, `type`, `tonumber`, `pcall`, `xpcall`, `pairs`, `ipairs`, `table.*`, `math.*` (seeded `math.random`), `string.*` (`gmatch`, `match`, `find`, `gsub`, `sub`), table methods (`:where`, `:map`, `:order_by`, `:limit`, `:entries`, `:or_else`).

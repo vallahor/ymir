@@ -1,73 +1,30 @@
 .{
     .name = "codemode_fine_tuning",
-    .description = "Deterministic codemode fine-tuning: baseline/mine -> alternating Q+P probes -> scoring -> implement -> red_team -> verify_check -> eval_gate -> natural_real -> replay/peer bench -> final_review",
-    .when = "Run any codemode prompt, helper, runtime, result-format, or payload fine-tuning round with zero skipped gates",
-    .tags = .{ "codemode", "fine-tuning", "eval", "bench", "adversarial", "review" },
+    .description = "Codemode prompt/helper fine-tuning: baseline mining, alternating Q/P probes, implement, red team, eval gate, natural tasks, replay/peer bench, final review",
+    .when = "Tune codemode prompts, recipes or data helpers with multi-model probes and live eval gates (docs/codemode-fine-tuning.md)",
+    .tags = .{ "codemode", "fine-tuning", "probe", "eval" },
     .callbacks = "codemode_fine_tuning_cb.lua",
-    .inputs = .{
-        .{
-            .name = "task",
-            .description = "Fine-tuning scope, target failure class, or prompt/helper goal",
-            .required = true,
-        },
-        .{
-            .name = "mode",
-            .description = "Execution mode: full | probe_only | verify_only",
-            .default = "full",
-        },
-        .{
-            .name = "base",
-            .description = "Base git commit for diff_lint, verify_table, and final review",
-            .default = "HEAD",
-        },
-        .{
-            .name = "existing",
-            .description = "Optional commit, branch, or yw_... run id (skips implement)",
-        },
-        .{
-            .name = "probe_rounds",
-            .description = "Max alternating Q+P rounds before coding (1..10; 2-3 targeted, 5-10 de-bloat)",
-            .default = "3",
-        },
-        .{
-            .name = "eval_suites",
-            .description = "Comma-separated codemode_eval suites: ymir,natural,edit,oss",
-            .default = "ymir,natural,edit,oss",
-        },
-        .{
-            .name = "eval_suite_model",
-            .description = "Model for codemode_eval suites (default claude-subscription/claude-sonnet-5-5; never gemini-4-carbon)",
-            .default = "claude-subscription/claude-sonnet-5-5",
-        },
-        .{
-            .name = "eval_model",
-            .description = "Model for replay/peer bench and natural real tasks (default claude-subscription/claude-opus-5-5; never gemini-4-carbon)",
-            .default = "claude-subscription/claude-opus-5-5",
-        },
-        .{
-            .name = "replay_repeats",
-            .description = "Repeats for --suite replay in Debug (0..3)",
-            .default = "1",
-        },
-        .{
-            .name = "peer_repeats",
-            .description = "Repeats for final peer bench in Debug (0..3; 0 skips peer bench)",
-            .default = "2",
-        },
-        .{
-            .name = "accept",
-            .description = "Optional extra acceptance criteria forwarded to every stage",
-        },
-    },
-    .max_revisions = 6,
+    .max_revisions = 10,
     .entry = "init",
+    .inputs = .{
+        .{ .name = "task", .description = "Fine-tuning goal and scope", .required = true },
+        .{ .name = "mode", .description = "full | probe_only | verify_only", .default = "full" },
+        .{ .name = "base", .description = "Base git ref for diffs and benches", .default = "main" },
+        .{ .name = "existing", .description = "Existing branch/ref to continue or verify (empty = none)", .default = "" },
+        .{ .name = "probe_rounds", .description = "Max Q+P rounds (1..10)", .default = "3" },
+        .{ .name = "eval_suites", .description = "Comma list from ymir,natural,edit,oss,replay", .default = "ymir,natural,edit" },
+        .{ .name = "eval_suite_model", .description = "Model for codemode_eval suites (never gemini-4-carbon)", .default = "claude-subscription/claude-sonnet-5-5" },
+        .{ .name = "eval_model", .description = "Model for natural, replay and peer runs (never gemini-4-carbon)", .default = "claude-subscription/claude-opus-5-5" },
+        .{ .name = "replay_repeats", .description = "Debug replay repeats (0..3)", .default = "1" },
+        .{ .name = "peer_repeats", .description = "Peer bench repeats (0..3)", .default = "1" },
+        .{ .name = "accept", .description = "Acceptance criteria (string or list)" },
+    },
     .stages = .{
         .{
             .id = "init",
             .kind = .script,
-            .before = "return cb.prepare(ctx, args)",
-            .script = "return cb.validate_init(ctx, args)",
-            .next = "return cb.route_after_init(ctx, ok)",
+            .script = "return cb.init(ctx, args)",
+            .next = "cb.route_init(ctx, result, ok)",
             .on_ok = "baseline_mine",
             .on_fail = "block",
         },
@@ -76,157 +33,58 @@
             .kind = .agent,
             .role = .investigate,
             .worktree = false,
-            .effort = .medium,
-            .instructions =
-            \\PHASE 1 — BASELINE, SURFACE INVENTORY & REAL-ERROR / LATENCY MINING (READ-ONLY).
-            \\Follow docs/codemode-fine-tuning.md Phase 1 without editing repo files:
-            \\1. Capture `zig build codemode_eval -- --prompt-stats` and exact current prompt text.
-            \\2. Inventory ground-truth code: server/src/prompts/*.zon, .ymir/prompts/*.zon,
-            \\   server/src/codemode/{description,help,surface,static_check,schema_check,lazy_collection}.zig,
-            \\   server/src/workflow/runtime.zig, and relevant decisions in docs/lessons/decisions/.
-            \\3. Mine real script failures (`isError=1`) AND slow/multi-turn wasted-scan transcripts
-            \\   from recent runs/sessions; classify into Bucket 1 (Zig runtime/mismatch), Bucket 2
-            \\   (generalist prompt/composition teaching), and Bucket 3 (micro-contracts to keep).
-            \\4. Call done{status="pass", summary=...} with: (a) prompt-stats + current v0 text,
-            \\   (b) grouped findings + 3-bucket table, (c) 6 sharp Q1 diagnostic questions.
-            ,
-            .task = "Run Phase 1 (baseline, surface inventory, error/latency mining, Q1 questions, current v0) for:\n{task}",
-            .validate = "result and result.state == 'done' and result.status ~= 'blocked'",
-            .on_ok = "questionnaire_fanout",
+            .before = "return cb.baseline_task(ctx)",
+            .task = "{task}",
+            .on_ok = "questionnaire",
             .on_fail = "block",
         },
         .{
-            .id = "questionnaire_fanout",
+            .id = "questionnaire",
             .kind = .parallel,
             .policy = .all_ok,
+            .before = "return cb.q_task(ctx)",
             .branches = .{
-                .{
-                    .id = "q_sonnet55",
-                    .role = .investigate,
-                    .model = "claude-subscription/claude-sonnet-5-5",
-                    .effort = .medium,
-                    .worktree = false,
-                    .instructions = "PURE READ-ONLY Q ROUND: no repo/DB/command/backlog/plan access. Inspect ONLY the candidate reference in the brief; answer (1) unclear/under-used ORM+symbols power, (2) thinking/syntax hesitation, (3) bloat or over-specific recipes, (4) smallest generalist edits for faster 1-2 turn execution. Immediately call done{status='pass', summary=...}.",
-                    .task = "Diagnostic questionnaire (sonnet-5-5 medium).\n\nLatest candidate & questions:\n{prev}\n\nBaseline & mined friction:\n{stage.baseline_mine}",
-                },
-                .{
-                    .id = "q_opus55",
-                    .role = .investigate,
-                    .model = "claude-subscription/claude-opus-5-5",
-                    .effort = .medium,
-                    .worktree = false,
-                    .instructions = "PURE READ-ONLY Q ROUND: no repo/DB/command/backlog/plan access. Inspect ONLY the candidate reference in the brief; answer (1) unclear/under-used ORM+symbols power, (2) thinking/syntax hesitation, (3) bloat or over-specific recipes, (4) smallest generalist edits for faster 1-2 turn execution. Immediately call done{status='pass', summary=...}.",
-                    .task = "Diagnostic questionnaire (opus-5-5 medium).\n\nLatest candidate & questions:\n{prev}\n\nBaseline & mined friction:\n{stage.baseline_mine}",
-                },
-                .{
-                    .id = "q_neon",
-                    .role = .investigate,
-                    .model = "antigravity/gemini-4-neon",
-                    .effort = .medium,
-                    .worktree = false,
-                    .instructions = "PURE READ-ONLY Q ROUND: no repo/DB/command/backlog/plan access. Inspect ONLY the candidate reference in the brief; answer (1) unclear/under-used ORM+symbols power, (2) thinking/syntax hesitation, (3) bloat or over-specific recipes, (4) smallest generalist edits for faster 1-2 turn execution. Immediately call done{status='pass', summary=...}.",
-                    .task = "Diagnostic questionnaire (gemini-4-neon medium).\n\nLatest candidate & questions:\n{prev}\n\nBaseline & mined friction:\n{stage.baseline_mine}",
-                },
+                .{ .id = "q_sonnet", .role = .investigate, .worktree = false, .model = "claude-subscription/claude-sonnet-5-5", .effort = .medium, .task = "{task}" },
+                .{ .id = "q_opus", .role = .investigate, .worktree = false, .model = "claude-subscription/claude-opus-5-5", .effort = .medium, .task = "{task}" },
+                .{ .id = "q_neon", .role = .investigate, .worktree = false, .model = "antigravity/gemini-4-neon", .effort = .medium, .task = "{task}" },
             },
-            .on_ok = "questionnaire_synth",
-            .on_fail = "questionnaire_synth",
+            .on_ok = "synth",
+            .on_fail = "block",
         },
         .{
-            .id = "questionnaire_synth",
+            .id = "synth",
             .kind = .agent,
             .role = .investigate,
-            .model = "claude-subscription/claude-fable-5-2",
-            .effort = .high,
             .worktree = false,
-            .instructions =
-            \\PHASE 2A — SYNTHESIZE Q ROUND INTO CANDIDATE vN + 5 DIVERSE GENERALIST PROBE TASKS.
-            \\Cross-check all 3 questionnaire answers against ground-truth Zig runtime (Bucket 1 > Bucket 2).
-            \\IMPORTANT: inline the FULL vN text and ALL 5 tasks directly in done{summary=...}
-            \\(NEVER write or reference an external file — blind probes are pure read-only!).
-            \\Call done{status="pass", summary=...} with:
-            \\1. Top recurring thinking-drag / under-used ORM+symbols findings.
-            \\2. Full self-contained CANDIDATE REFERENCE (`vN`: system + codemode) teaching general,
-            \\   transferable composition (lazy ORM pushdown/joins/subqueries, symbols{into=, body=true},
-            \\   parallel batching, scan reuse, smart 1-turn vs 2-turn scout+compute) with zero narrow
-            \\   benchmark recipes and all closed-world contracts intact.
-            \\3. Five (5) diverse human-phrased tasks (NO tool hints!): (T1) cross-module impact/callers,
-            \\   (T2) dead exports/coupling excluding tests, (T3) multi-file JSON/config parse + ORM join/agg,
-            \\   (T4) error-literal hunt -> enclosing def + edit + check/test, (T5) multi-hunk/bulk edit + git/db.
-            ,
-            .task = "Synthesize Q round into candidate vN + 5 generalist blind probe tasks for:\n{task}\n\nQuestionnaire answers:\n{stage.questionnaire_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
-            .validate = "result and result.state == 'done' and result.status ~= 'blocked'",
-            .on_ok = "probe_fanout",
+            .before = "return cb.synth_task(ctx)",
+            .task = "{task}",
+            .on_ok = "probe",
             .on_fail = "block",
         },
         .{
-            .id = "probe_fanout",
+            .id = "probe",
             .kind = .parallel,
             .policy = .all_ok,
+            .before = "return cb.probe_task(ctx)",
             .branches = .{
-                .{
-                    .id = "sonnet55_low",
-                    .role = .investigate,
-                    .model = "claude-subscription/claude-sonnet-5-5",
-                    .effort = .low,
-                    .worktree = false,
-                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
-                    .task = "Blind codegen probe (sonnet-5-5 low).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
-                },
-                .{
-                    .id = "sonnet55_med",
-                    .role = .investigate,
-                    .model = "claude-subscription/claude-sonnet-5-5",
-                    .effort = .medium,
-                    .worktree = false,
-                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
-                    .task = "Blind codegen probe (sonnet-5-5 medium).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
-                },
-                .{
-                    .id = "opus55_med",
-                    .role = .investigate,
-                    .model = "claude-subscription/claude-opus-5-5",
-                    .effort = .medium,
-                    .worktree = false,
-                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
-                    .task = "Blind codegen probe (opus-5-5 medium).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
-                },
-                .{
-                    .id = "neon_med",
-                    .role = .investigate,
-                    .model = "antigravity/gemini-4-neon",
-                    .effort = .medium,
-                    .worktree = false,
-                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
-                    .task = "Blind codegen probe (gemini-4-neon medium).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
-                },
+                .{ .id = "p_sonnet_low", .role = .investigate, .worktree = false, .model = "claude-subscription/claude-sonnet-5-5", .effort = .low, .task = "{task}" },
+                .{ .id = "p_sonnet_med", .role = .investigate, .worktree = false, .model = "claude-subscription/claude-sonnet-5-5", .effort = .medium, .task = "{task}" },
+                .{ .id = "p_opus_med", .role = .investigate, .worktree = false, .model = "claude-subscription/claude-opus-5-5", .effort = .medium, .task = "{task}" },
+                .{ .id = "p_neon_med", .role = .investigate, .worktree = false, .model = "antigravity/gemini-4-neon", .effort = .medium, .task = "{task}" },
             },
             .on_ok = "probe_score",
-            .on_fail = "probe_score",
+            .on_fail = "block",
         },
         .{
             .id = "probe_score",
             .kind = .agent,
-            .role = .investigate,
+            .role = .review,
+            .worktree = false,
             .model = "claude-subscription/claude-fable-5-2",
             .effort = .high,
-            .worktree = false,
-            .before = "ctx.probe_round = (ctx.probe_round or 0) + 1",
-            .instructions =
-            \\PHASE 2B — BLIND-SPOT SCORING & 3-BUCKET TRIAGE (FABLE 5.2 HIGH).
-            \\Grade all 4 probes against ground-truth Zig code on:
-            \\1. Correctness: valid Lua 5.4, closed-world args/enums/keys, real glob/where/join semantics.
-            \\2. Speed & smartness: ORM pushdown/joins/subqueries, symbols{into=, body=true}, batching,
-            \\   scan reuse, smart 1-turn or fast-scout+compute 2-turn (zero timid sampling/rescans).
-            \\3. Generality: reject any single-benchmark recipe; preserve every micro-contract.
-            \\4. 11 edge-case dimensions (docs/codemode-fine-tuning.md §B) & zero relapses.
-            \\- IMPORTANT: inline vN+1 / locked spec directly in done{summary=...} (never an external file).
-            \\- If round < probe_rounds and another Q+P round helps, output full vN+1 + targeted follow-up
-            \\  questions and call done{status="issues", summary=...}.
-            \\- Once converged OR on the final round (round == probe_rounds), ALWAYS call
-            \\  done{status="pass", summary=...} with the complete locked Bucket 1/2/3 spec + acceptance.
-            ,
-            .task = "Score P round and produce locked spec (or next Q round vN+1) for:\n{task}\n\nCandidate vN:\n{stage.questionnaire_synth}\n\nProbe outputs:\n{stage.probe_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
-            .next = "return cb.route_after_probe(ctx, args, ok)",
+            .before = "return cb.score_task(ctx)",
+            .task = "{task}",
+            .next = "cb.route_probe(ctx, result, ok)",
             .on_ok = "implement",
             .on_fail = "block",
         },
@@ -235,21 +93,11 @@
             .kind = .agent,
             .role = .code,
             .worktree = true,
+            .model = "claude-subscription/claude-fable-5-2",
             .effort = .high,
             .skills = .{ "zig-lang", "codemode-style" },
-            .instructions =
-            \\PHASE 3A — SURGICAL IMPLEMENTATION & BLUE-TEAM REWORK IN ISOLATED WORKTREE.
-            \\1. Apply Bucket 1 (Zig runtime/ORM/schema_check/static_check fixes) BEFORE Bucket 2
-            \\   (server/src/prompts/*.zon, .ymir/prompts/*.zon, description.zig, prompt.zig,
-            \\   all 8 model_request/*.json.txt goldens, .agents/skills/codemode-style/SKILL.md).
-            \\2. Add focused regression tests with std.testing.allocator (0 leaks, lines <= 100 B).
-            \\3. Iterate with `zig build check -Dui=none`; once done run `zig fmt --check`,
-            \\   `zig build codemode_eval -- --prompt-stats`, focused `test_server_unit -Dfixtures=false`
-            \\   filters, and `zig build diff_lint -Dbase=<base>` (0 fail / 0 review).
-            \\4. Commit cleanly (ASD-STE100) before done{}. On rework ({feedback} non-empty), fix EVERY
-            \\   blocker/failed script at its root cause (P1205) with regression tests and commit.
-            ,
-            .task = "Implement locked Bucket 1/2/3 spec (or fix rework feedback) for:\n{task}\n\nLocked spec:\n{stage.probe_score}\n\nFeedback (if rework):\n{feedback}",
+            .before = "return cb.implement_task(ctx)",
+            .task = "{task}",
             .on_ok = "red_team",
             .on_fail = "block",
         },
@@ -258,19 +106,13 @@
             .kind = .agent,
             .role = .review,
             .of = "implement",
+            .worktree = false,
             .model = "claude-subscription/claude-fable-5-2",
             .effort = .high,
-            .instructions =
-            \\PHASE 3B — ADVERSARIAL RED-TEAM AUDIT (FABLE 5.2 HIGH, READ-ONLY).
-            \\Attack the implement worktree diff against:
-            \\1. Canonical ORM & static-checker parity (lazy_collection.zig, schema_check.zig,
-            \\   static_check.zig, surface.zig, help.zig, description.zig, workflow/runtime.zig).
-            \\2. Generalist non-overfitted wording, closed-world contracts, prompts/*.zon sync,
-            \\   SKILL.md sync, all 8 model_request/*.json.txt goldens valid JSON, 0 local paths.
-            \\3. Zig safety, generic language-agnostic code, `zig fmt --check`, `diff_lint -Dbase=<base>`.
-            \\Return verdict="request_changes" with exact file:line blockers on any defect; else "approve".
-            ,
-            .task = "Adversarial Red-Team audit of implement worktree for:\n{task}\n\nLocked spec:\n{stage.probe_score}",
+            .before = "return cb.red_task(ctx)",
+            .task = "{task}",
+            .validate = "cb.passed(ctx, result, ok)",
+            .next = "cb.bounce(ctx, ok, 'verify_check', 'implement')",
             .on_ok = "verify_check",
             .on_fail = "implement",
         },
@@ -278,7 +120,7 @@
             .id = "verify_check",
             .kind = .check,
             .of = "implement",
-            .next = "return cb.route_after_check(ctx, result, ok)",
+            .next = "cb.bounce(ctx, ok, 'eval_gate', 'implement')",
             .on_ok = "eval_gate",
             .on_fail = "implement",
         },
@@ -287,22 +129,10 @@
             .kind = .agent,
             .role = .eval,
             .of = "implement",
-            .effort = .high,
-            .instructions =
-            \\PHASE 4B — VERIFICATION LADDER, RELEASEFAST ORM & LIVE CODEMODE_EVAL.
-            \\Use `eval_suite_model` from the contract header (never gemini-4-carbon):
-            \\1. Run `zig fmt --check`, `zig build check -Dui=none`, `zig build doc_check`,
-            \\   `zig build diff_lint -Dbase=<base>`, `zig build verify_table -Dbase=<base>`,
-            \\   and `zig build codemode_eval -- --prompt-stats`.
-            \\2. Run focused `test_server_unit -Dfixtures=false -Dfilter=<f>` ("codemode description",
-            \\   "contract parity", "bench request", "agent prompt", "codemode lazy", "codemode ORM").
-            \\3. If runtime/ORM changed, run `zig build bench_query_db -Doptimize=ReleaseFast -- 2 --orm-only`.
-            \\4. Build isolated Debug binary (never overwrite running binaries) and run `prompts check --root .`.
-            \\5. Run EVERY suite in `eval_suites` via `codemode_eval` with `--model <eval_suite_model> --thinking medium`.
-            \\6. P1205 & speed audit: inspect EVERY failed script AND slow/multi-turn script (>3 calls);
-            \\   return verdict="fail" with root-cause scripts on any runtime/text defect, else "pass".
-            ,
-            .task = "Run full Phase 4B verification ladder and live codemode_eval suites for:\n{task}",
+            .before = "return cb.eval_task(ctx)",
+            .task = "{task}",
+            .validate = "cb.passed(ctx, result, ok)",
+            .next = "cb.bounce(ctx, ok, 'natural_real', 'implement')",
             .on_ok = "natural_real",
             .on_fail = "implement",
         },
@@ -311,18 +141,11 @@
             .kind = .agent,
             .role = .eval,
             .of = "implement",
-            .effort = .high,
-            .instructions =
-            \\PHASE 4C — NATURAL HUMAN-STYLE REAL TASKS & FULL TRANSCRIPT AUDIT (LESSON 416).
-            \\Use `eval_model` from the contract header (never gemini-4-carbon):
-            \\1. Run 3 diverse human-phrased tasks (NO tool hints: cross-module analysis, bug hunt+fix,
-            \\   multi-file refactor/check) against the isolated Debug binary.
-            \\2. Inspect ENTIRE transcripts: turns, total tool_ms, ORM/symbols/batching/scan-reuse
-            \\   usage, timid sampling, glob/filter/edit retries, errors, boilerplate.
-            \\3. Clean up scratch dirs/worktrees. Return verdict="fail" on recurring flaws, else "pass".
-            ,
-            .task = "Run/audit 3 natural human-style tasks and full transcripts for:\n{task}\n\nEval gate:\n{stage.eval_gate}",
-            .next = "return cb.route_after_natural(ctx, ok)",
+            .worktree = false,
+            .before = "return cb.natural_task(ctx)",
+            .task = "{task}",
+            .validate = "cb.passed(ctx, result, ok)",
+            .next = "cb.route_natural(ctx, result, ok)",
             .on_ok = "replay_peer_bench",
             .on_fail = "implement",
         },
@@ -331,19 +154,11 @@
             .kind = .agent,
             .role = .eval,
             .of = "implement",
-            .effort = .high,
-            .instructions =
-            \\PHASE 4D — REPLAY BENCHMARK & FINAL PEER BENCH (DEBUG).
-            \\Use `eval_model` from the contract header (never gemini-4-carbon):
-            \\1. If replay_repeats > 0: run `--suite replay --verify-graders` (0 LLM) then
-            \\   `--suite replay --repeats <replay_repeats> --model <eval_model> --thinking high`.
-            \\2. If peer_repeats > 0 and `.ymir/local/runs/task-bench-v2/run-v4.sh` exists:
-            \\   run `peer_repeats` repeats via `background=true` + `wait_for` and audit `metrics.md`
-            \\   + `s_bench-messages.jsonl`. Record in Not Checked if harness is absent.
-            \\3. Clean up `/tmp/ymir-eval-arm`, `/tmp/cm_eval_*`, `/tmp/cm_replay_*`, `/tmp/ymir-bv2.*`.
-            \\4. Return verdict="fail" on any regression; else "pass" with full comparison table.
-            ,
-            .task = "Run replay/peer bench in Debug and audit transcripts for:\n{task}\n\nEval gate:\n{stage.eval_gate}\n\nNatural audit:\n{stage.natural_real}",
+            .worktree = false,
+            .before = "return cb.bench_task(ctx)",
+            .task = "{task}",
+            .validate = "cb.passed(ctx, result, ok)",
+            .next = "cb.bounce(ctx, ok, 'final_review', 'implement')",
             .on_ok = "final_review",
             .on_fail = "implement",
         },
@@ -352,17 +167,13 @@
             .kind = .agent,
             .role = .review,
             .of = "implement",
+            .worktree = false,
             .model = "claude-subscription/claude-fable-5-2",
             .effort = .high,
-            .instructions =
-            \\PHASE 5 — INDEPENDENT FINAL DIFF REVIEW & SIGN-OFF (FABLE 5.2 HIGH).
-            \\Audit `<base>..HEAD` and all metrics from eval_gate, natural_real, replay_peer_bench:
-            \\1. Confirm 0 blockers, 0 leaks, 0 local paths, 0 gemini-4-carbon, generalist prompts,
-            \\   prompts/*.zon + SKILL.md + 8 model_request goldens synced, scratch dirs clean.
-            \\2. Report commit(s), before/after metrics, checks run, and Not Checked items.
-            \\   Return verdict="approve" or verdict="request_changes".
-            ,
-            .task = "Independent final diff review for:\n{task}\n\nEval:\n{stage.eval_gate}\n\nNatural:\n{stage.natural_real}\n\nBench:\n{stage.replay_peer_bench}",
+            .before = "return cb.final_task(ctx)",
+            .task = "{task}",
+            .validate = "cb.passed(ctx, result, ok)",
+            .next = "cb.bounce(ctx, ok, 'done', 'implement')",
             .on_ok = "done",
             .on_fail = "implement",
         },

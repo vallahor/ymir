@@ -144,6 +144,7 @@ transition can target `"done"`, `"block"`, or any declared stage ID (default `.o
    - Required: `.id`, `.kind = .agent`, `.role`, `.task`
    - Closed `.role` enum (`TaskKind`): `.code`, `.fix`, `.review`, `.investigate`, `.design`,
      `.docs`, `.integrate`, `.eval`, `.summarize`
+   - **Required for `.role = .eval`:** `.of = "<stage_id>"` (`subagent.eval` fails at runtime if `.of` is omitted; in `verify_only` mode, seed `ctx.runs.<stage_id> = args.existing` in `init`).
    - Optional: `.of` (stage ID to review/continue), `.model`, `.effort`, `.worktree`, `.target`,
      `.specialization`, `.instructions`, `.prompt_mode` (`.append`|`.replace`), `.commands`,
      `.skills`, `.timeout_ms`, `.before`, `.validate`, `.next`, `.on_ok`, `.on_fail`
@@ -174,7 +175,7 @@ transition can target `"done"`, `"block"`, or any declared stage ID (default `.o
      either `.role` + `.task` OR `.workflow` + `.args`, plus optional `.model`, `.effort`,
      `.worktree`, `.target`, `.specialization`, `.instructions`, `.prompt_mode`, `.commands`,
      `.skills`)
-   - Optional: `.policy` (`.all_ok` default | `.any_ok`), `.cancel_losers` (`bool`), `.timeout_ms`,
+   - Optional: `.policy` (`.all_ok` default = waits for ALL branches; `.any_ok` = race mode via `wait{mode="any"}`, returns as soon as the FIRST winning branch finishes!), `.cancel_losers` (`bool`), `.timeout_ms`,
      `.target`, `.before`, `.validate`, `.next`, `.on_ok`, `.on_fail`
 6. **`.script`** — deterministic pure Lua stage (0 LLM tokens):
    - Required: `.id`, `.kind = .script`, `.script` (Lua expr or block receiving `ctx, args, cb`)
@@ -207,7 +208,8 @@ Every stage executes in this exact order (`emit_transition`):
    `"blocked"` (`"revision limit exceeded at stage <id>"`). Always set `.max_revisions >=` your max
    rework rounds (default `2` allows only 2 revisits!).
 2. **`.before(ctx, args, cb)`:** mutate `ctx` (all mutations persist across stages) or return a
-   string to replace `_task` (`{task}`).
+   string to replace `_task` (`{task}`) for this stage AND subsequent stages until overwritten
+   (braces inside `.before`'s return value are NOT re-templated).
 3. **Stage body runs:** populates `_outputs[id]`, `_prev`, default `_stage_ok`, and `_feedback` on
    failure; syncs `ctx`.
 4. **`.validate(ctx, result, ok, cb)`** (optional): return value overrides
@@ -235,6 +237,9 @@ Every stage executes in this exact order (`emit_transition`):
 
 `{task}`, `{prev}`, `{feedback}`, `{item}` (tables auto-encoded with `json.encode`), `{index}`,
 `{stage.<id>}` (works for both stage IDs and `.parallel` branch IDs), `{input.<name>}`.
+Unset placeholders (unvisited stage or `nil` input) stay literal without crashing. Default agent
+`_run_ok` passes when `state == "done"`, `status` is not `"blocked"`/`"issues"`, and `verdict` is
+not `"changes"`/`"fail"`/`"reject"` (`.review` expects `approve` or pass; `.eval` expects `pass`).
 
 ---
 
