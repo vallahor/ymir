@@ -208,6 +208,7 @@ pub const CommandHook = union(enum) {
     rebuild,
     open_files,
     open_terminal,
+    open_workflows,
     settings_about,
     save_layout,
     reset_layout,
@@ -1213,6 +1214,14 @@ pub const Palette = struct {
                         .shortcut = "⌃`",
                         .action = .settings,
                         .command_hook = .open_terminal,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Workflows Studio",
+                        .action = .settings,
+                        .command_hook = .open_workflows,
                     };
                     count += 1;
                 }

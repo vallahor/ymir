@@ -1,5 +1,6 @@
-//! The utility pages (Settings, Usage, Profiler) open as modals. The user can pop one out to a tab
-//! over the chat and dock it again: only the frame around the page changes, so its state stays.
+//! The utility pages (Settings, Usage, Profiler, Workflows) open as modals. The user can pop one
+//! out to a tab over the chat and dock it again: only the frame around the page changes, so its
+//! state stays.
 const std = @import("std");
 const titan = @import("titan");
 
@@ -12,12 +13,14 @@ pub const Page = enum(u8) {
     settings,
     usage,
     profiler,
+    workflows,
 
     pub fn label(page: Page) []const u8 {
         return switch (page) {
             .settings => "Settings",
             .usage => "Usage",
             .profiler => "Profiler",
+            .workflows => "Workflows",
         };
     }
 };

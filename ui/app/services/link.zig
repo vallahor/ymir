@@ -17,6 +17,7 @@ const state_file = @import("../state/state.zig");
 const composer_file = @import("../pages/chat/composer/composer.zig");
 const card_file = @import("../layouts/overlays/card.zig");
 const palette_file = @import("../layouts/overlays/palette.zig");
+const Studio = @import("../pages/workflows/Studio.zig");
 const status_file = @import("../layouts/status/status.zig");
 const ProviderUsage = @import("ymir_client").ProviderUsage;
 const mention_file = @import("../pages/chat/composer/mention.zig");
@@ -228,6 +229,7 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
         const owned = filter_owner_rows(app.gpa, summary.id, page.rosters[index]);
         defer if (owned.allocated) app.gpa.free(owned.rows);
         const rows = owned.rows;
+        app.note_workflows(rows);
         const view = app.view_index(summary.id);
         // A dismissed ended subagent takes no slot from a running one.
         const dismissed: *const subagent_tabs.Dismissals =
@@ -290,6 +292,7 @@ fn replace_roster(app: *App, owner: []const u8, raw_rows: []const wire.SubagentI
     const owned = filter_owner_rows(app.gpa, owner, raw_rows);
     defer if (owned.allocated) app.gpa.free(owned.rows);
     const rows = owned.rows;
+    app.note_workflows(rows);
     app.side.background.remove(owner);
     const view = app.view_index(owner);
     const dismissed: *const subagent_tabs.Dismissals =
@@ -1993,6 +1996,7 @@ pub fn has_pending_work(app: *const App) bool {
         app.pending_undo != null or
         app.usage_page.wants_call() or
         app.profiler.fetch_wanted or
+        app.workflows.wanted.count() > 0 or
         app.start_worktree.wants_list_refresh() or
         app.start_worktree.wants_branches_refresh() or
         app.git.worktrees_refresh_wanted or
@@ -2301,6 +2305,7 @@ fn perform_intent(
     }
     try sync_usage_page(app, client, arena, project);
     try sync_profiler(app, client);
+    try sync_workflows(app, client, arena, project);
     try sync_payload_popover(app, client, arena);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
@@ -3241,6 +3246,92 @@ fn sync_payload_popover(app: *App, client: *Client, arena: Allocator) Error!void
     copy_payload_text(&snap.raw_preview, raw_json);
     app.status.more.set_payload(snap);
 }
+
+/// The slot kind of the workflow requests. `ymir_client` has no kind for them, and the app sends no
+/// request of this one. The studio knows each request by its id.
+const WORKFLOW_SLOT: ymir_client.client.AsyncKind = .request_respond;
+
+/// Sends what the Workflows Studio asked for. A newer request replaces the waiting one of its kind.
+fn sync_workflows(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const studio = &app.workflows;
+    for (studio.in_flight.values) |id| {
+        if (id != 0 and workflow_slot(client, id) == null) studio.lose(id);
+    }
+    const where: Studio.Where = .{
+        .project = if (project == .id) project.id else null,
+        .root = if (project == .root) project.root else null,
+        .session = app.current(),
+    };
+    while (try studio.take_call(arena, where)) |call| switch (call) {
+        inline else => |params, op| {
+            client.cancel_async_id(studio.in_flight.get(op));
+            const id = begin_workflow(client, arena, op.method(), params) catch |err| switch (err) {
+                error.Backlog => {
+                    studio.fail(op, "too many requests are in flight");
+                    continue;
+                },
+                error.LineTooLong => {
+                    studio.fail(op, "the request is too large");
+                    continue;
+                },
+                else => |rest| {
+                    studio.fail(op, "the host is not connected");
+                    return rest;
+                },
+            };
+            studio.in_flight.set(op, id);
+        },
+    };
+}
+
+/// Sends a workflow request and returns its id. The reply comes through `drain_async`.
+fn begin_workflow(
+    client: *Client,
+    arena: Allocator,
+    comptime method: wire.WorkflowMethod,
+    params: wire.WorkflowParams(method),
+) ymir_client.client.Error!i64 {
+    const slot = for (&client.async_slots) |*slot| {
+        if (!slot.active) break slot;
+    } else return error.Backlog;
+    const link = client.link orelse return error.NotConnected;
+    const id = client.next_id;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    wire.write_workflow_request(&out.writer, method, id, params) catch return error.OutOfMemory;
+    if (out.written().len > wire.MESSAGE_BYTES_MAX) return error.LineTooLong;
+    out.writer.writeByte('\n') catch return error.OutOfMemory;
+    try link.send(out.written());
+    client.next_id += 1;
+    // A free slot is already clear.
+    slot.active = true;
+    slot.kind = WORKFLOW_SLOT;
+    slot.id = id;
+    const timeout_ms = client.config.timeout_ms;
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(timeout_ms),
+        .clock = .awake,
+    } };
+    slot.deadline = if (timeout_ms == 0) .none else timeout.toDeadline(client.io);
+    return id;
+}
+
+fn workflow_slot(
+    client: *Client,
+    id: i64,
+) ?*@typeInfo(@FieldType(Client, "async_slots")).array.child {
+    for (&client.async_slots) |*slot| {
+        if (slot.active and slot.kind == WORKFLOW_SLOT and slot.id == id) return slot;
+    }
+    return null;
+}
+
+fn finish_workflow(app: *App, client: *Client, id: i64, timed_out: bool) Error!void {
+    const slot = workflow_slot(client, id) orelse return;
+    defer client.cancel_async_id(id);
+    if (timed_out) return app.workflows.time_out(id);
+    try app.workflows.receive(app.gpa, id, slot.line.items, app.wall_ms);
+}
+
 fn sync_profiler(app: *App, client: *Client) Error!void {
     const view = &app.profiler;
     const session = view.take_fetch() orelse return;
@@ -6814,6 +6905,11 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
     var guard: usize = 0;
     while (guard < ymir_client.client.ASYNC_SLOTS_MAX) : (guard += 1) {
         const view = client.peek_async() orelse break;
+        if (view.kind == WORKFLOW_SLOT) {
+            changed = true;
+            try finish_workflow(app, client, view.id, view.timed_out);
+            continue;
+        }
         var tag_buf: [128]u8 = undefined;
         const tag_len = @min(view.tag.len, tag_buf.len);
         @memcpy(tag_buf[0..tag_len], view.tag[0..tag_len]);
