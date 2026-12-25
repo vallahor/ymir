@@ -45,19 +45,19 @@
     \\  re.match(s,pat,init?,flags?)->str|c1,c2|nil | re.find(s,pat,init?,flags?)->s,e,c1..|nil | re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp->str, 1->cap1, >=2/named->{[1..N],<k>=..}) | re.gsub(s,pat,repl,n?,flags?)->str,count (repl %0-%9/%%|tbl|fn [tbl/fn gets cap1..]).
     ,
     .query_recipe =
-    \\- Whole defs (NEVER regex-grep for fn/struct/const/class/type defs or :select{"line","text"} to hunt lines): symbols{path=p, name={"f","T"}, body=true} (full bodies w/ N#tag, incl. external paths) | grep{pattern="literal", path=p, body=true} (literals/fields/errors)
-    \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps | defs regex grep->symbols{name={...}, body=true} | line-hunt grep->grep{..., body=true}
+    \\- Whole defs: symbols{path=p, name={"f","T"}, body=true} (full bodies w/ N#tag, incl. external) | grep{pattern="literal", path=p, body=true} (literals/errors)
+    \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | defs regex grep->symbols{name={...}, body=true}
     \\- Batch: return {a=read{path="a"}.text, defs=symbols{path="b", name={"Foo","Bar"}, body=true}, tests=files{glob="*test*"}:limit(20)}
     \\- One scan, several answers: local c = symbols{kind="calls", path="src", glob="!*test*"}:where{test_block=false}; c:where{leaf="open"}:count(); c:agg("leaf", {n="count", files="count_distinct(path)"}, "-n"):limit(15)
-    \\- Most-used types/defs (1 call; glob is case-sensitive: use "!*test*,!*Test*"; use into=p for repo-wide uses instead of duplicating path= & into=, and never re-scan an already-complete target): local t = symbols{kind="defs", path=p, glob="!*test*,!*Test*"}:where{test_block=false, kind={one_of={"struct","enum","union","type","interface"}}}; symbols{kind="refs", into=p, glob="!*test*,!*Test*"}:where{test_block=false, kind="use", name={one_of=t:pluck("name")}}:agg("name", {uses="count", files="count_distinct(path)"}, "-uses"):limit(15)
+    \\- Most-used types (1 call, case-sensitive glob): local t = symbols{kind="defs", path=p, glob="!*test*,!*Test*"}:where{test_block=false, kind={one_of={"struct","enum","union","type","interface"}}}; symbols{kind="refs", into=p, glob="!*test*,!*Test*"}:where{test_block=false, kind="use", name={one_of=t:pluck("name")}}:agg("name", {uses="count", files="count_distinct(path)"}, "-uses"):limit(15)
     \\- Many files: files{glob="**/package.json"}:parse_files({json=true}):select{"path","name"}
     \\- Never used, in the whole repository; a use is a name in an import list: local d = grep{pattern=[=r[^export const (?<name>\w+)]=r], path="src/icons.ts", extract=true}; local u = grep{pattern=[=r[(?s)\{([^{}]*)\}\s*from\s*["'][^"']*/icons["']]=r], kinds={"code"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\w+]=r]) end); return {dead=d:where{name={not_in=u}}:select{"name","line"}}
-    \\- Limits: 32768 rows/list, 65536/Lua step; huge trees stop early (partial=true). Push :where{..}/:agg/:count before Lua fns; scope path=.
+    \\- Limits: 32768 rows/list, 65536/Lua step (partial=true on huge trees). Push :where{..}/:agg/:count before Lua fns; scope path=.
     \\
     ,
     .intro =
     \\Lua 5.4 over bare Ymir globals (no require/os.execute/io.popen); fresh VM/call (store(k,v)/load(k) persists).
-    \\Flow: 1-stmt/line, no comments; consecutive queries run parallel, effects in order; end `return {k=v}` (nil omitted; text()/print()->nil). If you know every path/col now, send one exact script. If you do not, scout with 2-4 cheap :limit(12) queries in 1 call. Full list if asked, else top 15; cap raw dumps (:count()/:limit(20)).
+    \\Flow: 1-stmt/line, no comments; consecutive queries run parallel, effects in order; end `return {k=v}` (nil omitted; text()/print()->nil). If you know every path/col now, send one exact script. If you do not, scout 2-4 :limit(12) queries in 1 call. Full list if asked, else top 15; cap raw dumps (:count()/:limit(20)).
     \\Rules & Traps:
     \\- `:` methods work on any list, string, tool result, or nil (parenthesize literals: ({"a","b"}):map(f); :or_else(fb|fn) handles nil/err).
     \\- try(expr) (1 expr, lazy special form): ok->val (+ok=true if table); err->{ok=false,text,error,rows={},items={},lines={}} (test r.ok == false). NEVER try() run/git calls.
@@ -69,21 +69,21 @@
     .query =
     \\
     \\
-    \\Query tools (path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection; Pick: defs/types/refs/callers/imports->symbols{body=true} | literals/comments/errors->grep{body=true} | many files/>800L/JSON->files{}:parse_files | <=800L files->read{}):
-    \\- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} (.text has N#tag; .content/.lines raw; .lines/.entries/.items are lists: #, [i], :; <=800L file: read whole, never slice):
-    \\  path="a" -> {path,content,text,lines,total,first,last,more?} (<=800L/48KiB else lines=/symbols{body=true}; lines={a,b}: .lines[1]=line a)
-    \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text,more?} (<=800L/file, <=44KiB/1750L in total, 84KiB/2800L from a 180K-token window; a cut file says so and sets more=true; missing->partial=true)
+    \\Query tools (path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection; Pick: defs/refs/callers/imports->symbols{body=true} | literals/errors->grep{body=true} | >800L/JSON/many->files{}:parse_files | <=800L->read{}):
+    \\- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} (.text has N#tag; .content/.lines raw; lists support #, [i], :):
+    \\  path="a" -> {path,content,text,lines,total,first,last,more?} (<=800L/48KiB whole, else lines=/symbols{body=true}; lines={a,b}: .lines[1]=line a)
+    \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text,more?} (<=800L/file, <=44KiB/1750L total, 84KiB/2800L from 180K window; cut->more=true; missing->partial=true)
     \\  json=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}
-    \\- symbols{kind?="defs"|"refs"|"callers"|"imports"|"calls", path?, into?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback; into="<dir|file>" scopes calls/callers/imports/refs via imports/types/re-exports, adding target & via="import"|"type"|"chain"|"name"|"text" on calls/callers/refs [unproved in footer]; name="fn"|{"fn","Type"}; match="a|b"; body=true adds N#tag .text+d.body; context=0..10).
-    \\  All: {path,dir,line,test_block(Zig/Rust inline tests; else false)} plus:
-    \\  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|variable|module|macro|test|section; kind="fn"=function+method),enclosing(parent type; top="")
-    \\  calls: callee,receiver("" bare),leaf(->defs.name),resolved_callee(expands aliases),resolved_path,is_external,enclosing,enclosing_type,text
+    \\- symbols{kind?="defs"|"refs"|"callers"|"imports"|"calls", path?, into?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback; into="<dir|file>" scopes calls/callers/imports/refs via imports/types/re-exports, adding target & via="import"|"type"|"chain"|"name"|"text" [unproved in footer]; name="fn"|{"fn","Type"}; match="a|b"; body=true adds N#tag .text+d.body; context=0..10).
+    \\  All: {path,dir,line,test_block(Zig/Rust inline; else false)} plus:
+    \\  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|variable|module|macro|test|section; kind="fn"=function+method),enclosing(parent; top="")
+    \\  calls: callee,receiver("" bare),leaf(->defs.name),resolved_callee(aliases expanded),resolved_path,is_external,enclosing,enclosing_type,text
     \\  callers: enclosing,callee,text | refs: name,enclosing,enclosing_type,kind(definition|call|use),text (incl. imports, fn values, JSX)
     \\  imports: target(incl. `export .. from`),alias,kind,module,resolved_path,resolved_dir,is_external
-    \\  Syntax only: use into= for module-scoped uses; check Syntax: in system tail for active AST/local grammars & approximate languages.
+    \\  Syntax only: use into= for module uses; check Syntax: in system tail for AST/approx grammars.
     \\- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; tests: glob="*_test.go"|"!*_test.go").
-    \\- grep{pattern="re"|{"a","b"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={"code"|"comment"|"string"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,enclosing_type?,test_block?,<named>?} (+ .paths). Literals/comments/errors ONLY (NEVER regex-grep for fn/struct/const/class/type defs or :select{"line","text"} before read{} -- use symbols{path=p, name={...}, body=true} or grep{..., body=true}); (?<k>..)->row.k; regex=false literal; extract=true 1 row/match; multiline auto on (?s)/\n; body=true enclosing defs w/ N#tag (no extract/lookaround/named); skips binary (binary=true) & >8 MiB (huge=true, also edit).
-    \\- db{target?="session"|"project"|"planner"|"ymir"|"<path.db>", from?, sql?, args?, of?, schema?} -> #ref:Collection (ORM pushdown; NEVER target= w/ from=; args={..} binds ?; runs/reports/handoffs scope to session tree--of=sid for other; schema=true):
+    \\- grep{pattern="re"|{"a","b"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={"code"|"comment"|"string"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,enclosing_type?,test_block?,<named>?} (+ .paths). Literals/comments/errors only; (?<k>..)->row.k; regex=false literal; extract=true 1 row/match; multiline auto on (?s)/\n; body=true enclosing defs w/ N#tag (no extract/lookaround/named); skips binary (binary=true) & >8 MiB (huge=true, also edit).
+    \\- db{target?="session"|"project"|"planner"|"ymir"|"<path.db>", from?, sql?, args?, of?, schema?} -> #ref:Collection (ORM pushdown; no target= w/ from=; args={..} binds ?; runs/reports/handoffs scope to session--of=sid; schema=true):
     \\  runs{id,name,state(running|done|failed|cancelled|died),cause,parent,created,ended,task,model,agent,role,kind,turns,cost,error,branch,answer}
     \\  reports{run,at,status(pass|issues|blocked),summary} | handoffs{run,status,summary,body,issues,not_checked,created}
     \\  backlog{id,kind(task|question),text,state(open|done|blocked),run,rank,session,decision,answer,created,updated}
@@ -91,8 +91,8 @@
     \\  sessions|plans|procs (cols: schema=true).
     \\
     \\Collection (#ref:Collection -- lazy immutable ORM over files/symbols/grep/db/read/lists; NO for/ipairs/pairs/while char/token scanners or list loops, incl. effects & literals: ({"a","b"}):map(f), nested->:flat_map, keys->t:entries(); acc[#acc+1]=x inside :reduce OK):
-    \\  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; xs[N] returns row N like .rows[N]/:first(); #xs=count). Bind & branch `local base = ...`: cached 1x pushdown scan (never re-run).
-    \\  Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} (server pushdown; ALWAYS prefer over :where(fn(r)) on symbols/files/grep -- Lua fns pull raw rows & hit caps)
+    \\  ->{rows,count,total,totals,more,qid,text} (auto-unwrapping .rows/.items/.lines/.entries; xs[N] returns row N like .rows[N]/:first(); #xs=count). Bind `local base = ...`: cached 1x pushdown scan (never re-run).
+    \\  Filter: :where{col=v, col2={op=v}, any={{a=1},{b=2}}, not_={c=3}} (pushdown; prefer over :where(fn(r)) on symbols/files/grep)
     \\    #ref:where ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within="7d"|"24h"|"30m"|match|not_match (str or any-of list for prefix/suffix/contains/icontains; within=epoch).
     \\    Subquery: leaf={one_of=defs:pluck("name")} | name={not_in=live:pluck("leaf")} (server-side semi/anti join pushdown).
     \\  Agg: :agg(group?="c"|{"c1","c2"}|fn|{alias=fn}, {col="count"|"count_if(expr)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f,N?)"|"collect_distinct(f,N?)"}, order?="-col") (nil->1 row; count_if: f,!f,==/!=/</<=/>/>=,'s',:starts_with/:ends_with/:contains,and/or).
@@ -108,7 +108,7 @@
     \\
     \\
     \\Recipes (1 call each):
-    \\%{codemode.query_recipe}- Edit (positional N#tag edits={} after read{}/symbols{body=true}; find/with+expect=1 or steps={} for unread/1-line/bulk): edit{path=p, edits={{lines={"b#tag","c#tag"}, replace=[=e[...]=e]}, {line="d#tag", after=[=e[...]=e]}}} | edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}
+    \\%{codemode.query_recipe}- Edit (positional N#tag edits={} after read{}; find/with+expect=1 or steps={} for unread/bulk): edit{path=p, edits={{lines={"b#tag","c#tag"}, replace=[=e[...]=e]}, {line="d#tag", after=[=e[...]=e]}}} | edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}
     \\
     ,
     .patterns_read =
@@ -134,8 +134,8 @@
     \\
     \\Edit, FS & Exec tools:
     \\- edit (positional OR anchor/bulk, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} (.text has new N#tag lines):
-    \\  positional (DEFAULT after read{}/symbols{body=true}; no old text): edit{path, lines={a,b}|{"a#tag","b#tag"}|line=N|"N#tag", replace|before|after, edits?={{lines|line, replace|before|after},..}, seen?, force?, dry?} (1 line: line="N#tag", replace=...; edits={}: disjoint ranges in original numbers, any order, all or nothing; tag mismatch -> nothing written; append to a read file, test files too: {line="<last>#tag", after=[=e[...]=e]}, never find/with; replace="" deletes; "\n" = 1 empty line; a line end is added only when the text has none; before/after need line=; plain ints from read{} need no seen; seen=true only for lines from check/lint/diff output).
-    \\  anchor/bulk (unread file, 1-line unique change, or many files): edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$, NOT %1; expect=N = TOTAL replacements over all steps and files, never a file count: 1 for one unique find/with, #steps when each find is unique; a step with 0 matches fails; steps= atomic; path="src", glob="*.zig" = any depth).
+    \\  positional (DEFAULT after read{}/symbols{body=true}; no old text): edit{path, lines={a,b}|{"a#tag","b#tag"}|line=N|"N#tag", replace|before|after, edits?={{lines|line, replace|before|after},..}, seen?, force?, dry?} (1 line: line="N#tag", replace=...; edits={}: disjoint original ranges, atomic; tag mismatch->no write; append: {line="<last>#tag", after=[=e[...]=e]}; replace="" deletes; "\n" = 1 empty line; newline added if missing; before/after need line=; seen=true only for check/lint/diff lines).
+    \\  anchor/bulk (unread, 1-line unique, or multi-file): edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$, NOT %1; expect=N = TOTAL replacements over all steps and files, never file count; 0-match step fails; steps= atomic; path="src", glob="*.zig" = any depth).
     \\- write{path, content} -> str receipt; write{path, append="text"}.
     \\- FS/Utils (no shell; argv or named keys; never throw; help{load="fs"}): mv|cp|mkdir|rm|chmod|ln|touch ->{ok,op,paths,count,dry,text,error?} | stat{path} | disk_free{path?} | du|sha256|which{...}(found,path?)|diff{"-u","a","b"}|diff{a_text=,b_text=}(changed,patch)|tar|unzip ->{ok,text,...}.
     \\- git{"status","-s"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (string ops on .stdout; help{load="git"}).
@@ -163,11 +163,11 @@
     \\Help: help{db="session"|"project"|"planner"|"ymir"} | help{load="http"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|lessons|workflow|http) | help{topics=true} | help("word") | signature("name") | contract("name").
     ,
     .ask_user =
-    \\ask_user{questions={{question,kind?="choice"|"confirm"|"number"|"rank"|"text",options?={"A",{label,description?,recommended?,preview?={kind="text"|"code"|"diff",text,lang?}}},input?="both"|"slider"|"input",min?=0,max?=100,step?=1,default?,unit?,presets?={n,..}(<=6)}}}->str (kind="number": input="input" + optional presets for an exact value [port, budget, count; set min/max]; "both"/"slider" only for a short bounded tuning range)
+    \\ask_user{questions={{question,kind?="choice"|"confirm"|"number"|"rank"|"text",options?={"A",{label,description?,recommended?,preview?={kind="text"|"code"|"diff",text,lang?}}},input?="both"|"slider"|"input",min?=0,max?=100,step?=1,default?,unit?,presets?={n,..}(<=6)}}}->str (number: input="input"+presets for exact values; slider/both only for short bounded ranges)
     ,
     .main =
     \\
-    \\Delegation (async; child end=mail; NEVER poll): workflow.catalog{match?,tag?,tier?="project"|"user"|"bundled"}->{workflows,count,text} | workflow.start{name|path|code,args?,model?,effort?,models?,context?={k=read{...}|symbols{...}|grep{...}}}->{run,text} (e.g. name="zig_lane",args={task="..."},context={src=read{path="a.zig",lines={1,80}}}) | workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (help{load="workflow"}).
+    \\Delegation (async; child end=mail; NEVER poll): workflow.catalog{match?,tag?,tier?="project"|"user"|"bundled"}->{workflows,count,text} | workflow.start{name|path|code,args?,model?,effort?,models?,context?={k=read{...}|symbols{...}|grep{...}}}->{run,text} | workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (help{load="workflow"}).
     \\plan{title,steps={"..."}} | plan{step=N,state="todo"|"active"|"done"|"skipped"|"blocked"} | plan{action="list"|"show"|"drop",id=N} (help{load="plan"}) | %{codemode.ask_user} | msg{to,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.
     ,
     .main_restricted =
