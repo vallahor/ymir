@@ -20,6 +20,7 @@ const Store = @import("store.zig");
 const Finder = @import("finder.zig");
 const ModuleRoots = @import("ModuleRoots.zig");
 const dep_graph = @import("dep_graph.zig");
+const Highlighter = @import("../syntax/highlight.zig").Highlighter;
 const TestScope = @import("test_scope.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const Stop = @import("../search/stop.zig");
@@ -3051,6 +3052,8 @@ const CodeIrPlan = struct {
     import_cfg: ?*const import_config.ImportConfig,
     /// False: the line finder gives the defs; the schema hash tells the two finders apart.
     tree_finder: bool,
+    /// The store's highlighter: its `@type` nodes give each lowering its `into=` facts.
+    highlighter: *Highlighter,
     /// The hashes of a built-in grammar that the finder reads as built; 0: not computed yet.
     grammar_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
     schema_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
@@ -3206,6 +3209,7 @@ fn code_ir_plan(
         .gpa = store.ast_cache.gpa,
         .import_cfg = cfg,
         .tree_finder = TreeFinder.is_tree_finder(scout.finder),
+        .highlighter = store.code_ir_highlighter(scout.io),
     };
     return plan;
 }
@@ -3251,6 +3255,7 @@ fn code_ir_lower(
         .import_config = plan.import_cfg,
         .grammar_hash = identity.grammar_hash,
         .schema_hash = identity.schema_hash,
+        .type_nodes = try plan.highlighter.type_nodes(scratch, grammar, src.data, tree),
     };
     const legacy = try code_ir.lower_v0.extract_legacy(scratch, input);
     return code_ir.lower_v0.lower_rows(plan.gpa, scratch, input, legacy) catch |err| switch (err) {
@@ -3322,6 +3327,33 @@ fn code_ir_fetch(
     builtin: grammars.Builtin,
     stop: Stop,
 ) Allocator.Error!?CodeIrFetched {
+    const fetch = code_ir_fetch_buffer(scout, arena, plan, parser, src, builtin, stop);
+    const fetched = (try fetch) orelse return null;
+    if (scout.store) |store| code_ir_index(store, scout.io, src.path, fetched.buffer);
+    return fetched;
+}
+
+/// Indexes a fetched buffer in `store.repo_index`: an unchanged file is a hash compare, and an
+/// equal `item_hash` moves only the call and ref postings. No memory or too many files clear
+/// the index, so that no partial posting set can prune a file away.
+fn code_ir_index(store: *Store, io: std.Io, path: []const u8, buffer: []align(8) const u8) void {
+    const index = &store.repo_index;
+    index.rwlock.lockUncancelable(io);
+    defer index.rwlock.unlock(io);
+    _ = index.update_file(store.gpa, path, .init(buffer), .{}) catch |err| switch (err) {
+        error.OutOfMemory, error.TooManyFiles => index.clear(store.gpa),
+    };
+}
+
+fn code_ir_fetch_buffer(
+    scout: *Scout,
+    arena: Allocator,
+    plan: *CodeIrPlan,
+    parser: *universal.ReusedParser,
+    src: scout_query.Source,
+    builtin: grammars.Builtin,
+    stop: Stop,
+) Allocator.Error!?CodeIrFetched {
     const store = scout.store orelse return null;
     const identity = plan.identity(scout, src.path, builtin);
     const file_hash = Store.AstCache.make_file_hash(src.path, src.data);
@@ -3385,6 +3417,9 @@ fn code_ir_fetch(
 pub const CodeIrWarmer = struct {
     scout: *Scout,
     plan: *CodeIrPlan,
+    /// One parser per pre-warm worker slot (design §9.3): a worker reuses its parser for
+    /// every file, and no two workers share one.
+    parsers: [code_ir.prewarm.WORKERS_MAX]universal.ReusedParser = @splat(.{}),
 
     /// A file over this size is not warmed (the scans bound their reads too).
     pub const FILE_BYTES_MAX: u32 = 4 * 1024 * 1024;
@@ -3397,16 +3432,24 @@ pub const CodeIrWarmer = struct {
         return .{ .scout = scout, .plan = plan };
     }
 
+    /// After the pre-warm that used the warmer stopped.
+    pub fn deinit(self: *CodeIrWarmer) void {
+        for (&self.parsers) |*parser| parser.deinit();
+        self.* = undefined;
+    }
+
     pub fn warmer(self: *CodeIrWarmer) code_ir.prewarm.Warmer {
         return .{ .context = self, .vtable = &VTABLE };
     }
 
     fn warm(
         context: *anyopaque,
+        worker: u32,
         path: []const u8,
         canceled: *const std.atomic.Value(bool),
     ) code_ir.prewarm.Outcome {
         const self: *CodeIrWarmer = @ptrCast(@alignCast(context));
+        assert(worker < code_ir.prewarm.WORKERS_MAX);
         const language = universal.language_for_path(path);
         const builtin = language.builtin orelse return .skipped;
         var file_arena: std.heap.ArenaAllocator = .init(self.plan.gpa);
@@ -3425,17 +3468,86 @@ pub const CodeIrWarmer = struct {
             .stamp = got.stamp,
             .measured = true,
         };
-        var parser: universal.ReusedParser = .{};
-        defer parser.deinit();
+        const parser = &self.parsers[worker];
         const stop: Stop = .{ .io = self.scout.io, .flag = canceled };
         const scout = self.scout;
-        const fetched = code_ir_fetch(scout, arena, self.plan, &parser, src, builtin, stop) catch
+        const fetched = code_ir_fetch(scout, arena, self.plan, parser, src, builtin, stop) catch
             return .failed;
         const result = fetched orelse return .skipped;
         return switch (result.origin) {
             .memory, .disk => .cached,
             .lowered => .lowered,
         };
+    }
+};
+
+/// The CodeIr buffers of the scout's store for one `dep_graph` call (`dep_graph.IrSource`). A
+/// miss lowers the file and caches the buffer, as a scan does. The plan lives in the arena
+/// that `init` takes; the source must not outlive it or the scout.
+pub const CodeIrSource = struct {
+    scout: *Scout,
+    plan: *CodeIrPlan,
+    /// One parser per graph worker slot: no two workers share one.
+    parsers: [dep_graph.IrSource.WORKERS_MAX]universal.ReusedParser = @splat(.{}),
+
+    shadow: bool,
+
+    const VTABLE: dep_graph.IrSource.VTable = .{ .buffer = buffer, .note_shadow = note_shadow };
+
+    /// Null: CodeIr is `.off` or the scout has no store. `.shadow` compares both paths.
+    pub fn init(scout: *Scout, arena: Allocator) Allocator.Error!?CodeIrSource {
+        const store = scout.store orelse return null;
+        const mode = store.ast_cache.code_ir_mode;
+        if (mode == .off) return null;
+        const plan = (try code_ir_plan(scout, arena, null)) orelse return null;
+        return .{ .scout = scout, .plan = plan, .shadow = mode == .shadow };
+    }
+
+    /// After the call that used the source returned.
+    pub fn deinit(self: *CodeIrSource) void {
+        for (&self.parsers) |*parser| parser.deinit();
+        self.* = undefined;
+    }
+
+    pub fn source(self: *CodeIrSource) dep_graph.IrSource {
+        return .{ .context = self, .vtable = &VTABLE, .shadow = self.shadow };
+    }
+
+    fn note_shadow(context: *anyopaque, diffs: u32) void {
+        const self: *CodeIrSource = @ptrCast(@alignCast(context));
+        const store = self.scout.store orelse return;
+        store.ast_cache.note_shadow(diffs);
+    }
+
+    fn buffer(
+        context: *anyopaque,
+        worker: u32,
+        arena: Allocator,
+        path: []const u8,
+        content: []const u8,
+        stop: ?Stop,
+    ) ?[]align(8) const u8 {
+        const self: *CodeIrSource = @ptrCast(@alignCast(context));
+        assert(worker < dep_graph.IrSource.WORKERS_MAX);
+        const builtin = universal.language_for_path(path).builtin orelse return null;
+        const src: scout_query.Source = .{
+            .path = path,
+            .kind = .file,
+            .language = null,
+            .root = path,
+            .alone = true,
+            .data = content,
+            .stamp = null,
+            .measured = true,
+        };
+        const file_stop: Stop = stop orelse .{ .io = self.scout.io };
+        const parser = &self.parsers[worker];
+        const plan = self.plan;
+        const fetch = code_ir_fetch(self.scout, arena, plan, parser, src, builtin, file_stop);
+        // A fetch error (no memory, a stop) falls back to the parse of the caller.
+        const fetched = fetch catch return null;
+        const result = fetched orelse return null;
+        return result.buffer;
     }
 };
 
@@ -3457,12 +3569,63 @@ fn code_ir_scan(
         else => true,
     };
     if (!entry_answers(entity, complete, name_filter)) return null;
+    if (code_ir_fuse_excludes(view, entity, name_filter)) {
+        const empty: FileScan = switch (entity) {
+            .calls => .{ .calls = &.{} },
+            .refs => .{ .refs = &.{} },
+            else => unreachable,
+        };
+        return .{ .scan = empty, .complete = complete };
+    }
     const source: code_ir.materialize.SourceView = .{ .path = src.path, .content = src.data };
     const scan = code_ir_rows(arena, view, source, entity) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         error.SourceMismatch => return null,
     };
     return .{ .scan = scan, .complete = complete };
+}
+
+/// Wanted names a file's name filter is probed with at most; more are not probed.
+const CODE_IR_FUSE_PROBES_MAX: usize = 256;
+
+/// True when the name filter of the buffer (design §5.4) proves that no row of `entity`
+/// matches `name_filter`, so no row is made. False: maybe. A call matches by its leaf, which
+/// the filter holds (`split_callee_parts`, as `builder.build_filter`); a ref by its name.
+fn code_ir_fuse_excludes(
+    view: code_ir.CodeIr.View,
+    entity: RepoEntity,
+    name_filter: universal.NameFilter,
+) bool {
+    const binary_fuse = code_ir.binary_fuse;
+    if (view.filter.len == 0) return false;
+    // Extra names match rows that the probes below do not ask for.
+    if (name_filter.extra_name_set != null) return false;
+    const wanted_names = name_filter.names;
+    switch (entity) {
+        .calls => {
+            const wanted = if (wanted_names.len > 0) wanted_names else name_filter.leaves;
+            if (wanted.len == 0 or wanted.len > CODE_IR_FUSE_PROBES_MAX) return false;
+            for (wanted) |name| {
+                const leaf = universal.split_callee_parts(name).leaf;
+                if (leaf.len == 0) return false;
+                const key = binary_fuse.hash_key(leaf);
+                if (binary_fuse.maybe_contains(view.filter, key)) return false;
+            }
+            return true;
+        },
+        .refs => {
+            // A suffix match finds `a.name` by `name`, which the filter may not hold.
+            if (name_filter.suffix_match) return false;
+            if (wanted_names.len == 0 or wanted_names.len > CODE_IR_FUSE_PROBES_MAX) return false;
+            for (wanted_names) |name| {
+                if (name.len == 0) return false;
+                const key = binary_fuse.hash_key(name);
+                if (binary_fuse.maybe_contains(view.filter, key)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
 }
 
 fn code_ir_rows(
@@ -3542,7 +3705,8 @@ fn scan_diffs(legacy: FileScan, ir: FileScan) u32 {
 }
 
 /// The rows that differ in place, and the rows that only one side has.
-fn rows_diffs(comptime Items: type, want: Items, got: Items) u32 {
+/// The rows of `got` that differ from `want`, by position (a missing row differs).
+pub fn rows_diffs(comptime Items: type, want: Items, got: Items) u32 {
     const R = std.meta.Child(Items);
     const shared_len = @min(want.len, got.len);
     var diffs: u32 = std.math.cast(u32, @max(want.len, got.len) - shared_len) orelse

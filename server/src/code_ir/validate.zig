@@ -273,7 +273,7 @@ fn check_file_record(scratch: Allocator, view: CodeIr.View) Error!void {
                 if (value != .number) return error.BadExtra;
                 if (patches[index + 2] > 2) return error.BadExtra;
             },
-            .enclosing, .enclosing_type, .text, .resolved_path => {
+            .enclosing, .enclosing_type, .text, .resolved_path, .callee => {
                 if (value == .number) return error.BadExtra;
             },
         }

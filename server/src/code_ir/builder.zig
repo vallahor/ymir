@@ -286,7 +286,7 @@ pub const Builder = struct {
 
         var zone: CodeIr.Zone = .{};
         fill_zone(&zone, line_starts, tags, subs, starts, test_ranges.len > 0);
-        const item_hash = item_hash_of(strings, tags, subs, names, parents, datas);
+        const item_hash = item_hash_of(strings, tags, flags, subs, names, parents, datas);
 
         return write_buffer(gpa, meta, .{
             .tags = tags,
@@ -576,18 +576,20 @@ fn fill_zone(
 fn item_hash_of(
     strings: Strings,
     tags: []const Tag,
+    flags: []const CodeIr.Flags,
     subs: []const u8,
     names: []const StringId,
     parents: []const NodeIndex,
     datas: []const Data,
 ) u64 {
     var hasher: std.hash.Wyhash = .init(0);
-    for (tags, subs, names, parents, datas) |tag, sub, name, parent, data| {
+    for (tags, flags, subs, names, parents, datas) |tag, flag, sub, name, parent, data| {
         switch (tag) {
             .import => {
                 hash_part(&hasher, strings.get(name));
                 hash_part(&hasher, strings.get(@fromBackingInt(data.a)));
-                hasher.update(&.{ 'i', sub });
+                // An exported import is a re-export edge: a toggle is an item change.
+                hasher.update(&.{ 'i', sub, @intFromBool(flag.exported) });
             },
             .def => if (parent == .none) {
                 hash_part(&hasher, strings.get(name));

@@ -4290,8 +4290,12 @@ fn run_virtual_query(
             var disk: tree_module.DiskTree = .{ .io = coordination.io, .root = root_dir };
             var tree = disk.tree();
             tree.checkout = root_path;
-            if (coordination.active_scout()) |s| tree.read_scope = s.access_tree().read_scope;
-            break :blk try dep_graph.execute_json_cached(
+            const active = coordination.active_scout();
+            if (active) |s| tree.read_scope = s.access_tree().read_scope;
+            var ir_source = if (active) |s| try repo_query.CodeIrSource.init(s, arena) else null;
+            defer if (ir_source) |*source| source.deinit();
+            const ir = if (ir_source) |*source| source.source() else null;
+            break :blk try dep_graph.execute_json_ir(
                 coordination.io,
                 arena,
                 root_dir,
@@ -4299,6 +4303,7 @@ fn run_virtual_query(
                 effective_val,
                 vbounds,
                 &coordination.into_cache,
+                ir,
             );
         },
         .git => try git_query.execute_json(

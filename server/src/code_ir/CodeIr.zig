@@ -229,6 +229,9 @@ pub const PatchField = enum(u8) {
     text,
     test_block,
     resolved_path,
+    /// A callee that does not start at the first byte of its call (`a().b()`, `new C()`,
+    /// `try f()`): its range in the source, or a string when the source does not hold it.
+    callee,
 };
 pub const PATCH_FIELD_COUNT: u32 = @typeInfo(PatchField).@"enum".field_names.len;
 

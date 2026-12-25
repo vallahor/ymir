@@ -10,6 +10,7 @@ const LibraryRoot = @import("../harness/library_roots.zig").Root;
 const universal = @import("../syntax/universal.zig");
 const tree_module = @import("tree.zig");
 const code_ir = @import("../code_ir/root.zig");
+const Highlighter = @import("../syntax/highlight.zig").Highlighter;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 gpa: Allocator,
@@ -22,6 +23,13 @@ ast_cache: AstCache,
 /// The CodeIr disk cache of the checkout; the owner opens and closes it, and detaches it before
 /// the close. Null: buffers live only in `ast_cache`.
 disk_cache: ?*code_ir.disk_cache.DiskCache = null,
+/// The postings of the checkout's CodeIr buffers (docs/architecture/code-ir-design.md §6.3);
+/// its own `rwlock` guards it.
+repo_index: code_ir.repo_index.RepoIrIndex = .empty,
+/// Gives the `@type` nodes of a CodeIr lowering (its `into=` facts), with the built-in
+/// highlight queries; made at the first `code_ir_highlighter` call, guarded by the mutex below.
+code_ir_types: ?Highlighter = null,
+code_ir_types_mutex: std.Io.Mutex = .init,
 /// The results a store keeps; a new one takes a free slot, else the oldest.
 pub const RESULTS_MAX: u32 = 64;
 /// Minimum slots kept available for plain recallable evidence so retained target records cannot
@@ -129,16 +137,37 @@ pub fn init(gpa: Allocator, tag: [TAG_BYTES]u8) Store {
     return store;
 }
 
-/// A file changed on disk (a watcher event or an edit): its stamp no longer names its CodeIr
-/// record. The record stays for a content lookup.
-pub fn invalidate_path(store: *Store, path: []const u8) void {
-    const cache = store.disk_cache orelse return;
-    cache.invalidate_path(AstCache.make_path_hash(path));
+/// A file changed on disk (a watcher event or an edit): its stamp no longer names its rows or
+/// its CodeIr record, in memory and on disk, and its postings in `repo_index` are stale. A
+/// path that is not an indexed source (a manifest, a new file) clears the resolve memo. The
+/// records stay for a content lookup. The lock is taken with `lockUncancelable`; on no memory
+/// the index is cleared, so no stale posting can prune a file away.
+pub fn invalidate_path(store: *Store, io: std.Io, path: []const u8) void {
+    const path_hash = AstCache.make_path_hash(path);
+    store.ast_cache.drop_path_stamps(io, path_hash);
+    if (store.disk_cache) |cache| cache.invalidate_path(path_hash);
+    const index = &store.repo_index;
+    index.rwlock.lockUncancelable(io);
+    defer index.rwlock.unlock(io);
+    index.invalidate(store.gpa, path) catch |err| switch (err) {
+        error.OutOfMemory => index.clear(store.gpa),
+    };
+}
+
+/// The highlighter of the CodeIr lowerings, made at the first call. Workers share it (its own
+/// mutex guards its compiled queries); it stays at one address until `deinit`.
+pub fn code_ir_highlighter(store: *Store, io: std.Io) *Highlighter {
+    store.code_ir_types_mutex.lockUncancelable(io);
+    defer store.code_ir_types_mutex.unlock(io);
+    if (store.code_ir_types == null) store.code_ir_types = .init(store.ast_cache.gpa, io, null);
+    return &store.code_ir_types.?;
 }
 
 pub fn deinit(store: *Store) void {
+    if (store.code_ir_types) |*highlighter| highlighter.deinit();
     for (&store.slots) |*slot| slot.memory.deinit();
     store.ast_cache.deinit();
+    store.repo_index.deinit(store.gpa);
     store.* = undefined;
 }
 /// Bounded, content-addressed, thread-safe cache of extracted AST entity rows per file.
@@ -367,6 +396,20 @@ pub const AstCache = struct {
 
     pub fn count(self: *const AstCache) usize {
         return self.gens[0].map.count() + self.gens[1].map.count();
+    }
+
+    /// Drops the stamp entries of one path in both generations: an edit inside the stamp's
+    /// time grain keeps the stamp, so it must not name the old rows. Content keys stay.
+    pub fn drop_path_stamps(self: *AstCache, io: std.Io, path_hash: u64) void {
+        self.rwlock.lockUncancelable(io);
+        defer self.rwlock.unlock(io);
+        for (&self.gens) |*gen| {
+            var entries = gen.stamp_map.iterator();
+            // Removal leaves a tombstone and does not rehash, so the iterator stays valid.
+            while (entries.next()) |entry| {
+                if (entry.key_ptr.path_hash == path_hash) gen.stamp_map.removeByPtr(entry.key_ptr);
+            }
+        }
     }
 
     pub fn has_stamps(self: *AstCache, io: std.Io) bool {

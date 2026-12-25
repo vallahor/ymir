@@ -181,6 +181,21 @@ pub const Context = struct {
         return info;
     }
 
+    /// The callee of a call node as a slice of the source, where `receiver_end` reads it: its
+    /// patch, else the bytes at the call start (the lowering patches any other place). A
+    /// buffer that does not match its source gives the buffer string.
+    pub fn callee(context: *const Context, node: u32) []const u8 {
+        if (context.patch(node, .callee)) |hit| return context.patch_text(hit);
+        const view = context.view;
+        const name = view.string(view.names[node]);
+        const content = context.source.content;
+        const start = view.starts[node];
+        if (start > content.len or content.len - start < name.len) return name;
+        const placed = content[start..][0..name.len];
+        if (!std.mem.eql(u8, placed, name)) return name;
+        return placed;
+    }
+
     pub fn resolved_path(context: *const Context, node: u32) []const u8 {
         return context.string_or_patch(node, .resolved_path, "");
     }
@@ -323,7 +338,7 @@ pub fn call_row(context: *const Context, node: u32) universal.CallRow {
     return .{
         .path = context.source.path,
         .line = context.line(node),
-        .callee = view.string(view.names[node]),
+        .callee = context.callee(node),
         .enclosing = info.name,
         .enclosing_type = info.enclosing_type,
         .text = context.text(node),
@@ -426,6 +441,26 @@ pub fn strings(arena: Allocator, view: View, source: SourceView) Error![]univers
 
 pub fn comments(arena: Allocator, view: View, source: SourceView) Error![]universal.CommentRow {
     return rows_of(universal.CommentRow, .comment, comment_row, arena, view, source);
+}
+
+/// The outline defs as `Finder.Def`, with the fields that `into=` reads: the name, the kind,
+/// the first and last lines and the parent name. A def node starts at its first line.
+pub fn defs(arena: Allocator, view: View, source: SourceView) Error![]Finder.Def {
+    const context: Context = try .init(view, source);
+    const rows = try arena.alloc(Finder.Def, count_of(view, .def));
+    var it: NodeIterator = .init(view, .def);
+    var index: usize = 0;
+    while (it.next()) |node| : (index += 1) {
+        rows[index] = .{
+            .name = view.string(view.names[node]),
+            .kind = def_kind(view.subs[node]),
+            .first = view.line_of(view.starts[node]),
+            .last = view.datas[node].a,
+            .parent = context.def_enclosing(node),
+        };
+    }
+    assert(index == rows.len);
+    return rows;
 }
 
 /// The `into=` facts, or null when the buffer has none (`HeaderFlags.into_known`). The imports

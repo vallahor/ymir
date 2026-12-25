@@ -106,6 +106,7 @@ const checks_context = @import("../checks/context.zig");
 const tree_print = @import("../agent/tree_print.zig");
 const Finder = @import("../scout/finder.zig");
 const repo_query = @import("../scout/repo_query.zig");
+const ScoutStore = @import("../scout/store.zig");
 const TestScope = @import("../scout/test_scope.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
@@ -1201,6 +1202,9 @@ const STORE_BYTES_MAX: usize = 4 << 20;
 pub const SessionStore = struct {
     parsers: Parser.Pool = .{},
     mutex: std.Io.Mutex = .init,
+    /// The session's scout store (owned by the session, set once at start): an edit or a
+    /// write drops the path's cached rows, CodeIr stamps and postings. Null: no scout cache.
+    scout_store: ?*ScoutStore = null,
     values: std.hash_map.String([]const u8) = .empty,
     /// The loop brake of the session's codemode calls (loop_brake.zig).
     brake: loop_brake.Brake = .{},
@@ -1314,9 +1318,60 @@ fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!v
         runner.options.root,
         raw_path,
     );
-    store.mutex.lockUncancelable(io);
-    defer store.mutex.unlock(io);
-    store.read_history.invalidate(canonical);
+    {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        store.read_history.invalidate(canonical);
+    }
+    scout_invalidate_canonical(store, io, runner.options.root, canonical);
+}
+
+/// A file op changed `raw_path` (an edit, a write, a move, a delete): the scout caches drop
+/// its rows, its CodeIr buffer and its postings. The read history is the caller's.
+fn invalidate_scout_path(runner: *Runner, raw_path: []const u8) Allocator.Error!void {
+    if (raw_path.len == 0) return;
+    const store = runner.options.session_store orelse return;
+    if (store.scout_store == null) return;
+    const io = runner.options.io orelse return;
+    const canonical = try unified_read.resolve_canonical_path(
+        runner.arena,
+        io,
+        runner.options.root,
+        raw_path,
+    );
+    scout_invalidate_canonical(store, io, runner.options.root, canonical);
+}
+
+/// For `fs_ops`: `path` (resolved) was changed, made or removed by a file op.
+pub fn note_path_changed(ev: *Eval, path: []const u8) Allocator.Error!void {
+    return invalidate_scout_path(runner_of(ev), path);
+}
+
+fn scout_invalidate_canonical(
+    store: *SessionStore,
+    io: std.Io,
+    root: []const u8,
+    canonical: []const u8,
+) void {
+    const scout_store = store.scout_store orelse return;
+    // The scout caches key a path relative to the checkout root.
+    const relative = repo_relative(root, canonical) orelse return;
+    scout_store.invalidate_path(io, relative);
+}
+
+/// `path` relative to `root` ("" root: `path`); null: `path` is outside `root`. A trailing
+/// `/` of `root` is not part of the prefix.
+fn repo_relative(root: []const u8, path: []const u8) ?[]const u8 {
+    if (root.len == 0) return path;
+    const base = std.mem.trimEnd(u8, root, "/");
+    if (!std.mem.startsWith(u8, path, base)) {
+        if (std.fs.path.isAbsolute(path)) return null;
+        return path;
+    }
+    const rest = path[base.len..];
+    if (rest.len == 0) return null;
+    if (rest[0] != '/') return null;
+    return rest[1..];
 }
 
 const WriteMode = enum { whole, append, other };
@@ -7263,7 +7318,10 @@ fn record_nested(
                 try invalidate_read_path(runner, call.path);
                 try record_whole_write_read(runner, call.path);
             },
-            .append => try record_append_write_read(runner, call.path, result.text),
+            .append => {
+                try invalidate_scout_path(runner, call.path);
+                try record_append_write_read(runner, call.path, result.text);
+            },
             .other => try invalidate_read_path(runner, call.path),
         }
     }
@@ -16921,6 +16979,7 @@ fn record_single_file_edit_map(
     prep: PreparedEdit,
 ) Allocator.Error!void {
     clear_into_cache(runner);
+    try invalidate_scout_path(runner, raw_path);
     const store = runner.options.session_store orelse return;
     const store_gpa = runner.options.store_allocator orelse return;
     const io = runner.options.io orelse return;
@@ -17265,6 +17324,7 @@ fn execute_unified_edit(
     );
     const outcome = edit_out.outcome;
     if (outcome.failed) {
+        for (edit_out.written_files) |wf| try invalidate_scout_path(runner, wf.path);
         invalidate_all_reads(runner);
         return eval.throw_at_caller(ev, try ev.arena.dupe(u8, outcome.text));
     }
@@ -17334,6 +17394,7 @@ fn update_unified_edit_reads(
     details_json: []const u8,
     written_files: []const unified_edit.WrittenFile,
 ) Allocator.Error!void {
+    for (written_files) |wf| try invalidate_scout_path(runner, wf.path);
     if (written_files.len == 0) {
         const parsed = std.json.parseFromSliceLeaky(
             std.json.Value,

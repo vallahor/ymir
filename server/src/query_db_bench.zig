@@ -633,13 +633,18 @@ fn bench_orm_scripts(
                 if (pv.object.get("from")) |fv| if (fv == .string and
                     (std.mem.eql(u8, fv.string, "imports") or std.mem.eql(u8, fv.string, "callers")))
                 {
-                    const gres = try dep_graph.execute_json(
+                    var ir_source = try repo_query.CodeIrSource.init(self.scout, arena);
+                    defer if (ir_source) |*source| source.deinit();
+                    const ir = if (ir_source) |*source| source.source() else null;
+                    const gres = try dep_graph.execute_json_ir(
                         self.io,
                         arena,
                         self.dir,
                         null,
                         pv,
                         .{},
+                        null,
+                        ir,
                     );
                     if (gres.failed) return .{ .text = gres.text, .details_json = "", .failed = true };
                     var out_json: std.Io.Writer.Allocating = .init(arena);
@@ -797,10 +802,48 @@ fn open_bench_cache(
     });
     return cache;
 }
-fn bench_dep_graph_into(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) !void {
-    try out.print("\n=== DEP_GRAPH INTO= ({d} reps, best-of-N) ===\n", .{reps});
+/// Returns the CodeIr rows that differ from the parsed rows (`.shadow`).
+fn bench_dep_graph_into(
+    io: Io,
+    gpa: Allocator,
+    out: *std.Io.Writer,
+    reps: u32,
+    code_ir: Store.CodeIrMode,
+    cache_path: ?[]const u8,
+) !ShadowTotals {
+    try out.print("\n=== DEP_GRAPH INTO= ({d} reps, best-of-N, code_ir={t}) ===\n", .{
+        reps,
+        code_ir,
+    });
     var root = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer root.close(io);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = root };
+    var tree_finder: TreeFinder = .{ .io = io };
+    defer tree_finder.deinit();
+    var store = Store.init(gpa, "oi".*);
+    defer store.deinit();
+    store.ast_cache.code_ir_mode = code_ir;
+    const disk_cache = if (cache_path) |path| try open_bench_cache(io, gpa, out, path) else null;
+    defer if (disk_cache) |cache| cache.close();
+    store.disk_cache = disk_cache;
+    defer store.disk_cache = null;
+    const real_root = try root.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(real_root);
+    store.root = real_root;
+    var tree = disk.tree();
+    tree.checkout = real_root;
+    var scout: Scout = .{
+        .io = io,
+        .tree = tree,
+        .finder = tree_finder.finder(),
+        .store = &store,
+        .session = "bench-into",
+        .bounds = .{
+            .parses_max = 4096,
+            .file_bytes_max = 2 * 1024 * 1024,
+            .source_bytes_max = 64 * 1024 * 1024,
+        },
+    };
     const IntoCase = struct { into: []const u8, kind: dep_graph.IntoKind };
     const cases = [_]IntoCase{
         .{ .into = "ui/ymui", .kind = .refs },
@@ -816,12 +859,16 @@ fn bench_dep_graph_into(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) 
         for (0..runs) |_| {
             var arena_state: std.heap.ArenaAllocator = .init(gpa);
             defer arena_state.deinit();
+            const arena = arena_state.allocator();
             const start = Io.Timestamp.now(io, .awake);
-            const res = try dep_graph.execute(io, arena_state.allocator(), root, .{
+            var ir_source = try repo_query.CodeIrSource.init(&scout, arena);
+            defer if (ir_source) |*source| source.deinit();
+            const res = try dep_graph.execute(io, arena, root, .{
                 .table = .callers,
                 .path = ".",
                 .into = case.into,
                 .into_kind = case.kind,
+                .ir = if (ir_source) |*source| source.source() else null,
             }, .{});
             best_ms = @min(best_ms, elapsed_ms(io, start));
             if (res.failed) {
@@ -836,6 +883,7 @@ fn bench_dep_graph_into(io: Io, gpa: Allocator, out: *std.Io.Writer, reps: u32) 
             .{ case.into, case.kind, best_ms, total, files },
         );
     }
+    return shadow_totals(io, out, &store, code_ir);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -896,7 +944,8 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         },
         .into_only => {
-            try bench_dep_graph_into(io, gpa, out, reps);
+            const totals = try bench_dep_graph_into(io, gpa, out, reps, code_ir, code_ir_cache);
+            if (code_ir_diff) return code_ir_diff_exit(out, totals);
             return 0;
         },
         .all, .db_only => {},

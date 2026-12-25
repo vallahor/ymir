@@ -467,6 +467,7 @@ fn collect_patches(
     if (!try sink.rows(S.CallRow, &context, M.call_row, legacy.calls, encoded.calls, rank)) {
         return false;
     }
+    try sink.callee_places(&context, legacy.calls, encoded.calls, rank);
     if (!try sink.rows(S.RefRow, &context, M.ref_row, legacy.refs, encoded.refs, rank)) {
         return false;
     }
@@ -548,6 +549,7 @@ const PatchSink = struct {
         got: Row,
         want: Row,
     ) Error!bool {
+        @setEvalBranchQuota(4000);
         inline for (@typeInfo(Row).@"struct".field_names) |field_name| {
             const FieldType = @FieldType(Row, field_name);
             const got_value = @field(got, field_name);
@@ -560,6 +562,30 @@ const PatchSink = struct {
             }
         }
         return true;
+    }
+
+    /// `receiver_end` reads the bytes before a callee, so its place is kept exactly: a callee
+    /// at the first byte of its call needs no patch; any other gets its range (or its string
+    /// when the source does not hold it).
+    fn callee_places(
+        sink: *PatchSink,
+        context: *const materialize.Context,
+        calls: []const universal.CallRow,
+        builder_nodes: []const u32,
+        rank: []const u32,
+    ) Error!void {
+        assert(calls.len == builder_nodes.len);
+        for (calls, builder_nodes) |call, builder_node| {
+            const got = context.callee(rank[builder_node]);
+            if (same_place(sink.content, got, call.callee)) continue;
+            try sink.add([]const u8, builder_node, .callee, call.callee);
+        }
+    }
+
+    /// A callee of the source is at the same byte; any other has the same bytes, not in it.
+    fn same_place(content: []const u8, got: []const u8, want: []const u8) bool {
+        if (in_source(content, want)) return got.ptr == want.ptr and got.len == want.len;
+        return !in_source(content, got) and std.mem.eql(u8, got, want);
     }
 
     fn add(
@@ -741,6 +767,9 @@ pub const SchemaOptions = struct {
     /// False: the line finder gives the defs (no outline query), so its buffers never share
     /// a key with the buffers of the syntax finder.
     tree_finder: bool = true,
+    /// True: each lowering holds the `into=` facts (its input has `type_nodes`), so its
+    /// buffers never share a key with the buffers of a lowering without them.
+    into_facts: bool = true,
 };
 
 /// The lowering schema: the format version, the finder, the active outline query (built in or
@@ -757,6 +786,9 @@ pub fn schema_hash(
     hasher.update(std.mem.asBytes(&version));
     hasher.update(&.{@backingInt(CodeIr.Frontend.lower_v0)});
     hasher.update(&.{@intFromBool(options.tree_finder)});
+    hasher.update(&.{@intFromBool(options.into_facts)});
+    // A new patch field changes what a buffer holds for the same version.
+    hasher.update(&.{@as(u8, @intCast(CodeIr.PATCH_FIELD_COUNT))});
     const lang_id = grammar.name;
     hash_bytes(&hasher, grammar.outline);
     hash_bytes(&hasher, grammar.highlights);
