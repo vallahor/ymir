@@ -45,6 +45,7 @@ pub const workflow_opening = @import("pages/chat/timeline/workflow_opening.zig")
 pub const plan_view = @import("pages/plan/plan_view.zig");
 pub const plan_popup = @import("layouts/overlays/plan_popup.zig");
 pub const profiler_view = @import("pages/profiler/profiler_view.zig");
+pub const workflows = @import("pages/workflows/root.zig");
 pub const requests_view = @import("pages/requests/requests_view.zig");
 pub const CodeChecks = @import("services/CodeChecks.zig");
 pub const Rebuild = @import("services/Rebuild.zig");
@@ -139,6 +140,7 @@ test {
     _ = @import("layouts/overlays/plan_popup_test.zig");
     _ = @import("pages/plan/plan_view_test.zig");
     _ = @import("pages/profiler/profiler_view.zig");
+    _ = @import("pages/workflows/workflows_test.zig");
     _ = @import("services/image_pipeline_test.zig");
     _ = @import("pages/chat/composer/attach_test.zig");
     _ = @import("layouts/overlays/dialogs_test.zig");

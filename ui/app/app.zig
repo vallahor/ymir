@@ -47,6 +47,7 @@ const plan_view_file = @import("pages/plan/plan_view.zig");
 const requests_view_file = @import("pages/requests/requests_view.zig");
 const plan_popup_file = @import("layouts/overlays/plan_popup.zig");
 const profiler_view = @import("pages/profiler/profiler_view.zig");
+const workflows_page = @import("pages/workflows/root.zig");
 const toasts_file = @import("layouts/shell/toasts.zig");
 const dialogs_file = @import("layouts/overlays/dialogs.zig");
 const EndSession = @import("layouts/overlays/EndSession.zig");
@@ -832,6 +833,7 @@ pub const App = struct {
     quit_dialog: QuitDialog = .{},
     layout_dialog: LayoutDialog = .{},
     profiler: profiler_view.ProfilerView = .{},
+    workflows: workflows_page.Studio = .{},
     debug_overlay: bool = false,
     debug_stats: frame_layout.DebugStats = .{},
     pending_dock_command: palette_file.CommandHook = .none,
@@ -1091,6 +1093,7 @@ pub const App = struct {
         app.settings_window.deinit(app.gpa);
         app.usage_page.deinit();
         app.profiler.deinit();
+        app.workflows.deinit(app.gpa);
         app.install_skills.deinit(app.gpa);
         state_file.free_list(app.gpa, &app.hidden_projects);
         state_file.free_list(app.gpa, &app.hidden_status);
@@ -1521,7 +1524,20 @@ pub const App = struct {
         return &app.views.items[0].dismissed;
     }
 
+    /// Keeps the workflow runs of `rows` for the Workflows Studio, also those of other sessions.
+    pub fn note_workflows(app: *App, rows: []const wire.SubagentInfo) void {
+        for (rows) |*row| {
+            app.workflows.note_row(app.gpa, row, app.wall_ms) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    app.composer.set_notice(.info, "Workflow run list is partial", .{});
+                    return;
+                },
+            };
+        }
+    }
+
     pub fn load_subagents(app: *App, rows: []const wire.SubagentInfo) bool {
+        app.note_workflows(rows);
         const dismissed = app.current_subagent_dismissed();
         const partial = app.subagents.load(rows, dismissed);
         app.side.forest_cache.invalidate();
@@ -1532,6 +1548,7 @@ pub const App = struct {
 
     pub fn update_subagent(app: *App, row: wire.SubagentUpdatedData) subagent_tabs.Error!void {
         app.subagent_event_epoch += 1;
+        app.note_workflows(&.{row});
         const dismissed = app.current_subagent_dismissed();
         try app.subagents.update_with_dismissals(row, dismissed);
         app.side.forest_cache.invalidate();
@@ -1571,6 +1588,7 @@ pub const App = struct {
         row: wire.SubagentUpdatedData,
     ) subagent_tabs.Error!void {
         app.subagent_event_epoch += 1;
+        app.note_workflows(&.{row});
         const view = app.view_index(owner);
         if (view) |found| app.views.items[found].dismissed.update_row(row);
         const dismissed: *const subagent_tabs.Dismissals =
@@ -2730,6 +2748,7 @@ pub const App = struct {
             .settings => &app.settings_window.popped,
             .usage => &app.usage_page.popped,
             .profiler => &app.profiler.popped,
+            .workflows => &app.workflows.popped,
         };
     }
 
@@ -2738,11 +2757,12 @@ pub const App = struct {
             .settings => &app.settings_window.shown,
             .usage => &app.usage_page.shown,
             .profiler => &app.profiler.open,
+            .workflows => &app.workflows.open,
         };
     }
 
     fn shown_page(app: *App, place: PageFrame) ?page_tabs.Page {
-        for ([_]page_tabs.Page{ .profiler, .usage, .settings }) |page| {
+        for ([_]page_tabs.Page{ .workflows, .profiler, .usage, .settings }) |page| {
             const popped = app.page_popped(page).*;
             if (app.page_shown(page).* and popped == (place == .tab)) return page;
         }
@@ -2753,6 +2773,7 @@ pub const App = struct {
         app.page_popped(page).* = false;
         switch (page) {
             .profiler => app.profiler.close(ctx),
+            .workflows => workflows_page.view.close(&app.workflows, ctx),
             .usage => app.usage_page.close(ctx),
             .settings => {
                 app.settings_window.reset();
@@ -2820,6 +2841,13 @@ pub const App = struct {
             .profiler => try app.profiler.draw(
                 ctx,
                 &app.ui_state.settings.profiler_live,
+                app.wall_ms,
+                size,
+            ),
+            .workflows => try workflows_page.view.draw(
+                &app.workflows,
+                ctx,
+                app.gpa,
                 app.wall_ms,
                 size,
             ),
@@ -4825,9 +4853,23 @@ pub const App = struct {
             defer profiler_modal.end(ctx);
             if (try app.draw_page(ctx, .profiler, profiler.size)) return;
         }
+        const workflows_modal = titan.components.Dialog.new().inset(margin)
+            .max_size(workflows_page.view.modal_max_size(frame_metrics))
+            .padding(.none).tag("workflows_modal").close_on_escape(false);
+        const workflows = try workflows_modal.begin(
+            ctx,
+            @src(),
+            if (app.workflows.popped) &tab_modal else &app.workflows.open,
+        );
+        if (workflows.card != null) {
+            defer workflows_modal.end(ctx);
+            if (try app.draw_page(ctx, .workflows, workflows.size)) return;
+        }
         // The workspace still draws. Only the modal and end-of-frame focus/scroll see input.
         const events = ctx.events.items;
-        if (settings.card != null or usage.card != null or profiler.card != null) {
+        if (settings.card != null or usage.card != null or profiler.card != null or
+            workflows.card != null)
+        {
             ctx.events.items.len = 0;
         }
         defer ctx.events.items = events;
@@ -4923,7 +4965,7 @@ pub const App = struct {
         const blocking_modal = app.page_tabs.active != null or
             app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.held_mail.open or app.layout_dialog.open or
-            app.profiler.open or app.drafts_dialog.open;
+            app.profiler.open or app.workflows.open or app.drafts_dialog.open;
         var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]titan.metrics.Rect = undefined;
         const splitter_skips = if (!app.panel_maxed)
             frame_layout.splitter_rects(
@@ -5418,6 +5460,13 @@ pub const App = struct {
         app.skills.close();
         app.profiler.open_modal(app.current() orelse "");
         if (app.profiler.popped) app.select_page_tab(ctx, .profiler);
+        ctx.refresh(@src());
+    }
+
+    pub fn open_workflows(app: *App, ctx: *Context) void {
+        app.workflows.show();
+        if (app.workflows.popped) app.select_page_tab(ctx, .workflows);
+        ctx.focus = .none;
         ctx.refresh(@src());
     }
 
@@ -7932,6 +7981,7 @@ pub const App = struct {
     /// A window, a dialog or the More menu is open: it owns the keys.
     fn dialog_open(app: *const App) bool {
         return app.settings_window.shown or app.usage_page.shown or app.profiler.open or
+            app.workflows.open or
             app.layout_dialog.open or app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.held_mail.open or app.drafts_dialog.open or
             app.quick_switcher.shown or app.files.finder_shown or
@@ -8792,6 +8842,7 @@ pub const App = struct {
                 ctx.refresh(@src());
             },
             .open_terminal => app.show_terminal(ctx, .new),
+            .open_workflows => app.open_workflows(ctx),
             .settings_about => {
                 app.show_settings_window(ctx, null);
                 app.settings_window.schema_page = null;
