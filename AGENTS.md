@@ -12,7 +12,7 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 - `docs/titan/`: UI layers L0-L5, Levi, design systems, routes, testing, and the generated API
   index and component registry (`zig build titan_index`; `doc_check` fails when they are stale).
 - `docs/architecture/model-text.md`: result formats a model reads (fx2/TOON); cite it before changing any output.
-- `docs/development.md`, `docs/codemode-fine-tuning.md` & `.ymir/workflows/codemode_fine_tuning.zon`: coding, review, gate, and executable codemode fine-tuning orchestration (`workflow.start{name="codemode_fine_tuning", ...}`).
+- `docs/development.md`, `docs/workflows.md`, `docs/codemode-fine-tuning.md` & `.ymir/workflows/`: coding, review, gate, declarative `.zon` workflow authoring/conversion (`skill{load="workflow-authoring"}`), and fine-tuning orchestration.
 - `docs/testing.md`: testing policy, capability placement, contract tests, and test hygiene.
 - `docs/gate.md`: `zig build gate`, `zig build run -- gui|tui|server`, and `zig-out/bin/` layout.
 - `docs/lessons/decisions/`: recorded user decisions (read titles and cite before picking a
