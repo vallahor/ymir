@@ -14,21 +14,18 @@ expect-not "=Files"
 expect-not "raw line"
 shot build/headless-shots/script_card_levels-compact-s1.png 260 0 900 600
 shot build/headless-shots/script_card_levels-compact-s2.png 260 0 900 600 scale 2
-click "=Script"
-wait "=Files"
-expect "Edited a.zig +10 -3, b.zig +4 -0"
-expect "=Commands"
-expect "=Returned"
-expect-not "raw line"
+click "Edit 2 files (+14 -3)"
+wait "Executed calls (1)"
+expect "Output"
+expect "Structured"
+expect "Raw fx2"
+expect-not "Hide script / raw output"
 dump
-shot build/headless-shots/script_card_levels-summary-s1.png 260 0 900 600
-shot build/headless-shots/script_card_levels-summary-s2.png 260 0 900 600 scale 2
-click "Show script / raw output"
-wait "raw line"
-expect "=Files"
 shot build/headless-shots/script_card_levels-full-s1.png 260 0 900 600
 shot build/headless-shots/script_card_levels-full-s2.png 260 0 900 600 scale 2
-click "Hide script / raw output"
-expect-not "raw line"
-click "=Script"
-expect-not "=Files"
+click "Raw fx2"
+wait "raw line"
+click "Structured"
+wait "rows"
+click "Edit 2 files (+14 -3)"
+expect-not "Executed calls (1)"

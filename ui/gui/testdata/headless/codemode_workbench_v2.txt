@@ -1,0 +1,37 @@
+# Workbench v2 Codemode card visual audit (Image #2 parity):
+# Thought row + .cm-card header + flush Lua code + Executed calls + Inline diff + Structured/Raw fx2 Output.
+include lib/start_turn.txt
+density 1
+size 1400 1000
+call start_turn "align dashed steer stack"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Inspecting ui/app/pages/chat/composer/queue.zig and app.zig. Pending steers should render above queued follow-ups."},{"type":"toolCall","id":"cm1","name":"codemode","arguments":{"code":"-- Batch inspect draw_steer_header + apply dashed bubble spacing\nlocal q = read{path=\"ui/app/pages/chat/composer/queue.zig\", lines={1815, 1860}}\nlocal e = edit{path=\"ui/app/pages/chat/composer/queue.zig\", find=\"bottom_actions\", with=\"steer_header_above\", expect=1}\nlocal c = check{paths={\"ui/app/pages/chat/composer/queue.zig\"}}\nreturn {ok=c.ok, edits=e.edits_applied, check_ms=c.ms}"}}],"timestamp":1761700003000}}
+agent {"type":"tool_execution_start","toolCallId":"cm1","toolName":"codemode","args":{"code":"-- Batch inspect draw_steer_header + apply dashed bubble spacing\nlocal q = read{path=\"ui/app/pages/chat/composer/queue.zig\", lines={1815, 1860}}\nlocal e = edit{path=\"ui/app/pages/chat/composer/queue.zig\", find=\"bottom_actions\", with=\"steer_header_above\", expect=1}\nlocal c = check{paths={\"ui/app/pages/chat/composer/queue.zig\"}}\nreturn {ok=c.ok, edits=e.edits_applied, check_ms=c.ms}"}}
+agent {"type":"tool_execution_start","toolCallId":"cm1/1","parentToolCallId":"cm1","toolName":"read","args":{"path":"ui/app/pages/chat/composer/queue.zig (lines 1815-1860)"}}
+agent {"type":"tool_execution_end","toolCallId":"cm1/1","parentToolCallId":"cm1","toolName":"read","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"cm1/2","parentToolCallId":"cm1","toolName":"edit","args":{"path":"ui/app/pages/chat/composer/queue.zig","old_text":"const row = draw_local_actions(q, i, col_w); // old bottom bar","new_text":"pub const hdr = try draw_steer_header(q, i, bubble_w); // above dashed bubble\n// Back to queue (left) · Up/Down · Edit · Steer (right)"}}
+agent {"type":"tool_execution_end","toolCallId":"cm1/2","parentToolCallId":"cm1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":"@@ -1826,3 +1826,4 @@ fn draw_steer_header\n const bubble_w = q.pixel_bubble_width(ctx, i, max_w);\n-const row = draw_local_actions(q, i, col_w); // old bottom bar\n+pub const hdr = try draw_steer_header(q, i, bubble_w); // above dashed bubble\n+// Back to queue (left) · Up/Down · Edit · Steer (right)\n try draw_dashed_bubble(ctx, q, i, bubble_w);"}},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"cm1/3","parentToolCallId":"cm1","toolName":"check","args":{"path":"zig build check -Dui=both (246/246)"}}
+agent {"type":"tool_execution_end","toolCallId":"cm1/3","parentToolCallId":"cm1","toolName":"check","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}
+agent {"type":"tool_execution_end","toolCallId":"cm1","toolName":"codemode","result":{"content":[{"type":"text","text":"ok: true\nedits: 1\ncheck_ms: 115\ntrace[3]{line,call,outcome,effect:raw}:\n  1,read ui/app/pages/chat/composer/queue.zig,ok,lines 1815-1860 (8ms)\n  2,edit ui/app/pages/chat/composer/queue.zig,ok,lines 1815-1860 (19ms)\n  3,check -Dui=both,ok,246/246 modules clean (115ms)\nnet: 1 file +18 -6: ui/app/pages/chat/composer/queue.zig\nverified: zig build check -Dui=both (0 errors)"}]},"isError":false}
+call end_turn
+click "1 tool"
+click "Edit 1 file (+18 -6)"
+wait "Executed calls (3)"
+expect "Output"
+expect "Structured"
+expect "Raw fx2"
+expect "check_ms"
+dump
+expect "Open in Diff ↗"
+expect "zig"
+expect "1826"
+expect "1827"
+expect "verified"
+expect-not "Hide script / raw output"
+shot build/headless-shots/workbench_v2_cm-s1.png 260 40 920 820
+shot build/headless-shots/workbench_v2_cm-s2.png 260 40 920 820 scale 2
+click "Raw fx2"
+wait "trace[3]{line,call,outcome,effect:raw}:"
+click "Structured"
+wait "✓ true"

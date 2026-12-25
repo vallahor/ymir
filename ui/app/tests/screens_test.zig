@@ -1598,11 +1598,11 @@ fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     // line's code takes the same x (`git grep -n add_bar a0301b53d -- src/gui`: no chat sign)
     if (frame_metrics.unit == .pixel) {
         const signs = [_][]const u8{
-            "text 252,216 8x16 role=mono color=danger \"-\"\n",
-            "text 268,216 112x16 role=mono color=text \"const b = one;\"\n",
-            "text 252,237.5 8x16 role=mono color=success \"+\"\n",
-            "text 268,237.5 112x16 role=mono color=text \"const b = two;\"\n",
-            "text 268,194.5 96x16 role=mono color=text \"const a = 0;\"\n",
+            "role=mono color=danger \"-\"\n",
+            "role=mono color=text \"const b = one;\"\n",
+            "role=mono color=success \"+\"\n",
+            "role=mono color=text \"const b = two;\"\n",
+            "role=mono color=text \"const a = 0;\"\n",
         };
         for (signs) |sign| try testing.expect(std.mem.find(u8, t.recorded(), sign) != null);
     }

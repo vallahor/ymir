@@ -9,8 +9,7 @@ agent {"type":"tool_execution_end","toolCallId":"p/1","parentToolCallId":"p","to
 agent {"type":"tool_execution_end","toolCallId":"p","toolName":"codemode","result":{"content":[{"type":"text","text":"match 01\nmatch 02\nmatch 03\nmatch 04\nmatch 05\nmatch 06\nmatch 07\nmatch 08\nmatch 09\nmatch 10\nmatch 11\nmatch 12\nmatch 13\nmatch 14\nmatch 15\nmatch 16\nmatch 17\nmatch 18\nmatch 19\nmatch 20\nmatch 21\nmatch 22"}]},"isError":false}
 call end_turn
 click "1 tool"
-click "=Script"
-click "Show script / raw output"
+click "<Circle_Dot>"
 wait "=match 22"
 move "=match 15"
 expect "=match 07"

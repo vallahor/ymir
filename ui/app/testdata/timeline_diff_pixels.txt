@@ -60,63 +60,63 @@ border 662,56 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=us
 text 236,130.75 16x16 role=ui color=muted "‹" icon=chevron_left
 text 260,130.75 144x16 role=ui color=muted "Hide Work · 1 tool"
 text 761,130.75 16x16 role=ui color=muted "▾" icon=chevron_down
-text 236,154.25 16x16 role=ui color=muted "✎" icon=square_pen
-text 260,154.25 48x16 role=ui color=tool "Edited"
-text 316,154.25 16x16 role=ui color=muted "▯" icon=file
-text 338,154.25 40x16 role=ui color=text "a.zig"
-rectangle 232,175 544x21.5 color=diff_remove radius=none
-rectangle 232,175 2x21.5 color=danger radius=none
-text 252,175 8x16 role=mono color=danger "-"
-text 268,175 96x16 role=mono color=text "const a = 1;"
-rectangle 232,196.5 544x21.5 color=diff_remove radius=none
-rectangle 232,196.5 2x21.5 color=danger radius=none
-text 252,196.5 8x16 role=mono color=danger "-"
-text 268,196.5 96x16 role=mono color=text "const b = 2;"
-rectangle 232,218 544x21.5 color=diff_add radius=none
-rectangle 232,218 2x21.5 color=success radius=none
-text 252,218 8x16 role=mono color=success "+"
-text 268,218 128x16 role=mono color=text "const alpha = 1;"
-rectangle 232,239.5 544x21.5 color=diff_add radius=none
-rectangle 232,239.5 2x21.5 color=success radius=none
-text 252,239.5 8x16 role=mono color=success "+"
-text 268,239.5 120x16 role=mono color=text "const beta = 2;"
-rectangle 232,261 544x21.5 color=diff_remove radius=none
-rectangle 232,261 2x21.5 color=danger radius=none
-text 252,261 8x16 role=mono color=danger "-"
-text 268,261 112x16 role=mono color=text "fn f() void {}"
-rectangle 232,282.5 544x21.5 color=diff_remove radius=none
-rectangle 232,282.5 2x21.5 color=danger radius=none
-text 252,282.5 8x16 role=mono color=danger "-"
-text 268,282.5 112x16 role=mono color=text "fn g() void {}"
-rectangle 232,304 544x21.5 color=diff_add radius=none
-rectangle 232,304 2x21.5 color=success radius=none
-text 252,304 8x16 role=mono color=success "+"
-text 268,304 144x16 role=mono color=text "fn first() void {}"
-rectangle 232,325.5 544x21.5 color=diff_add radius=none
-rectangle 232,325.5 2x21.5 color=success radius=none
-text 252,325.5 8x16 role=mono color=success "+"
-text 268,325.5 152x16 role=mono color=text "fn second() void {}"
-text 252,347 104x16 role=mono color=faint "… 1 more line"
-text 236,381.25 16x16 role=ui color=danger "✎" icon=square_pen
-text 260,381.25 112x16 role=ui color=tool "Failed to edit"
-scissor_start 376,381.25 380x16
-text 380,381.25 16x16 role=ui color=muted "▯" icon=file
-text 402,381.25 40x16 role=ui color=text "b.zig"
+text 236,157.5 16x16 role=ui color=muted "✎" icon=square_pen
+text 260,157.5 48x16 role=ui color=tool "Edited"
+text 316,157.5 16x16 role=ui color=muted "▯" icon=file
+text 338,157.5 40x16 role=ui color=text "a.zig"
+rectangle 232,179.5 544x21.5 color=diff_remove radius=none
+rectangle 232,179.5 2x21.5 color=danger radius=none
+text 252,179.5 8x16 role=mono color=danger "-"
+text 268,179.5 96x16 role=mono color=text "const a = 1;"
+rectangle 232,201 544x21.5 color=diff_remove radius=none
+rectangle 232,201 2x21.5 color=danger radius=none
+text 252,201 8x16 role=mono color=danger "-"
+text 268,201 96x16 role=mono color=text "const b = 2;"
+rectangle 232,222.5 544x21.5 color=diff_add radius=none
+rectangle 232,222.5 2x21.5 color=success radius=none
+text 252,222.5 8x16 role=mono color=success "+"
+text 268,222.5 128x16 role=mono color=text "const alpha = 1;"
+rectangle 232,244 544x21.5 color=diff_add radius=none
+rectangle 232,244 2x21.5 color=success radius=none
+text 252,244 8x16 role=mono color=success "+"
+text 268,244 120x16 role=mono color=text "const beta = 2;"
+rectangle 232,265.5 544x21.5 color=diff_remove radius=none
+rectangle 232,265.5 2x21.5 color=danger radius=none
+text 252,265.5 8x16 role=mono color=danger "-"
+text 268,265.5 112x16 role=mono color=text "fn f() void {}"
+rectangle 232,287 544x21.5 color=diff_remove radius=none
+rectangle 232,287 2x21.5 color=danger radius=none
+text 252,287 8x16 role=mono color=danger "-"
+text 268,287 112x16 role=mono color=text "fn g() void {}"
+rectangle 232,308.5 544x21.5 color=diff_add radius=none
+rectangle 232,308.5 2x21.5 color=success radius=none
+text 252,308.5 8x16 role=mono color=success "+"
+text 268,308.5 144x16 role=mono color=text "fn first() void {}"
+rectangle 232,330 544x21.5 color=diff_add radius=none
+rectangle 232,330 2x21.5 color=success radius=none
+text 252,330 8x16 role=mono color=success "+"
+text 268,330 152x16 role=mono color=text "fn second() void {}"
+text 252,351.5 104x16 role=mono color=faint "… 1 more line"
+text 236,385.75 16x16 role=ui color=danger "✎" icon=square_pen
+text 260,385.75 112x16 role=ui color=tool "Failed to edit"
+scissor_start 376,385.75 380x16
+text 380,385.75 16x16 role=ui color=muted "▯" icon=file
+text 402,385.75 40x16 role=ui color=text "b.zig"
 scissor_end 0,0 0x0
-text 760,381.25 16x16 role=ui color=danger "×" icon=close
-text 236,404.75 16x16 role=ui color=muted "±" icon=file_diff
-text 260,404.75 40x16 role=bold color=text "c.zig"
-text 252,425.5 88x16 role=mono color=text "--- a/c.zig"
-text 252,447 88x16 role=mono color=text "+++ b/c.zig"
-text 252,468.5 88x16 role=mono color=text "@@ -1 +1 @@"
-rectangle 232,490 544x21.5 color=diff_remove radius=none
-rectangle 232,490 2x21.5 color=danger radius=none
-text 252,490 8x16 role=mono color=danger "-"
-text 268,490 24x16 role=mono color=text "old"
-rectangle 232,511.5 544x21.5 color=diff_add radius=none
-rectangle 232,511.5 2x21.5 color=success radius=none
-text 252,511.5 8x16 role=mono color=success "+"
-text 268,511.5 24x16 role=mono color=text "new"
+text 760,385.75 16x16 role=ui color=danger "×" icon=close
+text 236,412.5 16x16 role=ui color=muted "±" icon=file_diff
+text 260,412.5 40x16 role=bold color=text "c.zig"
+text 252,434.5 88x16 role=mono color=text "--- a/c.zig"
+text 252,456 88x16 role=mono color=text "+++ b/c.zig"
+text 252,477.5 88x16 role=mono color=text "@@ -1 +1 @@"
+rectangle 232,499 544x21.5 color=diff_remove radius=none
+rectangle 232,499 2x21.5 color=danger radius=none
+text 252,499 8x16 role=mono color=danger "-"
+text 268,499 24x16 role=mono color=text "old"
+rectangle 232,520.5 544x21.5 color=diff_add radius=none
+rectangle 232,520.5 2x21.5 color=success radius=none
+text 252,520.5 8x16 role=mono color=success "+"
+text 268,520.5 24x16 role=mono color=text "new"
 scissor_end 0,0 0x0
 composer_hill 488,674 32x18
 text 497,678 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

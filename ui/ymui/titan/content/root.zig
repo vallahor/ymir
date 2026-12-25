@@ -9,6 +9,8 @@ pub const CodeEditor = code_editor.CodeEditor;
 pub const EditorState = code_editor.EditorState;
 
 pub const markdown = @import("markdown.zig");
+pub const script_card = @import("script_card.zig");
+pub const fx2_output = @import("fx2_output.zig");
 pub const diff = @import("diff.zig");
 pub const diff_stat = @import("diff_stat.zig");
 pub const chart = @import("chart.zig");

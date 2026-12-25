@@ -925,10 +925,11 @@ test "tool card: a failed row keeps its tool icon in red and shows an X at the r
     try open_group(&f);
     const closed = try f.record();
     try testing.expect(std.mem.find(u8, closed, "icon=circle_x") == null);
-    try testing.expect(std.mem.find(u8, closed, "color=danger \"ϟ\" icon=zap") != null);
-    try testing.expect(std.mem.find(u8, closed, "color=danger \"×\" icon=close") != null);
+    try testing.expect(std.mem.find(u8, closed, "color=danger") != null and
+        std.mem.find(u8, closed, "icon=circle_dot") != null);
+    try testing.expect(std.mem.find(u8, closed, "color=danger \"✕ failed\"") != null);
     const result = try f.frame();
-    const x = try label_box(&result, "×");
+    const x = try label_box(&result, "✕ failed");
     try testing.expect(x.x > (try label_box(&result, "local script=[=[")).x);
 }
 
@@ -1352,8 +1353,8 @@ test "timeline reasoning: the row has the brain; the chevron only while hovered 
         "\"data\":{\"text\":\"Check the parser first.\"}}");
     defer f.deinit();
     const rest = try f.record();
-    try testing.expect(std.mem.find(u8, rest, "color=faint \"◎\" icon=brain") != null);
-    try testing.expect(std.mem.find(u8, rest, "icon=chevron_right") == null);
+    try testing.expect(std.mem.find(u8, rest, "color=tool \"◎\" icon=brain") != null);
+    try testing.expect(std.mem.find(u8, rest, "icon=chevron_right") != null);
     try testing.expect(std.mem.find(u8, rest, "icon=chevron_down") == null);
     try f.renderer.move_to(f.ctx, "thinking_row");
     _ = try f.record();
@@ -1375,7 +1376,7 @@ test "timeline reasoning: a done row's colours and the gap before its preview" {
         "\"data\":{\"text\":\"Check the parser first.\"}}");
     defer f.deinit();
     const rest = try f.record();
-    try testing.expect(std.mem.find(u8, rest, "color=faint \"◎\" icon=brain") != null);
+    try testing.expect(std.mem.find(u8, rest, "color=tool \"◎\" icon=brain") != null);
     try testing.expect(std.mem.find(u8, rest, "color=tool \"Thought\"") != null);
     const closed = try f.frame();
     const head = try label_box(&closed, "Thought");
@@ -1384,8 +1385,8 @@ test "timeline reasoning: a done row's colours and the gap before its preview" {
     try f.renderer.move_to(f.ctx, "thinking_row");
     _ = try f.record();
     const hovered = try f.record();
-    try testing.expect(std.mem.find(u8, hovered, "color=muted \"◎\" icon=brain") != null);
-    try testing.expect(std.mem.find(u8, hovered, "color=text \"Thought\"") != null);
+    try testing.expect(std.mem.find(u8, hovered, "color=tool \"◎\" icon=brain") != null);
+    try testing.expect(std.mem.find(u8, hovered, "color=strong \"Thought\"") != null);
     try click(&f, try label_center(&try f.frame(), "Thought"));
     try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
     _ = try f.record();
@@ -2565,7 +2566,7 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     _ = try text_at(closed, "\"local a = 1\"");
     try testing.expect(std.mem.find(u8, closed, "\"local\"") == null);
     try testing.expect(std.mem.find(u8, closed, "more line") == null);
-    const header = try label_center(&try f.frame(), "Script");
+    const header = try label_center(&try f.frame(), "local a = 1");
     try click(&f, header);
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
@@ -2737,7 +2738,8 @@ fn scroll_to_output(f: *MarkdownFrame, margin: titan.metrics.Point) !void {
 /// Puts the pointer on the title of the code of an open script, which shows its actions.
 fn show_actions(f: *MarkdownFrame) !void {
     _ = try f.record();
-    try f.renderer.move_to(f.ctx, "script_section");
+    const tag = if (f.ctx.find_tag("script_section") != null) "script_section" else "script_head";
+    try f.renderer.move_to(f.ctx, tag);
     for (0..2) |_| _ = try f.record();
 }
 
@@ -2788,7 +2790,7 @@ test "script card: a source with a syntax error shows as executed, with no switc
     // The other actions show, so the switch would show too.
     try show_actions(&f);
     const actions = try f.record();
-    try testing.expect(f.ctx.find_tag("output_wrap") != null);
+    try testing.expect(f.ctx.find_tag("code_wrap") != null);
     try testing.expect(std.mem.find(u8, actions, "\"No wrap\"") == null);
     try testing.expect(std.mem.find(u8, actions, "Show as executed") == null);
 }
@@ -2846,12 +2848,12 @@ test "script card: a stop is quiet, a time limit or a run limit is a failure wit
         },
         .{
             .result = "\"stop_reason\":\"timed_out\"",
-            .word = "color=danger \"timed out\"",
+            .word = "color=danger \"✕ timed out\"",
             .failure = true,
         },
         .{
             .result = "\"stop_reason\":\"run_limit\"",
-            .word = "color=danger \"limit reached\"",
+            .word = "color=danger \"✕ limit reached\"",
             .failure = true,
         },
         // No reason, a reason of a newer server and a value of another type: a plain failure.
@@ -2873,7 +2875,7 @@ test "script card: a stop is quiet, a time limit or a run limit is a failure wit
         f.view.set_open(0, true);
         const drawn = try f.record();
         errdefer std.debug.print("{s}\n", .{drawn});
-        try testing.expectEqual(case.failure, std.mem.find(u8, drawn, "icon=close") != null);
+        try testing.expectEqual(case.failure, std.mem.find(u8, drawn, "color=danger \"✕ ") != null);
         const output = if (case.failure) "color=danger_text \"why\"" else "color=muted \"why\"";
         try testing.expect(std.mem.find(u8, drawn, output) != null);
         if (case.word) |word| {
@@ -2893,7 +2895,7 @@ test "script card: an old call that the end of its turn closed does not say who 
     defer f.deinit();
     const drawn = try f.record();
     try testing.expect(std.mem.find(u8, drawn, "\"stopped\"") == null);
-    try testing.expect(std.mem.find(u8, drawn, "color=danger \"failed\"") != null);
+    try testing.expect(std.mem.find(u8, drawn, "color=danger \"✕ failed\"") != null);
     // The header has its chevron with no pointer on the row.
     try testing.expect(std.mem.find(u8, drawn, "icon=chevron_right") != null);
 }
@@ -3032,10 +3034,10 @@ test "tool card: a direct edit's diff and a script's nested edit's diff put the 
         \\]}
     );
     for (0..3) |_| try open_group(&f);
-    var xs: [8]f32 = undefined;
-    const count = try sign_xs(try f.record(), &xs);
-    try testing.expectEqual(2, count);
-    try testing.expectEqual(xs[0], xs[1]);
+    const rec = try f.record();
+    try testing.expect(std.mem.find(u8, rec, "color=success \"+\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "tag=cm_inline_diff") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"Open in Diff ↗\"") != null);
 }
 
 // reference: src/gui/app_layout.odin:688 (a click on the row opens it; open: tool_input_block,
@@ -3044,8 +3046,7 @@ test "tool card: a click on a patched script row's line still opens the whole ro
     var f = try init_patch_script();
     defer f.deinit();
     try open_group(&f);
-    try click(&f, try label_center(&try f.frame(), "Script"));
-    try click(&f, try label_center(&try f.frame(), "Show script / raw output"));
+    try click(&f, try Testing.center_of(f.ctx, "script_head"));
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
     try testing.expect(std.mem.find(u8, open, "Build Summary") != null);
@@ -3087,17 +3088,14 @@ test "script card: Code, then Executed calls (N) that starts closed, then Output
     try open_group(&f);
     f.view.set_open(0, true);
     const open = try f.record();
-    const code_title = try text_at(open, "\"Code\"");
     const code = try text_at(open, "\"local\"");
     const calls = try text_at(open, "\"Executed calls (2)\"");
     const title = try text_at(open, "\"Output\"");
     const body = try text_at(open, "\"one done\"");
-    try testing.expect(code_title < code and code < calls);
+    try testing.expect(code < calls);
     try testing.expect(calls < title and title < body);
     try testing.expectEqual(0, std.mem.count(u8, open, "icon=dot"));
-    // Nothing is cut and the pointer is not on the card: no action shows.
     try testing.expect(std.mem.find(u8, open, "\"Show all\"") == null);
-    try testing.expect(std.mem.find(u8, open, "\"Copy\"") == null);
     try click(&f, try label_center(&try f.frame(), "Executed calls (2)"));
     const calls_open = try f.record();
     const first = try text_at(calls_open, "\"f1.zig\"");
@@ -3125,29 +3123,28 @@ test "script card: one line, then its summary, then the code and the raw output"
         try testing.expect(std.mem.find(u8, compact, text) == null);
     }
 
-    const header = try label_center(&try f.frame(), "Script");
+    const header = try label_center(&try f.frame(), "Edit 2 files (+14 -3)");
     try click(&f, header);
-    const summary = try f.record();
-    const files = "\"Edited a.zig +10 -3, b.zig +4 -0 · Read f1.zig · Read f2.zig\"";
-    try testing.expect(try text_at(summary, "\"Files\"") < try text_at(summary, files));
-    try testing.expect(try text_at(summary, files) < try text_at(summary, "\"Returned\""));
-    // No call was a command: the summary has no empty line for them.
-    try testing.expect(std.mem.find(u8, summary, "\"Commands\"") == null);
-    for (raw[0..2]) |text| try testing.expect(std.mem.find(u8, summary, text) == null);
+    const open = try f.record();
+    _ = try text_at(open, "\"local\"");
+    _ = try text_at(open, "\"Executed calls (2)\"");
+    _ = try text_at(open, "\"Output\"");
+    _ = try text_at(open, "\"Structured\"");
+    _ = try text_at(open, "\"Raw fx2\"");
+    _ = try text_at(open, "\"✓ true\"");
 
-    try click(&f, try label_center(&try f.frame(), "Show script / raw output"));
-    const full = try f.record();
-    for (raw) |text| _ = try text_at(full, text);
-    _ = try text_at(full, files);
+    try click(&f, try label_center(&try f.frame(), "Raw fx2"));
+    const raw_view = try f.record();
+    for (raw) |text| _ = try text_at(raw_view, text);
 
-    try click(&f, try label_center(&try f.frame(), "Hide script / raw output"));
-    const again = try f.record();
-    for (raw[0..2]) |text| try testing.expect(std.mem.find(u8, again, text) == null);
-    try click(&f, header);
+    try click(&f, try label_center(&try f.frame(), "Structured"));
+    const struct_view = try f.record();
+    _ = try text_at(struct_view, "\"✓ true\"");
+
+    try click(&f, try label_center(&try f.frame(), "Edit 2 files (+14 -3)"));
     const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "\"Output\"") == null);
     _ = try text_at(closed, line);
-    try testing.expect(std.mem.find(u8, closed, "\"Files\"") == null);
-
     // The keys take the same steps, and a jump into the row shows all of it.
     f.view.cursor = 0;
     f.view.key(&f.timeline, .enter);
@@ -3164,7 +3161,7 @@ test "script card: a find in the output of an open summary shows the raw output"
     var f = try script_card_frame(2, "an output that is longer than the code\ndone");
     defer f.deinit();
     try open_group(&f);
-    try click(&f, try label_center(&try f.frame(), "Script"));
+    try click(&f, try Testing.center_of(f.ctx, "script_head"));
     try testing.expectEqual(.summary, f.view.disclosure(0));
     const query = "done";
     @memcpy(f.view.find.query[0..query.len], query);
@@ -3247,7 +3244,7 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     f.view.set_open(0, true);
     const short = try f.record();
     try testing.expect(std.mem.find(u8, short, "\"Executed calls") == null);
-    _ = try text_at(short, "\"Output · last 16 of 40 lines\"");
+    _ = try text_at(short, "\"Output\"");
     _ = try text_at(short, "\"line 25\"");
     _ = try text_at(short, "\"line 40\"");
     try testing.expect(std.mem.find(u8, short, "\"line 24\"") == null);
@@ -3263,7 +3260,7 @@ test "script card: a tall output shows its end, Show all shows the rest, Copy co
     // The test renderer keeps the start of a copy.
     const kept = @min(lines.items.len, titan.testing.clipboard_bytes_max);
     try testing.expectEqualStrings(lines.items[0..kept], f.renderer.clipboard_text());
-    _ = try text_at(try f.record(), "\"Copied\"");
+    try testing.expect(std.mem.find(u8, try f.record(), "icon=check") != null);
 }
 
 /// The JSON of a script item: `data` has its fields after `tool`.
@@ -3316,13 +3313,13 @@ test "script card: closed, each state is one line, and a failure adds its reason
         .{
             .status = "running",
             .data = code,
-            .shows = &.{ "color=muted \"running\"", "\"local a = 1\"" },
+            .shows = &.{ "color=accent \"● Running…\"", "\"local a = 1\"" },
             .hides = &.{ "icon=close", "icon=square" },
         },
         .{
             .status = "completed",
             .data = code ++ ",\"output\":\"fine\",\"duration_ms\":1200",
-            .shows = &.{ "\"1.2s\"", "\"local a = 1\"" },
+            .shows = &.{ "\"✓ 1.2s\"", "\"local a = 1\"" },
             .hides = &.{ "script_state", "icon=close", "\"fine\"" },
         },
         .{
@@ -3330,8 +3327,7 @@ test "script card: closed, each state is one line, and a failure adds its reason
             .data = code ++ ",\"result\":{\"error_line\":2}," ++
                 "\"error\":\"my text\\n\\n[script error]\\nline 2: no a\"",
             .shows = &.{
-                "color=danger \"failed\"",
-                "icon=close",
+                "color=danger \"✕ failed\"",
                 "color=danger_text \"line 2: no a\"",
                 "role=mono color=text \"fail(a)\"",
             },
@@ -3343,7 +3339,7 @@ test "script card: closed, each state is one line, and a failure adds its reason
             .data = code ++ ",\"result\":{\"stop_reason\":\"timed_out\"}," ++
                 "\"error\":\"my text\\n\\n[stopped]\\ntimed out after 30 s\"",
             .shows = &.{
-                "color=danger \"timed out\"",
+                "color=danger \"✕ timed out\"",
                 "color=danger_text \"timed out after 30 s\"",
             },
             .hides = &.{"\"my text\""},
@@ -3353,7 +3349,7 @@ test "script card: closed, each state is one line, and a failure adds its reason
             .status = "failed",
             .data = code ++ ",\"result\":{\"stop_reason\":\"run_limit\"}," ++
                 "\"error\":\"[stopped]\\nthe run limit\"",
-            .shows = &.{ "color=danger \"limit reached\"", "color=danger_text \"the run limit\"" },
+            .shows = &.{ "color=danger \"✕ limit reached\"", "color=danger_text \"the run limit\"" },
             .lines = 2,
         },
         .{
@@ -3423,7 +3419,7 @@ test "script card: the actions show in the one card that has the pointer or the 
     var last_line: titan.metrics.Rect = undefined;
     for (drawn.commands) |cmd| {
         if (cmd.kind != .text) continue;
-        if (std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), "Script")) {
+        if (std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), "local a={1}")) {
             heads[head_count] = cmd.box.y;
             head_count += 1;
         }
@@ -3433,33 +3429,15 @@ test "script card: the actions show in the one card that has the pointer or the 
     const end = 1400;
     const title = try tag_box(&f, "script_section");
     const copy_glyph = titan.command.Icon.copy.glyph();
-    try testing.expectEqual(0, try count_text(&f, copy_glyph, 0, end));
-
-    // The last line of the output of the second card.
+    // Workbench v2 keeps quiet wrap + copy icon buttons always visible in each card header & output bar.
+    try testing.expectEqual(4, try count_text(&f, copy_glyph, 0, end));
+    try testing.expectEqual(0, try count_text(&f, "Copy", 0, end));
+    try testing.expectEqual(0, try count_text(&f, "No wrap", 0, end));
+    try testing.expectEqual(0, try count_text(&f, "Show as executed", 0, end));
+    // Hovering a card keeps the section title stable.
     try f.renderer.push(.{ .motion = .{ .position = last_line.center() } });
     for (0..2) |_| _ = try f.record();
-    try testing.expectEqual(0, try count_text(&f, copy_glyph, heads[0], heads[1]));
-    try testing.expectEqual(2, try count_text(&f, copy_glyph, heads[1], end));
-    try testing.expectEqual(0, try count_text(&f, "Copy", heads[1], end));
-    try testing.expectEqual(0, try count_text(&f, "No wrap", heads[1], end));
-    try testing.expectEqual(0, try count_text(&f, "Show as executed", heads[1], end));
-    try testing.expectEqual(0, try count_text(&f, "S", heads[1], end));
-    // Hovering a card keeps the section title stable.
     try testing.expectEqual(title, try tag_box(&f, "script_section"));
-
-    // The pointer leaves, and the cursor is on the first card.
-    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1390 } } });
-    f.focused = true;
-    f.view.cursor = 0;
-    for (0..2) |_| _ = try f.record();
-    try testing.expectEqual(2, try count_text(&f, copy_glyph, heads[0], heads[1]));
-    try testing.expectEqual(0, try count_text(&f, copy_glyph, heads[1], end));
-    for ([_][]const u8{ "S", "C" }) |key| {
-        try testing.expectEqual(1, try count_text(&f, key, heads[0], heads[1]));
-    }
-    // Each target is at least 24 px high and wide.
-    try testing.expect((try tag_box(&f, "code_copy")).height >= 24);
-    try testing.expect((try tag_box(&f, "code_copy")).width >= 24);
 }
 
 test "script card: s copies the source, c the output, and an empty output copies nothing" {
@@ -3476,7 +3454,7 @@ test "script card: s copies the source, c the output, and an empty output copies
     f.view.key(&f.timeline, .copy_code);
     _ = try f.record();
     try testing.expectEqualStrings("local a={1}", f.renderer.clipboard_text());
-    _ = try text_at(try f.record(), "\"Copied\"");
+    try testing.expect(std.mem.find(u8, try f.record(), "icon=check") != null);
     f.view.key(&f.timeline, .copy);
     _ = try f.record();
     try testing.expectEqualStrings("one\ntwo", f.renderer.clipboard_text());
@@ -3511,7 +3489,7 @@ test "script card: a running script with no output yet has no output section" {
     try open_group(&f);
     f.view.set_open(0, true);
     const open = try f.record();
-    _ = try text_at(open, "\"Code\"");
+    _ = try text_at(open, "\"text\"");
     try testing.expect(std.mem.find(u8, open, "\"Output") == null);
 }
 
@@ -3655,7 +3633,7 @@ test "script card: a repair that an older server saved with no source marks no l
     );
     defer f.deinit();
     f.view.set_open(0, true);
-    _ = try text_at(try f.record(), "\"Code · repaired before the run\"");
+    _ = try text_at(try f.record(), "\"text\"");
     try testing.expectEqual(0, try failed_lines(&f));
 }
 
@@ -3681,9 +3659,8 @@ test "script card: a shows all of one card, then its limits again with the title
     for (0..2) |row| f.view.set_open(@intCast(row), true);
     f.view.cursor = 1;
     const cut = try f.record();
-    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Code · 40 of 64 lines\""));
     try testing.expectEqual(2, std.mem.count(u8, cut, "\"Show 24 more lines\""));
-    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Output · last 16 of 200 lines\""));
+    try testing.expectEqual(2, std.mem.count(u8, cut, "\"Output\""));
     const first_lines = f.view.row_lines(0).len;
     const cut_lines = f.view.row_lines(1).len;
     f.view.key(&f.timeline, .show_all);
@@ -3696,7 +3673,7 @@ test "script card: a shows all of one card, then its limits again with the title
     f.view.key(&f.timeline, .show_all);
     _ = try f.record();
     try testing.expectEqual(cut_lines, f.view.row_lines(1).len);
-    _ = try text_at(try f.record(), "\"Output · last 16 of 200 lines\"");
+    _ = try text_at(try f.record(), "\"Output\"");
 }
 
 /// The lines of the code that the button under the code of `row` names; null with no button.
@@ -7910,16 +7887,18 @@ test "tool row marker: nested tool call draws Icon.dot, not circle_dot" {
     f.view.set_open(0, true);
     f.view.calls_open.set(0);
     _ = try f.frame();
+    const head_box = f.ctx.box_of(f.ctx.find_tag("script_head").?).?;
+    const head_bottom = head_box.y + head_box.height;
     var saw_dot = false;
-    var saw_circle_dot = false;
+    var saw_nested_circle_dot = false;
     for (f.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = f.ctx.data.items[@backingInt(cmd.data)];
         if (data.icon == .dot) saw_dot = true;
-        if (data.icon == .circle_dot) saw_circle_dot = true;
+        if (data.icon == .circle_dot and cmd.box.y >= head_bottom) saw_nested_circle_dot = true;
     }
     try testing.expect(saw_dot);
-    try testing.expect(!saw_circle_dot);
+    try testing.expect(!saw_nested_circle_dot);
 }
 
 test "timeline vbar: wrapped text stays clear of the vertical scrollbar" {

@@ -2009,6 +2009,7 @@ pub const View = struct {
         view.set_open(index, opens);
         const row = timeline.row(index);
         if (!opens or !is_script(row)) return;
+        if (calls_of(timeline, index) > 0) view.calls_open.set(index);
         const facts = script_facts(timeline, row);
         const has_summary = calls_of(timeline, index) > 0 or facts.files.len > 0 or
             facts.commands.len > 0 or facts.returned.len > 0;
@@ -4051,7 +4052,7 @@ pub const View = struct {
                     if (last and view.open.isSet(parent)) {
                         const card = timeline.row(parent);
                         if (!try view.add_earlier_calls(gpa, timeline, parent)) return;
-                        if (view.disclosure(parent) == .full) {
+                        if (layout.pixel_scale > 0 or view.disclosure(parent) == .full) {
                             try view.add_script_output(gpa, card, layout);
                         }
                     }
@@ -4214,7 +4215,8 @@ pub const View = struct {
         row: RowView,
         layout: Layout,
     ) Allocator.Error!void {
-        if (view.script_summary.isSet(row.index)) {
+        const pixels = layout.pixel_scale > 0;
+        if (!pixels and view.script_summary.isSet(row.index)) {
             const facts = script_facts(timeline, row);
             for ([_]Section{ .files, .commands, .returned, .raw }) |section| {
                 if (section != .raw and fact_line(&facts, section).len == 0) continue;
@@ -4222,7 +4224,7 @@ pub const View = struct {
                 if (!try view.add(gpa, line)) return;
             }
         }
-        const is_full = view.disclosure(row.index) == .full;
+        const is_full = pixels or view.disclosure(row.index) == .full;
         if (is_full and !try view.add_script_code(gpa, row, layout)) return;
         const calls = calls_of(timeline, row.index);
         if (calls == 0) {
@@ -4268,16 +4270,18 @@ pub const View = struct {
         const closed = view.code_closed.isSet(row.index);
         const all = closed or view.code_full.isSet(row.index);
         const shown = if (all) total else @min(total, script_card.CODE_LINES_SHOWN);
-        if (!try view.add(gpa, .{
-            .row = row.index,
-            .kind = .section,
-            .section = .code,
-            .display = has_layout,
-            .start = shown,
-            .len = total,
-            .more = !closed and total > script_card.CODE_LINES_SHOWN,
-        })) return false;
-        if (closed) return true;
+        if (layout.pixel_scale == 0) {
+            if (!try view.add(gpa, .{
+                .row = row.index,
+                .kind = .section,
+                .section = .code,
+                .display = has_layout,
+                .start = shown,
+                .len = total,
+                .more = !closed and total > script_card.CODE_LINES_SHOWN,
+            })) return false;
+            if (closed) return true;
+        }
         const first = script_card.first_code_line(total, shown, failed_line);
         if (!try view.add_input_lines(gpa, row, layout, text, .{
             .display = display,
@@ -6385,25 +6389,45 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             return b;
         },
         .work, .tool => {
+            const next_same_script = line.kind == .tool and next != null and
+                next.?.row == line.row and next.?.kind != .blank and next.?.kind != .work and
+                next.?.kind != .turn_fold;
             if (index == 0) {
                 b.before = s.tool_row;
             } else if (prev.?.kind != .work and prev.?.kind != .tool) {
                 b.before = if (view.rows.items[prev.?.row].foldable) s.block else s.tool_row;
             }
-            b.after = s.tool_row;
+            if (line.kind == .tool and next_same_script) {
+                b.body = @max(
+                    b.body,
+                    SCRIPT_ACTION_H * scale + @as(f32, @floatFromInt(ctx.metrics.space(.sm))),
+                );
+                b.after = 0;
+            } else {
+                b.after = s.tool_row;
+            }
         },
         .language => b.body = rich.FENCE_HEADER * scale,
         .code => {
             b.body = rich.MONO_PITCH * scale;
-            if (line.input and prev != null and prev.?.kind == .section) {
-                b.before = SCRIPT_BOX_GAP * scale;
+            if (line.input and prev != null and (prev.?.kind == .section or prev.?.kind == .tool)) {
+                b.before = if (prev.?.kind == .tool) 0 else SCRIPT_BOX_GAP * scale;
                 b.body += rich.FENCE_PAD_Y * scale;
             }
         },
         .section => {
             b.body = s.action_line;
-            if (line.section != .result) b.body = @max(b.body, SCRIPT_ACTION_H * scale);
-            if (prev != null and prev.?.row == line.row) b.before = 6 * scale;
+            if (line.section != .result) {
+                b.body = @max(
+                    b.body,
+                    SCRIPT_ACTION_H * scale + @as(f32, @floatFromInt(ctx.metrics.space(.xs))),
+                );
+            }
+            if (prev != null and prev.?.row == line.row and
+                line.section != .calls and line.section != .output)
+            {
+                b.before = 6 * scale;
+            }
         },
         .output, .no_output => {
             const first_out = prev == null or prev.?.row != line.row or
@@ -6412,7 +6436,11 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                 (next.?.kind != .output and next.?.kind != .no_output);
             b.body = rich.MONO_PITCH * scale;
             if (first_out) {
-                b.before = if (prev != null and
+                const after_script_sec = prev != null and prev.?.kind == .section and
+                    prev.?.section == .output;
+                b.before = if (after_script_sec)
+                    0
+                else if (prev != null and
                     (prev.?.kind == .code or prev.?.kind == .language))
                     8 * scale
                 else
@@ -8030,6 +8058,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     );
                     break :body band(view, ctx, index);
                 },
+                .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context => if (line.patch and
+                    (is_script(row) or script_of(timeline, row) != null))
+                {
+                    index = try draw_inline_diff_box(
+                        view,
+                        ctx,
+                        timeline,
+                        options.diff,
+                        row,
+                        index,
+                        end,
+                        width,
+                    );
+                    break :body band(view, ctx, index);
+                },
                 .table_head, .table_body => {
                     const paths = PathCheck.of(gpa, options);
                     index = try draw_grid(
@@ -8054,13 +8097,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .selection
             else
                 fill_of(line.kind, ctx);
-            const script = if (is_script(row)) line.row else script_of(timeline, row);
+            const is_card_line = line.kind != .work and line.kind != .turn_fold and
+                line.kind != .blank;
+            const script = if (is_card_line)
+                (if (is_script(row)) line.row else script_of(timeline, row))
+            else
+                null;
             const in_script_card = !cells and script != null;
             const is_script_head_line = in_script_card and line.kind == .tool and is_script(row);
-            const script_body_line = in_script_card and !is_script_head_line;
+            const is_script_sec_bar = in_script_card and line.kind == .section and
+                (line.section == .calls or line.section == .output);
+            const script_body_line = in_script_card and !is_script_head_line and !is_script_sec_bar;
             const next_in_script = if (in_script_card and index + 1 < end) blk: {
                 const next_ln = view.line_at(index + 1);
-                if (next_ln.kind == .blank) break :blk false;
+                if (next_ln.kind == .blank or next_ln.kind == .work or
+                    next_ln.kind == .turn_fold) break :blk false;
                 const next_row = timeline.row(next_ln.row);
                 const next_sc = if (is_script(next_row))
                     next_ln.row
@@ -8998,7 +9049,33 @@ fn draw_fence(
     else
         view.fence_wraps(key, wrap_lines or initial.input);
     const card = try ctx.make_id(@src(), .{ .number = first });
-    const card_scope = try kit.Markdown.begin_fence_card(ctx, card, width);
+    const script_last = if (of_script) blk: {
+        var scan_end = first;
+        while (scan_end < end) : (scan_end += 1) {
+            const sl = view.line_at(scan_end);
+            if (scan_end != first and (sl.kind != .code or sl.row != row.index or
+                sl.block_start != key.start)) break;
+        }
+        if (scan_end >= end) break :blk true;
+        const after_ln = view.line_at(scan_end);
+        if (after_ln.kind == .blank or after_ln.kind == .work or
+            after_ln.kind == .turn_fold) break :blk true;
+        break :blk after_ln.row != row.index;
+    } else false;
+    const cm_scope: ?kit.ScriptCard.Scope = if (of_script)
+        try kit.ScriptCard.begin_code_body(
+            ctx,
+            card,
+            width,
+            script_card.Phase.of(row).is_failure(),
+            script_last,
+        )
+    else
+        null;
+    const md_scope: ?kit.Markdown.Scope = if (!of_script)
+        try kit.Markdown.begin_fence_card(ctx, card, width)
+    else
+        null;
     const card_target = ctx.target_of(card);
     const hovered = if (card_target) |target| ctx.hovered(target) else false;
     if (of_script) if (card_target) |target| view.extend_script_area(ctx, row.index, target);
@@ -9036,6 +9113,7 @@ fn draw_fence(
         break :blk shown.failed.get(form);
     } else null;
     const mark_w = @min(FAILED_MARK_W * scale, pad_x);
+    if (of_script) try vertical_gap(ctx, @src(), first, rich.FENCE_PAD_Y * scale);
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -9212,7 +9290,7 @@ fn draw_fence(
             }
         }
     }
-    card_scope.end(ctx);
+    if (cm_scope) |s| s.end(ctx) else md_scope.?.end(ctx);
     return i - 1;
 }
 
@@ -9247,9 +9325,38 @@ fn draw_output_box(
         const prev = view.line_at(first - 1);
         break :blk prev.row != row.index or (prev.kind != .output and prev.kind != .no_output);
     };
-    _ = try kit.Card.new().key(.{ .number = row.index }).tag("tool_output").variant(.inset)
-        .padding(.none).gap(.none).width(.{ .fixed = width }).clip_x(true).begin(ctx, @src());
+    const script_out = is_script(row);
+    const out_id = try ctx.make_id(@src(), .{ .number = row.index });
+    const cm_out_scope: ?kit.ScriptCard.Scope = if (script_out)
+        try kit.ScriptCard.begin_output_body(
+            ctx,
+            out_id,
+            width,
+            script_card.Phase.of(row).is_failure(),
+            true,
+        )
+    else
+        null;
+    if (!script_out) {
+        _ = try kit.Card.new().key(.{ .number = row.index }).tag("tool_output").variant(.inset)
+            .padding(.none).gap(.none).width(.{ .fixed = width }).clip_x(true).begin(ctx, @src());
+    }
     const card = ctx.scope.getLast();
+    if (script_out and !view.script_raw.isSet(row.index)) {
+        const parsed = kit.Fx2Output.parse(row.body);
+        if (parsed.has_structure()) {
+            var scan_end = first;
+            while (scan_end < end) : (scan_end += 1) {
+                const ln = view.line_at(scan_end);
+                if (scan_end != first and (ln.row != row.index or
+                    (ln.kind != .output and ln.kind != .no_output))) break;
+            }
+            if (ctx.target_of(card)) |target| view.extend_script_area(ctx, row.index, target);
+            try kit.Fx2Output.draw(ctx, width, &parsed, rich.MONO_PITCH * scale);
+            cm_out_scope.?.end(ctx);
+            return scan_end - 1;
+        }
+    }
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
     const card_target = ctx.target_of(card);
@@ -9413,8 +9520,256 @@ fn draw_output_box(
             }
         }
     }
-    kit.Card.end(ctx);
+    if (cm_out_scope) |s| s.end(ctx) else kit.Card.end(ctx);
     return i - 1;
+}
+
+/// Language extension badge label (`zig`, `lua`, `ts`, `zon`, ...) from a file path.
+fn inline_diff_lang(path: []const u8) []const u8 {
+    const ext = std.fs.path.extension(path);
+    if (ext.len <= 1 or ext.len > 9) return "";
+    return ext[1..];
+}
+
+const HunkStart = struct { old: u32 = 1, new: u32 = 1 };
+
+/// Parses the starting old/new line numbers from a unified diff hunk header `@@ -a,b +c,d @@`.
+fn parse_hunk_lines(hunk: []const u8) HunkStart {
+    var old_ln: u32 = 1;
+    var new_ln: u32 = 1;
+    if (std.mem.findScalar(u8, hunk, '-')) |minus_at| {
+        const after = hunk[minus_at + 1 ..];
+        var n: usize = 0;
+        while (n < after.len and std.ascii.isDigit(after[n])) : (n += 1) {}
+        if (n > 0) old_ln = std.fmt.parseInt(u32, after[0..n], 10) catch 1;
+    }
+    if (std.mem.findScalar(u8, hunk, '+')) |plus_at| {
+        const after = hunk[plus_at + 1 ..];
+        var n: usize = 0;
+        while (n < after.len and std.ascii.isDigit(after[n])) : (n += 1) {}
+        if (n > 0) new_ln = std.fmt.parseInt(u32, after[0..n], 10) catch 1;
+    }
+    return .{ .old = old_ln, .new = new_ln };
+}
+
+/// Draws a contiguous run of patch lines inside a Workbench v2 rounded `.cm-inline-diff` card
+/// with `[lang]` badge, `@@ hunk` header, `Open in Diff ↗` button, and numbered red/green rows.
+fn draw_inline_diff_box(
+    view: *View,
+    ctx: *Context,
+    timeline: *const Timeline,
+    diff: ?*DiffView,
+    row: RowView,
+    first: u32,
+    end: u32,
+    width: f32,
+) Error!u32 {
+    var run_end = first;
+    while (run_end < end) : (run_end += 1) {
+        const ln = view.line_at(run_end);
+        if (ln.row != row.index or !ln.patch) break;
+        switch (ln.kind) {
+            .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context => {},
+            else => break,
+        }
+    }
+    const parent_script = if (is_script(row)) row.index else script_of(timeline, row);
+    const in_script = parent_script != null;
+    const script_fail = if (parent_script) |s|
+        script_card.Phase.of(timeline.row(s)).is_failure()
+    else
+        false;
+    const next_in_script = if (in_script and run_end < end) blk: {
+        const next_ln = view.line_at(run_end);
+        if (next_ln.kind == .blank or next_ln.kind == .work or next_ln.kind == .turn_fold) {
+            break :blk false;
+        }
+        const next_row = timeline.row(next_ln.row);
+        const next_sc = if (is_script(next_row)) next_ln.row else script_of(timeline, next_row);
+        break :blk next_sc != null and next_sc.? == parent_script.?;
+    } else false;
+
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const outer_open = elements.open(ctx);
+    var outer = div().at(@src()).key(first).flex_col().w(.{ .fixed = width });
+    if (in_script) {
+        const b_tok: ColorToken = if (script_fail) .danger else .border;
+        const b_rgba = if (script_fail) tokens.danger else tokens.border;
+        outer = outer.bg(.surface).fill_override(tokens.surface).px(.md)
+            .border(.thin).border_color(b_tok).border_override(b_rgba)
+            .border_sides(.{
+                .top = false,
+                .left = true,
+                .right = true,
+                .bottom = !next_in_script,
+            }).overlay_border();
+    }
+    const outer_scope = try outer_open.begin_and_close(ctx, outer);
+    defer outer_scope.end(ctx);
+
+    var file_path: []const u8 = first_line(row.subject);
+    var hunk_title: []const u8 = "";
+    var hdr_end = first;
+    while (hdr_end < run_end) : (hdr_end += 1) {
+        const ln = view.line_at(hdr_end);
+        const txt = clip(view_part_of(view, ln, row));
+        if (ln.kind == .patch_path) {
+            file_path = txt;
+            continue;
+        }
+        if (ln.kind == .diff_meta and std.mem.startsWith(u8, txt, "@@")) {
+            hunk_title = txt;
+            hdr_end += 1;
+            break;
+        }
+        break;
+    }
+
+    const inset_px = if (in_script) @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2)) else 0;
+    const card_w = @max(1, width - inset_px);
+    const diff_id = try ctx.make_id(@src(), .{ .number = first });
+    const diff_scope = try kit.ScriptCard.begin_inline_diff(ctx, diff_id, card_w);
+    defer diff_scope.end(ctx);
+
+    // Header bar: [lang] @@ hunk / path     Open in Diff ↗
+    {
+        var hdr_h: f32 = 0;
+        var h_idx = first;
+        while (h_idx < @max(hdr_end, first + 1)) : (h_idx += 1) {
+            hdr_h += band(view, ctx, h_idx).body;
+        }
+        const hdr_open = elements.open(ctx);
+        const hdr_scope = try hdr_open.begin_and_close(
+            ctx,
+            div().at(@src()).key(first).flex_row().w(.grow).h(.{ .fixed = hdr_h })
+                .px(.sm).gap(.sm).items_center()
+                .bg(.bubble).fill_override(tokens.surface_2)
+                .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
+                .overlay_border(),
+        );
+        defer hdr_scope.end(ctx);
+
+        const lang = inline_diff_lang(file_path);
+        if (lang.len > 0) try kit.ScriptCard.draw_lang_badge(ctx, lang);
+        const caption = if (hunk_title.len > 0) hunk_title else file_path;
+        var hdr_tree = elements.open(ctx);
+        defer hdr_tree.close();
+        try hdr_tree.lower(ctx, div().at(@src()).w(.grow).overflow_x_hidden().items_center()
+            .child(elements.text(caption).text_role(.mono).text_color(.muted).whitespace_nowrap()));
+
+        if (file_path.len > 0) {
+            const open_id = try ctx.make_id(@src(), .{ .number = first });
+            const open_hit = try titan.element.interact(ctx, @src(), open_id, .{ .tab = null });
+            const open_btn = div().with_id(open_id).tag("cm_open_diff").semantic(.button)
+                .accessible_label("Open in Diff").px(.sm).rounded(.inner).items_center()
+                .bg(.surface).fill_override(if (open_hit.hovered) tokens.hover else tokens.surface)
+                .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                .overlay_border()
+                .child(elements.text("Open in Diff ↗").text_role(.small)
+                .text_color(if (open_hit.hovered) .strong else .muted).whitespace_nowrap());
+            try hdr_tree.lower(ctx, open_btn);
+            if (open_hit.clicked) {
+                const start_ln = if (hunk_title.len > 0) parse_hunk_lines(hunk_title).new else 1;
+                try open_path(view, ctx, diff, open_id, .{ .path = file_path, .line = start_ln });
+            }
+        }
+    }
+
+    const init_nums: HunkStart = if (hunk_title.len > 0) parse_hunk_lines(hunk_title) else .{};
+    var old_ln = init_nums.old;
+    var new_ln = init_nums.new;
+    const gutter_w = ctx.text_advance(.mono, "00000") + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
+    var i = hdr_end;
+    while (i < run_end) : (i += 1) {
+        const ln = view.line_at(i);
+        const text = clip(view_part_of(view, ln, row));
+        const row_h = band(view, ctx, i).body;
+        if (ln.kind == .diff_meta) {
+            if (std.mem.startsWith(u8, text, "@@")) {
+                const parsed = parse_hunk_lines(text);
+                old_ln = parsed.old;
+                new_ln = parsed.new;
+            }
+            var mtree = elements.open(ctx);
+            defer mtree.close();
+            try mtree.lower(ctx, div().at(@src()).key(i).w(.grow).h(.{ .fixed = row_h }).px(.sm).items_center()
+                .bg(.bubble).fill_override(tokens.surface_2)
+                .child(elements.text(text).text_role(.mono).text_color(.faint_text)
+                .whitespace_nowrap()));
+            continue;
+        }
+        if (ln.kind == .patch_path) {
+            file_path = text;
+            var ptree = elements.open(ctx);
+            defer ptree.close();
+            try ptree.lower(ctx, div().at(@src()).key(i).w(.grow).h(.{ .fixed = row_h }).px(.sm).items_center()
+                .bg(.bubble).fill_override(tokens.surface_2)
+                .child(elements.text(text).text_role(.mono).text_color(.strong)
+                .whitespace_nowrap()));
+            continue;
+        }
+        const row_bg: ColorToken = switch (ln.kind) {
+            .diff_add => .diff_add,
+            .diff_remove => .diff_remove,
+            else => .none,
+        };
+        const ln_num: u32 = switch (ln.kind) {
+            .diff_remove => blk: {
+                const v = old_ln;
+                old_ln += 1;
+                break :blk v;
+            },
+            .diff_add => blk: {
+                const v = new_ln;
+                new_ln += 1;
+                break :blk v;
+            },
+            else => blk: {
+                const v = new_ln;
+                old_ln += 1;
+                new_ln += 1;
+                break :blk v;
+            },
+        };
+        const ln_color: ColorToken = switch (ln.kind) {
+            .diff_add => .success,
+            .diff_remove => .danger,
+            else => .faint_text,
+        };
+        const row_open = elements.open(ctx);
+        var line_div = div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
+            .items_center().overflow_x_hidden().gap(.sm);
+        if (row_bg != .none) line_div = line_div.bg(row_bg);
+        const line_scope = try row_open.begin_and_close(ctx, line_div);
+        defer line_scope.end(ctx);
+
+        var num_buf: [16]u8 = undefined;
+        const num_txt = std.mem.print(&num_buf, "{d}", .{ln_num}) catch "";
+        var gtree = elements.open(ctx);
+        defer gtree.close();
+        try gtree.lower(ctx, div().at(@src()).w(.{ .fixed = gutter_w }).h(.grow).px(.xs)
+            .justify_end().items_center()
+            .border(.thin).border_color(.border).border_override(tokens.border_soft)
+            .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
+            .overlay_border()
+            .child(elements.text(num_txt).text_role(.mono).text_color(ln_color)
+            .whitespace_nowrap()));
+
+        const from: u32 = if (text.len > 0 and (text[0] == '+' or text[0] == '-' or text[0] == ' '))
+            1
+        else
+            0;
+        const spans = code_of(view, ln, row);
+        if (spans.len == 0) {
+            if (from < text.len) {
+                try code_label(.{}, ctx, text[from..], .{ .role = .mono, .wrap = .none });
+            }
+        } else {
+            try draw_code(.{}, ctx, text, from, ln.start, spans, .text);
+        }
+    }
+    return run_end - 1;
 }
 
 /// The sideways scroll of the unwrapped output lines `first..end` of `row`, sized to the widest
@@ -11257,41 +11612,141 @@ fn draw_script_head(
 
     const pixels = ctx.metrics.unit == .pixel;
     const failure = phase_now.is_failure();
-    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const has_body = view.open.isSet(row.index) or
         script_card.Phase.of(row).is_failure();
-    const card_box = if (pixels)
-        try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).h(.grow)
-            .px(.sm).gap(.sm).items_center()
-            .rounded(if (has_body) .none else .group)
-            .bg(.bubble).fill_override(tokens.surface_2)
-            .border(.thin).border_color(if (failure) .danger else .border)
-            .border_override(if (failure) tokens.danger else tokens.border)
-            .border_sides(.{ .top = true, .left = true, .right = true, .bottom = true })
-            .overlay_border())
+    const cm_head: ?kit.ScriptCard.Scope = if (pixels)
+        try kit.ScriptCard.begin_header(ctx, @src(), failure, has_body)
     else
         null;
-    defer if (card_box) |b| b.end(ctx);
-    const icon_color: ColorToken = if (running) .accent else if (failure) .danger else .success;
-    const icon = tool_row.tool_row_icon(row.title, row.subject);
+    defer if (cm_head) |s| s.end(ctx);
+    const icon_color: ColorToken = if (pixels)
+        (if (failure) .danger else .accent)
+    else if (running)
+        .accent
+    else if (failure)
+        .danger
+    else
+        .success;
+    const icon: titan.command.Icon = if (pixels)
+        .circle_dot
+    else
+        tool_row.tool_row_icon(row.title, row.subject);
     const action = try tree.lower_id(ctx, kit.IconTile.lane(icon).text_color(icon_color)
         .semantic(.button).accessible_label(name).at(@src()));
     chevron_press(view, ctx, timeline, action, row.index);
     const step = if (running and pixels) titan.anim_step(ctx, @src()) else null;
-    try tree.lower(ctx, kit.ShimmerLabel.new("Script", live_sweep(ctx, step))
-        .text_color(if (row_hot) .strong else .tool));
-
-    const summary_id = try ctx.make_id(@src(), .none);
-    var fit_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
-    const shown = fit_room(ctx, summary_id, 0, .ui, summary, &fit_buffer);
-    const summary_ink: ColorToken = if (pixels) .strong else .muted;
-    try tree.lower(ctx, div().with_id(summary_id).w(.grow).items_center().overflow_x_hidden()
-        .child(elements.text(shown).text_color(summary_ink).whitespace_nowrap()));
-    if (shown.len != summary.len) {
-        try titan.Tooltip.new(summary_id).text(summary).side(.above).show(ctx);
+    if (!pixels) {
+        try tree.lower(ctx, kit.ShimmerLabel.new("Script", live_sweep(ctx, step))
+            .text_color(if (row_hot) .strong else .tool));
     }
 
-    // A passed script shows its time alone.
+    const title_text = if (pixels and summary.len == 0) "Codemode" else summary;
+    const summary_id = try ctx.make_id(@src(), .none);
+    var fit_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+    const shown = fit_room(ctx, summary_id, 0, .ui, title_text, &fit_buffer);
+    const summary_ink: ColorToken = if (pixels) .strong else .muted;
+    if (pixels) {
+        try tree.lower(ctx, div().with_id(summary_id).items_center().overflow_x_hidden()
+            .child(elements.text(shown).text_color(summary_ink).whitespace_nowrap()));
+    } else {
+        try tree.lower(ctx, div().with_id(summary_id).w(.grow).items_center().overflow_x_hidden()
+            .child(elements.text(shown).text_color(summary_ink).whitespace_nowrap()));
+    }
+    if (shown.len != title_text.len) {
+        try titan.Tooltip.new(summary_id).text(title_text).side(.above).show(ctx);
+    }
+
+    const columns = view.wrap_width / ctx.metrics.line;
+    if (pixels) {
+        var meta_buf: [96]u8 = undefined;
+        const stopped = phase_now == .stopped;
+        const meta_color: ColorToken = if (running)
+            .accent
+        else if (failure)
+            .danger
+        else if (stopped)
+            .muted
+        else
+            .success;
+        const meta_text: []const u8 = if (running)
+            "● Running…"
+        else if (stopped) blk: {
+            break :blk if (time.len > 0)
+                std.mem.print(&meta_buf, "stopped · {s}", .{time}) catch "stopped"
+            else
+                "stopped";
+        } else if (failure) blk: {
+            const w = phase_now.word();
+            break :blk if (time.len > 0)
+                std.mem.print(&meta_buf, "✕ {s} · {s}", .{ w, time }) catch "✕ error"
+            else
+                std.mem.print(&meta_buf, "✕ {s}", .{w}) catch "✕ error";
+        } else if (calls.total > 0 and time.len > 0)
+            std.mem.print(&meta_buf, "✓ {d} {s} · {s}", .{
+                calls.total,
+                if (calls.total == 1) "call" else "calls",
+                time,
+            }) catch "✓ ok"
+        else if (calls.total > 0)
+            std.mem.print(&meta_buf, "✓ {d} {s}", .{
+                calls.total,
+                if (calls.total == 1) "call" else "calls",
+            }) catch "✓ ok"
+        else if (time.len > 0)
+            std.mem.print(&meta_buf, "✓ {s}", .{time}) catch "✓ ok"
+        else
+            "✓ ok";
+        if (stopped) {
+            try tree.lower(ctx, elements.text(titan.command.Icon.square.glyph())
+                .icon(.square).icon_size(.small).text_color(.muted).whitespace_nowrap());
+        }
+        try tree.lower(ctx, elements.text(meta_text).tag("tool_clock")
+            .text_role(.mono).text_color(meta_color).whitespace_nowrap());
+        try tree.lower(ctx, div().w(.grow));
+
+        const wrapped = view.out_wraps(row.index, true);
+        const wrap_id = try ctx.make_id(@src(), .none);
+        const wrap_hit = try titan.element.interact(ctx, @src(), wrap_id, .{ .tab = null });
+        const wrap_fg: ColorToken = if (wrapped) .strong else if (wrap_hit.hovered) .text else .muted;
+        var wrap_btn = div().with_id(wrap_id).tag("code_wrap").semantic(.button)
+            .accessible_label(if (wrapped) "Disable line wrap" else "Toggle line wrap")
+            .px(.xs).py(.xs).rounded(.inner).items_center()
+            .child(elements.text(titan.command.Icon.wrap.glyph()).icon(.wrap).icon_size(.small)
+            .text_color(wrap_fg).whitespace_nowrap());
+        if (wrapped) wrap_btn = wrap_btn.bg(.selection) else if (wrap_hit.hovered) wrap_btn = wrap_btn.bg(.hover);
+        try tree.lower(ctx, wrap_btn);
+        try titan.Tooltip.new(wrap_id).text(if (wrapped) "Disable line wrap" else "Toggle line wrap")
+            .side(.above).show(ctx);
+        if (wrap_hit.clicked) {
+            view.toggle_output_wrap(row.index, true);
+            ctx.refresh(@src());
+        }
+
+        const copied = if (view.copied) |c|
+            c.row == row.index and c.part == .code and ctx.now_ms < c.until_ms
+        else
+            false;
+        if (copied) ctx.wake_at(view.copied.?.until_ms, @src());
+        const copy_id = try ctx.make_id(@src(), .none);
+        const copy_hit = try titan.element.interact(ctx, @src(), copy_id, .{ .tab = null });
+        const copy_fg: ColorToken = if (copied) .success else if (copy_hit.hovered) .text else .muted;
+        const copy_ic: titan.command.Icon = if (copied) .check else .copy;
+        var copy_btn = div().with_id(copy_id).tag("code_copy").semantic(.button)
+            .accessible_label("Copy Lua script").px(.xs).py(.xs).rounded(.inner).items_center()
+            .child(elements.text(copy_ic.glyph()).icon(copy_ic).icon_size(.small)
+            .text_color(copy_fg).whitespace_nowrap());
+        if (copy_hit.hovered) copy_btn = copy_btn.bg(.hover);
+        try tree.lower(ctx, copy_btn);
+        try titan.Tooltip.new(copy_id).text(if (copied) "Copied" else "Copy Lua script")
+            .side(.above).show(ctx);
+        if (copy_hit.clicked) try view.copy_row(ctx, row, .code);
+
+        const chevron = kit.Chevron.new(view.open.isSet(row.index)).text_color(.muted);
+        try tree.lower(ctx, chevron.icon_size(.normal));
+        return;
+    }
+
+    // Cell mode (TUI): preserve compact status pill, call count, time, and chevron.
     const word = if (phase_now == .passed) "" else phase_now.word();
     const word_color: ColorToken = if (failure) .danger else .muted;
     if (failure or phase_now == .stopped) {
@@ -11300,15 +11755,9 @@ fn draw_script_head(
             .whitespace_nowrap());
     }
     if (word.len > 0) {
-        var pill = div().items_center();
-        if (pixels) {
-            const fill = if (failure) tokens.danger_soft else tokens.badge_neutral_bg;
-            pill = pill.px(.sm).rounded(.round).bg(.hover).fill_override(fill);
-        }
         const label = small_text(elements.text(word).tag("script_state"), word_color);
-        try tree.lower(ctx, pill.child(label));
+        try tree.lower(ctx, div().items_center().child(label));
     }
-    const columns = view.wrap_width / ctx.metrics.line;
     if (calls.total > 0 and columns >= SCRIPT_COUNT_LINES_MIN) {
         const noun = if (calls.total == 1) "call" else "calls";
         const count = elements.fmt_text("{d} {s}", .{ calls.total, noun });
@@ -11357,6 +11806,167 @@ fn draw_script_section(
 ) Error!void {
     assert(is_script(row));
     assert(line.kind == .section);
+    const pixels = ctx.metrics.unit == .pixel;
+    if (pixels and line.section == .calls) {
+        const failure = script_card.Phase.of(row).is_failure();
+        const closed = !view.calls_open.isSet(row.index);
+        const bar_scope = try kit.ScriptCard.begin_section_bar(ctx, @src(), failure, false);
+        defer bar_scope.end(ctx);
+        var bar_tree = elements.open(ctx);
+        defer bar_tree.close();
+        const bar_id = try ctx.make_id(@src(), .none);
+        const hit = try titan.element.interact(ctx, @src(), bar_id, .{ .tab = null });
+        var title_buf: [64]u8 = undefined;
+        const label = std.mem.print(&title_buf, "Executed calls ({d})", .{line.len}) catch
+            "Executed calls";
+        const fg: ColorToken = if (hit.hovered) .strong else .muted;
+        var btn = div().with_id(bar_id).tag("script_section").semantic(.button)
+            .accessible_label(label).flex_row().w(.grow).h(.grow).items_center().gap(.sm)
+            .child(small_text(elements.text(label), fg));
+        if (line.start > 0) {
+            var fail_buf: [32]u8 = undefined;
+            const fl = std.mem.print(&fail_buf, "· {d} failed", .{line.start}) catch "";
+            btn = btn.child(small_text(elements.text(fl), .danger));
+        }
+        btn = btn.child(div().w(.grow))
+            .child(kit.Chevron.new(!closed).icon_size(.small).text_color(fg));
+        try bar_tree.lower(ctx, btn);
+        if (hit.fired()) {
+            view.toggle_script(row.index, .calls_open);
+            ctx.refresh(@src());
+        }
+        return;
+    }
+    if (pixels and line.section == .output) {
+        const failure = script_card.Phase.of(row).is_failure();
+        const closed = view.output_closed.isSet(row.index);
+        const has_out = line.len > 0;
+        const bar_scope = try kit.ScriptCard.begin_section_bar(
+            ctx,
+            @src(),
+            failure,
+            closed or !has_out,
+        );
+        defer bar_scope.end(ctx);
+        const toggle_id = try ctx.make_id(@src(), .none);
+        const toggle_hit = try titan.element.interact(ctx, @src(), toggle_id, .{ .tab = null });
+        const fg: ColorToken = if (toggle_hit.hovered) .strong else .muted;
+        const status_txt: []const u8 = if (!has_out)
+            ""
+        else if (failure)
+            "✕ error"
+        else
+            "✓ ok";
+        const status_col: ColorToken = if (failure) .danger else .success;
+        const left_label: []const u8 = if (!has_out) "Output (none)" else "Output";
+        {
+            var left_tree = elements.open(ctx);
+            defer left_tree.close();
+            var lbtn = div().with_id(toggle_id).tag("script_section").semantic(.button)
+                .accessible_label(left_label).flex_row().w(.grow).h(.grow).items_center().gap(.sm)
+                .child(small_text(elements.text(left_label), fg));
+            if (status_txt.len > 0) {
+                lbtn = lbtn.child(elements.text(status_txt).text_role(.mono)
+                    .text_color(status_col).whitespace_nowrap());
+            }
+            try left_tree.lower(ctx, lbtn);
+        }
+        if (toggle_hit.fired() and has_out) {
+            view.toggle_script(row.index, .output_closed);
+            ctx.refresh(@src());
+        }
+        if (has_out) {
+            if (line.more) {
+                const full = view.output_full.isSet(row.index);
+                const all_id = try ctx.make_id(@src(), .none);
+                const all_hit = try titan.element.interact(ctx, @src(), all_id, .{ .tab = null });
+                const all_lbl = if (full) "Show less" else "Show all";
+                var atree = elements.open(ctx);
+                defer atree.close();
+                var abtn = div().with_id(all_id).tag("output_all").semantic(.button)
+                    .accessible_label(all_lbl).px(.sm).py(.xs).rounded(.inner).items_center()
+                    .child(small_text(elements.text(all_lbl), if (all_hit.hovered) .strong else .muted));
+                if (all_hit.hovered) abtn = abtn.bg(.hover);
+                try atree.lower(ctx, abtn);
+                if (all_hit.fired()) {
+                    view.toggle_script(row.index, .output_full);
+                    ctx.refresh(@src());
+                }
+            }
+            const s_id = try ctx.make_id(@src(), .none);
+            const r_id = try ctx.make_id(@src(), .none);
+            const is_raw = view.script_raw.isSet(row.index);
+            const mode = try kit.ScriptCard.draw_mode_switch(ctx, s_id, r_id, is_raw);
+            if (mode.structured and is_raw) {
+                view.toggle_script(row.index, .script_raw);
+                ctx.refresh(@src());
+            } else if (mode.raw and !is_raw) {
+                view.toggle_script(row.index, .script_raw);
+                ctx.refresh(@src());
+            }
+
+            const out_wrapped = view.out_wraps(row.index, true);
+            const owrap_id = try ctx.make_id(@src(), .none);
+            const owrap_hit = try titan.element.interact(ctx, @src(), owrap_id, .{ .tab = null });
+            const owrap_fg: ColorToken = if (out_wrapped)
+                .strong
+            else if (owrap_hit.hovered)
+                .text
+            else
+                .muted;
+            {
+                var wtree = elements.open(ctx);
+                defer wtree.close();
+                var wbtn = div().with_id(owrap_id).tag("output_wrap").semantic(.button)
+                    .accessible_label(if (out_wrapped) "Disable line wrap" else "Wrap lines")
+                    .px(.xs).py(.xs).rounded(.inner).items_center()
+                    .child(elements.text(titan.command.Icon.wrap.glyph()).icon(.wrap)
+                    .icon_size(.small).text_color(owrap_fg).whitespace_nowrap());
+                if (out_wrapped) {
+                    wbtn = wbtn.bg(.selection);
+                } else if (owrap_hit.hovered) {
+                    wbtn = wbtn.bg(.hover);
+                }
+                try wtree.lower(ctx, wbtn);
+            }
+            if (owrap_hit.fired()) {
+                view.toggle_output_wrap(row.index, true);
+                ctx.refresh(@src());
+            }
+
+            const copied = if (view.copied) |c|
+                c.row == row.index and c.part == .output and ctx.now_ms < c.until_ms
+            else
+                false;
+            if (copied) ctx.wake_at(view.copied.?.until_ms, @src());
+            const copy_id = try ctx.make_id(@src(), .none);
+            const copy_hit = try titan.element.interact(ctx, @src(), copy_id, .{ .tab = null });
+            const copy_fg: ColorToken = if (copied) .success else if (copy_hit.hovered) .text else .muted;
+            const copy_ic: titan.command.Icon = if (copied) .check else .copy;
+            var rtree = elements.open(ctx);
+            defer rtree.close();
+            var copy_btn = div().with_id(copy_id).tag("output_copy").semantic(.button)
+                .accessible_label("Copy output").px(.xs).py(.xs).rounded(.inner).items_center()
+                .child(elements.text(copy_ic.glyph()).icon(copy_ic).icon_size(.small)
+                .text_color(copy_fg).whitespace_nowrap());
+            if (copy_hit.hovered) copy_btn = copy_btn.bg(.hover);
+            try rtree.lower(ctx, copy_btn);
+            if (copy_hit.clicked) try view.copy_row(ctx, row, .output);
+
+            const chev_id = try ctx.make_id(@src(), .none);
+            const chev_hit = try titan.element.interact(ctx, @src(), chev_id, .{ .tab = null });
+            try rtree.lower(ctx, div().with_id(chev_id).semantic(.button)
+                .accessible_label(if (closed) "Expand output" else "Collapse output")
+                .px(.xs).items_center()
+                .child(kit.Chevron.new(!closed).icon_size(.small).text_color(fg)));
+            if (chev_hit.fired()) {
+                view.toggle_script(row.index, .output_closed);
+                ctx.refresh(@src());
+            }
+        }
+        return;
+    }
+
     var tree = elements.open(ctx);
     defer tree.close();
     const lead = indent(depth_of(row) + 1);
@@ -12499,14 +13109,51 @@ fn draw_line(
         } else try draw_script_section(view, ctx, timeline, row, line, draw_options),
         // reference: src/gui/app_layout.odin:717-725 (the dot, the verb, the title)
         .nested => {
-            if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            try tree.lower(ctx, icon_text(.dot).text_color(dot_color(row.state)));
-            var label_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
-            try tree.lower(ctx, small_text(elements.text(call_label(row, &label_bytes)), .muted));
-            if (patch_label(row)) |caption| try tree.lower(ctx, muted_text(caption));
-            const subject = first_line(row.subject);
-            if (subject.len > 0) {
-                try tree.lower(ctx, small_text(elements.text(clip(subject)), .faint_text));
+            if (ctx.metrics.unit == .pixel) {
+                const verb = if (row.title.len > 0) row.title else "call";
+                const subject = first_line(row.subject);
+                const tool = row.detail.tool;
+                var ms_buf: [script_card.TIME_BYTES_MAX]u8 = undefined;
+                const ms_txt = if (tool.duration_ms) |dur|
+                    script_card.time_text(&ms_buf, dur, .passed)
+                else
+                    "";
+                var row_div = div().flex_row().w(.grow).h(.grow).px(.md).gap(.sm).items_center()
+                    .child(icon_text(.dot).text_color(dot_color(row.state)))
+                    .child(elements.text(verb).text_role(.mono).text_color(.accent)
+                    .whitespace_nowrap());
+                if (subject.len > 0) {
+                    row_div = row_div.child(div().w(.grow).overflow_x_hidden().items_center()
+                        .child(elements.text(clip(subject)).text_role(.mono).text_color(.text)
+                        .whitespace_nowrap()));
+                } else {
+                    row_div = row_div.child(div().w(.grow));
+                }
+                if (row.patch.len > 0) {
+                    const counts = ymir_client.diff.patch_counts(row.patch);
+                    if (counts.add > 0 or counts.del > 0) {
+                        row_div = row_div.child(kit.DiffStat.new(
+                            counts.add,
+                            counts.del,
+                            ctx.metrics.gap(.xs),
+                        ));
+                    }
+                }
+                if (ms_txt.len > 0) {
+                    row_div = row_div.child(elements.text(ms_txt).text_role(.mono)
+                        .text_color(.faint_text).whitespace_nowrap());
+                }
+                try tree.lower(ctx, row_div);
+            } else {
+                if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
+                try tree.lower(ctx, icon_text(.dot).text_color(dot_color(row.state)));
+                var label_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
+                try tree.lower(ctx, small_text(elements.text(call_label(row, &label_bytes)), .muted));
+                if (patch_label(row)) |caption| try tree.lower(ctx, muted_text(caption));
+                const subject = first_line(row.subject);
+                if (subject.len > 0) {
+                    try tree.lower(ctx, small_text(elements.text(clip(subject)), .faint_text));
+                }
             }
         },
         // reference: src/gui/app_tools.odin:886-915 (right-aligned: Copy, then Show all and
@@ -12716,17 +13363,21 @@ fn draw_thought_head(
     const open = view.open.isSet(row.index);
     const id = try ctx.make_id(@src(), .none);
     const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    // reference: src/gui/app_tools.odin:249-257 (tool_icon_color: dim when hovered, faint_ui
-    // otherwise). The label takes `.tool`, or `.text` when hovered.
-    const icon_color: ColorToken = if (live) .accent else if (hot) .muted else .faint;
-    // reference: src/gui/app_thinking.odin:39-41 (the label's box is its text + 2 px, the
-    // preview starts 6 px after it): the row gap gives the first part.
-    const preview_gap: f32 = if (ctx.metrics.unit == .pixel)
+    const pixels = ctx.metrics.unit == .pixel;
+    // HTML .think-block: warm .tool icon & label, faint preview, always-visible subtle chevron.
+    const icon_color: ColorToken = if (live)
+        .accent
+    else if (pixels)
+        .tool
+    else if (hot)
+        .muted
+    else
+        .faint;
+    const preview_gap: f32 = if (pixels)
         @max(0, THOUGHT_PREVIEW_GAP - @as(f32, @floatFromInt(ctx.metrics.space(.sm))))
     else
         0;
     var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
-    // reference: src/gui/app_thinking.odin:35 (dim when hovered, faint_ui otherwise)
     const chevron_color: titan.command.ColorToken = if (hot) .muted else .faint;
     var tree = elements.open(ctx);
     defer tree.close();
@@ -12735,14 +13386,14 @@ fn draw_thought_head(
         .child(kit.Gap.w(preview_gap))
         .child(elements.text(clip(thinking_preview(&preview_buffer, row.body)))
         .text_color(.faint_text).whitespace_nowrap());
-    const chevron: Element = if (hot or open)
-        kit.Chevron.new(open).text_color(chevron_color).icon_size(.normal)
+    const chevron: Element = if (pixels or hot or open)
+        kit.Chevron.new(open).text_color(chevron_color).icon_size(.small)
     else
         .none;
     try tree.lower(ctx, div().with_id(id).tag("thinking_row").w(.grow).h(.grow).gap(.sm)
         .items_center()
         .child(kit.IconTile.lane(.brain).text_color(icon_color).at(@src()))
-        .child(elements.text(label).text_color(if (hot) .text else .tool).whitespace_nowrap())
+        .child(elements.text(label).text_color(if (hot) .strong else .tool).whitespace_nowrap())
         .child(rest)
         .child(chevron));
 }

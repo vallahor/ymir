@@ -11,7 +11,7 @@ agent {"type":"tool_execution_update","toolCallId":"lua1","toolName":"codemode",
 agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
 call end_turn
 click "1 tool"
-click "=Script"
+click "Run"
 wait "=text"
 expect "=run"
 expect "=echo EXIT $?]=]"

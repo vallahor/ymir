@@ -11,7 +11,9 @@ agent {"type":"tool_execution_end","toolCallId":"p/1","parentToolCallId":"p","to
 agent {"type":"tool_execution_start","toolCallId":"p/2","parentToolCallId":"p","toolName":"bash","args":{"command":"zig build"}}
 agent {"type":"tool_execution_end","toolCallId":"p/2","parentToolCallId":"p","toolName":"bash","result":{"content":[{"type":"text","text":"error: build failed"}]},"isError":false}
 agent {"type":"tool_execution_end","toolCallId":"p","toolName":"codemode","result":{"content":[{"type":"text","text":"error: build failed\n[stopped]"}]},"isError":true}
-wait "=Script"
+wait "<Circle_Dot>"
+click "<Circle_Dot>"
+wait "Executed calls (2)"
 dump
 shot build/headless-shots/codemode_calls-s1.png 260 100 900 300
 shot build/headless-shots/codemode_calls-s2.png 260 100 900 300 scale 2

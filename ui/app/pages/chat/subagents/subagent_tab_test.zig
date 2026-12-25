@@ -2757,17 +2757,18 @@ fn show_script_chat(f: *ReturnFrame, count: u32) !void {
     items[88].data = try std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
-        "{\"tool\":\"codemode\",\"args\":{\"code\":\"local a = 1\"},\"error\":\"one\"}",
+        "{\"tool\":\"codemode\",\"args\":{\"code\":\"local a = 1\\nlocal b = 2\\nlocal c = 3\\nlocal d = 4\"},\"error\":\"one\"}",
         .{},
     );
     return f.show("one", items, null);
 }
 
 fn script_title(f: *ReturnFrame) !titan.event.Point {
-    const drawn = try titan.renderer.run_frame(f.ctx, &f.t, &f.app);
-    for (drawn.commands) |cmd| {
-        if (cmd.kind != .text) continue;
-        if (std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), "Script")) return cmd.box.center();
+    _ = try titan.renderer.run_frame(f.ctx, &f.t, &f.app);
+    if (f.ctx.find_tag("script_head")) |id| {
+        if (f.ctx.box_of(id)) |box| {
+            return .{ .x = box.x + 24, .y = box.y + box.height / 2 };
+        }
     }
     return error.ScriptNotShown;
 }
@@ -2794,11 +2795,11 @@ test "own send: a click on a script card and its Copy keep who holds the view" {
         const cursor: ?u32 = if (start == .no_cursor) null else 88;
         try T.expectEqual(cursor, view.cursor);
         try T.expectEqual(start == .pointed, view.cursor_pointed);
-        try f.t.move_to(f.ctx, "script_section");
+        try f.t.move_to(f.ctx, "script_head");
         _ = try f.t.settle(f.ctx, &f.app);
         try f.t.click(try Testing.center_of(f.ctx, "code_copy"));
         _ = try f.t.settle(f.ctx, &f.app);
-        try T.expectEqualStrings("local a = 1", f.t.clipboard_text());
+        try T.expectEqualStrings("local a = 1\nlocal b = 2\nlocal c = 3\nlocal d = 4", f.t.clipboard_text());
         try T.expectEqual(cursor, view.cursor);
         try T.expectEqual(start == .pointed, view.cursor_pointed);
         // The open card is taller: a key cursor keeps the row, and the end leaves the view.
