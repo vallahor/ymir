@@ -16,7 +16,7 @@
     \\If you will read the code around them: one call returns each hit with the whole definition it is in, so there are no offsets to work out. It only reads. Limit: the result has a size budget; a long body is cut at a line, later bodies are left out, and the result says so.
     ,
     .single_read =
-    \\The last 2 scripts only read files. Put every read you can name in one script; read{path={...}} returns each file whole up to 800 lines:
+    \\The last 2 scripts only read files. Put every read you can name in one script; read{path={...}} returns each file whole up to 800 lines (44 KiB in total, 84 KiB from a 180K window):
     ,
     .sliced_read =
     \\This read cut a file of 800 lines or less into parts. read{path} returns it whole in one call; a re-read of an unchanged file returns "unchanged since call N" and only lines not shown before.

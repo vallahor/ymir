@@ -11,6 +11,7 @@ const discovery = @import("discovery.zig");
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const AgentTool = @import("agent_tool.zig");
+const context_budget = @import("context_budget.zig");
 const agent_tools = @import("../agent/tools.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const cap = @import("../harness/cap.zig");
@@ -578,6 +579,41 @@ test "codemode loop brake: streamed runs count calls and 3rd identical runs noth
     try testing.expectEqual(@as(usize, 2), calls.count("write"));
 }
 
+test "codemode trim: a run and a streamed run get the call's own result limit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = calls.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"text(string.rep('x', 60 * 1024))\\n\"}";
+    // No budget is scoped here: only the call names its window.
+    try testing.expectEqual(null, context_budget.active());
+    for ([_]u64{ 200_000, 128_000 }) |window| {
+        for ([_]bool{ false, true }) |streamed| {
+            const call: agent_tools.Call = .{
+                .id = try arena.print("{}-{d}", .{ streamed, window }),
+                .name = "codemode",
+                .args_json = args,
+                .budget_inputs = .{ .context_window = window },
+            };
+            if (streamed) stream_in_pieces(tools, call.id, args);
+            const result = tools.run(arena, call, &stop);
+            try testing.expect(!result.is_error);
+            const whole = std.mem.count(u8, result.text, "x") >= 60 * 1024;
+            try testing.expectEqual(window == 200_000, whole);
+            try testing.expectEqual(null, context_budget.active());
+        }
+    }
+}
+
 test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an error loop" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -713,7 +749,7 @@ test "codemode trim: a secret in a cut JSON string is masked whole and the cut s
     var text: std.ArrayList(u8) = .empty;
     while (text.items.len < 2 * cap.CAP) try text.appendSlice(arena, "x " ++ secret ++ " y\n");
     const input = try std.json.Stringify.valueAlloc(arena, text.items, .{});
-    const shown = try AgentTool.fit_shown(arena, input, &known, "");
+    const shown = try AgentTool.fit_shown(arena, input, .standard, &known, "");
     try testing.expect(!shown.complete);
     try testing.expect(shown.text.len <= cap.CAP);
     _ = try envelope_of(arena, shown.text);
@@ -731,7 +767,7 @@ test "codemode trim: a secret in a cut JSON string is masked whole and the cut s
         try items.print(arena, "\"{d} {s}\"", .{ i, secret });
     }
     try items.append(arena, ']');
-    const array = try AgentTool.fit_shown(arena, items.items, &known, "");
+    const array = try AgentTool.fit_shown(arena, items.items, .standard, &known, "");
     try testing.expect(std.mem.find(u8, array.text, secret[0..4]) == null);
     const object = try envelope_of(arena, array.text);
     try testing.expectEqualStrings("array", object.get("kind").?.string);
@@ -748,7 +784,7 @@ test "codemode trim: pretty JSON within the bytes but over the lines shows whole
     }
     try pretty.append(arena, ']');
     try testing.expect(pretty.items.len < cap.CAP);
-    const shown = try AgentTool.fit_shown(arena, pretty.items, null, "");
+    const shown = try AgentTool.fit_shown(arena, pretty.items, .standard, null, "");
     try testing.expect(shown.complete);
     try testing.expect(std.mem.findScalar(u8, shown.text, '\n') == null);
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, shown.text, .{});
@@ -776,7 +812,7 @@ test "codemode trim: JSON nested deeper than DEPTH_MAX is cut as text, without a
                 _ = try envelope_of(arena, cut.json);
             },
         }
-        const shown = try AgentTool.fit_shown(arena, input, null, "");
+        const shown = try AgentTool.fit_shown(arena, input, .standard, null, "");
         try testing.expect(shown.text.len > 0);
     }
     // At DEPTH_MAX the input is JSON; brackets inside a string do not count.

@@ -101,7 +101,7 @@ const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
     .{ .name = "bash_secret", .code = "text(run{cmd=\"echo " ++
         "password=abcd1234efgh5678; echo " ++
         "ghp_0123456789abcdefghij0123\"})" },
-    .{ .name = "big_output", .code = "for i = 1, 3000 do print(\"line \" .. i) end" },
+    .{ .name = "big_output", .code = "for i = 1, 5000 do print(\"line \" .. i) end" },
     .{ .name = "tool_error_caught", .code = "local ok, e = pcall(read, " ++
         "{path=\"src/none.go\"}); text(tostring(ok))" },
     .{ .name = "tagged_raw_string", .code = "return [=edit[raw [=[inner]=] and " ++

@@ -7184,7 +7184,7 @@ test "reference: codemode output native recovery and outbound projection" {
         const base =
             \\local raw=read{path='child.txt'}; assert(#raw>0)
             \\text(string.char(80,65,82,69,78,84,95,80,82,69,86,73,69,87,95,56,52,53,49))
-            \\for i=1,1000 do text('ROW '..i..' '..string.rep('界',20)) end
+            \\for i=1,2000 do text('ROW '..i..' '..string.rep('界',20)) end
             \\text('SYNTHETIC OUTPUT END')
         ;
         const code = if (fails) base ++ "\nerror('SYNTHETIC ERROR TAIL')" else base;
@@ -7215,14 +7215,16 @@ test "reference: codemode output native recovery and outbound projection" {
         try testing.expectEqual(1, nested_starts);
         try testing.expect(child_frames > 0);
         try testing.expect(std.unicode.utf8ValidateSlice(preview));
-        try testing.expect(preview.len <= cap.CAP + 1024);
+        // The default 200K window gets the large limit.
+        try testing.expect(preview.len > cap.CAP);
+        try testing.expect(preview.len <= cap.LARGE_OUT_MAX + 1024);
         try testing.expect(std.mem.find(u8, preview, "bytes cut") != null);
         const tail = if (fails) "SYNTHETIC ERROR TAIL" else "SYNTHETIC OUTPUT END";
         try testing.expect(std.mem.find(u8, preview, tail) != null);
         const path = test_spill_path(preview) orelse return error.MissingSpill;
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
-        try testing.expect(raw.len > 40000 and std.unicode.utf8ValidateSlice(raw));
-        try testing.expectEqual(20000, std.mem.count(u8, raw, "界"));
+        try testing.expect(raw.len > cap.LARGE_OUT_MAX and std.unicode.utf8ValidateSlice(raw));
+        try testing.expectEqual(40000, std.mem.count(u8, raw, "界"));
         const metadata = try std.json.parseFromSliceLeaky(struct {
             code_bytes: usize,
             output_bytes: usize,
@@ -7249,7 +7251,7 @@ test "reference: codemode output native recovery and outbound projection" {
         try testing.expectEqual(1, std.mem.count(u8, body, "PARENT_PREVIEW_8451"));
         try testing.expectEqual(0, std.mem.count(u8, body, "CHILD_ONLY_NATIVE_OUTPUT_8451"));
         try testing.expectEqual(1, std.mem.count(u8, body, "\"type\":\"tool_result\""));
-        try testing.expect(body.len <= cap.CAP + args.len + 4096);
+        try testing.expect(body.len <= cap.LARGE_OUT_MAX + args.len + 4096);
         // Recover every raw line through bounded production read calls. Strip only read's
         // framing (the page head, numbered rows), not content or UTF-8 bytes.
         var recovered: std.ArrayList(u8) = .empty;

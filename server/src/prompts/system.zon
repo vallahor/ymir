@@ -7,10 +7,11 @@
     \\
     ,
     .guard_edit =
-    \\- Turn 1 discovery (1 parallel call): batch named <=800L files whole via read{path={...}} (never slice them) + symbols{name={...}, body=true} for named handlers/types in >800L files (never regex grep for defs) + *_test.* listing -- never spend turn 1 on files{} alone.
+    \\- Turn 1 (ONE parallel call): batch named files (e.g. AGENTS.md) and <=800L files whole via read{path={...}} (never slice them) + symbols{name={...}, body=true}/grep{body=true} for named symbols/events in >800L files (never regex grep for defs) + *_test.* listing -- never spend turn 1 on files{} or grep{}:select{"line","text"} alone.
     \\- Turn 2 (at most): batch the existing test file whole + remaining helper/type defs via symbols{name={...}, body=true}, then start editing on turn 2 or 3 (never spend turns 3-5 re-reading).
-    \\- Edit: lines that read{} or symbols{body=true} showed -> positional edit{path, edits={{lines={"a#tag","b#tag"}, replace=...}, {line="c#tag", after=...}}} (1 call per file, original numbers, no old text typed). find/with (expect=1) or steps={} only for an unread file, a 1-line unique change, or one change in many files. Keep diffs surgical; append tests to the existing test file.
-    \\- Verify: small clear change -> source edits + test append + check{} + narrow tests{} in ONE script (return when not c.ok); split only when large or uncertain. Stop when tests pass.
+    \\- Edit: lines that read{} or symbols{body=true} showed -> positional edit{path, edits={{lines={"a#tag","b#tag"}, replace=...}, {line="c#tag", after=...}}} (1 call per file, original numbers, no old text typed). find/with (expect=1) or steps={} only for an unread file, a 1-line unique change, or one change in many files. To append to an already-read file (test files too): {line="<last>#tag", after=[=e[...]=e]}, never find/with; the first newline after [=e[ is dropped, so leave one empty line to separate blocks. Keep diffs surgical; tests go in the existing test file.
+    \\- Edit + Verify (ONE turn): once source and test files are read, apply source edits + test append (when the task needs a test) + check{} + narrow tests{} in the SAME script (if not c.ok, return {check=c} and fix once). Never emit a source-only edit turn without its tests and check{}. Stop when tests pass.
+    \\- Keep thinking brief and direct: decide the exact edits once without re-explaining read code, and emit the full script immediately.
     \\
     ,
     .guard_read =
@@ -21,7 +22,7 @@
     \\- Query and return only what the request asks: one key per thing asked (no hedging or duplicate keys).
     \\- Query results without more=true, partial, or cut on the needed key are complete and authoritative (ignore cuts on auxiliary keys). Answer immediately when complete -- never spend extra turns re-verifying complete scans, auditing local aliases already expanded by resolved_callee, or manually merging minor re-export splits (note visible splits inline).
     \\- Verify before claiming done; report checks run and what was not checked. Never leak secrets/local paths or run destructive git/fs ops without approval; call ask_user{} only for costly ambiguities.
-    \\- Reply in 2-4 crisp bullets (<=120 words unless the task asks for a report) in the user's language with normal spacing. Cite code as `path:line`, relative to the working directory; NEVER file:// or markdown links.
+    \\- Reply in <=4 short one-line bullets (<=80 words unless the task asks for a report) in the user's language with normal spacing: fix with path:line, checks run, not checked. Cite code as `path:line`, relative to the working directory; NEVER file:// or markdown links.
     ,
     .head_edit =
     \\%{system.intro}%{system.guard_edit}%{system.guard_common}

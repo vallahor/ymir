@@ -707,7 +707,61 @@ test "unified_read: batch byte, line, and ContextBudget caps stay under agent_to
     try testing.expect(tall_shown.complete);
     try testing.expectEqualStrings(tall.text, tall_shown.text);
 
-    // 3. Large dynamic_headroom still clamps batch <= 44 KiB; tight headroom is respected.
+    // 3. Windows under 180K give the default 44 KiB under each policy that has the room; a 200K
+    // window shows a 60 KiB batch whole.
+    const whole_paths = [_][]const u8{ "whole_a.zig", "whole_b.zig", "whole_c.zig" };
+    for (whole_paths) |name| {
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        for (1..401) |i| {
+            try buf.writer.print("const line_{d:0>3} = \"payload_alpha_beta_value\";\n", .{i});
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = buf.written() });
+    }
+    for ([_]struct { context_budget.BudgetInputs, u32 }{
+        .{ .{ .context_window = 32_768 }, 44 * 1024 },
+        .{ .{ .context_window = 128_000 }, 44 * 1024 },
+        .{ .{ .context_window = 128_000, .policy = .dynamic_headroom }, 43_520 },
+    }) |case| {
+        const inputs, const batch_bytes = case;
+        const guard = context_budget.WindowGuard.enter_with_budget(inputs);
+        defer guard.exit();
+        try testing.expectEqual(batch_bytes, context_budget.active().?.batch_read_max.bytes);
+        // Two of the files (about 39 KiB) come whole; the third is over the limit.
+        const two = try unified_read.execute(arena, &c, .{ .paths = whole_paths[0..2] });
+        try testing.expect(!two.truncated);
+        try testing.expect(two.text.len > 36 * 1024);
+        const res = try unified_read.execute(arena, &c, .{ .paths = &whole_paths });
+        try testing.expect(res.truncated);
+        try testing.expect(res.text.len <= batch_bytes);
+        try testing.expect((try tool.capped(arena, "batch-small", res.text)).complete);
+    }
+    for ([_]u64{ 200_000, 1_000_000 }) |window| {
+        const guard = context_budget.WindowGuard.enter(window);
+        defer guard.exit();
+        const res = try unified_read.execute(arena, &c, .{ .paths = &whole_paths });
+        try testing.expect(!res.truncated);
+        try testing.expect(res.text.len > 60 * 1024);
+        const shown = try tool.capped(arena, "batch-whole-large", res.text);
+        try testing.expect(shown.complete);
+        try testing.expectEqualStrings(res.text, shown.text);
+
+        // 2250 short lines are over the default line limit and under the large one.
+        const tall_whole = try unified_read.execute(arena, &c, .{
+            .paths = &.{ "tall_a.zig", "tall_b.zig", "tall_c.zig" },
+        });
+        try testing.expect(!tall_whole.truncated);
+        try testing.expect((try tool.capped(arena, "tall-large", tall_whole.text)).complete);
+
+        // More than the large limit: the batch is cut per file, never by the tool.
+        const over = try unified_read.execute(arena, &c, .{ .paths = &.{
+            "wide_a.zig", "wide_b.zig", "wide_c.zig", "whole_a.zig", "whole_b.zig",
+        } });
+        try testing.expect(over.truncated);
+        try testing.expect(over.text.len <= context_budget.BATCH_READ_LARGE.bytes);
+        try testing.expect((try tool.capped(arena, "over-large", over.text)).complete);
+    }
+
+    // 4. Dynamic headroom clamps the batch to its inline budget, wide or tight.
     const large_in: context_budget.BudgetInputs = .{
         .context_window = 1_000_000,
         .policy = .dynamic_headroom,
@@ -722,7 +776,8 @@ test "unified_read: batch byte, line, and ContextBudget caps stay under agent_to
             .paths = &.{ "wide_a.zig", "wide_b.zig", "wide_c.zig" },
         });
         try testing.expect(res.truncated);
-        try testing.expect(res.text.len <= unified_read.DEFAULT_BATCH_OUTPUT_BYTES);
+        try testing.expect(res.text.len <= large_cb.inline_code_bytes);
+        try testing.expect(res.text.len <= context_budget.BATCH_READ_LARGE.bytes);
         const shown = try tool.capped(arena, "batch-large-cb", res.text);
         try testing.expect(shown.complete);
     }

@@ -617,7 +617,8 @@ test "codemode: signature names a listed tool; an unknown tool raises the discov
         // Case 56: read is listed here. A miss still has no position or excerpt.
         .{
             .source = "return signature('read'):match('^[^|]+')",
-            .text = "read{path={...}} reads every file in one call (800 lines each); " ++
+            .text = "read{path={...}} reads every file in one call (800 lines each, " ++
+                "44 KiB in total, 84 KiB from a 180K window); " ++
                 "read{path} whole up to 800 lines. read{path?:string, lines?:boolean",
         },
         .{
@@ -13828,6 +13829,35 @@ test "codemode edit: hashline tags verify line boundaries and refuse mismatch wi
     try testing.expect(!ins_ed.is_error);
     const after = try tree.tmp.dir.readFileAlloc(io, "tags.txt", arena, .limited(1024));
     try testing.expectEqualStrings("alpha\nBETA\ngamma\ninserted\ndelta\n", after);
+}
+
+test "codemode edit: a script appends to a read test file at the tag of its last line" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    const last_tag = @import("../harness/model_text.zig").line_tag("}");
+    // The first newline after `[=e[` is not in the text: an empty line needs a second one.
+    const script = try arena.print(
+        \\text(edit{{path="a_test.zig", edits={{{{line="2#{s}", after=[=e[
+        \\
+        \\test "b" {{
+        \\}}]=e]}}}}}})
+    , .{&last_tag});
+    for ([_][]const u8{ "test \"a\" {\n}\n", "test \"a\" {\n}" }) |before| {
+        try tree.tmp.dir.writeFile(io, .{ .sub_path = "a_test.zig", .data = before });
+        const shown = try tree.run("text(read{path='a_test.zig'})");
+        try testing.expect(!shown.is_error);
+        const edited = try tree.run(script);
+        try testing.expect(!edited.is_error);
+        const after = try tree.tmp.dir.readFileAlloc(io, "a_test.zig", arena, .limited(1024));
+        const text = std.mem.trimEnd(u8, after, "\n");
+        try testing.expectEqualStrings("test \"a\" {\n}\n\ntest \"b\" {\n}", text);
+    }
 }
 
 test "codemode edit: grep rows and definition bodies give tags that edit accepts" {
