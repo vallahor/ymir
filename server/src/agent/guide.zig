@@ -80,8 +80,8 @@ prev_reads: std.ArrayList(ReadSpec) = .empty,
 /// The background jobs this session started, up to JOBS_MAX: a look that sees one end is the
 /// verification of its command.
 jobs: std.ArrayList(Job) = .empty,
-/// Paths that already had a sliced read (offset/limit or lines=) with total <= 800 lines.
-sliced_reads: std.ArrayList([]u8) = .empty,
+/// Paths edited or written in this session (suppresses sliced_read on tag-refresh reads).
+edited_paths: std.ArrayList([]u8) = .empty,
 /// Line ranges shown by read{} calls in this session (for old_text_edit).
 read_ranges: std.ArrayList(ReadRange) = .empty,
 /// True when a `tests{}` call ran since the last non-failed edit or write.
@@ -150,8 +150,8 @@ pub const WAIT_MIN = 120;
 /// Search: a literal pattern has at least 3 bytes; hits in one file need at least 3.
 pub const TERM_MIN = 3;
 pub const SEARCH_HITS_MIN = 3;
-/// Tests: a longer test file is read as its outline.
-pub const TEST_LINES_MAX = 400;
+/// Tests: a longer test file is read by its tail.
+pub const TEST_LINES_MAX = 800;
 /// Sliced read: files up to this many lines fit in one bare read{path} call.
 pub const SLICED_READ_LINES_MAX: u32 = 800;
 /// The most calls of one batch, test files remembered and edit{find=...} files remembered.
@@ -248,7 +248,7 @@ pub fn deinit(guide: *Guide) void {
     guide.jobs.deinit(gpa);
     for (guide.prev_reads.items) |spec| spec.deinit(gpa);
     guide.prev_reads.deinit(gpa);
-    free_list(gpa, &guide.sliced_reads);
+    free_list(gpa, &guide.edited_paths);
     for (guide.read_ranges.items) |range| range.deinit(gpa);
     guide.read_ranges.deinit(gpa);
     guide.route.deinit(gpa);
@@ -762,7 +762,10 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!TrackHi
     }
     const tool = tool_of(call) orelse return .{};
     if (tool == .edit or tool == .write) {
-        if (!call.failed) guide.tests_ran_since_edit = false;
+        if (!call.failed) {
+            guide.tests_ran_since_edit = false;
+            try guide.remember_edited_call(context, call.args);
+        }
         return .{};
     }
     if (tool == .read) {
@@ -770,6 +773,7 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!TrackHi
         var scratch: [8192]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
         const args = parse(fixed.allocator(), call.args) orelse return .{};
+        try guide.remember_batch_test_files(context, args);
         const path = relative(text_of(args, "path"), context.cwd);
         if (path.len == 0) return .{};
         if (test_file(path)) try guide.remember_test_file(path);
@@ -777,15 +781,10 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!TrackHi
         try guide.record_read_ranges(path, args, call.text, total);
         const is_sliced = array_of(args, "lines").len > 0 or
             int_of(args, "offset") != null or int_of(args, "limit") != null;
-        if (is_sliced and total != null and total.? <= SLICED_READ_LINES_MAX) {
-            for (guide.sliced_reads.items) |known| {
-                if (eql(known, path)) return .{ .sliced_read = true };
-            }
-            if (guide.sliced_reads.items.len < TRACKED_MAX) {
-                const copy = try guide.gpa.dupe(u8, path);
-                errdefer guide.gpa.free(copy);
-                try guide.sliced_reads.append(guide.gpa, copy);
-            }
+        if (is_sliced and total != null and total.? <= SLICED_READ_LINES_MAX and
+            !guide.was_read_whole(path) and !guide.was_edited(path))
+        {
+            return .{ .sliced_read = true };
         }
         return .{};
     }
@@ -944,6 +943,53 @@ fn read_covers(guide: *const Guide, path: []const u8, line_num: ?u32) bool {
     }
     return false;
 }
+fn remember_edited_path(guide: *Guide, path: []const u8) error{OutOfMemory}!void {
+    if (path.len == 0 or contains(guide.edited_paths.items, path)) return;
+    if (guide.edited_paths.items.len >= TRACKED_MAX) return;
+    const copy = try guide.gpa.dupe(u8, path);
+    errdefer guide.gpa.free(copy);
+    try guide.edited_paths.append(guide.gpa, copy);
+}
+
+fn remember_edited_call(
+    guide: *Guide,
+    context: Context,
+    raw_args: []const u8,
+) error{OutOfMemory}!void {
+    var scratch: [8192]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    const args = parse(fixed.allocator(), raw_args) orelse return;
+    try guide.remember_edited_path(relative(text_of(args, "path"), context.cwd));
+    for (array_of(args, "paths")) |item| {
+        if (item != .string) continue;
+        try guide.remember_edited_path(relative(item.string, context.cwd));
+    }
+}
+
+fn remember_batch_test_files(
+    guide: *Guide,
+    context: Context,
+    args: Value,
+) error{OutOfMemory}!void {
+    for ([_][]const u8{ "path", "paths" }) |key| {
+        for (array_of(args, key)) |item| {
+            if (item != .string) continue;
+            const p = relative(item.string, context.cwd);
+            if (p.len > 0 and test_file(p)) try guide.remember_test_file(p);
+        }
+    }
+}
+
+fn was_read_whole(guide: *const Guide, path: []const u8) bool {
+    for (guide.read_ranges.items) |range| {
+        if (range.whole and eql(range.path, path)) return true;
+    }
+    return false;
+}
+
+fn was_edited(guide: *const Guide, path: []const u8) bool {
+    return contains(guide.edited_paths.items, path);
+}
 
 fn hint_old_text_edit(
     guide: *Guide,
@@ -1037,7 +1083,12 @@ fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Err
 fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{
     OutOfMemory,
 }![]const u8 {
-    if (!guide.phase.batch_edit or guide.phase.phase != .changed) return "";
+    if (!context.can_edit) return "";
+    const on_edit = guide.phase.batch_edit and guide.phase.phase == .changed;
+    const on_early_read = !guide.phase.batch_edit and
+        guide.phase.phase == .explore and
+        guide.read_only_streak >= 1 and guide.read_only_streak <= 2;
+    if (!on_edit and !on_early_read) return "";
     var changed_buffer: [CALLS_MAX][]const u8 = undefined;
     var changed_count: usize = 0;
     for (calls) |call| {
@@ -1055,22 +1106,41 @@ fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const 
     for (calls) |call| {
         if (tool_of(call) != .read) continue;
         const args = parse(arena, call.args) orelse continue;
-        const path = relative(text_of(args, "path"), context.cwd);
-        if (path.len == 0 or test_file(path) or contains(changed, path)) continue;
-        const sibling = try sibling_test(arena, context, path);
-        if (sibling.len == 0) continue;
-        if (contains(guide.tests_read.items, sibling)) continue;
-        count += 1;
-        if (test_path.len == 0) {
-            source = path;
-            test_path = sibling;
+        var read_buf: [CALLS_MAX][]const u8 = undefined;
+        var read_n: usize = 0;
+        const single = relative(text_of(args, "path"), context.cwd);
+        if (single.len > 0) {
+            read_buf[0] = single;
+            read_n = 1;
+        } else {
+            for ([_][]const u8{ "path", "paths" }) |key| {
+                for (array_of(args, key)) |item| {
+                    if (item != .string or read_n == CALLS_MAX) continue;
+                    const p = relative(item.string, context.cwd);
+                    if (p.len > 0) {
+                        read_buf[read_n] = p;
+                        read_n += 1;
+                    }
+                }
+            }
+        }
+        for (read_buf[0..read_n]) |path| {
+            if (test_file(path) or contains(changed, path)) continue;
+            const sibling = try sibling_test(arena, context, path);
+            if (sibling.len == 0) continue;
+            if (contains(guide.tests_read.items, sibling)) continue;
+            count += 1;
+            if (test_path.len == 0) {
+                source = path;
+                test_path = sibling;
+            }
         }
     }
     if (count == 0 or count > 2) return "";
     const full = try under(arena, context.cwd, test_path);
-    var outline: []const u8 = "";
+    var tail: []const u8 = "";
     if (std.Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(TEST_BYTES_MAX))) |data| {
-        if (std.mem.count(u8, data, "\n") > TEST_LINES_MAX) outline = ", outline=true";
+        if (std.mem.count(u8, data, "\n") > TEST_LINES_MAX) tail = ", tail=120";
     } else |_| {}
     const base = source[if (std.mem.findScalarLast(u8, source, '/')) |slash| slash + 1 else 0..];
     var out: Writer.Allocating = .init(arena);
@@ -1078,10 +1148,8 @@ fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const 
     texts.render(w, prompts.text(.tests), &.{
         .{ .name = "file", .text = base },
         .{ .name = "test_path", .text = test_path },
+        .{ .name = "tail", .text = tail },
     }) catch return error.OutOfMemory;
-    w.writeAll("\ntext(read{path=") catch return error.OutOfMemory;
-    quote(w, test_path) catch return error.OutOfMemory;
-    w.print("{s}}})\n<your next reads>", .{outline}) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -1808,13 +1876,10 @@ fn format_combined_reads(
             } else if (s.first > 0) {
                 w.print(", lines={{{d}, {d}}}}})", .{ s.first, s.first + 99 }) catch
                     return error.OutOfMemory;
+            } else if (s.symbol.len > 0) {
                 w.writeAll(", symbol=") catch return error.OutOfMemory;
                 quote(w, s.symbol) catch return error.OutOfMemory;
                 w.writeAll("})") catch return error.OutOfMemory;
-            } else if (s.outline) {
-                w.writeAll(", outline=true})") catch return error.OutOfMemory;
-            } else if (s.whole) {
-                w.writeAll(", whole=true})") catch return error.OutOfMemory;
             } else {
                 w.writeAll("})") catch return error.OutOfMemory;
             }
@@ -2213,10 +2278,8 @@ test "guide parity replay: a scratch write does not hide the sibling test" {
             "if not r.ok then text(r); text(read{path=\"src/testkit/testkit.odin\", " ++
             "lines={<first failing line - 5>, <first failing line + 5>}}) end\n" ++
             phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".\n" ++
-            "[ymir guide] If you will change adapter.odin: its tests are in " ++
-            "src/agent/adapter_test.odin. One call reads them with your next reads; " ++
-            "read alone later, they cost a round. Reads change nothing.\n" ++
-            "text(read{path=\"src/agent/adapter_test.odin\"})\n<your next reads>",
+            "[ymir guide] Tests of adapter.odin: src/agent/adapter_test.odin. " ++
+            "Add read{path=\"src/agent/adapter_test.odin\"} to your next script.",
         line,
     );
 }

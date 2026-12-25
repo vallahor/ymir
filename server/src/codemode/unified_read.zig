@@ -29,7 +29,7 @@ const query_session = @import("../runner/query_session.zig");
 /// Chosen from the bench files (189-739 lines / up to 36 KiB fit whole; 1244+ lines cut cleanly).
 pub const DEFAULT_SLICE_LINES: u32 = 800;
 /// Default line limit per file in `.batch` mode when `limit` is omitted.
-pub const DEFAULT_BATCH_LINES: u32 = 400;
+pub const DEFAULT_BATCH_LINES: u32 = 800;
 /// Default context radius around `region.line` when no enclosing definition is found.
 pub const DEFAULT_REGION_CONTEXT: u32 = 10;
 /// Maximum file size read into memory (8 MiB).
@@ -40,6 +40,8 @@ pub const BINARY_PROBE_BYTES: usize = 8192;
 pub const BATCH_FILES_MAX: usize = 64;
 /// Default total rendered output byte cap when no `ContextBudget` is active (under 50 KiB OUT_MAX).
 pub const DEFAULT_OUTPUT_BYTES: usize = 48 * 1024;
+/// Default byte budget for `.batch` mode (scales with the 800-line per-file lift).
+pub const DEFAULT_BATCH_OUTPUT_BYTES: usize = 96 * 1024;
 /// Maximum lines returned by a single `tail` call.
 pub const TAIL_LINES_MAX: u32 = 2000;
 /// Maximum explicit line ranges in a single `read{lines={{a,b},...}}` call.
@@ -2237,7 +2239,8 @@ pub fn execute(
     defer root_dir.close(ctx.io);
 
     if (mode == .batch) {
-        return run_batch(arena, ctx, root_dir, req, budget, .parallel);
+        const batch_budget = resolve_batch_budget(ctx, req.max_bytes);
+        return run_batch(arena, ctx, root_dir, req, batch_budget, .parallel);
     }
 
     const raw_path = req.path.?;
@@ -2457,6 +2460,17 @@ fn resolve_output_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
         cb.inline_code_bytes
     else
         DEFAULT_OUTPUT_BYTES;
+    const chosen = if (req_cap) |r| @min(base, r) else base;
+    return @max(chosen, 128);
+}
+fn resolve_batch_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
+    const base = if (ctx.max_output_bytes) |b|
+        b
+    else if (context_budget.active()) |cb| blk: {
+        // Keep transport-clamped caps (inline_code_bytes < read_data_bytes) intact.
+        if (cb.inline_code_bytes < cb.read_data_bytes) break :blk cb.inline_code_bytes;
+        break :blk @min(@as(usize, cb.inline_code_bytes) *| 2, DEFAULT_BATCH_OUTPUT_BYTES);
+    } else DEFAULT_BATCH_OUTPUT_BYTES;
     const chosen = if (req_cap) |r| @min(base, r) else base;
     return @max(chosen, 128);
 }
@@ -4214,7 +4228,7 @@ fn run_batch(
         const note = try std.fmt.allocPrint(
             arena,
             "[truncated batch read: showing {d} of {d} files within budget]\n" ++
-                "Next step: read remaining paths individually or pass outline=true.\n",
+                "Next step: read remaining paths with lines= or symbols{{path=, body=true}}.\n",
             .{ entries.items.len, raw_paths.len },
         );
         try out.appendSlice(arena, note);

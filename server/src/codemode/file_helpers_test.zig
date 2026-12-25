@@ -3,6 +3,7 @@ const std = @import("std");
 const testing = std.testing;
 const helpers = @import("file_helpers.zig");
 const unified_edit = @import("unified_edit.zig");
+const unified_read = @import("unified_read.zig");
 const model_text = @import("../harness/model_text.zig");
 
 const Allocator = std.mem.Allocator;
@@ -597,4 +598,46 @@ test "unified_edit: format_disk window and simulated syntax error helpers handle
             try testing.expect(info.end_line >= info.line);
         },
     }
+}
+test "unified_read: batch 520L and 680L files return whole under default budget" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var buf_a: std.Io.Writer.Allocating = .init(arena);
+    for (1..521) |i| {
+        try buf_a.writer.print("const a_line_{d:0>3} = \"payload_alpha_value\";\n", .{i});
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = buf_a.written() });
+
+    var buf_b: std.Io.Writer.Allocating = .init(arena);
+    for (1..681) |i| {
+        try buf_b.writer.print("const b_line_{d:0>3} = \"payload_beta_value\";\n", .{i});
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = buf_b.written() });
+
+    const c: unified_read.ReadContext = .{ .io = io, .root_path = root_path };
+    const res = try unified_read.execute(arena, &c, .{ .paths = &.{ "a.zig", "b.zig" } });
+    try testing.expectEqual(unified_read.ReadMode.batch, res.mode);
+    try testing.expect(!res.truncated);
+    try testing.expectEqual(@as(usize, 2), res.entries.len);
+    try testing.expectEqual(@as(u32, 520), res.entries[0].last);
+    try testing.expect(!res.entries[0].truncated);
+    try testing.expectEqual(@as(u32, 680), res.entries[1].last);
+    try testing.expect(!res.entries[1].truncated);
+    try testing.expect(std.mem.find(u8, res.text, "[truncated") == null);
+    try testing.expect(std.mem.find(u8, res.text, "outline=true") == null);
+
+    // Tight budget cut note uses advertised next steps, never outline=true.
+    var tight = c;
+    tight.max_output_bytes = 256;
+    const cut = try unified_read.execute(arena, &tight, .{ .paths = &.{ "a.zig", "b.zig" } });
+    try testing.expect(cut.truncated);
+    try testing.expect(std.mem.find(u8, cut.text, "outline=true") == null);
+    try testing.expect(std.mem.find(u8, cut.text, "symbols{path=, body=true}") != null);
 }

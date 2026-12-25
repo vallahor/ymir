@@ -731,7 +731,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "zip-slip/symlink/bomb blocking." },
     .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
         "or scalar), decoded to Lua before the code runs; nil without one." },
-    .{ "read", "read{paths={...}} reads every file in one call (400 lines each); " ++
+    .{ "read", "read{path={...}} reads every file in one call (800 lines each); " ++
         "read{path} whole up to 800 lines. read{path?:string, lines?:boolean|{a,b}|{{a,b},...}, " ++
         "offset?:integer, limit?:integer, whole?:boolean, json?:boolean, jsonl?:boolean, " ++
         "tail?:integer|boolean, match?:string, match_regex?:boolean, max_bytes?:integer, " ++

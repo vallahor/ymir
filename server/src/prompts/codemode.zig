@@ -85,12 +85,12 @@ const WHEN_RW =
     "the last edit (skip for docs/copy)\n" ++
     "  a script stopped -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
 const WHEN_READS =
-    "  you know the files -> read{paths={...}} whole, in one script (one round trip)\n" ++
+    "  you know the files -> read{path={...}} whole, in one script (one round trip)\n" ++
     "  you know a name -> symbols{kind=\"defs\"|\"refs\"|\"callers\"} (AST rows, no noise)\n" ++
     "  you know only text -> grep{pattern, body=true} (hits plus whole definitions)\n";
 const FILES_READ =
     "  Files: MUST: put every read the next step needs in one script. read{path} returns the " ++
-    "whole file up to 800 lines; read{paths={...}|paths=r.qid} 400 lines per file; use " ++
+    "whole file up to 800 lines; read{path={...}|qid=r.qid} 800 lines per file; use " ++
     "lines={a,b}|{{a,b},{c,d}} only past that. read{path, lines?, whole?, json?, jsonl?, " ++
     "tail?, match?, region?, symbol?, symbols?, outline?, paths?, qid?}; a re-read of an " ++
     "unchanged file returns \"unchanged since call N\" and only the new lines; unified " ++
@@ -158,13 +158,13 @@ const SEARCH_POST =
     "scripts.\n\n" ++
     "Combos:\n" ++
     "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
-    "text(read{paths={\"src/a.c\",\"src/b.c\"}}); huge (>800 lines): " ++
+    "text(read{path={\"src/a.c\",\"src/b.c\"}}); huge (>800 lines): " ++
     "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})\n" ++
     "Pipeline (symbols->callers->git_churn): local s=symbols{path=\"src\"," ++
     "name=\"send\"}; local c=symbols{kind=\"callers\",paths=s.qid,name=\"send\"}; " ++
     "text(db{from=c.qid,to=\"git_churn\",window=50})\n" ++
     "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
-    "text(read{paths=g.qid})\n" ++
+    "text(read{qid=g.qid})\n" ++
     "Dirs->files: local d=files{where={kind=\"dir\",path={prefix=\"src\"}}}; " ++
     "text(files{paths=d.qid})\n" ++
     "Structured files (json/zon/toml/sections): text(db{from=\"json\",path=\"config\"," ++

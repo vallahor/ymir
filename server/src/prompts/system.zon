@@ -7,19 +7,21 @@
     \\
     ,
     .guard_edit =
-    \\- Turn 1 discovery (1 parallel call): batch named <=800L files + symbols{name={...}, body=true} for named handlers/types (never regex grep for defs) + *_test.* listing -- never spend turn 1 on files{} alone.
-    \\- Turn 2 (at most): batch the existing test file + remaining helper/type defs via symbols{name={...}, body=true}, then start editing on turn 2 or 3 (never spend turns 3-5 re-reading).
-    \\- Edit via unique anchor (find/with + expect=1, or steps={} without expect=1) when unique, else positional lines/#tag (or seen=true when lines are in context); keep diffs surgical and append tests to the existing test file. Batch source edits + check{}, then test edits + narrow tests{} (or 1 call when small); stop when tests pass.
+    \\- Turn 1 discovery (1 parallel call): batch named <=800L files whole via read{path={...}} (never slice them) + symbols{name={...}, body=true} for named handlers/types in >800L files (never regex grep for defs) + *_test.* listing -- never spend turn 1 on files{} alone.
+    \\- Turn 2 (at most): batch the existing test file whole + remaining helper/type defs via symbols{name={...}, body=true}, then start editing on turn 2 or 3 (never spend turns 3-5 re-reading).
+    \\- Edit: lines that read{} or symbols{body=true} showed -> positional edit{path, edits={{lines={"a#tag","b#tag"}, replace=...}, {line="c#tag", after=...}}} (1 call per file, original numbers, no old text typed). find/with (expect=1) or steps={} only for an unread file, a 1-line unique change, or one change in many files. Keep diffs surgical; append tests to the existing test file.
+    \\- Verify: small clear change -> source edits + test append + check{} + narrow tests{} in ONE script (return when not c.ok); split only when large or uncertain. Stop when tests pass.
     \\
     ,
     .guard_read =
-    \\- Query only what the request asks (no hedging/duplicate keys); a count or ranking needs no line numbers. Cite paths and line numbers from results.
+    \\- Query only what the request asks; a count or ranking needs no line numbers. Cite paths and line numbers from results.
     \\
     ,
     .guard_common =
+    \\- Query and return only what the request asks: one key per thing asked (no hedging or duplicate keys).
     \\- Query results without more=true, partial, or cut on the needed key are complete and authoritative (ignore cuts on auxiliary keys). Answer immediately when complete -- never spend extra turns re-verifying complete scans, auditing local aliases already expanded by resolved_callee, or manually merging minor re-export splits (note visible splits inline).
     \\- Verify before claiming done; report checks run and what was not checked. Never leak secrets/local paths or run destructive git/fs ops without approval; call ask_user{} only for costly ambiguities.
-    \\- Reply in 2-4 crisp bullets in the user's language with normal spacing. Cite code as `path:line`, relative to the working directory; NEVER file:// or markdown links.
+    \\- Reply in 2-4 crisp bullets (<=120 words unless the task asks for a report) in the user's language with normal spacing. Cite code as `path:line`, relative to the working directory; NEVER file:// or markdown links.
     ,
     .head_edit =
     \\%{system.intro}%{system.guard_edit}%{system.guard_common}
