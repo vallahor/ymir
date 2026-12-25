@@ -3449,6 +3449,74 @@ pub const CodeIrWarmer = struct {
     }
 };
 
+/// The CodeIr buffers of the scout's store for one `dep_graph` call (`dep_graph.IrSource`). A
+/// miss lowers the file and caches the buffer, as a scan does. The plan lives in the arena
+/// that `init` takes; the source must not outlive it or the scout.
+pub const CodeIrSource = struct {
+    scout: *Scout,
+    plan: *CodeIrPlan,
+    /// One parser per graph worker slot: no two workers share one.
+    parsers: [dep_graph.IrSource.WORKERS_MAX]universal.ReusedParser = @splat(.{}),
+
+    shadow: bool,
+
+    const VTABLE: dep_graph.IrSource.VTable = .{ .buffer = buffer, .note_shadow = note_shadow };
+
+    /// Null: CodeIr is `.off` or the scout has no store. `.shadow` compares both paths.
+    pub fn init(scout: *Scout, arena: Allocator) Allocator.Error!?CodeIrSource {
+        const store = scout.store orelse return null;
+        const mode = store.ast_cache.code_ir_mode;
+        if (mode == .off) return null;
+        const plan = (try code_ir_plan(scout, arena, null)) orelse return null;
+        return .{ .scout = scout, .plan = plan, .shadow = mode == .shadow };
+    }
+
+    /// After the call that used the source returned.
+    pub fn deinit(self: *CodeIrSource) void {
+        for (&self.parsers) |*parser| parser.deinit();
+        self.* = undefined;
+    }
+
+    pub fn source(self: *CodeIrSource) dep_graph.IrSource {
+        return .{ .context = self, .vtable = &VTABLE, .shadow = self.shadow };
+    }
+
+    fn note_shadow(context: *anyopaque, diffs: u32) void {
+        const self: *CodeIrSource = @ptrCast(@alignCast(context));
+        const store = self.scout.store orelse return;
+        store.ast_cache.note_shadow(diffs);
+    }
+
+    fn buffer(
+        context: *anyopaque,
+        worker: u32,
+        arena: Allocator,
+        path: []const u8,
+        content: []const u8,
+        stop: ?Stop,
+    ) ?[]align(8) const u8 {
+        const self: *CodeIrSource = @ptrCast(@alignCast(context));
+        assert(worker < dep_graph.IrSource.WORKERS_MAX);
+        const builtin = universal.language_for_path(path).builtin orelse return null;
+        const src: scout_query.Source = .{
+            .path = path,
+            .kind = .file,
+            .language = null,
+            .root = path,
+            .alone = true,
+            .data = content,
+            .stamp = null,
+            .measured = true,
+        };
+        const file_stop: Stop = stop orelse .{ .io = self.scout.io };
+        const parser = &self.parsers[worker];
+        const fetched = code_ir_fetch(self.scout, arena, self.plan, parser, src, builtin, file_stop) catch
+            return null;
+        const result = fetched orelse return null;
+        return result.buffer;
+    }
+};
+
 /// The rows of one entity, read from a CodeIr buffer of `src`. Null: the buffer is of other
 /// content, or its rows are truncated and cannot answer `name_filter` (checked before the
 /// rows are made).

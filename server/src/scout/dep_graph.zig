@@ -10,6 +10,7 @@ const JsonValue = std.json.Value;
 const universal = @import("../syntax/universal.zig");
 const ts = @import("../syntax/ts.zig");
 const Stop = @import("../search/stop.zig");
+const code_ir = @import("../code_ir/root.zig");
 const file_query = @import("file_query.zig");
 const query_next = @import("query_next.zig");
 const repo_query = @import("repo_query.zig");
@@ -25,6 +26,53 @@ const import_config = @import("../syntax/import_config.zig");
 pub const CellValue = file_query.CellValue;
 pub const Row = file_query.Row;
 pub const Bounds = file_query.Bounds;
+
+/// The CodeIr buffers of a checkout for one call (the scout's store, design §7.6): a file
+/// whose buffer it gives is read from the buffer, not parsed. Workers call it at the same
+/// time, each with its own slot below `WORKERS_MAX`.
+pub const IrSource = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+    /// Read both: the parsed rows answer, and each file's differing CodeIr rows are noted.
+    shadow: bool = false,
+
+    pub const WORKERS_MAX: u32 = GRAPH_WORKERS_MAX;
+
+    pub const VTable = struct {
+        /// The buffer of `content` at `path`, in `arena`; null: parse the file.
+        buffer: *const fn (
+            context: *anyopaque,
+            worker: u32,
+            arena: Allocator,
+            path: []const u8,
+            content: []const u8,
+            stop: ?Stop,
+        ) ?[]align(8) const u8,
+        /// `shadow`: one compared file and its differing rows.
+        note_shadow: *const fn (context: *anyopaque, diffs: u32) void,
+    };
+
+    pub fn note_shadow(source: IrSource, diffs: u32) void {
+        assert_shadow(source.shadow);
+        source.vtable.note_shadow(source.context, diffs);
+    }
+
+    fn assert_shadow(shadow: bool) void {
+        std.debug.assert(shadow);
+    }
+
+    pub fn buffer(
+        source: IrSource,
+        worker: u32,
+        arena: Allocator,
+        path: []const u8,
+        content: []const u8,
+        stop: ?Stop,
+    ) ?[]align(8) const u8 {
+        std.debug.assert(worker < WORKERS_MAX);
+        return source.vtable.buffer(source.context, worker, arena, path, content, stop);
+    }
+};
 pub const QueryResult = file_query.QueryResult;
 
 /// Closed set of dependency/call graph virtual tables.
@@ -380,6 +428,8 @@ pub const QueryRequest = struct {
     tree: ?tree_module.Tree = null,
     /// Optional script-scoped cache shared across branched `into=` queries.
     into_cache: ?*IntoCache = null,
+    /// CodeIr buffers for this call; null: every file is parsed.
+    ir: ?IrSource = null,
 };
 
 /// Executes a module dependency or call graph query from a JSON request object.
@@ -402,6 +452,20 @@ pub fn execute_json_cached(
     request: JsonValue,
     bounds: Bounds,
     into_cache: ?*IntoCache,
+) Allocator.Error!QueryResult {
+    return execute_json_ir(io, arena, root_dir, tree, request, bounds, into_cache, null);
+}
+
+/// As `execute_json_cached`, and reads the files that `ir` has buffers for from CodeIr.
+pub fn execute_json_ir(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    tree: ?tree_module.Tree,
+    request: JsonValue,
+    bounds: Bounds,
+    into_cache: ?*IntoCache,
+    ir: ?IrSource,
 ) Allocator.Error!QueryResult {
     if (request != .object) {
         return file_query.fail_result(
@@ -530,6 +594,7 @@ pub fn execute_json_cached(
         .grouped_output = grouped_output,
         .tree = tree,
         .into_cache = into_cache,
+        .ir = ir,
     }, bounds);
 }
 
@@ -691,6 +756,7 @@ pub fn execute(
                 filtered_files,
                 &import_cfg,
                 req.stop,
+                req.ir,
             );
             var modules: ?ModuleRoots = null;
             var resolver: ImportResolverState = .{
@@ -2632,6 +2698,68 @@ fn graph_worker_count(file_count: usize) usize {
     return @max(1, @min(@min(cpus, GRAPH_WORKERS_MAX), file_count / 2));
 }
 
+/// The import rows of one file: from its CodeIr buffer when `ir` has one, else parsed.
+fn file_imports(
+    arena: Allocator,
+    parser: *universal.ReusedParser,
+    file: file_query.DiscoveredFile,
+    config: ?*const import_config.ImportConfig,
+    stop: ?Stop,
+    ir: ?IrSource,
+    worker: u32,
+) Allocator.Error!universal.ImportsFallbackResult {
+    if (ir) |source| {
+        if (source.buffer(worker, arena, file.path, file.content, stop)) |buffer| {
+            const view: code_ir.CodeIr.View = .init(buffer);
+            const source_view: code_ir.materialize.SourceView = .{
+                .path = file.path,
+                .content = file.content,
+            };
+            const rows = code_ir.materialize.imports(arena, view, source_view) catch |err|
+                switch (err) {
+                    error.OutOfMemory => |oom| return oom,
+                    error.SourceMismatch => null,
+                };
+            if (rows) |found| {
+                if (!source.shadow) {
+                    return .{ .rows = found, .used_fallback = false, .parse_failed = false };
+                }
+                const parsed = try universal.extract_imports_with_parser(
+                    arena,
+                    parser,
+                    file.path,
+                    file.content,
+                    config,
+                    stop,
+                );
+                source.note_shadow(import_rows_diff(found, parsed.rows));
+                return parsed;
+            }
+        }
+    }
+    return universal.extract_imports_with_parser(
+        arena,
+        parser,
+        file.path,
+        file.content,
+        config,
+        stop,
+    );
+}
+
+/// The rows of `a` and `b` that differ, by position (a missing row differs).
+fn import_rows_diff(a: []const universal.ImportRow, b: []const universal.ImportRow) u32 {
+    const shared = @min(a.len, b.len);
+    var diffs: u32 = @intCast(@max(a.len, b.len) - shared);
+    for (a[0..shared], b[0..shared]) |x, y| {
+        const same = x.line == y.line and x.kind == y.kind and x.test_block == y.test_block and
+            std.mem.eql(u8, x.path, y.path) and std.mem.eql(u8, x.target, y.target) and
+            std.mem.eql(u8, x.alias, y.alias) and std.mem.eql(u8, x.text, y.text);
+        if (!same) diffs += 1;
+    }
+    return diffs;
+}
+
 fn extract_imports_parallel(
     io: Io,
     arena: Allocator,
@@ -2639,6 +2767,7 @@ fn extract_imports_parallel(
     files: []const file_query.DiscoveredFile,
     config: ?*const import_config.ImportConfig,
     stop: ?Stop,
+    ir: ?IrSource,
 ) Allocator.Error![]universal.ImportsFallbackResult {
     const results = try arena.alloc(universal.ImportsFallbackResult, files.len);
     for (results) |*r| r.* = .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
@@ -2647,14 +2776,7 @@ fn extract_imports_parallel(
         var parser: universal.ReusedParser = .{};
         defer parser.deinit();
         for (files, 0..) |file, idx| {
-            results[idx] = try universal.extract_imports_with_parser(
-                arena,
-                &parser,
-                file.path,
-                file.content,
-                config,
-                stop,
-            );
+            results[idx] = try file_imports(arena, &parser, file, config, stop, ir, 0);
         }
         return results;
     }
@@ -2666,6 +2788,7 @@ fn extract_imports_parallel(
         next: *std.atomic.Value(usize),
         config: ?*const import_config.ImportConfig,
         stop: ?Stop,
+        ir: ?IrSource,
 
         fn work(ctx: *@This(), worker: usize) void {
             var parser: universal.ReusedParser = .{};
@@ -2675,13 +2798,15 @@ fn extract_imports_parallel(
                 const idx = ctx.next.fetchAdd(1, .monotonic);
                 if (idx >= ctx.files.len) return;
                 const f = ctx.files[idx];
-                ctx.results[idx] = universal.extract_imports_with_parser(
+                const slot: u32 = @intCast(worker);
+                ctx.results[idx] = file_imports(
                     w_arena,
                     &parser,
-                    f.path,
-                    f.content,
+                    f,
                     ctx.config,
                     ctx.stop,
+                    ctx.ir,
+                    slot,
                 ) catch continue;
             }
         }
@@ -2693,6 +2818,7 @@ fn extract_imports_parallel(
         .next = &next,
         .config = config,
         .stop = stop,
+        .ir = ir,
     };
     var group: std.Io.Group = .init;
     for (0..workers) |w| {

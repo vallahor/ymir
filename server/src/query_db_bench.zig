@@ -633,13 +633,18 @@ fn bench_orm_scripts(
                 if (pv.object.get("from")) |fv| if (fv == .string and
                     (std.mem.eql(u8, fv.string, "imports") or std.mem.eql(u8, fv.string, "callers")))
                 {
-                    const gres = try dep_graph.execute_json(
+                    var ir_source = try repo_query.CodeIrSource.init(self.scout, arena);
+                    defer if (ir_source) |*source| source.deinit();
+                    const ir = if (ir_source) |*source| source.source() else null;
+                    const gres = try dep_graph.execute_json_ir(
                         self.io,
                         arena,
                         self.dir,
                         null,
                         pv,
                         .{},
+                        null,
+                        ir,
                     );
                     if (gres.failed) return .{ .text = gres.text, .details_json = "", .failed = true };
                     var out_json: std.Io.Writer.Allocating = .init(arena);
