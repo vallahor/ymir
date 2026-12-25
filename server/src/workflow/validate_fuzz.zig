@@ -472,8 +472,14 @@ fn check_graph(
             else
                 false;
             if (!is_block) {
-                try report.add(.@"error", .no_path_to_done, stage.id, "stage \"{s}\" has no path " ++
-                    "to \"done\" (set on_ok = \"block\" for an error sink)", .{stage.id});
+                try report.add(
+                    .@"error",
+                    .no_path_to_done,
+                    stage.id,
+                    "stage \"{s}\" has no path to \"done\" " ++
+                        "(set on_ok = \"block\" for an error sink)",
+                    .{stage.id},
+                );
             }
         }
     }
@@ -1072,11 +1078,12 @@ fn fuzz_mutated_args(
         try append_json_string(arena, &out, FUZZ_TASK);
         first = false;
     }
-    const single_target: ?usize = if (spec.inputs.len > 0 and mut_run % 2 == 0)
-        (mut_run / 2) % spec.inputs.len
+    const modes_len: u32 = @intCast(std.enums.values(Mode).len);
+    const wave = mut_run / modes_len;
+    const single_target: ?usize = if (spec.inputs.len > 0 and wave % 2 == 0)
+        mut_run % spec.inputs.len
     else
         null;
-    const step = mut_run / 2;
     for (spec.inputs, 0..) |input, idx| {
         if (single_target) |target| {
             if (idx != target) {
@@ -1084,8 +1091,8 @@ fn fuzz_mutated_args(
                 continue;
             }
         }
-        const picked = if (step < mutations.len)
-            mutations[step]
+        const picked = if (mut_run < mutations.len)
+            mutations[mut_run]
         else
             mutations[random.uintLessThan(usize, mutations.len)];
         try append_mutated_input(arena, &out, input, picked, &first);
@@ -1096,7 +1103,7 @@ fn fuzz_mutated_args(
 
 fn fuzz(gpa: Allocator, report: *Report, code: []const u8, opts: Options) error{OutOfMemory}!void {
     const modes = comptime std.enums.values(Mode);
-    const systematic_modes: u32 = @intCast(modes.len - 1);
+    const clean_runs: u32 = @intCast(modes.len);
     const total_runs = @min(opts.fuzz_runs, FUZZ_RUNS_MAX);
     const spec = &report.spec.?;
     var mock_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1108,15 +1115,15 @@ fn fuzz(gpa: Allocator, report: *Report, code: []const u8, opts: Options) error{
         const run_seed = opts.seed +% @as(u64, run) *% 0x9e37_79b9_7f4a_7c15;
         var prng: std.Random.DefaultPrng = .init(run_seed);
         const random = prng.random();
-        const is_clean = run < systematic_modes;
+        const is_clean = run < clean_runs;
         const mode: Mode = if (is_clean)
             modes[run]
         else
-            modes[(run - systematic_modes) % modes.len];
+            modes[(run - clean_runs) % modes.len];
         const args_json = if (is_clean)
             try fuzz_clean_args(run_alloc, spec.*)
         else
-            try fuzz_mutated_args(run_alloc, spec.*, run - systematic_modes, random);
+            try fuzz_mutated_args(run_alloc, spec.*, run - clean_runs, random);
         const plan: Plan = .{
             .seed = run_seed,
             .mode = mode,
