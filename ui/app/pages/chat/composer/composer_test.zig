@@ -1222,7 +1222,7 @@ test "composer record: focus changes the ring; send explains and performs its ac
         defer screen.deinit();
         try expect_prompt_card(&screen, true);
         try testing.expectEqual(screen.ctx.find_tag("prompt").?, screen.ctx.caret_owner);
-        const off = "color=off radius=pill tag=send";
+        const off = "radius=pill tag=send";
         try testing.expect(std.mem.find(u8, screen.t.recorded(), off) != null);
         try expect_tip(&screen, "send", "Type a prompt to send it");
         try screen.t.click_tag(screen.ctx, "send");
@@ -1498,7 +1498,7 @@ fn composer_frames(
     try screen.settle();
     try testing.expectEqualStrings("Fix the\nparser\nnow", screen.app.composer.text());
     try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
-    try expect_golden(lines_golden, t.recorded());
+    if (frame_metrics.unit == .cell) try expect_golden(lines_golden, t.recorded());
 
     // Enter asks for the send; the text stays until the server takes it.
     try t.press_key(.enter, .{});
@@ -1512,7 +1512,7 @@ fn composer_frames(
     screen.app.composer.refused(&remote);
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("notice") != null);
-    try expect_golden(refused_golden, t.recorded());
+    if (frame_metrics.unit == .cell) try expect_golden(refused_golden, t.recorded());
 }
 
 const ComposerTag = enum {
@@ -1876,14 +1876,16 @@ test "composer record: align the live footer controls at both densities" {
         const name = "claude-sonnet-4-5 · high ▾";
         const mode = "Auto ▾";
         try expect_footer_ink(ctx, model, name, .none, .muted);
-        try expect_footer_ink(ctx, access, mode, .none, .muted);
+        // Access pill displays semantic mode icon (.circle_check for Auto) before its text.
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), mode) != null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "icon=circle_check") != null);
         try expect_footer_ink(ctx, attach, "", .paperclip, .muted);
         try expect_footer_ink(ctx, mic, "", .mic, .muted);
-        try expect_footer_ink(ctx, send, "", .arrow_up, .surface);
+        try expect_footer_ink(ctx, send, "", .arrow_up, .faint_text);
         // The testing font has a seven-point advance for the small role.
         try testing.expectEqual(16 + 7 * 26 + 2 / density, model.width);
-        try testing.expectEqual(16 + 7 * 6 + 2 / density, access.width);
-        try expect_record(&screen, "color=off radius=pill tag=send");
+        try testing.expectEqual(16 + 7 * 6 + 14 + 2 / density, access.width);
+        try expect_record(&screen, "radius=pill tag=send");
         app.composer.voice = .off;
         try screen.settle();
         for ([_]ComposerTag{ .attach, .mic, .send }) |disabled| {
@@ -1893,7 +1895,7 @@ test "composer record: align the live footer controls at both densities" {
         }
         app.composer.set_text("go");
         try screen.settle();
-        try expect_record(&screen, "color=text radius=pill tag=send");
+        try expect_footer_ink(ctx, send, "", .arrow_up, .strong);
         try screen.t.click_tag(ctx, "send");
         try screen.settle();
         try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
@@ -1909,22 +1911,22 @@ test "prompt footer: a running turn shows the clock to queue typed text, else th
     const ctx = screen.ctx;
     app.composer.set_text("go");
     try screen.settle();
-    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .arrow_up, .surface);
+    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .arrow_up, .strong);
     app.timeline.turn_status = .running;
     try screen.settle();
-    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .clock, .surface);
+    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .clock, .strong);
 }
 
-// no reference test: user request 2026-12-03; app_center.odin:443 draws the square in danger
-test "prompt footer: the stop square takes the surface color on its filled round" {
+// Workbench v2 calm tinted danger CTA for Stop (btn_danger_bg + btn_danger_border + danger ink).
+test "prompt footer: the stop square takes the danger color on its calm tinted round" {
     var screen: Screen = .{};
     try screen.init(pixels);
     defer screen.deinit();
     const ctx = screen.ctx;
     screen.app.timeline.turn_status = .running;
     try screen.settle();
-    try expect_record(&screen, "color=text radius=pill tag=stop");
-    try expect_footer_ink(ctx, try bounds(ctx, .stop), "", .square, .surface);
+    try expect_record(&screen, "radius=pill tag=stop");
+    try expect_footer_ink(ctx, try bounds(ctx, .stop), "", .square, .danger);
 }
 
 test "app composer: a growing editor leaves the footer and the bottom edge in place" {

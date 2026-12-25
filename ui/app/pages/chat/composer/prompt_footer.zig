@@ -169,9 +169,16 @@ pub fn draw(
             std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
         else
             std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
+        const mode_raw = status.current[status_file.MODE_SETTING] orelse
+            @backingInt(status_file.Mode.ask);
+        const access_mode: status_file.Mode = @fromBackingInt(mode_raw);
+        const access_icon_pad: f32 = if (pixels)
+            @as(f32, @floatFromInt(ctx.metrics.space(.lg) + ctx.metrics.space(.xs)))
+        else
+            0;
         const widths = chip_widths(&ctx.metrics, width, .{
             .model = ctx.text_size(.small, model).width,
-            .access = ctx.text_size(.small, access).width,
+            .access = ctx.text_size(.small, access).width + access_icon_pad,
         });
         const hint = if (recalled)
             "Esc restores draft"
@@ -189,6 +196,7 @@ pub fn draw(
             .model = model,
             .access = access,
             .access_color = mode_chip.color,
+            .access_mode = access_mode,
             .widths = widths,
         };
         try elements.mount(ctx, Footer, &footer, render);
@@ -219,6 +227,7 @@ const Footer = struct {
     model: []const u8,
     access: []const u8,
     access_color: ColorToken,
+    access_mode: status_file.Mode = .ask,
     widths: Widths,
     action: Action = .none,
     attach_toggled: bool = false,
@@ -240,7 +249,7 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     _ = row.child(if (footer.attach) attach.on_click(cx.listener(toggle_attach)) else attach);
     if (footer.model.len != 0) {
         if (pixels) _ = row.child(gap(.attach_model, scale));
-        _ = row.child(chip(.model, footer.model, footer.widths.model, .muted)
+        _ = row.child(chip(.model, footer.model, footer.widths.model, .muted, null)
             .on_click(cx.listener_with(pick, @backingInt(Action.model))));
     }
     if (footer.voice.state == .recording) {
@@ -282,8 +291,14 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
             .tag("prompt_hint").text_role(.small).text_color(.faint_text).whitespace_nowrap()));
     } else _ = row.child(div().w_full().h_full());
     if (pixels) _ = row.child(gap(.hint_access, scale));
-    _ = row.child(chip(.access, footer.access, footer.widths.access, footer.access_color)
-        .on_click(cx.listener_with(pick, @backingInt(Action.access))));
+    const access_el = chip(
+        .access,
+        footer.access,
+        footer.widths.access,
+        footer.access_color,
+        access_icon(footer.access_mode),
+    );
+    _ = row.child(access_el.on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (footer.voice.state == .recording) {
         if (pixels) _ = row.child(gap(.access_mic, scale));
         _ = row.child(glyph(.voice_cancel, .close, d, "Cancel dictation · Esc")
@@ -316,8 +331,52 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         submission.tip();
     const icon: Icon = if (stop) .square else if (submission == .queue) .clock else .arrow_up;
     const action: Action = if (stop) .stop else .send;
-    return row.child(glyph(if (stop) .stop else .send, icon, d, tip).primary().disabled(!enabled)
+    const which: Control = if (stop) .stop else .send;
+    if (pixels) {
+        const sem = titan.themes.tokens_of(&window.context().options.theme);
+        const fill = if (!enabled)
+            sem.selection
+        else if (stop)
+            sem.btn_danger_bg
+        else
+            sem.btn_primary_bg;
+        const border_col = if (!enabled)
+            sem.border
+        else if (stop)
+            sem.btn_danger_border
+        else
+            sem.btn_primary_border;
+        const icon_color: ColorToken = if (!enabled)
+            .faint_text
+        else if (stop)
+            .danger
+        else
+            .strong;
+        const cta = div().id(@tagName(which)).tag(@tagName(which)).semantic(.button)
+            .accessible_label(tip).tooltip_with(tip, .{ .side = .above })
+            .w(.{ .fixed = d }).h(.{ .fixed = d }).rounded(.pill)
+            .justify_center().items_center()
+            .bg(if (!enabled) .off else if (stop) .danger else .selection)
+            .fill_override(fill).border(.thin).border_color(if (stop) .danger else .border_focus)
+            .border_override(border_col).overlay_border()
+            .focusable().focus(.{ .border_kind = .focus })
+            .disabled(!enabled)
+            .child(elements.text(icon.glyph()).icon(icon).text_color(icon_color)
+                .whitespace_nowrap())
+            .on_click(cx.listener_with(pick, @backingInt(action)));
+        return row.child(cta);
+    }
+    return row.child(glyph(which, icon, d, tip).primary().disabled(!enabled)
         .on_click(cx.listener_with(pick, @backingInt(action))));
+}
+
+fn access_icon(mode: status_file.Mode) Icon {
+    return switch (mode) {
+        .read_only => .lock,
+        .ask => .shield,
+        .auto => .circle_check,
+        .full => .triangle_alert,
+    };
 }
 
 fn gap(which: Gap, scale: f32) Element {
@@ -347,18 +406,38 @@ fn glyph(which: Control, icon: Icon, d: f32, tip: []const u8) Element {
 
 /// The model or the access chip. In pixels a text that does not fit is cut, and the tooltip
 /// gives the full label.
-fn chip(which: Control, label: []const u8, width: f32, color: ColorToken) Element {
+fn chip(
+    which: Control,
+    label: []const u8,
+    width: f32,
+    color: ColorToken,
+    lead_icon: ?Icon,
+) Element {
     const ctx = elements.active_window().context();
     const pixels = ctx.metrics.unit == .pixel;
     const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+    const icon_room: f32 = if (pixels and lead_icon != null)
+        @floatFromInt(ctx.metrics.space(.lg) + ctx.metrics.space(.xs))
+    else
+        0;
     var buffer: [menu.DETAIL_BYTES_MAX]u8 = undefined;
-    const visible = if (pixels) menu.fit_text(ctx, label, width - 2 * padding, &buffer) else label;
+    const visible = if (pixels)
+        menu.fit_text(ctx, label, @max(0, width - 2 * padding - icon_room), &buffer)
+    else
+        label;
     // fit_text returns the original slice when it fits. Byte length alone is ambiguous
     // when a three-byte ellipsis replaces the last one or two characters.
     const cut = visible.ptr != label.ptr;
     const box = control(which, width, if (cut) label else "").text_role(.small).text_color(color)
         .accessible_label(if (which == .model) "Model" else "Access")
-        .hover(HOVER).child(elements.fmt_text("{s}", .{visible}).whitespace_nowrap());
+        .hover(HOVER);
+    if (pixels) {
+        if (lead_icon) |ic| {
+            _ = box.gap(.xs).child(elements.text(ic.glyph()).icon(ic).icon_size(.small)
+                .text_color(color).whitespace_nowrap());
+        }
+    }
+    _ = box.child(elements.fmt_text("{s}", .{visible}).whitespace_nowrap());
     return if (pixels) box.px(.md).rounded(.group) else box.justify_center().rounded(.pill);
 }
 

@@ -605,6 +605,7 @@ pub fn draw_bar(
     }
     const x_max = @max(row.x, row.x + row.width - width);
     const x = std.math.clamp(anchor.center().x - width / 2, row.x, x_max);
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
     menu.card = try titan.Overlay.new()
         .origin(.{ .x = x, .y = row.y - (BAR_HEIGHT + BAR_GAP) * scale })
         .shadow(true)
@@ -616,8 +617,10 @@ pub fn draw_bar(
             .height = .{ .fixed = BAR_HEIGHT * scale },
             .padding = .tab_gap,
             .fill = .surface,
+            .fill_override = sem.popover_bg,
             .border = .thin,
             .border_color = .border_focus,
+            .border_override = sem.popover_border,
             .radius = .pill,
         })
         .begin(ctx, @src());
@@ -748,6 +751,7 @@ fn draw_plugins(
     const width = @min(row.width, @max(260 * scale, ctx.text_size(.ui, name).width + 24 * scale));
     const height = 28 * scale;
     const inset = ctx.metrics.gap(.menu_hover_inset);
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
     menu.list = try titan.Overlay.new()
         .origin(.{
             .x = std.math.clamp(center_x - width / 2, row.x, row.x + (row.width - width)),
@@ -760,8 +764,10 @@ fn draw_plugins(
             .padding = .menu_hover_inset,
             .gap = .menu_row_gap,
             .fill = .surface,
+            .fill_override = sem.popover_bg,
             .border = .thin,
             .border_color = .border_focus,
+            .border_override = sem.popover_border,
             .radius = .card,
         })
         .begin(ctx, @src());
@@ -781,10 +787,13 @@ fn begin_card(
     origin: titan.metrics.Point,
     width: f32,
 ) Error!elements.Tree {
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
     return elements.open(ctx).begin_and_close(ctx, div().at(src)
         .anchored().left(origin.x).top(origin.y).layer(.menu).popup_shadow().semantic(.group)
         .tag(tag).flex_col().w(.{ .fixed = width }).p(.md).gap(.sm)
-        .bg(.surface).border(.thin).border_color(.border_focus).rounded(.card));
+        .bg(.surface).fill_override(sem.popover_bg)
+        .border(.thin).border_color(.border_focus).border_override(sem.popover_border)
+        .overlay_border().rounded(.card));
 }
 
 /// Anchored Usage popover above the More bar with Session/Project scope toggle, KPIs, top

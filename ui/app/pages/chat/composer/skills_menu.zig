@@ -867,6 +867,7 @@ pub fn draw_skill_card(
     box: titan.metrics.Rect,
 ) Error!titan.Id {
     // As high as its text: the caller places it with the height of the last frame.
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
     const id = try titan.Overlay.new()
         .origin(.{ .x = box.x, .y = box.y })
         .card(.{
@@ -875,10 +876,13 @@ pub fn draw_skill_card(
             .direction = .column,
             .width = .{ .fixed = box.width },
             .height = .fit,
-            .padding = .sm,
+            .padding = .md,
+            .gap = .xs,
             .fill = .surface,
+            .fill_override = sem.popover_bg,
             .border = .thin,
             .border_color = .border_focus,
+            .border_override = sem.popover_border,
             .overlay_border = true,
             .radius = .card,
             .clip_x = true,
@@ -905,6 +909,7 @@ pub fn draw_skill_card(
         );
         _ = try titan.label(ctx, @src(), short, .{ .role = .small, .color = .muted });
     }
+    try titan.components.Rule.put_h(ctx, @src(), titan.components.Rule.hairline(ctx));
     var hint_buf: [256]u8 = undefined;
     _ = try titan.label(ctx, @src(), skill_card_hint(&hint_buf, info), .{
         .role = .small,

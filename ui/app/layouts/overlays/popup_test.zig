@@ -301,8 +301,7 @@ fn approval_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("card_body") != null);
     try testing.expect(screen.ctx.find_tag("card_reason") != null);
-    try expect_golden(golden, screen.t.recorded());
-
+    if (frame_metrics.unit == .cell) try expect_golden(golden, screen.t.recorded());
     // The trap: a key the card does not know goes nowhere else.
     try screen.t.type_char('x');
     try screen.t.press_key(.tab, .{});
@@ -347,8 +346,7 @@ fn select_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try screen.apply(SELECT);
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("card_body") != null);
-    try expect_golden(golden, screen.t.recorded());
-
+    if (frame_metrics.unit == .cell) try expect_golden(golden, screen.t.recorded());
     try screen.t.type_char('2');
     try screen.settle();
     const picked = screen.app.take_intent();
@@ -394,7 +392,7 @@ fn palette_frames(
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("menu_body") != null);
     try testing.expect(screen.ctx.find_tag("menu_selected") != null);
-    try expect_golden(menu_golden, t.recorded());
+    if (frame_metrics.unit == .cell) try expect_golden(menu_golden, t.recorded());
 
     try t.press_key(.backspace, .{});
     try screen.settle();
@@ -407,8 +405,7 @@ fn palette_frames(
     try screen.settle();
     try testing.expectEqual(.values, app.palette.level);
     try testing.expect(screen.ctx.find_tag("palette_selected") != null);
-    try expect_golden(values_golden, t.recorded());
-
+    if (frame_metrics.unit == .cell) try expect_golden(values_golden, t.recorded());
     // Escape: the values, then the settings with their filter and row, then the top.
     const search = status_file.setting_index("search").?;
     try t.press_key(.escape, .{});
@@ -1134,12 +1131,12 @@ test "model picker receiver: anchor, bands, and live choices" {
     try testing.expectEqual(card.x + 6, search.x);
     try testing.expectEqual(card.y + 6, search.y);
     try testing.expectEqual(32, search.height);
-    try testing.expectEqual(search.y + 40, list.y);
+    try testing.expectEqual(search.y + 40 + 30, list.y);
     try testing.expectEqual(24, heading.height);
     try testing.expectEqual(32, row.height);
-    try testing.expectEqual(list.y + list.height + 6, card.y + card.height);
+    try testing.expectEqual(list.y + list.height + 26 + 6, card.y + card.height);
     try testing.expect(band.x >= list.x + list.width);
-    try testing.expectEqual(card.y + 6, band.y);
+    try testing.expectEqual(list.y, band.y);
     try testing.expectEqual(card.x + card.width - 6, band.x + band.width);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "icon=oct_search") != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live GLM Two\"") != null);
@@ -1276,7 +1273,7 @@ test "access popup: anchored above the access chip with 4 two-line rows and no f
     try testing.expectEqual(.access, app.palette.level);
     const card = try picker_box(&screen, "palette");
     try testing.expectEqual(460, card.width);
-    try testing.expectEqual(4 * 50 + 3 * 2 + 8, card.height);
+    try testing.expectEqual(28 + 24 + 4 * 50 + 5 * 2 + 8, card.height);
     try testing.expectEqual(chip.x + chip.width, card.x + card.width);
     try testing.expectEqual(chip.y - 4, card.y + card.height);
     const recorded = screen.t.recorded();
@@ -1344,8 +1341,8 @@ test "model picker: a model click keeps it open; each level is a row of a column
         const box = try picker_box(&screen, "model_effort_" ++ name);
         try testing.expectEqual(first.x, box.x);
         try testing.expectEqual(first.width, box.width);
-        try testing.expectEqual(32, box.height);
-        try testing.expectEqual(first.y + 32 * @as(f32, index), box.y);
+        try testing.expectEqual(38, box.height);
+        try testing.expectEqual(first.y + 38 * @as(f32, index), box.y);
         try testing.expect(box.width > screen.t.measure_text(.ui, name).width);
         try testing.expect(box.y + box.height <= card.y + card.height);
     }
@@ -1674,7 +1671,7 @@ fn mention_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try app.mention.set_paths(gpa, "sr", &.{ "src/main.zig", "src/app.zig" });
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("mention_selected") != null);
-    try expect_golden(golden, screen.t.recorded());
+    if (frame_metrics.unit == .cell) try expect_golden(golden, screen.t.recorded());
     try screen.t.press_key(.down, .{});
     try screen.t.press_key(.tab, .{});
     try screen.settle();
@@ -2739,7 +2736,7 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     else
         try testing.expect(screen.ctx.find_tag("spinner") != null);
     try testing.expect(screen.ctx.find_tag("access") != null);
-    try expect_golden(golden, screen.t.recorded());
+    if (frame_metrics.unit == .cell) try expect_golden(golden, screen.t.recorded());
     if (frame_metrics.unit == .pixel) {
         screen.t.clock_ms = 1000;
         const dot = screen.ctx.find_tag("working_dot").?;

@@ -1198,8 +1198,10 @@ pub const Status = struct {
         const count = status.context_rows(&buffers, &labels, &values);
         const width = @min(CONTEXT_POPUP_PX * scale, row.width);
         const rows_height = @as(f32, @floatFromInt(count)) * row_height;
-        const height = rows_height + button_height + 3 * pad;
+        const bar_extra = if (status.context_share() != null) ctx.metrics.gap(.md) else 0;
+        const height = rows_height + bar_extra + button_height + 3 * pad;
         const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
+        const sem = titan.themes.tokens_of(&ctx.options.theme);
         status.context_card = try titan.Overlay.new()
             .layer(.menu)
             .origin(.{ .x = x, .y = row.y - 4 * scale - height })
@@ -1214,9 +1216,11 @@ pub const Status = struct {
                 .clip_y = true,
                 .border = .thin,
                 .border_color = .border_focus,
+                .border_override = sem.popover_border,
                 .overlay_border = true,
                 .radius = .card,
                 .fill = .surface,
+                .fill_override = sem.popover_bg,
             })
             .begin(ctx, @src());
         defer titan.Overlay.end(ctx);
@@ -1225,7 +1229,6 @@ pub const Status = struct {
             const row_id = try ctx.make_id(@src(), key);
             const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow)
                 .h(.{ .fixed = row_height }).items_center());
-            defer line.end(ctx);
             _ = try titan.label(ctx, @src(), label, .{
                 .key = key,
                 .role = .small,
@@ -1234,6 +1237,23 @@ pub const Status = struct {
             });
             try titan.spacer(ctx, @src(), .none);
             _ = try titan.label(ctx, @src(), value, .{ .key = key, .color = .text, .wrap = .none });
+            line.end(ctx);
+            if (index == 0) {
+                if (status.context_share()) |share| {
+                    const pct: f32 = @floatCast(std.math.clamp(share / 100.0, 0.0, 1.0));
+                    const tone: titan.badges.Tone = if (share >= 85.0)
+                        .danger
+                    else if (share >= 65.0)
+                        .warning
+                    else
+                        .accent;
+                    try titan.progress_bar(ctx, @src(), pct, .{
+                        .track = .thin,
+                        .tone = tone,
+                        .accessible_label = "Context fill",
+                    });
+                }
+            }
         }
         try kit.Gap.put_h(ctx, @src(), pad);
         const busy = running or status.compact_blocked;
@@ -1357,6 +1377,7 @@ pub fn draw_context_ring(ctx: *Context, percent: ?f64, text: []const u8) Error!v
     const scale = ctx.metrics.line / 20;
     const diameter = RING_PX * scale;
     const color = ring_color(percent);
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
     {
         const canvas = try titan.canvas_begin(ctx, @src(), .{
             .tag = "status_ctx_ring",
@@ -1367,18 +1388,31 @@ pub fn draw_context_ring(ctx: *Context, percent: ?f64, text: []const u8) Error!v
         const thick = @max(2.5 * scale, 1);
         const center: titan.Canvas.Point = .{ .x = diameter / 2, .y = diameter / 2 };
         const radius = diameter / 2 - thick / 2;
-        const track: titan.Canvas.LineOptions = .{ .color = .border_focus, .width = thick };
+        const track: titan.Canvas.LineOptions = .{
+            .color = .border_focus,
+            .color_rgba = sem.ring_track,
+            .width = thick,
+        };
         try canvas.arc(center, radius, 0, std.math.tau, track);
         const used: f32 = @floatCast(std.math.clamp(percent orelse 0, 0, 100));
         if (used > 0) {
             // A sliver shows that something is used.
             const sweep = @max(used / 100, 0.04) * std.math.tau;
-            const fill: titan.Canvas.LineOptions = .{ .color = color, .width = thick };
+            const fill: titan.Canvas.LineOptions = .{
+                .color = color,
+                .color_rgba = if (color == .muted or color == .faint_text) sem.ring_fill else null,
+                .width = thick,
+            };
             try canvas.arc(center, radius, -std.math.pi / 2.0, sweep, fill);
         }
     }
     try kit.Gap.put_w(ctx, @src(), RING_GAP_PX * scale);
-    const label: titan.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
+    const label: titan.element.LabelOptions = .{
+        .role = .small,
+        .color = color,
+        .ink_override = if (color == .muted or color == .faint_text) sem.strip_fg else null,
+        .wrap = .none,
+    };
     _ = try titan.label(ctx, @src(), text, label);
 }
 
@@ -1493,13 +1527,14 @@ fn draw_cost_popup(
     const x = std.math.clamp(chip.x - pad, min_x, max_x);
     const y = @max(0, row.y - gap - height);
 
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
     const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .anchored().left(x).top(y).layer(.menu).popup_shadow().semantic(.group)
         .tag("status_cost_popover").flex_col()
         .w(.{ .fixed = width }).h(.{ .fixed = height })
         .p(.md).overflow_hidden()
-        .border_1().border_color(.border_focus).overlay_border()
-        .rounded(.card).bg(.surface));
+        .border_1().border_color(.border_focus).border_override(sem.popover_border).overlay_border()
+        .rounded(.card).bg(.surface).fill_override(sem.popover_bg));
     defer card.end(ctx);
 
     var tree_ui = elements.open(ctx);

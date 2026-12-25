@@ -126,6 +126,8 @@ pub const DrawResult = struct {
     focused: bool = false,
     /// A file, symbol or subagent chip activated by click or focused Enter.
     activated_chip: ?ActivatedChip = null,
+    /// Clicked "Cancel (Esc)" in the pending-edit strip.
+    cancel_edit: bool = false,
 };
 
 /// A big paste goes in as a chip (or pasted-text file mention) and a space.
@@ -2407,12 +2409,46 @@ pub const Composer = struct {
             .border_color(if (editing) (if (pixels) .border_focus else .focus) else .border)
             .bg(if (pixels) .input else .background)
             .rounded(if (pixels) .card else .pill).overflow_y_hidden();
+        const is_editing_pending = composer.editing != .none;
         if (pixels) {
             card_box = card_box.fill_override(tokens.surface_2)
-                .border_override(if (editing) tokens.border_focus else tokens.border)
+                .border_override(if (is_editing_pending)
+                    tokens.accent
+                else if (editing)
+                    tokens.border_focus
+                else
+                    tokens.border)
                 .overlay_border();
         }
         const card = try card_tree.begin_free(ctx, card_box);
+        var cancel_edit_clicked = false;
+        if (pixels and is_editing_pending) {
+            const edit_label = switch (composer.editing) {
+                .steer => "Editing pending steer — Enter saves, Esc cancels",
+                .queue => "Editing queued message — Enter saves, Esc cancels",
+                .none => unreachable,
+            };
+            var strip_tree = elements.open(ctx);
+            const strip = try strip_tree.begin_free(ctx, div().at(@src()).tag("composer_edit_strip")
+                .w(.grow).px(.md).py(.xs).gap(.sm).items_center()
+                .bg(.surface).fill_override(tokens.badge_accent_bg)
+                .border(.thin).border_color(.border_variant)
+                .border_sides(.{ .left = false, .right = false, .top = false }));
+            _ = try titan.label(ctx, @src(), edit_label, .{
+                .role = .small,
+                .color = .accent_text,
+                .wrap = .none,
+            });
+            try titan.spacer(ctx, @src(), .none);
+            if (try titan.Button.draw(ctx, @src(), "Cancel (Esc)", .{
+                .tag = "composer_edit_cancel",
+                .variant = .subtle,
+                .size = .compact,
+            })) {
+                cancel_edit_clicked = true;
+            }
+            strip.end(ctx);
+        }
         // In cells the field box has no padding: the field sits at its top, as over a spacer.
         var field_tree = elements.open(ctx);
         // A name, not a position: the footer row is the next positional box in the card.
@@ -2633,6 +2669,7 @@ pub const Composer = struct {
             .submitted = submitted,
             .focused = input.focused,
             .activated_chip = activated_chip,
+            .cancel_edit = cancel_edit_clicked,
         };
     }
 

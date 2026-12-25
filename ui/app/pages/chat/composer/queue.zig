@@ -38,10 +38,88 @@ pub const Action = struct {
 pub const Handoff = enum { waiting, offered };
 pub const FocusControl = enum { none, send, back, edit, remove, move_up, move_down };
 pub const ModeBounds = struct { count: u32, first: bool, last: bool };
+pub const WorkingState = struct {
+    /// Phase label beside the pulsing pixel dot (e.g. "Working", "Thinking", "Running tools").
+    phase: []const u8 = "Working",
+    /// Elapsed wall seconds of the active turn.
+    elapsed_s: u32 = 0,
+    stopping: bool = false,
+    retry_wait_s: ?u32 = null,
+    retry_attempt: u32 = 0,
+    retry_max: u32 = 0,
+};
+
 pub const DrawOpts = struct {
     mode_filter: ?wire.TurnMode = null,
     queue_update: bool = false,
+    /// When set, draws the Working Row above the Steer & Queue stack (exact Odin placement).
+    working: ?WorkingState = null,
 };
+
+/// Height of the Working Row above the Steer & Queue stack.
+pub fn working_row_height(ctx: *const titan.Context) f32 {
+    if (ctx.metrics.unit == .cell) return ctx.metrics.line;
+    return ctx.metrics.control_height(.medium);
+}
+
+/// Renders the Working Row above the Steer & Queue stack (HTML 469-476):
+/// clean pulsing pixel dot (zero braille spinner in pixel mode), phase label, and elapsed time.
+pub fn draw_working_row(ctx: *titan.Context, state: WorkingState) titan.context.Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
+    const row_h = working_row_height(ctx);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().at(@src()).tag("working_row")
+        .w(.grow).h(.{ .fixed = row_h }).items_center().gap(.sm)
+        .px(if (pixels) .xs else .none));
+    defer row.end(ctx);
+    if (pixels) {
+        // Pulsing 7px accent pixel dot (never a braille spinner in pixel mode).
+        const step = titan.animation.step_at(ctx, @src(), 600);
+        const dim = if (step) |t| ((t / 600) % 2 == 1) else false;
+        var dot_color = sem.accent;
+        if (dim) dot_color.a = @intCast(@as(u16, dot_color.a) * 45 / 100);
+        const dot_sz = @max(5.0, ctx.metrics.px(7, 0));
+        var dot_tree = elements.open(ctx);
+        try dot_tree.lower(ctx, div().at(@src()).tag("working_dot")
+            .w(.{ .fixed = dot_sz }).h(.{ .fixed = dot_sz })
+            .rounded(.pill).bg(.accent).fill_override(dot_color));
+        dot_tree.close();
+    } else {
+        _ = try titan.label(ctx, @src(), "•", .{ .color = .accent_text, .wrap = .none });
+    }
+    var elapsed_buf: [24]u8 = undefined;
+    const mins = state.elapsed_s / 60;
+    const secs = state.elapsed_s % 60;
+    const elapsed = std.mem.print(&elapsed_buf, "{d}:{d:0>2}", .{ mins, secs }) catch "0:00";
+    var label_buf: [128]u8 = undefined;
+    const text = if (state.stopping)
+        std.mem.print(
+            &label_buf,
+            "{s} for {s} · Stopping…",
+            .{ state.phase, elapsed },
+        ) catch state.phase
+    else if (state.retry_wait_s) |wait_s|
+        std.mem.print(&label_buf, "{s} for {s} · Retrying in {d}s ({d}/{d})", .{
+            state.phase, elapsed, wait_s, state.retry_attempt, state.retry_max,
+        }) catch state.phase
+    else
+        std.mem.print(&label_buf, "{s} for {s}", .{ state.phase, elapsed }) catch state.phase;
+    _ = try titan.label(ctx, @src(), text, .{
+        .tag = "working_label",
+        .role = if (pixels) .small else .ui,
+        .color = .muted,
+        .wrap = .none,
+    });
+    if (pixels and !state.stopping) {
+        try titan.spacer(ctx, @src(), .none);
+        _ = try titan.label(ctx, @src(), "Esc to stop", .{
+            .role = .small,
+            .color = .faint_text,
+            .wrap = .none,
+        });
+    }
+}
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 /// Why the rows wait for the user. `row`: the prompt that failed is still a row. `draft`: its
 /// text left the queue, so the next prompt from the draft goes before the rows. `restart`: the
@@ -1227,7 +1305,7 @@ pub const Queue = struct {
         };
         const box = try row.begin(ctx, sized.with_id(box_id).tag("queue_bubble").flex_col()
             .h(.{ .fixed = bubble_h }).border(.thin)
-            .border_color(if (edited) .accent else .border)
+            .border_color(if (edited) .accent else .border_focus)
             .border_dash(.{ .on = 4 * scale, .off = 4 * scale }).rounded(.pill).px(.lg).py(.md)
             .overflow_x_hidden());
         return .{ .row = row, .box = box };
@@ -1500,6 +1578,9 @@ pub const Queue = struct {
         max_height: ?f32,
         opts: DrawOpts,
     ) ImagePreview.DrawError!?Action {
+        if (opts.working) |working| {
+            try draw_working_row(ctx, working);
+        }
         var match_buf: [ROWS_MAX]u32 = undefined;
         const matching = q.collect_matching(opts.mode_filter, &match_buf);
         if (matching.len == 0) return null;
@@ -1964,15 +2045,19 @@ pub const Queue = struct {
                 },
             )) action = .{ .source = source, .key = key, .kind = .edit };
 
+            const sem = titan.themes.tokens_of(&ctx.options.theme);
             const tag_id = try ctx.make_id(@src(), .{ .number = raw_key + 12 * ROWS_MAX });
             var tag_tree = elements.open(ctx);
             try tag_tree.lower(ctx, div().with_id(tag_id).tag("steer_tag")
-                .gap(.xs).items_center()
+                .px(.xs).gap(.xs).items_center().rounded(.group)
+                .bg(.surface).fill_override(sem.badge_accent_bg)
+                .border(.thin).border_color(.accent)
+                .border_override(sem.badge_accent_border).overlay_border()
                 .child(elements.text(titan.command.Icon.corner_down_right.glyph())
-                    .icon(.corner_down_right).text_role(.small).text_color(.muted)
-                    .whitespace_nowrap())
-                .child(elements.text("Steer").text_role(.small).text_color(.muted)
-                .whitespace_nowrap()));
+                    .icon(.corner_down_right).icon_size(.small).text_role(.small)
+                    .text_color(.accent_text).whitespace_nowrap())
+                .child(elements.text("Steer").text_role(.small)
+                .text_color(.accent_text).whitespace_nowrap()));
             tag_tree.close();
             try titan.Tooltip.new(tag_id)
                 .text("Will be read after the current tool finishes")
@@ -2117,6 +2202,16 @@ pub const Queue = struct {
                 .color = .accent_text,
             });
         } else {
+            const sem = titan.themes.tokens_of(&ctx.options.theme);
+            var qtag_tree = elements.open(ctx);
+            try qtag_tree.lower(ctx, div().at(@src()).key(@backingInt(key)).tag("queued_tag")
+                .px(.xs).items_center().rounded(.group)
+                .bg(.surface).fill_override(sem.badge_neutral_bg)
+                .border(.thin).border_color(.border)
+                .border_override(sem.badge_neutral_border).overlay_border()
+                .child(elements.text("Queued").text_role(.small)
+                .text_color(.muted).whitespace_nowrap()));
+            qtag_tree.close();
             if (show_move) {
                 if (try q.draw_icon_action(
                     ctx,

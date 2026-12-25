@@ -163,17 +163,26 @@ fn draw_tabs(
     const body_width = @max(1, width);
     var tree = elements.open(ctx);
     defer tree.close();
-    // Top tab strip (switch tab, close tab, close panel).
-    try diff_view.strip_begin(ctx, .of(&ctx.metrics), "image_tabs");
+    // Keyboard stepping (←/→) and Escape close when viewing tabs.
+    var active_idx: usize = 0;
+    for (pipeline.tabs.items, 0..) |tab, idx| {
+        if (std.mem.eql(u8, tab.src, pipeline.panel)) {
+            active_idx = idx;
+            break;
+        }
+    }
+    const tab_count = pipeline.tabs.items.len;
     var switch_idx: ?usize = null;
     var close_idx: ?usize = null;
+    // Top tab strip (switch tab, close tab, #N/M badge, prev/next, close panel).
+    try diff_view.strip_begin(ctx, .of(&ctx.metrics), "image_tabs");
     for (pipeline.tabs.items, 0..) |tab, idx| {
         var label_buf: [256]u8 = undefined;
         const tab_id = try ctx.make_id(@src(), .{ .number = idx });
         try tree.lower(ctx, titan.components.Tab.new(
             pipeline.tab_name(&label_buf, tab.src),
             .{
-                .active = std.mem.eql(u8, tab.src, pipeline.panel),
+                .active = idx == active_idx,
                 .close_tag = "image_tab_close",
                 .join = if (idx == 0) .flush_left else .curved,
             },
@@ -185,13 +194,40 @@ fn draw_tabs(
         }
     }
     try tree.lower(ctx, div().w(.grow).h(.grow));
+    if (tab_count > 1) {
+        const sem = titan.themes.tokens_of(&ctx.options.theme);
+        var idx_buf: [24]u8 = undefined;
+        const idx_text = std.mem.print(
+            &idx_buf,
+            "#{d} / {d}",
+            .{ active_idx + 1, tab_count },
+        ) catch "";
+        try tree.lower(ctx, div().tag("image_index_badge").px(.xs).items_center().rounded(.group)
+            .bg(.surface).fill_override(sem.badge_neutral_bg)
+            .border(.thin).border_color(.border)
+            .border_override(sem.badge_neutral_border).overlay_border()
+            .child(text_of(idx_text).text_role(.small).text_color(.muted).whitespace_nowrap()));
+        if (try titan.IconButton.button(ctx, @src(), .chevron_left, .{
+            .tag = "image_prev",
+            .accessible_label = "Previous image",
+            .disabled = active_idx == 0,
+        })) {
+            switch_idx = active_idx -| 1;
+        }
+        if (try titan.IconButton.button(ctx, @src(), .chevron_right, .{
+            .tag = "image_next",
+            .accessible_label = "Next image",
+            .disabled = active_idx + 1 >= tab_count,
+        })) {
+            switch_idx = @min(tab_count - 1, active_idx + 1);
+        }
+    }
     if (try titan.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
         preview.shown = false;
         pipeline.panel_on = false;
         ctx.refresh(@src());
     }
     diff_view.strip_end(ctx);
-
     if (close_idx) |idx| {
         const src = pipeline.tabs.items[idx].src;
         var copy_buf: [ImagePipeline.SRC_BYTES_MAX]u8 = undefined;
@@ -283,6 +319,16 @@ fn draw_tabs(
     } else {
         try bar.lower(ctx, text_of(caption).text_role(.small).text_color(.muted)
             .whitespace_nowrap());
+    }
+    if (entry.width > 0 and entry.height > 0) {
+        var dim_buf: [32]u8 = undefined;
+        const dim_text = std.mem.print(
+            &dim_buf,
+            "{d}×{d}",
+            .{ entry.width, entry.height },
+        ) catch "";
+        try bar.lower(ctx, text_of(dim_text).tag("image_dims").text_role(.small)
+            .text_color(.faint_text).whitespace_nowrap());
     }
     try bar.lower(ctx, div().w(.grow).h(.grow));
     if (try titan.Button.wide(ctx, @src(), "Fit", .{ .variant = .subtle })) {

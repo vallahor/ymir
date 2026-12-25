@@ -1,0 +1,83 @@
+# Workbench v2 Lane 1B visual & interactive audit:
+# Shared Unified Composer (#3166) + Working/Steer/Queue stack + 2-Pane Model & Reasoning Popover
+# + Access/Policy Popover + Status Strip Popovers + Command Palette.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+fake-model anthropic claude-sonnet-4-6
+wait "claude-sonnet-4-6"
+agent {"type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"anthropic","id":"claude-opus-4-6","name":"Claude Opus 4.6","context_window":1000000},{"provider":"anthropic","id":"claude-sonnet-4-6","name":"Claude Sonnet 4.6","context_window":200000},{"provider":"openai-codex","id":"gpt-5.4","name":"GPT 5.4","context_window":400000},{"provider":"zai","id":"glm-4.7","name":"GLM 4.7","context_window":128000}]}}
+agent {"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"review","source":"extension","description":"Review current diff"},{"name":"skill:zig-lang","source":"skill","description":"Zig 0.18 core rules and idioms"},{"name":"skill:titan","source":"skill","description":"Titan L0-L5 design system components"}]}}
+
+# 1. Shared Unified Composer + 2-Pane Model Search & Reasoning Popover
+wait "Claude Sonnet 4.6"
+click "Claude Sonnet 4.6"
+wait "Filter models"
+wait "=Claude Opus 4.6"
+expect "=All"
+expect "=★ Pinned"
+expect "=Thinking"
+expect "=Deep analysis"
+expect "4 of 4 models"
+shot build/headless-shots/wbv2_1b_model_popover.png 250 320 960 560
+click "=high"
+agent-expect set_thinking 2000 "high"
+wait "· high"
+key escape
+wait-gone "=Claude Opus 4.6"
+
+# 2. Access / Execution Policy Popover
+click "Auto ▾"
+wait "=Execution & Access Policy"
+expect "=Read-only"
+expect "=Full access"
+expect "Sandbox & rules"
+shot build/headless-shots/wbv2_1b_policy_popover.png 520 460 720 420
+key escape
+wait-gone "=Execution & Access Policy"
+
+# 3. Slash Menu Popover with header & hint
+type "/re"
+wait "=Commands (/)"
+expect "=Enter / Tab to select"
+expect "Review current diff"
+shot build/headless-shots/wbv2_1b_slash_menu.png 260 540 880 350
+key escape
+key backspace
+key backspace
+key backspace
+
+# 4. Working Row + Pending Steer & Queue dashed pill stack
+type "Inspect composer layout"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Inspect composer layout"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Inspect composer layout"}],"timestamp":1761700000000}}
+wait "Working for"
+type "Follow-up queued prompt"
+key enter
+wait "=Queued"
+wait "=Send now"
+agent {"type":"queue_update","steering":["Mid-turn steer prompt"],"followUp":[]}
+wait "Mid-turn steer prompt"
+wait "=Steer"
+wait "=Back to queue"
+shot build/headless-shots/wbv2_1b_queue_stack.png 260 440 920 450
+
+# 5. Status Strip More pill bar + Skills popover
+click "<Ellipsis>" #2
+wait "Skills (0)"
+click "Skills (0)"
+wait "Manage skills…"
+shot build/headless-shots/wbv2_1b_status_more.png 260 440 920 450
+key escape
+wait-gone "Skills (0)"
+
+# 6. Command Palette (Cmd+K) with search icon, kbd hints, and footer
+key cmd+k
+wait "↑↓ navigate · ↵ run · Esc close"
+shot build/headless-shots/wbv2_1b_palette.png 320 60 760 540
+key escape
+wait-gone "↑↓ navigate · ↵ run · Esc close"
+quit
