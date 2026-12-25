@@ -8,11 +8,12 @@
 //! torn tail; the writer cuts it off at open. A damaged record in the middle is found at its
 //! first lookup (record checksum and `validate.validate`), dropped and lowered again.
 //!
-//! Threads: one writer thread appends the records that `enqueue` queues (a bounded queue: a full
-//! queue drops, or with `.wait_for_room` waits at most `ENQUEUE_WAITS_MAX` batches). A lookup copies
-//! the record out under the shared lock; the writer remaps the file only under the exclusive
-//! lock, so no reader reads an unmapped page. The index map changes only on the writer thread
-//! (and in `open`, before the thread starts); lookups change only atomic fields of an entry.
+//! Threads: one writer thread appends the records that `enqueue` queues (a bounded queue: a
+//! full queue drops, or with `.wait_for_room` waits at most `ENQUEUE_WAITS_MAX` batches). A
+//! lookup copies the record out under the shared lock; the writer remaps the file only under
+//! the exclusive lock, so no reader reads an unmapped page. The index map changes only on the
+//! writer thread (and in `open`, before the thread starts); lookups change only atomic fields
+//! of an entry.
 //! One process per checkout writes: the advisory lock on `code_ir.cache.lock` decides, and any
 //! other opener reads only.
 /// `code_ir.disk_cache.DiskCache` names the type where the module name alone is unclear.
