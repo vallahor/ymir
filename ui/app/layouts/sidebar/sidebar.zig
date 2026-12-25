@@ -136,9 +136,9 @@ const Sizes = struct {
         .search = 28,
         .action_button = kit.IconButton.DEFAULT_SIDE,
         .icon_tile = 16,
-        .subagent = 48,
+        .subagent = 40,
         .folder = 32,
-        .row = 30,
+        .row = 28,
         .reason = REASON_H,
         .divider = DIVIDER_H,
         .more = 30,
@@ -1816,8 +1816,10 @@ fn add_session(
     jump_n: *u32,
 ) std.mem.Allocator.Error!void {
     const entry = &app.sessions.items[index];
-    jump_n.* += 1;
-    if (entry.has_oracle) {
+    const assigns_jump = pinned or !session_pinned(app, index);
+    if (assigns_jump) jump_n.* += 1;
+    const row_jump: u32 = if (assigns_jump) jump_n.* else 0;
+    if (!pinned and entry.has_oracle) {
         try app.side.add(app.gpa, .{
             .line = .{ .btw = .{ .owner = index, .oracle = true } },
             .card = card,
@@ -1825,24 +1827,26 @@ fn add_session(
     }
     const st = row_status(app, index);
     var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
-    const has_reason = row_reason(app, index, st, &reason_buf).len > 0;
+    const has_reason = !pinned and row_reason(app, index, st, &reason_buf).len > 0;
     try app.side.add(app.gpa, .{
         .line = .{ .session = .{
             .index = index,
             .show_project = show_project,
             .pinned = pinned,
-            .jump_n = jump_n.*,
+            .jump_n = row_jump,
             .has_reason = has_reason,
         } },
         .card = card,
     });
-    if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
-        try app.side.add(app.gpa, .{
-            .line = .{ .btw = .{ .owner = index, .oracle = false } },
-            .card = card,
-        });
+    if (!pinned) {
+        if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
+            try app.side.add(app.gpa, .{
+                .line = .{ .btw = .{ .owner = index, .oracle = false } },
+                .card = card,
+            });
+        }
+        try add_children(app, arena, index, card);
     }
-    try add_children(app, arena, index, card);
 }
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
 /// and "Show N more", then No Project for loose folders
@@ -2071,7 +2075,6 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         var holds_current = false;
         var status: RowStatus = .idle;
         for (idxs) |s_idx| {
-            if (state_file.is_pinned(merged.pinned_sessions.items, app.session_id(s_idx))) continue;
             if (current == s_idx) holds_current = true;
             if (side.filter != .all) {
                 const st_row = row_status(app, s_idx);
@@ -4499,7 +4502,8 @@ fn assoc_chip_box(
     const pixels = ctx.metrics.unit == .pixel;
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const chip = div().with_id(hit.id).tag(tag).semantic(.button).items_center()
-        .px(if (pixels) .md else .none).py(if (pixels) .xs else .none)
+        .px(if (pixels) .md else .none).py(.none)
+        .h(if (pixels) .{ .fixed = ctx.metrics.px(17, 1) } else .fit)
         .bg(if (hit.hovered) .hover else .raised)
         .rounded(if (pixels) .field else .none)
         .child(elements.fmt_text("{s}", .{text}).text_role(.small).text_color(.accent_text)
@@ -4631,7 +4635,12 @@ fn draw_session(
         hasher.update(std.mem.asBytes(&clip));
         hasher.update(std.mem.asBytes(&row_gap));
         hasher.update(std.mem.asBytes(&sizes));
-        const cache_id = try ctx.make_id(@src(), .{ .text = session_id });
+        var pin_cache_buf: [TEXT_BYTES_MAX + 4]u8 = undefined;
+        const cache_key = if (session.pinned)
+            (std.mem.print(&pin_cache_buf, "p:{s}", .{session_id}) catch session_id)
+        else
+            session_id;
+        const cache_id = try ctx.make_id(@src(), .{ .text = cache_key });
         try titan.cached(ctx, .{
             .id = cache_id,
             .version = hasher.final(),
@@ -4657,17 +4666,22 @@ fn draw_session_body(
 ) Error!void {
     const index = session.index;
     const session_id = app.session_id(index);
+    var pin_key_buf: [TEXT_BYTES_MAX + 4]u8 = undefined;
+    const row_key = if (session.pinned)
+        (std.mem.print(&pin_key_buf, "p:{s}", .{session_id}) catch session_id)
+    else
+        session_id;
     const count = app.listed_subagent_count(index);
-    const fold_id = try ctx.make_id(@src(), .{ .text = session_id });
+    const fold_id = try ctx.make_id(@src(), .{ .text = row_key });
     // The fold target consumes its click before the enclosing row sees it.
-    if (count > 0) {
+    if (count > 0 and !session.pinned) {
         if ((try titan.element.interact(ctx, @src(), fold_id, .{ .tab = null })).clicked) {
             toggle_collapsed(app, session_id);
             ctx.refresh(@src());
         }
     }
     // The hover pin button, like the fold target, takes its click before the row.
-    const pin_id = try ctx.make_id(@src(), .{ .text = session_id });
+    const pin_id = try ctx.make_id(@src(), .{ .text = row_key });
     const pin_hit = try titan.element.interact(ctx, @src(), pin_id, .{ .tab = null });
     if (pin_hit.fired()) {
         try toggle_pin_session(app, index);
@@ -4680,8 +4694,8 @@ fn draw_session_body(
     const assoc_chip = assoc.format_chip(&assoc_chip_buf);
     var assoc_chip_id: titan.Id = .none;
     var assoc_chip_hit: titan.element.Interaction = .{ .id = .none };
-    if (assoc_chip.len > 0) {
-        assoc_chip_id = try ctx.make_id(@src(), .{ .text = session_id });
+    if (assoc_chip.len > 0 and !(ctx.metrics.unit == .pixel and session.pinned)) {
+        assoc_chip_id = try ctx.make_id(@src(), .{ .text = row_key });
         assoc_chip_hit = try titan.element.interact(ctx, @src(), assoc_chip_id, .{ .tab = null });
         if (assoc_chip_hit.clicked) {
             if (assoc.has_popover()) {
@@ -4734,7 +4748,7 @@ fn draw_session_body(
     }
     const renaming = app.side.rename.active_for(session_id);
     // A menu and its input belong to the session, not the slot in the latest listing.
-    const id = try ctx.make_id(@src(), .{ .text = session_id });
+    const id = try ctx.make_id(@src(), .{ .text = row_key });
     const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.clicked and !renaming and !assoc_chip_hit.clicked) {
         app.selected = index;
@@ -4751,7 +4765,10 @@ fn draw_session_body(
     const current = app.is_current(index);
     const cursor = index == app.selected and frame.focused;
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
-    const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
+    const tag = if (session.pinned)
+        (std.mem.print(&tag_buffer, "pinned_session_{d}", .{index}) catch unreachable)
+    else
+        (std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable);
     const parent_active = current and app.active_subagent_tab() != null;
     const selected = current and app.active_subagent_tab() == null and !app.btw_active();
     const look: kit.SideRow.Look = .{
@@ -4766,7 +4783,7 @@ fn draw_session_body(
         .gap(if (ctx.metrics.unit == .pixel) .none else .md);
     if (ctx.metrics.unit == .pixel) {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        row_el = row_el.rounded(.card);
+        row_el = row_el.rounded(.group);
         if (selected) {
             row_el = row_el.bg(.selection).fill_override(tokens.selection)
                 .border(.thin).border_color(.border)
@@ -4864,7 +4881,7 @@ fn draw_session_body(
     var room = if (show_detail) base_room - detail_width - gap else base_room;
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
     const arrow = kit.Chevron.icon_of(!is_subagents_collapsed(app, index));
-    const show_fold = count > 0;
+    const show_fold = count > 0 and !session.pinned;
     const fold_text = if (show_fold)
         std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
     else
@@ -4931,11 +4948,11 @@ fn draw_session_body(
         ctx.text_size(.small, assoc_chip).width + assoc_pad + gap
     else
         0;
-    const show_assoc = assoc_chip.len > 0 and
+    const show_assoc = assoc_chip.len > 0 and !(ctx.metrics.unit == .pixel and session.pinned) and
         (ctx.metrics.unit != .pixel or room - assoc_w >= min_title);
     if (show_assoc) room -= assoc_w;
     const s_meta = app.side.session_meta_of(session_id);
-    const model_text: []const u8 = if (ctx.metrics.unit == .pixel and s_meta != null)
+    const model_text: []const u8 = if (ctx.metrics.unit == .pixel and !session.pinned and s_meta != null)
         s_meta.?.model()
     else
         "";
@@ -4947,12 +4964,12 @@ fn draw_session_body(
     if (show_model) room -= model_w;
     var add_buf: [16]u8 = undefined;
     var del_buf: [16]u8 = undefined;
-    const add_str: []const u8 = if (ctx.metrics.unit == .pixel and s_meta != null and
+    const add_str: []const u8 = if (ctx.metrics.unit == .pixel and !session.pinned and s_meta != null and
         s_meta.?.diff_add > 0)
         std.mem.print(&add_buf, "+{d}", .{s_meta.?.diff_add}) catch ""
     else
         "";
-    const del_str: []const u8 = if (ctx.metrics.unit == .pixel and s_meta != null and
+    const del_str: []const u8 = if (ctx.metrics.unit == .pixel and !session.pinned and s_meta != null and
         s_meta.?.diff_del > 0)
         std.mem.print(&del_buf, "-{d}", .{s_meta.?.diff_del}) catch ""
     else
@@ -4970,7 +4987,7 @@ fn draw_session_body(
     const title_room = @max(@as(f32, 0), room);
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const shown = fit_text(ctx, .ui, title_or_id, title_room, &title_buffer);
-    const title_box_id = try ctx.make_id(@src(), .{ .text = session_id });
+    const title_box_id = try ctx.make_id(@src(), .{ .text = row_key });
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
     } else {
@@ -5757,7 +5774,8 @@ fn draw_child(
     const label_h = ctx.label_size(.{ .role = .small }, " ").height;
     const name_h = @max(label_h, sizes.subagent_arrow);
     const detail_lines: f32 = if (child.has_detail) 2 else 1;
-    const detail_h = ctx.label_size(.{ .role = .mono, .style = .stat }, "M").height;
+    const detail_role: titan.elements.TextRole = if (pixels) .small else .mono;
+    const detail_h = ctx.label_size(.{ .role = detail_role, .style = .stat }, "M").height;
     // The icon's ink centers on the title's capitals (align_icon_to_capital): the lines take
     // the same middle. The row starts on a whole pixel, so the band's snap is the same here.
     const title_slot: Rect = .{
@@ -5767,7 +5785,7 @@ fn draw_child(
         .height = label_h,
     };
     const title_band = ctx.cap_ink(.small, title_slot);
-    const detail_band = ctx.label_cap_ink(.{ .role = .mono, .style = .stat }, .{
+    const detail_band = ctx.label_cap_ink(.{ .role = detail_role, .style = .stat }, .{
         .height = detail_h,
     });
     const icon_middle = if (title_band) |band|
@@ -5797,7 +5815,7 @@ fn draw_child(
         div().at(@src()).flex_col().w(.grow).h(.{ .fixed = look.height }).overflow_x_hidden();
     if (pixels and (selected or hit.hovered)) {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        col_el = col_el.rounded(.card)
+        col_el = col_el.rounded(.round)
             .bg(if (selected) .selection else .hover)
             .fill_override(if (selected) tokens.selection else tokens.hover);
         if (selected) {

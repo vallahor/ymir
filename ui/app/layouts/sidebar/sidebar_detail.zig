@@ -352,12 +352,13 @@ pub fn draw(
     var bufs: DetailBuffers = .{};
     var detail = format_detail(snapshot, diff, base_color, &bufs);
     if (ctx.metrics.unit == .pixel and !diff.ready) detail.added = "";
-    const counts_w = (if (detail.added.len > 0) ctx.text_size(.mono, detail.added).width else 0) +
+    const detail_role: titan.elements.TextRole = if (ctx.metrics.unit == .pixel) .small else .mono;
+    const counts_w = (if (detail.added.len > 0) ctx.text_size(detail_role, detail.added).width else 0) +
         (if (detail.added.len > 0 and detail.deleted.len > 0) gap_run else 0) +
-        (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);
+        (if (detail.deleted.len > 0) ctx.text_size(detail_role, detail.deleted).width else 0);
     const badge_gap: f32 = if (detail.model_badge.len > 0) @max(gap_run, 4) else 0;
     const badge_w: f32 = if (detail.model_badge.len > 0)
-        ctx.text_size(.mono, detail.model_badge).width + badge_gap
+        ctx.text_size(detail_role, detail.model_badge).width + badge_gap
     else
         0;
     const base_status_room = @max(0, col_width - status_indent - counts_w);
@@ -387,13 +388,13 @@ pub fn draw(
         .gap_run = gap_run,
         .status = sidebar_mod.fit_text(
             ctx,
-            .mono,
+            detail_role,
             if (now.live) now.line else detail.status,
             status_room,
             &status_fit_buf,
         ),
         .now_detail = if (now.detail.len > 0)
-            sidebar_mod.fit_text(ctx, .mono, now.detail, detail_room, &detail_fit_buf)
+            sidebar_mod.fit_text(ctx, detail_role, now.detail, detail_room, &detail_fit_buf)
         else
             "",
         .now_detail_color = if (now.workflow_failed) .danger else .muted,
@@ -459,7 +460,7 @@ const Line = struct {
     }
 
     fn stat(bytes: []const u8, color: ColorToken) elements.Element {
-        return elements.text(bytes).text_role(.mono).type_style(.stat)
+        return elements.text(bytes).text_role(.small).type_style(.stat)
             .text_color(color.text_ink()).whitespace_nowrap();
     }
 };

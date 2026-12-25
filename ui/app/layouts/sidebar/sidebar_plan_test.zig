@@ -134,18 +134,18 @@ test "state sidebar: pins" {
     _ = try state_file.toggle_pin(gpa, &s.pinned_sessions, "/s/a/x0");
     _ = try state_file.toggle_pin(gpa, &s.pinned_sessions, "/s/gone/q"); // not listed: skipped
     const p = try sidebar_plan.plan(arena, &s, &projects, .{ .launch_dir = "a" });
-    // The pinned sessions in pin order, then the pinned project first; a pinned session is not
-    // also in its project.
+    // The pinned sessions in pin order, then the pinned project first; pinned sessions also stay
+    // in their project groups for nested workflows/subagents while jump_list stays deduplicated.
     try testing.expectEqual(2, p.pins.len);
     try testing.expectEqualStrings("/s/b/y0", path(&projects, p.pins[0]));
     try testing.expectEqualStrings("/s/a/x0", path(&projects, p.pins[1]));
     try testing.expectEqual(2, p.projects[0].project);
     try testing.expect(p.projects[0].pinned);
-    try testing.expectEqual(0, p.projects[1].rows.len);
+    try testing.expectEqual(1, p.projects[1].rows.len);
     var jump: std.ArrayList(SettledRef) = .empty;
     defer jump.deinit(gpa);
     const listed = try jump_of(p, &jump);
-    try testing.expectEqual(4, listed.len); // Pinned first, then c
+    try testing.expectEqual(4, listed.len); // Pinned first, then c (no duplicates)
     try testing.expectEqualStrings("/s/b/y0", path(&projects, listed[0]));
 }
 

@@ -517,7 +517,6 @@ pub fn plan(
 
         var candidates: std.ArrayList(u32) = .empty;
         for (project.sessions, 0..) |session, session_index| {
-            if (lookup.pinned.contains(session.path)) continue;
             if (lookup.left_out(input, session)) continue;
             try candidates.append(arena, @intCast(session_index));
         }
@@ -554,7 +553,6 @@ pub fn plan(
     for (projects, 0..) |project, project_index| {
         if (!is_loose(state, input, project_index, project.cwd)) continue;
         for (project.sessions, 0..) |session, session_index| {
-            if (lookup.pinned.contains(session.path)) continue;
             if (lookup.left_out(input, session)) continue;
             try loose.append(arena, .{
                 .project = @intCast(project_index),
@@ -594,10 +592,19 @@ pub fn jump_list(
     try out.appendSlice(gpa, the_plan.pins);
     for (the_plan.projects) |rows| {
         for (rows.rows) |session| {
-            try out.append(gpa, .{ .project = rows.project, .session = session });
+            const ref: SettledRef = .{ .project = rows.project, .session = session };
+            const in_pins = for (the_plan.pins) |p| {
+                if (p.project == ref.project and p.session == ref.session) break true;
+            } else false;
+            if (!in_pins) try out.append(gpa, ref);
         }
     }
-    try out.appendSlice(gpa, the_plan.loose.rows);
+    for (the_plan.loose.rows) |ref| {
+        const in_pins = for (the_plan.pins) |p| {
+            if (p.project == ref.project and p.session == ref.session) break true;
+        } else false;
+        if (!in_pins) try out.append(gpa, ref);
+    }
 }
 
 /// Cmd+Shift+[ and Cmd+Shift+]: the index in jump (the drawn order) of the row before or after
