@@ -3327,8 +3327,8 @@ fn code_ir_fetch(
     builtin: grammars.Builtin,
     stop: Stop,
 ) Allocator.Error!?CodeIrFetched {
-    const fetched = (try code_ir_fetch_buffer(scout, arena, plan, parser, src, builtin, stop)) orelse
-        return null;
+    const fetch = code_ir_fetch_buffer(scout, arena, plan, parser, src, builtin, stop);
+    const fetched = (try fetch) orelse return null;
     if (scout.store) |store| code_ir_index(store, scout.io, src.path, fetched.buffer);
     return fetched;
 }
@@ -3546,9 +3546,9 @@ pub const CodeIrSource = struct {
         const file_stop: Stop = stop orelse .{ .io = self.scout.io };
         const parser = &self.parsers[worker];
         const plan = self.plan;
+        const fetch = code_ir_fetch(self.scout, arena, plan, parser, src, builtin, file_stop);
         // A fetch error (no memory, a stop) falls back to the parse of the caller.
-        const fetched = code_ir_fetch(self.scout, arena, plan, parser, src, builtin, file_stop) catch
-            return null;
+        const fetched = fetch catch return null;
         const result = fetched orelse return null;
         return result.buffer;
     }

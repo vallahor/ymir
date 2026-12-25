@@ -2739,7 +2739,8 @@ fn file_imports(
                     config,
                     stop,
                 );
-                const diffs = repo_query.rows_diffs([]const universal.ImportRow, parsed.rows, found);
+                const ImportRows = []const universal.ImportRow;
+                const diffs = repo_query.rows_diffs(ImportRows, parsed.rows, found);
                 source.note_shadow(diffs);
                 return parsed;
             }
@@ -2938,7 +2939,8 @@ fn extract_calls_with_parser(
     const from_ir = (try ir_calls_result(arena, buffer, path, source, filter, want)) orelse
         return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
     if (!ir_source.shadow) return from_ir;
-    const parsed = try extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
+    const parsed =
+        try extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
     const place_diffs = callee_place_diffs(source, parsed.rows, from_ir.rows);
     ir_source.note_shadow(calls_result_diffs(parsed, from_ir) +| place_diffs);
     return parsed;
@@ -3002,7 +3004,8 @@ fn ir_calls_rows(
             if (flags.refs_truncated) return null;
             const all = try materialize.refs(arena, view, source);
             result.refs = try refs_named(arena, all, want.ref_names, &extra_names);
-            if (want.highlighter != null and refs_need_types(result.refs, result.facts, want.index)) {
+            const need_types = refs_need_types(result.refs, result.facts, want.index);
+            if (want.highlighter != null and need_types) {
                 result.facts.typed = typed_all;
             }
             return result;
@@ -3104,12 +3107,12 @@ fn calls_result_diffs(parsed: CallsFallbackResult, ir: CallsFallbackResult) u32 
     diffs +|= defs_diffs(parsed.defs, ir.defs);
     diffs +|= repo_query.rows_diffs([]const universal.CallRow, parsed.rows, ir.rows);
     diffs +|= repo_query.rows_diffs([]const universal.RefRow, parsed.refs, ir.refs);
-    const facts_parsed = parsed.facts;
-    const facts_ir = ir.facts;
-    diffs +|= repo_query.rows_diffs([]const universal.ImportRow, facts_parsed.imports, facts_ir.imports);
-    diffs +|= repo_query.rows_diffs([]const universal.Binding, facts_parsed.bindings, facts_ir.bindings);
-    diffs +|= repo_query.rows_diffs([]const universal.TypedName, facts_parsed.typed, facts_ir.typed);
-    diffs +|= repo_query.rows_diffs([]const universal.FileAlias, facts_parsed.aliases, facts_ir.aliases);
+    const a = parsed.facts;
+    const b = ir.facts;
+    diffs +|= repo_query.rows_diffs([]const universal.ImportRow, a.imports, b.imports);
+    diffs +|= repo_query.rows_diffs([]const universal.Binding, a.bindings, b.bindings);
+    diffs +|= repo_query.rows_diffs([]const universal.TypedName, a.typed, b.typed);
+    diffs +|= repo_query.rows_diffs([]const universal.FileAlias, a.aliases, b.aliases);
     return diffs;
 }
 
