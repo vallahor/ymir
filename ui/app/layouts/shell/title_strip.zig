@@ -640,7 +640,10 @@ fn draw_cm_expand_popover(ctx: *Context, cm: *CmExpandState) Error!void {
         .width(pop_w)
         .height(pop_h)
         .begin(ctx, @src(), anchor, &cm.open);
-    if (res.card == null) return;
+    if (res.card == null) {
+        cm.overlay_id = .none;
+        return;
+    }
     defer res.end(ctx);
     cm.overlay_id = res.card.?;
 

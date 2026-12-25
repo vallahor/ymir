@@ -1791,10 +1791,11 @@ fn side_subagents(
     return app.side.forest_cache.slice();
 }
 
-/// A session the filter keeps: the open one and the running ones.
+/// A session the filter keeps: the open one, running ones, and unread ones.
 fn kept(app: *const App, index: u32, current: ?u32) bool {
     if (current == index) return true;
-    return app.sessions.items[index].status == .running;
+    const status = row_status(app, index);
+    return status == .running or status == .unread;
 }
 
 /// A subagent in the open session's roster belongs under its owner, not in the flat page too.
@@ -2830,8 +2831,8 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     side_drag(app, ctx);
     app.side.hover_card.active = false;
     app.side.assoc_popover.chip_hovered = false;
-    // Exact symmetric 6px left == 6px right inset in pixel mode: 2px body (.xs) + 4px card (.sm).
-    const padding: titan.metrics.Space = if (cells) .none else .xs;
+    // Exact symmetric 6px left == 6px right inset in pixel mode for all body children.
+    const padding: titan.metrics.Space = if (cells) .none else .toolbar_pad;
     const pad: f32 = @floatFromInt(ctx.metrics.space(padding));
     // A side card in cells has its line at its right.
     const border: f32 = if (cells) @floatFromInt(ctx.metrics.border(.thin)) else 0;
@@ -2906,11 +2907,16 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     sync_status_more_usage(app, ctx);
     try draw_target_menu(app, ctx);
     try draw_ctx_menu(app, ctx);
-    if (try draw_update_popover_post(app, ctx)) return;
     if (app.side.ctx_menu.open or app.cleanup.open or app.quit_dialog.open or
         app.end_session.open or app.held_mail.open or app.drafts_dialog.open or
         app.layout_dialog.open or app.side.drag.dragging)
     {
+        app.side.update.popover_open = false;
+        app.side.update.overlay_id = .none;
+        app.side.assoc_popover.close();
+        return;
+    }
+    if (try draw_update_popover_post(app, ctx)) {
         app.side.assoc_popover.close();
         return;
     }
@@ -2950,7 +2956,10 @@ fn draw_update_popover_post(app: *App, ctx: *Context) Error!bool {
         .width(pop_w)
         .height(pop_h)
         .begin(ctx, @src(), anchor, &upd.popover_open);
-    if (res.card == null) return false;
+    if (res.card == null) {
+        upd.overlay_id = .none;
+        return false;
+    }
     defer res.end(ctx);
     upd.overlay_id = res.card.?;
 
@@ -3944,9 +3953,8 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
         y += height;
         if (item.card and card == null) {
             const has_pane_border = ctx.options.theme.rgba(.pane_border).a != 0;
-            const card_px: titan.metrics.Space = if (pixels) .sm else .none;
             card = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_col()
-                .w(.{ .percent = 1 }).px(card_px)
+                .w(.{ .percent = 1 })
                 .bg(if (pixels and !has_pane_border) .none else side_card_color(ctx))
                 .rounded(if (pixels) .card else .round));
             if (at == first and card_lead > 0) try kit.Gap.put_h(ctx, @src(), card_lead);
@@ -4808,7 +4816,7 @@ fn draw_session_body(
     // The title takes the room the icon, the project and the age leave, with a gap after
     // each box before it and before the age.
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
-    const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
+    const inset: f32 = 0;
     const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
     const min_title: f32 = ctx.metrics.px(64, 8);
     const pill_pad: f32 = if (ctx.metrics.unit == .pixel)

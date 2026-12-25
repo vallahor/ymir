@@ -3667,7 +3667,7 @@ test "sidebar workbench v2: project profile lock, gear settings, pinned collapse
     const sidebar = @import("sidebar.zig");
     var s = try Screen.init();
     defer s.deinit();
-    s.app.panels.sidebar_w = 320;
+    s.app.panels.sidebar_w = 340;
     try s.app.set_sessions(&.{
         .{ .id = "s_1", .title = "Fix #42 parser", .status = .running },
         .{ .id = "s_2", .title = "Failed build", .status = .idle },
@@ -3686,7 +3686,7 @@ test "sidebar workbench v2: project profile lock, gear settings, pinned collapse
     );
     try s.frame();
 
-    // Verify 6px scroll padding, Needs attention strip, project lock, and update badge.
+    // Verify symmetric 6px scroll padding on Needs attention & Pinned, project lock, and update badge.
     try T.expect(s.shown("needs_attention_strip"));
     try T.expect(s.shown("waiting_on_you"));
     try T.expect(s.shown("pinned"));
@@ -3694,6 +3694,12 @@ test "sidebar workbench v2: project profile lock, gear settings, pinned collapse
     try T.expect(s.shown("project_lock_0"));
     try T.expect(s.shown("session_dot_0"));
     try T.expect(s.shown("side_update_btn"));
+    const sb = s.ctx.box_of(s.ctx.find_tag("sidebar").?).?;
+    const na = s.ctx.box_of(s.ctx.find_tag("needs_attention_strip").?).?;
+    try T.expectApproxEqAbs(@as(f32, 6), na.x - sb.x, 1.0);
+    try T.expectApproxEqAbs(@as(f32, 6), (sb.x + sb.width) - (na.x + na.width), 1.0);
+    const pn = s.ctx.box_of(s.ctx.find_tag("pinned").?).?;
+    try T.expectApproxEqAbs(@as(f32, 6), pn.x - sb.x, 1.0);
     try T.expect(std.mem.find(u8, s.t.recorded(), "Neon") != null);
     try T.expect(std.mem.find(u8, s.t.recorded(), "+42") != null);
     try T.expect(std.mem.find(u8, s.t.recorded(), "-7") != null);
@@ -3724,7 +3730,29 @@ test "sidebar workbench v2: project profile lock, gear settings, pinned collapse
     try s.click("side_update_install");
     try T.expect(s.app.side.update.take_install_request());
     try T.expect(!s.shown("side_update_popover"));
+    try T.expectEqual(titan.Id.none, s.app.side.update.overlay_id);
 
+    // Opening a modal dialog closes the update popover so it never floats above modals.
+    s.app.side.update.set(.available, "v0.9.4", "2h ago", "Notes");
+    try s.frame();
+    try s.click("side_update_btn");
+    try T.expect(s.shown("side_update_popover"));
+    s.app.quit_dialog.open = true;
+    try s.frame();
+    try T.expect(!s.app.side.update.popover_open);
+    try T.expectEqual(titan.Id.none, s.app.side.update.overlay_id);
+    try T.expect(!s.shown("side_update_popover"));
+    s.app.quit_dialog.open = false;
+    try s.frame();
+
+    // Active+unread eye filter keeps both running and unread idle sessions.
+    s.app.sessions.items[1].failed = false;
+    s.app.sessions.items[1].unread = true;
+    s.app.side.active_only = true;
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Failed build") != null);
+    s.app.side.active_only = false;
+    try s.frame();
     // Hiding the sidebar while update popover is open closes it cleanly without spinning.
     try s.click("side_update_btn");
     try T.expect(s.shown("side_update_popover"));
