@@ -8,6 +8,7 @@ pub const binary_fuse = @import("binary_fuse.zig");
 pub const builder = @import("builder.zig");
 pub const validate = @import("validate.zig");
 pub const materialize = @import("materialize.zig");
+pub const query_eval = @import("query_eval.zig");
 pub const lower_v0 = @import("lower_v0.zig");
 pub const lower_approx = @import("lower_approx.zig");
 pub const disk_cache = @import("disk_cache.zig");

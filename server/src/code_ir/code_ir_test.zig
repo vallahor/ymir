@@ -1616,3 +1616,368 @@ test "code_ir: fill_zone folds patched line and test_block bounds" {
 fn assert_worker(worker: u32) void {
     std.debug.assert(worker < Prewarm.WORKERS_MAX);
 }
+
+const query_eval = @import("query_eval.zig");
+
+test "code_ir: select_tag_simd equals the scalar scan on seeded tags" {
+    var prng: std.Random.DefaultPrng = .init(0x5eed_c0de);
+    const random = prng.random();
+    const sizes = [_]u32{ 0, 1, 7, 31, 32, 33, 63, 64, 65, 1000 };
+    var tags: [1000]CodeIr.Tag = undefined;
+    var simd_out: [1000]u32 = undefined;
+    var scalar_out: [1000]u32 = undefined;
+    for (sizes) |size| {
+        for (0..4) |round| {
+            for (tags[0..size]) |*tag| {
+                // Round 0 is sparse: few nodes have the wanted tag.
+                const raw = if (round == 0 and random.boolean())
+                    0
+                else
+                    random.uintLessThan(u8, CodeIr.TAG_COUNT);
+                tag.* = @fromBackingInt(raw);
+            }
+            inline for (comptime std.enums.values(CodeIr.Tag)) |wanted| {
+                const simd = materialize.select_tag_simd(tags[0..size], wanted, &simd_out);
+                const scalar = materialize.select_tag_scalar(tags[0..size], wanted, &scalar_out);
+                try testing.expectEqual(scalar, simd);
+                try testing.expectEqualSlices(u32, scalar_out[0..scalar], simd_out[0..simd]);
+            }
+        }
+    }
+}
+
+const EVAL_NAMES = [_][]const u8{ "alpha", "beta", "gamma", "delta", "alphabet" };
+const EVAL_LINE = "abcdefghi\n";
+
+/// Patches of `build_eval_buffer`: none, or one `.line` on a def, one `.test_block` on a ref
+/// and one `.callee` on a call.
+const EvalPatches = enum { none, line_test_callee };
+
+/// A buffer with `count` leaves, one per line, whose tags cycle over the six row tags.
+fn build_eval_buffer(
+    gpa: std.mem.Allocator,
+    content: []const u8,
+    count: u32,
+    patches_kind: EvalPatches,
+    test_known: bool,
+) ![]align(8) u8 {
+    var b: Builder = .empty;
+    defer b.deinit(gpa);
+    var ids: [EVAL_NAMES.len]CodeIr.StringId = undefined;
+    for (EVAL_NAMES, &ids) |name, *id| id.* = try b.intern(gpa, name);
+    const patched_callee = try b.intern(gpa, "zeta.alpha");
+    var patches: [3]builder_mod.Patch = undefined;
+    var patch_count: usize = 0;
+    var patched = [_]bool{ false, false, false };
+    for (0..count) |index| {
+        const i: u32 = @intCast(index);
+        const start: u32 = i * @as(u32, EVAL_LINE.len);
+        const name = ids[i % ids.len];
+        const other: CodeIr.StringId = if (i % 3 == 0) .empty else ids[(i + 1) % ids.len];
+        const node: u32 = switch (i % 6) {
+            0 => blk: {
+                const extra = try b.add_extra(gpa, &.{ start + 9, start, 4, 0 });
+                break :blk try b.leaf(gpa, .{
+                    .tag = .def,
+                    .sub = @intCast((i / 6) % 2),
+                    .name = name,
+                    .start_byte = start,
+                    .end_byte = start + 9,
+                    .data = .{ .a = i + 1 + i % 4, .b = @backingInt(extra) },
+                });
+            },
+            1 => try b.leaf(gpa, .{
+                .tag = .ref,
+                .sub = @intCast((i / 6) % 3),
+                .name = name,
+                .start_byte = start + 1,
+                .end_byte = start + 3,
+                .data = .{ .a = @backingInt(other) },
+            }),
+            2 => try b.leaf(gpa, .{
+                .tag = .call,
+                .name = name,
+                .start_byte = start,
+                .end_byte = start + 4,
+                .data = .{
+                    .a = @backingInt(other),
+                    .b = @backingInt(CodeIr.NodeIndex.none),
+                },
+            }),
+            3 => try b.leaf(gpa, .{
+                .tag = .import,
+                .name = name,
+                .start_byte = start,
+                .end_byte = start + 5,
+                .data = .{ .a = @backingInt(other) },
+            }),
+            4 => try b.leaf(gpa, .{
+                .tag = .string,
+                .start_byte = start,
+                .end_byte = start + 3,
+                .data = .{ .a = @backingInt(name), .b = start + 3 },
+            }),
+            else => try b.leaf(gpa, .{
+                .tag = .comment,
+                .sub = @intCast((i / 6) % 3),
+                .start_byte = start + 2,
+                .end_byte = start + 7,
+                .data = .{ .a = start + 7 },
+            }),
+        };
+        if (patches_kind == .none or i < 6) continue;
+        const slot: usize = switch (i % 6) {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            else => continue,
+        };
+        if (patched[slot]) continue;
+        patched[slot] = true;
+        patches[patch_count] = switch (slot) {
+            0 => .{ .node = node, .field = .line, .value = .number, .a = 99 },
+            1 => .{ .node = node, .field = .test_block, .value = .number, .a = 1 },
+            else => .{
+                .node = node,
+                .field = .callee,
+                .value = .string,
+                .a = @backingInt(patched_callee),
+            },
+        };
+        patch_count += 1;
+    }
+    try b.mark_test_ranges(gpa, &.{.{ 5, 9 }});
+    return b.finish(gpa, .{
+        .frontend = .lower_v0,
+        .flags = .{ .proved = true, .test_known = test_known },
+        .schema_hash = 1,
+        .grammar_hash = 2,
+        .content = content,
+        .patches = patches[0..patch_count],
+    });
+}
+
+fn eval_content(gpa: std.mem.Allocator, count: u32) ![]u8 {
+    const content = try gpa.alloc(u8, count * EVAL_LINE.len);
+    for (0..count) |index| @memcpy(content[index * EVAL_LINE.len ..][0..EVAL_LINE.len], EVAL_LINE);
+    return content;
+}
+
+/// The reference check of one predicate on one materialized row.
+fn row_passes(comptime Row: type, row: Row, predicate: query_eval.Predicate) bool {
+    switch (predicate.column) {
+        .name => {
+            if (@hasField(Row, "target")) return query_eval.string_passes(predicate, row.target);
+            if (@hasField(Row, "name")) return query_eval.string_passes(predicate, row.name);
+            unreachable;
+        },
+        .callee, .resolved_callee => {
+            if (!@hasField(Row, "callee")) unreachable;
+            if (predicate.column == .resolved_callee and row.resolved_callee.len > 0) {
+                return query_eval.string_passes(predicate, row.resolved_callee);
+            }
+            return query_eval.string_passes(predicate, row.callee);
+        },
+        .alias => {
+            if (!@hasField(Row, "alias")) unreachable;
+            return query_eval.string_passes(predicate, row.alias);
+        },
+        .kind => {
+            if (!@hasField(Row, "kind")) unreachable;
+            return query_eval.string_passes(predicate, @tagName(row.kind));
+        },
+        .line, .end_line => {
+            const value: i64 = if (predicate.column == .line) row.line else blk: {
+                if (!@hasField(Row, "end_line")) unreachable;
+                break :blk row.end_line;
+            };
+            return switch (predicate.op) {
+                .eq_int => value == predicate.int,
+                .ne_int => value != predicate.int,
+                .gt_int => value > predicate.int,
+                .lt_int => value < predicate.int,
+                .ge_int => value >= predicate.int,
+                .le_int => value <= predicate.int,
+                else => unreachable,
+            };
+        },
+        .test_block => {
+            if (!@hasField(Row, "test_block")) unreachable;
+            const value: ?bool = row.test_block;
+            return switch (predicate.op) {
+                .eq_bool => value != null and value.? == predicate.boolean,
+                .ne_bool => value == null or value.? != predicate.boolean,
+                .is_null => value == null,
+                .not_null => value != null,
+                else => unreachable,
+            };
+        },
+    }
+}
+
+fn full_rows(
+    comptime tag: CodeIr.Tag,
+    arena: std.mem.Allocator,
+    view: CodeIr.View,
+    source: materialize.SourceView,
+) ![]materialize.RowOf(tag) {
+    return switch (tag) {
+        .def => materialize.symbols(arena, view, source),
+        .call => materialize.calls(arena, view, source),
+        .import => materialize.imports(arena, view, source),
+        .ref => materialize.refs(arena, view, source),
+        .string => materialize.strings(arena, view, source),
+        .comment => materialize.comments(arena, view, source),
+        else => unreachable,
+    };
+}
+
+/// `select` then `rows_at` gives the rows of the full materialization that pass, byte for
+/// byte, for each supported predicate set of each row tag.
+fn expect_late_parity(
+    arena: std.mem.Allocator,
+    view: CodeIr.View,
+    source: materialize.SourceView,
+    sets: []const []const query_eval.Predicate,
+) !void {
+    inline for (.{ .def, .call, .import, .ref, .string, .comment }) |tag| {
+        const Row = materialize.RowOf(tag);
+        const all = try full_rows(tag, arena, view, source);
+        sets: for (sets) |set| {
+            for (set) |predicate| {
+                if (!query_eval.supports(tag, predicate)) continue :sets;
+            }
+            var want: std.ArrayList(Row) = .empty;
+            rows: for (all) |row| {
+                for (set) |predicate| {
+                    if (!row_passes(Row, row, predicate)) continue :rows;
+                }
+                try want.append(arena, row);
+            }
+            const nodes = try query_eval.select(arena, view, source, tag, set, null);
+            const got = try materialize.rows_at(tag, arena, view, source, nodes);
+            try testing.expectEqualDeep(want.items, got);
+        }
+    }
+}
+
+test "code_ir: late materialization equals the filtered full rows" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const count: u32 = 120;
+    const content = try eval_content(arena, count);
+    const source: materialize.SourceView = .{ .path = "eval.zig", .content = content };
+    var names: std.hash_map.String(void) = .empty;
+    try names.put(arena, "beta", {});
+    try names.put(arena, "zeta.alpha", {});
+    const P = query_eval.Predicate;
+    const sets = [_][]const P{
+        &.{},
+        &.{.{ .column = .name, .op = .eq_str, .str = "alpha" }},
+        &.{.{ .column = .name, .op = .in_str_set, .str_set = &names }},
+        &.{.{ .column = .name, .op = .not_in_str_set, .str_set = &names }},
+        &.{.{ .column = .name, .op = .prefix, .str = "alpha" }},
+        &.{.{ .column = .name, .op = .not_suffix, .str = "ta" }},
+        &.{.{ .column = .name, .op = .icontains, .str = "PHA" }},
+        &.{.{ .column = .name, .op = .not_contains, .str = "mm" }},
+        &.{.{ .column = .kind, .op = .eq_str, .str = "use" }},
+        &.{.{ .column = .kind, .op = .ne_str, .str = @tagName(materialize.def_kind(0)) }},
+        &.{.{ .column = .line, .op = .gt_int, .int = 40 }},
+        &.{.{ .column = .line, .op = .le_int, .int = 7 }},
+        &.{.{ .column = .line, .op = .ne_int, .int = 7 }},
+        &.{.{ .column = .line, .op = .eq_int, .int = 99 }},
+        &.{.{ .column = .line, .op = .ge_int, .int = 1000 }},
+        &.{.{ .column = .line, .op = .lt_int, .int = 0 }},
+        &.{.{ .column = .end_line, .op = .ge_int, .int = 50 }},
+        &.{.{ .column = .test_block, .op = .eq_bool, .boolean = false }},
+        &.{.{ .column = .test_block, .op = .ne_bool, .boolean = false }},
+        &.{.{ .column = .test_block, .op = .is_null }},
+        &.{.{ .column = .callee, .op = .eq_str, .str = "zeta.alpha" }},
+        &.{.{ .column = .callee, .op = .eq_str, .str = "alpha" }},
+        &.{.{ .column = .resolved_callee, .op = .eq_str, .str = "zeta.alpha" }},
+        &.{.{ .column = .resolved_callee, .op = .prefix, .str = "be" }},
+        &.{.{ .column = .alias, .op = .is_null }},
+        &.{.{ .column = .alias, .op = .eq_str, .str = "gamma" }},
+        &.{
+            .{ .column = .test_block, .op = .eq_bool, .boolean = false },
+            .{ .column = .kind, .op = .eq_str, .str = "use" },
+            .{ .column = .name, .op = .in_str_set, .str_set = &names },
+        },
+        &.{
+            .{ .column = .kind, .op = .eq_str, .str = @tagName(materialize.def_kind(0)) },
+            .{ .column = .line, .op = .gt_int, .int = 30 },
+        },
+    };
+    for ([_]EvalPatches{ .none, .line_test_callee }) |patches_kind| {
+        for ([_]bool{ true, false }) |test_known| {
+            const buffer = try build_eval_buffer(gpa, content, count, patches_kind, test_known);
+            defer gpa.free(buffer);
+            try validate.validate(gpa, buffer);
+            const view: CodeIr.View = .init(buffer);
+            try testing.expectEqual(patches_kind != .none, query_eval.has_patch(view, .line));
+            try testing.expectEqual(patches_kind != .none, query_eval.has_patch(view, .callee));
+            try expect_late_parity(arena, view, source, &sets);
+        }
+    }
+    // The patches reached the rows that the parity compared.
+    const buffer = try build_eval_buffer(gpa, content, count, .line_test_callee, true);
+    defer gpa.free(buffer);
+    const view: CodeIr.View = .init(buffer);
+    const lines = try query_eval.select(arena, view, source, .def, &.{
+        .{ .column = .line, .op = .eq_int, .int = 99 },
+    }, null);
+    try testing.expectEqual(1, lines.len);
+    var stats: query_eval.Stats = .{};
+    const callees = try query_eval.select(arena, view, source, .call, &.{
+        .{ .column = .callee, .op = .eq_str, .str = "zeta.alpha" },
+    }, &stats);
+    try testing.expectEqual(1, callees.len);
+    try testing.expectEqual(1, stats.patch_evals);
+}
+
+test "code_ir: a dictionary predicate runs once per distinct string" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const count: u32 = 1200;
+    const content = try eval_content(arena, count);
+    const source: materialize.SourceView = .{ .path = "eval.zig", .content = content };
+    const buffer = try build_eval_buffer(gpa, content, count, .none, true);
+    defer gpa.free(buffer);
+    const view: CodeIr.View = .init(buffer);
+    const strings = query_eval.string_count(view);
+    try testing.expect(strings < view.node_count() / 100);
+    var stats: query_eval.Stats = .{};
+    const nodes = try query_eval.select(arena, view, source, .ref, &.{
+        .{ .column = .name, .op = .eq_str, .str = "alpha" },
+        .{ .column = .test_block, .op = .eq_bool, .boolean = false },
+    }, &stats);
+    try testing.expectEqual(strings, stats.dict_evals);
+    try testing.expectEqual(0, stats.patch_evals);
+    try testing.expect(nodes.len > 0);
+    for (nodes) |node| try testing.expectEqualStrings("alpha", view.string(view.names[node]));
+}
+
+test "code_ir: fuse_excludes proves an absent def name and keeps a present one" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const content = try eval_content(arena_state.allocator(), 60);
+    const buffer = try build_eval_buffer(gpa, content, 60, .none, true);
+    defer gpa.free(buffer);
+    const view: CodeIr.View = .init(buffer);
+    for (EVAL_NAMES) |name| try testing.expect(!query_eval.fuse_excludes(view, &.{name}));
+    try testing.expect(!query_eval.fuse_excludes(view, &.{ "nowhere_name", "gamma" }));
+    try testing.expect(!query_eval.fuse_excludes(view, &.{""}));
+    try testing.expect(!query_eval.fuse_excludes(view, &.{}));
+    const absent = [_][]const u8{ "nowhere_name_1", "nowhere_name_2", "nowhere_name_3" };
+    var excluded: u32 = 0;
+    for (absent) |name| {
+        if (query_eval.fuse_excludes(view, &.{name})) excluded += 1;
+    }
+    // A binary fuse filter has rare false positives: most absent names are excluded.
+    try testing.expect(excluded >= 2);
+}

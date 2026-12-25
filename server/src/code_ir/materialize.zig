@@ -298,6 +298,15 @@ fn enum_of(comptime E: type, sub: u8) E {
     return @fromBackingInt(@as(std.meta.Tag(E), @intCast(sub)));
 }
 
+/// The `kind` text of a def or ref row with this sub value.
+pub fn kind_name(tag: Tag, sub: u8) []const u8 {
+    return switch (tag) {
+        .def => @tagName(def_kind(sub)),
+        .ref => @tagName(enum_of(@FieldType(universal.RefRow, "kind"), sub)),
+        .file, .import, .binding, .alias, .typed, .call, .string, .comment => unreachable,
+    };
+}
+
 /// The line that holds `byte`, trimmed of spaces, tabs and '\r'; "" past the end.
 pub fn line_text_at(source: []const u8, byte: u32) []const u8 {
     if (byte >= source.len) return "";
@@ -314,6 +323,9 @@ pub const NodeIterator = struct {
     tag: Tag,
     order: []const u32,
     index: u32 = 0,
+    /// Pre-order scan: the bits of the block at `block_start` whose tag is `tag`.
+    mask: u32 = 0,
+    block_start: u32 = 0,
 
     pub fn init(view: View, tag: Tag) NodeIterator {
         return .{ .view = view, .tag = tag, .order = view.order(tag) };
@@ -325,16 +337,66 @@ pub const NodeIterator = struct {
             defer it.index += 1;
             return it.order[it.index];
         }
-        while (it.index < it.view.node_count()) {
-            const node = it.index;
-            it.index += 1;
-            if (it.view.tags[node] == it.tag) return node;
+        const node_count = it.view.node_count();
+        while (it.mask == 0) {
+            if (it.index >= node_count) return null;
+            it.block_start = it.index;
+            it.mask = tag_mask(it.view.tags, it.tag, it.index);
+            it.index += @min(TAG_BLOCK, node_count - it.index);
         }
-        return null;
+        const bit: u32 = @ctz(it.mask);
+        it.mask &= it.mask - 1;
+        return it.block_start + bit;
     }
 };
 
-fn count_of(view: View, tag: Tag) u32 {
+/// The tags that one vector compare reads.
+pub const TAG_BLOCK: u32 = 32;
+
+/// Bit `i` is set when `tags[start + i]` is `tag`, for the block of up to `TAG_BLOCK` tags at
+/// `start`: one vector compare for a full block, a scalar loop for the tail.
+fn tag_mask(tags: []const Tag, tag: Tag, start: u32) u32 {
+    assert(start < tags.len);
+    const bytes: []const u8 = @ptrCast(tags);
+    if (bytes.len - start >= TAG_BLOCK) {
+        const block: @Vector(TAG_BLOCK, u8) = bytes[start..][0..TAG_BLOCK].*;
+        const wanted: @Vector(TAG_BLOCK, u8) = @splat(@backingInt(tag));
+        return @bitCast(block == wanted);
+    }
+    var mask: u32 = 0;
+    for (bytes[start..], 0..) |byte, offset| {
+        if (byte == @backingInt(tag)) mask |= @as(u32, 1) << @intCast(offset);
+    }
+    return mask;
+}
+
+/// Writes the indices of the tags equal to `tag` to `out`, in order, with `tag_mask`; returns
+/// the count. `out` holds at least the count.
+pub fn select_tag_simd(tags: []const Tag, tag: Tag, out: []u32) u32 {
+    var count: u32 = 0;
+    var start: u32 = 0;
+    while (start < tags.len) : (start += TAG_BLOCK) {
+        var mask = tag_mask(tags, tag, start);
+        while (mask != 0) : (mask &= mask - 1) {
+            out[count] = start + @ctz(mask);
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// The scalar reference of `select_tag_simd`.
+pub fn select_tag_scalar(tags: []const Tag, tag: Tag, out: []u32) u32 {
+    var count: u32 = 0;
+    for (tags, 0..) |each, index| {
+        if (each != tag) continue;
+        out[count] = @intCast(index);
+        count += 1;
+    }
+    return count;
+}
+
+pub fn count_of(view: View, tag: Tag) u32 {
     return view.header.zone.counts[@backingInt(tag)];
 }
 
@@ -438,6 +500,49 @@ fn rows_of(
     var index: usize = 0;
     while (it.next()) |node| : (index += 1) rows[index] = row_of(&context, node);
     assert(index == rows.len);
+    return rows;
+}
+
+/// The row type of the nodes of `tag`.
+pub fn RowOf(comptime tag: Tag) type {
+    return switch (tag) {
+        .def => universal.SymbolRow,
+        .call => universal.CallRow,
+        .import => universal.ImportRow,
+        .ref => universal.RefRow,
+        .string => universal.StringRow,
+        .comment => universal.CommentRow,
+        .file, .binding, .alias, .typed => @compileError("no row for this tag"),
+    };
+}
+
+fn row_fn(comptime tag: Tag) fn (*const Context, u32) RowOf(tag) {
+    return switch (tag) {
+        .def => symbol_row,
+        .call => call_row,
+        .import => import_row,
+        .ref => ref_row,
+        .string => string_row,
+        .comment => comment_row,
+        .file, .binding, .alias, .typed => @compileError("no row for this tag"),
+    };
+}
+
+/// The rows of the listed nodes only (late materialization): each node has `tag`, and the
+/// rows are the ones that `rows_of` makes for these nodes, in the order of `nodes`.
+pub fn rows_at(
+    comptime tag: Tag,
+    arena: Allocator,
+    view: View,
+    source: SourceView,
+    nodes: []const u32,
+) Error![]RowOf(tag) {
+    const context: Context = try .init(view, source);
+    const rows = try arena.alloc(RowOf(tag), nodes.len);
+    for (nodes, rows) |node, *row| {
+        assert(view.tags[node] == tag);
+        row.* = row_fn(tag)(&context, node);
+    }
     return rows;
 }
 

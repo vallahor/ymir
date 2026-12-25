@@ -5729,3 +5729,70 @@ test "scout parallel parse: exact parses_max, priority ranking, and cancel stop"
         try testing.expectEqual(@as(u32, 0), committed_parses);
     }
 }
+
+const AstCache = @import("store.zig").AstCache;
+
+fn put_and_flag(
+    cache: *AstCache,
+    io: std.Io,
+    key: AstCache.Key,
+    entry: AstCache.Entry,
+    done: *std.atomic.Value(bool),
+) Allocator.Error!void {
+    try cache.put(io, key, entry, true);
+    done.store(true, .release);
+}
+
+/// The checks while the writer waits: the rotation did not run and the pinned bytes stay.
+fn expect_rotation_waits(
+    io: std.Io,
+    cache: *AstCache,
+    pinned: AstCache.PinnedCodeIr,
+    done: *std.atomic.Value(bool),
+) !void {
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expect(!done.load(.acquire));
+    try testing.expectEqual(1, cache.stats(io).rotations);
+    try testing.expectEqual(64, pinned.buffer.len);
+    for (pinned.buffer) |byte| try testing.expectEqual(0xab, byte);
+}
+
+test "AstCache: a pinned generation is not reset until unpin" {
+    const io = testing.io;
+    var cache: AstCache = .init(testing.allocator);
+    defer cache.deinit();
+    cache.gen_entries_max = 1;
+    var bytes: [64]u8 align(8) = @splat(0xab);
+    const entry: AstCache.Entry = .{ .code_ir = .{
+        .buffer = &bytes,
+        .grammar_hash = 1,
+        .schema_hash = 2,
+    } };
+    const first = AstCache.make_file_hash("a.zig", "a").for_code_ir(1, 2);
+    const second = AstCache.make_file_hash("b.zig", "b").for_code_ir(1, 2);
+    const third = AstCache.make_file_hash("c.zig", "c").for_code_ir(1, 2);
+    try cache.put(io, first, entry, true);
+    try testing.expectEqual(null, cache.get_code_ir_pinned(io, first, 1, 3));
+    const pinned = cache.get_code_ir_pinned(io, first, 1, 2) orelse
+        return error.TestMissingEntry;
+    // The cache copied the bytes: the pin reads the cache arena, not `bytes`.
+    try testing.expect(pinned.buffer.ptr != &bytes);
+    // The first rotation drops the empty generation: no wait.
+    try cache.put(io, second, entry, true);
+    try testing.expectEqual(1, cache.stats(io).rotations);
+
+    // The second rotation must drop the pinned generation: it waits for `unpin`.
+    var done: std.atomic.Value(bool) = .init(false);
+    var writer = try io.concurrent(put_and_flag, .{ &cache, io, third, entry, &done });
+    const waited = expect_rotation_waits(io, &cache, pinned, &done);
+    pinned.unpin(io);
+    try writer.await(io);
+    try waited;
+    try testing.expect(done.load(.acquire));
+    try testing.expectEqual(2, cache.stats(io).rotations);
+    try testing.expectEqual(null, cache.get_code_ir_pinned(io, first, 1, 2));
+    const latest = cache.get_code_ir_pinned(io, third, 1, 2) orelse
+        return error.TestMissingEntry;
+    defer latest.unpin(io);
+    for (latest.buffer) |byte| try testing.expectEqual(0xab, byte);
+}
