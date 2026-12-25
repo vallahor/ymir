@@ -3069,7 +3069,8 @@ fn try_push_agg(ev: *Eval, fields: TableId, args: []const Value, is_sql: bool) L
     const ungrouped = a0.kind == .table and !multi_group;
     const group_v = if (ungrouped) NIL else a0;
     const spec_v = if (ungrouped) a0 else a1;
-    const order_v = if (ungrouped) a1 else (if (args.len > 2) args[2] else NIL);
+    const raw_order = if (ungrouped) a1 else (if (args.len > 2) args[2] else NIL);
+    const order_v = data_helpers.agg_order_value(ev, raw_order) orelse return false;
 
     if (spec_v.kind != .table) return false;
     if (!is_pushable_agg_spec(ev, spec_v.u.t, is_sql)) return false;

@@ -49,7 +49,9 @@ N], .rows, .count, .total, .more, .qid, .text; bind `local q = ...` to reuse 1 s
 v, col2={op=v}, any={{...}}, not_={...}} (ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|ic
 ontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\
 "|match|not_match; one_of=other:pluck(\"col\") pushes down; ne skips missing/null — use not_={k=true
-} to keep missing).\n- :agg(group?, {out=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)
+} to keep missing; several values of one op go in one list: not_contains={\"a\",\"b\"} (also contain
+s|prefix|suffix|not_prefix|not_suffix) — never repeat a key in one table, Lua keeps only the last).\
+n- :agg(group?, {out=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)
 \"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, orde
 r?=\"-out\") | :order_by(\"-col\") | :limit(n) | :offset(k) | :distinct(k?) | :top_per(g,\"-col\",n)
  | :select{\"a\",alias=\"col\",calc=fn} | :rename{old=\"new\"} | :extend{k=fn} | :pluck(\"col\") | :
@@ -61,7 +63,9 @@ structure -> symbols{} (not grep): use into=\"<dir|file>\" across module boundar
 rs (kind=\"callers\"|\"calls\"|\"refs\", :where{receiver=\"\"}), dead exports (defs:where{name={not_
 in=...}}), or usage/coupling (one_of=defs:pluck(\"name\") + :agg); add body=true or :read() to inspe
 ct/edit targets in 1 call. Literals/errors -> grep{body=true}.\n- Compute the final filter/join/agg 
-directly in 1 call (glob=\"!*test*,!*Test*\", test_block=false to exclude tests) instead of sampling
+directly in 1 call (glob=\"!*test*,!*Test*,!**/*test*/**,!**/*Test*/**\" also drops test dirs, or :w
+here{path={not_contains={\"test\",\"Test\"}}}; test_block=false drops inline tests) instead of sampl
+ing
  first; bind `local q = ...` to reuse 1 scan for several answers.\n- Batch independent queries top-l
 evel (parallel); use 1 repo-wide query or files{}:parse_files() instead of calling read{}/grep{} ins
 ide :map().\n\nEdit, FS & Exec:\n- edit (positional on read files; edits={} uses original line numbe
@@ -69,7 +73,8 @@ rs, atomic): edit{path, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]
 before|after=[=e[...]=e]}}} (replace=\"\" deletes; \"\\n\" = 1 empty line; append at last #tag; seen
 =true only for check/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., 
 steps?={{find,with,regex?}}, regex?=false, expect?} (expect = total replacements across all steps/fi
-les).\n- write{path, content} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|m
+les). edit{} throws on a tag/find mismatch: no `if not e.ok` branch after it.\n- write{path, content
+} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|m
 kdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | gi
 t{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}).\n- run{c
 md=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,te

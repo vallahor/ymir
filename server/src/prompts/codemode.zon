@@ -42,7 +42,7 @@
     ,
     .query_recipe =
     \\- Code structure -> symbols{} (not grep): use into="<dir|file>" across module boundaries for impact/callers (kind="callers"|"calls"|"refs", :where{receiver=""}), dead exports (defs:where{name={not_in=...}}), or usage/coupling (one_of=defs:pluck("name") + :agg); add body=true or :read() to inspect/edit targets in 1 call. Literals/errors -> grep{body=true}.
-    \\- Compute the final filter/join/agg directly in 1 call (glob="!*test*,!*Test*", test_block=false to exclude tests) instead of sampling first; bind `local q = ...` to reuse 1 scan for several answers.
+    \\- Compute the final filter/join/agg directly in 1 call (glob="!*test*,!*Test*,!**/*test*/**,!**/*Test*/**" also drops test dirs, or :where{path={not_contains={"test","Test"}}}; test_block=false drops inline tests) instead of sampling first; bind `local q = ...` to reuse 1 scan for several answers.
     \\- Batch independent queries top-level (parallel); use 1 repo-wide query or files{}:parse_files() instead of calling read{}/grep{} inside :map().
     \\
     ,
@@ -66,7 +66,7 @@
     \\- db{target?="session"|"project"|"planner"|"ymir"|"<path.db>", from?, sql?, args?, of?, schema?} (no target= w/ from=; tables: runs|reports|handoffs|backlog|lessons|commits|sessions|plans|procs; cols: schema=true).
     \\
     \\Collection (#ref:Collection -- lazy immutable ORM; #xs, xs[N], .rows, .count, .total, .more, .qid, .text; bind `local q = ...` to reuse 1 scan):
-    \\- :where{col=v, col2={op=v}, any={{...}}, not_={...}} (ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within="7d"|match|not_match; one_of=other:pluck("col") pushes down; ne skips missing/null — use not_={k=true} to keep missing).
+    \\- :where{col=v, col2={op=v}, any={{...}}, not_={...}} (ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within="7d"|match|not_match; one_of=other:pluck("col") pushes down; ne skips missing/null — use not_={k=true} to keep missing; several values of one op go in one list: not_contains={"a","b"} (also contains|prefix|suffix|not_prefix|not_suffix) — never repeat a key in one table, Lua keeps only the last).
     \\- :agg(group?, {out="count"|"count_if(expr)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f,N?)"|"collect_distinct(f,N?)"}, order?="-out") | :order_by("-col") | :limit(n) | :offset(k) | :distinct(k?) | :top_per(g,"-col",n) | :select{"a",alias="col",calc=fn} | :rename{old="new"} | :extend{k=fn} | :pluck("col") | :inner_join/:left_join(rhs,{on=...}) | :union/:union_all(rhs).
     \\- :map/:flat_map/:group_by/:index_by/:reduce/:count/:sum/:first/:last/:any/:every/:entries | :slice(a,b?)->str (lines) | :split/:join | files{}:parse_files({json=true}|{jsonl=true}|fn) (flattens JSON keys + path,dir) | files{}:sections(pat?) | :read() | :edit(opts) | :rename(new,{dry?,expect?}) | :next() | :all(max_pages?=32).
     ,
@@ -93,7 +93,7 @@
     .core_edit =
     \\
     \\Edit, FS & Exec:
-    \\- edit (positional on read files; edits={} uses original line numbers, atomic): edit{path, edits={{lines={"a#tag","b#tag"}, replace=[=e[...]=e]}, {line="c#tag", before|after=[=e[...]=e]}}} (replace="" deletes; "\n" = 1 empty line; append at last #tag; seen=true only for check/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}}, regex?=false, expect?} (expect = total replacements across all steps/files).
+    \\- edit (positional on read files; edits={} uses original line numbers, atomic): edit{path, edits={{lines={"a#tag","b#tag"}, replace=[=e[...]=e]}, {line="c#tag", before|after=[=e[...]=e]}}} (replace="" deletes; "\n" = 1 empty line; append at last #tag; seen=true only for check/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}}, regex?=false, expect?} (expect = total replacements across all steps/files). edit{} throws on a tag/find mismatch: no `if not e.ok` branch after it.
     \\- write{path, content} | write{path, append="text"} | FS utils (help{load="fs"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.
     \\- git{"status","-s"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load="git"}).
     \\%{codemode.run_line}%{codemode.lua_line}

@@ -995,6 +995,9 @@ test "codemode description: error forms, result states and the cuts of their rec
     const edit_desc = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.find(u8, edit_desc, "replace=\"\" deletes") != null);
     try testing.expect(std.mem.find(u8, edit_desc, "\"\\n\" = 1 empty line") != null);
+    // Several values of one :where op go in one list, not a repeated key.
+    try testing.expect(std.mem.find(u8, edit_desc, "not_contains={\"a\",\"b\"}") != null);
+    try testing.expect(std.mem.find(u8, edit_desc, "throws on a tag/find mismatch") != null);
     for ([_]Options{
         .{ .form = .subagent, .report = true, .can_edit = false },
         .{ .form = .oracle },

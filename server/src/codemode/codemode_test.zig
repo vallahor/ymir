@@ -16737,6 +16737,70 @@ test "codemode collection-first: :where/:select pushdown, lazy grep/db, strict s
     try testing.expect(std.mem.find(u8, r4.text, "chain :take(n) on the returned Collection") != null);
 }
 
+test "codemode lazy agg: the order argument takes {order=...} on lazy and eager lists" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "a.zig",
+        .data = "const uniq_tok = 1;\nconst uniq_tok2 = 2;\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "const uniq_tok = 3;\n" });
+    const r = try tree.run(
+        \\local lazy = grep{pattern="uniq_tok"}:agg("path", {n="count"}, {order="-n"})
+        \\local eager = ({{p="x"},{p="y"},{p="y"}}):agg("p", {n="count"}, {order="-n"})
+        \\return {lazy_top = lazy[1].path, lazy_n = lazy[1].n, eager_top = eager[1].p}
+    );
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try testing.expect(!r.is_error);
+    try expect_has(r.text, "lazy_top: a.zig");
+    try expect_has(r.text, "lazy_n: 2");
+    try expect_has(r.text, "eager_top: y");
+    // The pushed query of a symbols scan carries the order of the table form.
+    const OrderCoord = struct {
+        seen_order: bool = false,
+        fn call(
+            context: *anyopaque,
+            a: std.mem.Allocator,
+            _: @import("helpers.zig").Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.find(u8, args_json, "\"order\":\"-n\"") != null) self.seen_order = true;
+            return .{
+                .text = "ok",
+                .details_json = try a.dupe(
+                    u8,
+                    "{\"rows\":[{\"leaf\":\"a\",\"n\":3}],\"count\":1,\"total\":1}",
+                ),
+                .failed = false,
+            };
+        }
+    };
+    var oc: OrderCoord = .{};
+    var r_ord: Run = .init();
+    defer r_ord.deinit();
+    r_ord.fake.tools = &Fake.WIDE;
+    var oo = r_ord.opts();
+    oo.coordination = .{ .context = &oc, .call = OrderCoord.call };
+    try r_ord.go(
+        \\local a = symbols{kind = "calls", path = "src"}:agg("leaf", {n = "count"}, {order = "-n"})
+        \\return {top = a[1].leaf}
+    , oo);
+    errdefer std.debug.print("{s}\n", .{r_ord.result.text});
+    try testing.expect(!r_ord.result.failed);
+    try testing.expect(oc.seen_order);
+    try expect_has(r_ord.result.text, "top: a");
+    const bad = try tree.run(
+        \\return ({{p="x"}}):agg("p", {n="count"}, {sort="-n"})
+    );
+    try testing.expect(bad.is_error);
+    try expect_has(bad.text, "{order=\"-calls\"}");
+}
+
 test "codemode edit: fresh disk #tag beats stale mapped/touched shift and batches multi-edit mismatches" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -18911,6 +18975,88 @@ test "codemode partial-success read recovery: issues banner, relational safety, 
     );
     try testing.expect(blk_fs.is_error);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "tainted_touch.txt", .{}));
+}
+
+test "codemode prefetch: a failed read under try(expr) does not poison its siblings" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha line\n" });
+    for (1..10) |n| {
+        const name = try std.fmt.allocPrint(arena, "b{d}.zig", .{n});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "pub fn keep() void {}\n" });
+    }
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    // Each script reads its own file: a file shown once in a session is not shown again.
+    const scripts = [_][]const u8{
+        \\local a = try(read{path="missing_try.txt"})
+        \\local b = read{path="b1.zig"}
+        \\return {a = a, b = b}
+        ,
+        \\local a = try(grep{pattern="x", path="no_such_try_dir"})
+        \\local b = grep{pattern="keep", path="b2.zig"}
+        \\return {a = a, b = b}
+        ,
+        \\local a = try(read{path="missing_try2.txt"})
+        \\local b = read{path="b3.zig"}
+        \\write{path="try_sibling.txt", content="ok\n"}
+        \\return {a_ok = a.ok, b = b.text}
+        ,
+        \\local a = try(files{path="no_such_files_dir"})
+        \\local b = read{path="b4.zig"}
+        \\local c = read{path="a.txt"}
+        \\return {a = a, b = b, c = c}
+        ,
+        \\local a = try(symbols{path="no_such_symbols_dir", kind="defs"})
+        \\local b = grep{pattern="keep", path="b5.zig"}
+        \\local c = grep{pattern="alpha", path="a.txt"}
+        \\return {a = a, b = b, c = c}
+        ,
+        \\local a = try(read{path="missing_try3.txt"}).text
+        \\local b = try(read{path="b6.zig"})
+        \\return {a = a, b = b}
+        ,
+        \\local a = try(json.decode("{bad"))
+        \\local b = read{path="b7.zig"}
+        \\local c = read{path="a.txt"}
+        \\write{path="try_sibling7.txt", content="ok\n"}
+        \\return {a = a, b = b, c = c}
+        ,
+        \\local a = try(error("boom"))
+        \\local b = grep{pattern="keep", path="b8.zig"}
+        \\local c = grep{pattern="alpha", path="a.txt"}
+        \\write{path="try_sibling8.txt", content="ok\n"}
+        \\return {a = a, b = b, c = c}
+        ,
+        \\local a = try(read{path="a.txt"}.content:no_such_method())
+        \\local b = read{path="b9.zig"}
+        \\write{path="try_sibling9.txt", content="ok\n"}
+        \\return {a = a, b = b}
+        ,
+    };
+    for (scripts) |script| {
+        const out = try run_session_cm(arena, tools, &stop, script);
+        errdefer std.debug.print("{s}\n---\n{s}\n", .{ script, out.text });
+        try testing.expect(!out.is_error);
+        try testing.expect(std.mem.find(u8, out.text, "issues[") == null);
+        try expect_has(out.text, "=== b ===");
+        try expect_has(out.text, "keep");
+    }
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("ok\n", try tmp.dir.readFile(io, "try_sibling.txt", &buf));
 }
 
 test "codemode edit tag mismatch: context-verified whitespace and >20-line shift recovery" {

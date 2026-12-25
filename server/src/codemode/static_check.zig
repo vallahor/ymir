@@ -100,7 +100,11 @@ pub fn check_from(
     var positions: Positions = .{ .source = tree.source };
     const kinds = tree.nodes.items(.kind);
     for (kinds[first..], first..) |kind, index| {
-        if (kind != .call or protected[index]) continue;
+        if (protected[index]) continue;
+        if (kind == .method_call) {
+            try duplicate_key_problems(arena, tree, @intCast(index), &positions, &problems);
+        }
+        if (kind != .call) continue;
         try call_problems(arena, tree, @intCast(index), &defined, tools, &positions, &problems);
     }
     try schema_check.check_from(arena, tree, first, &defined, protected, &problems);
@@ -196,6 +200,76 @@ fn table_fields(
         fields.appendAssumeCapacity(.{ .key = text, .value = v });
     }
     return fields.items;
+}
+
+/// The depth of nested tables in a method call's argument the duplicate key check walks.
+const DUPLICATE_DEPTH_MAX = 4;
+
+/// A literal key given twice in one table of a method call's argument (`:where{path={
+/// not_contains="a", not_contains="b"}}`): Lua keeps only the last value, so each is a problem
+/// that names the list form of the values.
+fn duplicate_key_problems(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+    positions: *Positions,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const node = tree.full(id);
+    assert(node.kind == .method_call);
+    if (node.name == 0) return;
+    const method = tree.name_text(node.name);
+    const line: u32 = @intCast(@max(node.line, 0));
+    for (tree.span_ids(node.list)) |arg| {
+        try duplicate_keys_of(arena, tree, arg, method, line, positions, problems, 0);
+    }
+}
+
+/// `duplicate_key_problems` of the table node `id` and of the tables nested in it.
+fn duplicate_keys_of(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+    method: []const u8,
+    line: u32,
+    positions: *Positions,
+    problems: *std.ArrayList([]const u8),
+    depth: u32,
+) Allocator.Error!void {
+    if (depth >= DUPLICATE_DEPTH_MAX) return;
+    const table = tree.full(id);
+    if (table.kind != .table) return;
+    const keys = tree.span_ids(table.list2);
+    const values = tree.span_ids(table.list);
+    var seen: std.array_hash_map.String(std.ArrayList(NodeId)) = .empty;
+    for (values, 0..) |v, i| {
+        try duplicate_keys_of(arena, tree, v, method, line, positions, problems, depth + 1);
+        const key = if (i < keys.len) keys[i] else 0;
+        if (key == 0) continue;
+        const key_node = tree.full(key);
+        if (key_node.kind != .string) continue;
+        const entry = try seen.getOrPut(arena, tree.str_text(@intCast(key_node.v)));
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(arena, v);
+    }
+    for (seen.keys(), seen.values()) |key, given| {
+        if (given.items.len < 2) continue;
+        var list: std.ArrayList(u8) = .empty;
+        for (given.items, 0..) |v, i| {
+            if (i > 0) try list.append(arena, ',');
+            const item = tree.full(v);
+            if (item.kind == .string) {
+                try list.print(arena, "\"{s}\"", .{tree.str_text(@intCast(item.v))});
+            } else {
+                try list.appendSlice(arena, "...");
+            }
+        }
+        try problems.append(arena, try arena.print(
+            "{s}{s}: duplicate key {s} in one table: Lua keeps only its last value; " ++
+                "give the values as one list: {s}={{{s}}}",
+            .{ try positions.prefix(arena, line, method), method, key, key, list.items },
+        ));
+    }
 }
 
 /// Unified bare top-level globals backed by catalog tools (`read{...}`, `run{...}`).
@@ -1954,4 +2028,35 @@ test "codemode static check: row-polymorphic schema checker catches bad cols, op
     const bad_val_type = (try check_bare_source(arena, &parser, "return files{path='.'}:filter({lines={gt='100'}})")) orelse
         return error.TestUnexpectedResult;
     try testing.expect(std.mem.find(u8, bad_val_type, "expects a number, got string") != null);
+}
+
+test "codemode static check: a key given twice in one table of a method call names the list form" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:2:3: where: duplicate key not_contains in one table: Lua keeps " ++
+            "only its last value; give the values as one list: not_contains={\"test\",\"Test\"}",
+        (try check_source(
+            arena,
+            &parser,
+            "local q = {}\nq:where{path={not_contains='test', not_contains='Test'}}",
+        )).?,
+    );
+    // The list form, distinct keys and a key given again in another table pass.
+    try testing.expectEqual(@as(?[]const u8, null), try check_source(
+        arena,
+        &parser,
+        "local q = {}\nq:where{path={not_contains={'test','Test'}}, name={prefix='a'}, " ++
+            "kind={prefix='b'}}",
+    ));
+    // The expression of try(expr) is checked when it runs.
+    try testing.expectEqual(@as(?[]const u8, null), try check_source(
+        arena,
+        &parser,
+        "local q = {}\nlocal r = try(q:where{a=1, a=2})",
+    ));
 }

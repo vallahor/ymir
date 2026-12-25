@@ -74,7 +74,9 @@ ssion\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, sql?, args?, of?,
 re, .qid, .text; bind `local q = ...` to reuse 1 scan):\n- :where{col=v, col2={op=v}, any={{...}}, n
 ot_={...}} (ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suff
 ix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|match|not_match; one_of=othe
-r:pluck(\"col\") pushes down; ne skips missing/null — use not_={k=true} to keep missing).\n- :agg(gr
+r:pluck(\"col\") pushes down; ne skips missing/null — use not_={k=true} to keep missing; several val
+ues of one op go in one list: not_contains={\"a\",\"b\"} (also contains|prefix|suffix|not_prefix|not
+_suffix) — never repeat a key in one table, Lua keeps only the last).\n- :agg(gr
 oup?, {out=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max
 (f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-out\") | :order_by(\"-co
 l\") | :limit(n) | :offset(k) | :distinct(k?) | :top_per(g,\"-col\",n) | :select{\"a\",alias=\"col\"
@@ -87,14 +89,17 @@ ep): use into=\"<dir|file>\" across module boundaries for impact/callers (kind=\
 |\"refs\", :where{receiver=\"\"}), dead exports (defs:where{name={not_in=...}}), or usage/coupling (
 one_of=defs:pluck(\"name\") + :agg); add body=true or :read() to inspect/edit targets in 1 call. Lit
 erals/errors -> grep{body=true}.\n- Compute the final filter/join/agg directly in 1 call (glob=\"!*t
-est*,!*Test*\", test_block=false to exclude tests) instead of sampling first; bind `local q = ...` t
+est*,!*Test*,!**/*test*/**,!**/*Test*/**\" also drops test dirs, or :where{path={not_contains={\"tes
+t\",\"Test\"}}}; test_block=false drops inline tests) instead of sampling first; bind `local q = ...
+` t
 o reuse 1 scan for several answers.\n- Batch independent queries top-level (parallel); use 1 repo-wi
 de query or files{}:parse_files() instead of calling read{}/grep{} inside :map().\n\nEdit, FS & Exec
 :\n- edit (positional on read files; edits={} uses original line numbers, atomic): edit{path, edits=
 {{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", before|after=[=e[...]=e]}}} (r
 eplace=\"\" deletes; \"\\n\" = 1 empty line; append at last #tag; seen=true only for check/lint/diff
  lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}}, r
-egex?=false, expect?} (expect = total replacements across all steps/files).\n- write{path, content} 
+egex?=false, expect?} (expect = total replacements across all steps/files). edit{} throws on a tag/f
+ind mismatch: no `if not e.ok` branch after it.\n- write{path, content} 
 | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|di
 sk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -
 > {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?, timeou

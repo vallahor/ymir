@@ -3734,6 +3734,21 @@ const AggState = struct {
     }
 };
 
+/// The key of a keyed order argument of agg: `{order = "-calls"}`.
+const AggOrderKey = enum { order };
+
+/// The order argument of agg: a string or a list of strings as it is, and the value of a table
+/// whose one key is `order` (`{order = "-calls"}`). null: a keyed table with another key.
+pub fn agg_order_value(ev: *Eval, v: Value) ?Value {
+    if (v.kind != .table or value.raw_len(&ev.o, v.u.t) > 0) return v;
+    const first = value.table_next(&ev.o, v.u.t, NIL) orelse return null;
+    if (first.k.kind == .nil) return v;
+    if (first.k.kind != .string) return null;
+    const key = value.as_str(&ev.o, first.k);
+    if (std.meta.stringToEnum(AggOrderKey, key) == null) return null;
+    const next = value.table_next(&ev.o, v.u.t, first.k) orelse return null;
+    return if (next.k.kind == .nil) first.v else null;
+}
 /// agg(list, group_key_or_fn?, spec): in-memory SQL-style aggregation returning a dense list of
 /// `{[group_col]=key, <spec cols...>}` rows in first-seen key order. If `group_key_or_fn` is nil,
 /// returns a 1-row summary table.
@@ -3747,7 +3762,13 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const spec_idx: usize = if (ungrouped_shorthand) 1 else 2;
     const order_idx: usize = if (ungrouped_shorthand) 2 else 3;
     const spec_v = arg(args, spec_idx);
-    const order_v = arg(args, order_idx);
+    const order_v = agg_order_value(ev, arg(args, order_idx)) orelse return usage_error(
+        ev,
+        args,
+        order_idx,
+        .agg,
+        "an order string like \"-calls\", a list of order strings, or {order=\"-calls\"}",
+    );
     if (spec_v.kind != .table) return usage_error(ev, args, spec_idx, .agg, "an aggregation spec table");
     const AggOrderSpec = struct { col: []const u8, desc: bool };
     var order_specs: [16]AggOrderSpec = undefined;
