@@ -21,6 +21,8 @@ pub const Error = Allocator.Error || error{SourceMismatch};
 pub const SourceView = struct {
     path: []const u8,
     content: []const u8,
+    /// True: caller did not read source bytes (no `text`/`signature`/string/comment needed).
+    without_content: bool = false,
 };
 
 pub const PatchHit = struct { value: PatchValue, a: u32, b: u32 };
@@ -38,7 +40,9 @@ pub const Context = struct {
     test_known: bool,
 
     pub fn init(view: View, source: SourceView) error{SourceMismatch}!Context {
-        if (source.content.len != view.header.content_len) return error.SourceMismatch;
+        if (!source.without_content and source.content.len != view.header.content_len) {
+            return error.SourceMismatch;
+        }
         return .{
             .view = view,
             .source = source,
@@ -73,7 +77,10 @@ pub const Context = struct {
     pub fn patch_text(context: *const Context, hit: PatchHit) []const u8 {
         return switch (hit.value) {
             .string => context.view.string(@fromBackingInt(hit.a)),
-            .range => context.source.content[hit.a..][0..hit.b],
+            .range => if (context.source.without_content)
+                ""
+            else
+                context.source.content[hit.a..][0..hit.b],
             .number => "",
         };
     }
@@ -101,6 +108,7 @@ pub const Context = struct {
 
     /// The text of the line at the node's start byte, trimmed of blanks.
     pub fn line_text_default(context: *const Context, node: u32) []const u8 {
+        if (context.source.without_content) return "";
         return line_text_at(context.source.content, context.view.starts[node]);
     }
 
@@ -110,8 +118,14 @@ pub const Context = struct {
         const start = view.starts[node];
         return switch (view.tags[node]) {
             .def => context.signature(node),
-            .string => context.source.content[start..view.datas[node].b],
-            .comment => context.source.content[start..view.datas[node].a],
+            .string => if (context.source.without_content)
+                ""
+            else
+                context.source.content[start..view.datas[node].b],
+            .comment => if (context.source.without_content)
+                ""
+            else
+                context.source.content[start..view.datas[node].a],
             .call, .ref, .import => context.line_text_default(node),
             .file, .binding, .alias, .typed => "",
         };
@@ -127,6 +141,7 @@ pub const Context = struct {
         const extra: CodeIr.ExtraIndex = @fromBackingInt(view.datas[node].b);
         const record = view.extra_words(extra, CodeIr.DEF_EXTRA_WORDS);
         if (record[1] == CodeIr.SIGNATURE_IN_STRING) return view.string(@fromBackingInt(record[3]));
+        if (context.source.without_content) return "";
         return context.source.content[record[1]..][0..record[2]];
     }
 
@@ -185,9 +200,16 @@ pub const Context = struct {
     /// patch, else the bytes at the call start (the lowering patches any other place). A
     /// buffer that does not match its source gives the buffer string.
     pub fn callee(context: *const Context, node: u32) []const u8 {
-        if (context.patch(node, .callee)) |hit| return context.patch_text(hit);
+        if (context.patch(node, .callee)) |hit| {
+            const name = context.view.string(context.view.names[node]);
+            return if (context.source.without_content and hit.value == .range)
+                name
+            else
+                context.patch_text(hit);
+        }
         const view = context.view;
         const name = view.string(view.names[node]);
+        if (context.source.without_content) return name;
         const content = context.source.content;
         const start = view.starts[node];
         if (start > content.len or content.len - start < name.len) return name;

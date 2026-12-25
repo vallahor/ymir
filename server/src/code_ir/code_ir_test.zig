@@ -1576,6 +1576,42 @@ test "code_ir: RepoIrIndex clear empties the tables under a held lock" {
         .defs = &.{"x"},
     }));
 }
+test "code_ir: fill_zone folds patched line and test_block bounds" {
+    const gpa = testing.allocator;
+    const content = "fn a() void {}\nfn b() void {}\n";
+    var b: Builder = .empty;
+    defer b.deinit(gpa);
+    const def_name = try b.intern(gpa, "a");
+    const def_extra = try b.add_extra(
+        gpa,
+        &.{ 0, CodeIr.SIGNATURE_IN_STRING, 0, @backingInt(def_name) },
+    );
+    const def_node = try b.leaf(gpa, .{
+        .tag = .def,
+        .sub = @backingInt(Finder.DefKind.function),
+        .name = def_name,
+        .start_byte = 0,
+        .end_byte = 14,
+        .data = .{ .a = 1, .b = @backingInt(def_extra) },
+    });
+    const patches = [_]builder_mod.Patch{
+        .{ .node = def_node, .field = .line, .value = .number, .a = 99 },
+        .{ .node = def_node, .field = .test_block, .value = .number, .a = 1 },
+    };
+    const buf = try b.finish(gpa, .{
+        .frontend = .lower_v0,
+        .flags = .{ .proved = true, .test_known = true },
+        .schema_hash = 1,
+        .grammar_hash = 1,
+        .content = content,
+        .patches = &patches,
+    });
+    defer gpa.free(buf);
+    const view: CodeIr.View = .init(buf);
+    try testing.expectEqual(@as(u32, 1), view.header.zone.min_line);
+    try testing.expectEqual(@as(u32, 99), view.header.zone.max_line);
+    try testing.expect((view.header.zone.zone_flags & 1) != 0);
+}
 
 fn assert_worker(worker: u32) void {
     std.debug.assert(worker < Prewarm.WORKERS_MAX);

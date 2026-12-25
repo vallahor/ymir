@@ -285,7 +285,7 @@ pub const Builder = struct {
         try build_filter(scratch, &filter, strings, tags, names, datas);
 
         var zone: CodeIr.Zone = .{};
-        fill_zone(&zone, line_starts, tags, subs, starts, test_ranges.len > 0);
+        fill_zone(&zone, line_starts, tags, subs, starts, test_ranges.len > 0, meta.patches);
         const item_hash = item_hash_of(strings, tags, flags, subs, names, parents, datas);
 
         return write_buffer(gpa, meta, .{
@@ -543,9 +543,11 @@ fn fill_zone(
     subs: []const u8,
     starts: []const u32,
     has_tests: bool,
+    patches: []const Patch,
 ) void {
     var min_line: u32 = std.math.maxInt(u32);
     var max_line: u32 = 0;
+    var zone_has_tests = has_tests;
     for (tags, subs, starts) |tag, sub, start| {
         zone.counts[@backingInt(tag)] += 1;
         if (tag == .file) continue;
@@ -568,9 +570,21 @@ fn fill_zone(
             else => {},
         }
     }
+    for (patches) |patch| {
+        switch (patch.field) {
+            .line => {
+                min_line = @min(min_line, patch.a);
+                max_line = @max(max_line, patch.a);
+            },
+            .test_block => if (patch.a == 1) {
+                zone_has_tests = true;
+            },
+            else => {},
+        }
+    }
     zone.min_line = if (max_line == 0) 0 else min_line;
     zone.max_line = max_line;
-    zone.zone_flags = if (has_tests) 1 else 0;
+    zone.zone_flags = if (zone_has_tests) 1 else 0;
 }
 
 fn item_hash_of(

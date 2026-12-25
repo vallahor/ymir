@@ -1444,12 +1444,12 @@ fn run_batch_parallel(
     var task_map: std.hash_map.String(usize) = .empty;
     var tasks: std.ArrayList(PrescanTask) = .empty;
     var need_import_cfg = false;
+    var need_code_ir = false;
     for (specs) |sp| {
-        if (sp.eligible_prescan and
-            (sp.entity == .imports or sp.entity == .refs or sp.entity == .calls))
-        {
+        if (!sp.eligible_prescan) continue;
+        if (is_code_ir_entity(sp.entity)) need_code_ir = true;
+        if (sp.entity == .imports or sp.entity == .refs or sp.entity == .calls) {
             need_import_cfg = true;
-            break;
         }
     }
     var batch_import_cfg: ?import_config.ImportConfig = if (need_import_cfg)
@@ -1460,8 +1460,10 @@ fn run_batch_parallel(
         c
     else
         null;
-    const batch_code_ir = try code_ir_plan(scout, arena, batch_import_cfg_ptr);
-
+    const batch_code_ir = if (need_code_ir)
+        try code_ir_plan(scout, arena, batch_import_cfg_ptr)
+    else
+        null;
     for (cache.entries[0..cache.entry_len]) |entry| {
         if (!entry.loaded_content and !can_zero_read_warm) continue;
         for (entry.collected.sources) |src| {
@@ -1642,7 +1644,16 @@ fn run_batch_parallel(
                             for (PRESCAN_ENTITIES, 0..) |ent, bit| {
                                 const bm = @as(u8, 1) << @intCast(bit);
                                 if ((missing_mask & bm) == 0) continue;
-                                const hit = code_ir_scan(w_arena, held, ent, t.src, .{}) catch {
+                                const hit = code_ir_scan(
+                                    w_arena,
+                                    held,
+                                    ent,
+                                    t.src,
+                                    .{},
+                                    .{},
+                                    false,
+                                    false,
+                                ) catch {
                                     shared.oom.store(true, .release);
                                     return;
                                 };
@@ -2920,7 +2931,196 @@ const FileScanContext = struct {
     import_cfg: ?*const import_config.ImportConfig = null,
     /// Null: `code_ir` is `.off`. It lives for the one `scan_entity` call.
     code_ir: ?*CodeIrPlan = null,
+    /// The `where` terms that a buffer's `Zone` answers: a file it excludes makes no rows.
+    zone_want: ZoneWant = .{},
+    /// True: ungrouped pure `:count()` with no row filters; `Zone.counts` answers directly.
+    pure_zone_count: bool = false,
 };
+
+/// The `where` terms that the `Zone` of a CodeIr buffer answers with no read of its nodes
+/// (design §5.4): a file whose zone excludes them has no row that passes the `where`.
+const ZoneWant = struct {
+    /// Symbols: the bits of the def kinds that `where{kind=...}` keeps; 0: any kind.
+    def_kinds: u64 = 0,
+    /// `where{test_block=true}`: a file with no tests has no row.
+    tests: bool = false,
+    /// `where{line=...}`: each row that passes has its line in [line_min, line_max].
+    line_min: u32 = 0,
+    line_max: u32 = std.math.maxInt(u32),
+
+    const LineOp = enum { eq, ge, gt, le, lt, between };
+
+    fn of(entity: RepoEntity, where_val: ?JsonValue) ZoneWant {
+        var want: ZoneWant = .{};
+        const where = where_val orelse return want;
+        if (where != .object) return want;
+        if (entity == .symbols) {
+            if (where.object.getPtr("kind")) |kind| want.def_kinds = def_kind_bits(kind);
+        }
+        if (where.object.get("test_block")) |value| {
+            want.tests = value == .bool and value.bool;
+        }
+        if (where.object.get("line")) |value| want.line_range(value);
+        return want;
+    }
+
+    /// The bits of `where{kind=...}` (a name, `eq` or `one_of`); 0 for any other form or an
+    /// unknown name, so the zone keeps every file.
+    fn def_kind_bits(value: *const JsonValue) u64 {
+        const names: []const JsonValue = switch (value.*) {
+            .string => value[0..1],
+            .object => |ops| blk: {
+                if (ops.count() != 1) return 0;
+                if (ops.getPtr("eq")) |eq| break :blk eq[0..1];
+                const list = ops.get("one_of") orelse return 0;
+                if (list != .array or list.array.items.len == 0) return 0;
+                break :blk list.array.items;
+            },
+            else => return 0,
+        };
+        var bits: u64 = 0;
+        for (names) |item| {
+            if (item != .string) return 0;
+            const kind = std.meta.stringToEnum(Finder.DefKind, item.string) orelse return 0;
+            const bit = @backingInt(kind);
+            if (bit >= 64) return 0;
+            bits |= @as(u64, 1) << @intCast(bit);
+        }
+        return bits;
+    }
+
+    fn line_range(want: *ZoneWant, value: JsonValue) void {
+        const max: i64 = std.math.maxInt(u32);
+        switch (value) {
+            .integer => |at| want.clamp(at, at),
+            .object => |ops| {
+                var it = ops.iterator();
+                while (it.next()) |entry| {
+                    const op = std.meta.stringToEnum(LineOp, entry.key_ptr.*) orelse continue;
+                    const bound = entry.value_ptr.*;
+                    switch (op) {
+                        .between => {
+                            const pair = line_pair(bound) orelse continue;
+                            want.clamp(pair[0], pair[1]);
+                        },
+                        inline else => |tag| {
+                            if (bound != .integer) continue;
+                            const at = bound.integer;
+                            switch (tag) {
+                                .eq => want.clamp(at, at),
+                                .ge => want.clamp(at, max),
+                                .gt => want.clamp(at +| 1, max),
+                                .le => want.clamp(0, at),
+                                .lt => want.clamp(0, at -| 1),
+                                .between => unreachable,
+                            }
+                        },
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn line_pair(bound: JsonValue) ?[2]i64 {
+        if (bound != .array or bound.array.items.len != 2) return null;
+        const low = bound.array.items[0];
+        const high = bound.array.items[1];
+        if (low != .integer or high != .integer) return null;
+        return .{ low.integer, high.integer };
+    }
+
+    fn clamp(want: *ZoneWant, low: i64, high: i64) void {
+        const max: i64 = std.math.maxInt(u32);
+        const low_line: u32 = @intCast(std.math.clamp(low, 0, max));
+        const high_line: u32 = @intCast(std.math.clamp(high, 0, max));
+        want.line_min = @max(want.line_min, low_line);
+        want.line_max = @min(want.line_max, high_line);
+    }
+
+    fn excludes(want: ZoneWant, zone: code_ir.CodeIr.Zone) bool {
+        if (want.def_kinds != 0 and (zone.def_kind_mask & want.def_kinds) == 0) return true;
+        if (want.tests and (zone.zone_flags & 1) == 0) return true;
+        if (want.line_min > want.line_max) return true;
+        const bounded = want.line_min > 0 or want.line_max < std.math.maxInt(u32);
+        if (bounded and zone.max_line == 0) return true;
+        if (bounded and (zone.max_line < want.line_min or zone.min_line > want.line_max)) {
+            return true;
+        }
+        return false;
+    }
+};
+
+fn empty_scan(entity: RepoEntity) FileScan {
+    return switch (entity) {
+        .symbols => .{ .symbols = &.{} },
+        .calls => .{ .calls = &.{} },
+        .imports => .{ .imports = &.{} },
+        .refs => .{ .refs = &.{} },
+        .strings => .{ .strings = &.{} },
+        .comments => .{ .comments = &.{} },
+        else => unreachable,
+    };
+}
+
+fn entity_tag(entity: RepoEntity) code_ir.CodeIr.Tag {
+    return switch (entity) {
+        .symbols => .def,
+        .calls => .call,
+        .imports => .import,
+        .refs => .ref,
+        .strings => .string,
+        .comments => .comment,
+        else => unreachable,
+    };
+}
+
+fn json_mentions_content_col(val: JsonValue, depth: u8) bool {
+    const depth_max: u8 = 8;
+    if (depth >= depth_max) return true;
+    return switch (val) {
+        .string => |s| std.mem.find(u8, s, "text") != null or
+            std.mem.find(u8, s, "signature") != null,
+        .array => |arr| blk: {
+            for (arr.items) |item| {
+                if (json_mentions_content_col(item, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .object => |obj| blk: {
+            var it = obj.iterator();
+            while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "text") or
+                    std.mem.eql(u8, kv.key_ptr.*, "signature"))
+                {
+                    break :blk true;
+                }
+                if (json_mentions_content_col(kv.value_ptr.*, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn query_needs_source_content(entity: RepoEntity, obj: std.json.ObjectMap) bool {
+    return switch (entity) {
+        .imports => false,
+        .symbols, .calls, .refs => blk: {
+            const has_projection = obj.get("group") != null or obj.get("agg") != null or
+                obj.get("select") != null;
+            if (!has_projection) break :blk true;
+            const keys = [_][]const u8{ "where", "select", "group", "agg", "order", "having" };
+            for (keys) |k| {
+                if (obj.get(k)) |v| {
+                    if (json_mentions_content_col(v, 0)) break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        else => true,
+    };
+}
 
 /// One file the scan parses, with the facts the scan loop decided for it.
 const ScanTask = struct {
@@ -2942,6 +3142,7 @@ const FileScan = union(enum) {
     refs: []const universal.RefRow,
     pairs: []const universal.PairRow,
     ast: []const ast_query.AstMatch,
+    zone_count: u32,
 };
 
 /// Parses `src` once and reads the entity's items and the enclosing definitions from that
@@ -3372,7 +3573,12 @@ fn code_ir_fetch_buffer(
     if (store.disk_cache) |cache| {
         const path_hash = file_hash.path_hash;
         if (try code_ir_disk_get(cache, arena, path_hash, src, identity)) |buffer| {
-            try store.ast_cache.put(scout.io, key, .{ .code_ir = .{
+            const stamp_key: ?Store.AstCache.StampKey = if (src.stamp) |st| .{
+                .entity = Store.AstCache.CODE_IR_ENTITY,
+                .path_hash = file_hash.path_hash,
+                .stamp = st,
+            } else null;
+            try store.ast_cache.put_with_stamp(scout.io, key, stamp_key, .{ .code_ir = .{
                 .buffer = buffer,
                 .grammar_hash = identity.grammar_hash,
                 .schema_hash = identity.schema_hash,
@@ -3389,7 +3595,12 @@ fn code_ir_fetch_buffer(
     };
     defer plan.gpa.free(owned);
     store.ast_cache.note_lowering();
-    try store.ast_cache.put(scout.io, key, .{ .code_ir = .{
+    const stamp_key: ?Store.AstCache.StampKey = if (src.stamp) |st| .{
+        .entity = Store.AstCache.CODE_IR_ENTITY,
+        .path_hash = file_hash.path_hash,
+        .stamp = st,
+    } else null;
+    try store.ast_cache.put_with_stamp(scout.io, key, stamp_key, .{ .code_ir = .{
         .buffer = owned,
         .grammar_hash = identity.grammar_hash,
         .schema_hash = identity.schema_hash,
@@ -3560,6 +3771,9 @@ fn code_ir_scan(
     entity: RepoEntity,
     src: scout_query.Source,
     name_filter: universal.NameFilter,
+    zone_want: ZoneWant,
+    pure_zone_count: bool,
+    without_content: bool,
 ) Allocator.Error!?ScanCache.BatchScan {
     const view: code_ir.CodeIr.View = .init(buffer);
     const flags = view.header_flags();
@@ -3569,15 +3783,21 @@ fn code_ir_scan(
         else => true,
     };
     if (!entry_answers(entity, complete, name_filter)) return null;
-    if (code_ir_fuse_excludes(view, entity, name_filter)) {
-        const empty: FileScan = switch (entity) {
-            .calls => .{ .calls = &.{} },
-            .refs => .{ .refs = &.{} },
-            else => unreachable,
-        };
-        return .{ .scan = empty, .complete = complete };
+    if (zone_want.excludes(view.header.zone)) {
+        return .{ .scan = empty_scan(entity), .complete = complete };
     }
-    const source: code_ir.materialize.SourceView = .{ .path = src.path, .content = src.data };
+    if (pure_zone_count) {
+        const count = view.header.zone.counts[@backingInt(entity_tag(entity))];
+        return .{ .scan = .{ .zone_count = count }, .complete = complete };
+    }
+    if (code_ir_fuse_excludes(view, entity, name_filter)) {
+        return .{ .scan = empty_scan(entity), .complete = complete };
+    }
+    const source: code_ir.materialize.SourceView = .{
+        .path = src.path,
+        .content = src.data,
+        .without_content = without_content,
+    };
     const scan = code_ir_rows(arena, view, source, entity) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         error.SourceMismatch => return null,
@@ -3683,7 +3903,7 @@ fn code_ir_compare(
         ),
         else => return,
     };
-    const hit = (try code_ir_scan(arena, buffer, entity, src, .{})) orelse {
+    const hit = (try code_ir_scan(arena, buffer, entity, src, .{}, .{}, false, false)) orelse {
         store.ast_cache.note_fallback();
         return;
     };
@@ -3784,7 +4004,16 @@ fn scan_file(
             );
             if (buffer) |held| {
                 const filter = context.name_filter;
-                if (try code_ir_scan(arena, held, context.entity, src, filter)) |hit| {
+                if (try code_ir_scan(
+                    arena,
+                    held,
+                    context.entity,
+                    src,
+                    filter,
+                    context.zone_want,
+                    context.pure_zone_count,
+                    false,
+                )) |hit| {
                     return try filter_cached_scan(arena, hit.scan, filter);
                 }
             }
@@ -3935,27 +4164,30 @@ const StreamDistinct = struct {
             else => return null,
         }
         if (obj.get("having") != null) return null;
-        const gval = obj.get("group") orelse return null;
         var out: StreamDistinct = .{};
-        switch (gval) {
-            .string => |s| {
-                if (s.len == 0 or std.mem.findScalar(u8, s, ',') != null) return null;
-                out.group_cols[0] = s;
-                out.group_len = 1;
-            },
-            .array => |arr| {
-                if (arr.items.len == 0 or arr.items.len > MAX_GROUP_COLS) return null;
-                for (arr.items, 0..) |item, i| {
-                    if (item != .string or item.string.len == 0 or
-                        std.mem.findScalar(u8, item.string, ',') != null)
-                    {
-                        return null;
+        if (obj.get("group")) |gval| {
+            switch (gval) {
+                .string => |s| {
+                    if (s.len == 0 or std.mem.findScalar(u8, s, ',') != null) return null;
+                    out.group_cols[0] = s;
+                    out.group_len = 1;
+                },
+                .array => |arr| {
+                    if (arr.items.len == 0 or arr.items.len > MAX_GROUP_COLS) return null;
+                    for (arr.items, 0..) |item, i| {
+                        if (item != .string or item.string.len == 0 or
+                            std.mem.findScalar(u8, item.string, ',') != null)
+                        {
+                            return null;
+                        }
+                        out.group_cols[i] = item.string;
                     }
-                    out.group_cols[i] = item.string;
-                }
-                out.group_len = @intCast(arr.items.len);
-            },
-            else => return null,
+                    out.group_len = @intCast(arr.items.len);
+                },
+                else => return null,
+            }
+        } else if (obj.get("agg") == null) {
+            return null;
         }
         const av = obj.get("agg") orelse {
             out.specs[0] = .{ .alias = "count", .op = .count, .field = "*" };
@@ -4336,7 +4568,44 @@ const StreamDistinct = struct {
         }
     }
 
+    fn is_pure_zone_count(self: *const StreamDistinct) bool {
+        if (self.group_len != 0 or self.spec_len == 0) return false;
+        for (0..self.spec_len) |si| {
+            const sp = self.specs[si];
+            if (sp.op != .count or !std.mem.eql(u8, sp.field, "*")) return false;
+        }
+        return true;
+    }
+
+    fn add_zone_count(self: *StreamDistinct, arena: Allocator, count: u32) Allocator.Error!void {
+        if (count == 0) return;
+        const gop = try self.buckets.getOrPut(arena, "");
+        const bucket_idx: u32 = if (!gop.found_existing) blk: {
+            gop.key_ptr.* = "";
+            const bidx: u32 = @intCast(self.entries.items.len);
+            gop.value_ptr.* = bidx;
+            try self.entries.append(arena, .{});
+            break :blk bidx;
+        } else gop.value_ptr.*;
+        const b = &self.entries.items[bucket_idx];
+        for (0..self.spec_len) |si| b.counts[si] += @as(i64, count);
+        self.matched_rows += count;
+        if (!self.current_file_counted) {
+            self.current_file_counted = true;
+            self.matched_files += 1;
+        }
+    }
+
     fn emit_rows(self: *const StreamDistinct, arena: Allocator, rows: *std.ArrayList(Row)) Allocator.Error!void {
+        if (self.group_len == 0 and self.entries.items.len == 0 and self.spec_len > 0) {
+            var r: Row = .empty;
+            try r.ensureTotalCapacity(arena, self.spec_len);
+            for (0..self.spec_len) |si| {
+                r.putAssumeCapacity(self.specs[si].alias, .{ .int = 0 });
+            }
+            try rows.append(arena, r);
+            return;
+        }
         try rows.ensureUnusedCapacity(arena, self.entries.items.len);
         const cols_total: usize = @as(usize, self.group_len) + @as(usize, self.spec_len);
         for (self.entries.items) |b| {
@@ -4726,6 +4995,10 @@ fn append_scan_rows(
 ) Allocator.Error!void {
     switch (scanned) {
         .failed => unreachable,
+        .zone_count => |count| {
+            if (gate.stream_distinct) |sd| try sd.add_zone_count(arena, count);
+            return;
+        },
         .symbols => |items| {
             if (items.len == 0) return;
             if (gate.can_stream_fast()) {
@@ -5089,6 +5362,7 @@ pub const ScanPlanFilter = struct {
     compiled_ast: *const std.hash_map.Auto(grammars.Builtin, ast_query.CompiledQuery),
     compile_failed: *const std.hash_map.Auto(grammars.Builtin, void),
     import_cfg: ?*const import_config.ImportConfig = null,
+    needs_content: bool = false,
 
     /// The scope of the query has the file `path`.
     fn has_path(filter: ScanPlanFilter, path: []const u8) bool {
@@ -5172,11 +5446,51 @@ pub const LateFiles = struct {
         entity: RepoEntity,
         source: scout_query.Source,
         name_filter: universal.NameFilter,
+        plan: ?*CodeIrPlan,
+        needs_content: bool,
+        zone_want: ZoneWant,
+        pure_zone_count: bool,
     ) Allocator.Error!?FileScan {
-        if (scout.store == null) return null;
+        const store = scout.store orelse return null;
         const key = stamp_key(scout, entity, source, name_filter.active()) orelse return null;
-        const hit = try ast_cache_lookup_by_stamp(scout, arena, entity, key, name_filter);
-        return if (hit) |held| try filter_cached_scan(arena, held.scan, name_filter) else null;
+        if (try ast_cache_lookup_by_stamp(scout, arena, entity, key, name_filter)) |held| {
+            return try filter_cached_scan(arena, held.scan, name_filter);
+        }
+        if (plan) |cir_plan| {
+            if (cir_plan.mode == .on and is_code_ir_entity(entity) and !needs_content) {
+                const builtin = universal.language_for_path(source.path).builtin orelse return null;
+                const identity = cir_plan.identity(scout, source.path, builtin);
+                const cir_key: Store.AstCache.StampKey = .{
+                    .entity = Store.AstCache.CODE_IR_ENTITY,
+                    .path_hash = key.path_hash,
+                    .stamp = key.stamp,
+                };
+                if (try store.ast_cache.get_copy_by_stamp(scout.io, arena, cir_key)) |hit| {
+                    switch (hit.entry) {
+                        .code_ir => |ir| {
+                            const same = ir.grammar_hash == identity.grammar_hash and
+                                ir.schema_hash == identity.schema_hash;
+                            if (same) {
+                                if (try code_ir_scan(
+                                    arena,
+                                    ir.buffer,
+                                    entity,
+                                    source,
+                                    name_filter,
+                                    zone_want,
+                                    pure_zone_count,
+                                    true,
+                                )) |scanned| {
+                                    return try filter_cached_scan(arena, scanned.scan, name_filter);
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /// The source at `index` with its content. `source_limit` stays set on a file over a bound.
@@ -5238,6 +5552,19 @@ pub const LateFiles = struct {
                 )) |key| {
                     if (store.ast_cache.stamp_complete(scout.io, key)) |complete| {
                         if (entry_answers(filter.entity, complete, filter.name_filter)) {
+                            source.source_limit = false;
+                            continue;
+                        }
+                    } else if (store.ast_cache.code_ir_mode == .on and
+                        is_code_ir_entity(filter.entity) and
+                        !filter.needs_content)
+                    {
+                        const cir_key: Store.AstCache.StampKey = .{
+                            .entity = Store.AstCache.CODE_IR_ENTITY,
+                            .path_hash = key.path_hash,
+                            .stamp = key.stamp,
+                        };
+                        if (store.ast_cache.stamp_complete(scout.io, cir_key) != null) {
                             source.source_limit = false;
                             continue;
                         }
@@ -5625,7 +5952,19 @@ fn scan_entity(
         c
     else
         null;
-    const scan_code_ir = try code_ir_plan(scout, arena, scan_import_cfg_ptr);
+    const scan_code_ir = if (is_code_ir_entity(entity))
+        try code_ir_plan(scout, arena, scan_import_cfg_ptr)
+    else
+        null;
+    const zone_want: ZoneWant = .of(entity, where_prefilter);
+    var stream_distinct_opt = StreamDistinct.maybe_init(entity, obj);
+    const pure_zone_count = is_code_ir_entity(entity) and
+        where_prefilter == null and
+        !scan_name_filter.active() and
+        !scan_prefilter.active() and
+        stream_distinct_opt != null and
+        stream_distinct_opt.?.is_pure_zone_count();
+    const needs_content = if (pure_zone_count) false else query_needs_source_content(entity, obj);
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
@@ -5635,10 +5974,11 @@ fn scan_entity(
         .stop = parse_stop,
         .import_cfg = scan_import_cfg_ptr,
         .code_ir = scan_code_ir,
+        .zone_want = zone_want,
+        .pure_zone_count = pure_zone_count,
     };
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
     defer prefetch.deinit();
-    var stream_distinct_opt = StreamDistinct.maybe_init(entity, obj);
     const is_aggregate_query = obj.get("group") != null or obj.get("agg") != null;
     var gate: RowGate = .{
         .where = where_prefilter,
@@ -5658,6 +5998,7 @@ fn scan_entity(
         .compiled_ast = &compiled_ast,
         .compile_failed = &compile_failed_langs,
         .import_cfg = scan_import_cfg_ptr,
+        .needs_content = needs_content,
     };
     const no_content = cache.zero_read_warm and prescan_mask_of(entity) != 0;
     var late: LateFiles = .init(scout.effective_bounds());
@@ -5867,6 +6208,10 @@ fn scan_entity(
                     entity,
                     src,
                     scan_name_filter,
+                    scan_code_ir,
+                    needs_content,
+                    zone_want,
+                    pure_zone_count,
                 );
             };
             if (stored) |scan| if (files_parsed < parses_max) {

@@ -261,7 +261,7 @@ pub const AstCache = struct {
     gens: [2]Gen,
     /// Times `put_with_stamp` swapped generations and dropped the older one (cache churn).
     rotations: u32 = 0,
-    code_ir_mode: CodeIrMode = .off,
+    code_ir_mode: CodeIrMode = .on,
     /// `.shadow`: the files whose CodeIr rows were compared with the extractor rows.
     shadow_files: std.atomic.Value(u32) = .init(0),
     /// `.shadow`: the rows that differ (a changed row, or a row that only one side has).

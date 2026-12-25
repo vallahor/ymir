@@ -596,17 +596,23 @@ const PatchSink = struct {
         value: T,
     ) Error!void {
         const patch: Patch = switch (T) {
-            []const u8 => if (in_source(sink.content, value)) .{
-                .node = builder_node,
-                .field = field,
-                .value = .range,
-                .a = offset_in(sink.content, value),
-                .b = @intCast(value.len),
-            } else .{
-                .node = builder_node,
-                .field = field,
-                .value = .string,
-                .a = @backingInt(try sink.builder.intern(sink.arena, value)),
+            []const u8 => blk: {
+                const keep_range = field == .text or field == .callee;
+                if (keep_range and in_source(sink.content, value)) {
+                    break :blk .{
+                        .node = builder_node,
+                        .field = field,
+                        .value = .range,
+                        .a = offset_in(sink.content, value),
+                        .b = @intCast(value.len),
+                    };
+                }
+                break :blk .{
+                    .node = builder_node,
+                    .field = field,
+                    .value = .string,
+                    .a = @backingInt(try sink.builder.intern(sink.arena, value)),
+                };
             },
             u32 => .{ .node = builder_node, .field = field, .value = .number, .a = value },
             ?bool => .{
@@ -770,6 +776,8 @@ pub const SchemaOptions = struct {
     /// True: each lowering holds the `into=` facts (its input has `type_nodes`), so its
     /// buffers never share a key with the buffers of a lowering without them.
     into_facts: bool = true,
+    /// True: `Zone` bounds fold `.line` and `.test_block` patches so zone pruning stays exact.
+    zone_patches: bool = true,
 };
 
 /// The lowering schema: the format version, the finder, the active outline query (built in or

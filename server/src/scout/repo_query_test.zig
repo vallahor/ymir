@@ -4710,3 +4710,56 @@ test "repo_query D17 bash imports surfaces explicit note instead of silent 0 row
     try std.testing.expect(!r.failed);
     try std.testing.expect(std.mem.find(u8, r.text, "no import extraction for grammar") != null);
 }
+test "repo_query: CodeIr zone pruning and pure count match off mode" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "z/only_fn.zig", "pub fn alpha() void { beta(); }\n");
+    try TestFixture.write_file(fx.tmp.dir, "z/only_struct.zig",
+        \\pub const Box = struct { x: u32 };
+        \\test "box" {
+        \\    _ = Box{ .x = 1 };
+        \\}
+        \\
+    );
+
+    const queries = [_][]const u8{
+        \\{"from":"symbols","path":"z","where":{"kind":"struct"}}
+        ,
+        \\{"from":"symbols","path":"z","where":{"kind":{"eq":"function"}}}
+        ,
+        \\{"from":"symbols","path":"z","where":{"kind":{"one_of":["struct","enum"]}}}
+        ,
+        \\{"from":"symbols","path":"z","where":{"test_block":true}}
+        ,
+        \\{"from":"symbols","path":"z","where":{"line":{"between":[2,4]}}}
+        ,
+        \\{"from":"calls","path":"z","agg":{"n":"count"}}
+        ,
+        \\{"from":"symbols","path":"z","agg":{"n":"count"}}
+        ,
+        \\{"from":"imports","path":"z","agg":{"n":"count"}}
+    };
+    for (queries) |q| {
+        fx.scout.store.?.ast_cache.code_ir_mode = .off;
+        const off_res = try run_repo_query(&fx.scout, a, q, true);
+        try std.testing.expect(!off_res.failed);
+        fx.scout.store.?.ast_cache.code_ir_mode = .on;
+        // Run twice so both cold lowering and warm zero-read CodeIr paths match `.off`.
+        const on_cold = try run_repo_query(&fx.scout, a, q, true);
+        try std.testing.expect(!on_cold.failed);
+        const on_warm = try run_repo_query(&fx.scout, a, q, true);
+        try std.testing.expect(!on_warm.failed);
+        try std.testing.expectEqualStrings(
+            try result_facts(a, off_res.details_json),
+            try result_facts(a, on_cold.details_json),
+        );
+        try std.testing.expectEqualStrings(
+            try result_facts(a, off_res.details_json),
+            try result_facts(a, on_warm.details_json),
+        );
+    }
+}
