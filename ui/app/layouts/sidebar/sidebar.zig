@@ -1836,15 +1836,13 @@ fn add_session(
         } },
         .card = card,
     });
-    if (!pinned) {
-        if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
-            try app.side.add(app.gpa, .{
-                .line = .{ .btw = .{ .owner = index, .oracle = false } },
-                .card = card,
-            });
-        }
-        try add_children(app, arena, index, card);
+    if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
+        try app.side.add(app.gpa, .{
+            .line = .{ .btw = .{ .owner = index, .oracle = false } },
+            .card = card,
+        });
     }
+    try add_children(app, arena, index, card);
 }
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
 /// and "Show N more", then No Project for loose folders
@@ -4866,7 +4864,7 @@ fn draw_session_body(
     var room = if (show_detail) base_room - detail_width - gap else base_room;
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
     const arrow = kit.Chevron.icon_of(!is_subagents_collapsed(app, index));
-    const show_fold = count > 0 and !(ctx.metrics.unit == .pixel and session.pinned);
+    const show_fold = count > 0;
     const fold_text = if (show_fold)
         std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
     else
