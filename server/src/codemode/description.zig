@@ -1021,7 +1021,7 @@ test "codemode description: error forms, result states and the cuts of their rec
             });
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
-            try testing.expect(std.mem.find(u8, desc, "symbols{body=true} for defs/refs") != null);
+            try testing.expect(std.mem.find(u8, desc, "Code structure -> symbols{}") != null);
         }
     }
 
@@ -1117,7 +1117,7 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, ":sections(") != null);
     try testing.expect(std.mem.find(u8, both, "positional on read files") != null);
     try testing.expect(std.mem.find(u8, both, "check_ok=true") == null);
-    try testing.expect(std.mem.find(u8, both, "symbols{body=true} for defs/refs") != null);
+    try testing.expect(std.mem.find(u8, both, "Code structure -> symbols{}") != null);
     try testing.expect(std.mem.find(u8, both, ":slice(a,b?)->str (lines)") != null);
     try testing.expect(std.mem.find(u8, both, "#xs, xs[N]") != null);
 }
