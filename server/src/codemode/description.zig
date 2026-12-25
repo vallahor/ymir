@@ -963,6 +963,13 @@ test "codemode description: structural integrity guards against prompt truncatio
     const r_pos = std.mem.find(u8, main_desc, "Recipes (1 call each):").?;
     const e_pos = std.mem.find(u8, main_desc, "Edit, FS & Exec tools:").?;
     try testing.expect(q_pos < c_pos and c_pos < r_pos and r_pos < e_pos);
+    // AST-first priming: symbols{} precedes grep{} in Query tools, and Whole defs leads Recipes.
+    const sym_pos = std.mem.find(u8, main_desc[q_pos..c_pos], "\n- symbols{").?;
+    const grep_pos = std.mem.find(u8, main_desc[q_pos..c_pos], "\n- grep{").?;
+    try testing.expect(sym_pos < grep_pos);
+    const wd_pos = std.mem.find(u8, main_desc[r_pos..e_pos], "- Whole defs").?;
+    const nu_pos = std.mem.find(u8, main_desc[r_pos..e_pos], "- Never used, in the whole ").?;
+    try testing.expect(wd_pos < nu_pos);
 }
 
 test "codemode description: error forms, result states and the cuts of their recipes" {

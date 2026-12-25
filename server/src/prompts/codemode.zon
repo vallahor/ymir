@@ -45,13 +45,13 @@
     \\  re.match(s,pat,init?,flags?)->str|c1,c2|nil | re.find(s,pat,init?,flags?)->s,e,c1..|nil | re.find_all(s,pat,flags?)->list (always {}, never nil; 0 grp->str, 1->cap1, >=2/named->{[1..N],<k>=..}) | re.gsub(s,pat,repl,n?,flags?)->str,count (repl %0-%9/%%|tbl|fn [tbl/fn gets cap1..]).
     ,
     .query_recipe =
-    \\- Never used, in the whole repository; a use is a name in an import list: local d = grep{pattern=[=r[^export const (?<name>\w+)]=r], path="src/icons.ts", extract=true}; local u = grep{pattern=[=r[(?s)\{([^{}]*)\}\s*from\s*["'][^"']*/icons["']]=r], kinds={"code"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\w+]=r]) end); return {dead=d:where{name={not_in=u}}:select{"name","line"}}
-    \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps | defs regex grep->symbols{name={...}, body=true}
-    \\- Batch: return {a=read{path="a"}.text, uses=grep{pattern="name"}:limit(20), tests=files{glob="*test*"}:limit(20)}
-    \\- Whole defs: symbols{path=p, name={"f","T"}, body=true} (defs/types, incl. external paths) | grep{pattern="text", body=true} (literals/errors)
+    \\- Whole defs (NEVER regex-grep for fn/struct/const/class/type defs or :select{"line","text"} to hunt lines): symbols{path=p, name={"f","T"}, body=true} (full bodies w/ N#tag, incl. external paths) | grep{pattern="literal", path=p, body=true} (literals/fields/errors)
+    \\- NO->DO: for/ipairs->xs:where(p):map(f) | scan->s:re_find_all([=r[(?m-s)^.*p.*$]=r])/:reduce(a,fn) | count/map->:agg()/:entries() | io->path=ps | defs regex grep->symbols{name={...}, body=true} | line-hunt grep->grep{..., body=true}
+    \\- Batch: return {a=read{path="a"}.text, defs=symbols{path="b", name={"Foo","Bar"}, body=true}, tests=files{glob="*test*"}:limit(20)}
     \\- One scan, several answers: local c = symbols{kind="calls", path="src", glob="!*test*"}:where{test_block=false}; c:where{leaf="open"}:count(); c:agg("leaf", {n="count", files="count_distinct(path)"}, "-n"):limit(15)
     \\- Most-used types/defs (1 call; glob is case-sensitive: use "!*test*,!*Test*"; use into=p for repo-wide uses instead of duplicating path= & into=, and never re-scan an already-complete target): local t = symbols{kind="defs", path=p, glob="!*test*,!*Test*"}:where{test_block=false, kind={one_of={"struct","enum","union","type","interface"}}}; symbols{kind="refs", into=p, glob="!*test*,!*Test*"}:where{test_block=false, kind="use", name={one_of=t:pluck("name")}}:agg("name", {uses="count", files="count_distinct(path)"}, "-uses"):limit(15)
     \\- Many files: files{glob="**/package.json"}:parse_files({json=true}):select{"path","name"}
+    \\- Never used, in the whole repository; a use is a name in an import list: local d = grep{pattern=[=r[^export const (?<name>\w+)]=r], path="src/icons.ts", extract=true}; local u = grep{pattern=[=r[(?s)\{([^{}]*)\}\s*from\s*["'][^"']*/icons["']]=r], kinds={"code"}, extract=true}:flat_map(function(r) return r.cap1:re_find_all([=r[\w+]=r]) end); return {dead=d:where{name={not_in=u}}:select{"name","line"}}
     \\- Limits: 32768 rows/list, 65536/Lua step; huge trees stop early (partial=true). Push :where{..}/:agg/:count before Lua fns; scope path=.
     \\
     ,
@@ -69,13 +69,11 @@
     .query =
     \\
     \\
-    \\Query tools (path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection; Pick: code->symbols{} | text/comments->grep{} | many files/>400L/JSON->files{}:parse_files | few files->read{}):
+    \\Query tools (path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection; Pick: defs/types/refs/callers/imports->symbols{body=true} | literals/comments/errors->grep{body=true} | many files/>400L/JSON->files{}:parse_files | <=800L files->read{}):
     \\- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} (.text has N#tag; .content/.lines raw; .lines/.entries/.items are lists: #, [i], :):
     \\  path="a" -> {path,content,text,lines,total,first,last,more?} (<=800L/48KiB else lines=/symbols{body=true}; lines={a,b}: .lines[1]=line a)
     \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text,more?} (<=400L/file; missing->partial=true)
     \\  json=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}
-    \\- grep{pattern="re"|{"a","b"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={"code"|"comment"|"string"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,enclosing_type?,test_block?,<named>?} (+ .paths). (?<k>..)->row.k; regex=false literal; extract=true 1 row/match; multiline auto on (?s)/\n; body=true enclosing defs w/ N#tag (no extract/lookaround/named); skips binary (binary=true) & >8 MiB (huge=true, also edit).
-    \\- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; tests: glob="*_test.go"|"!*_test.go").
     \\- symbols{kind?="defs"|"refs"|"callers"|"imports"|"calls", path?, into?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback; into="<dir|file>" scopes calls/callers/imports/refs via imports/types/re-exports, adding target & via="import"|"type"|"chain"|"name"|"text" on calls/callers/refs [unproved in footer]; name="fn"|{"fn","Type"}; match="a|b"; body=true adds N#tag .text+d.body; context=0..10).
     \\  All: {path,dir,line,test_block(Zig/Rust inline tests; else false)} plus:
     \\  defs: end_line,lines,name,kind(function|method|struct|class|interface|type|enum|union|constant|variable|module|macro|test|section; kind="fn"=function+method),enclosing(parent type; top="")
@@ -83,6 +81,8 @@
     \\  callers: enclosing,callee,text | refs: name,enclosing,enclosing_type,kind(definition|call|use),text (incl. imports, fn values, JSX)
     \\  imports: target(incl. `export .. from`),alias,kind,module,resolved_path,resolved_dir,is_external
     \\  Syntax only: use into= for module-scoped uses; check Syntax: in system tail for active AST/local grammars & approximate languages.
+    \\- files{path?, glob?, depth?} -> #ref:Collection {path,dir,name,ext(no dot),lang,lines,bytes,mtime(epoch),kind,depth} (depth= adds dirs; tests: glob="*_test.go"|"!*_test.go").
+    \\- grep{pattern="re"|{"a","b"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?={"code"|"comment"|"string"}, context?, body?, binary?, huge?} -> #ref:Collection {path,dir,line,col?,text,match,cap1..cap9?,captures?,end_line?,enclosing_type?,test_block?,<named>?} (+ .paths). Literals/comments/errors ONLY (NEVER regex-grep for fn/struct/const/class/type defs or :select{"line","text"} before read{} -- use symbols{path=p, name={...}, body=true} or grep{..., body=true}); (?<k>..)->row.k; regex=false literal; extract=true 1 row/match; multiline auto on (?s)/\n; body=true enclosing defs w/ N#tag (no extract/lookaround/named); skips binary (binary=true) & >8 MiB (huge=true, also edit).
     \\- db{target?="session"|"project"|"planner"|"ymir"|"<path.db>", from?, sql?, args?, of?, schema?} -> #ref:Collection (ORM pushdown; NEVER target= w/ from=; args={..} binds ?; runs/reports/handoffs scope to session tree--of=sid for other; schema=true):
     \\  runs{id,name,state(running|done|failed|cancelled|died),cause,parent,created,ended,task,model,agent,role,kind,turns,cost,error,branch,answer}
     \\  reports{run,at,status(pass|issues|blocked),summary} | handoffs{run,status,summary,body,issues,not_checked,created}
