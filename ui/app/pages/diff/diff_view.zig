@@ -2,8 +2,10 @@
 //! button) and the Changes view of the diff. The view's toolbar has the source picker, the
 //! `head → base` branches, the line totals and the icon buttons (refresh, collapse or expand
 //! all, stacked or split, wrap, whitespace, file tree); under it each changed file has a row:
-//! its arrow, a file icon, the folder (dim) and the name (bright), the copy and open buttons and
-//! its `+N -M` totals. The file tree beside the list shows `Files N` and the names.
+//! its arrow, its status pill, the folder (dim) and the name (bright), the copy and view buttons
+//! and its `+N ~N -N` lines. The file tree beside the list shows `Files N` and the names.
+//!
+//! This view is for review only: the Git panel has each action that changes the repository.
 //!
 //! The client supplies a unified patch per file. Drawing uses the decoded rows only.
 
@@ -30,6 +32,8 @@ const Element = elements.Element;
 const div = elements.div;
 const Cx = elements.Cx(DiffView);
 const DiffStat = titan.components.DiffStat;
+const TriStat = titan.components.TriStat;
+const status_pill = @import("status_pill.zig");
 const Gap = titan.components.Gap;
 const IconButton = titan.components.IconButton;
 const Tab = titan.components.Tab;
@@ -229,13 +233,6 @@ pub const Surface = enum(u8) { diff, git, files, plan, pulls };
 pub const LauncherChoice = enum(u8) { diff, files, git, plan, pulls, terminal };
 pub const LauncherRequest = struct { choice: LauncherChoice, owner: Launcher, leaf: ?u32 = null };
 const TerminalTabs = @import("../terminal/TerminalTabs.zig");
-
-/// Optional inline staging action requested from a file row in `DiffView`.
-pub const StageAction = union(enum) {
-    stage_file: u32,
-    unstage_file: u32,
-    discard_file: u32,
-};
 
 /// Per-session preserved state for the Changes/Diff panel (`src/gui/app_panel_keep.odin:19-29`).
 pub const PanelKeep = struct {
@@ -459,9 +456,6 @@ pub const DiffView = struct {
     /// The file whose path was copied last, and when.
     copied: ?u32 = null,
     copied_at_ms: u64 = 0,
-    /// When enabled, file rows render inline stage (`+`) buttons.
-    stage_buttons: bool = false,
-    pending_stage_action: ?StageAction = null,
 
     /// A snapshot has no Git stat stream. Use the default tracked-path order.
     pub fn load(
@@ -1053,10 +1047,12 @@ pub const DiffView = struct {
         return false;
     }
 
-    pub fn take_stage_action(view: *DiffView) ?StageAction {
-        const a = view.pending_stage_action;
-        view.pending_stage_action = null;
-        return a;
+    /// The changed lines of a file. A removed line and the line that replaces it count once,
+    /// as modified. A file with no patch keeps the plain totals.
+    pub fn line_counts(view: *const DiffView, index: u32) TriStat.Counts {
+        const file = &view.files[index];
+        const modified = @min(view.rows.section(index).modified, file.add, file.del);
+        return .{ .add = file.add - modified, .mod = modified, .del = file.del - modified };
     }
 
     /// Saves the current DiffView browsing state into `keep` (`src/gui/app_panel_keep.odin:123-139`).
@@ -4074,11 +4070,11 @@ const RowPass = struct {
     lead_width: ?f32,
     action: RowAction = .none,
 };
-const RowAction = enum(u8) { none, toggle, copy, open, stage, toggle_viewed };
+const RowAction = enum(u8) { none, toggle, copy, open };
 const RowCx = elements.Cx(RowPass);
 
-/// A file's row: the arrow, the file icon, the path, the copy and open buttons, viewed toggle,
-/// and the totals. A click on the row opens or closes its section.
+/// A file's row: the arrow, the status pill, the path, the copy and view buttons, and the line
+/// counts at the right edge. A click on the row opens or closes its section.
 fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum {
     none,
     changed,
@@ -4114,13 +4110,6 @@ fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum 
             ctx.wake_at(ctx.now_ms + COPIED_MS, @src());
         },
         .open => return .open,
-        .stage => view.pending_stage_action = .{ .stage_file = index },
-        .toggle_viewed => {
-            view.picked_file = index;
-            _ = view.toggle_viewed(index) catch |err| {
-                std.log.warn("diff_view: toggle_viewed failed: {t}", .{err});
-            };
-        },
     }
     return .changed;
 }
@@ -4155,15 +4144,14 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
         icon_cell(pixels, titan.components.Chevron.new(file.open), sizes.row_icon);
     const name_color: ColorToken = if (file.viewed) .muted else path_color(view, index);
     const overhang = m.gap(.label_overhang);
-    const buttons: f32 = if (view.stage_buttons) 4 else 3;
     const path_room = if (pass.lead_width) |width|
-        width - buttons * (gap + button) - overhang
+        width - 2 * (gap + button) - overhang
     else
         null;
     const full = view.path(index);
     const path = fit_path(window, full, path_room);
     if (path.cut) row = row.tooltip(full);
-    var lead_part = div().with_id(pass.lead_id).flex_row().flex_1().min_w(0).items_center()
+    const lead_part = div().with_id(pass.lead_id).flex_row().flex_1().min_w(0).items_center()
         .child(row_path(path, name_color))
         .child(Gap.w(gap))
         .child(IconButton.row("copy", if (copied) .check else .copy, button)
@@ -4172,22 +4160,13 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
             .on_click(row_listener(cx, .copy)))
         .child(Gap.w(gap))
         .child(IconButton.row("open", .file, button)
-            .tag(frame_tag(window, "open", index)).tooltip("Open")
-            .on_click(row_listener(cx, .open)))
-        .child(Gap.w(gap))
-        .child(IconButton.row("viewed", .check, button)
-        .tag(frame_tag(window, "viewed", index)).selected(file.viewed)
-        .tooltip(if (file.viewed) "Marked as viewed (v)" else "Mark as viewed (v)")
-        .on_click(row_listener(cx, .toggle_viewed)));
-    if (view.stage_buttons) {
-        lead_part = lead_part.child(Gap.w(gap)).child(IconButton.row("stage", .plus, button)
-            .tag(frame_tag(window, "stage", index)).tooltip("Stage file")
-            .on_click(row_listener(cx, .stage)));
-    }
+        .tag(frame_tag(window, "open", index)).tooltip("View file")
+        .on_click(row_listener(cx, .open)));
     const count_gap = if (pixels) m.gap(.toolbar_pad) + overhang else 0;
     row = row
         .child(lead)
-        .child(icon_cell(pixels, titan.components.Icon.file(file.icon), sizes.row_icon))
+        .child(status_pill.new(window.context(), file.status)
+            .tag(frame_tag(window, "status", index)))
         .child(Gap.w(if (pixels) m.gap(.toolbar_pad) else 0))
         .child(lead_part);
     if (file.omitted) {
@@ -4199,7 +4178,7 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
         }
     }
     return row
-        .child(DiffStat.new(file.add, file.del, count_gap))
+        .child(TriStat.from_counts(view.line_counts(index), count_gap))
         .child(Gap.w(overhang));
 }
 fn row_listener(cx: *const RowCx, action: RowAction) elements.Listener {
@@ -4573,15 +4552,23 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
             const badge = file_status(file);
             // An empty label: the row keeps its gap where the file icon goes.
             if (pixels) row = row.child(elements.text("").text_role(.small));
-            // tree_line_counts (:674): both counts, or none when the file has no line counts.
+            // tree_line_counts (:674): the counts, or none when the file has no line counts.
             var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
+            var mod_buffer: [COUNT_BYTES_MAX]u8 = undefined;
             var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
-            var counts_buffer: [2 * COUNT_BYTES_MAX + 3]u8 = undefined;
-            const counts_text = if (file.add > 0 or file.del > 0)
-                std.mem.print(&counts_buffer, "+{s} -{s}", .{
-                    DiffStat.compact_count(&add_buffer, file.add),
-                    DiffStat.compact_count(&del_buffer, file.del),
+            var counts_buffer: [3 * COUNT_BYTES_MAX + 4]u8 = undefined;
+            const lines = view.line_counts(node.file_index);
+            const add_text = DiffStat.compact_count(&add_buffer, lines.add);
+            const del_text = DiffStat.compact_count(&del_buffer, lines.del);
+            const counts_text = if (lines.mod > 0)
+                std.mem.print(&counts_buffer, "+{s} ~{s} -{s}", .{
+                    add_text,
+                    DiffStat.compact_count(&mod_buffer, lines.mod),
+                    del_text,
                 }) catch unreachable
+            else if (lines.total() > 0)
+                std.mem.print(&counts_buffer, "+{s} -{s}", .{ add_text, del_text }) catch
+                    unreachable
             else
                 "";
             const counts = if (counts_text.len > 0)
@@ -5197,7 +5184,7 @@ test "diff view: uncapped >256 files load cleanly and build folder tree without 
     try testing.expect(tree_bufs.nodes.items.len > count);
 }
 
-test "diff view: per-file viewed toggle, toolbar progress, reload hash tracking, and v/n/p keys" {
+test "diff view: viewed key, toolbar progress, reload hash tracking, and v/n/p keys" {
     const testing = std.testing;
     const gpa = testing.allocator;
 
@@ -5251,7 +5238,7 @@ test "diff view: per-file viewed toggle, toolbar progress, reload hash tracking,
     try testing.expect(view.files[0].viewed);
     try testing.expect(!view.files[1].viewed);
 
-    // Headless render: clicking `viewed_1` toggles viewed and shows `N / M viewed` in toolbar.
+    // Headless render: the toolbar shows `N / M viewed`; `v` marks the picked file.
     const Screen = struct {
         v: *DiffView,
         pub fn run(self: *@This(), ctx: *Context) Error!void {
@@ -5270,7 +5257,12 @@ test "diff view: per-file viewed toggle, toolbar progress, reload hash tracking,
     try testing.expect(ctx.find_tag("diff_viewed_progress") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "1 / 3 viewed") != null);
 
-    try t.click_tag(ctx, "viewed_1");
+    view.picked_file = 1;
+    try testing.expect(view.handle_viewed_key(.{
+        .code = .codepoint,
+        .codepoint = 'v',
+        .action = .press,
+    }));
     _ = try t.settle(ctx, &screen);
     try testing.expect(view.files[1].viewed);
     try testing.expect(std.mem.find(u8, t.recorded(), "2 / 3 viewed") != null);
@@ -5475,7 +5467,7 @@ test {
 test "diff view: a long path keeps the header buttons and the tree counts in the pane" {
     const gpa = std.testing.allocator;
     const name = "component_registry_generated_with_a_very_long_name_that_does_not_fit.zig";
-    var view: DiffView = .{ .gpa = gpa, .tree = true, .stage_buttons = true };
+    var view: DiffView = .{ .gpa = gpa, .tree = true };
     defer view.clear();
     try view.load(&.{.{
         .path = "src/a/very/long/folder/path/" ++ name,
@@ -5499,7 +5491,7 @@ test "diff view: a long path keeps the header buttons and the tree counts in the
     var screen: Screen = .{ .v = &view };
     _ = try t.settle(ctx, &screen);
     const row = ctx.box_of(ctx.find_tag("file_0") orelse return error.TagNotFound).?;
-    for ([_][]const u8{ "copy_0", "open_0", "viewed_0", "stage_0" }) |tag| {
+    for ([_][]const u8{ "status_0", "copy_0", "open_0" }) |tag| {
         const box = ctx.box_of(ctx.find_tag(tag) orelse return error.TagNotFound).?;
         try std.testing.expect(box.width > 0);
         try std.testing.expect(box.x + box.width <= row.x + row.width);
@@ -5509,5 +5501,61 @@ test "diff view: a long path keeps the header buttons and the tree counts in the
     try std.testing.expect(node.x + node.width <= tree.x + tree.width);
     // The whole name is not drawn: the tree and the header both end their cut in "…".
     try std.testing.expect(std.mem.find(u8, t.recorded(), "\"" ++ name ++ "\"") == null);
-    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"+1 -1\"") != null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"+0 ~1 -0\"") != null);
+}
+test "diff view: a file header is read-only and counts a replaced line once" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.deinit();
+    try view.load(&.{
+        .{
+            .path = "src/a.zig",
+            .add = 5,
+            .del = 2,
+            // Two blocks: one replaced line and three new lines, then one more replaced line.
+            .patch = "@@ -1,3 +1,6 @@\n-old\n+new\n+one\n+two\n+three\n same\n-x\n+y\n",
+        },
+        .{ .path = "src/b.zig", .add = 1, .patch = "@@ -0,0 +1 @@\n+b\n", .status = .added },
+        .{ .path = "src/c.zig", .del = 1, .patch = "@@ -1 +0,0 @@\n-c\n", .status = .deleted },
+    }, "feat", "main");
+    try testing.expectEqual(TriStat.Counts{ .add = 3, .mod = 2, .del = 0 }, view.line_counts(0));
+    try testing.expectEqual(TriStat.Counts{ .add = 1, .mod = 0, .del = 0 }, view.line_counts(1));
+    try testing.expectEqual(TriStat.Counts{ .add = 0, .mod = 0, .del = 1 }, view.line_counts(2));
+
+    const Screen = struct {
+        v: *DiffView,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            _ = try draw(self.v, c, false, null, .{
+                .width = c.metrics.size.width,
+                .code_font = 13,
+            });
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    defer t.deinit();
+    var screen: Screen = .{ .v = &view };
+    _ = try t.settle(ctx, &screen);
+
+    var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
+    for (0..3) |index| {
+        const row_tag = try std.mem.print(&tag_buffer, "file_{d}", .{index});
+        var end = ctx.box_of(ctx.find_tag(row_tag) orelse return error.TagNotFound).?.x;
+        for ([_][]const u8{ "status", "copy", "open" }) |part| {
+            const tag = try std.mem.print(&tag_buffer, "{s}_{d}", .{ part, index });
+            const box = ctx.box_of(ctx.find_tag(tag) orelse return error.TagNotFound).?;
+            try testing.expect(box.width > 0 and box.x > end);
+            end = box.x + box.width;
+        }
+        for ([_][]const u8{ "viewed", "stage", "unstage", "discard" }) |part| {
+            const tag = try std.mem.print(&tag_buffer, "{s}_{d}", .{ part, index });
+            try testing.expectEqual(null, ctx.find_tag(tag));
+        }
+    }
+    const recorded = t.recorded();
+    for ([_][]const u8{ "\"M\"", "\"A\"", "\"D\"", "\"+3\"", "\"~2\"" }) |text| {
+        try testing.expect(std.mem.find(u8, recorded, text) != null);
+    }
 }

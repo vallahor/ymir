@@ -237,13 +237,14 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\scissor_start 0,66 540x32
         \\rectangle 0,66 540x32 color=background radius=none tag=file_0
         \\text 8,74 16x16 role=ui color=muted "▾" icon=chevron_down
-        \\text 24,74 16x16 role=ui color=muted "▯" icon=file
-        \\scissor_start 46,74 89x16
-        \\text 46,74 88x16 role=ui color=strong "fixture.zig"
+        \\rectangle 24,73 23x18 color=raised radius=pill
+        \\text 32,75 7x14 role=small color=warning "M"
+        \\border 24,73 23x18 color=warning kind=thin radius=pill width=1,1,1,1
+        \\scissor_start 53,74 89x16
+        \\text 53,74 88x16 role=ui color=strong "fixture.zig"
         \\scissor_end 0,0 0x0
-        \\text 143,76 12x12 role=ui color=faint_text "⧉" icon=copy
-        \\text 167,76 12x12 role=ui color=faint_text "▯" icon=file
-        \\text 191,76 12x12 role=ui color=faint_text "✓" icon=check
+        \\text 150,76 12x12 role=ui color=faint_text "⧉" icon=copy
+        \\text 174,76 12x12 role=ui color=faint_text "▯" icon=file
         \\text 480,74 24x16 role=mono color=success "+12"
         \\text 511,74 16x16 role=mono color=danger "-3"
         \\scissor_end 0,0 0x0
