@@ -905,6 +905,7 @@ fn sanitize_text(arena: Allocator, text: []const u8) Allocator.Error![]const u8 
     }
     return out.items;
 }
+
 const testing = std.testing;
 
 test "ask: a number question reads its input mode and presets" {

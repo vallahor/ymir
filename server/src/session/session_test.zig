@@ -869,8 +869,15 @@ test "session: settings go to the project's local file and the session's file, n
             &.{.{ .key = "env", .value = "{\"X\": \"3\"}" }},
         ) == null,
     );
-    const local_bytes = try cwd.readFileAlloc(io, local, arena, .limited(files.FILE_BYTES_MAX));
-    const own_bytes = try cwd.readFileAlloc(io, own, arena, .limited(files.FILE_BYTES_MAX));
+    // A new file is ZON, next to the JSON path that names the layer.
+    const local_zon = try std.mem.concat(arena, u8, &.{ dir.folder, "/.ymir/local/settings.zon" });
+    const own_zon = try std.mem.concat(arena, u8, &.{
+        dir.folder,
+        "/.ymir/local/sessions/alice/settings.zon",
+    });
+    const limit: std.Io.Limit = .limited(files.FILE_BYTES_MAX);
+    const local_bytes = try cwd.readFileAlloc(io, local_zon, arena, limit);
+    const own_bytes = try cwd.readFileAlloc(io, own_zon, arena, limit);
 
     const Refused = struct {
         path: []const u8,
@@ -946,20 +953,20 @@ test "session: settings go to the project's local file and the session's file, n
             case.layer,
             &.{.{ .key = case.key, .value = case.value }},
         )).?;
+        const file = if (case.layer == .session) own_zon else local_zon;
         try testing.expectEqualStrings(
-            try std.mem.concat(arena, u8, &.{ case.path, ": ", case.text }),
+            try std.mem.concat(arena, u8, &.{ file, ": ", case.text }),
             text,
         );
     }
-    // A refusal writes no byte.
+    // A refusal writes no byte, and no write makes the JSON file.
     try testing.expectEqualStrings(
         local_bytes,
-        try cwd.readFileAlloc(io, local, arena, .limited(files.FILE_BYTES_MAX)),
+        try cwd.readFileAlloc(io, local_zon, arena, limit),
     );
-    try testing.expectEqualStrings(
-        own_bytes,
-        try cwd.readFileAlloc(io, own, arena, .limited(files.FILE_BYTES_MAX)),
-    );
+    try testing.expectEqualStrings(own_bytes, try cwd.readFileAlloc(io, own_zon, arena, limit));
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, local, .{}));
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, own, .{}));
 
     const project_layer = try files.read_layer(arena, io, cwd, local);
     try testing.expectEqualStrings("\"a/b\"", project_layer.values.get("model").?);
