@@ -20,6 +20,8 @@ pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
 pub const QUEUE_BUBBLE_LINES: u32 = 6;
 pub const QUEUE_MAX_SHARE: f32 = 0.35;
+/// The column of a pending steer is not narrower than its header buttons need.
+const STEER_COLUMN_POINTS_MIN: f32 = 240;
 pub const QUEUE_MAX_MIN: f32 = 160;
 pub const QUEUE_THUMB_H: f32 = 96;
 pub const QUEUE_IMG_SCOPE: u64 = @as(u64, 1) << 40;
@@ -1210,7 +1212,7 @@ pub const Queue = struct {
         key: Key,
         edited: bool,
         bubble_h: f32,
-        max_w: f32,
+        width: BubbleWidth,
         scale: f32,
     ) titan.context.Error!Bubble {
         const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 3 * ROWS_MAX });
@@ -1219,13 +1221,21 @@ pub const Queue = struct {
         var row = try tree.begin(ctx, div().with_id(row_id).w(.grow)
             .h(.{ .fixed = bubble_h }).justify_end());
         const box_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 4 * ROWS_MAX });
-        const box = try row.begin(ctx, div().with_id(box_id).tag("queue_bubble").flex_col()
-            .max_w(max_w).h(.{ .fixed = bubble_h }).border(.thin)
+        const sized = switch (width) {
+            .column => div().w(.grow),
+            .text_max => |max_w| div().max_w(max_w),
+        };
+        const box = try row.begin(ctx, sized.with_id(box_id).tag("queue_bubble").flex_col()
+            .h(.{ .fixed = bubble_h }).border(.thin)
             .border_color(if (edited) .accent else .border)
             .border_dash(.{ .on = 4 * scale, .off = 4 * scale }).rounded(.pill).px(.lg).py(.md)
             .overflow_x_hidden());
         return .{ .row = row, .box = box };
     }
+
+    /// A queued bubble has the width of its text, up to a limit. A steer bubble fills the
+    /// column that it shares with its header, so both have the same left and right edge.
+    const BubbleWidth = union(enum) { column, text_max: f32 };
 
     /// The row and the bubble box in it, open until `bubble_close`.
     const Bubble = struct { row: elements.Tree, box: elements.Tree };
@@ -1280,26 +1290,6 @@ pub const Queue = struct {
 
     fn steer_bottom_gap(line_h: f32) f32 {
         return line_h * 0.6;
-    }
-
-    /// The bubble width of row `i`, clamped to `max_w`.
-    fn pixel_bubble_width(
-        q: *const Queue,
-        ctx: *const titan.Context,
-        i: usize,
-        max_w: f32,
-    ) f32 {
-        const range = q.ranges[i];
-        const message = q.text(@intCast(i));
-        var max_line: f32 = 0;
-        for (0..range.len) |j| {
-            const piece = q.pieces.items[range.at + j];
-            const w = ctx.text_size(.ui, message[piece.start..piece.end]).width;
-            if (w > max_line) max_line = w;
-        }
-        const pad_x: f32 = @floatFromInt(ctx.metrics.space(.lg));
-        const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
-        return @min(max_w, @max(1, max_line + 2 * pad_x + 2 * border));
     }
 
     fn pixel_row_height(
@@ -1590,12 +1580,18 @@ pub const Queue = struct {
             const i: usize = idx;
             const key = q.keys[i];
             const steer_above = q.steer_header_above(i, source);
+            const bubble_width: BubbleWidth = if (steer_above)
+                .column
+            else
+                .{ .text_max = @max(1, q.width * 0.8) };
+            var steer_column: ?SteerColumn = null;
             if (steer_above) {
                 const hdr_line = steer_hdr_line(line_h);
                 const hdr_h = hdr_line + steer_hdr_gap(line_h);
                 const hdr_vis = !scrolls or
                     (y_pos + hdr_line > q.box_scroll + 0.5 and
                         y_pos < q.box_scroll + view_h - 0.5);
+                steer_column = try q.steer_column_open(ctx, key, hdr_vis, scale);
                 if (hdr_vis) {
                     if (try q.draw_steer_header(
                         ctx,
@@ -1684,8 +1680,8 @@ pub const Queue = struct {
                     // same right-aligned dashed, unfilled bubble; only its height is capped.
                     const bubble_h = inner_view + 16 * scale;
                     const edited = key != .none and key == editing;
-                    const max_w = @max(1, q.width * 0.8);
-                    const bubble = try bubble_open(ctx, key, edited, bubble_h, max_w, scale);
+                    const bubble =
+                        try bubble_open(ctx, key, edited, bubble_h, bubble_width, scale);
                     var scroll_tree = elements.open(ctx);
                     const scroll_box = try scroll_tree.begin_free(ctx, div().with_id(bubble_id)
                         .tag("queue_bubble_scroll").w(.fit).h(.{ .fixed = inner_view })
@@ -1719,8 +1715,8 @@ pub const Queue = struct {
                     const bubble_h = @as(f32, @floatFromInt(count)) * line_h + 16 * scale;
                     // reference: a0301b53d:src/gui/app_queue.odin:481-535 (dashed bubble).
                     const edited = key != .none and key == editing;
-                    const max_w = @max(1, q.width * 0.8);
-                    const bubble = try bubble_open(ctx, key, edited, bubble_h, max_w, scale);
+                    const bubble =
+                        try bubble_open(ctx, key, edited, bubble_h, bubble_width, scale);
                     for (0..range.len) |j| {
                         const line_y = y_pos + 8 * scale + @as(f32, @floatFromInt(j)) * line_h;
                         const line_vis = !scrolls or
@@ -1737,6 +1733,10 @@ pub const Queue = struct {
                     bubble_close(ctx, bubble);
                     y_pos += bubble_h;
                 }
+            }
+            if (steer_column) |column| {
+                column.box.end(ctx);
+                column.row.end(ctx);
             }
             _ = try q.draw_thumbs(ctx, i, images, thumbs, true);
             if (steer_above) {
@@ -1822,6 +1822,33 @@ pub const Queue = struct {
         return action;
     }
 
+    /// The row and the column of a pending steer in it, open until the end of its bubble.
+    const SteerColumn = struct { row: elements.Tree, box: elements.Tree };
+
+    /// Opens the right-aligned column of a pending steer: its header and its bubble fill it, so
+    /// their edges are the same. With the header out of view it keeps its last width.
+    fn steer_column_open(
+        q: *const Queue,
+        ctx: *titan.Context,
+        key: Key,
+        header_shown: bool,
+        scale: f32,
+    ) titan.context.Error!SteerColumn {
+        const width_max = @max(1, q.width - ctx.metrics.gap(.xl));
+        const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+        const box_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+        var width_min = STEER_COLUMN_POINTS_MIN * scale;
+        if (!header_shown) {
+            if (ctx.box_of(box_id)) |last| width_min = @max(width_min, last.width);
+        }
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var row = try tree.begin(ctx, div().with_id(row_id).w(.grow).justify_end());
+        const box = try row.begin(ctx, div().with_id(box_id).tag("steer_column").flex_col()
+            .min_w(@min(width_min, width_max)).max_w(width_max));
+        return .{ .row = row, .box = box };
+    }
+
     /// Draws the header row above a pending steer's dashed bubble: Back to queue
     /// aligned over the left edge, and optional move + Edit + Steer on the right.
     fn draw_steer_header(
@@ -1843,9 +1870,6 @@ pub const Queue = struct {
         const show_move = queue_update and bounds.count >= 2 and !edited;
         const raw_key = @backingInt(key);
         const num_key: titan.id.Key = .{ .number = raw_key };
-        const avail_w = @max(1, q.width - ctx.metrics.gap(.xl));
-        const max_w = @max(1, q.width * 0.8);
-        const bubble_w = q.pixel_bubble_width(ctx, i, max_w);
         const hdr_h = steer_hdr_line(line_h);
 
         const outer_id = try ctx.make_id(@src(), .{ .number = raw_key + 9 * ROWS_MAX });
@@ -1856,7 +1880,7 @@ pub const Queue = struct {
         const inner_id = try ctx.make_id(@src(), .{ .number = raw_key + 10 * ROWS_MAX });
         var inner_tree = elements.open(ctx);
         const inner = try inner_tree.begin_free(ctx, div().with_id(inner_id).tag("steer_header")
-            .min_w(@min(avail_w, bubble_w)).max_w(avail_w).h(.{ .fixed = hdr_h })
+            .w(.grow).h(.{ .fixed = hdr_h })
             .items_center().gap(.sm));
 
         if (edited) {

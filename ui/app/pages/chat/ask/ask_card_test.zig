@@ -64,6 +64,19 @@ const REFS = "{\"seq\":2,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"d
     "{\\\"label\\\":\\\"Expand tabs\\\"}]}]}\"," ++
     "\"options\":[\"Skip tabs\",\"Expand tabs\"]}}";
 
+/// A number question from 0 to 600 by 5, at 120 seconds, with the fields of `extra`.
+fn number_event(comptime extra: []const u8) []const u8 {
+    return "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_num\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Timeout?\\\"," ++
+        "\\\"kind\\\":\\\"number\\\",\\\"min\\\":0,\\\"max\\\":600,\\\"step\\\":5," ++
+        "\\\"default\\\":120,\\\"unit\\\":\\\"s\\\"," ++ extra ++ "}]}\"," ++
+        "\"options\":[]}}";
+}
+const SLIDER = number_event("\\\"input\\\":\\\"slider\\\"");
+const INPUT = number_event("\\\"input\\\":\\\"input\\\",\\\"presets\\\":[30,60,300]");
+const BOTH = number_event("\\\"input\\\":\\\"both\\\",\\\"presets\\\":[30,60,300]");
+
 const Screen = struct {
     app: App = undefined,
     ctx: *Context = undefined,
@@ -1138,4 +1151,90 @@ test "ask card: collect_typed_text returns empty when nothing typed and preserve
         "existing draft\ncustom answer note",
         screen.app.composer.text(),
     );
+}
+
+test "ask card: a slider number has no field, and the keys move it to a step and to its ends" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(SLIDER);
+    try testing.expect(screen.ctx.find_tag("ask_number.slider") != null);
+    try testing.expect(screen.ctx.find_tag("ask_number.field") == null);
+    try testing.expect(screen.shows("120"));
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expect(screen.shows("125"));
+    try screen.t.press_key(.home, .{});
+    try screen.settle();
+    try testing.expectEqual(0, screen.app.card.ask.drafts[0].number);
+    try screen.t.press_key(.end, .{});
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const reply = "{\"answers\":[{\"picked\":[],\"text\":\"\",\"number\":600}]}";
+    try testing.expectEqualStrings(reply, try screen.value());
+}
+
+test "ask card: a typed number replaces the old one, and Enter sends it" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(INPUT);
+    try testing.expect(screen.ctx.find_tag("ask_number.slider") == null);
+    try testing.expect(screen.ctx.find_tag("ask_number.field") != null);
+    try screen.t.type_char('4');
+    try screen.settle();
+    try screen.t.type_char('5');
+    try screen.settle();
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const reply = "{\"answers\":[{\"picked\":[],\"text\":\"\",\"number\":45}]}";
+    try testing.expectEqualStrings(reply, try screen.value());
+}
+
+test "ask card: the button sends the number that is still in the field, held to its bounds" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(INPUT);
+    for ("9999") |byte| {
+        try screen.t.type_char(byte);
+        try screen.settle();
+    }
+    try screen.t.click_tag(screen.ctx, "ask_next");
+    try screen.settle();
+    const reply = "{\"answers\":[{\"picked\":[],\"text\":\"\",\"number\":600}]}";
+    try testing.expectEqualStrings(reply, try screen.value());
+}
+
+test "ask card: a text that is not a number is not sent" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(INPUT);
+    for ("4-") |byte| {
+        try screen.t.type_char(byte);
+        try screen.settle();
+    }
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try testing.expect(screen.app.card.ask.number_invalid);
+}
+
+test "ask card: a preset sets the slider and the field together" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(BOTH);
+    try testing.expect(screen.ctx.find_tag("ask_number.slider") != null);
+    try testing.expect(screen.ctx.find_tag("ask_number.field") != null);
+    try screen.t.click_tag(screen.ctx, "ask_number.preset_0");
+    try screen.settle();
+    try testing.expectEqual(30, screen.app.card.ask.drafts[0].number);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const reply = "{\"answers\":[{\"picked\":[],\"text\":\"\",\"number\":30}]}";
+    try testing.expectEqualStrings(reply, try screen.value());
 }

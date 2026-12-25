@@ -11,6 +11,7 @@
 const std = @import("std");
 const titan = @import("titan");
 const IconButton = titan.components.IconButton;
+const NumberInput = titan.components.NumberInput;
 const ymir_client = @import("ymir_client");
 const ask = @import("ask.zig");
 const ask_refs = @import("ask_refs.zig");
@@ -36,6 +37,16 @@ const ADVANCE_MS = 200;
 const WIDTH_CHARS = 72;
 const DIGITS = "123456789";
 const NUMBER_BYTES_MAX = 64;
+/// The slider of a number question, and what stands beside it: the step buttons, the field and
+/// the gaps. The field alone is wider: it is the whole control.
+const NUMBER_SLIDER_POINTS_MIN: f32 = 80;
+const NUMBER_SLIDER_POINTS_MAX: f32 = 280;
+const NUMBER_SLIDER_COLUMNS: f32 = 20;
+const NUMBER_REST_POINTS: f32 = 200;
+const NUMBER_FIELD_POINTS: f32 = 110;
+const NUMBER_FIELD_COLUMNS: f32 = 12;
+/// The steps of Page Up and Page Down.
+const NUMBER_PAGE_STEPS = 10;
 const FILTER_BYTES_MAX = 256;
 const IMAGES_MAX = 64;
 const OTHER_LINES_MAX: u16 = 256;
@@ -53,6 +64,9 @@ const FADE_BANDS: u32 = 4;
 
 /// The texts of the card (src/i18n/i18n.odin, the EN table).
 const TEXT_QUESTION = "Choose an option";
+const TEXT_NUMBER = "Number";
+/// The key of the primary button.
+const TEXT_ENTER_KEY = "↵";
 const TEXT_RECOMMENDED = "Recommended";
 const TEXT_DECIDE = "You decide";
 const TEXT_REMEMBER = "Remember";
@@ -196,7 +210,13 @@ pub const AskCard = struct {
     /// Error notice for unreadable image pastes (`attach_unreadable`).
     notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
     notice_len: u32 = 0,
-    number_bytes: [NUMBER_BYTES_MAX]u8 = undefined,
+    /// The typed field of the shown number question, from its last frame (`.none`: no field).
+    number_field: titan.id.Id = .none,
+    /// The typed text is not a number: the question has no answer to send.
+    number_invalid: bool = false,
+    /// The next frame draws the field empty, for a number typed over the old one.
+    number_blank: bool = false,
+    number_submit: NumberSubmit = .none,
     /// Per quote of the refs: where it is in the session, looked up once per card.
     quotes: std.hash_map.String(?ask_refs.Hit) = .empty,
     /// Per file ref (`path:line`): cached excerpt lines read once per card (`ask_ref_text`).
@@ -565,10 +585,21 @@ pub const AskCard = struct {
         return card.cur;
     }
 
+    /// The answer waits for the text of the number field: Enter or the button asked for it, then
+    /// the field took its text.
+    const NumberSubmit = enum { none, asked, taken };
+
+    /// The shown question can be sent: it has an answer, and no bad text in its number field.
+    fn ready(card: *const AskCard) bool {
+        const draft = &card.drafts[card.cur];
+        if (!ask.answered(card.questions[card.cur], draft)) return false;
+        return draft.delegated or !card.number_invalid;
+    }
+
     /// Next question, or the reply after the last; nothing while the shown one is unanswered.
     fn primary(card: *AskCard) ?Outcome {
         card.advance_ms = 0;
-        if (!ask.answered(card.questions[card.cur], &card.drafts[card.cur])) return null;
+        if (!card.ready()) return null;
         const next = card.next_visible(1);
         if (next != card.cur) {
             card.go_to(next);
@@ -580,6 +611,10 @@ pub const AskCard = struct {
     fn go_to(card: *AskCard, index: u32) void {
         card.cur = index;
         card.hi = null;
+        card.number_field = .none;
+        card.number_invalid = false;
+        card.number_blank = false;
+        card.number_submit = .none;
         card.advance_ms = 0;
         card.body_scroll = 0;
         card.body_scroll_rem = 0;
@@ -636,6 +671,14 @@ pub const AskCard = struct {
                 if (card.filter_focused) {
                     card.focus_filter = false;
                     card.filter_focused = false;
+                } else if (card.number_focused(ctx)) {
+                    ctx.focus = .none;
+                    if (allow_other) card.focus_field = true;
+                    ctx.refresh(@src());
+                } else if (card.number_field != .none and !card.collapsed and
+                    !card.field_focused)
+                {
+                    ctx.focus_from_keyboard(card.number_field, @src());
                 } else {
                     card.focus_field = !card.field_focused and allow_other;
                 }
@@ -643,11 +686,24 @@ pub const AskCard = struct {
             }
             if (card.field_focused or card.filter_focused) continue;
             if (card.collapsed) continue;
+            if (card.number_focused(ctx)) {
+                if (key.code == .enter and key.action == .press) card.number_submit = .asked;
+                continue;
+            }
+            if (card.number_field != .none and types_number(key)) {
+                ctx.focus = card.number_field;
+                card.number_blank = !card.number_invalid;
+                continue;
+            }
             ctx.handle(event, @src());
             if (outcome != null) continue;
             outcome = card.panel_key(ctx, key);
         }
         return outcome;
+    }
+
+    fn number_focused(card: *const AskCard, ctx: *const Context) bool {
+        return card.number_field != .none and ctx.focus == card.number_field;
     }
 
     fn panel_key(card: *AskCard, ctx: *Context, key: Key) ?Outcome {
@@ -664,8 +720,13 @@ pub const AskCard = struct {
             switch (key.code) {
                 .up, .right => ask.step(q, draft, 1),
                 .down, .left => ask.step(q, draft, -1),
-                else => {},
+                .page_up => ask.step(q, draft, NUMBER_PAGE_STEPS),
+                .page_down => ask.step(q, draft, -NUMBER_PAGE_STEPS),
+                .home => draft.number = q.number_min,
+                .end => draft.number = q.number_max,
+                else => return null,
             }
+            draft.delegated = false;
             return null;
         }
         switch (key.code) {
@@ -1010,7 +1071,10 @@ pub const AskCard = struct {
             try card.draw_filter(ctx);
             card.sync_shown();
         }
-        if (q.kind == .number) try card.draw_number(ctx, q);
+        const number_outcome = if (q.kind == .number)
+            try card.draw_number(ctx, q, width)
+        else
+            null;
         const outcome = try card.draw_options(
             ctx,
             q,
@@ -1032,7 +1096,7 @@ pub const AskCard = struct {
         }
         if (pv_md.len > 0) try draw_preview(ctx, pv_md);
         body.end(ctx);
-        return outcome;
+        return number_outcome orelse outcome;
     }
 
     const BodyLayout = struct {
@@ -1073,7 +1137,10 @@ pub const AskCard = struct {
             h += @as(f32, @floatFromInt(@max(card.related.len, 1))) * line_h + gap;
         }
         if (q.options.len >= ask.FILTER_AT and q.kind != .rank) h += line_h * 1.6 + gap;
-        if (q.kind == .number) h += line_h * 1.6 + gap;
+        if (q.kind == .number) {
+            h += line_h * 2.6 + 2 * gap;
+            if (q.presets.len > 0) h += line_h * 1.6 + gap;
+        }
         const shown = card.shown_slice();
         const text_w = layouts_text_w(width, scale, cells);
         const opt_inset = if (cells) 0 else ctx.metrics.gap(.menu_hover_inset);
@@ -1236,26 +1303,57 @@ pub const AskCard = struct {
         }
     }
 
-    /// A number question: [−] value [+] and its bounds (`app_ask.odin:812`).
-    fn draw_number(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
+    /// A number question: the control of its input mode, its unit, its quick picks and its
+    /// bounds. The step buttons go with the slider; a field alone takes the typed value.
+    fn draw_number(card: *AskCard, ctx: *Context, q: ask.Question, width: f32) Error!?Outcome {
         const draft = &card.drafts[card.cur];
         var number_tree = elements.open(ctx);
-        const number = try number_tree.begin_free(ctx, div().at(@src()).tag("ask_number")
-            .gap(.sm).items_center());
-        const low = draft.number <= q.number_min;
-        if (try titan.Button.wide(ctx, @src(), "−", .{ .disabled = low })) {
-            ask.step(q, draft, -1);
-            ctx.refresh(@src());
-        }
-        var writer: std.Io.Writer = .fixed(&card.number_bytes);
-        const value = if (ask.number_text(&writer, q, draft.number)) writer.buffered() else |_| "";
-        if (value.len > 0) {
-            _ = try titan.label(ctx, @src(), value, .{ .role = .medium, .wrap = .none });
-        }
-        const high = draft.number >= q.number_max;
-        if (try titan.Button.wide(ctx, @src(), "+", .{ .disabled = high })) {
-            ask.step(q, draft, 1);
-            ctx.refresh(@src());
+        const number = try number_tree.begin_free(ctx, div().at(@src()).tag("ask_number_box")
+            .flex_col().gap(.sm));
+        const limit = NumberInput.value_abs_max;
+        const low = std.math.clamp(q.number_min, -limit, limit);
+        const high = std.math.clamp(q.number_max, -limit, limit);
+        if (low < high) {
+            const cells = ctx.metrics.unit == .cell;
+            const scale: f32 = if (cells) 1 else ctx.metrics.line / 20;
+            const unit_width = ctx.text_size(.small, q.unit).width;
+            const slider_width = if (cells) NUMBER_SLIDER_COLUMNS else std.math.clamp(
+                width - unit_width - NUMBER_REST_POINTS * scale,
+                NUMBER_SLIDER_POINTS_MIN * scale,
+                NUMBER_SLIDER_POINTS_MAX * scale,
+            );
+            var input = NumberInput.new(.{ .number = card.cur }).value(&draft.number)
+                .min(low).max(high)
+                .step(if (std.math.isFinite(q.number_step)) q.number_step else 1)
+                .decimals(number_decimals(q))
+                .suffix(q.unit)
+                .presets(q.presets)
+                .label(if (q.header.len > 0) q.header else TEXT_NUMBER)
+                .tag("ask_number")
+                .slider_width(.{ .fixed = slider_width });
+            input = switch (q.input) {
+                .slider => input.mode(.slider),
+                .input => input.mode(.input).steppers(false).width(.{
+                    .fixed = if (cells) NUMBER_FIELD_COLUMNS else NUMBER_FIELD_POINTS * scale,
+                }),
+                .both => input.mode(.both),
+            };
+            if (card.number_blank) {
+                // The key that took the focus starts a new number.
+                card.number_blank = false;
+                input = input.codec(.{ .print = print_blank, .parse = parse_plain });
+                ctx.redo_frame(@src());
+            }
+            const first_data = ctx.data.items.len;
+            if (try input.show(ctx, @src())) {
+                draft.delegated = false;
+                ctx.refresh(@src());
+            }
+            card.number_field = ctx.find_tag("ask_number.field") orelse .none;
+            const number_id = ctx.find_tag("ask_number") orelse .none;
+            card.number_invalid = for (ctx.data.items[first_data..]) |item| {
+                if (item.id == number_id) break item.states.invalid;
+            } else false;
         }
         var min_buf: [NUMBER_BYTES_MAX]u8 = undefined;
         var min_w: std.Io.Writer = .fixed(&min_buf);
@@ -1269,11 +1367,24 @@ pub const AskCard = struct {
             _ = try titan.label(ctx, @src(), range, .{
                 .tag = "ask_number_range",
                 .role = .small,
-                .color = .muted,
+                .color = if (card.number_invalid) .danger else .muted,
                 .wrap = .none,
             });
         }
         number.end(ctx);
+        switch (card.number_submit) {
+            .none => return null,
+            .asked => {
+                // The field took its text in this frame; the next one shows whether it is valid.
+                card.number_submit = .taken;
+                ctx.refresh(@src());
+                return null;
+            },
+            .taken => {
+                card.number_submit = .none;
+                return card.primary();
+            },
+        }
     }
 
     /// The chips of the question's refs, then the Related button, flowed in rows of `width`.
@@ -1846,6 +1957,7 @@ pub const AskCard = struct {
             TEXT_NEXT
         else if (card.questions.len > 1) TEXT_SUBMIT_ALL else TEXT_SUBMIT;
         const needed = buttons_width(ctx, &.{ TEXT_CANCEL, TEXT_DECIDE, label }) +
+            ctx.text_size(.mono, TEXT_ENTER_KEY).width + 2 * ctx.metrics.gap(.sm) +
             (if (back != card.cur) buttons_width(ctx, &.{TEXT_PREVIOUS}) else 0) +
             // The check box is about one line wide: its inset here covers its gaps.
             (if (q.key.len > 0) buttons_width(ctx, &.{TEXT_REMEMBER}) + ctx.metrics.line else 0);
@@ -1886,17 +1998,65 @@ pub const AskCard = struct {
             const options: titan.Button.Options = .{ .tag = "ask_prev" };
             if (try titan.Button.wide(ctx, @src(), TEXT_PREVIOUS, options)) card.go_to(back);
         }
-        const can = ask.answered(q, &card.drafts[card.cur]);
         const primary_options: titan.Button.Options = .{
             .tag = "ask_next",
             .variant = .primary,
-            .disabled = !can,
+            .shortcut = TEXT_ENTER_KEY,
+            .disabled = !card.ready(),
         };
-        if (try titan.Button.wide(ctx, @src(), label, primary_options)) outcome = card.primary();
+        if (try titan.Button.wide(ctx, @src(), label, primary_options)) {
+            if (card.number_field != .none) {
+                // The button took the focus: the field gives its text in the next frame, and the
+                // answer goes after that.
+                if (card.number_focused(ctx)) ctx.focus = .none;
+                card.number_submit = .asked;
+                ctx.refresh(@src());
+            } else outcome = card.primary();
+        }
         footer.end(ctx);
         return outcome;
     }
 };
+
+/// A key that starts a typed number.
+fn types_number(key: Key) bool {
+    if (key.code != .codepoint or key.mods.ctrl or key.mods.alt or key.mods.super) return false;
+    return switch (key.codepoint) {
+        '0'...'9', '-', '.' => true,
+        else => false,
+    };
+}
+
+/// The decimals that show the bounds, the step, the default and the quick picks of `q` in full.
+fn number_decimals(q: ask.Question) u8 {
+    const own = [_]f64{ q.number_min, q.number_max, q.number_step, q.number_default };
+    var count: u8 = 0;
+    var scale: f64 = 1;
+    while (count < NumberInput.decimals_max) : (count += 1) {
+        if (all_whole(&own, scale) and all_whole(q.presets, scale)) break;
+        scale *= 10;
+    }
+    return count;
+}
+
+fn all_whole(values: []const f64, scale: f64) bool {
+    for (values) |value| {
+        const scaled = value * scale;
+        if (@abs(scaled - @round(scaled)) > 1e-6) return false;
+    }
+    return true;
+}
+
+/// The text of a number field that waits for the first key: the field trims the space.
+fn print_blank(bytes: *[NumberInput.text_bytes_max]u8, _: f64) ?u8 {
+    bytes[0] = ' ';
+    return 1;
+}
+
+/// No own form of a number: the field reads the plain one.
+fn parse_plain(_: []const u8) ?f64 {
+    return null;
+}
 
 /// The text width of an option row in a body `inner_w` wide: subtracts row padding and the
 /// keycap + gap space (`app_ask.odin:643`, `layouts_text_w`).

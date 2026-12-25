@@ -214,6 +214,8 @@ pub const TokSpan = struct {
     source_hi: usize = 0,
     forge_kind: ?mention.ForgeItemKind = null,
     forge_number: u32 = 0,
+    /// The host found no source for the mention.
+    failed: bool = false,
 };
 
 pub const UserTokens = struct {
@@ -370,6 +372,7 @@ pub fn bubble_mention_tokens(
             .snapshot = snapshot,
             .source_lo = m.start,
             .source_hi = m.end,
+            .failed = failure.len > 0,
         });
         at = m.end;
     }
@@ -618,12 +621,20 @@ pub fn draw_chip(
     key: titan.id.Key,
 ) Error!ChipResult {
     if (span.mention_text.len == 0 or label.len == 0) return .{};
-    const res = try titan.Tag.draw(ctx, src, label, .{
+    const has_selector = std.mem.findScalar(u8, span.mention_text, ':') != null;
+    const kind: titan.Tag.ChipKind = if (span.forge_kind != null)
+        .forge
+    else if (has_selector)
+        .symbol
+    else
+        .file;
+    const res = try titan.Tag.draw_inline_chip(ctx, src, label, kind, .{
         .key = key,
         .tag = "mention_chip",
-        .style = .subtle,
+        .state = if (span.failed) .failed else .normal,
         .clickable = true,
-        .removable = false,
+        // The label is bounded already, and its end tells the state: it shows whole.
+        .max_width = @ceil(ctx.text_size(.small, label).width) + 1,
         .tooltip_text = span.tip,
         .tooltip_options = .{ .side = .above },
     });
@@ -718,6 +729,12 @@ test "mention chips: eager, deferred, aggregate failure and long filename boundi
     try testing.expect(std.mem.endsWith(u8, chip0, mention.TOK_END));
     try testing.expect(std.mem.find(u8, chip0, "…") != null);
     try testing.expect(std.mem.findScalar(u8, chip0, ' ') == null);
+    try testing.expect(res.spans[0].failed and res.spans[1].failed);
+
+    var good = try bubble_mention_tokens(gpa, prompt, &.{}, &.{});
+    defer good.deinit(gpa);
+    try testing.expectEqual(2, good.spans.len);
+    try testing.expect(!good.spans[0].failed and !good.spans[1].failed);
 }
 
 // reference: src/gui/app_mention_chips.odin:117
