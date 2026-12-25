@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const paths = @import("../platform/paths.zig");
 const Tree = @import("../scout/tree.zig").Tree;
+const TestBlocks = @import("test_blocks.zig");
 
 pub const DEFAULT_ZON: [:0]const u8 = @embedFile("imports.zon");
 pub const DEFAULT_CONFIG: ConfigFile = @import("imports.zon");
@@ -148,6 +149,10 @@ pub const LowerRule = struct {
     import_rules: []const ImportRule = &.{},
     typed_rules: []const TypedRule = &.{},
     approx: ApproxRule = .{},
+    /// A constant or a variable of the outline takes the kind of its value (TOML, CSS).
+    value_kinds: bool = false,
+    /// What the tree calls a test inside a source file. Null: a glob selects the tests.
+    tests: ?TestBlocks.Form = null,
 };
 
 pub const LangRule = struct {
@@ -402,15 +407,17 @@ const OverrideFile = struct {
     languages: []const Patch(LangRule) = &.{},
 };
 
-/// `T` with each field optional and null by default; a struct field is a `Patch` too.
+/// `T` with each field optional and null by default; a struct field is a `Patch` too. An
+/// optional field stays one level optional (ZON has no `??T`): null leaves the base value.
 pub fn Patch(comptime T: type) type {
     const info = @typeInfo(T).@"struct";
     var types: [info.field_names.len]type = undefined;
     var attrs: [info.field_names.len]std.lang.Type.Struct.FieldAttributes = undefined;
     for (info.field_types, &types, &attrs) |Field, *Optional, *attr| {
         const Inner = if (@typeInfo(Field) == .@"struct") Patch(Field) else Field;
-        Optional.* = ?Inner;
-        attr.* = .{ .default_value_ptr = &@as(?Inner, null) };
+        const Slot = if (@typeInfo(Inner) == .optional) Inner else ?Inner;
+        Optional.* = Slot;
+        attr.* = .{ .default_value_ptr = &@as(Slot, null) };
     }
     return @Struct(.auto, null, info.field_names, &types, &attrs);
 }

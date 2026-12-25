@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
+const ImportConfig = @import("import_config.zig").ImportConfig;
 const Store = @import("installer.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
@@ -33,6 +34,9 @@ io: Io,
 line: line_finder.LineFinder = .{},
 /// Downloaded and user grammars; null: the built-ins only.
 store: ?*Store = null,
+/// The runtime `imports.zon` rules (borrowed: the owner keeps them alive and unchanged while
+/// the finder runs). Null: the embedded default rules.
+import_config: ?*const ImportConfig = null,
 mutex: Io.Mutex = .init,
 compiled: [QUERIES_MAX]Compiled = undefined,
 compiled_count: u32 = 0,
@@ -233,49 +237,17 @@ fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*W
         .query = compiled.query.?,
         .roles = compiled.roles[0..compiled.role_count],
         .item_kinds = compiled.item_kinds[0..compiled.role_count],
-        .values = value_kinds(grammar.name),
+        .values = value_kinds(tree_finder.import_config, grammar.name),
     };
 }
 
-/// The grammars whose constants and variables take the kind of their value: the built-ins no
-/// other definition finder reads. Every other grammar gives an item the kind of its
-/// declaration node alone, so a JSON key that holds an object stays a variable.
-fn value_kinds(name: []const u8) bool {
-    const known = grammars.known_of_id(name) orelse return false;
-    return switch (known) {
-        .download => false,
-        .builtin => |builtin| switch (builtin) {
-            .toml,
-            .html,
-            .css,
-            .dockerfile,
-            .make,
-            .gitignore,
-            .gitattributes,
-            .gitconfig,
-            => true,
-            .lua,
-            .go,
-            .rust,
-            .cpp,
-            .java,
-            .csharp,
-            .ruby,
-            .php,
-            .zig,
-            .yaml,
-            .odin,
-            .javascript,
-            .typescript,
-            .tsx,
-            .c,
-            .python,
-            .json,
-            .markdown,
-            .bash,
-            => false,
-        },
-    };
+/// Whether the constants and variables of the grammar `name` take the kind of their value: the
+/// `lower.value_kinds` field of its `imports.zon` rule (`config` null: the embedded rules).
+/// Every other grammar gives an item the kind of its declaration node alone, so a JSON key
+/// that holds an object stays a variable.
+fn value_kinds(config: ?*const ImportConfig, name: []const u8) bool {
+    const rule = if (config) |loaded| loaded.get(name) else ImportConfig.default_rule(name);
+    return if (rule) |found| found.lower.value_kinds else false;
 }
 
 fn close(tree_finder: *TreeFinder, parsed: Parsed) void {
@@ -510,7 +482,7 @@ fn defs_from_tree_impl(
         .query = compiled.query.?,
         .roles = compiled.roles[0..compiled.role_count],
         .item_kinds = compiled.item_kinds[0..compiled.role_count],
-        .values = value_kinds(grammar.name),
+        .values = value_kinds(owner.import_config, grammar.name),
     };
     const items = try outline(arena, parsed, data, null, with_metadata) orelse
         return owner.line.finder().defs(arena, path, data);

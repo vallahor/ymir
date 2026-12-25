@@ -5,6 +5,7 @@ const Finder = @import("../scout/finder.zig");
 const TreeFinder = @import("tree_finder.zig");
 const import_config = @import("import_config.zig");
 const grammars = @import("grammars.zig");
+const TestBlocks = @import("test_blocks.zig");
 
 test "universal: Zig code entities (calls, strings, comments, imports, refs)" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2185,4 +2186,116 @@ fn find_ref(rows: []const universal.RefRow, name: []const u8) ?universal.RefRow 
         if (std.mem.eql(u8, row.name, name)) return row;
     }
     return null;
+}
+test "universal: tree_finder.zig and grammars.zig hold no per-language value or test table" {
+    const finder_source = @embedFile("tree_finder.zig");
+    const value_at = std.mem.find(u8, finder_source, "fn value_kinds(") orelse
+        return error.TestUnexpectedResult;
+    const value_end = std.mem.findPos(u8, finder_source, value_at, "\n}\n") orelse
+        return error.TestUnexpectedResult;
+    const value_body = finder_source[value_at..value_end];
+    try std.testing.expectEqual(null, std.mem.find(u8, value_body, "switch ("));
+    try std.testing.expectEqual(null, std.mem.find(u8, value_body, ".gitattributes"));
+    const grammars_source = @embedFile("grammars.zig");
+    try std.testing.expectEqual(null, std.mem.find(u8, grammars_source, ".tests ="));
+    try std.testing.expectEqual(null, std.mem.find(u8, grammars_source, "TestBlocks"));
+}
+
+test "universal: imports.zon holds the value kinds and the test forms of the built-ins" {
+    const value_langs = [_][]const u8{
+        "toml", "html", "css", "dockerfile", "make", "gitignore", "gitattributes", "gitconfig",
+    };
+    for (value_langs) |lang| {
+        const rule = import_config.ImportConfig.default_rule(lang) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expect(rule.lower.value_kinds);
+        try std.testing.expectEqual(null, rule.lower.tests);
+    }
+    for ([_][]const u8{ "zig", "rust", "go", "python" }) |lang| {
+        const rule = import_config.ImportConfig.default_rule(lang) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expect(!rule.lower.value_kinds);
+    }
+    const zig = TestBlocks.form_of(.zig) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("test", zig.word);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"test_declaration"}), zig.blocks);
+    try std.testing.expectEqual(null, zig.attribute);
+    const rust = TestBlocks.form_of(.rust) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("test", rust.word);
+    try std.testing.expectEqual(0, rust.blocks.len);
+    const attribute = rust.attribute orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{"attribute_item"}),
+        attribute.before,
+    );
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{"inner_attribute_item"}),
+        attribute.inside,
+    );
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "line_comment", "block_comment" }),
+        attribute.between,
+    );
+    try std.testing.expectEqualStrings("test", attribute.name);
+    try std.testing.expectEqualStrings("::", attribute.separator);
+    try std.testing.expectEqualStrings("cfg", attribute.condition);
+    try std.testing.expectEqualStrings("all", attribute.condition_all);
+    try std.testing.expectEqual(null, TestBlocks.form_of(.go));
+}
+
+test "universal: import_config override of tests and value_kinds keeps the default fields" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cfg = try import_config.ImportConfig.load_default(arena);
+    var faults: std.ArrayList(import_config.Fault) = .empty;
+    const override: [:0]const u8 =
+        \\.{ .languages = .{
+        \\    .{ .lang = "zig", .lower = .{
+        \\        .tests = .{ .word = "fn", .blocks = .{"function_declaration"} },
+        \\    } },
+        \\    .{ .lang = "go", .lower = .{ .value_kinds = true } },
+        \\    .{ .lang = "rust", .lower = .{ .import_rules = .{.{
+        \\        .node = "mod_item",
+        \\        .target = .node_text,
+        \\    }} } },
+        \\} }
+    ;
+    try cfg.merge_zon(arena, import_config.OVERRIDE_REL_PATH, override, &faults);
+    try std.testing.expectEqual(0, faults.items.len);
+
+    const zig_default = import_config.ImportConfig.default_rule("zig") orelse
+        return error.TestUnexpectedResult;
+    const zig = cfg.get("zig") orelse return error.TestUnexpectedResult;
+    const zig_tests = zig.lower.tests orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("fn", zig_tests.word);
+    try std.testing.expectEqualDeep(zig_default.lower.import_rules, zig.lower.import_rules);
+    try std.testing.expectEqualDeep(zig_default.lower.call_nodes, zig.lower.call_nodes);
+    try std.testing.expectEqualDeep(zig_default.styles, zig.styles);
+    const go = cfg.get("go") orelse return error.TestUnexpectedResult;
+    const go_default = import_config.ImportConfig.default_rule("go") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(go.lower.value_kinds);
+    try std.testing.expect(!go_default.lower.value_kinds);
+    try std.testing.expectEqualDeep(go_default.lower.import_rules, go.lower.import_rules);
+
+    const rust_default = import_config.ImportConfig.default_rule("rust") orelse
+        return error.TestUnexpectedResult;
+    const rust = cfg.get("rust") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(1, rust.lower.import_rules.len);
+    try std.testing.expectEqualStrings("mod_item", rust.lower.import_rules[0].node);
+    try std.testing.expectEqualDeep(rust_default.lower.tests, rust.lower.tests);
+    try std.testing.expectEqualDeep(rust_default.lower.call_nodes, rust.lower.call_nodes);
+    try std.testing.expectEqualDeep(rust_default.styles, rust.styles);
+
+    // The loaded form drives the test ranges at run time, with no rebuild.
+    const source = "fn a() void {}\ntest \"b\" {}\n";
+    const tree = universal.parse_tree(.zig, source) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+    const embedded = try TestBlocks.find_with_config(arena, null, "zig", tree, source);
+    try std.testing.expectEqual(1, embedded.ranges.len);
+    try std.testing.expectEqual(2, embedded.ranges[0].first);
+    const loaded = try TestBlocks.find_with_config(arena, &cfg, "zig", tree, source);
+    try std.testing.expectEqual(1, loaded.ranges.len);
+    try std.testing.expectEqual(1, loaded.ranges[0].first);
 }
