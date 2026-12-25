@@ -2166,7 +2166,8 @@ pub const Panel = struct {
                 for (ctx.frame_events()) |*ev| {
                     if (ev.handled or ev.data != .key) continue;
                     const key = ev.data.key;
-                    if (key.action == .press and key.code == .enter and key.mods.is_command()) {
+                    const submit_mod = key.mods.super or key.mods.ctrl;
+                    if (key.action == .press and key.code == .enter and submit_mod) {
                         ctx.handle(ev, @src());
                         _ = panel.submit_commit();
                         ctx.refresh(@src());

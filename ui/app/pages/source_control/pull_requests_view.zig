@@ -739,13 +739,10 @@ pub fn draw_issues(
     }
 
     const q = std.mem.trim(u8, state.query(), " \t");
-    var activated: ?u32 = null;
+    var visible_indices: [gh.ROWS_MAX]usize = undefined;
+    var visible_len: usize = 0;
     var selected_item: ?issue_pr_search.ForgeSearchItem = null;
-    var list_tree = elements.open(ctx);
-    const list_box = try list_tree.begin_free(ctx, div().at(@src()).tag("issues_list").flex_col()
-        .w(.grow).flex_1().p(.sm).gap(.xs).overflow_y_hidden());
-    var matched: usize = 0;
-    for (items) |item| {
+    for (items, 0..) |item, at| {
         if (item.kind != .issue) continue;
         const state_ok = switch (state.filter) {
             .open => item.state == .open or item.state == .draft,
@@ -761,84 +758,156 @@ pub fn draw_issues(
                 contains_icase(item.author, q);
             if (!hit_q) continue;
         }
-        matched += 1;
-        const is_sel = state.selected_number == item.number;
-        if (is_sel) selected_item = item;
-        var tag_buf: [28]u8 = undefined;
-        const row_tag = std.mem.print(&tag_buf, "issue_row_{d}", .{item.number}) catch "issue_row";
-        const row_id = try ctx.make_id(@src(), .{ .number = item.number });
-        const hit = try titan.element.interact(ctx, @src(), row_id, .{});
-        const fill_rgba = if (is_sel)
-            tokens.accent_soft
-        else if (hit.hovered)
-            tokens.hover
-        else
-            tokens.surface_2;
-        const border_rgba = if (is_sel)
-            tokens.accent
-        else if (hit.hovered)
-            tokens.border_focus
-        else
-            tokens.border_soft;
-        const gh_state: gh.State = switch (item.state) {
-            .open, .draft => .open,
-            .merged => .merged,
-            .closed => .closed,
-        };
-        const badge = status_badge_style(tokens, gh_state, item.state == .draft);
-        var num_buf: [16]u8 = undefined;
-        const num_str = std.mem.print(&num_buf, "#{d}", .{item.number}) catch "";
-        var row_tree = elements.open(ctx);
-        var card = try row_tree.begin(ctx, div().with_id(row_id).hit(hit).tag(row_tag)
-            .semantic(.button).accessible_label(item.title).selected(is_sel)
-            .flex_row().w(.grow).px(.sm).py(.xs).gap(.sm).items_center()
-            .rounded(.group).bg(.bubble).fill_override(fill_rgba)
-            .border(.thin).border_color(if (is_sel) .accent else .border_variant)
-            .border_override(border_rgba).overlay_border().overflow_x_hidden());
-        try card.lower(ctx, components.Icon.new(.circle_dot).icon_size(.small)
-            .text_color(state_color(gh_state)));
-        try card.lower(ctx, elements.text(num_str).text_role(.mono).text_color(.muted)
-            .ink(tokens.ink_id).whitespace_nowrap());
-        try card.lower(ctx, div().flex_1().min_w(0).overflow_x_hidden()
-            .child(elements.text(item.title).text_role(.ui).text_color(.strong)
-            .ink(tokens.strong).whitespace_nowrap()));
-        if (item.author.len > 0) {
-            try card.lower(ctx, elements.text(item.author).text_role(.small)
-                .text_color(.muted).ink(tokens.muted).whitespace_nowrap());
-        }
-        try card.lower(ctx, badge_pill(badge));
-        card.end(ctx);
-        row_tree.close();
-        if (hit.fired()) {
-            state.selected_number = item.number;
-            selected_item = item;
-            activated = item.number;
-            ctx.refresh(@src());
+        if (state.selected_number == item.number) selected_item = item;
+        if (visible_len < visible_indices.len) {
+            visible_indices[visible_len] = at;
+            visible_len += 1;
         }
     }
-    if (matched == 0) {
-        _ = try notice(ctx, components.EmptyState.new("No issues match")
-            .icon(.circle_dot).description("Change the filters to see others."));
+
+    var activated: ?u32 = null;
+    {
+        const pane_id = try ctx.make_id(@src(), .none);
+        var pane_tree = elements.open(ctx);
+        const pane_box = try pane_tree.begin_free(ctx, div().with_id(pane_id).flex_col()
+            .w(.grow).flex_1().p(.sm).overflow_hidden());
+        defer pane_box.end(ctx);
+
+        if (visible_len == 0) {
+            _ = try notice(ctx, components.EmptyState.new("No issues match")
+                .icon(.circle_dot).description("Change the filters to see others."));
+        } else {
+            const box = ctx.box_of(pane_id);
+            const height = if (box) |b| b.height else ctx.metrics.size.height;
+            const gap = ctx.metrics.gap(.menu_row_gap);
+            const row_height = ctx.metrics.control_height(.medium);
+            const fit = @floor((height + gap) / (row_height + gap));
+            const shown: u16 = @intFromFloat(std.math.clamp(fit, 1, gh.ROWS_MAX));
+            const visible = visible_indices[0..visible_len];
+            const list_src = @src();
+            const row_src = @src();
+            const count: u32 = @intCast(visible.len);
+            const window = try titan.scroll.scroll_list_begin(ctx, list_src, count, .{
+                .tag = "issues_list",
+                .rows = shown,
+                .row_height = row_height,
+                .gap = .menu_row_gap,
+                .key = .{ .number = @backingInt(state.filter) },
+            });
+            defer titan.scroll.scroll_list_end(ctx);
+            for (window.first..window.end) |at| {
+                const item = items[visible[at]];
+                const is_sel = state.selected_number == item.number;
+                if (try issue_row_draw(ctx, row_src, item, is_sel)) {
+                    state.selected_number = item.number;
+                    selected_item = item;
+                    activated = item.number;
+                    ctx.refresh(@src());
+                }
+            }
+        }
     }
-    list_box.end(ctx);
+
     if (selected_item) |sel_item| {
         var det_tree = elements.open(ctx);
         defer det_tree.close();
         var num_buf: [16]u8 = undefined;
         const num_str = std.mem.print(&num_buf, "#{d}", .{sel_item.number}) catch "";
-        var det_box = try det_tree.begin(ctx, div().at(@src()).tag("issue_detail_card")
+        var det_div = div().at(@src()).tag("issue_detail_card")
             .flex_col().w(.grow).p(.md).gap(.xs).rounded(.group)
-            .bg(.bubble).fill_override(tokens.surface_2)
-            .border(.thin).border_color(.border).border_override(tokens.border).overlay_border());
-        try det_box.lower(ctx, div().flex_row().w(.grow).items_center().gap(.sm)
-            .child(elements.text(num_str).text_role(.mono).text_color(.muted).ink(tokens.ink_id))
-            .child(elements.text(sel_item.title).text_role(.bold).text_color(.strong)
-            .ink(tokens.strong)));
-        if (sel_item.body.len > 0) {
-            try det_box.lower(ctx, elements.text(sel_item.body).text_role(.small)
-                .text_color(.muted).ink(tokens.muted));
+            .bg(.bubble).border(.thin).border_color(.border).overlay_border();
+        if (pixels) {
+            det_div = det_div.fill_override(tokens.surface_2).border_override(tokens.border);
         }
-        det_box.end(ctx);
+        var det_box = try det_tree.begin(ctx, det_div);
+        defer det_box.end(ctx);
+        var num_el = elements.text(num_str).text_role(.mono).text_color(.muted);
+        var title_el = elements.text(sel_item.title).text_role(.bold).text_color(.strong);
+        if (pixels) {
+            num_el = num_el.ink(tokens.ink_id);
+            title_el = title_el.ink(tokens.strong);
+        }
+        try det_box.lower(ctx, div().flex_row().w(.grow).items_center().gap(.sm)
+            .child(num_el)
+            .child(title_el));
+        if (sel_item.body.len > 0) {
+            var body_el = elements.text(sel_item.body).text_role(.small).text_color(.muted);
+            if (pixels) body_el = body_el.ink(tokens.muted);
+            try det_box.lower(ctx, body_el);
+        }
     }
     return activated;
+}
+
+fn issue_row_draw(
+    ctx: *Ctx,
+    src: std.lang.SourceLocation,
+    item: issue_pr_search.ForgeSearchItem,
+    is_sel: bool,
+) Error!bool {
+    var tag_buf: [28]u8 = undefined;
+    const row_tag = std.mem.print(&tag_buf, "issue_row_{d}", .{item.number}) catch "issue_row";
+    const gh_state: gh.State = switch (item.state) {
+        .open, .draft => .open,
+        .merged => .merged,
+        .closed => .closed,
+    };
+    if (ctx.metrics.unit != .pixel) {
+        var meta_buf: [128]u8 = undefined;
+        const detail = if (item.author.len > 0)
+            std.mem.print(&meta_buf, "#{d} · {s}", .{ item.number, item.author }) catch ""
+        else
+            std.mem.print(&meta_buf, "#{d}", .{item.number}) catch "";
+        const row_item = try components.ListRow.begin(ctx, src, .{
+            .key = .{ .number = item.number },
+            .tag = row_tag,
+            .lead = .{ .icon = .{ .icon = .circle_dot, .color = state_color(gh_state) } },
+            .title = if (item.title.len > 0) item.title else "Untitled",
+            .detail = detail,
+            .selected = is_sel,
+        });
+        return components.ListRow.end(ctx, row_item);
+    }
+
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const row_id = try ctx.make_id(src, .{ .number = item.number });
+    const hit = try titan.element.interact(ctx, src, row_id, .{});
+    const fill_rgba = if (is_sel)
+        tokens.accent_soft
+    else if (hit.hovered)
+        tokens.hover
+    else
+        tokens.surface_2;
+    const border_rgba = if (is_sel)
+        tokens.accent
+    else if (hit.hovered)
+        tokens.border_focus
+    else
+        tokens.border_soft;
+    const row_height = ctx.metrics.control_height(.medium);
+    const badge = status_badge_style(tokens, gh_state, item.state == .draft);
+    var num_buf: [16]u8 = undefined;
+    const num_str = std.mem.print(&num_buf, "#{d}", .{item.number}) catch "";
+    var row_tree = elements.open(ctx);
+    defer row_tree.close();
+    var card = try row_tree.begin(ctx, div().with_id(row_id).hit(hit).tag(row_tag)
+        .semantic(.button).accessible_label(item.title).selected(is_sel)
+        .flex_row().w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm).items_center()
+        .rounded(.group).bg(.bubble).fill_override(fill_rgba)
+        .border(.thin).border_color(if (is_sel) .accent else .border_variant)
+        .border_override(border_rgba).overlay_border().overflow_x_hidden());
+    defer card.end(ctx);
+    try card.lower(ctx, components.Icon.new(.circle_dot).icon_size(.small)
+        .text_color(state_color(gh_state)));
+    try card.lower(ctx, elements.text(num_str).text_role(.mono).text_color(.muted)
+        .ink(tokens.ink_id).whitespace_nowrap());
+    try card.lower(ctx, div().flex_1().min_w(0).overflow_x_hidden()
+        .child(elements.text(item.title).text_role(.ui).text_color(.strong)
+        .ink(tokens.strong).whitespace_nowrap()));
+    if (item.author.len > 0) {
+        try card.lower(ctx, elements.text(item.author).text_role(.small)
+            .text_color(.muted).ink(tokens.muted).whitespace_nowrap());
+    }
+    try card.lower(ctx, badge_pill(badge));
+    return hit.fired();
 }

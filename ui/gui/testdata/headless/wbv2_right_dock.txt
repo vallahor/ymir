@@ -1,75 +1,97 @@
+# real --text PONG
 # Workbench v2 Right Contextual Dock visual & structural audit (Wave 2 / Lane 2A):
 # Underlined tab strip, Unified & Split Diff + Search toggle + #3409 header,
 # Odin FileTree + Opened File Viewer, Git 6-tab + Custom Targino Checkbox + Pinned Commit Composer,
-# and Pull Requests launcher/panel.
+# and Pull Requests flat workbench panel.
 size 1400 900
 density 1
+wait "=Start chat"
+click "=Start chat"
 wait "Send a prompt to start"
 
-# 1) Populate two edited files for Diff (Unified & Split)
-type "edit"
-key enter
-agent-expect prompt
-agent {"type": "agent_start"}
-agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
-agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
-agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
-agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "edit", "arguments": {"path": "ui/app/pages/diff/diff_view.zig"}}, {"type": "toolCall", "id": "t2", "name": "edit", "arguments": {"path": "ui/app/pages/files/files_view.zig"}}], "timestamp": 1761700001000}}
-agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "edit", "args": {"path": "ui/app/pages/diff/diff_view.zig"}}
-agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/ui/app/pages/diff/diff_view.zig\n+++ b/ui/app/pages/diff/diff_view.zig\n@@ -10,5 +10,6 @@\n const tokens = titan.themes.tokens_of(&ctx.options.theme);\n-const old_bg = theme.rgba(.background);\n+const tab_bg = tokens.bg;\n+const tab_border = tokens.border_soft;\n return action;\n"}}, "isError": false}
-agent {"type": "tool_execution_start", "toolCallId": "t2", "toolName": "edit", "args": {"path": "ui/app/pages/files/files_view.zig"}}
-agent {"type": "tool_execution_end", "toolCallId": "t2", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/ui/app/pages/files/files_view.zig\n+++ b/ui/app/pages/files/files_view.zig\n@@ -20,3 +20,4 @@\n const name = files.open_bytes[0..files.open_len];\n+const tokens = titan.themes.tokens_of(&ctx.options.theme);\n return;\n"}}, "isError": false}
-agent {"type": "agent_end"}
-agent {"type": "agent_settled"}
-
-# Switch to recorded edits so both file cards render in Unified Diff
-click "=Changes"
-wait 300
-click "=All recorded edits"
-wait 400
-expect "diff_view.zig"
-expect "files_view.zig"
-expect "tab_bg"
+# 1) Diff tab (Right Dock): Unified & Split + collapsible search bar toggle + #3409 header
+wait "=Changes"
+wait 600
 audit-frame
 shot build/headless-shots/wbv2_2a_diff_unified.png
 
-# Toggle collapsible search bar via toolbar search icon
 click "<Search>" #2
 wait "Find in changes"
 audit-frame
 key esc
 wait-gone "Find in changes"
 
-# Switch to Split Diff view
 click "<Columns_2>"
 wait 300
-expect "old_bg"
-expect "tab_bg"
 audit-frame
 shot build/headless-shots/wbv2_2a_diff_split.png
 
-# 2) Files tab (Odin FileTree + Opened File Viewer)
-click "<Plus>"
+click "<Rows_3>"
+wait 200
+
+# 2) Files tab (Right Dock): Odin FileTree + Opened File Viewer (breadcrumb, code lines, find toggle, back)
+click "<Plus>" #2
 wait "=Files"
 click "=Files"
+wait "Filter files"
 wait 600
 audit-frame
 shot build/headless-shots/wbv2_2a_files_tree.png
 
-# 3) Git panel (6 underlined tabs + Custom Targino Checkbox + Pinned Commit Composer)
-click "<Plus>"
+click "Filter files"
+type "build.zig"
+wait 300
+key enter
+wait "@import"
+click "<Search>" #2
+wait "Find in file"
+audit-frame
+key esc
+wait-gone "Find in file"
+audit-frame
+shot build/headless-shots/wbv2_2a_files_viewer.png
+
+click "=Files"
+wait "=build.zig"
+audit-frame
+
+# 3) Git tab (Right Dock): 6 underlined sub-tabs + Custom Targino Checkbox + Pinned Commit Composer
+click "<Plus>" #2
 wait "=Git"
-click "=Git"
-wait 600
+type "g"
+wait "Commit message"
+expect "=Status"
+expect "=Files"
+expect "=Branches"
+expect "=Commits"
+expect "=Stash"
+expect "=Worktrees"
+expect "=Amend"
+expect "=Commit"
+expect-not "Not a git repository"
+click "=Amend"
+click "Commit message"
+type "chore: audit"
 audit-frame
 shot build/headless-shots/wbv2_2a_git.png
 
-# 4) Return to Diff and verify clean launcher menu & layout
-click "<Plus>"
-wait "=Diff"
+click "=Branches"
+wait "Local"
 audit-frame
-shot build/headless-shots/wbv2_2a_launcher.png
-click "=Diff"
+click "=Commits"
 wait 300
 audit-frame
+click "=Status"
+wait "chore: audit"
+audit-frame
+
+# 4) Pull Requests tab (Right Dock): Flat Workbench Panel
+click "<Plus>" #2
+wait "=Pull requests"
+click "=Pull requests"
+wait 600
+expect "<Git_Pull_Request>"
+audit-frame
+shot build/headless-shots/wbv2_2a_pulls.png
+
 quit

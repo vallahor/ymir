@@ -575,7 +575,10 @@ fn draw_node(files: *Files, ctx: *titan.Context, id: Tree.Id, options: Options) 
     const node = files.tree.at(id);
     const name = files.bytes[node.start..node.end];
     const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
-    const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow));
+    const row = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().with_id(row_id).w(.grow).items_center(),
+    );
     defer row.end(ctx);
     if (node.depth != 0) {
         const indent = @as(f32, @floatFromInt(node.depth)) * ctx.metrics.line / 2;
@@ -583,26 +586,48 @@ fn draw_node(files: *Files, ctx: *titan.Context, id: Tree.Id, options: Options) 
     }
     const selected = files.selected == id;
     return switch (node.kind) {
-        .folder => |expanded| blk: {
-            const folder_hit = try titan.list_item(ctx, @src(), name, .{
-                .tag = "files_folder",
-                .height = TREE_ROW_HEIGHT,
-                .selected = selected,
-                .icon = titan.components.Chevron.icon_of(expanded),
-            });
-            if (ctx.metrics.unit == .pixel) {
-                if (options.diff) |diff| if (files.folder_has_dirty(id, diff)) {
-                    const tokens = titan.themes.tokens_of(&ctx.options.theme);
-                    var dot_tree = elements.open(ctx);
-                    defer dot_tree.close();
-                    try dot_tree.lower(ctx, div().w(.{ .fixed = 5 }).h(.{ .fixed = 5 })
-                        .rounded(.pill).bg(.tool).fill_override(tokens.tool));
-                };
-            }
-            break :blk folder_hit;
-        },
+        .folder => |expanded| files.draw_folder(ctx, id, name, expanded, selected, options),
         .file => files.draw_path(ctx, node.file, name, "", selected, options),
     };
+}
+
+fn draw_folder(
+    files: *Files,
+    ctx: *titan.Context,
+    id: Tree.Id,
+    name: []const u8,
+    expanded: bool,
+    selected: bool,
+    options: Options,
+) Error!bool {
+    const pixels = ctx.metrics.unit == .pixel;
+    const folder_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
+    const hit = try titan.element.interact(ctx, @src(), folder_id, .{});
+    const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const chevron = kit.Icon.new(titan.components.Chevron.icon_of(expanded))
+        .text_color(.muted)
+        .icon_size(.normal);
+    const name_box = div().flex_row().flex_1().min_w(0).items_center().overflow_x_hidden()
+        .child(elements.text(name).whitespace_nowrap());
+    var folder_row = try tree.begin(ctx, div().with_id(folder_id).hit(hit).style(.list)
+        .selected(selected).tag("files_folder").w(.grow)
+        .h(if (pixels) .{ .fixed = height } else .fit)
+        .semantic(.list_item).accessible_label(name).items_center().gap(.sm)
+        .px(if (pixels) .sm else .xs).overflow_x_hidden()
+        .child(chevron)
+        .child(name_box));
+    defer folder_row.end(ctx);
+    if (pixels) {
+        if (options.diff) |diff| if (files.folder_has_dirty(id, diff)) {
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            try folder_row.lower(ctx, div().tag("files_folder_dirty")
+                .w(.{ .fixed = 5 }).h(.{ .fixed = 5 })
+                .rounded(.pill).bg(.tool).fill_override(tokens.tool));
+        };
+    }
+    return hit.fired();
 }
 
 fn activate(files: *Files, ctx: *titan.Context, id: Tree.Id) void {
@@ -803,20 +828,31 @@ fn draw_path(
     const file_icon = kit.Icon.file(titan.command.FileIcon.from_path(full))
         .text_color(.muted)
         .icon_size(.normal);
+    const name_box = div().flex_row().flex_1().min_w(0).items_center().gap(.sm).overflow_x_hidden()
+        .child(elements.text(name).whitespace_nowrap())
+        .child(if (folder.len > 0) kit.Label.muted(folder).whitespace_nowrap() else .none);
     var path_row = try tree.begin(ctx, div().with_id(row).hit(hit).style(.list).selected(selected)
         .tag("files_path").w(.grow)
         .h(if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height })
         .semantic(.tree_item).accessible_label(full).items_center().gap(.sm)
-        .px(.sm).child(file_icon)
-        .child(elements.text(name).whitespace_nowrap())
-        .child(if (folder.len > 0) kit.Label.muted(folder).whitespace_nowrap() else .none));
+        .px(.sm).overflow_x_hidden().child(file_icon)
+        .child(name_box));
     defer path_row.end(ctx);
     var copy_clicked = false;
     var open_clicked = false;
-    if (pixels and (hit.hovered or selected or copied)) {
+    const seed = ctx.id_seed();
+    const copy_src = @src();
+    const copy_key: titan.id.Key = .{ .number = @backingInt(index) };
+    const copy_id = titan.id.make(seed, copy_src, copy_key);
+    const open_src = @src();
+    const open_key: titan.id.Key = .{ .number = @backingInt(index) };
+    const open_id = titan.id.make(seed, open_src, open_key);
+    const action_active = ctx.capture == copy_id or ctx.focus == copy_id or
+        ctx.capture == open_id or ctx.focus == open_id;
+    if (pixels and (hit.hovered or selected or copied or action_active)) {
         const btn_side = @min(height - 4, titan.IconButton.side_of(&ctx.metrics, .compact));
-        copy_clicked = try titan.IconButton.button(ctx, @src(), if (copied) .check else .copy, .{
-            .key = .{ .number = @backingInt(index) },
+        copy_clicked = try titan.IconButton.button(ctx, copy_src, if (copied) .check else .copy, .{
+            .key = copy_key,
             .shape = .fixed,
             .side = btn_side,
             .tag = "files_row_copy",
@@ -831,8 +867,8 @@ fn draw_path(
             ctx.wake_at(ctx.now_ms + 1400, @src());
             ctx.refresh(@src());
         }
-        open_clicked = try titan.IconButton.button(ctx, @src(), .file, .{
-            .key = .{ .number = @backingInt(index) },
+        open_clicked = try titan.IconButton.button(ctx, open_src, .file, .{
+            .key = open_key,
             .shape = .fixed,
             .side = btn_side,
             .tag = "files_row_open",
@@ -841,7 +877,6 @@ fn draw_path(
         });
     }
     if (pixels and diff_index != null) {
-        try titan.spacer(ctx, @src(), .none);
         const diff = options.diff.?;
         try path_row.lower(ctx, div().w(.{ .fixed = 5 }).h(.{ .fixed = 5 })
             .rounded(.pill).bg(.tool).fill_override(tokens.tool));
@@ -2350,4 +2385,7 @@ test "files view: the finder gives the focus back to the control that had it" {
     _ = try t.settle(ctx, &screen);
     try testing.expect(!files.finder_shown);
     try testing.expectEqual(screen.opener, ctx.focus);
+}
+test {
+    _ = @import("files_view_test.zig");
 }

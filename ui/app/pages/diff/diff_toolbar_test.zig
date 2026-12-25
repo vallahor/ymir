@@ -526,3 +526,68 @@ fn parse_box(bytes: []const u8) !Rect {
         .height = try std.fmt.parseFloat(f32, h),
     };
 }
+
+test "diff toolbar: diff_search toggles find bar open and closed" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    try screen.view.load(&.{.{
+        .path = "src/example.zig",
+        .patch = "--- a/src/example.zig\n+++ b/src/example.zig\n" ++
+            "@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;\n const b = 3;\n",
+        .add = 1,
+        .del = 1,
+    }}, "", "");
+    screen.view.pick = .all;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!screen.view.find.shown);
+    try t.click_tag(ctx, "diff_search");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(screen.view.find.shown);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Find in changes") != null);
+
+    try t.click_tag(ctx, "diff_search");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!screen.view.find.shown);
+}
+
+test "diff body: diff_selection_copy sets wants_copy and copies selected lines" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    try screen.view.load(&.{.{
+        .path = "src/copy_me.zig",
+        .patch = "--- a/src/copy_me.zig\n+++ b/src/copy_me.zig\n" ++
+            "@@ -1,2 +1,3 @@\n const keep = 1;\n-const old_val = 2;\n" ++
+            "+const new_val = 3;\n+const extra = 4;\n",
+        .add = 2,
+        .del = 1,
+    }}, "", "");
+    screen.view.pick = .all;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    // Select the first added/removed rows in file 0.
+    screen.view.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 1, .byte = 0 },
+        .end = .{ .row = 2, .byte = 0 },
+        .lines = true,
+        .dragging = false,
+    };
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("diff_selection_copy") != null);
+
+    try t.click_tag(ctx, "diff_selection_copy");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!screen.view.body.wants_copy);
+    try testing.expect(std.mem.find(u8, t.clipboard_text(), "old_val") != null or
+        std.mem.find(u8, t.clipboard_text(), "new_val") != null);
+}

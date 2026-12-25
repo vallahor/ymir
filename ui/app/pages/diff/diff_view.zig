@@ -1246,21 +1246,30 @@ pub fn draw(
     }
     const visible = view.visible_count();
     if (view.error_len > 0 and visible > 0) try draw_old_note(view, ctx);
-    const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).h(.grow));
+    const body_id = try ctx.make_id(@src(), .none);
+    const body = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().with_id(body_id).w(.grow).h(.grow),
+    );
     const show_empty = view.request == null and visible == 0 and
         (view.error_len > 0 or view.source != .pending);
     const files_action: Action = if (show_empty) empty: {
         var empty_buf: [192]u8 = undefined;
-        var tree = elements.open(ctx);
-        defer tree.close();
-        var empty = try tree.begin(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow)
-            .h(.grow).items_center().justify_center().px(.md).gap(.sm));
-        defer empty.end(ctx);
-        try empty.lower(ctx, titan.components.Icon.new(.file_diff).icon_size(.normal)
-            .text_color(.faint));
-        try empty.lower(ctx, elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
-            .text_color(if (view.error_len > 0) .danger else .faint));
-        if (view.error_len > 0) try retry_button(view, ctx);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            var empty = try tree.begin(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow)
+                .h(.grow).items_center().justify_center().px(.md).gap(.sm));
+            defer empty.end(ctx);
+            try empty.lower(ctx, titan.components.Icon.new(.file_diff).icon_size(.normal)
+                .text_color(.faint));
+            try empty.lower(ctx, elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
+                .text_color(if (view.error_len > 0) .danger else .faint));
+            if (view.error_len > 0) try retry_button(view, ctx);
+        }
+        if (ctx.box_of(body_id)) |area| {
+            try view.find.bar(ctx, &view.rows, area);
+        } else if (view.find.shown) ctx.refresh(@src());
         break :empty .none;
     } else try draw_files(view, ctx, sizes, pane_width, options);
     if (view.tree and visible > 0) try draw_tree(view, ctx, sizes);
