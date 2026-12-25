@@ -443,6 +443,16 @@ pub const QueryRequest = struct {
     into_cache: ?*IntoCache = null,
     /// CodeIr buffers for this call; null: every file is parsed.
     ir: ?IrSource = null,
+    /// Test hook: the counts of the second pass of a `refs` + `into` query.
+    into_stats: ?*IntoStats = null,
+};
+
+/// Test hook: the outside files of a `refs` + `into` query in its second pass. A skipped file
+/// leads into `into` by no import; a reused one reads its first-pass CodeIr buffer again.
+pub const IntoStats = struct {
+    outside_skipped: u32 = 0,
+    outside_reread: u32 = 0,
+    ir_reused: u32 = 0,
 };
 
 /// Executes a module dependency or call graph query from a JSON request object.
@@ -874,6 +884,7 @@ pub fn execute(
                 .{ .substrings = prefilter.needles },
                 call_filter,
                 .{ .ir = req.ir },
+                &.{},
                 req.stop,
             );
             for (filtered_files, extracted) |file, calls_res| {
@@ -1420,7 +1431,7 @@ const IntoIndex = struct {
             .facts = true,
             .import_cfg = import_cfg,
             .ir = ir,
-        }, stop);
+        }, &.{}, stop);
         for (files, read) |file, one| {
             if (one.truncated) index.truncated = true;
             const imported = try arena.alloc(ResolvedImport, one.facts.imports.len);
@@ -2371,6 +2382,7 @@ fn execute_into(
         },
         .{},
         first_want,
+        &.{},
         req.stop,
     );
     for (files, extracted) |file, one| {
@@ -2393,10 +2405,18 @@ fn execute_into(
     if (!first_want.outside_refs) {
         var again: std.ArrayList(file_query.DiscoveredFile) = .empty;
         var again_at: std.ArrayList(usize) = .empty;
+        var again_ir: std.ArrayList(?[]align(8) const u8) = .empty;
+        var skipped: u32 = 0;
         for (found.files, resolved_files, 0..) |source_file, *file, at| {
-            if (index.covers(file.path) or !try join.may_prove_refs(file)) continue;
+            if (index.covers(file.path)) continue;
+            if (!try join.may_prove_refs(file)) {
+                skipped += 1;
+                continue;
+            }
             try again.append(arena, source_file);
             try again_at.append(arena, at);
+            // The pass-one CodeIr buffer answers again: no second fetch or decode.
+            try again_ir.append(arena, extracted[at].ir_buffer);
         }
         const reread = try extract_calls_parallel(
             io,
@@ -2406,8 +2426,14 @@ fn execute_into(
             .{},
             .{},
             want,
+            again_ir.items,
             req.stop,
         );
+        if (req.into_stats) |stats| {
+            stats.outside_skipped += skipped;
+            stats.outside_reread += @intCast(reread.len);
+            for (reread) |one| stats.ir_reused += @intFromBool(one.ir_reused);
+        }
         for (again_at.items, reread) |at, one| {
             const path = found.files[at].path;
             const imported = try resolve_imports(
@@ -3265,6 +3291,10 @@ const CallsFallbackResult = struct {
     refs: []const universal.RefRow = &.{},
     /// A limit of one file stopped the walk.
     truncated: bool = false,
+    /// The CodeIr buffer that answered, in a graph arena; a later pass reads it again.
+    ir_buffer: ?[]align(8) const u8 = null,
+    /// The rows came from the buffer of an earlier pass, with no fetch.
+    ir_reused: bool = false,
 };
 
 /// What `extract_calls_parallel` reads of each file; `into` needs more than the calls.
@@ -3460,8 +3490,11 @@ fn extract_calls_parallel(
     needles: Needles,
     call_filter: universal.NameFilter,
     want: ExtractWant,
+    /// Per file, a CodeIr buffer of an earlier pass to read again; empty: none.
+    reuse: []const ?[]align(8) const u8,
     stop: ?Stop,
 ) Allocator.Error![]CallsFallbackResult {
+    std.debug.assert(reuse.len == 0 or reuse.len == files.len);
     const results = try arena.alloc(CallsFallbackResult, files.len);
     for (results) |*r| r.* = .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
     var tree_finder: TreeFinder = .{ .io = io };
@@ -3482,6 +3515,7 @@ fn extract_calls_parallel(
                 file.stamp,
                 call_filter,
                 want,
+                reuse_of(reuse, idx),
                 stop,
                 0,
             );
@@ -3498,6 +3532,7 @@ fn extract_calls_parallel(
         needles: Needles,
         call_filter: universal.NameFilter,
         want: ExtractWant,
+        reuse: []const ?[]align(8) const u8,
         stop: ?Stop,
 
         fn work(ctx: *@This(), worker: usize) void {
@@ -3518,6 +3553,7 @@ fn extract_calls_parallel(
                     f.stamp,
                     ctx.call_filter,
                     ctx.want,
+                    reuse_of(ctx.reuse, idx),
                     ctx.stop,
                     @intCast(worker),
                 ) catch continue;
@@ -3533,6 +3569,7 @@ fn extract_calls_parallel(
         .needles = needles,
         .call_filter = call_filter,
         .want = want,
+        .reuse = reuse,
         .stop = stop,
     };
     var group: std.Io.Group = .init;
@@ -3541,6 +3578,10 @@ fn extract_calls_parallel(
     }
     group.await(io) catch {};
     return results;
+}
+
+fn reuse_of(reuse: []const ?[]align(8) const u8, idx: usize) ?[]align(8) const u8 {
+    return if (reuse.len == 0) null else reuse[idx];
 }
 
 /// The rows of one file: from its CodeIr buffer when `want.ir` has one that can give them,
@@ -3554,6 +3595,8 @@ fn extract_calls_with_parser(
     stamp: ?tree_module.FileStamp,
     filter: universal.NameFilter,
     want_all: ExtractWant,
+    /// A CodeIr buffer of an earlier pass that answers with no fetch.
+    reused: ?[]align(8) const u8,
     stop: ?Stop,
     worker: u32,
 ) Allocator.Error!CallsFallbackResult {
@@ -3566,11 +3609,15 @@ fn extract_calls_with_parser(
     if (source.len > universal.SOURCE_BYTES_MAX) {
         return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
     }
-    const buffer = ir_source.buffer(worker, arena, path, source, stamp, stop) orelse
+    const buffer = reused orelse ir_source.buffer(worker, arena, path, source, stamp, stop) orelse
         return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
-    const from_ir = (try ir_calls_result(arena, buffer, path, source, filter, want)) orelse
+    var from_ir = (try ir_calls_result(arena, buffer, path, source, filter, want)) orelse
         return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
-    if (!ir_source.shadow) return from_ir;
+    if (!ir_source.shadow) {
+        from_ir.ir_buffer = buffer;
+        from_ir.ir_reused = reused != null;
+        return from_ir;
+    }
     const parsed =
         try extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
     const place_diffs = callee_place_diffs(source, parsed.rows, from_ir.rows);

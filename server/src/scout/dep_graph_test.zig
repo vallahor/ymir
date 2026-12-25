@@ -2259,6 +2259,72 @@ test "dep_graph: into= calls from CodeIr place chained callees as the parse does
     try testing.expectEqual(0, stats.shadow_fallbacks);
 }
 
+test "dep_graph: refs into= skips outside files with no import and reuses pass-one CodeIr" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/ops.zig",
+        \\pub fn send() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/uses.zig",
+        \\const ops = @import("../kit/ops.zig");
+        \\pub fn run() void {
+        \\    ops.send();
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/plain.zig",
+        \\pub fn send() void {}
+        \\pub fn other() void {
+        \\    send();
+        \\}
+        \\
+    );
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var tree_finder: TreeFinder = .{ .io = io, .store = null };
+    defer tree_finder.deinit();
+    var store = Store.init(testing.allocator, "ci".*);
+    defer store.deinit();
+    store.root = root_path;
+    store.ast_cache.code_ir_mode = .on;
+    var tree = disk.tree();
+    tree.checkout = root_path;
+    var scout: Scout = .{
+        .io = io,
+        .tree = tree,
+        .finder = tree_finder.finder(),
+        .store = &store,
+        .session = "sess-ci",
+    };
+    var source = (try repo_query.CodeIrSource.init(&scout, arena)) orelse
+        return error.TestExpectedCodeIr;
+    defer source.deinit();
+    var stats: dep_graph.IntoStats = .{};
+    const result = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "app",
+        .into = "kit",
+        .into_kind = .refs,
+        .ir = source.source(),
+        .into_stats = &stats,
+    }, .{});
+    try testing.expect(!result.failed);
+    var saw_run = false;
+    for (result.rows) |row| {
+        try testing.expectEqualStrings("app/uses.zig", row_text(row, "path"));
+        if (std.mem.eql(u8, row_text(row, "enclosing"), "run")) saw_run = true;
+    }
+    try testing.expect(saw_run);
+    try testing.expectEqual(1, stats.outside_skipped);
+    try testing.expectEqual(1, stats.outside_reread);
+    try testing.expectEqual(1, stats.ir_reused);
+}
+
 test "dep_graph: into= follows proven barrel re-exports and excludes external aliases" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

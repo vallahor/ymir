@@ -3758,12 +3758,12 @@ pub const CodeIrBackgroundWarm = struct {
     /// Folder entries the listing walks at most.
     pub const ENTRIES_MAX: u32 = 400_000;
 
-    /// Null: CodeIr is off, the scout has no store, the store has no writable disk cache (a
-    /// read-only session would keep every buffer in memory only), or no thread started.
+    /// Null: CodeIr is off, the scout has no store or no disk cache, or no thread started. A
+    /// read-only disk cache (another process holds the lock) still warms memory from its
+    /// records and lowers the other files; its `enqueue` drops each write at once.
     pub fn start(gpa: Allocator, scout: *Scout) Allocator.Error!?*CodeIrBackgroundWarm {
         const store = scout.store orelse return null;
-        const cache = store.disk_cache orelse return null;
-        if (cache.mode == .read_only) return null;
+        if (store.disk_cache == null) return null;
         const self = try gpa.create(CodeIrBackgroundWarm);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .arena = .init(gpa), .warmer = undefined };

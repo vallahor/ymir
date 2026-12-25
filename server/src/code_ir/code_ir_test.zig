@@ -1138,6 +1138,54 @@ test "code_ir: repo_query CodeIrBackgroundWarm warms a checkout and stops with n
     try testing.expectEqual(2, cache.stats().records);
 }
 
+test "code_ir: repo_query CodeIrBackgroundWarm warms memory with a read-only disk cache" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/main.zig", .data = REPO_MAIN });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/kit.zig", .data = REPO_KIT });
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena_state.allocator());
+    var disk: tree_module.DiskTree = .{ .io = testing.io, .root = tmp.dir };
+    var tree_finder: TreeFinder = .{ .io = testing.io };
+    defer tree_finder.deinit();
+    var store = Store.init(gpa, "ci".*);
+    defer store.deinit();
+    store.root = root_path;
+    store.ast_cache.code_ir_mode = .on;
+    // Another process holds the lock: this session opens the cache read-only.
+    const writer = try DiskCache.open_checkout(gpa, testing.io, tmp.dir, .{});
+    defer writer.close();
+    const cache = try DiskCache.open_checkout(gpa, testing.io, tmp.dir, .{});
+    defer cache.close();
+    try testing.expectEqual(DiskCache.Mode.read_only, cache.stats().mode);
+    store.disk_cache = cache;
+    defer store.disk_cache = null;
+    var tree = disk.tree();
+    tree.checkout = root_path;
+    var scout: Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = tree_finder.finder(),
+        .store = &store,
+        .session = "sess-ci",
+    };
+    const warm = (try repo_query.CodeIrBackgroundWarm.start(gpa, &scout)) orelse
+        return error.TestExpectedWarm;
+    var polls: u32 = 0;
+    while (polls < 1000 and store.ast_cache.stats(testing.io).code_ir_lowerings < 2) {
+        polls += 1;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    warm.stop();
+    try testing.expectEqual(2, store.ast_cache.stats(testing.io).code_ir_lowerings);
+    writer.flush();
+    try testing.expectEqual(0, writer.stats().records);
+    try testing.expectEqual(0, cache.stats().records);
+}
+
 test "code_ir: repo_query restart reads CodeIr from the disk cache with no parse" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
