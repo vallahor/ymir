@@ -2799,6 +2799,153 @@ test "dep_graph: callers into= filters via barrels and emits zero-target hint" {
     try testing.expectEqual(@as(usize, 0), nowhere.rows.len);
     try testing.expect(std.mem.find(u8, nowhere.note, "no definitions of") == null);
 }
+test "dep_graph: into= with no definitions ends at once and names code folders of its name" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "docs/codemode/guide.md",
+        \\# send
+        \\
+    );
+    try write_file(io, tmp.dir, "src/codemode/ops.zig",
+        \\pub fn send() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/main.zig",
+        \\const ops = @import("../src/codemode/ops.zig");
+        \\pub fn main() void {
+        \\    ops.send();
+        \\}
+        \\
+    );
+    const kinds = [_][]const u8{ "calls", "callers", "refs" };
+    for (kinds) |kind| {
+        const query = try arena.print(
+            "{{\"from\":\"{s}\",\"path\":\".\",\"into\":\"docs/codemode\"}}",
+            .{kind},
+        );
+        const res = try into_summary(arena, tmp.dir, query);
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 0), res.rows.len);
+        const expected = "note: no definitions under \"docs/codemode\", so no row can " ++
+            "target it; code folders named \"codemode\": \"src/codemode\"";
+        try testing.expect(std.mem.find(u8, res.note, expected) != null);
+    }
+    // The code folder itself still gives its rows.
+    const hit = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"callers\",\"callee\":\"send\",\"path\":\".\",\"into\":\"src/codemode\"}",
+    );
+    try testing.expectEqual(@as(usize, 1), hit.rows.len);
+}
+
+test "dep_graph: refs into= with more names than the substring prefilter keeps exact rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/ops.zig",
+        \\pub fn send() void {}
+        \\pub fn draw() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/main.zig",
+        \\const ops = @import("../kit/ops.zig");
+        \\pub fn main() void {
+        \\    ops.send();
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/idle.zig",
+        \\pub fn idle() void {}
+        \\
+    );
+    var names: std.ArrayList(u8) = .empty;
+    try names.appendSlice(arena, "\"send\"");
+    for (0..40) |index| try names.print(arena, ",\"name_{d}\"", .{index});
+    const query = try arena.print(
+        "{{\"from\":\"refs\",\"path\":\".\",\"into\":\"kit\"," ++
+            "\"where\":{{\"name\":{{\"one_of\":[{s}]}}}}}}",
+        .{names.items},
+    );
+    const res = try into_summary(arena, tmp.dir, query);
+    try testing.expect(!res.failed);
+    var calls: usize = 0;
+    for (res.rows) |row| {
+        try testing.expectEqualStrings("send", row.get("name").?.string);
+        if (std.mem.eql(u8, row.get("path").?.string, "app/main.zig")) calls += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), calls);
+}
+
+test "dep_graph: a word prefilter admits names next to UTF-8, operators and digits" {
+    const gpa = testing.allocator;
+    var words: std.hash_map.String(void) = .empty;
+    defer words.deinit(gpa);
+    try words.put(gpa, "send", {});
+    try words.put(gpa, "b", {});
+    try words.put(gpa, "x", {});
+    try words.put(gpa, "ms", {});
+    const needles: dep_graph.Needles = .{ .words = &words };
+    try testing.expect(needles.admits("\xEF\xBB\xBFsend()"));
+    try testing.expect(needles.admits("a\xE2\x89\xA0b"));
+    try testing.expect(needles.admits("a\xC2\xA0b"));
+    try testing.expect(needles.admits("2x"));
+    try testing.expect(needles.admits("10_ms"));
+    try testing.expect(needles.admits("10ms"));
+    try testing.expect(!needles.admits("sender = resend; 2xs; _max"));
+    try testing.expect(dep_graph.all_words(&.{ "send", "_x9" }));
+    try testing.expect(!dep_graph.all_words(&.{ "send", "caf\xC3\xA9" }));
+    try testing.expect(!dep_graph.all_words(&.{ "send", "2x" }));
+    try testing.expect(!dep_graph.all_words(&.{ "send", "a.b" }));
+    try testing.expect(!dep_graph.all_words(&.{""}));
+}
+
+test "dep_graph: refs into= with many names and one non-ASCII name keeps exact rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/ops.zig",
+        \\pub fn send() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/main.zig",
+        \\const ops = @import("../kit/ops.zig");
+        \\pub fn main() void {
+        \\    ops.send();
+        \\}
+        \\
+    );
+    var names: std.ArrayList(u8) = .empty;
+    try names.appendSlice(arena, "\"send\",\"caf\xC3\xA9\"");
+    for (0..40) |index| try names.print(arena, ",\"name_{d}\"", .{index});
+    const query = try arena.print(
+        "{{\"from\":\"refs\",\"path\":\".\",\"into\":\"kit\"," ++
+            "\"where\":{{\"name\":{{\"one_of\":[{s}]}}}}}}",
+        .{names.items},
+    );
+    const res = try into_summary(arena, tmp.dir, query);
+    try testing.expect(!res.failed);
+    var calls: usize = 0;
+    for (res.rows) |row| {
+        try testing.expectEqualStrings("send", row.get("name").?.string);
+        if (std.mem.eql(u8, row.get("path").?.string, "app/main.zig")) calls += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), calls);
+}
+
 test "dep_graph: refs into= AST return types, comment periods, nested guards, truncation" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

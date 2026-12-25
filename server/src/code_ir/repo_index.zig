@@ -323,6 +323,19 @@ pub fn update_file(
     return if (cut_off) .cut_off else .changed;
 }
 
+/// True when `path` holds the buffer of `view` already, so `update_file` would give
+/// `.unchanged`. Reads only: a caller under the shared lock may call it.
+pub fn is_current(index: *const RepoIrIndex, path: []const u8, view: CodeIr.View) bool {
+    const id = index.file_id(path) orelse return false;
+    const at = slot(index, id);
+    const slice = index.files.slice();
+    const header = view.header;
+    if (!slice.items(.ir_present)[at]) return false;
+    if (slice.items(.grammar_hash)[at] != header.grammar_hash) return false;
+    if (slice.items(.schema_hash)[at] != header.schema_hash) return false;
+    return slice.items(.content_hash)[at] == header.content_hash;
+}
+
 /// The file is gone: its postings and edges leave, and the memo is cleared. The id stays
 /// reserved for the path.
 pub fn remove_file(index: *RepoIrIndex, gpa: Allocator, path: []const u8) Allocator.Error!bool {

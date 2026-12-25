@@ -8,11 +8,12 @@
 //! torn tail; the writer cuts it off at open. A damaged record in the middle is found at its
 //! first lookup (record checksum and `validate.validate`), dropped and lowered again.
 //!
-//! Threads: one writer thread appends the records that `enqueue` queues (a bounded queue that
-//! drops the newest record when full, so a caller never waits for the disk). A lookup copies
-//! the record out under the shared lock; the writer remaps the file only under the exclusive
-//! lock, so no reader reads an unmapped page. The index map changes only on the writer thread
-//! (and in `open`, before the thread starts); lookups change only atomic fields of an entry.
+//! Threads: one writer thread appends the records that `enqueue` queues (a bounded queue: a
+//! full queue drops, or with `.wait_for_room` waits at most `ENQUEUE_WAITS_MAX` batches). A
+//! lookup copies the record out under the shared lock; the writer remaps the file only under
+//! the exclusive lock, so no reader reads an unmapped page. The index map changes only on the
+//! writer thread (and in `open`, before the thread starts); lookups change only atomic fields
+//! of an entry.
 //! One process per checkout writes: the advisory lock on `code_ir.cache.lock` decides, and any
 //! other opener reads only.
 /// `code_ir.disk_cache.DiskCache` names the type where the module name alone is unclear.
@@ -38,8 +39,10 @@ const RECORD_MAGIC: u32 = 0x5243_4943;
 pub const SUPERBLOCK_BYTES: u32 = 4096;
 pub const RECORD_HEADER_BYTES: u32 = 64;
 pub const RECORD_ALIGN: u32 = 64;
-/// Pending records; a record that comes when the queue is full is dropped.
+/// Pending records; a record that comes when the queue is full drops or waits (`Put.mode`).
 pub const QUEUE_MAX: u32 = 256;
+/// Writer batches an `enqueue` waits for room at most before it drops its record.
+pub const ENQUEUE_WAITS_MAX: u32 = 64;
 /// Above this file size the writer compacts (when it has dead records to drop).
 pub const COMPACT_BYTES_MAX: u64 = 512 * 1024 * 1024;
 /// The writer appends no record past this file size.
@@ -130,6 +133,17 @@ pub const Put = struct {
     path_hash: u64,
     stamp_hash: u64 = NO_STAMP,
     buffer: []align(8) const u8,
+    mode: EnqueueMode = .drop_if_full,
+    /// `.wait_for_room` ends its wait when this is set (a canceled pre-warm); null: no cancel.
+    canceled: ?*const std.atomic.Value(bool) = null,
+
+    /// What `enqueue` does with a full queue.
+    pub const EnqueueMode = enum {
+        /// Drop the record: a foreground query never waits behind the writer.
+        drop_if_full,
+        /// Wait for the writer to take the queue (a background pre-warm).
+        wait_for_room,
+    };
 };
 
 pub const Enqueued = enum { queued, dropped, read_only };
@@ -200,6 +214,8 @@ counters: std.enums.EnumArray(Counter, std.atomic.Value(u32)) = .initFill(.init(
 queue_mutex: Io.Mutex = .init,
 queue_cond: Io.Condition = .init,
 idle_cond: Io.Condition = .init,
+/// Signaled when the writer takes the pending records, or stops: a full queue has room.
+space_cond: Io.Condition = .init,
 pending: std.ArrayList(Pending) = .empty,
 draining: std.ArrayList(Pending) = .empty,
 in_flight: bool = false,
@@ -274,6 +290,7 @@ pub fn close(cache: *DiskCache) void {
         cache.queue_mutex.lockUncancelable(io);
         cache.stopping = true;
         cache.queue_cond.signal(io);
+        cache.space_cond.broadcast(io);
         cache.queue_mutex.unlock(io);
         thread.join();
     }
@@ -350,17 +367,28 @@ pub fn invalidate_path(cache: *DiskCache, path_hash: u64) void {
     entry.stamp_valid.store(false, .release);
 }
 
-/// Queues a record for the writer thread. Never waits for the disk: a full queue, a stopping
-/// writer or a failed copy drops the record.
+/// Queues a record for the writer thread. A full queue drops it, or with `.wait_for_room`
+/// waits until the writer takes the queued batch (backpressure, so a bulk pre-warm loses no
+/// record), at most `ENQUEUE_WAITS_MAX` batches and until `put.canceled` is set. A stopping
+/// writer, the wait limit, a cancel or a failed copy drops it.
 pub fn enqueue(cache: *DiskCache, put: Put) Enqueued {
     if (cache.mode == .read_only) return .read_only;
     assert(put.buffer.len >= CodeIr.HEADER_BYTES);
     if (put.buffer.len > RECORD_BYTES_MAX - RECORD_HEADER_BYTES) return cache.drop();
     const io = cache.io;
-    if (cache.queue_full()) return cache.drop();
     const copy = cache.gpa.alignedAlloc(u8, .@"8", put.buffer.len) catch return cache.drop();
     @memcpy(copy, put.buffer);
     cache.queue_mutex.lockUncancelable(io);
+    // The writer swaps a non-empty queue out and signals `space_cond`, so each wait ends.
+    var waits: u32 = switch (put.mode) {
+        .drop_if_full => ENQUEUE_WAITS_MAX,
+        .wait_for_room => 0,
+    };
+    while (!cache.stopping and cache.pending.items.len >= QUEUE_MAX and
+        waits < ENQUEUE_WAITS_MAX and !put_canceled(put)) : (waits += 1)
+    {
+        cache.space_cond.waitUncancelable(io, &cache.queue_mutex);
+    }
     if (cache.stopping or cache.pending.items.len >= QUEUE_MAX) {
         cache.queue_mutex.unlock(io);
         cache.gpa.free(copy);
@@ -375,6 +403,11 @@ pub fn enqueue(cache: *DiskCache, put: Put) Enqueued {
     cache.queue_mutex.unlock(io);
     cache.count(.queued);
     return .queued;
+}
+
+fn put_canceled(put: Put) bool {
+    const canceled = put.canceled orelse return false;
+    return canceled.load(.acquire);
 }
 
 /// Waits until the writer has written every queued record (tests and benchmarks).
@@ -432,13 +465,6 @@ fn counter(cache: *DiskCache, which: Counter) u32 {
 fn drop(cache: *DiskCache) Enqueued {
     cache.count(.dropped);
     return .dropped;
-}
-
-fn queue_full(cache: *DiskCache) bool {
-    const io = cache.io;
-    cache.queue_mutex.lockUncancelable(io);
-    defer cache.queue_mutex.unlock(io);
-    return cache.stopping or cache.pending.items.len >= QUEUE_MAX;
 }
 
 fn unavailable(what: []const u8, err_name: []const u8) error{CacheUnavailable} {
@@ -758,6 +784,7 @@ fn writer_main(cache: *DiskCache) void {
         }
         std.mem.swap(std.ArrayList(Pending), &cache.pending, &cache.draining);
         cache.in_flight = true;
+        cache.space_cond.broadcast(io);
         cache.flight_invalid.clearRetainingCapacity();
         cache.flight_invalid_all = false;
         cache.queue_mutex.unlock(io);

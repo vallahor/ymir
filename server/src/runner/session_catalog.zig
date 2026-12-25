@@ -36,6 +36,7 @@ const Store = @import("../syntax/installer.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const scout_tool = @import("../scout/tool.zig");
 const RecallStore = @import("../scout/store.zig");
+const repo_query = @import("../scout/repo_query.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
 const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
@@ -127,6 +128,8 @@ pub const SessionCatalog = struct {
     watches: scout_tool.Watches,
     harness_view: HarnessView,
     scout: scout_tool.Scout,
+    /// The background CodeIr pre-warm of the checkout; null: none runs.
+    code_ir_warm: ?*repo_query.CodeIrBackgroundWarm,
     check: Check,
     check_catalog: CheckCatalog,
     git_state_catalog: GitStateCatalog,
@@ -239,6 +242,9 @@ pub const SessionCatalog = struct {
                 .check = scout_read_refusal,
             } else null,
         };
+        // The scout and the checkout cache are ready: warm the CodeIr cache in the background.
+        session.code_ir_warm = try repo_query.CodeIrBackgroundWarm.start(gpa, &session.scout);
+        errdefer if (session.code_ir_warm) |warm| warm.stop();
         session.harness_view = try .init(gpa, inputs.harness.script_catalog());
         errdefer session.harness_view.deinit(gpa);
         session.harness_view.set_outcome(inputs.outcome);
@@ -402,6 +408,7 @@ pub const SessionCatalog = struct {
 
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
+        if (session.code_ir_warm) |warm| warm.stop();
         session.stop_tooling_census();
         session.codemode.spec.cancel(session.gpa, session.io);
         session.codemode.spec.join(session.io);
