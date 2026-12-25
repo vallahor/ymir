@@ -8500,9 +8500,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const tokens = titan.themes.tokens_of(&ctx.options.theme);
                 const script_row = timeline.row(script.?);
                 const script_fail = script_card.Phase.of(script_row).is_failure();
+                const fail_border = titan.themes.mix(tokens.border, tokens.danger, 30);
                 row_box = row_box
                     .border(.thin).border_color(if (script_fail) .danger else .border)
-                    .border_override(if (script_fail) tokens.danger else tokens.border)
+                    .border_override(if (script_fail) fail_border else tokens.border)
                     .overlay_border()
                     .border_sides(.{
                     .left = true,
@@ -9586,8 +9587,12 @@ fn draw_fence(
         // The failed statement: a fill over the width of the box, and a bar at its left edge, so
         // that color is not the only sign.
         if (failed != null and failed.?.has_line(line.start, line.start + line.len)) {
-            const bar = div().w(.{ .fixed = mark_w }).h(.grow).bg(.danger);
-            lane_box = lane_box.bg(.diff_remove).child(bar).child(kit.Gap.w(pad_x - mark_w));
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            const bar = div().w(.{ .fixed = mark_w }).h(.grow)
+                .bg(.danger).fill_override(tokens.btn_danger_border);
+            const fail_tint = titan.themes.mix(tokens.code, tokens.danger, 10);
+            lane_box = lane_box.bg(.diff_remove).fill_override(fail_tint)
+                .child(bar).child(kit.Gap.w(pad_x - mark_w));
         } else if (gutter_w == 0) {
             lane_box = lane_box.child(kit.Gap.w(pad_x));
         }
@@ -10256,8 +10261,14 @@ fn draw_inline_diff_box(
             }
             var mtree = elements.open(ctx);
             defer mtree.close();
+            const hunk_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
             try mtree.lower(ctx, div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
-                .px(.sm).items_center().bg(.bubble).fill_override(tokens.surface_2)
+                .items_center().bg(.bubble).fill_override(tokens.surface_2)
+                .child(div().w(.{ .fixed = gutter_w }).h(.grow)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
+                    .overlay_border())
+                .child(kit.Gap.w(hunk_gap))
                 .child(elements.text(text).text_role(.mono).text_color(.faint_text)
                 .whitespace_nowrap()));
             continue;
@@ -10284,11 +10295,6 @@ fn draw_inline_diff_box(
                 new_ln += 1;
                 break :blk v;
             },
-        };
-        const ln_color: ColorToken = switch (ln.kind) {
-            .diff_add => .success,
-            .diff_remove => .danger,
-            else => .faint_text,
         };
         const line_in_row: u32 = i -| row_base;
         const stable_key: u64 = (@as(u64, diff_key) << 32) | line_in_row;
@@ -10322,7 +10328,7 @@ fn draw_inline_diff_box(
 
         const row_open = elements.open(ctx);
         var line_div = div().with_id(line_id).flex_row().w(.grow).h(.{ .fixed = row_h })
-            .items_center().overflow_x_hidden().gap(.sm);
+            .items_center().overflow_x_hidden();
         if (is_sel) {
             line_div = line_div.bg(.text_selection).fill_override(tokens.diff_sel_bg);
         } else if (row_bg != .none) {
@@ -10331,14 +10337,57 @@ fn draw_inline_diff_box(
         const line_scope = try row_open.begin_and_close(ctx, line_div);
         defer line_scope.end(ctx);
 
+        const theme = &ctx.options.theme;
+        const gutter_bg_rgba: ?titan.command.Rgba = if (is_sel)
+            null
+        else switch (ln.kind) {
+            .diff_add => theme.diff_add_gutter,
+            .diff_remove => theme.diff_remove_gutter,
+            else => null,
+        };
+        const bar_w: f32 = if (is_sel)
+            3
+        else if (ln.kind == .diff_add or ln.kind == .diff_remove)
+            @min(2, 2 * ctx.metrics.line / 20)
+        else
+            0;
+        const bar_color: ColorToken = if (is_sel)
+            .accent
+        else switch (ln.kind) {
+            .diff_add => .success,
+            .diff_remove => .danger,
+            else => .none,
+        };
+        const bar_rgba: ?titan.command.Rgba = if (is_sel)
+            tokens.diff_sel_bar
+        else switch (ln.kind) {
+            .diff_add => theme.diff_add_ink orelse tokens.success,
+            .diff_remove => theme.diff_remove_ink orelse tokens.danger,
+            else => null,
+        };
+        const num_color: ColorToken = if (is_sel)
+            .accent_text
+        else switch (ln.kind) {
+            .diff_add => .success,
+            .diff_remove => .danger,
+            else => .line_number,
+        };
         var num_buf: [16]u8 = undefined;
         const num_txt = std.mem.print(&num_buf, "{d}", .{ln_num}) catch "";
         var gtree = elements.open(ctx);
         defer gtree.close();
         var gwrap = div().at(@src()).flex_row().w(.{ .fixed = gutter_w }).h(.grow).items_center();
-        if (is_sel) {
-            gwrap = gwrap.child(kit.ScriptCard.selection_bar(tokens.diff_sel_bar));
+        if (gutter_bg_rgba) |bg_rgba| {
+            gwrap = gwrap.bg(row_bg).fill_override(bg_rgba);
         }
+        if (bar_w > 0) {
+            var sign_bar = div().w(.{ .fixed = bar_w }).h(.grow).bg(bar_color);
+            if (bar_rgba) |rgba| sign_bar = sign_bar.fill_override(rgba);
+            gwrap = gwrap.child(sign_bar);
+        }
+        const num_el = elements.text(num_txt).text_role(.mono)
+            .text_color(num_color)
+            .whitespace_nowrap();
         gwrap = gwrap.child(div().with_id(gutter_id).hit(gutter_hit)
             .semantic(.button).accessible_label("Select diff line")
             .w(.grow).h(.grow).px(.xs)
@@ -10346,10 +10395,9 @@ fn draw_inline_diff_box(
             .border(.thin).border_color(.border).border_override(tokens.border_soft)
             .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
             .overlay_border()
-            .child(elements.text(num_txt).text_role(.mono)
-            .text_color(if (is_sel) .accent_text else ln_color)
-            .whitespace_nowrap()));
+            .child(num_el));
         try gtree.lower(ctx, gwrap);
+        try gtree.lower(ctx, kit.Gap.w(@floatFromInt(ctx.metrics.space(.sm))));
         const spans = code_of(view, ln, row);
         if (spans.len == 0) {
             if (from < text.len) {

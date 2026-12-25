@@ -34,7 +34,11 @@ pub const ValueTone = enum {
     link,
 };
 
-/// Opens the Workbench v2 `.cm-hdr` bar (`surface_2` fill, `border` / `danger` frame,
+fn card_border(tokens: *const themes.SemanticTokens, failure: bool) command.Rgba {
+    return if (failure) themes.mix(tokens.border, tokens.danger, 30) else tokens.border;
+}
+
+/// Opens the Workbench v2 `.cm-hdr` bar (`surface_2` fill, `border` / muted error frame,
 /// `border_soft` bottom hairline when `has_body` is true).
 pub fn begin_header(
     ctx: *Context,
@@ -45,7 +49,7 @@ pub fn begin_header(
     const open = elements.open(ctx);
     const tokens = themes.tokens_of(&ctx.options.theme);
     const border_tok: ColorToken = if (failure) .danger else .border;
-    const border_rgba = if (failure) tokens.danger else tokens.border;
+    const border_rgba = card_border(&tokens, failure);
     var box = div().at(src).tag("script_head").flex_row().w(.grow).h(.grow)
         .px(.md).gap(.sm).items_center()
         .rounded(if (has_body) .none else .group)
@@ -72,7 +76,7 @@ pub fn begin_code_body(
     const open = elements.open(ctx);
     const tokens = themes.tokens_of(&ctx.options.theme);
     const border_tok: ColorToken = if (failure) .danger else .border;
-    const border_rgba = if (failure) tokens.danger else tokens.border;
+    const border_rgba = card_border(&tokens, failure);
     const box = div().with_id(id).tag("markdown_fence").flex_col()
         .bg(.code)
         .w(if (width > 0) .{ .fixed = width } else .{ .percent = 1 })
@@ -94,7 +98,7 @@ pub fn begin_section_bar(
     const open = elements.open(ctx);
     const tokens = themes.tokens_of(&ctx.options.theme);
     const border_tok: ColorToken = if (failure) .danger else .border;
-    const border_rgba = if (failure) tokens.danger else tokens.border;
+    const border_rgba = card_border(&tokens, failure);
     const box = div().at(src).flex_row().w(.grow).h(.grow)
         .px(.md).gap(.sm).items_center()
         .bg(.surface).fill_override(tokens.surface_2)
@@ -115,7 +119,7 @@ pub fn begin_output_body(
     const open = elements.open(ctx);
     const tokens = themes.tokens_of(&ctx.options.theme);
     const border_tok: ColorToken = if (failure) .danger else .border;
-    const border_rgba = if (failure) tokens.danger else tokens.border;
+    const border_rgba = card_border(&tokens, failure);
     const box = div().with_id(id).tag("tool_output").flex_col()
         .bg(.surface).fill_override(tokens.surface)
         .w(if (width > 0) .{ .fixed = width } else .{ .percent = 1 })
