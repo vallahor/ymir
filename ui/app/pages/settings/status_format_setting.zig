@@ -825,8 +825,10 @@ fn draw_zones_card(
         }
     }
 
+    const locked = parsed.custom_syntax;
+
     // Custom format syntax notice
-    if (parsed.custom_syntax) {
+    if (locked) {
         var note_tree = elements.open(ctx);
         const banner = try note_tree.begin_free(ctx, div().at(@src())
             .tag("sfmt_custom_banner").flex_row().w(.grow).items_center().gap(.sm)
@@ -834,11 +836,17 @@ fn draw_zones_card(
             .fill_override(tokens.bg).border_rgba(tokens.border_soft));
         defer banner.end(ctx);
 
-        const custom_msg = "Custom template syntax active — convert to zones or reset.";
-        _ = try titan.label(ctx, @src(), custom_msg, .{
-            .role = .small,
-            .ink_override = tokens.muted,
-        });
+        const custom_msg = "Custom format: zones drop parts of it";
+        {
+            var msg_tree = elements.open(ctx);
+            const msg_box = try msg_tree.begin_free(ctx, div().at(@src())
+                .tag("status_zones_note").flex_row().items_center());
+            defer msg_box.end(ctx);
+            _ = try titan.label(ctx, @src(), custom_msg, .{
+                .role = .small,
+                .ink_override = tokens.muted,
+            });
+        }
         try titan.spacer(ctx, @src(), .none);
 
         if (try titan.Button.draw(ctx, @src(), "Convert", .{
@@ -877,7 +885,7 @@ fn draw_zones_card(
         defer grid.end(ctx);
 
         for (std.enums.values(ZoneKind)) |zone_kind| {
-            if (try draw_zone_column(ctx, parsed, zone_kind)) {
+            if (try draw_zone_column(ctx, parsed, zone_kind, locked) and !locked) {
                 setting.apply_parsed(parsed);
                 ctx.refresh(@src());
                 return;
@@ -942,11 +950,14 @@ fn draw_zones_card(
                     .size = .compact,
                     .role = .small,
                     .on = used,
+                    .disabled = locked,
                 })) {
-                    toggle_widget(parsed, wid);
-                    setting.apply_parsed(parsed);
-                    ctx.refresh(@src());
-                    return;
+                    if (!locked) {
+                        toggle_widget(parsed, wid);
+                        setting.apply_parsed(parsed);
+                        ctx.refresh(@src());
+                        return;
+                    }
                 }
             }
         }
@@ -957,6 +968,7 @@ fn draw_zone_column(
     ctx: *Context,
     parsed: *ParsedZones,
     zone_kind: ZoneKind,
+    locked: bool,
 ) Error!bool {
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const items = parsed.zones.get(zone_kind).slice();
@@ -1025,10 +1037,9 @@ fn draw_zone_column(
             .variant = .subtle,
             .size = .compact,
             .role = .small,
-            .disabled = zone_kind == .left and idx == 0,
+            .disabled = locked or (zone_kind == .left and idx == 0),
         })) {
-            nudge_widget(parsed, zone_kind, idx, -1);
-            return true;
+            if (!locked and nudge_widget(parsed, zone_kind, idx, -1)) return true;
         }
         var t_right: [40]u8 = undefined;
         if (try titan.Button.draw(ctx, @src(), "›", .{
@@ -1041,10 +1052,9 @@ fn draw_zone_column(
             .variant = .subtle,
             .size = .compact,
             .role = .small,
-            .disabled = zone_kind == .right and idx + 1 == items.len,
+            .disabled = locked or (zone_kind == .right and idx + 1 == items.len),
         })) {
-            nudge_widget(parsed, zone_kind, idx, 1);
-            return true;
+            if (!locked and nudge_widget(parsed, zone_kind, idx, 1)) return true;
         }
         var t_rm: [40]u8 = undefined;
         if (try titan.Button.draw(ctx, @src(), "×", .{
@@ -1053,9 +1063,12 @@ fn draw_zone_column(
             .variant = .subtle,
             .size = .compact,
             .role = .small,
+            .disabled = locked,
         })) {
-            parsed.zones.getPtr(zone_kind).remove(idx);
-            return true;
+            if (!locked) {
+                parsed.zones.getPtr(zone_kind).remove(idx);
+                return true;
+            }
         }
     }
     return false;
@@ -1074,35 +1087,47 @@ fn toggle_widget(parsed: *ParsedZones, wid: WidgetId) void {
     parsed.zones.getPtr(wid.meta().default_zone).append(wid);
 }
 
-fn nudge_widget(parsed: *ParsedZones, zone_kind: ZoneKind, idx: usize, dir: i8) void {
+fn nudge_widget(parsed: *ParsedZones, zone_kind: ZoneKind, idx: usize, dir: i8) bool {
     const slot = parsed.zones.getPtr(zone_kind);
-    if (idx >= slot.len) return;
+    if (idx >= slot.len) return false;
     if (dir < 0) {
         if (idx > 0) {
             std.mem.swap(WidgetId, &slot.items[idx - 1], &slot.items[idx]);
+            return true;
         } else if (zone_kind != .left) {
+            const prev: ZoneKind = if (zone_kind == .right) .center else .left;
+            const dst = parsed.zones.getPtr(prev);
+            if (dst.len >= ZONE_CAP) return false;
             const wid = slot.items[idx];
             slot.remove(idx);
-            const prev: ZoneKind = if (zone_kind == .right) .center else .left;
-            parsed.zones.getPtr(prev).append(wid);
+            dst.append(wid);
+            return true;
         }
     } else {
         if (idx + 1 < slot.len) {
             std.mem.swap(WidgetId, &slot.items[idx], &slot.items[idx + 1]);
+            return true;
         } else if (zone_kind != .right) {
-            const wid = slot.items[idx];
-            slot.remove(idx);
             const next: ZoneKind = if (zone_kind == .left) .center else .right;
             const dst = parsed.zones.getPtr(next);
-            if (dst.len < ZONE_CAP) {
-                std.mem.copyBackwards(WidgetId, dst.items[1 .. dst.len + 1], dst.items[0..dst.len]);
-                dst.items[0] = wid;
-                dst.len += 1;
-            }
+            if (dst.len >= ZONE_CAP) return false;
+            const wid = slot.items[idx];
+            slot.remove(idx);
+            std.mem.copyBackwards(WidgetId, dst.items[1 .. dst.len + 1], dst.items[0..dst.len]);
+            dst.items[0] = wid;
+            dst.len += 1;
+            return true;
         }
     }
+    return false;
 }
 
+fn utf8_prefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return text[0..end];
+}
 fn draw_advanced_card(setting: *Setting, ctx: *Context, current: []const u8) Error!void {
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var card_tree = elements.open(ctx);
@@ -1138,10 +1163,8 @@ fn draw_advanced_card(setting: *Setting, ctx: *Context, current: []const u8) Err
 
         const preview_text = if (current.len == 0 or std.mem.eql(u8, current, HIDDEN_TEMPLATE))
             "(hidden)"
-        else if (current.len > 48)
-            current[0..48]
         else
-            current;
+            utf8_prefix(current, 48);
         var code_tree = elements.open(ctx);
         const code_pill = try code_tree.begin_free(ctx, div().at(@src())
             .px(.xs).rounded(.inner).border_1()
@@ -1259,10 +1282,9 @@ test "status_format_setting: presets, zone parsing, toggle, and nudge roundtrip"
     try testing.expectEqual(@as(usize, 1), parsed.zones.get(.right).len);
 
     // Nudge center widget right into right zone
-    nudge_widget(&parsed, .center, 0, 1);
+    try testing.expect(nudge_widget(&parsed, .center, 0, 1));
     try testing.expectEqual(@as(usize, 0), parsed.zones.get(.center).len);
     try testing.expectEqual(@as(usize, 2), parsed.zones.get(.right).len);
-
     // Toggle branch widget on and off
     toggle_widget(&parsed, .branch);
     try testing.expect(parsed.contains(.branch));
@@ -1273,4 +1295,36 @@ test "status_format_setting: presets, zone parsing, toggle, and nudge roundtrip"
     setting.apply_preset(.hidden);
     const hidden_parsed = ParsedZones.parse(setting.raw_text());
     try testing.expect(hidden_parsed.is_empty());
+}
+
+test "status_format_setting: nudge_widget preserves widget when destination zone is full" {
+    const testing = std.testing;
+    var parsed: ParsedZones = .{};
+    const all = std.enums.values(WidgetId);
+    for (0..ZONE_CAP) |i| {
+        parsed.zones.getPtr(.left).append(all[i % all.len]);
+        parsed.zones.getPtr(.right).append(all[i % all.len]);
+    }
+    parsed.zones.getPtr(.center).append(.model);
+
+    try testing.expect(!nudge_widget(&parsed, .center, 0, -1));
+    try testing.expectEqual(@as(usize, 1), parsed.zones.get(.center).len);
+    try testing.expectEqual(WidgetId.model, parsed.zones.get(.center).slice()[0]);
+    try testing.expectEqual(@as(usize, ZONE_CAP), parsed.zones.get(.left).len);
+
+    try testing.expect(!nudge_widget(&parsed, .center, 0, 1));
+    try testing.expectEqual(@as(usize, 1), parsed.zones.get(.center).len);
+    try testing.expectEqual(WidgetId.model, parsed.zones.get(.center).slice()[0]);
+    try testing.expectEqual(@as(usize, ZONE_CAP), parsed.zones.get(.right).len);
+}
+
+test "status_format_setting: utf8_prefix never splits multi-byte middle dot" {
+    const testing = std.testing;
+    // Place '·' (2 bytes: 0xC2 0xB7) straddling byte 48 (bytes 47 and 48).
+    const sample = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa·{model}";
+    try testing.expectEqual(@as(u8, 0xC2), sample[47]);
+    try testing.expectEqual(@as(u8, 0xB7), sample[48]);
+    const cut = utf8_prefix(sample, 48);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut));
+    try testing.expectEqual(@as(usize, 47), cut.len);
 }

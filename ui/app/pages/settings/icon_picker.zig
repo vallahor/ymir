@@ -120,8 +120,9 @@ pub fn draw(
     const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
     var changed = false;
 
+    const wrap_id = try ctx.make_id(src, options.key);
     var wrap_tree = elements.open(ctx);
-    const wrap = try wrap_tree.begin_free(ctx, div().at(src)
+    const wrap = try wrap_tree.begin_free(ctx, div().with_id(wrap_id)
         .tag(options.tag).flex_col().w(.grow).gap(.xs));
     defer wrap.end(ctx);
 
@@ -137,9 +138,10 @@ pub fn draw(
         const trig_tag = subtag(&trig_tag_buf, options.tag, "trigger");
         const trig_h = ctx.metrics.px(if (options.compact) 26 else 28, 1);
         const is_none = choice.* == .none;
-        const is_inherit = options.allow_inherit and choice.* == .inherit;
-        const cur_label = choice.label(options.inherit_label);
-
+        const cur_label = switch (choice.*) {
+            .inherit => if (options.allow_inherit) options.inherit_label else "Default",
+            .none, .icon => choice.label(options.inherit_label),
+        };
         const trigger_id = try ctx.make_id(@src(), options.key);
         const trigger_hit = try titan.element.interact(ctx, @src(), trigger_id, .{});
         const trig_bg = if (state.open)
@@ -171,27 +173,34 @@ pub fn draw(
                     .justify_center().items_center().rounded(.inner).border_1()
                     .fill_override(tokens.surface_2).border_rgba(tokens.border_soft));
                 defer pv.end(ctx);
-                if (is_none) {
-                    _ = try titan.label(ctx, @src(), "∅", .{
-                        .role = .small,
-                        .ink_override = tokens.faint,
-                        .wrap = .none,
-                    });
-                } else if (is_inherit) {
-                    _ = try titan.label(ctx, @src(), Icon.rotate_ccw.glyph(), .{
-                        .icon = .rotate_ccw,
-                        .icon_size = .small,
-                        .ink_override = tokens.muted,
-                        .wrap = .none,
-                    });
-                } else {
-                    const ic = choice.icon;
-                    _ = try titan.label(ctx, @src(), ic.glyph(), .{
-                        .icon = ic,
-                        .icon_size = .small,
-                        .ink_override = tokens.accent,
-                        .wrap = .none,
-                    });
+                switch (choice.*) {
+                    .none => {
+                        _ = try titan.label(ctx, @src(), "∅", .{
+                            .role = .small,
+                            .ink_override = tokens.faint,
+                            .wrap = .none,
+                        });
+                    },
+                    .inherit => {
+                        const fallback_icon: Icon = if (options.allow_inherit)
+                            .rotate_ccw
+                        else
+                            .sparkles;
+                        _ = try titan.label(ctx, @src(), fallback_icon.glyph(), .{
+                            .icon = fallback_icon,
+                            .icon_size = .small,
+                            .ink_override = tokens.muted,
+                            .wrap = .none,
+                        });
+                    },
+                    .icon => |ic| {
+                        _ = try titan.label(ctx, @src(), ic.glyph(), .{
+                            .icon = ic,
+                            .icon_size = .small,
+                            .ink_override = tokens.accent,
+                            .wrap = .none,
+                        });
+                    },
                 }
             }
 
@@ -403,4 +412,57 @@ test "icon_picker: clicking trigger opens tray and picks or removes an icon" {
     _ = try screen.settle(ctx, &probe);
     try testing.expect(probe.choice.eql(.none));
     try testing.expectEqual(@as(u32, 2), probe.changes);
+}
+
+test "icon_picker: allow_inherit=false with .inherit is safe and sibling keys stay distinct" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    defer screen.deinit();
+
+    const Probe = struct {
+        a: Choice = .inherit,
+        b: Choice = .inherit,
+        sa: State = .{},
+        sb: State = .{},
+        fn draw_one(
+            c: *Context,
+            ch: *Choice,
+            st: *State,
+            key_num: u64,
+            tag: []const u8,
+        ) Error!void {
+            _ = try draw(c, @src(), ch, st, .{
+                .key = .{ .number = key_num },
+                .tag = tag,
+                .allow_inherit = false,
+            });
+        }
+        pub fn run(p: *@This(), c: *Context) Error!void {
+            var root = elements.open(c);
+            const col = try root.begin_free(c, div().at(@src()).flex_col().w(.grow).gap(.sm));
+            defer col.end(c);
+            try draw_one(c, &p.a, &p.sa, 1, "ip_a");
+            try draw_one(c, &p.b, &p.sb, 2, "ip_b");
+        }
+    };
+    var probe: Probe = .{};
+    _ = try screen.settle(ctx, &probe);
+
+    const id_a = ctx.find_tag("ip_a_trigger").?;
+    const id_b = ctx.find_tag("ip_b_trigger").?;
+    try testing.expect(id_a != id_b);
+
+    try screen.click(ctx.box_of(id_b).?.center());
+    _ = try screen.settle(ctx, &probe);
+    try testing.expect(!probe.sa.open);
+    try testing.expect(probe.sb.open);
+
+    const bot_b = ctx.box_of(ctx.find_tag("ip_b_bot").?).?;
+    try screen.click(bot_b.center());
+    _ = try screen.settle(ctx, &probe);
+    try testing.expect(probe.a.eql(.inherit));
+    try testing.expect(probe.b.eql(.{ .icon = .bot }));
 }

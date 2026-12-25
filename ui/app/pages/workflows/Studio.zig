@@ -374,7 +374,7 @@ pub fn duplicate_current(studio: *Studio, gpa: Allocator) error{OutOfMemory}!voi
     builder.opened = .of(copy_name);
     builder.tier = .project;
     builder.saved_version = 0;
-    if (studio.visual.stage_count > 0) {
+    if (studio.visual.stage_count > 0 and studio.visual.lossless) {
         try studio.apply_visual_to_source(gpa);
     } else {
         builder.source.version +%= 1;
@@ -752,7 +752,11 @@ pub fn receive(
                 .validate => {
                     studio.builder.take_result(kept);
                     if (!studio.visual_drives_source) {
-                        if (studio.builder.graph()) |g| studio.visual.sync_from_wire(g);
+                        if (studio.builder.format == .zon and
+                            studio.visual.sync_from_zon(gpa, studio.builder.source.text()))
+                        {} else if (studio.builder.graph()) |g| {
+                            studio.visual.sync_from_wire(g);
+                        }
                     }
                     studio.visual_drives_source = false;
                 },
@@ -834,10 +838,13 @@ fn finish_open(
         .graph = file.graph,
     } });
     studio.visual_drives_source = false;
-    if (builder.graph()) |g| {
+    if (file.format == .zon and studio.visual.sync_from_zon(gpa, file.source)) {
+        // Hydrated directly from .zon source (lossless flag accurately reflects unmodeled fields).
+    } else if (builder.graph()) |g| {
         studio.visual.sync_from_wire(g);
     } else {
         studio.visual.stage_count = 0;
+        studio.visual.lossless = false;
     }
 }
 

@@ -280,8 +280,12 @@ pub const Window = struct {
     /// The open list of the page's select fields.
     /// Restore defaults is at work: the next schema row to look at.
     restoring: ?u8 = null,
+    /// Project-wide override reset is at work: the next schema row across all pages.
+    restoring_project: ?u8 = null,
     /// Restore defaults asks first: the bar under the title names what changes.
     confirm: bool = false,
+    /// Project-scope override reset asks first before clearing all project-layer overrides.
+    confirm_project_reset: bool = false,
     bytes: [palette_file.FILTER_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     cursor: u32 = 0,
@@ -521,6 +525,11 @@ pub const Window = struct {
 
     pub fn close(window: *Window, ctx: *Context, palette: *Palette) void {
         window.shown = false;
+        window.confirm = false;
+        window.confirm_project_reset = false;
+        window.restoring = null;
+        window.restoring_project = null;
+        palette.schema.restore_default_scopes();
         palette.close();
         ctx.focus = .none;
         ctx.refresh(@src());
@@ -533,7 +542,9 @@ pub const Window = struct {
         window.reveal = REVEAL_FRAMES;
         window.flash_at_ms = if (at != null) @max(@as(u64, 1), ctx.now_ms) else 0;
         window.restoring = null;
+        window.restoring_project = null;
         window.confirm = false;
+        window.confirm_project_reset = false;
         window.search_undo.clear();
         window.len = 0;
         window.cursor = 0;
@@ -604,6 +615,7 @@ pub const Window = struct {
                 .notify = client_settings.notify != .flash,
                 .notify_attention_only = client_settings.notify_attention_only,
                 .ask = client_settings.ask != .on,
+                .utility_surface = client_settings.utility_surface != .modal,
             },
             .appearance => .{
                 .chat_width = client_settings.chat_width != .comfortable,
@@ -677,8 +689,17 @@ pub const Window = struct {
             ctx.refresh(@src());
         }
         if (editing or !(local.any() or dirty)) window.confirm = false;
+        if (editing or count_overrides(palette, .project, main_session) == 0) {
+            window.confirm_project_reset = false;
+        }
         const restore = window.confirm and
             try window.restore_confirm(ctx, palette, local, main_session);
+        if (window.confirm_project_reset and
+            try window.project_reset_confirm(ctx, palette, main_session))
+        {
+            window.restoring_project = if (main_session) 0 else null;
+            ctx.refresh(@src());
+        }
         if (restore) {
             window.restoring = if (main_session) 0 else null;
             if (pixel_settings) switch (window.schema_page orelse .general) {
@@ -687,6 +708,7 @@ pub const Window = struct {
                     client_settings.notify = .flash;
                     client_settings.notify_attention_only = false;
                     client_settings.ask = .on;
+                    client_settings.utility_surface = .modal;
                     ctx.refresh(@src());
                 },
                 .appearance => {
@@ -846,7 +868,9 @@ pub const Window = struct {
         );
         window.page_keys(ctx, palette, profiles, popup_open);
         if (!window.shown or window.schema_page != .github) pulls.draft.clear();
-        return restored orelse chosen;
+        const out = restored orelse chosen;
+        if (out) |act| window.apply_action_scope(palette, act);
+        return out;
     }
 
     /// "Settings > PAGE", then Default size, Restore defaults and Close.
@@ -929,9 +953,59 @@ pub const Window = struct {
         return restore;
     }
 
-    /// The reset of the next dirty row of the page while Restore defaults is at work; one write
-    /// per frame.
+    /// Confirm card for resetting all project-layer overrides across all pages.
+    fn project_reset_confirm(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        main_session: bool,
+    ) Error!bool {
+        var buffer: [RESTORE_TEXT_BYTES_MAX]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        project_reset_text(&writer, palette, main_session) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .w(.grow).px(.lg).pb(.sm));
+        defer column.end(ctx);
+        _ = try Card.new().tag("settings_project_confirm").variant(.filled)
+            .accessible_label("Reset project overrides").begin(ctx, @src());
+        defer Card.end(ctx);
+        _ = try titan.label(ctx, @src(), writer.buffered(), .{});
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .gap(.sm).items_center().justify_end());
+        defer row.end(ctx);
+        if (try titan.Button.wide(ctx, @src(), "Cancel", .{ .tag = "project_reset_cancel" })) {
+            window.confirm_project_reset = false;
+            ctx.refresh(@src());
+        }
+        const ok = try titan.Button.wide(
+            ctx,
+            @src(),
+            "Reset overrides",
+            .{ .tag = "project_reset_ok" },
+        );
+        if (ok) {
+            window.confirm_project_reset = false;
+            ctx.refresh(@src());
+        }
+        return ok;
+    }
+
+    /// The reset of the next dirty row while Restore defaults or Project reset is at work; one
+    /// write per frame.
     fn restore_next(window: *Window, palette: *const Palette) ?Action {
+        if (window.restoring_project) |first_proj| {
+            const schema = &palette.schema;
+            var row: u8 = first_proj;
+            while (row < schema.len) : (row += 1) {
+                const entry = &schema.entries[row];
+                if (!entry_is_override(entry, .project)) continue;
+                window.restoring_project = row + 1;
+                return .{ .chosen = .{ .reset = .{ .entry = row, .scope = .project } } };
+            }
+            window.restoring_project = null;
+        }
         const first = window.restoring orelse return null;
         const page = window.schema_page orelse {
             window.restoring = null;
@@ -949,7 +1023,6 @@ pub const Window = struct {
         window.restoring = null;
         return null;
     }
-
     /// The keys that no element of the frame took. Call it after the content, so that a
     /// focused field, an open list and a dialog get each key first. Escape then ends the
     /// innermost step: the restore question, the page's edit, the focus of a field, the window.
@@ -967,8 +1040,9 @@ pub const Window = struct {
             const key = event.data.key;
             if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
             if (key.code != .escape) continue;
-            if (window.confirm) {
+            if (window.confirm or window.confirm_project_reset) {
                 window.confirm = false;
+                window.confirm_project_reset = false;
             } else if (switch (window.schema_page orelse .general) {
                 .subagents => !profiles.escape(),
                 .providers => !palette.providers.escape(),
@@ -1141,10 +1215,11 @@ pub const Window = struct {
         window.schema_page = page;
         window.anchor = null;
         window.restoring = null;
+        window.restoring_project = null;
         window.confirm = false;
+        window.confirm_project_reset = false;
         ctx.refresh(@src());
     }
-
     fn results(
         window: *Window,
         ctx: *Context,
@@ -1266,10 +1341,22 @@ pub const Window = struct {
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
         const pixel = ctx.metrics.unit == .pixel;
+        var scope_action: ?Action = null;
         if (pixel and window.scope == .project) {
-            try window.draw_project_scope_banner(ctx, palette, subagent_opts.project_root);
+            try window.draw_project_scope_banner(
+                ctx,
+                palette,
+                subagent_opts.project_root,
+                main_session,
+            );
         } else if (pixel and window.scope == .session) {
-            try window.draw_session_overrides_card(ctx, palette, status, auto_skills.items.len);
+            scope_action = try window.draw_session_overrides_card(
+                ctx,
+                palette,
+                status,
+                auto_skills.items.len,
+                main_session,
+            );
         }
         if (page == .appearance and pixel) {
             try cached_client_section(
@@ -1334,7 +1421,7 @@ pub const Window = struct {
                     try SettingsPages.draw_voice(c, cs);
                 }
             }.run);
-            return null;
+            return scope_action;
         }
         if (page == .chat and pixel) {
             try cached_client_section(ctx, "chat", client_settings, null, sizes.narrow, struct {
@@ -1348,9 +1435,9 @@ pub const Window = struct {
                 }
             }.run);
             if (main_session and page_has_schema_rows(palette, page)) {
-                return window.schema_rows(ctx, palette, status, page);
+                return scope_action orelse try window.schema_rows(ctx, palette, status, page);
             }
-            return null;
+            return scope_action;
         }
         if (page == .projects and pixel) {
             window.sync_project_thinking(
@@ -1396,16 +1483,16 @@ pub const Window = struct {
                 if (window.unhidden_project) |old| gpa.free(old);
                 window.unhidden_project = cwd;
             }
-            return action;
+            return scope_action orelse action;
         }
         if (page == .status_bar and pixel) {
             try status_format.draw(ctx);
             try SettingsPages.draw_status_hidden(ctx, gpa, hidden_status);
-            return null;
+            return scope_action;
         }
         if (page == .storage and pixel) {
             try storage_page.draw(ctx);
-            return null;
+            return scope_action;
         }
         if (page == .skills and pixel) {
             var skill_names: [256][]const u8 = undefined;
@@ -1425,7 +1512,7 @@ pub const Window = struct {
                 auto_skills_project,
             );
             if (install_skills.available) try install_skills.draw(gpa, ctx);
-            return null;
+            return scope_action;
         }
         if (page == .advanced and pixel) {
             const action = if (main_session and page_has_schema_rows(palette, page))
@@ -1433,7 +1520,7 @@ pub const Window = struct {
             else
                 null;
             try SettingsPages.draw_advanced_local(ctx, client_settings, toasts);
-            return action;
+            return scope_action orelse action;
         }
         if (page == .subagents and pixel) {
             window.sync_project_thinking(
@@ -1449,20 +1536,25 @@ pub const Window = struct {
             else
                 null;
             try profiles.draw(ctx, subagent_opts, palette, status);
-            return action;
+            return scope_action orelse action;
         }
         if (page == .github) {
             try @import("settings_github.zig").draw(pulls, ctx);
-            return null;
+            return scope_action;
         }
         // The host answers the Providers page with no session (`x-ymir/providers/list`).
         if (page == .providers) {
-            return try @import("settings_providers.zig").draw(ctx, palette, status);
+            const providers_action = try @import("settings_providers.zig").draw(
+                ctx,
+                palette,
+                status,
+            );
+            return scope_action orelse providers_action;
         }
         // The host answers the Plugins page with no session (`x-ymir/plugin/inspect`).
         if (page == .plugins) {
             try settings_plugins.draw(ctx, &window.plugins);
-            return null;
+            return scope_action;
         }
         if (page == .keyboard) {
             const keyboard = @import("settings_keyboard.zig");
@@ -1477,11 +1569,11 @@ pub const Window = struct {
                     .default => .default,
                 },
             );
-            return null;
+            return scope_action;
         }
         if (page == .code_checks) {
             try code_checks.draw(ctx, gpa);
-            return null;
+            return scope_action;
         }
         if (!main_session) {
             if (page == .general and pixel) {
@@ -1612,7 +1704,7 @@ pub const Window = struct {
         };
         if (page == .advanced)
             try @import("../../layouts/shell/toasts.zig").draw_recent_errors(toasts, ctx);
-        return result;
+        return scope_action orelse result;
     }
 
     fn rich_blocks_row(ctx: *Context, enabled: *bool) Error!void {
@@ -1784,14 +1876,70 @@ pub const Window = struct {
         return .{ .chosen = .{ .context = .{ .limit = limit, .value = value } } };
     }
 
-    fn count_overrides(palette: *const Palette) usize {
+    fn write_scope(window: *const Window) wire.WriteScope {
+        return switch (window.scope) {
+            .global => .global,
+            .project => .project,
+            .session => .session,
+        };
+    }
+
+    fn entry_is_override(entry: *const Entry, scope: SettingsScope) bool {
+        return switch (scope) {
+            .project => entry.layer == .project or entry.layer == .project_shared,
+            .session => entry.layer == .session,
+            .global => if (entry.layer) |layer| layer == .global else entry.dirty(),
+        };
+    }
+
+    fn reset_scope_for(window: *const Window, entry: *const Entry) wire.WriteScope {
+        return switch (window.scope) {
+            .project => if (entry_is_override(entry, .project)) .project else reset_scope(entry),
+            .session => if (entry_is_override(entry, .session)) .session else reset_scope(entry),
+            .global => if (entry.layer == .global) .global else reset_scope(entry),
+        };
+    }
+
+    fn apply_action_scope(window: *const Window, palette: *Palette, action: Action) void {
+        const chosen = switch (action) {
+            .chosen => |c| c,
+            else => return,
+        };
+        const preferred = window.write_scope();
+        switch (chosen) {
+            .toggle => |t| if (t.entry < palette.schema.len) {
+                const e = &palette.schema.entries[t.entry];
+                e.scope = e.write_scope_for(preferred);
+            },
+            .number => |n| if (n.entry < palette.schema.len) {
+                const e = &palette.schema.entries[n.entry];
+                e.scope = e.write_scope_for(preferred);
+            },
+            .text => |idx| if (idx < palette.schema.len) {
+                const e = &palette.schema.entries[idx];
+                e.scope = e.write_scope_for(preferred);
+            },
+            .setting => |s| {
+                if (s.setting < status_file.SETTINGS.len) {
+                    const key = status_file.SETTINGS[s.setting].key;
+                    if (palette.schema.find(key)) |idx| {
+                        const e = &palette.schema.entries[idx];
+                        e.scope = e.write_scope_for(preferred);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn count_overrides(palette: *const Palette, scope: SettingsScope, main_session: bool) usize {
+        if (!main_session) return 0;
         var total: usize = 0;
         for (palette.schema.slice()) |entry| {
-            if (entry.dirty()) total += 1;
+            if (entry_is_override(&entry, scope)) total += 1;
         }
         return total;
     }
-
     fn project_basename(project_root: []const u8) []const u8 {
         if (project_root.len == 0) return "Workspace";
         const trimmed = std.mem.trimEnd(u8, project_root, "/\\");
@@ -1827,8 +1975,7 @@ pub const Window = struct {
         main_session: bool,
     ) Error!void {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        const overrides = if (main_session) count_overrides(palette) else 0;
-
+        const overrides = count_overrides(palette, window.scope, main_session);
         var bar_tree = elements.open(ctx);
         const bar = try bar_tree.begin_free(ctx, div().at(@src())
             .tag("settings_scope_bar").flex_row().w(.grow).items_center()
@@ -1908,9 +2055,10 @@ pub const Window = struct {
         ctx: *Context,
         palette: *const Palette,
         project_root: []const u8,
+        main_session: bool,
     ) Error!void {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        const overrides = count_overrides(palette);
+        const overrides = count_overrides(palette, .project, main_session);
         var card_tree = elements.open(ctx);
         const card = try card_tree.begin_free(ctx, div().at(@src())
             .tag("settings_project_scope_card").flex_row().w(.grow).items_center()
@@ -1945,20 +2093,21 @@ pub const Window = struct {
                 .size = .compact,
                 .role = .small,
             })) {
-                window.confirm = true;
+                window.confirm_project_reset = true;
                 ctx.refresh(@src());
             }
         }
     }
-
     fn draw_session_overrides_card(
         window: *Window,
         ctx: *Context,
         palette: *const Palette,
         status: *const Status,
         auto_skills_count: usize,
-    ) Error!void {
+        main_session: bool,
+    ) Error!?Action {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var chosen: ?Action = null;
         const model_val = if (palette.schema.find("model")) |r|
             palette.schema.entries[r].value() orelse "Default"
         else
@@ -2006,11 +2155,31 @@ pub const Window = struct {
             ) catch model_val;
             _ = try titan.label(ctx, @src(), mv, .{ .role = .small, .ink_override = tokens.text });
             try titan.spacer(ctx, @src(), .none);
-            const model_dirty = if (palette.schema.find("model")) |r|
-                palette.schema.entries[r].dirty()
+            const model_row = palette.schema.find("model");
+            const thinking_row = palette.schema.find("thinking");
+            const model_sess = if (model_row) |r|
+                entry_is_override(&palette.schema.entries[r], .session)
             else
                 false;
-            try draw_scope_badge(ctx, model_dirty, if (model_dirty) "Override" else "Inherited");
+            const thinking_sess = if (thinking_row) |r|
+                entry_is_override(&palette.schema.entries[r], .session)
+            else
+                false;
+            const mr_override = model_sess or thinking_sess;
+            try draw_scope_badge(ctx, mr_override, if (mr_override) "Override" else "Inherited");
+            if (main_session and mr_override) {
+                const reset_row = if (model_sess) model_row.? else thinking_row.?;
+                if (try titan.Button.draw(ctx, @src(), "↺", .{
+                    .tag = "settings_session_reset_model",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .role = .small,
+                })) {
+                    chosen = .{ .chosen = .{
+                        .reset = .{ .entry = reset_row, .scope = .session },
+                    } };
+                }
+            }
         }
 
         // Row 2: Execution Policy
@@ -2024,13 +2193,25 @@ pub const Window = struct {
             const pm = std.mem.print(&pm_buf, "Execution Policy: {s}", .{mode_val}) catch mode_val;
             _ = try titan.label(ctx, @src(), pm, .{ .role = .small, .ink_override = tokens.text });
             try titan.spacer(ctx, @src(), .none);
-            const mode_dirty = if (palette.schema.find("mode")) |r|
-                palette.schema.entries[r].dirty()
+            const mode_row = palette.schema.find("mode");
+            const mode_sess = if (mode_row) |r|
+                entry_is_override(&palette.schema.entries[r], .session)
             else
                 false;
-            try draw_scope_badge(ctx, mode_dirty, if (mode_dirty) "Override" else "Inherited");
+            try draw_scope_badge(ctx, mode_sess, if (mode_sess) "Override" else "Inherited");
+            if (main_session and mode_sess) {
+                if (try titan.Button.draw(ctx, @src(), "↺", .{
+                    .tag = "settings_session_reset_mode",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .role = .small,
+                })) {
+                    chosen = .{ .chosen = .{
+                        .reset = .{ .entry = mode_row.?, .scope = .session },
+                    } };
+                }
+            }
         }
-
         // Row 3: Active Skills
         {
             var r3_tree = elements.open(ctx);
@@ -2056,6 +2237,7 @@ pub const Window = struct {
                 ctx.refresh(@src());
             }
         }
+        return chosen;
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.
@@ -2149,11 +2331,13 @@ pub const Window = struct {
         const field = palette.catalog.field_of(row);
         if (field == .model) return window.model_rows(ctx, palette, row, anchored, models);
         const lit = window.anchor_lit(ctx, anchored);
+        const is_override = entry_is_override(entry, window.scope);
+        const row_dirty = if (window.scope == .global) entry.dirty() else is_override;
         const line = try SettingsRow.new(palette.catalog.title(&palette.schema, .{ .row = row }))
             .key(.{ .number = row })
             .tag("settings_row")
             .description(field.description())
-            .dirty(entry.dirty())
+            .dirty(row_dirty)
             .lit(lit)
             .title_tag(if (anchored) "settings_anchor" else "")
             // The thinking select is wide: a narrow window puts it below the title, as
@@ -2162,17 +2346,22 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (anchored) window.anchor_id = line.id;
-        if (ctx.metrics.unit == .pixel and (window.scope != .global or entry.dirty())) {
-            const dirty_lbl = if (entry.dirty()) "Override" else "Inherited";
-            try draw_scope_badge(ctx, entry.dirty(), dirty_lbl);
+        if (ctx.metrics.unit == .pixel and (window.scope != .global or is_override)) {
+            const dirty_lbl = if (is_override) "Override" else "Inherited";
+            try draw_scope_badge(ctx, is_override, dirty_lbl);
         }
         const picked = switch (field) {
-            .model, .fallback => try window.model_select(ctx, palette, row, .{}),
+            .model, .fallback => try window.model_select(ctx, palette, row, .{
+                .scope = entry.write_scope_for(window.write_scope()),
+            }),
             .thinking => try window.thinking_choice(ctx, entry, row),
             else => try window.value_control(ctx, palette, status, row),
         };
         if (line.reset) {
-            return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
+            return .{ .chosen = .{ .reset = .{
+                .entry = row,
+                .scope = window.reset_scope_for(entry),
+            } } };
         }
         return picked;
     }
@@ -2528,6 +2717,7 @@ const LocalDiffs = struct {
     notify: bool = false,
     notify_attention_only: bool = false,
     ask: bool = false,
+    utility_surface: bool = false,
     chat_width: bool = false,
     rail_hidden: bool = false,
     ui_scale: bool = false,
@@ -2573,6 +2763,7 @@ const LocalDiffs = struct {
         "When the agent needs you or is done",
         "Only when attention is needed",
         "Questions",
+        "Settings, Usage & Profiler surface",
         "Layout",
         "Turn outline",
         "UI scale",
@@ -2622,6 +2813,7 @@ const LocalDiffs = struct {
             diffs.notify,
             diffs.notify_attention_only,
             diffs.ask,
+            diffs.utility_surface,
             diffs.chat_width,
             diffs.rail_hidden,
             diffs.ui_scale,
@@ -2690,6 +2882,25 @@ fn restore_text(
         if (count > 0) try writer.writeAll(", ");
         try writer.writeAll(label);
         count += 1;
+    }
+    try writer.writeAll("?");
+}
+
+fn project_reset_text(
+    writer: *std.Io.Writer,
+    palette: *const Palette,
+    main_session: bool,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("Reset project overrides for: ");
+    var count: u32 = 0;
+    if (main_session) {
+        for (palette.schema.slice(), 0..) |*entry, row| {
+            if (!Window.entry_is_override(entry, .project)) continue;
+            const item: Location = .{ .row = @intCast(row) };
+            if (count > 0) try writer.writeAll(", ");
+            try writer.writeAll(palette.catalog.title(&palette.schema, item));
+            count += 1;
+        }
     }
     try writer.writeAll("?");
 }

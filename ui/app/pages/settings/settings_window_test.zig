@@ -1687,6 +1687,77 @@ test "settings scoped: Global -> Project -> Session switcher and appearance them
     try testing.expectEqual(.nord, s.app.window_themes.selected.get(.interface).preset);
 }
 
+test "settings scoped: project reset, scoped writes, and utility_surface restore" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{
+            .key = "auto_download",
+            .type = .boolean,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .bool = false },
+        },
+        .{
+            .key = "mode",
+            .type = .string,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .string = "default" },
+        },
+    });
+    s.app.palette.schema.take_layer("mode", .{ .string = "plan" }, .project);
+    s.app.settings_window.open_page(.general);
+    try s.settle();
+
+    // 1. utility_surface is tracked by LocalDiffs and restored by General Restore defaults
+    s.app.client_settings.utility_surface = .tab;
+    try s.settle();
+    try s.click("settings_restore");
+    try testing.expect(s.has("settings_confirm"));
+    try testing.expect(s.shows("Settings, Usage & Profiler surface"));
+    try s.click("restore_ok");
+    try testing.expectEqual(.modal, s.app.client_settings.utility_surface);
+
+    // 2. Project Scope banner resets cross-page project-layer overrides on a clean page
+    try s.click("settings_scope_project");
+    try testing.expect(s.has("settings_scope_reset"));
+    try s.click("settings_scope_reset");
+    // Must stay open on the next frame (never wiped by page-dirty check)
+    try s.settle();
+    try testing.expect(s.has("settings_project_confirm"));
+    try testing.expect(s.has("project_reset_ok"));
+    try s.click("project_reset_ok");
+    const proj_reset = try s.take_write();
+    try testing.expectEqualStrings("mode", proj_reset.key);
+    try testing.expectEqual(.project, proj_reset.scope);
+    try testing.expect(proj_reset.value == .null);
+
+    // 3. Writes route through the active window.scope when allowed by the schema
+    try s.nav("advanced");
+    try s.settle();
+    try s.scroll_to("auto_download");
+    try s.click("auto_download");
+    const proj_toggle = try s.take_write();
+    try testing.expectEqualStrings("auto_download", proj_toggle.key);
+    try testing.expectEqual(.project, proj_toggle.scope);
+    try testing.expect(proj_toggle.value.bool);
+
+    // 4. Session overrides card inspects entry.layer == .session with 1-click reset
+    s.app.palette.schema.take_layer("mode", .{ .string = "plan" }, .project);
+    try s.click("settings_scope_session");
+    try testing.expect(!s.has("settings_session_reset_mode"));
+    s.app.palette.schema.take_layer("mode", .{ .string = "ask" }, .session);
+    try s.settle();
+    try testing.expect(s.has("settings_session_reset_mode"));
+    try s.scroll_to("settings_session_reset_mode");
+    try s.click("settings_session_reset_mode");
+    const sess_reset = try s.take_write();
+    try testing.expectEqualStrings("mode", sess_reset.key);
+    try testing.expectEqual(.session, sess_reset.scope);
+    try testing.expect(sess_reset.value == .null);
+}
+
 // reference: src/gui/app_statusrow.odin:527-556 (settings_status_row), :584 (sfmt_inherit);
 // texts: src/i18n/i18n.odin:2264-2271, :2275-2294 (sfmt_*)
 test "settings status bar: the format note, fields list and inherit note" {
@@ -3593,10 +3664,32 @@ test "settings window: the zones keep a custom status format until Convert or Re
     s.app.settings_window.open_page(.status_bar);
     try s.settle();
     try testing.expect(s.has("sfmt_custom_banner"));
-    try testing.expect(s.has("status_zones_convert"));
-    try testing.expect(s.has("status_zones_reset"));
+    try testing.expect(s.shows("Custom format: zones drop parts of it"));
+    const banner = try s.rect("sfmt_custom_banner");
+    const note = try s.rect("status_zones_note");
+    const convert = try s.rect("status_zones_convert");
+    const reset = try s.rect("status_zones_reset");
+    try testing.expect(note.x + note.width <= convert.x);
+    try testing.expectEqual(convert.y, reset.y);
+    try testing.expect(convert.x + convert.width <= reset.x);
+    try testing.expect(reset.x + reset.width <= banner.x + banner.width);
+
+    // Zone pills, separator toggle, and Widget Palette stay locked on custom formats.
+    for ([_][]const u8{
+        "sfmt_pal_model",
+        "sfmt_pal_branch",
+        "sfmt_pal_context",
+        "sfmt_sep_toggle",
+        "sfmt_rm_left_0",
+        "sfmt_right_left_0",
+    }) |tag| {
+        if (s.has(tag)) try s.click(tag);
+        try testing.expectEqualStrings(CUSTOM_FORMAT, s.app.status_format.value());
+    }
+
     try s.click("status_zones_convert");
     try testing.expectEqualStrings(CONVERTED_FORMAT, s.app.status_format.value());
+    try testing.expect(!s.has("status_zones_convert"));
 
     s.app.status_format.restore(CUSTOM_FORMAT);
     try s.settle();

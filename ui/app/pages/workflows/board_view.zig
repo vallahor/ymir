@@ -22,8 +22,19 @@ const TAG_BYTES_MAX = 64;
 
 const SPLIT_LABELS = [_][]const u8{ "Graph", "Split + .zon", ".zon Code" };
 const INSP_LABELS = [_][]const u8{ "Stage", "Prompt / Task", "Routing" };
-const KIND_LABELS = [_][]const u8{ "agent", "check", "gate", "fanout", "subworkflow" };
-const ROLE_LABELS = [_][]const u8{ "code", "review", "plan", "explore", "oracle" };
+const KIND_LABELS = [_][]const u8{ "agent", "check", "gate", "parallel", "workflow" };
+const ROLE_LABELS = [_][]const u8{
+    "code",
+    "fix",
+    "review",
+    "investigate",
+    "design",
+    "docs",
+    "integrate",
+    "eval",
+    "summarize",
+};
+const POLICY_LABELS = [_][]const u8{ "all_ok", "any_ok" };
 const EFFORT_LABELS = [_][]const u8{ "low", "medium", "high", "xhigh" };
 const CREATE_TIERS = [_][]const u8{ "Project", "User" };
 
@@ -76,16 +87,20 @@ fn stage_icon(stage: *const vg.VisualStage) ?Icon {
         .icon => |ic| ic,
         .inherit => switch (stage.kind) {
             .agent => switch (stage.role) {
-                .plan => .list_todo,
+                .design => .list_todo,
                 .review => .git_pull_request,
-                .explore => .eye,
-                .oracle => .triangle,
+                .investigate => .eye,
+                .eval => .triangle,
+                .fix => .bug,
+                .docs => .diamond,
+                .integrate => .layers,
+                .summarize => .sparkles,
                 .code => .bot,
             },
             .check => .circle_check,
             .gate => .lock,
-            .fanout => .layers,
-            .subworkflow => .box,
+            .parallel => .layers,
+            .workflow => .box,
         },
     };
 }
@@ -504,8 +519,7 @@ pub fn draw_board_toolbar(
 ) Error!void {
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const v = &studio.visual;
-    const read_only = studio.builder.read_only();
-
+    const read_only = studio.builder.read_only() or !v.lossless;
     var bar_tree = elements.open(ctx);
     const bar = try bar_tree.begin_free(ctx, div().at(@src())
         .tag("workflows_board_toolbar").flex_row().w(.grow).items_center()
@@ -528,7 +542,7 @@ pub fn draw_board_toolbar(
             .{ .kind = .agent, .label = "+ Agent", .tag = "workflows_add_agent" },
             .{ .kind = .check, .label = "+ Check", .tag = "workflows_add_check" },
             .{ .kind = .gate, .label = "+ Gate", .tag = "workflows_add_gate" },
-            .{ .kind = .fanout, .label = "+ Fanout", .tag = "workflows_add_fanout" },
+            .{ .kind = .parallel, .label = "+ Parallel", .tag = "workflows_add_parallel" },
         };
         for (adds, 0..) |item, idx| {
             if (try titan.Button.draw(ctx, @src(), item.label, .{
@@ -677,7 +691,7 @@ pub fn draw_visual_board(
 ) Error!void {
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const v = &studio.visual;
-    const read_only = studio.builder.read_only();
+    const read_only = studio.builder.read_only() or !v.lossless;
 
     var board_tree = elements.open(ctx);
     const board = try board_tree.begin_free(ctx, div().at(@src())
@@ -686,8 +700,32 @@ pub fn draw_visual_board(
         .fill_override(tokens.canvas).border_rgba(tokens.border_soft));
     defer board.end(ctx);
 
-    try draw_validation_banner(studio, ctx);
+    if (!v.lossless and studio.builder.loaded and !studio.builder.read_only()) {
+        var lock_tree = elements.open(ctx);
+        const lock_bar = try lock_tree.begin_free(ctx, div().at(@src())
+            .tag("workflows_visual_locked").flex_row().w(.grow).items_center().gap(.sm)
+            .px(.sm).py(.xs).rounded(.field).border_1()
+            .fill_override(tokens.badge_warn_bg).border_rgba(tokens.badge_warn_border));
+        defer lock_bar.end(ctx);
+        _ = try titan.label(
+            ctx,
+            @src(),
+            "Visual preview only — edit in .zon Code to preserve advanced fields.",
+            .{ .role = .small, .ink_override = tokens.badge_warn_fg },
+        );
+        try titan.spacer(ctx, @src(), .none);
+        if (try titan.Button.draw(ctx, @src(), "Edit .zon Code", .{
+            .tag = "workflows_open_code_mode",
+            .variant = .subtle,
+            .size = .compact,
+            .role = .small,
+        })) {
+            v.split_mode = .code;
+            ctx.refresh(@src());
+        }
+    }
 
+    try draw_validation_banner(studio, ctx);
     if (v.stage_count == 0) {
         const empty_note = "No stages yet — click + Agent, + Check, or + Gate above.";
         _ = try titan.label(ctx, @src(), empty_note, .{
@@ -725,8 +763,8 @@ pub fn draw_visual_board(
         var count_in_lane: usize = 0;
         for (v.slice()) |*st| {
             const match = switch (lane.kind_filter) {
-                .execution => st.kind == .agent or st.kind == .check or st.kind == .subworkflow,
-                .fanout => st.kind == .fanout,
+                .execution => st.kind == .agent or st.kind == .check or st.kind == .workflow,
+                .fanout => st.kind == .parallel,
                 .gate => st.kind == .gate,
             };
             if (match) count_in_lane += 1;
@@ -778,8 +816,8 @@ pub fn draw_visual_board(
         for (v.slice(), 0..) |*stage, idx| {
             const match = switch (lane.kind_filter) {
                 .execution => stage.kind == .agent or stage.kind == .check or
-                    stage.kind == .subworkflow,
-                .fanout => stage.kind == .fanout,
+                    stage.kind == .workflow,
+                .fanout => stage.kind == .parallel,
                 .gate => stage.kind == .gate,
             };
             if (!match) continue;
@@ -867,8 +905,8 @@ fn draw_stage_card(
                     tokens.badge_success_fg,
                 },
                 .gate => .{ tokens.badge_warn_bg, tokens.badge_warn_border, tokens.badge_warn_fg },
-                .fanout => .{ tokens.purple_soft, tokens.border_focus, tokens.purple },
-                .subworkflow => .{
+                .parallel => .{ tokens.purple_soft, tokens.border_focus, tokens.purple },
+                .workflow => .{
                     tokens.badge_neutral_bg,
                     tokens.badge_neutral_border,
                     tokens.badge_neutral_fg,
@@ -882,12 +920,28 @@ fn draw_stage_card(
             ) catch stage.kind.label();
             try calm_pill(ctx, @src(), index * 4, kind_txt, kb[0], kb[1], kb[2]);
 
-            if (stage.kind == .agent or stage.kind == .fanout) {
+            if (stage.kind == .agent) {
                 try calm_pill(
                     ctx,
                     @src(),
                     index * 4 + 1,
                     stage.role.label(),
+                    tokens.badge_neutral_bg,
+                    tokens.badge_neutral_border,
+                    tokens.badge_neutral_fg,
+                );
+            } else if (stage.kind == .parallel) {
+                var br_buf: [24]u8 = undefined;
+                const br_lbl = std.mem.print(
+                    &br_buf,
+                    "{d} branches",
+                    .{@max(stage.branch_count, 1)},
+                ) catch "parallel";
+                try calm_pill(
+                    ctx,
+                    @src(),
+                    index * 4 + 1,
+                    br_lbl,
                     tokens.badge_neutral_bg,
                     tokens.badge_neutral_border,
                     tokens.badge_neutral_fg,
@@ -945,7 +999,16 @@ fn draw_stage_card(
         }
 
         // Subtitle / task / question line
-        const summary = if (stage.kind == .gate) stage.question.get() else stage.task.get();
+        const summary = switch (stage.kind) {
+            .gate => stage.question.get(),
+            .check => stage.of.get(),
+            .workflow => stage.workflow_ref.get(),
+            .parallel => if (stage.branch_count > 0)
+                stage.branches[0].task.get()
+            else
+                stage.task.get(),
+            .agent => stage.task.get(),
+        };
         if (summary.len > 0) {
             try components.CutLabel.show(ctx, @src(), summary, .{
                 .role = .small,
@@ -972,7 +1035,7 @@ fn draw_stage_card(
                     tokens.muted,
                 );
             }
-            if (stage.kind == .agent or stage.kind == .fanout) {
+            if (stage.kind == .agent) {
                 var ef_buf: [16]u8 = undefined;
                 const ef = std.mem.print(
                     &ef_buf,
@@ -1048,9 +1111,8 @@ pub fn draw_stage_inspector(
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const v = &studio.visual;
     const stage = v.selected_stage() orelse return;
-    const read_only = studio.builder.read_only();
+    const read_only = studio.builder.read_only() or !v.lossless;
     var dirty = false;
-
     var insp_tree = elements.open(ctx);
     const insp = try insp_tree.begin_free(ctx, div().at(@src())
         .tag("workflows_inspector").flex_col().w(.grow).p(.sm).gap(.sm)
@@ -1089,7 +1151,11 @@ pub fn draw_stage_inspector(
         }
         try titan.spacer(ctx, @src(), .none);
         if (read_only) {
-            _ = try titan.label(ctx, @src(), "Read-only (fork to edit)", .{
+            const ro_lbl = if (studio.builder.read_only())
+                "Read-only (fork to edit)"
+            else
+                "Preview only (edit in .zon Code)";
+            _ = try titan.label(ctx, @src(), ro_lbl, .{
                 .role = .small,
                 .ink_override = tokens.faint,
                 .wrap = .none,
@@ -1147,8 +1213,8 @@ pub fn draw_stage_inspector(
                 }
             }
 
-            // Row 3: Role segmented
-            if (!read_only) {
+            // Row 3: Role select (for agent stages) or Policy segmented (for parallel stages)
+            if (!read_only and stage.kind == .agent) {
                 var r3_tree = elements.open(ctx);
                 const r3 = try r3_tree.begin_free(
                     ctx,
@@ -1162,18 +1228,39 @@ pub fn draw_stage_inspector(
                     .wrap = .none,
                 });
                 var role_idx: u32 = @backingInt(stage.role);
-                if (try titan.Segmented.new(&role_idx, &ROLE_LABELS)
+                const role_res = try titan.components.Select.new(&role_idx, &ROLE_LABELS)
                     .tag("workflows_insp_role")
-                    .accessible_label("Stage role")
+                    .show(ctx, @src());
+                if (role_res.changed and role_idx < ROLE_LABELS.len) {
+                    stage.role = @fromBackingInt(@as(u8, @intCast(role_idx)));
+                    dirty = true;
+                }
+            } else if (!read_only and stage.kind == .parallel) {
+                var r3_tree = elements.open(ctx);
+                const r3 = try r3_tree.begin_free(
+                    ctx,
+                    div().at(@src()).flex_row().w(.grow).items_center().gap(.sm),
+                );
+                defer r3.end(ctx);
+
+                _ = try titan.label(ctx, @src(), "Policy", .{
+                    .role = .small,
+                    .ink_override = tokens.faint,
+                    .wrap = .none,
+                });
+                var pol_idx: u32 = @backingInt(stage.policy);
+                if (try titan.Segmented.new(&pol_idx, &POLICY_LABELS)
+                    .tag("workflows_insp_policy")
+                    .accessible_label("Parallel policy")
                     .show(ctx, @src()))
                 {
-                    stage.role = @fromBackingInt(@as(u8, @intCast(role_idx)));
+                    stage.policy = @fromBackingInt(@as(u8, @intCast(pol_idx)));
                     dirty = true;
                 }
             }
 
-            // Row 4: Effort + Worktree
-            if (!read_only) {
+            // Row 4: Effort + Worktree (agent stages only)
+            if (!read_only and stage.kind == .agent) {
                 var r4_tree = elements.open(ctx);
                 const r4 = try r4_tree.begin_free(
                     ctx,
@@ -1193,16 +1280,17 @@ pub fn draw_stage_inspector(
                     .show(ctx, @src()))
                 {
                     stage.effort = @fromBackingInt(@as(u8, @intCast(eff_idx)));
+                    stage.has_effort = true;
                     dirty = true;
                 }
 
                 if (try titan.Toggle.draw(ctx, @src(), "Worktree", &stage.worktree, .{
                     .tag = "workflows_insp_worktree",
                 })) {
+                    stage.has_worktree = true;
                     dirty = true;
                 }
             }
-
             if (!read_only) {
                 if (try icon_picker.draw(ctx, @src(), &stage.icon, &v.stage_icon_state, .{
                     .tag = "workflows_stage_icon",
@@ -1216,60 +1304,99 @@ pub fn draw_stage_inspector(
             }
         },
         .prompt => {
-            if (stage.kind == .gate) {
-                if (try edit_buf(ctx, @src(), vg.TEXT_BYTES_MAX, &stage.question, titan.TextField
-                    .new(.none).tag("workflows_insp_question").label("Gate question")
-                    .placeholder("Approve merge?").disabled(read_only)))
-                {
-                    dirty = true;
-                }
-                if (try edit_buf(ctx, @src(), vg.ID_BYTES_MAX, &stage.approve, titan.TextField
-                    .new(.none).tag("workflows_insp_approve").label("Approve option")
-                    .placeholder("approve").disabled(read_only)))
-                {
-                    dirty = true;
-                }
-            } else {
-                const lbl = switch (stage.kind) {
-                    .check => "Check command",
-                    .subworkflow => "Subworkflow name",
-                    else => "Task prompt",
-                };
-                if (try edit_buf(ctx, @src(), vg.TEXT_BYTES_MAX, &stage.task, titan.TextField
-                    .new(.none).tag("workflows_insp_task").label(lbl)
-                    .placeholder("Prompt or command…").disabled(read_only)))
-                {
-                    dirty = true;
-                }
-                if (!read_only and stage.kind == .agent) {
-                    var ph_tree = elements.open(ctx);
-                    const ph = try ph_tree.begin_free(
+            switch (stage.kind) {
+                .gate => {
+                    if (try edit_buf(
                         ctx,
-                        div().at(@src()).flex_row().items_center().gap(.xs),
-                    );
-                    defer ph.end(ctx);
-                    _ = try titan.label(ctx, @src(), "Insert:", .{
-                        .role = .small,
-                        .ink_override = tokens.faint,
-                    });
-                    for ([_][]const u8{ "{task}", "{prev}", "{feedback}" }, 0..) |tok, idx| {
-                        if (try titan.Button.draw(ctx, @src(), tok, .{
-                            .key = .{ .number = idx },
-                            .variant = .subtle,
-                            .size = .compact,
-                            .role = .small,
-                        })) {
-                            var tmp: [vg.TEXT_BYTES_MAX]u8 = undefined;
-                            const joined = std.mem.print(
-                                &tmp,
-                                "{s} {s}",
-                                .{ stage.task.get(), tok },
-                            ) catch tok;
-                            stage.task.set(joined);
+                        @src(),
+                        vg.TEXT_BYTES_MAX,
+                        &stage.question,
+                        titan.TextField.new(.none).tag("workflows_insp_question")
+                            .label("Gate question").placeholder("Approve merge?")
+                            .disabled(read_only),
+                    )) {
+                        dirty = true;
+                    }
+                    if (try edit_buf(ctx, @src(), vg.ID_BYTES_MAX, &stage.approve, titan.TextField
+                        .new(.none).tag("workflows_insp_approve").label("Approve option")
+                        .placeholder("approve").disabled(read_only)))
+                    {
+                        dirty = true;
+                    }
+                },
+                .check => {
+                    if (try edit_buf(ctx, @src(), vg.ID_BYTES_MAX, &stage.of, titan.TextField
+                        .new(.none).tag("workflows_insp_of").label("Target stage (.of)")
+                        .placeholder("Optional prior stage id").disabled(read_only)))
+                    {
+                        dirty = true;
+                    }
+                },
+                .workflow => {
+                    if (try edit_buf(
+                        ctx,
+                        @src(),
+                        vg.ID_BYTES_MAX,
+                        &stage.workflow_ref,
+                        titan.TextField.new(.none).tag("workflows_insp_workflow")
+                            .label("Sub-workflow name (.workflow)")
+                            .placeholder("zig_lane").disabled(read_only),
+                    )) {
+                        dirty = true;
+                    }
+                },
+                .parallel => {
+                    if (stage.branch_count > 0) {
+                        if (try edit_buf(
+                            ctx,
+                            @src(),
+                            vg.TEXT_BYTES_MAX,
+                            &stage.branches[0].task,
+                            titan.TextField.new(.none).tag("workflows_insp_task")
+                                .label("Primary branch task")
+                                .placeholder("Execute parallel task…").disabled(read_only),
+                        )) {
                             dirty = true;
                         }
                     }
-                }
+                },
+                .agent => {
+                    if (try edit_buf(ctx, @src(), vg.TEXT_BYTES_MAX, &stage.task, titan.TextField
+                        .new(.none).tag("workflows_insp_task").label("Task prompt")
+                        .placeholder("Prompt for agent stage…").disabled(read_only)))
+                    {
+                        dirty = true;
+                    }
+                    if (!read_only) {
+                        var ph_tree = elements.open(ctx);
+                        const ph = try ph_tree.begin_free(
+                            ctx,
+                            div().at(@src()).flex_row().items_center().gap(.xs),
+                        );
+                        defer ph.end(ctx);
+                        _ = try titan.label(ctx, @src(), "Insert:", .{
+                            .role = .small,
+                            .ink_override = tokens.faint,
+                        });
+                        for ([_][]const u8{ "{task}", "{prev}", "{feedback}" }, 0..) |tok, idx| {
+                            if (try titan.Button.draw(ctx, @src(), tok, .{
+                                .key = .{ .number = idx },
+                                .variant = .subtle,
+                                .size = .compact,
+                                .role = .small,
+                            })) {
+                                var tmp: [vg.TEXT_BYTES_MAX]u8 = undefined;
+                                const joined = std.mem.print(
+                                    &tmp,
+                                    "{s} {s}",
+                                    .{ stage.task.get(), tok },
+                                ) catch tok;
+                                stage.task.set(joined);
+                                dirty = true;
+                            }
+                        }
+                    }
+                },
             }
         },
         .routing => {
