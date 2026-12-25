@@ -589,7 +589,7 @@ test "codemode_api_descriptions: the description and the head teach plain calls"
         plain,
         "Lua 5.4 over bare Ymir globals (no require/os.execute/io.popen)",
     ) != null);
-    try testing.expect(std.mem.find(u8, PROMPT_HEAD, "MUST: use codemode built-ins") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_HEAD, "Use codemode built-ins") != null);
 }
 
 test "agent prompt: outcome pieces toggle template and guide lines" {
@@ -922,28 +922,21 @@ test "agent prompt: tail includes Model line only when Parts.model is provided" 
     );
 }
 
-test "agent prompt: the head omits language_style and keeps the MUST and ONLY run{} rules" {
+test "agent prompt: the head omits language_style and keeps the built-in and run{} rules" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
     for (std.meta.tags(Role)) |role| {
         const head = try head_of(arena, role, outcome_pieces.DEFAULT);
         try testing.expect(std.mem.find(u8, head, "<language_style>") == null);
-        try testing.expect(std.mem.find(u8, head, "MUST: use codemode built-ins") != null);
+        try testing.expect(std.mem.find(u8, head, "Use codemode built-ins") != null);
         try testing.expect(std.mem.find(
             u8,
             head,
-            "run{} is ONLY for builds, tests, and project scripts",
+            "reserve run{} for builds, tests, and project scripts",
         ) != null);
         try testing.expect(std.mem.find(u8, head, "Lua 5.4 for data transforms") != null);
         try testing.expect(std.mem.find(u8, head, "Lua 5.4 for loops") == null);
-        try testing.expect(std.mem.find(u8, head, "Discover unknown repo paths") != null);
-        try testing.expect(
-            std.mem.find(u8, head, "auditing local aliases already expanded") != null,
-        );
-        try testing.expect(
-            std.mem.find(u8, head, "manually merging minor re-export splits") != null,
-        );
         try testing.expect(std.mem.find(u8, head, "silent breaks") == null);
         try testing.expect(std.mem.find(u8, head, "Locate unknown paths") == null);
     }
