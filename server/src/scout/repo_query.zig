@@ -20,6 +20,7 @@ const Store = @import("store.zig");
 const Finder = @import("finder.zig");
 const ModuleRoots = @import("ModuleRoots.zig");
 const dep_graph = @import("dep_graph.zig");
+const Highlighter = @import("../syntax/highlight.zig").Highlighter;
 const TestScope = @import("test_scope.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const Stop = @import("../search/stop.zig");
@@ -3051,6 +3052,8 @@ const CodeIrPlan = struct {
     import_cfg: ?*const import_config.ImportConfig,
     /// False: the line finder gives the defs; the schema hash tells the two finders apart.
     tree_finder: bool,
+    /// The store's highlighter: its `@type` nodes give each lowering its `into=` facts.
+    highlighter: *Highlighter,
     /// The hashes of a built-in grammar that the finder reads as built; 0: not computed yet.
     grammar_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
     schema_hashes: [BUILTIN_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
@@ -3206,6 +3209,7 @@ fn code_ir_plan(
         .gpa = store.ast_cache.gpa,
         .import_cfg = cfg,
         .tree_finder = TreeFinder.is_tree_finder(scout.finder),
+        .highlighter = store.code_ir_highlighter(scout.io),
     };
     return plan;
 }
@@ -3251,6 +3255,7 @@ fn code_ir_lower(
         .import_config = plan.import_cfg,
         .grammar_hash = identity.grammar_hash,
         .schema_hash = identity.schema_hash,
+        .type_nodes = try plan.highlighter.type_nodes(scratch, grammar, src.data, tree),
     };
     const legacy = try code_ir.lower_v0.extract_legacy(scratch, input);
     return code_ir.lower_v0.lower_rows(plan.gpa, scratch, input, legacy) catch |err| switch (err) {
@@ -3314,6 +3319,36 @@ fn code_ir_disk_get(
 /// As `code_ir_buffer`, and tells where the buffer came from: the memory cache, the disk
 /// cache, or a new lowering (queued for the disk cache).
 fn code_ir_fetch(
+    scout: *Scout,
+    arena: Allocator,
+    plan: *CodeIrPlan,
+    parser: *universal.ReusedParser,
+    src: scout_query.Source,
+    builtin: grammars.Builtin,
+    stop: Stop,
+) Allocator.Error!?CodeIrFetched {
+    const fetched = (try code_ir_fetch_buffer(scout, arena, plan, parser, src, builtin, stop)) orelse
+        return null;
+    if (scout.store) |store| code_ir_index(store, scout.io, src.path, fetched.buffer);
+    return fetched;
+}
+
+/// Indexes a fetched buffer in `store.repo_index`: an unchanged file is a hash compare, and an
+/// equal `item_hash` moves only the call and ref postings. No memory or too many files clear
+/// the index, so that no partial posting set can prune a file away.
+fn code_ir_index(store: *Store, io: std.Io, path: []const u8, buffer: []align(8) const u8) void {
+    const index = &store.repo_index;
+    index.rwlock.lockUncancelable(io);
+    defer index.rwlock.unlock(io);
+    _ = index.update_file(store.gpa, path, .init(buffer), .{}) catch |err| switch (err) {
+        error.OutOfMemory, error.TooManyFiles => {
+            index.deinit(store.gpa);
+            index.* = .empty;
+        },
+    };
+}
+
+fn code_ir_fetch_buffer(
     scout: *Scout,
     arena: Allocator,
     plan: *CodeIrPlan,
@@ -3510,7 +3545,9 @@ pub const CodeIrSource = struct {
         };
         const file_stop: Stop = stop orelse .{ .io = self.scout.io };
         const parser = &self.parsers[worker];
-        const fetched = code_ir_fetch(self.scout, arena, self.plan, parser, src, builtin, file_stop) catch
+        const plan = self.plan;
+        // A fetch error (no memory, a stop) falls back to the parse of the caller.
+        const fetched = code_ir_fetch(self.scout, arena, plan, parser, src, builtin, file_stop) catch
             return null;
         const result = fetched orelse return null;
         return result.buffer;
@@ -3669,7 +3706,8 @@ fn scan_diffs(legacy: FileScan, ir: FileScan) u32 {
 }
 
 /// The rows that differ in place, and the rows that only one side has.
-fn rows_diffs(comptime Items: type, want: Items, got: Items) u32 {
+/// The rows of `got` that differ from `want`, by position (a missing row differs).
+pub fn rows_diffs(comptime Items: type, want: Items, got: Items) u32 {
     const R = std.meta.Child(Items);
     const shared_len = @min(want.len, got.len);
     var diffs: u32 = std.math.cast(u32, @max(want.len, got.len) - shared_len) orelse

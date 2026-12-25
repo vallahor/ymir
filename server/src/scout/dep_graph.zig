@@ -881,7 +881,7 @@ pub fn execute(
                 filtered_files,
                 prefilter.needles,
                 call_filter,
-                .{},
+                .{ .ir = req.ir },
                 req.stop,
             );
             for (filtered_files, extracted) |file, calls_res| {
@@ -1329,12 +1329,14 @@ const IntoIndex = struct {
         modules: *repo_query.LazyModules,
         resolver: *ImportResolverState,
         stop: ?Stop,
+        ir: ?IrSource,
     ) Allocator.Error!void {
         if (files.len == 0) return;
         const read = try extract_calls_parallel(io, arena, worker_arenas, files, &.{}, .{}, .{
             .read = .defs,
             .facts = true,
             .import_cfg = import_cfg,
+            .ir = ir,
         }, stop);
         for (files, read) |file, one| {
             if (one.truncated) index.truncated = true;
@@ -2150,6 +2152,7 @@ fn execute_into(
             &modules,
             &resolver,
             req.stop,
+            req.ir,
         );
     } else {
         const into_found = try discover_path(
@@ -2175,6 +2178,7 @@ fn execute_into(
             &modules,
             &resolver,
             req.stop,
+            req.ir,
         );
     }
     truncated = truncated or index.truncated;
@@ -2225,6 +2229,7 @@ fn execute_into(
             .ref_names = if (req.into_kind == .refs) &ref_names else null,
             .name_filter = if (has_exact_name_filter) &want_name_set else null,
             .import_cfg = &import_cfg,
+            .ir = req.ir,
         },
         req.stop,
     );
@@ -2662,6 +2667,8 @@ const ExtractWant = struct {
     name_filter: ?*const std.hash_map.String(void) = null,
     /// Preloaded import config for runtime-overridable alias extraction.
     import_cfg: ?*const import_config.ImportConfig = null,
+    /// CodeIr buffers that answer instead of a parse; null: every file is parsed.
+    ir: ?IrSource = null,
     fn needs_types(want: ExtractWant, calls: []const universal.CallRow) bool {
         const index = want.index orelse return false;
         if (want.read == .refs) return false;
@@ -2732,7 +2739,8 @@ fn file_imports(
                     config,
                     stop,
                 );
-                source.note_shadow(import_rows_diff(found, parsed.rows));
+                const diffs = repo_query.rows_diffs([]const universal.ImportRow, parsed.rows, found);
+                source.note_shadow(diffs);
                 return parsed;
             }
         }
@@ -2745,19 +2753,6 @@ fn file_imports(
         config,
         stop,
     );
-}
-
-/// The rows of `a` and `b` that differ, by position (a missing row differs).
-fn import_rows_diff(a: []const universal.ImportRow, b: []const universal.ImportRow) u32 {
-    const shared = @min(a.len, b.len);
-    var diffs: u32 = @intCast(@max(a.len, b.len) - shared);
-    for (a[0..shared], b[0..shared]) |x, y| {
-        const same = x.line == y.line and x.kind == y.kind and x.test_block == y.test_block and
-            std.mem.eql(u8, x.path, y.path) and std.mem.eql(u8, x.target, y.target) and
-            std.mem.eql(u8, x.alias, y.alias) and std.mem.eql(u8, x.text, y.text);
-        if (!same) diffs += 1;
-    }
-    return diffs;
 }
 
 fn extract_imports_parallel(
@@ -2858,6 +2853,7 @@ fn extract_calls_parallel(
                 call_filter,
                 want,
                 stop,
+                0,
             );
         }
         return results;
@@ -2892,6 +2888,7 @@ fn extract_calls_parallel(
                     ctx.call_filter,
                     ctx.want,
                     ctx.stop,
+                    @intCast(worker),
                 ) catch continue;
             }
         }
@@ -2915,6 +2912,8 @@ fn extract_calls_parallel(
     return results;
 }
 
+/// The rows of one file: from its CodeIr buffer when `want.ir` has one that can give them,
+/// else parsed. `worker` is the caller's slot below `IrSource.WORKERS_MAX`.
 fn extract_calls_with_parser(
     arena: Allocator,
     finder: Finder,
@@ -2924,10 +2923,219 @@ fn extract_calls_with_parser(
     filter: universal.NameFilter,
     want: ExtractWant,
     stop: ?Stop,
+    worker: u32,
 ) Allocator.Error!CallsFallbackResult {
     if (is_non_code_data_ext(path)) {
         return .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
     }
+    const ir_source = want.ir orelse
+        return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
+    if (source.len > universal.SOURCE_BYTES_MAX) {
+        return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
+    }
+    const buffer = ir_source.buffer(worker, arena, path, source, stop) orelse
+        return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
+    const from_ir = (try ir_calls_result(arena, buffer, path, source, filter, want)) orelse
+        return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
+    if (!ir_source.shadow) return from_ir;
+    const parsed = try extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
+    const place_diffs = callee_place_diffs(source, parsed.rows, from_ir.rows);
+    ir_source.note_shadow(calls_result_diffs(parsed, from_ir) +| place_diffs);
+    return parsed;
+}
+
+/// The rows of `extract_calls_parsed` read from a CodeIr buffer; null: the buffer cannot give
+/// them (its rows are truncated, it has no `into=` facts, or it is of other content).
+fn ir_calls_result(
+    arena: Allocator,
+    buffer: []align(8) const u8,
+    path: []const u8,
+    content: []const u8,
+    filter: universal.NameFilter,
+    want: ExtractWant,
+) Allocator.Error!?CallsFallbackResult {
+    const view: code_ir.CodeIr.View = .init(buffer);
+    const source: code_ir.materialize.SourceView = .{ .path = path, .content = content };
+    return ir_calls_rows(arena, view, source, filter, want) catch |err| switch (err) {
+        error.OutOfMemory => |oom| return oom,
+        error.SourceMismatch => null,
+    };
+}
+
+fn ir_calls_rows(
+    arena: Allocator,
+    view: code_ir.CodeIr.View,
+    source: code_ir.materialize.SourceView,
+    filter: universal.NameFilter,
+    want: ExtractWant,
+) code_ir.materialize.Error!?CallsFallbackResult {
+    const materialize = code_ir.materialize;
+    const flags = view.header_flags();
+    var result: CallsFallbackResult = .{
+        .rows = &.{},
+        .used_fallback = false,
+        .defs = try materialize.defs(arena, view, source),
+    };
+    // The parse reads the declared types only when a row needs them; the same rows hold here.
+    var typed_all: []const universal.TypedName = &.{};
+    if ((want.read == .defs and want.facts) or want.highlighter != null) {
+        result.facts = (try materialize.into_facts(arena, view, source)) orelse return null;
+        typed_all = result.facts.typed;
+        result.facts.typed = &.{};
+    }
+    switch (want.read) {
+        .defs => return result,
+        .calls => {
+            if (flags.calls_truncated) return null;
+            const all = try materialize.calls(arena, view, source);
+            const kept = if (filter.active()) try calls_matching(arena, all, filter) else all;
+            result.rows = (try calls_in_source(arena, kept, source.content)) orelse return null;
+            if (want.highlighter != null and want.needs_types(result.rows)) {
+                result.facts.typed = typed_all;
+            }
+            return result;
+        },
+        .refs => {
+            const extra_names = try ref_extra_names(arena, result.facts, want);
+            const base_count: u32 = if (want.ref_names) |names| names.count() else 0;
+            if (base_count == 0 and extra_names.count() == 0) return result;
+            if (flags.refs_truncated) return null;
+            const all = try materialize.refs(arena, view, source);
+            result.refs = try refs_named(arena, all, want.ref_names, &extra_names);
+            if (want.highlighter != null and refs_need_types(result.refs, result.facts, want.index)) {
+                result.facts.typed = typed_all;
+            }
+            return result;
+        },
+    }
+}
+
+/// `receiver_end` reads where a callee starts from its slice of the source, and a CodeIr
+/// callee is a string of the buffer: each row gets the copy at its call start. Null: a callee
+/// that starts elsewhere (`new C()`), so the parse gives its place.
+fn calls_in_source(
+    arena: Allocator,
+    rows: []const universal.CallRow,
+    content: []const u8,
+) Allocator.Error!?[]const universal.CallRow {
+    const placed = try arena.dupe(universal.CallRow, rows);
+    for (placed) |*row| {
+        if (row.start_byte > content.len) return null;
+        const rest = content[row.start_byte..];
+        if (!std.mem.startsWith(u8, rest, row.callee)) return null;
+        row.callee = rest[0..row.callee.len];
+    }
+    return placed;
+}
+
+/// The callees that start at another byte of `content` (`receiver_end` reads the start).
+fn callee_place_diffs(
+    content: []const u8,
+    parsed: []const universal.CallRow,
+    ir: []const universal.CallRow,
+) u32 {
+    var diffs: u32 = 0;
+    const base = @intFromPtr(content.ptr);
+    for (parsed[0..@min(parsed.len, ir.len)], ir[0..@min(parsed.len, ir.len)]) |a, b| {
+        if (@intFromPtr(a.callee.ptr) -% base != @intFromPtr(b.callee.ptr) -% base) diffs +|= 1;
+    }
+    return diffs;
+}
+
+fn calls_matching(
+    arena: Allocator,
+    all: []const universal.CallRow,
+    filter: universal.NameFilter,
+) Allocator.Error![]const universal.CallRow {
+    var kept: std.ArrayList(universal.CallRow) = try .initCapacity(arena, all.len);
+    for (all) |row| {
+        if (filter.matches(row.callee)) kept.appendAssumeCapacity(row);
+    }
+    return kept.items;
+}
+
+fn refs_named(
+    arena: Allocator,
+    all: []const universal.RefRow,
+    base_names: ?*const std.hash_map.String(void),
+    extra_names: *const std.hash_map.String(void),
+) Allocator.Error![]const universal.RefRow {
+    var kept: std.ArrayList(universal.RefRow) = try .initCapacity(arena, all.len);
+    for (all) |row| {
+        const in_base = if (base_names) |names| names.contains(row.name) else false;
+        if (in_base or extra_names.contains(row.name)) kept.appendAssumeCapacity(row);
+    }
+    return kept.items;
+}
+
+/// The bound and alias names of a file that a refs read adds to `want.ref_names`.
+fn ref_extra_names(
+    arena: Allocator,
+    facts: universal.IntoFacts,
+    want: ExtractWant,
+) Allocator.Error!std.hash_map.String(void) {
+    const base_names = want.ref_names;
+    const name_filter = want.name_filter;
+    var extra_names: std.hash_map.String(void) = .empty;
+    for (facts.bindings) |b| {
+        if (b.name.len > 0 and
+            (name_filter == null or name_filter.?.contains(b.name)) and
+            (base_names == null or !base_names.?.contains(b.name)))
+        {
+            try extra_names.put(arena, b.name, {});
+        }
+    }
+    for (facts.aliases) |a| {
+        if (a.name.len > 0 and
+            (name_filter == null or name_filter.?.contains(a.name)) and
+            (base_names == null or !base_names.?.contains(a.name)))
+        {
+            try extra_names.put(arena, a.name, {});
+        }
+    }
+    return extra_names;
+}
+
+/// `.shadow`: the parsed rows that the CodeIr rows of the same file do not repeat.
+fn calls_result_diffs(parsed: CallsFallbackResult, ir: CallsFallbackResult) u32 {
+    var diffs: u32 = 0;
+    if (parsed.used_fallback != ir.used_fallback) diffs +|= 1;
+    if (parsed.truncated != ir.truncated) diffs +|= 1;
+    diffs +|= defs_diffs(parsed.defs, ir.defs);
+    diffs +|= repo_query.rows_diffs([]const universal.CallRow, parsed.rows, ir.rows);
+    diffs +|= repo_query.rows_diffs([]const universal.RefRow, parsed.refs, ir.refs);
+    const facts_parsed = parsed.facts;
+    const facts_ir = ir.facts;
+    diffs +|= repo_query.rows_diffs([]const universal.ImportRow, facts_parsed.imports, facts_ir.imports);
+    diffs +|= repo_query.rows_diffs([]const universal.Binding, facts_parsed.bindings, facts_ir.bindings);
+    diffs +|= repo_query.rows_diffs([]const universal.TypedName, facts_parsed.typed, facts_ir.typed);
+    diffs +|= repo_query.rows_diffs([]const universal.FileAlias, facts_parsed.aliases, facts_ir.aliases);
+    return diffs;
+}
+
+/// The defs that differ in the fields that `into=` reads.
+fn defs_diffs(parsed: []const Finder.Def, ir: []const Finder.Def) u32 {
+    const shared = @min(parsed.len, ir.len);
+    var diffs: u32 = std.math.cast(u32, @max(parsed.len, ir.len) - shared) orelse
+        std.math.maxInt(u32);
+    for (parsed[0..shared], ir[0..shared]) |a, b| {
+        const same = a.kind == b.kind and a.first == b.first and a.last == b.last and
+            std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.parent, b.parent);
+        if (!same) diffs +|= 1;
+    }
+    return diffs;
+}
+
+fn extract_calls_parsed(
+    arena: Allocator,
+    finder: Finder,
+    parser: *universal.ReusedParser,
+    path: []const u8,
+    source: []const u8,
+    filter: universal.NameFilter,
+    want: ExtractWant,
+    stop: ?Stop,
+) Allocator.Error!CallsFallbackResult {
     const bounded = if (source.len > universal.SOURCE_BYTES_MAX)
         source[0..universal.SOURCE_BYTES_MAX]
     else
@@ -3014,24 +3222,7 @@ fn extract_calls_with_parser(
             }
             if (want.read == .refs) {
                 const base_names = want.ref_names;
-                const name_filter = want.name_filter;
-                var extra_names: std.hash_map.String(void) = .empty;
-                for (result.facts.bindings) |b| {
-                    if (b.name.len > 0 and
-                        (name_filter == null or name_filter.?.contains(b.name)) and
-                        (base_names == null or !base_names.?.contains(b.name)))
-                    {
-                        try extra_names.put(arena, b.name, {});
-                    }
-                }
-                for (result.facts.aliases) |a| {
-                    if (a.name.len > 0 and
-                        (name_filter == null or name_filter.?.contains(a.name)) and
-                        (base_names == null or !base_names.?.contains(a.name)))
-                    {
-                        try extra_names.put(arena, a.name, {});
-                    }
-                }
+                var extra_names = try ref_extra_names(arena, result.facts, want);
                 const base_count: u32 = if (base_names) |bn| bn.count() else 0;
                 if (base_count == 0 and extra_names.count() == 0) return result;
                 const refs = try universal.extract_refs_filtered_status_with_config(

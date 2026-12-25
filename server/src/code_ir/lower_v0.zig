@@ -741,6 +741,9 @@ pub const SchemaOptions = struct {
     /// False: the line finder gives the defs (no outline query), so its buffers never share
     /// a key with the buffers of the syntax finder.
     tree_finder: bool = true,
+    /// True: each lowering holds the `into=` facts (its input has `type_nodes`), so its
+    /// buffers never share a key with the buffers of a lowering without them.
+    into_facts: bool = true,
 };
 
 /// The lowering schema: the format version, the finder, the active outline query (built in or
@@ -757,6 +760,7 @@ pub fn schema_hash(
     hasher.update(std.mem.asBytes(&version));
     hasher.update(&.{@backingInt(CodeIr.Frontend.lower_v0)});
     hasher.update(&.{@intFromBool(options.tree_finder)});
+    hasher.update(&.{@intFromBool(options.into_facts)});
     const lang_id = grammar.name;
     hash_bytes(&hasher, grammar.outline);
     hash_bytes(&hasher, grammar.highlights);

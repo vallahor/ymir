@@ -428,6 +428,26 @@ pub fn comments(arena: Allocator, view: View, source: SourceView) Error![]univer
     return rows_of(universal.CommentRow, .comment, comment_row, arena, view, source);
 }
 
+/// The outline defs as `Finder.Def`, with the fields that `into=` reads: the name, the kind,
+/// the first and last lines and the parent name. A def node starts at its first line.
+pub fn defs(arena: Allocator, view: View, source: SourceView) Error![]Finder.Def {
+    const context: Context = try .init(view, source);
+    const rows = try arena.alloc(Finder.Def, count_of(view, .def));
+    var it: NodeIterator = .init(view, .def);
+    var index: usize = 0;
+    while (it.next()) |node| : (index += 1) {
+        rows[index] = .{
+            .name = view.string(view.names[node]),
+            .kind = def_kind(view.subs[node]),
+            .first = view.line_of(view.starts[node]),
+            .last = view.datas[node].a,
+            .parent = context.def_enclosing(node),
+        };
+    }
+    assert(index == rows.len);
+    return rows;
+}
+
 /// The `into=` facts, or null when the buffer has none (`HeaderFlags.into_known`). The imports
 /// are the import rows with no `test_block`, as the into walk gives them.
 pub fn into_facts(arena: Allocator, view: View, source: SourceView) Error!?universal.IntoFacts {

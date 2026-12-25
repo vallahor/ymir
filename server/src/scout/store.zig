@@ -10,6 +10,7 @@ const LibraryRoot = @import("../harness/library_roots.zig").Root;
 const universal = @import("../syntax/universal.zig");
 const tree_module = @import("tree.zig");
 const code_ir = @import("../code_ir/root.zig");
+const Highlighter = @import("../syntax/highlight.zig").Highlighter;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 gpa: Allocator,
@@ -25,6 +26,10 @@ disk_cache: ?*code_ir.disk_cache.DiskCache = null,
 /// The postings of the checkout's CodeIr buffers (docs/architecture/code-ir-design.md §6.3);
 /// its own `rwlock` guards it.
 repo_index: code_ir.repo_index.RepoIrIndex = .empty,
+/// Gives the `@type` nodes of a CodeIr lowering (its `into=` facts), with the built-in
+/// highlight queries; made at the first `code_ir_highlighter` call, guarded by the mutex below.
+code_ir_types: ?Highlighter = null,
+code_ir_types_mutex: std.Io.Mutex = .init,
 /// The results a store keeps; a new one takes a free slot, else the oldest.
 pub const RESULTS_MAX: u32 = 64;
 /// Minimum slots kept available for plain recallable evidence so retained target records cannot
@@ -152,7 +157,17 @@ pub fn invalidate_path(store: *Store, io: std.Io, path: []const u8) void {
     };
 }
 
+/// The highlighter of the CodeIr lowerings, made at the first call. Workers share it (its own
+/// mutex guards its compiled queries); it stays at one address until `deinit`.
+pub fn code_ir_highlighter(store: *Store, io: std.Io) *Highlighter {
+    store.code_ir_types_mutex.lockUncancelable(io);
+    defer store.code_ir_types_mutex.unlock(io);
+    if (store.code_ir_types == null) store.code_ir_types = .init(store.ast_cache.gpa, io, null);
+    return &store.code_ir_types.?;
+}
+
 pub fn deinit(store: *Store) void {
+    if (store.code_ir_types) |*highlighter| highlighter.deinit();
     for (&store.slots) |*slot| slot.memory.deinit();
     store.ast_cache.deinit();
     store.repo_index.deinit(store.gpa);
