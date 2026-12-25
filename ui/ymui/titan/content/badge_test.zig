@@ -268,7 +268,7 @@ test "ymui badge: tag keeps symmetric md horizontal insets at s1 and s2" {
     }
 }
 
-test "ymui kit: toggle uses non-green toggle_on tokens and primary button shortcut uses btn_primary_kbd_fg" {
+test "ymui kit: toggle uses toggle_on tokens and primary shortcut uses btn_primary_kbd_fg" {
     const KitToggle = @import("../controls/kit_toggle.zig");
     const KitButton = @import("../controls/kit_button.zig");
     const themes = @import("ymui").themes;

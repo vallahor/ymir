@@ -164,11 +164,21 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const sem = themes.tokens_of(&ctx.options.theme);
     var border_override: ?command.Rgba = null;
     var ink_override: ?command.Rgba = null;
-    if (pixel and !options.disabled and variant == .primary) {
-        resolved.border = .thin;
-        resolved.fill_override = if (hit.hovered) sem.btn_primary_hover_bg else sem.btn_primary_bg;
-        border_override = if (hit.hovered) sem.btn_primary_hover_border else sem.btn_primary_border;
-        ink_override = if (hit.hovered) sem.btn_primary_hover_fg else sem.btn_primary_fg;
+    if (pixel and !disabled_look and variant == .primary) {
+        if (!states.active) {
+            resolved.fill_override = if (states.hover)
+                sem.btn_primary_hover_bg
+            else
+                sem.btn_primary_bg;
+            ink_override = if (states.hover) sem.btn_primary_hover_fg else sem.btn_primary_fg;
+        }
+        if (!states.focus) {
+            resolved.border = .thin;
+            border_override = if (states.hover or states.active)
+                sem.btn_primary_hover_border
+            else
+                sem.btn_primary_border;
+        }
     }
     const height = ctx.metrics.control_height(size);
     const control_pad: metrics.Space = switch (size) {
@@ -229,7 +239,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .wrap = .none,
     });
     if (options.shortcut.len > 0) {
-        const on_primary = variant == .primary and !options.disabled;
+        const on_primary = variant == .primary and !disabled_look;
         const kbd_bg: ?command.Rgba = if (pixel)
             (if (on_primary) sem.btn_primary_kbd_bg else sem.badge_neutral_bg)
         else

@@ -339,26 +339,17 @@ pub fn semantic_tokens(id: ThemeId) SemanticTokens {
     return derive_semantic_tokens(&built);
 }
 
-/// The complete semantic token table for a runtime `Theme` (matching the three canonical themes
-/// exactly, and deriving policy-compliant tokens for custom or other built-in themes).
+const CANONICAL_TARGINO_COLORS = theme(.targino).colors;
+const CANONICAL_CLASSIC_DARK_COLORS = theme(.classic_dark).colors;
+const CANONICAL_YMIR_LIGHT_COLORS = theme(.ymir_light).colors;
+
+/// The complete semantic token table for a runtime `Theme`. Returns the exact canonical table when
+/// `t.colors` matches an unmodified canonical theme; derives live tokens from `t.colors` whenever
+/// contrast adjustments, user overrides, or non-canonical themes are active.
 pub fn tokens_of(t: *const Theme) SemanticTokens {
-    const bg = t.rgba(.background);
-    const acc = t.rgba(.accent);
-    if (std.meta.eql(bg, TARGINO.colors.get(.background)) and
-        std.meta.eql(acc, TARGINO.colors.get(.accent)))
-    {
-        return TARGINO_TOKENS;
-    }
-    if (std.meta.eql(bg, CLASSIC_DARK.colors.get(.background)) and
-        std.meta.eql(acc, CLASSIC_DARK.colors.get(.accent)))
-    {
-        return CLASSIC_DARK_TOKENS;
-    }
-    if (std.meta.eql(bg, YMIR_LIGHT.colors.get(.background)) and
-        std.meta.eql(acc, YMIR_LIGHT.colors.get(.accent)))
-    {
-        return YMIR_LIGHT_TOKENS;
-    }
+    if (std.meta.eql(t.colors, CANONICAL_TARGINO_COLORS)) return TARGINO_TOKENS;
+    if (std.meta.eql(t.colors, CANONICAL_CLASSIC_DARK_COLORS)) return CLASSIC_DARK_TOKENS;
+    if (std.meta.eql(t.colors, CANONICAL_YMIR_LIGHT_COLORS)) return YMIR_LIGHT_TOKENS;
     return derive_semantic_tokens(t);
 }
 
@@ -386,8 +377,14 @@ fn derive_semantic_tokens(t: *const Theme) SemanticTokens {
     const white = comptime hex("#ffffff");
     const ink_id = if (light) comptime hex("#2e5c8a") else comptime hex("#7eb0eb");
     const purple = if (light) comptime hex("#7a46a8") else comptime hex("#a584b8");
-    const toggle_on_bg = if (light) comptime hex("#3d526b") else mix(surface, comptime hex("#4b637d"), 55);
-    const toggle_on_border = if (light) comptime hex("#2c3f55") else mix(border_focus, comptime hex("#7a99b8"), 40);
+    const toggle_on_bg = if (light)
+        comptime hex("#3d526b")
+    else
+        mix(surface, comptime hex("#4b637d"), 55);
+    const toggle_on_border = if (light)
+        mix(border_focus, comptime hex("#2c3f55"), 70)
+    else
+        mix(border_focus, comptime hex("#7a99b8"), 40);
     const toggle_on_knob = if (light) white else mix(strong, white, 40);
     return .{
         .bg = t.rgba(.title_bar),
@@ -429,7 +426,10 @@ fn derive_semantic_tokens(t: *const Theme) SemanticTokens {
         .purple_soft = with_alpha(purple, if (light) 31 else 41),
         .btn_primary_bg = mix(surface, accent, if (light) 16 else 28),
         .btn_primary_border = mix(border, accent, if (light) 55 else 50),
-        .btn_primary_fg = if (light) mix(accent, comptime hex("#0e2440"), 35) else mix(strong, white, 55),
+        .btn_primary_fg = if (light)
+            mix(accent, comptime hex("#0e2440"), 35)
+        else
+            mix(strong, white, 55),
         .btn_primary_hover_bg = mix(surface, accent, if (light) 24 else 38),
         .btn_primary_hover_border = accent_text,
         .btn_primary_hover_fg = if (light) mix(accent, comptime hex("#0a1a30"), 50) else white,
@@ -450,13 +450,19 @@ fn derive_semantic_tokens(t: *const Theme) SemanticTokens {
         .btn_danger_fg = danger,
         .btn_danger_hover_bg = mix(surface, danger, if (light) 20 else 28),
         .btn_danger_hover_border = danger,
-        .btn_danger_hover_fg = if (light) mix(danger, comptime hex("#400a08"), 30) else mix(danger, white, 30),
+        .btn_danger_hover_fg = if (light)
+            mix(danger, comptime hex("#400a08"), 30)
+        else
+            mix(danger, white, 30),
         .btn_warn_bg = mix(surface, warning, if (light) 14 else 16),
         .btn_warn_border = mix(border, warning, 45),
         .btn_warn_fg = warning,
         .btn_warn_hover_bg = mix(surface, warning, if (light) 22 else 24),
         .btn_warn_hover_border = warning,
-        .btn_warn_hover_fg = if (light) mix(warning, comptime hex("#3a2204"), 30) else mix(warning, white, 25),
+        .btn_warn_hover_fg = if (light)
+            mix(warning, comptime hex("#3a2204"), 30)
+        else
+            mix(warning, white, 25),
         .toggle_off_bg = if (light) mix(surface, border, 45) else raised,
         .toggle_off_border = border,
         .toggle_off_knob = muted,
@@ -912,15 +918,10 @@ const TERMINAL: Preset = .{
     }),
 };
 
-/// Targino, the owner's theme (no third-party licence applies). The code colors are the
-/// tree-sitter groups of targino.nvim (https://github.com/vallahor/targino.nvim,
-/// lua/targino/init.lua at de5677577bc006752afd2ad83eaa8237bd09a18a); the UI colors are the
-/// keys of the owner's Zed theme "Targino Dark Theme". The comment of each value names its
-/// source key. The danger, success and warning colors have no source key: they are the
-/// theme's own adaptation. The diff fills and inks are the Zed keys (user 12-01): a hunk
-/// background is composited over editor.background, as Zed draws it. The scrim has no value in
-/// the sources: it is the canvas, dimmed.
-/// The comment and control keyword colors are dark on purpose and stay as the source has them.
+/// Semantic token table for canonical Targino Dark (spec 1.1).
+/// `muted` (#9b8c89), `faint` (#8f848d), and `warning` (#b8855c) are lifted slightly from
+/// `tokens.css` so every ink/surface and soft-pill pair passes WCAG AA (>= 4.5:1) including over
+/// selection (#291c28), keeping a four-step ink hierarchy (`strong > text > muted > faint`).
 const TARGINO_TOKENS: SemanticTokens = .{
     .bg = hex("#191319"),
     .canvas = hex("#121112"),
@@ -939,8 +940,8 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .rail = hex("#382536"),
     .strong = hex("#c2adb0"),
     .text = hex("#a98d92"),
-    .muted = hex("#8d817e"),
-    .faint = hex("#887f87"),
+    .muted = hex("#9b8c89"), // WCAG AA >= 4.5:1 on selection (#291c28)
+    .faint = hex("#8f848d"), // WCAG AA >= 4.5:1 on selection (lifted from tokens.css #7d757c)
     .ink_id = hex("#95b1c8"),
     .accent = hex("#c07585"),
     .accent_fill = hex("#995464"),
@@ -953,8 +954,8 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .tool_border = with_alpha(hex("#c58d5d"), 87),
     .success = hex("#82af5f"),
     .success_soft = with_alpha(hex("#82af5f"), 36),
-    .warning = hex("#af7c55"),
-    .warning_soft = with_alpha(hex("#af7c55"), 38),
+    .warning = hex("#b8855c"), // WCAG AA >= 4.5:1 on warning_soft (lifted from #af7c55)
+    .warning_soft = with_alpha(hex("#b8855c"), 38),
     .danger = hex("#e2786e"),
     .danger_soft = with_alpha(hex("#e2786e"), 36),
     .purple = hex("#a584b8"),
@@ -974,7 +975,7 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .btn_sec_hover_bg = hex("#251a25"),
     .btn_sec_hover_border = hex("#5f4558"),
     .btn_sec_hover_fg = hex("#ede2e4"),
-    .btn_subtle_fg = hex("#8d817e"),
+    .btn_subtle_fg = hex("#9b8c89"),
     .btn_subtle_hover_bg = hex("#20151f"),
     .btn_subtle_hover_fg = hex("#c2adb0"),
     .btn_danger_bg = hex("#2a1514"),
@@ -1027,10 +1028,19 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .img_chip_bg = with_alpha(hex("#995464"), 36),
     .img_chip_hover_bg = with_alpha(hex("#995464"), 56),
     .img_chip_border = hex("#4c2d37"),
-    .img_chip_fg = hex("#c07585"),
+    .img_chip_fg = hex("#d993a4"), // WCAG AA >= 4.5:1 on img_chip_hover_bg
     .img_chip_icon = hex("#4d8ef7"),
 };
 
+/// Targino, the owner's theme (no third-party licence applies). The code colors are the
+/// tree-sitter groups of targino.nvim (https://github.com/vallahor/targino.nvim,
+/// lua/targino/init.lua at de5677577bc006752afd2ad83eaa8237bd09a18a); the UI colors are the
+/// keys of the owner's Zed theme "Targino Dark Theme". The comment of each value names its
+/// source key. The danger, success and warning colors have no source key: they are the
+/// theme's own adaptation. The diff fills and inks are the Zed keys (user 12-01): a hunk
+/// background is composited over editor.background, as Zed draws it. The scrim has no value in
+/// the sources: it is the canvas, dimmed.
+/// The comment and control keyword colors are dark on purpose and stay as the source has them.
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
@@ -1066,7 +1076,7 @@ const TARGINO: Preset = .{
         .border_variant = hex("#382536"), // repeats border
         .border_focus = hex("#715569"), // zed panel.focused_border
         .text = hex("#a98d92"), // zed text
-        .muted = hex("#8d817e"), // user 12-22: 5.0:1 on the canvas (zed text.muted is 3.97:1)
+        .muted = hex("#9b8c89"), // WCAG AA >= 4.5:1 on selection while below text
         .accent = hex("#995464"), // zed text.accent
         // User 12-22 (docs/lessons/decisions/targino-readable-ink-option-a.md): 5.5:1 on the
         // canvas; white is 5.5:1 on the accent fill and 7.5:1 on the pressed fill.
@@ -1077,7 +1087,7 @@ const TARGINO: Preset = .{
         .focus = hex("#a98d92"), // zed text: a focus ring (border.focused is too faint)
         .danger = hex("#e2786e"), // warm coral-red (spec 1.1: never pink on danger)
         .success = hex("#82af5f"),
-        .warning = hex("#af7c55"),
+        .warning = hex("#b8855c"), // WCAG AA >= 4.5:1 on warning_soft
         .selection = hex("#291c28"), // zed element.selected
         // zed element.selection_background; nvim Visual bg (init.lua:77)
         .text_selection = hex("#2d1524"),
@@ -1085,7 +1095,7 @@ const TARGINO: Preset = .{
         .diff_remove = hex("#2e151b"), // zed editor.diff_hunk.deleted.background #9d264033
         .hover = hex("#20151f"), // zed element.hover
         .strong = hex("#c2adb0"), // zed terminal.bright_foreground
-        .faint = hex("#887f87"), // WCAG AA (>= 4.5:1) subtle ink on canvas and raised
+        .faint = hex("#8f848d"), // WCAG AA >= 4.5:1 subtle ink on all surfaces incl. selection
         .scrim = with_alpha(hex("#121112"), 0xa0),
         .line_number = hex("#493441"), // nvim LineNr, LineNrAbove, LineNrBelow (init.lua:42-44)
         .line_number_active = hex("#a1495c"), // nvim CursorLineNr fg (init.lua:45)
@@ -1136,6 +1146,10 @@ const TARGINO: Preset = .{
     }),
 };
 
+/// Semantic token table for canonical Classic Dark (spec 1.1).
+/// `muted` (#9ba49d) and `faint` (#86908c) are lifted from `tokens.css` (#8f9891 / #626966) so
+/// every ink passes WCAG AA (>= 4.5:1) over bubble, hover, and selection (#1f2829); `accent_active`
+/// (#3a5b82 vs tokens.css #5685bd) keeps white `accent_ink` at 7.0:1 instead of 3.83:1.
 const CLASSIC_DARK_TOKENS: SemanticTokens = .{
     .bg = hex("#060706"),
     .canvas = hex("#0f1516"),
@@ -1154,12 +1168,12 @@ const CLASSIC_DARK_TOKENS: SemanticTokens = .{
     .rail = hex("#262e30"),
     .strong = hex("#e3eae3"),
     .text = hex("#c8cac6"),
-    .muted = hex("#8f9891"),
-    .faint = hex("#7d8683"),
+    .muted = hex("#9ba49d"), // lifted from #8f9891 to keep hierarchy clear above faint
+    .faint = hex("#86908c"), // WCAG AA >= 4.5:1 on bubble/hover/selection (lifted from #626966)
     .ink_id = hex("#7eb0eb"),
     .accent = hex("#6ca0e0"),
     .accent_fill = hex("#47688f"),
-    .accent_active = hex("#3a5b82"),
+    .accent_active = hex("#3a5b82"), // darkened from #5685bd so white ink hits 7.0:1 >= 4.5:1
     .accent_ink = hex("#ffffff"),
     .accent_soft = with_alpha(hex("#6ca0e0"), 36),
     .session_current = hex("#6ca0e0"),
@@ -1189,7 +1203,7 @@ const CLASSIC_DARK_TOKENS: SemanticTokens = .{
     .btn_sec_hover_bg = hex("#1c2526"),
     .btn_sec_hover_border = hex("#3d4b4d"),
     .btn_sec_hover_fg = hex("#edf2ed"),
-    .btn_subtle_fg = hex("#8f9891"),
+    .btn_subtle_fg = hex("#9ba49d"),
     .btn_subtle_hover_bg = hex("#192021"),
     .btn_subtle_hover_fg = hex("#e3eae3"),
     .btn_danger_bg = hex("#291615"),
@@ -1276,7 +1290,7 @@ const CLASSIC_DARK: Preset = .{
         .border_variant = hex("#1a2122"),
         .border_focus = hex("#3b4648"),
         .text = hex("#c8cac6"),
-        .muted = hex("#8f9891"),
+        .muted = hex("#9ba49d"),
         .accent = hex("#47688f"),
         .accent_text = hex("#6ca0e0"),
         .accent_ink = hex("#ffffff"),
@@ -1292,7 +1306,7 @@ const CLASSIC_DARK: Preset = .{
         .diff_remove = hex("#201b1b"),
         .hover = hex("#192021"),
         .strong = hex("#e3eae3"),
-        .faint = hex("#7d8683"),
+        .faint = hex("#86908c"),
         .scrim = with_alpha(hex("#060706"), 0xa0),
         .line_number = hex("#626966"),
         .line_number_active = hex("#6ca0e0"),
@@ -1321,6 +1335,10 @@ const CLASSIC_DARK: Preset = .{
     }),
 };
 
+/// Semantic token table for canonical Ymir Light (spec 1.1).
+/// `muted` (#4d5850), `faint` (#5a655d), `accent` (#2560a8), `tool` (#8e521e), and `danger`
+/// (#ab3c36) are darkened slightly from `tokens.css` so every ink/selection and soft-pill pair
+/// passes WCAG AA (>= 4.5:1) over canvas (#f7f9f6).
 const YMIR_LIGHT_TOKENS: SemanticTokens = .{
     .bg = hex("#ebeee8"),
     .canvas = hex("#f7f9f6"),
@@ -1339,24 +1357,24 @@ const YMIR_LIGHT_TOKENS: SemanticTokens = .{
     .rail = hex("#c4ccc5"),
     .strong = hex("#121714"),
     .text = hex("#272e29"),
-    .muted = hex("#58635b"),
-    .faint = hex("#5f6a62"),
+    .muted = hex("#4d5850"), // darkened from #58635b to keep clear hierarchy above faint
+    .faint = hex("#5a655d"), // WCAG AA >= 4.5:1 on selection (#dce4de, darkened from #636e66)
     .ink_id = hex("#2e5c8a"),
-    .accent = hex("#2c6cb8"),
-    .accent_fill = hex("#2c6cb8"),
+    .accent = hex("#2560a8"), // WCAG AA >= 4.5:1 on accent_soft (darkened from #2c6cb8)
+    .accent_fill = hex("#2560a8"),
     .accent_active = hex("#205494"),
     .accent_ink = hex("#ffffff"),
-    .accent_soft = with_alpha(hex("#2c6cb8"), 31),
-    .session_current = hex("#2c6cb8"),
-    .tool = hex("#9a5b25"),
-    .tool_soft = with_alpha(hex("#9a5b25"), 31),
-    .tool_border = with_alpha(hex("#9a5b25"), 77),
+    .accent_soft = with_alpha(hex("#2560a8"), 31),
+    .session_current = hex("#2560a8"),
+    .tool = hex("#8e521e"), // WCAG AA >= 4.5:1 on tool_soft (darkened from #9a5b25)
+    .tool_soft = with_alpha(hex("#8e521e"), 31),
+    .tool_border = with_alpha(hex("#8e521e"), 77),
     .success = hex("#1f6e3f"),
     .success_soft = with_alpha(hex("#1f6e3f"), 31),
     .warning = hex("#8f5c0e"),
     .warning_soft = with_alpha(hex("#a87314"), 36),
-    .danger = hex("#bc4842"),
-    .danger_soft = with_alpha(hex("#bc4842"), 31),
+    .danger = hex("#ab3c36"), // WCAG AA >= 4.5:1 on danger_soft (darkened from #bc4842)
+    .danger_soft = with_alpha(hex("#ab3c36"), 31),
     .purple = hex("#7a46a8"),
     .purple_soft = with_alpha(hex("#7a46a8"), 31),
     .btn_primary_bg = hex("#e3edf9"),
@@ -1374,7 +1392,7 @@ const YMIR_LIGHT_TOKENS: SemanticTokens = .{
     .btn_sec_hover_bg = hex("#edf2ec"),
     .btn_sec_hover_border = hex("#93a397"),
     .btn_sec_hover_fg = hex("#121714"),
-    .btn_subtle_fg = hex("#58635b"),
+    .btn_subtle_fg = hex("#4d5850"),
     .btn_subtle_hover_bg = hex("#e5ebe4"),
     .btn_subtle_hover_fg = hex("#121714"),
     .btn_danger_bg = hex("#fdeceb"),
@@ -1437,13 +1455,13 @@ const YMIR_LIGHT: Preset = .{
     .tone = .light,
     .panel_fill = .background,
     .title_fill = .title_bar,
-    .session_current_ink = hex("#2c6cb8"),
+    .session_current_ink = hex("#2560a8"),
     .diff_add_gutter = hex("#c7e7d0"),
     .diff_remove_gutter = hex("#efc7c4"),
     .diff_selection_bg = hex("#e2ecf8"),
     .diff_line_number = hex("#64748b"),
     .diff_add_ink = hex("#1f6e3f"),
-    .diff_remove_ink = hex("#bc4842"),
+    .diff_remove_ink = hex("#ab3c36"),
     .diff_fills = .preset,
     .semantic_tokens = YMIR_LIGHT_TOKENS,
     .colors = semantic_colors(.{
@@ -1461,14 +1479,14 @@ const YMIR_LIGHT: Preset = .{
         .border_variant = hex("#dce2dc"),
         .border_focus = hex("#93a397"),
         .text = hex("#272e29"),
-        .muted = hex("#58635b"),
-        .accent = hex("#2c6cb8"),
-        .accent_text = hex("#2c6cb8"),
+        .muted = hex("#4d5850"),
+        .accent = hex("#2560a8"),
+        .accent_text = hex("#2560a8"),
         .accent_ink = hex("#ffffff"),
         .accent_active = hex("#205494"),
-        .tool = hex("#9a5b25"),
-        .focus = hex("#2c6cb8"),
-        .danger = hex("#bc4842"),
+        .tool = hex("#8e521e"),
+        .focus = hex("#2560a8"),
+        .danger = hex("#ab3c36"),
         .success = hex("#1f6e3f"),
         .warning = hex("#8f5c0e"),
         .selection = hex("#dce4de"),
@@ -1477,10 +1495,10 @@ const YMIR_LIGHT: Preset = .{
         .diff_remove = hex("#f6e2e1"),
         .hover = hex("#e5ebe4"),
         .strong = hex("#121714"),
-        .faint = hex("#5f6a62"),
+        .faint = hex("#5a655d"),
         .scrim = with_alpha(hex("#121714"), 0x50),
         .line_number = hex("#64748b"),
-        .line_number_active = hex("#2c6cb8"),
+        .line_number_active = hex("#2560a8"),
         .line_active_bg = hex("#e5ebe4"),
     }),
     .code = code_colors(.{

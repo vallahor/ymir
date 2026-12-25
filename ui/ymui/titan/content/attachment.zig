@@ -260,10 +260,13 @@ fn draw_media(
             return;
         }
     }
-    const is_failed_chip = options.variant == .chip and options.state == .failed and !options.disabled;
+    const is_failed_chip = options.variant == .chip and
+        options.state == .failed and !options.disabled;
     const icon = options.kind.icon();
     const sem = themes.tokens_of(&ctx.options.theme);
-    const icon_ink: ?command.Rgba = if (ctx.metrics.unit == .pixel and options.variant == .chip and !options.disabled)
+    const chip_pixel = ctx.metrics.unit == .pixel and
+        options.variant == .chip and !options.disabled;
+    const icon_ink: ?command.Rgba = if (chip_pixel)
         (if (is_failed_chip) sem.badge_danger_fg else options.kind.chip_kind().icon_color(sem))
     else
         null;

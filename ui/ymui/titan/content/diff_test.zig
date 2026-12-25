@@ -204,7 +204,7 @@ test "ymui diff: pair split changes, fold context and preserve source indices" {
     }
 }
 
-test "ymui diff_stat: TriStat pairs modified lines without double-counting and draws +add ~mod -del" {
+test "ymui diff_stat: TriStat pairs modified lines and draws +add ~mod -del" {
     const diff_stat = @import("diff_stat.zig");
     var counts: diff_stat.TriCounts = .{};
     counts.accumulate_hunk(5, 3);

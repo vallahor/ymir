@@ -202,7 +202,7 @@ pub fn tab_index(input: NumberInput, index: u16) NumberInput {
     return next;
 }
 
-/// Selects direct numeric input (`.input`), bounded slider (`.slider`), or synced slider+input (`.both`).
+/// Selects direct numeric input (`.input`), bounded slider (`.slider`), or synced `.both`.
 pub fn mode(input: NumberInput, value_mode: Mode) NumberInput {
     var next = input;
     next.look.mode = value_mode;

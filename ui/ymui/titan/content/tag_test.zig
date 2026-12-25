@@ -87,7 +87,7 @@ test "kit tag: element closable tag removes and clickable chip activates in pixe
     }
 }
 
-test "kit tag: unified inline chips share 22px height, 7px chip radius, eager badge, and failed state" {
+test "kit tag: unified inline chips share 22px height, 7px radius, eager and failed states" {
     const frame_metrics = metrics.Metrics.pixels(.{ .width = 960, .height = 200 }, 1);
     try std.testing.expectEqual(@as(f32, 7), frame_metrics.radius(.chip));
     try std.testing.expectEqual(@as(f32, 22), frame_metrics.inline_chip_height());

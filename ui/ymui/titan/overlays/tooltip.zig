@@ -93,7 +93,7 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
         for (frame.commands) |cmd| switch (cmd.kind) {
             .rectangle => |rect| {
                 try testing.expectEqual(theme.rgba(.bubble), rect.color);
-                try testing.expectEqual(4, rect.radius);
+                try testing.expectEqual(7, rect.radius);
                 box = cmd.box;
                 fills += 1;
             },

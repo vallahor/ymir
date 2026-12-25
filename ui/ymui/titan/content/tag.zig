@@ -306,7 +306,10 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         } else if (options.chip_kind) |kind| {
             look.radius = .chip;
             if (kind == .image) {
-                look.fill_override = if (look.states.hover) sem.img_chip_hover_bg else sem.img_chip_bg;
+                look.fill_override = if (look.states.hover)
+                    sem.img_chip_hover_bg
+                else
+                    sem.img_chip_bg;
                 border_override = sem.img_chip_border;
                 ink_override = sem.img_chip_fg;
             } else if (effective_tone != .neutral) {

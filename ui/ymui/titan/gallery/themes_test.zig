@@ -99,7 +99,7 @@ test "themes: canonical themes name explicit accent roles; others repeat accent,
                 try testing.expectEqual(try parse_hex("#3a5b82"), theme.rgba(.accent_active));
             },
             .ymir_light => {
-                try testing.expectEqual(try parse_hex("#2c6cb8"), theme.rgba(.accent_text));
+                try testing.expectEqual(try parse_hex("#2560a8"), theme.rgba(.accent_text));
                 try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
                 try testing.expectEqual(try parse_hex("#205494"), theme.rgba(.accent_active));
             },
@@ -120,18 +120,22 @@ test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contr
         const sem = themes.semantic_tokens(id);
         try testing.expectEqualDeep(sem, themes.tokens_of(&built));
 
-        // 1. No green active toggles: active track is plum-slate / blue-slate (never green-dominant).
-        try testing.expect(!(sem.toggle_on_bg.g > sem.toggle_on_bg.r and sem.toggle_on_bg.g > sem.toggle_on_bg.b));
+        // 1. No green active toggles: track is plum-slate / blue-slate (never green-dominant).
+        const green_dom = sem.toggle_on_bg.g > sem.toggle_on_bg.r and
+            sem.toggle_on_bg.g > sem.toggle_on_bg.b;
+        try testing.expect(!green_dom);
         try testing.expect(contrast(sem.toggle_on_knob, sem.toggle_on_bg) >= TEXT_CONTRAST_MIN);
 
         // 2. No bright/neon pink on danger or structure (#id is calm slate-blue).
         try testing.expect(sem.danger.r > sem.danger.g and sem.danger.r > sem.danger.b);
         try testing.expect(sem.danger.g >= sem.danger.b);
-        try testing.expect(sem.badge_danger_fg.r > sem.badge_danger_fg.g and sem.badge_danger_fg.g >= sem.badge_danger_fg.b);
+        try testing.expect(sem.badge_danger_fg.r > sem.badge_danger_fg.g);
+        try testing.expect(sem.badge_danger_fg.g >= sem.badge_danger_fg.b);
         try testing.expect(sem.ink_id.b > sem.ink_id.r);
 
         // 3. High-contrast primary button shortcut badge token (pure white on Ymir Light).
-        try testing.expect(contrast(sem.btn_primary_kbd_fg, sem.btn_primary_kbd_bg) >= TEXT_CONTRAST_MIN);
+        const kbd_cr = contrast(sem.btn_primary_kbd_fg, sem.btn_primary_kbd_bg);
+        try testing.expect(kbd_cr >= TEXT_CONTRAST_MIN);
         if (id == .ymir_light) {
             try testing.expectEqual(try parse_hex("#ffffff"), sem.btn_primary_kbd_fg);
         }
@@ -144,29 +148,80 @@ test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contr
         try testing.expectEqual(sem.tool.g, sem.tool_border.g);
         try testing.expectEqual(sem.tool.b, sem.tool_border.b);
 
-        // 5. WCAG AA (>= 4.5:1) contrast on text, muted, faint, ink_id, danger, badges, and buttons.
-        try testing.expect(contrast(sem.text, sem.canvas) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.muted, sem.canvas) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.faint, sem.canvas) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.faint, sem.surface_2) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.faint, sem.raised) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.ink_id, sem.canvas) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.danger, sem.canvas) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.badge_neutral_fg, sem.badge_neutral_bg) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.badge_accent_fg, sem.badge_accent_bg) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.badge_success_fg, sem.badge_success_bg) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.badge_warn_fg, sem.badge_warn_bg) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.badge_danger_fg, sem.badge_danger_bg) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.btn_primary_fg, sem.btn_primary_bg) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.btn_danger_fg, sem.btn_danger_bg) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(sem.btn_warn_fg, sem.btn_warn_bg) >= TEXT_CONTRAST_MIN);
+        // 5. Strict 4-step ink hierarchy and WCAG AA (>= 4.5:1) across all surfaces & soft pills.
+        if (built.tone == .dark) {
+            try testing.expect(luminance(sem.strong) > luminance(sem.text));
+            try testing.expect(luminance(sem.text) > luminance(sem.muted));
+            try testing.expect(luminance(sem.muted) > luminance(sem.faint));
+        } else {
+            try testing.expect(luminance(sem.strong) < luminance(sem.text));
+            try testing.expect(luminance(sem.text) < luminance(sem.muted));
+            try testing.expect(luminance(sem.muted) < luminance(sem.faint));
+        }
+        const surfaces = [_]Rgba{
+            sem.canvas, sem.surface_2, sem.raised, sem.bubble, sem.hover, sem.selection,
+        };
+        for (surfaces) |surface| {
+            try testing.expect(contrast(sem.strong, surface) >= TEXT_CONTRAST_MIN);
+            try testing.expect(contrast(sem.text, surface) >= TEXT_CONTRAST_MIN);
+            try testing.expect(contrast(sem.muted, surface) >= TEXT_CONTRAST_MIN);
+            try testing.expect(contrast(sem.faint, surface) >= TEXT_CONTRAST_MIN);
+        }
+        const soft_pills = [_]struct { Rgba, Rgba }{
+            .{ sem.accent, sem.accent_soft },
+            .{ sem.tool, sem.tool_soft },
+            .{ sem.success, sem.success_soft },
+            .{ sem.warning, sem.warning_soft },
+            .{ sem.danger, sem.danger_soft },
+            .{ sem.purple, sem.purple_soft },
+            .{ sem.img_chip_fg, sem.img_chip_bg },
+            .{ sem.img_chip_fg, sem.img_chip_hover_bg },
+        };
+        for (soft_pills) |pill| {
+            const bg = if (pill[1].a < 255)
+                composite(pill[1], pill[1].a, sem.canvas)
+            else
+                pill[1];
+            try testing.expect(contrast(pill[0], bg) >= TEXT_CONTRAST_MIN);
+        }
+        const pairs = [_]struct { Rgba, Rgba }{
+            .{ sem.ink_id, sem.canvas },
+            .{ sem.danger, sem.canvas },
+            .{ sem.badge_neutral_fg, sem.badge_neutral_bg },
+            .{ sem.badge_accent_fg, sem.badge_accent_bg },
+            .{ sem.badge_success_fg, sem.badge_success_bg },
+            .{ sem.badge_warn_fg, sem.badge_warn_bg },
+            .{ sem.badge_danger_fg, sem.badge_danger_bg },
+            .{ sem.btn_primary_fg, sem.btn_primary_bg },
+            .{ sem.btn_primary_hover_fg, sem.btn_primary_hover_bg },
+            .{ sem.btn_danger_fg, sem.btn_danger_bg },
+            .{ sem.btn_danger_hover_fg, sem.btn_danger_hover_bg },
+            .{ sem.btn_warn_fg, sem.btn_warn_bg },
+            .{ sem.btn_warn_hover_fg, sem.btn_warn_hover_bg },
+        };
+        for (pairs) |pair| {
+            try testing.expect(contrast(pair[0], pair[1]) >= TEXT_CONTRAST_MIN);
+        }
     }
 
-    // 6. Titan token sources for all 3 canonical themes compile in pixel and cell units.
+    // 6. Titan token sources compile in pixel/cell units and satisfy WCAG AA on every recipe pair.
     const sources = [_]struct { source: tokens.ThemeSource, mode: tokens.ThemeMode }{
         .{ .source = tokens.targino_dark_source(), .mode = .dark },
         .{ .source = tokens.classic_dark_source(), .mode = .dark },
         .{ .source = tokens.ymir_light_source(), .mode = .light },
+    };
+    const recipe_pairs = [_]struct { tokens.ColorRole, tokens.ColorRole }{
+        .{ .ink_on_accent, .accent_bg },
+        .{ .ink_on_accent, .accent_bg_hover },
+        .{ .ink_on_accent, .accent_bg_active },
+        .{ .ink_on_accent, .danger_bg },
+        .{ .ink_on_accent, .danger_bg_hover },
+        .{ .ink_on_accent, .success_bg },
+        .{ .canvas, .warning_bg },
+        .{ .ink, .neutral_bg },
+        .{ .ink_muted, .neutral_bg },
+        .{ .toggle_on_knob, .toggle_on_bg },
+        .{ .btn_primary_kbd_fg, .btn_primary_kbd_bg },
     };
     for (sources) |entry| {
         for ([_]tokens.Unit{ .pixel, .cell }) |unit| {
@@ -176,7 +231,42 @@ test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contr
             });
             try testing.expect(compiled.color(.toggle_on_bg).a == 255);
             try testing.expect(compiled.color(.btn_primary_kbd_fg).a == 255);
+            for (recipe_pairs) |pair| {
+                const fg = compiled.color(pair[0]);
+                const bg = compiled.color(pair[1]);
+                try testing.expect(contrast(fg, bg) >= TEXT_CONTRAST_MIN);
+            }
         }
+    }
+}
+
+test "themes: tokens_of reflects contrast adjustments and user color overrides" {
+    for ([_]themes.ThemeId{ .targino, .classic_dark, .ymir_light }) |id| {
+        const base = themes.theme(id);
+        const base_sem = themes.tokens_of(&base);
+
+        // Contrast changes text/muted/faint/border while leaving background and accent intact.
+        const high = themes.theme_at_contrast(id, 150);
+        const high_sem = themes.tokens_of(&high);
+        try testing.expectEqual(high.rgba(.text), high_sem.text);
+        try testing.expectEqual(high.rgba(.muted), high_sem.muted);
+        try testing.expectEqual(high.rgba(.faint), high_sem.faint);
+        try testing.expectEqual(high.rgba(.border), high_sem.border);
+        try testing.expectEqual(high.rgba(.muted), high_sem.badge_neutral_fg);
+        try testing.expectEqual(high.rgba(.muted), high_sem.toggle_off_knob);
+        try testing.expect(!std.meta.eql(base_sem.muted, high_sem.muted));
+
+        // User overrides to text/danger (without touching background or accent) also propagate.
+        var custom = base;
+        const custom_danger = try parse_hex("#e04020");
+        const custom_muted = try parse_hex("#b0b8c0");
+        custom.colors.set(.danger, custom_danger);
+        custom.colors.set(.muted, custom_muted);
+        const custom_sem = themes.tokens_of(&custom);
+        try testing.expectEqual(custom_danger, custom_sem.danger);
+        try testing.expectEqual(custom_danger, custom_sem.badge_danger_fg);
+        try testing.expectEqual(custom_muted, custom_sem.muted);
+        try testing.expectEqual(custom_muted, custom_sem.badge_neutral_fg);
     }
 }
 
@@ -291,8 +381,8 @@ test "themes: Targino has the values of its source table" {
         .{ .border, "#382536" }, // border
         .{ .text, "#a98d92" }, // text
         .{ .focus, "#a98d92" }, // text (the focus ring)
-        .{ .muted, "#8d817e" }, // user decision 12-22
-        .{ .faint, "#887f87" }, // WCAG AA subtle ink (spec 1.1)
+        .{ .muted, "#9b8c89" }, // WCAG AA >= 4.5:1 on selection while below text
+        .{ .faint, "#8f848d" }, // WCAG AA subtle ink on all surfaces incl. selection
         .{ .strong, "#c2adb0" }, // terminal.bright_foreground
         .{ .hover, "#20151f" }, // element.hover
         .{ .selection, "#291c28" }, // element.selected
@@ -300,7 +390,7 @@ test "themes: Targino has the values of its source table" {
         .{ .accent, "#995464" }, // text.accent
         .{ .danger, "#e2786e" }, // warm coral-red danger (spec 1.1)
         .{ .success, "#82af5f" }, // add
-        .{ .warning, "#af7c55" }, // warn
+        .{ .warning, "#b8855c" }, // WCAG AA >= 4.5:1 on warning_soft
         .{ .diff_add, "#14221d" }, // editor.diff_hunk.added.background over the editor
         .{ .diff_remove, "#2e151b" }, // editor.diff_hunk.deleted.background over the editor
         .{ .line_number, "#493441" }, // targino.nvim LineNr (init.lua:42-44)
