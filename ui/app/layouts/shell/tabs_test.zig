@@ -132,7 +132,7 @@ test "center tabs bar: hidden on single session, shows utility tabs with close a
     try testing.expect(!state.visible());
 }
 
-test "center tabs bar: long session title truncates and keeps utility tabs and pop button inside bar" {
+test "center tabs bar: long session title truncates and keeps utility tabs inside bar" {
     const ctx = try titan.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 420, .height = 200 }, 1));

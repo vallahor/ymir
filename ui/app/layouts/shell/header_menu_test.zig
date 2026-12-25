@@ -601,7 +601,7 @@ test "header: 3-pane narrow center keeps toggle_diff inside title and closes cm 
     try app.set_sessions(&.{
         .{
             .id = "s_0",
-            .title = "Very long session title that must truncate instead of clipping header toggles",
+            .title = "Very long session title that truncates instead of clipping toggles",
             .status = .idle,
         },
     });
@@ -626,7 +626,7 @@ test "header: 3-pane narrow center keeps toggle_diff inside title and closes cm 
     try testing.expect(ctx.find_tag("hdr_workflows") == null);
     try testing.expect(ctx.find_tag("hdr_profile_lock") == null);
 
-    // Widen to 1400x900, open cm_expand_popover, then resize back to 1000x200: must close and settle.
+    // Widen to 1400x900, open cm_expand_popover, then resize to 1000x200: closes cleanly.
     t.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
     _ = try t.settle(ctx, &app);
     try t.click_tag(ctx, "hdr_cm_expand");
