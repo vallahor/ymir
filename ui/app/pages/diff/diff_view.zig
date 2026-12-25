@@ -297,7 +297,7 @@ pub const Sizes = struct {
     tree: f32,
 
     const PIXELS: Sizes = .{
-        .strip = 32,
+        .strip = 40,
         .tab_height = Tab.Sizes.PIXELS.height,
         .tab_pad = Tab.Sizes.PIXELS.pad,
         .tab_gap = Tab.Sizes.PIXELS.gap,
@@ -2142,11 +2142,14 @@ pub fn panel_strip(
     const outline = Tab.outline(ctx);
     var outer_tree = elements.open(ctx);
     defer outer_tree.close();
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var strip = try outer_tree.begin(ctx, div().with_id(strip_id).tag("panel_tabs").w(.grow)
-        .h(.{ .fixed = sizes.strip }).bg(if (pixels) .tab_bar else .none)
-        .border(if (outline) .hairline else .none).border_color(.tab_outline)
-        .border_sides(.{ .left = false, .top = false, .right = false }).overlay_border()
-        .items_end());
+        .h(.{ .fixed = sizes.strip }).bg(if (pixels) .background else .none)
+        .border(if (outline) .hairline else if (pixels) .thin else .none)
+        .border_color(if (outline) .tab_outline else .border_variant)
+        .border_rgba(if (!outline and pixels) tokens.border_soft else null)
+        .border_sides(.{ .left = false, .top = false, .right = false, .bottom = true })
+        .overlay_border().items_end());
     defer strip.end(ctx);
     var row = try strip.begin(ctx, div().at(@src()).w(.grow)
         .h(.{ .fixed = sizes.tab_height }).gap(.tab_gap));
@@ -2449,11 +2452,25 @@ fn view_launcher(
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
+    return draw_launcher_menu(view, ctx, sizes, owner, leaf, row.id, app, terminals);
+}
+
+/// Draws the view launcher dropdown anchored to `anchor_id` when `owner` is open.
+pub fn draw_launcher_menu(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    owner: Launcher,
+    leaf: ?u32,
+    anchor_id: titan.Id,
+    app: ?*App,
+    terminals: ?*TerminalTabs,
+) Error!bool {
     const EntryAction = enum { diff, files, git, plan, pulls, terminal, btw };
     const items_max = @typeInfo(EntryAction).@"enum".field_names.len;
     comptime assert(items_max <= titan.Menu.ITEMS_MAX);
     var open = view.launcher == owner and view.launcher_leaf == leaf;
-    if (open) view.launcher_button_id = row.id;
+    if (open) view.launcher_button_id = anchor_id;
     var items: [items_max]titan.Menu.Item = undefined;
     var actions: [items_max]EntryAction = undefined;
     var count: usize = 0;
@@ -2533,7 +2550,7 @@ fn view_launcher(
         .side(.below)
         .align_to(if (owner == .center) .start else .end)
         .width(sizes.launcher_width)
-        .show(ctx, @src(), row.id, &open, items[0..count]);
+        .show(ctx, @src(), anchor_id, &open, items[0..count]);
     if (!open and view.launcher == owner and view.launcher_leaf == leaf) {
         view.launcher = .closed;
         view.launcher_leaf = null;
@@ -3836,9 +3853,30 @@ fn draw_files(
     } else null;
     var open_file: ?FileIndex = null;
     var anchor_set = false;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     for (view.files[0..view.count], 0..) |*file, file_index| {
         if (view.hide_tests and file.is_test) continue;
         const index: u32 = @intCast(file_index);
+        const header_visible = skip == 0;
+        const will_draw_header = header_visible and
+            !(if (pixel) y >= rows_end else y + sizes.row > rows_end);
+        const metrics_opt = if (file.open)
+            section_layout(view, index, g, list_width, left_w, pixel)
+        else
+            null;
+        const body_visible = file.open and
+            (if (header_visible)
+                (if (pixel) y + sizes.row < rows_end else y + sizes.row + g.pitch <= rows_end)
+            else
+                skip - 1 < metrics_opt.?.visual_total);
+        const file_card: ?elements.Tree = if (pixel and (will_draw_header or body_visible)) fc: {
+            var fc_tree = elements.open(ctx);
+            break :fc try fc_tree.begin_free(ctx, div().key(index).flex_col()
+                .w(.{ .percent = 1 }).bg(.code).rounded(.group)
+                .border(.thin).border_color(.border).border_override(tokens.border)
+                .overlay_border().overflow_hidden());
+        } else null;
+        defer if (file_card) |fc| fc.end(ctx);
         if (skip > 0) {
             skip -= 1;
         } else {
@@ -4131,9 +4169,10 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     if (pixels) {
         row = row.pr(.lg).snap_fill_origin()
             .fill_override(tokens.surface_2)
-            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .border(if (file.open) .thin else .none).border_color(.border_variant)
+            .border_override(tokens.border_soft)
             .overlay_border()
-            .border_sides(.{ .top = true, .bottom = true, .left = false, .right = false });
+            .border_sides(.{ .top = false, .bottom = file.open, .left = false, .right = false });
     }
     if (pass.percent > 0) {
         row = row.fill_override(titan.themes.mix(

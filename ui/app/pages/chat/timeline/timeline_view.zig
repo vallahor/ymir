@@ -8054,11 +8054,25 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .selection
             else
                 fill_of(line.kind, ctx);
+            const script = if (is_script(row)) line.row else script_of(timeline, row);
+            const in_script_card = !cells and script != null;
+            const is_script_head_line = in_script_card and line.kind == .tool and is_script(row);
+            const script_body_line = in_script_card and !is_script_head_line;
+            const next_in_script = if (in_script_card and index + 1 < end) blk: {
+                const next_ln = view.line_at(index + 1);
+                if (next_ln.kind == .blank) break :blk false;
+                const next_row = timeline.row(next_ln.row);
+                const next_sc = if (is_script(next_row))
+                    next_ln.row
+                else
+                    script_of(timeline, next_row);
+                break :blk next_sc != null and next_sc.? == script.?;
+            } else false;
             const row_id = try ctx.make_id(@src(), .{ .number = index });
             const row_open = elements.open(ctx);
             // The list's width, not `.grow`: a grow row in a clipped list takes the width of
             // the longest line.
-            const row_box = div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = b.body })
+            var row_box = div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = b.body })
                 // A script line and a markdown line are their parts side by side.
                 .gap(switch (line.kind) {
                     .text, .heading, .list, .quote => .none,
@@ -8069,7 +8083,22 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     // start at one x: the indent only)
                     .auto_notice_body, .auto_notice_more, .turn_fold => .none,
                     else => .sm,
-                }).bg(fill);
+                }).bg(if (script_body_line and fill == .none) .code else fill);
+            if (script_body_line) {
+                const tokens = titan.themes.tokens_of(&ctx.options.theme);
+                const script_row = timeline.row(script.?);
+                const script_fail = script_card.Phase.of(script_row).is_failure();
+                row_box = row_box
+                    .border(.thin).border_color(if (script_fail) .danger else .border)
+                    .border_override(if (script_fail) tokens.danger else tokens.border)
+                    .overlay_border()
+                    .border_sides(.{
+                    .left = true,
+                    .right = true,
+                    .top = false,
+                    .bottom = !next_in_script,
+                });
+            }
             switch (line.kind) {
                 .work,
                 .turn_fold,
@@ -8081,7 +8110,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .script_code,
                 .output_bar,
                 .section_rest,
-                => _ = row_box.items_center(),
+                => row_box = row_box.items_center(),
                 else => {},
             }
             const row_tree = try row_open.begin_and_close(ctx, row_box);
@@ -8121,7 +8150,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     if (ctx.hovered(target)) wheel_row = line.row;
                 };
             }
-            const script = if (is_script(row)) line.row else script_of(timeline, row);
             if (script != null and view.open.isSet(script.?)) {
                 if (ctx.target_of(row_id)) |area| view.extend_script_area(ctx, script.?, area);
             }
@@ -11230,12 +11258,17 @@ fn draw_script_head(
     const pixels = ctx.metrics.unit == .pixel;
     const failure = phase_now.is_failure();
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const has_body = view.open.isSet(row.index) or
+        script_card.Phase.of(row).is_failure();
     const card_box = if (pixels)
         try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).h(.grow)
-            .px(.sm).gap(.sm).items_center().rounded(.round)
+            .px(.sm).gap(.sm).items_center()
+            .rounded(if (has_body) .none else .group)
             .bg(.bubble).fill_override(tokens.surface_2)
             .border(.thin).border_color(if (failure) .danger else .border)
-            .border_override(if (failure) tokens.danger else tokens.border).overlay_border())
+            .border_override(if (failure) tokens.danger else tokens.border)
+            .border_sides(.{ .top = true, .left = true, .right = true, .bottom = true })
+            .overlay_border())
     else
         null;
     defer if (card_box) |b| b.end(ctx);

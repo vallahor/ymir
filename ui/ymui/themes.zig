@@ -132,6 +132,7 @@ pub const SemanticTokens = struct {
     bg: Rgba,
     canvas: Rgba,
     surface: Rgba,
+    sidebar_bg: Rgba,
     surface_2: Rgba,
     raised: Rgba,
     code: Rgba,
@@ -423,6 +424,7 @@ fn derive_semantic_tokens(t: *const Theme) SemanticTokens {
         .bg = t.rgba(.title_bar),
         .canvas = canvas,
         .surface = surface,
+        .sidebar_bg = mix(surface, t.rgba(.title_bar), 35),
         .surface_2 = raised,
         .raised = mix(raised, strong, 4),
         .code = t.rgba(.code),
@@ -968,6 +970,7 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .bg = hex("#191319"),
     .canvas = hex("#121112"),
     .surface = hex("#121112"),
+    .sidebar_bg = hex("#141015"),
     .surface_2 = hex("#191319"),
     .raised = hex("#1e161f"),
     .code = hex("#121112"),
@@ -1043,7 +1046,7 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .badge_neutral_fg = hex("#9f8a8f"),
     .badge_accent_bg = hex("#251c1f"),
     .badge_accent_border = hex("#4a3137"),
-    .badge_accent_fg = hex("#d993a4"),
+    .badge_accent_fg = hex("#c88493"),
     .badge_success_bg = hex("#16231a"),
     .badge_success_border = hex("#2c4a2f"),
     .badge_success_fg = hex("#82af5f"),
@@ -1070,8 +1073,8 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .img_chip_bg = with_alpha(hex("#995464"), 36),
     .img_chip_hover_bg = with_alpha(hex("#995464"), 56),
     .img_chip_border = hex("#4c2d37"),
-    .img_chip_fg = hex("#d993a4"), // WCAG AA >= 4.5:1 on img_chip_hover_bg
-    .img_chip_icon = hex("#4d8ef7"),
+    .img_chip_fg = hex("#c2adb0"), // Targino strong ink (>= 7.3:1 on img_chip_hover_bg)
+    .img_chip_icon = hex("#c07585"), // Targino accent rose (harmonizes with theme, never alien blue)
 };
 
 /// Targino, the owner's theme (no third-party licence applies). The code colors are the
@@ -1197,6 +1200,7 @@ const CLASSIC_DARK_TOKENS: SemanticTokens = .{
     .bg = hex("#060706"),
     .canvas = hex("#0f1516"),
     .surface = hex("#0f1516"),
+    .sidebar_bg = hex("#0c1112"),
     .surface_2 = hex("#131a1b"),
     .raised = hex("#161c1d"),
     .code = hex("#0b1011"),
@@ -1387,6 +1391,7 @@ const YMIR_LIGHT_TOKENS: SemanticTokens = .{
     .bg = hex("#ebeee8"),
     .canvas = hex("#f7f9f6"),
     .surface = hex("#f7f9f6"),
+    .sidebar_bg = hex("#f2f4f7"),
     .surface_2 = hex("#eff3ee"),
     .raised = hex("#e6ebe5"),
     .code = hex("#eef2ec"),

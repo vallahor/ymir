@@ -10,6 +10,19 @@ const div = titan.elements.div;
 
 /// Each pill has the width of the widest letter, so that the paths beside it share one x.
 pub fn new(ctx: *titan.Context, status: wire.VcsFileStatus) Element {
+    if (ctx.metrics.unit == .pixel) {
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.xs));
+        const width = @ceil(ctx.text_advance(.small, "M")) + 2 * padding;
+        const letter: []const u8, const color: titan.command.ColorToken = switch (status) {
+            .added => .{ "A", .success },
+            .deleted => .{ "D", .danger },
+            .renamed => .{ "R", .warning },
+            .modified => .{ "M", .warning },
+        };
+        return div().w(.{ .fixed = width }).items_center().justify_center().child(
+            titan.elements.text(letter).text_role(.mono).text_color(color).whitespace_nowrap(),
+        );
+    }
     const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
     const width = @ceil(ctx.text_advance(.small, "M")) + 2 * padding;
     return div().w(.{ .fixed = width }).items_center().justify_center().child(switch (status) {

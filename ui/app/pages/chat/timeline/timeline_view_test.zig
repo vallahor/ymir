@@ -6897,6 +6897,7 @@ const LONG_REPLY_BASELINE_S1 =
     \\text 38,377.5 16x16 role=ui color=muted "▯" icon=file
     \\text 38,402.5 144x16 role=mono color=text "const answer = 42;"
     \\text 38,422 112x16 role=mono color=text "return answer;"
+    \\border 24,368.5 592x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 238,463.5 164x100.5 color=surface radius=round
     \\rectangle 238,463.5 164x33.5 color=raised radius=round
@@ -6972,6 +6973,7 @@ const LONG_REPLY_BASELINE_S2 =
     \\text 76,755 32x32 role=ui color=muted "▯" icon=file
     \\text 76,805 144x16 role=mono color=text "const answer = 42;"
     \\text 76,844 112x16 role=mono color=text "return answer;"
+    \\border 48,737 1184x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 532,927 216x201 color=surface radius=round
     \\rectangle 532,927 216x67 color=raised radius=round

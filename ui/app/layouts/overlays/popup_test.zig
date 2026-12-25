@@ -2426,8 +2426,8 @@ fn more_composition(width: f32, density: f32) !void {
     const prompt = ctx.box_of(ctx.find_tag("prompt_card").?).?;
     const row = ctx.box_of(ctx.find_tag("status").?).?;
     if (width == 490) {
-        try testing.expectEqual(470, prompt.width);
-    } else try testing.expect(prompt.width > 470);
+        try testing.expectEqual(474, prompt.width);
+    } else try testing.expect(prompt.width > 474);
     try testing.expectEqual(prompt.x + 12, row.x);
     try testing.expectEqual(prompt.width - 24, row.width);
     const frame = try titan.renderer.run_frame(ctx, &screen.t, &screen.app);

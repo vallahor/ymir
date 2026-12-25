@@ -200,54 +200,57 @@ test "diff toolbar: view controls match recorded frame before component move" {
     _ = try t.settle(ctx, &screen);
     const before_record =
         \\frame pixel 540x120
-        \\rectangle 0,0 540x32 color=tab_bar radius=none tag=panel_tabs
-        \\rectangle 0,2 83x30 color=tab_active radius=round tag=panel_tab
-        \\text 10,10.5 12x12 role=ui color=text "±" icon=file_diff
-        \\text 29,9.5 28x14 role=small color=text "Diff"
-        \\text 65,10.5 12x12 role=ui color=muted "×" icon=close
-        \\text 500,5 14x14 role=ui color=muted "+" icon=plus
-        \\text 523,5 14x14 role=ui color=muted "⤢" icon=expand
-        \\rectangle 0,32 540x88 color=background radius=card
-        \\scissor_start 0,32 540x34
-        \\text 13,41 56x16 role=ui color=text "Changes"
-        \\text 73,43 12x12 role=small color=faint_text "▾" icon=chevron_down
-        \\scissor_start 94,42 29x14
-        \\text 94,42 28x14 role=small color=muted "main"
+        \\rectangle 0,0 540x40 color=background radius=none tag=panel_tabs
+        \\rectangle 0,10 83x30 color=tab_active radius=round tag=panel_tab
+        \\text 10,18.5 12x12 role=ui color=text "±" icon=file_diff
+        \\text 29,17.5 28x14 role=small color=text "Diff"
+        \\text 65,18.5 12x12 role=ui color=muted "×" icon=close
+        \\text 500,13 14x14 role=ui color=muted "+" icon=plus
+        \\text 523,13 14x14 role=ui color=muted "⤢" icon=expand
+        \\border 0,0 540x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=panel_tabs
+        \\rectangle 0,40 540x80 color=background radius=none
+        \\scissor_start 0,40 540x34
+        \\text 13,49 56x16 role=ui color=text "Changes"
+        \\text 73,51 12x12 role=small color=faint_text "▾" icon=chevron_down
+        \\scissor_start 94,50 29x14
+        \\text 94,50 28x14 role=small color=muted "main"
         \\scissor_end 0,0 0x0
-        \\text 127,43 12x12 role=small color=faint "→" icon=arrow_right
-        \\text 150,42 28x14 role=small color=text "main"
-        \\text 182,43 12x12 role=small color=faint_text "▾" icon=chevron_down
-        \\text 290,41 24x16 role=mono color=success "+12"
-        \\text 318,41 16x16 role=mono color=danger "-3"
-        \\text 347,42 14x14 role=ui color=muted "↻" icon=refresh
-        \\text 371,42 14x14 role=ui color=muted "⊟" icon=collapse_all
-        \\rectangle 392,37 46x24 color=background radius=card tag=views
-        \\rectangle 394,39 20x20 color=selection radius=round tag=stacked
-        \\text 397,42 14x14 role=ui color=strong "☰" icon=stacked
-        \\text 419,42 14x14 role=ui color=muted "◫" icon=split
-        \\rectangle 442,39 20x20 color=selection radius=round tag=wrap
-        \\text 445,42 14x14 role=ui color=strong "↩" icon=wrap
-        \\rectangle 466,39 20x20 color=selection radius=round tag=ws
-        \\text 469,42 14x14 role=ui color=strong "¶" icon=whitespace
-        \\text 493,42 14x14 role=ui color=muted "⚗" icon=flask_conical_off
-        \\text 517,42 14x14 role=ui color=muted "⊢" icon=tree
-        \\border 0,32 540x34 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
+        \\text 127,51 12x12 role=small color=faint "→" icon=arrow_right
+        \\text 150,50 28x14 role=small color=text "main"
+        \\text 182,51 12x12 role=small color=faint_text "▾" icon=chevron_down
+        \\text 290,49 24x16 role=mono color=success "+12"
+        \\text 318,49 16x16 role=mono color=danger "-3"
+        \\text 347,50 14x14 role=ui color=muted "↻" icon=refresh
+        \\text 371,50 14x14 role=ui color=muted "⊟" icon=collapse_all
+        \\rectangle 392,45 46x24 color=background radius=card tag=views
+        \\rectangle 394,47 20x20 color=selection radius=round tag=stacked
+        \\text 397,50 14x14 role=ui color=strong "☰" icon=stacked
+        \\text 419,50 14x14 role=ui color=muted "◫" icon=split
+        \\rectangle 442,47 20x20 color=selection radius=round tag=wrap
+        \\text 445,50 14x14 role=ui color=strong "↩" icon=wrap
+        \\rectangle 466,47 20x20 color=selection radius=round tag=ws
+        \\text 469,50 14x14 role=ui color=strong "¶" icon=whitespace
+        \\text 493,50 14x14 role=ui color=muted "⚗" icon=flask_conical_off
+        \\text 517,50 14x14 role=ui color=muted "⊢" icon=tree
+        \\border 0,40 540x34 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
         \\scissor_end 0,0 0x0
-        \\scissor_start 0,66 540x54
-        \\scissor_start 0,66 540x32
-        \\rectangle 0,66 540x32 color=bubble radius=none tag=file_0
-        \\text 8,74 16x16 role=ui color=muted "▾" icon=chevron_down
-        \\rectangle 24,73 23x18 color=raised radius=pill
-        \\text 32,75 7x14 role=small color=warning "M"
-        \\border 24,73 23x18 color=warning kind=thin radius=pill width=1,1,1,1
-        \\scissor_start 53,74 89x16
-        \\text 53,74 88x16 role=ui color=strong "fixture.zig"
+        \\scissor_start 0,74 540x46
+        \\scissor_start 0,74 540x32
+        \\rectangle 0,74 540x32 color=code radius=group
+        \\scissor_start 0,74 540x32
+        \\rectangle 0,74 540x32 color=bubble radius=none tag=file_0
+        \\text 8,82 16x16 role=ui color=muted "▾" icon=chevron_down
+        \\text 25.5,82 8x16 role=mono color=warning "M"
+        \\scissor_start 41,82 89x16
+        \\text 41,82 88x16 role=ui color=strong "fixture.zig"
         \\scissor_end 0,0 0x0
-        \\text 150,76 12x12 role=ui color=faint_text "⧉" icon=copy
-        \\text 174,76 12x12 role=ui color=faint_text "▯" icon=file
-        \\text 480,74 24x16 role=mono color=success "+12"
-        \\text 511,74 16x16 role=mono color=danger "-3"
-        \\border 0,66 540x32 color=border kind=thin radius=none width=0,0,1,1 tag=file_0
+        \\text 138,84 12x12 role=ui color=faint_text "⧉" icon=copy
+        \\text 162,84 12x12 role=ui color=faint_text "▯" icon=file
+        \\text 480,82 24x16 role=mono color=success "+12"
+        \\text 511,82 16x16 role=mono color=danger "-3"
+        \\border 0,74 540x32 color=border kind=thin radius=none width=0,0,0,1 tag=file_0
+        \\scissor_end 0,0 0x0
+        \\border 0,74 540x32 color=border kind=thin radius=group width=1,1,1,1
         \\scissor_end 0,0 0x0
         \\scissor_end 0,0 0x0
         \\

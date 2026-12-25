@@ -15,6 +15,7 @@ const metrics = @import("ymui").metrics;
 const scroll_file = @import("ymui").scroll;
 const selection = @import("ymui").selection;
 const text_wrap = @import("ymui").text_wrap;
+const themes = @import("ymui").themes;
 const tooltip = @import("../overlays/tooltip.zig");
 const Clipboard = @import("../controls/clipboard.zig");
 const Gap = @import("../controls/gap.zig");
@@ -965,10 +966,16 @@ pub fn draw_code_label(
 /// Opens a borderless code fence card (`tag="markdown_fence"`).
 pub fn begin_fence_card(ctx: *Context, id: Id, width: f32) Error!Scope {
     const open = elements.open(ctx);
-    const box = div().with_id(id).tag("markdown_fence").flex_col()
+    const pixels = ctx.metrics.unit == .pixel;
+    var box = div().with_id(id).tag("markdown_fence").flex_col()
         .bg(ctx.options.theme.title_fill).rounded(.card)
         .w(if (width > 0) .{ .fixed = width } else .{ .percent = 1 })
         .overflow_x_hidden();
+    if (pixels) {
+        const tokens = themes.tokens_of(&ctx.options.theme);
+        box = box.border(.thin).border_color(.border)
+            .border_override(tokens.border).overlay_border();
+    }
     return .{ .tree = try open.begin_and_close(ctx, box) };
 }
 

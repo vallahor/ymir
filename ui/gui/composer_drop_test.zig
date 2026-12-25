@@ -19,7 +19,7 @@ fn drop(r: *Testing, at: ymui.metrics.Point, path: [*:0]const u8) ymui.event.Err
 
 fn expect_regions(r: *Testing) !void {
     const regions = [_][]const u8{
-        "tag=session_0", "tag=main_tab", "Send a prompt to start", "tag=prompt_card", "tag=send",
+        "tag=session_0", "tag=title", "Send a prompt to start", "tag=prompt_card", "tag=send",
     };
     for (regions) |region| try testing.expect(std.mem.find(u8, r.recorded(), region) != null);
 }
@@ -40,7 +40,7 @@ test "composer drop: SDL inserts one quoted local path at the Unicode caret" {
     _ = try r.settle(ctx, &app);
     try expect_regions(&r);
     const inside = try Testing.center_of(ctx, "prompt");
-    const outside = try Testing.center_of(ctx, "main_tab");
+    const outside = try Testing.center_of(ctx, "title");
     // Interleave a caret movement and a drop in one event batch.
     try r.press_key(.left, .{});
     try drop(&r, inside, "/notes/my file.md");

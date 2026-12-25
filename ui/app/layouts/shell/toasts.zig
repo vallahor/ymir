@@ -629,7 +629,8 @@ fn base_y_min(ctx: *const Context) f32 {
 /// The highest top of a stack above an open card: the top inset of the window, or the tab bar.
 fn stack_top_y(ctx: *const Context) f32 {
     const inset = ctx.metrics.gap(.xxl);
-    const tabs = ctx.box_of(ctx.find_tag("center_tabs") orelse return inset) orelse return inset;
+    const bar_id = ctx.find_tag("center_tabs") orelse ctx.find_tag("title") orelse return inset;
+    const tabs = ctx.box_of(bar_id) orelse return inset;
     return @max(inset, tabs.y + tabs.height);
 }
 

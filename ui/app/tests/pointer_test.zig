@@ -152,7 +152,7 @@ test "sidebar Copy ID: copy the second session without opening it" {
     try screen.init(.pixels(.{ .width = 1000, .height = 600 }, 1));
     defer screen.deinit();
     try open_copy_menu(&screen);
-    const region_tags = .{ "sessions", "timeline", "prompt_card", "center_tabs" };
+    const region_tags = .{ "sessions", "timeline", "prompt_card", "title" };
     var regions: [region_tags.len]titan.metrics.Rect = undefined;
     inline for (region_tags, &regions) |tag, *region| {
         region.* = try screen.box(tag);

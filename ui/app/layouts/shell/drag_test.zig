@@ -104,7 +104,7 @@ test "popup drag: the right splitter widens the Diff panel past 800 up to the ce
     const edge: ui.event.Point = .{ .x = wide.x - 1, .y = 100 };
     try gesture(&t, edge, .{ .x = 10, .y = edge.y });
     _ = try t.settle(ctx, &app);
-    try std.testing.expectEqual(1236, ctx.box_of(ctx.find_tag("right_card").?).?.width);
+    try std.testing.expectEqual(1244, ctx.box_of(ctx.find_tag("right_card").?).?.width);
 }
 
 test "popup drag: pixel splitters grow the sidebar and shrink the right pane" {

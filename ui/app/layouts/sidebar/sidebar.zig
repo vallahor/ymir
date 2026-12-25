@@ -2622,13 +2622,40 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     const border: f32 = if (cells) @floatFromInt(ctx.metrics.border(.thin)) else 0;
     const width: titan.element.Sizing = if (cells) .grow else .{ .fixed = frame.width };
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("sidebar")
-        .flex_col().w(width).h(.grow).px(padding));
-    // The search row starts as far below the card's top as the list's rows are from its sides.
-    const top: f32 = if (cells) 0 else pad + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
-    try kit.Gap.put_h(ctx, @src(), top);
-    try draw_search(app, ctx, sizes, frame.width - 2 * pad);
-    const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
-    try kit.Gap.put_h(ctx, @src(), search_gap);
+        .flex_col().w(width).h(.grow));
+    const top_inset: f32 = if (!cells and ctx.title_inset > 0)
+        @round(ctx.metrics.line * 1.4)
+    else
+        0;
+    if (top_inset > 0) {
+        var drag_tree = elements.open(ctx);
+        const drag_id = try drag_tree.lower_id(ctx, div().at(@src()).w(.grow)
+            .h(.{ .fixed = top_inset }));
+        drag_tree.close();
+        ctx.window_drag(drag_id);
+    }
+    const hdr_h: f32 = if (cells)
+        sizes.search
+    else
+        @import("../shell/frame_layout.zig").Sizes.of(&ctx.metrics).title;
+    if (!cells) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var hdr_tree = elements.open(ctx);
+        const hdr = try hdr_tree.begin_and_close(ctx, div().at(@src()).tag("side_hdr")
+            .flex_row().w(.grow).h(.{ .fixed = hdr_h }).px(.sm).items_center()
+            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .overlay_border()
+            .border_sides(.{ .bottom = true, .top = false, .left = false, .right = false }));
+        const inner_w = frame.width - @as(f32, @floatFromInt(ctx.metrics.space(.sm) * 2));
+        try draw_search(app, ctx, sizes, inner_w);
+        hdr.end(ctx);
+    } else {
+        try draw_search(app, ctx, sizes, frame.width);
+    }
+    const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .flex_col().w(.grow).h(.grow).px(padding));
+    const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.xs));
+    if (search_gap > 0) try kit.Gap.put_h(ctx, @src(), search_gap);
     const controls_height =
         try draw_view_controls(app, ctx, frame.width - 2 * pad - border);
     const waiting_height = try draw_waiting_section(
@@ -2638,7 +2665,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         frame.width - 2 * pad - border,
         &waiting_list,
     );
-    const list_height = frame.height - top - search_gap - sizes.search -
+    const list_height = frame.height - top_inset - hdr_h - search_gap -
         controls_height - waiting_height - sizes.foot;
     if (list_height > 0) {
         try draw_list(app, ctx, sizes, .{
@@ -2649,6 +2676,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     }
     try titan.spacer(ctx, @src(), .none);
     try draw_foot(app, ctx, frame.width - 2 * pad - border);
+    body.end(ctx);
     column.end(ctx);
 }
 
@@ -3513,8 +3541,10 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
         const clip: RowClip = .of(y, height, frame.height);
         y += height;
         if (item.card and card == null) {
+            const has_pane_border = ctx.options.theme.rgba(.pane_border).a != 0;
             card = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_col()
-                .w(.{ .percent = 1 }).px(if (pixels) .sm else .none).bg(side_card_color(ctx))
+                .w(.{ .percent = 1 }).px(if (pixels) .sm else .none)
+                .bg(if (pixels and !has_pane_border) .none else side_card_color(ctx))
                 .rounded(if (pixels) .card else .round));
             if (at == first and card_lead > 0) try kit.Gap.put_h(ctx, @src(), card_lead);
         }
@@ -4216,6 +4246,12 @@ fn draw_session_body(
     defer tree.close();
     var row_el = kit.SideRow.new(id, hit, look).tag(tag)
         .gap(if (ctx.metrics.unit == .pixel) .none else .md);
+    if (selected and ctx.metrics.unit == .pixel) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        row_el = row_el.border(.thin).border_color(.accent)
+            .border_override(tokens.accent).overlay_border()
+            .border_sides(.{ .left = true, .right = false, .top = false, .bottom = false });
+    }
     if (parent_active and !look.hot and !look.cursor) {
         row_el = row_el.bg(.hover);
         if (ctx.metrics.unit == .pixel) {

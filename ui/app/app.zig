@@ -5178,9 +5178,13 @@ pub const App = struct {
         const chat = placed.item_rect(&app.dock, .chat, diff_view.Sizes.of(frame_metrics).strip);
         const cards_height = chat.height;
         const pixels = frame_metrics.unit == .pixel;
+        const inline_header = pixels and placed.cards.center > 0;
+        const show_center_tabs = app.current() != null and
+            (app.subagent_tab_count() > 0 or app.btw_tab());
         const cell_tab = !pixels and cards_height > 1;
         const tab_height: f32 = if (pixels)
-            diff_view.Sizes.of(frame_metrics).strip
+            (if (inline_header) sizes.title else 0) +
+                (if (show_center_tabs) diff_view.Sizes.of(frame_metrics).strip else 0)
         else
             @floatFromInt(@intFromBool(cell_tab));
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
@@ -5204,60 +5208,8 @@ pub const App = struct {
             .flow => app.popup_lines(popup, card_row),
         };
         try frame_layout.frame_begin(ctx, @src());
-        switch (try title_strip.draw(
-            ctx,
-            sizes,
-            app.crumbs(project_entries),
-            &app.panels,
-            app,
-            &app.crumb_menu,
-            &app.title_drag,
-        )) {
-            .none => {},
-            .toggle => |side| {
-                app.toggle_side(side);
-                ctx.refresh(@src());
-            },
-            .select => |choice| owner_choice = choice,
-            .session_menu => |btn_id| {
-                if (app.diff.launcher == .session and app.launcher_button == btn_id) {
-                    app.diff.launcher = .closed;
-                    app.header_session_menu_id = .none;
-                } else {
-                    app.diff.launcher = .session;
-                    app.launcher_button = btn_id;
-                    app.header_session_menu_id = btn_id;
-                }
-                ctx.refresh(@src());
-            },
-            .nav_back => app.nav_step(ctx, .back),
-            .nav_forward => app.nav_step(ctx, .forward),
-            .open_find => {
-                if (app.current() != null) {
-                    try timeline_view.Find.toggle(&app.view, ctx, &app.focus);
-                    ctx.refresh(@src());
-                }
-            },
-            .open_workflows => app.open_workflows(ctx),
-            .toggle_btw => {
-                if (app.current() != null) {
-                    app.ask(.{ .btw = .side });
-                    app.focus = .composer;
-                    ctx.refresh(@src());
-                }
-            },
-        }
-        if (app.diff.launcher == .session and app.header_session_menu_id != .none and
-            app.launcher_button == app.header_session_menu_id)
-        {
-            if (app.listed_session()) |cur_id| {
-                if (app.find_session(cur_id)) |cur_idx| {
-                    const origin: ?titan.metrics.Point = if (ctx.box_of(
-                        app.header_session_menu_id,
-                    )) |b| .{ .x = b.x, .y = b.y + b.height + 2 } else null;
-                    try sidebar.draw_session_menu_card(app, ctx, cur_idx, origin);
-                }
-            }
+        if (!inline_header) {
+            try app.draw_title_strip(ctx, sizes, project_entries, &owner_choice);
         }
         const timeline_height = @max(0, available - prompt_height - status_height);
         var ink_adjust: f32 = 0;
@@ -5292,6 +5244,10 @@ pub const App = struct {
             .above = above,
             .card_row = card_row,
             .body_height = pane_height,
+            .inline_header = inline_header,
+            .header_sizes = sizes,
+            .project_entries = project_entries,
+            .owner_choice = &owner_choice,
         } });
         try app.dock_drop(ctx, .main);
         frame_layout.cards_end(ctx);
@@ -5682,7 +5638,104 @@ pub const App = struct {
         card_row: ?u32,
         /// The height under the tab strip: a subagent's view fills it, with no composer.
         body_height: f32,
+        inline_header: bool = false,
+        header_sizes: ?frame_layout.Sizes = null,
+        project_entries: []const crumb_menu_file.ProjectEntry = &.{},
+        owner_choice: ?*?crumb_menu_file.Choice = null,
     };
+
+    fn draw_title_strip(
+        app: *App,
+        ctx: *Context,
+        sizes: frame_layout.Sizes,
+        project_entries: []const crumb_menu_file.ProjectEntry,
+        owner_choice: *?crumb_menu_file.Choice,
+    ) Error!void {
+        switch (try title_strip.draw(
+            ctx,
+            sizes,
+            app.crumbs(project_entries),
+            &app.panels,
+            app,
+            &app.crumb_menu,
+            &app.title_drag,
+        )) {
+            .none => {},
+            .toggle => |side| {
+                app.toggle_side(side);
+                ctx.refresh(@src());
+            },
+            .select => |choice| owner_choice.* = choice,
+            .session_menu => |btn_id| {
+                if (app.diff.launcher == .session and app.launcher_button == btn_id) {
+                    app.diff.launcher = .closed;
+                    app.header_session_menu_id = .none;
+                } else {
+                    app.diff.launcher = .session;
+                    app.launcher_button = btn_id;
+                    app.header_session_menu_id = btn_id;
+                }
+                ctx.refresh(@src());
+            },
+            .nav_back => app.nav_step(ctx, .back),
+            .nav_forward => app.nav_step(ctx, .forward),
+            .open_find => {
+                if (app.current() != null) {
+                    try timeline_view.Find.toggle(&app.view, ctx, &app.focus);
+                    ctx.refresh(@src());
+                }
+            },
+            .open_workflows => app.open_workflows(ctx),
+            .toggle_btw => {
+                if (app.current() != null) {
+                    app.ask(.{ .btw = .side });
+                    app.focus = .composer;
+                    ctx.refresh(@src());
+                }
+            },
+            .open_launcher => |btn_id| {
+                if (app.diff.launcher == .center and app.launcher_button == btn_id) {
+                    app.diff.launcher = .closed;
+                    app.launcher_button = .none;
+                } else {
+                    app.diff.launcher = .center;
+                    app.launcher_button = btn_id;
+                }
+                ctx.refresh(@src());
+            },
+        }
+        if (ctx.metrics.unit == .pixel and app.diff.launcher == .center and
+            app.subagent_tab_count() == 0 and !app.btw_tab())
+        {
+            const anchor = ctx.find_tag("center_plus") orelse app.launcher_button;
+            if (anchor != .none) {
+                if (try diff_view.draw_launcher_menu(
+                    &app.diff,
+                    ctx,
+                    .of(&ctx.metrics),
+                    .center,
+                    null,
+                    anchor,
+                    app,
+                    &app.terminals,
+                )) {
+                    if (!app.panels.shown(.right)) app.toggle_side(.right);
+                }
+            }
+        }
+        if (app.diff.launcher == .session and app.header_session_menu_id != .none and
+            app.launcher_button == app.header_session_menu_id)
+        {
+            if (app.listed_session()) |cur_id| {
+                if (app.find_session(cur_id)) |cur_idx| {
+                    const origin: ?titan.metrics.Point = if (ctx.box_of(
+                        app.header_session_menu_id,
+                    )) |b| .{ .x = b.x, .y = b.y + b.height + 2 } else null;
+                    try sidebar.draw_session_menu_card(app, ctx, cur_idx, origin);
+                }
+            }
+        }
+    }
 
     /// A subagent's view: its bar and its own timeline, read only. A subagent not read yet, or one
     /// with no rows, names why (src/gui/app_layout.odin:960-963).
@@ -6328,7 +6381,7 @@ pub const App = struct {
                 if (app.dock.split_of(step.node)) |joint| {
                     var options = nested;
                     options.direction = if (joint.axis == .horizontal) .row else .column;
-                    options.gap = .xs;
+                    options.gap = if (ctx.metrics.unit == .pixel) .none else .xs;
                     _ = try titan.box_begin(ctx, @src(), options);
                     assert(depth + 3 <= stack.len);
                     stack[depth] = .{ .node = step.node, .close = true };
@@ -7247,12 +7300,21 @@ pub const App = struct {
         const above = center.above;
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
+        if (center.inline_header) {
+            if (center.header_sizes) |hs| {
+                if (center.owner_choice) |oc| {
+                    try app.draw_title_strip(ctx, hs, center.project_entries, oc);
+                }
+            }
+        }
         if (try app.draw_page_tabs(ctx, center)) return frame_layout.card_end(ctx);
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         const before = app.active_subagent_tab();
         var flow: ?elements.Tree = null;
         if (pixels) {
-            if (app.current() != null) {
+            const show_center_tabs = app.current() != null and
+                (app.subagent_tab_count() > 0 or app.btw_tab());
+            if (show_center_tabs) {
                 const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
                 const underlined = before == null and !app.btw_active() and empty and
                     center.timeline_lines > center.flow_lines;
@@ -8236,6 +8298,10 @@ pub const App = struct {
 
     /// The popup in a layer (`modal`) or in a bordered box of the flow (`flow`).
     fn draw_popup(app: *App, ctx: *Context, popup: Popup, card_row: ?u32) Error!void {
+        if (popup == .card and (card_row == null or card_row.? >= app.timeline.row_count())) {
+            ctx.redo_frame(@src());
+            return;
+        }
         if (popup == .palette and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             if (app.palette.level == .models) {
                 if (try app.palette.draw_model_popup(ctx, &app.status)) |action| {

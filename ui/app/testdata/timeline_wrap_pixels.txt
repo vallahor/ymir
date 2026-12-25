@@ -1,102 +1,102 @@
 frame pixel 808x800
-rectangle 0,0 808x800 color=tab_bar radius=none tag=app
-rectangle 2,2 804x30 color=title_bar radius=none tag=title
-scissor_start 347.5,5 96x24
-text 351.5,9 88x16 role=ui color=strong "New session"
+rectangle 0,0 808x800 color=background radius=none tag=app
+scissor_start 0,0 208x800
+rectangle 0,0 208x800 color=surface radius=none
+rectangle 8,4 114x32 color=title_bar radius=round tag=side_search
+text 19,13 14x14 role=ui color=muted "⌕" icon=oct_search
+text 44,12 48x16 role=ui color=muted "Search"
+border 8,4 114x32 color=border_variant kind=thin radius=round width=1,1,1,1 tag=side_search
+text 129,13 14x14 role=ui color=muted "◉" icon=eye
+text 153,13 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 177,13 14x14 role=ui color=muted "✎" icon=square_pen
+border 0,0 208x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=side_hdr
+scissor_start 8,42 192x714
+text 23,51 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 48,50 140x16
+text 48,50 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 447.5,9 16x16 role=ui color=muted "⋯" icon=more
-rectangle 757,5 46x24 color=surface radius=group tag=panel_pair
-rectangle 759,7 20x20 color=selection radius=inner tag=toggle_side
-text 761,9 16x16 role=ui color=strong "◧" icon=panel_left
-text 783,9 16x16 role=ui color=muted "◨" icon=panel_right
-border 2,2 804x30 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
-scissor_start 2,32 208x766
-rectangle 2,34 208x764 color=surface radius=none
-rectangle 14,46 106x32 color=title_bar radius=round tag=side_search
-text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
-text 50,54 48x16 role=ui color=muted "Search"
-border 14,46 106x32 color=border_variant kind=thin radius=round width=1,1,1,1 tag=side_search
-text 127,55 14x14 role=ui color=muted "◉" icon=eye
-text 151,55 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 175,55 14x14 role=ui color=muted "✎" icon=square_pen
-scissor_start 10,84 192x670
-rectangle 10,84 192x148 color=background radius=card
-text 25,93 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
-scissor_start 50,92 140x16
-text 50,92 64x16 role=bold color=strong "Sessions"
+text 31,84 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 56,83 73x16
+text 56,83 72x16 role=medium color=text "Fix the …"
 scissor_end 0,0 0x0
-text 33,126 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,125 73x16
-text 58,125 72x16 role=medium color=text "Fix the …"
+text 139,84 49x14 role=small color=accent_text "running"
+rectangle 12,108 184x46 color=selection radius=round tag=session_1
+text 31,124 14x14 role=ui color=danger "△" icon=pyramid
+scissor_start 56,116 94x30
+text 56,116 88x16 role=medium color=strong "Please exp…"
+text 56,132 91x14 role=small color=muted "Failed: The …"
 scissor_end 0,0 0x0
-text 141,126 49x14 role=small color=accent_text "running"
-rectangle 14,150 184x46 color=selection radius=round tag=session_1
-text 33,166 14x14 role=ui color=danger "△" icon=pyramid
-scissor_start 58,158 94x30
-text 58,158 88x16 role=medium color=strong "Please exp…"
-text 58,174 91x14 role=small color=muted "Failed: The …"
-scissor_end 0,0 0x0
-text 162,166 28x14 role=small color=danger "idle"
-text 33,206 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,205 132x16
-text 58,205 112x16 role=medium color=text "Write the docs"
+text 160,124 28x14 role=small color=danger "idle"
+border 12,108 184x46 color=accent kind=thin radius=round width=1,0,0,0 tag=session_1
+text 31,164 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 56,163 132x16
+text 56,163 112x16 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 13,769 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 35,769 14x14 role=ui color=muted "⧉" icon=layers_2
-text 57,769 14x14 role=ui color=muted "◷" icon=timer
-text 79,769 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
-border 10,754 192x44 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
-border 2,34 208x764 color=border_variant kind=thin radius=none width=0,1,0,0
+text 11,771 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 33,771 14x14 role=ui color=muted "⧉" icon=layers_2
+text 55,771 14x14 role=ui color=muted "◷" icon=timer
+text 77,771 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+border 8,756 192x44 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
+border 0,0 208x800 color=border_variant kind=thin radius=none width=0,1,0,0
 scissor_end 0,0 0x0
-scissor_start 212,32 594x766
-rectangle 212,32 594x32 color=tab_bar radius=none tag=center_tabs
-rectangle 212,34 48x30 color=tab_active radius=round tag=main_tab
-text 222,41.5 28x14 role=small color=text "Main"
-text 266,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 212,64 594x734 color=background radius=card
-scissor_start 236,80 546x590
-rectangle 356,80 426x59 color=title_bar radius=bubble tag=user_bubble
-text 368,88 400x16 role=ui color=strong "Please explain why the timeline cuts long lines at"
-text 368,109.5 160x16 role=ui color=strong "the edge of the pane"
-border 356,80 426x59 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
-text 236,171.5 304x16 role=ui color=text "The view gives each line one row, so a"
-text 548,171.5 32x16 role=bold color=strong "long"
-text 580,171.5 80x16 role=ui color=text " line with"
-rectangle 668,173.5 98x17.5 color=text radius=chip
-text 673,174.25 88x16 role=mono color=text "inline code"
-text 236,193 440x16 role=ui color=text "ends at the edge of the pane and the last word is lost."
-text 240,227.25 8x16 role=ui color=muted "•"
-text 260,224.5 488x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines"
-text 260,246 112x16 role=ui color=text "under its text"
-text 236,277.5 544x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pa"
-text 236,299 16x16 role=ui color=text "ne"
-scissor_start 236,330.5 546x65.5
-rectangle 236,330.5 546x65.5 color=title_bar radius=card tag=markdown_fence
-text 250,364.5 512x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, "
+scissor_start 208,0 600x800
+rectangle 208,0 600x40 color=background radius=none tag=title
+rectangle 216,10 20x20 color=selection radius=inner tag=toggle_side
+text 218,12 16x16 role=ui color=strong "◧" icon=panel_left
+text 238,12 16x16 role=ui color=muted "‹" icon=chevron_left
+text 258,12 16x16 role=ui color=muted "›" icon=chevron_right
+scissor_start 278,8 96x24
+text 282,12 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 236,406 536x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of"
-text 236,427.5 72x16 role=ui color=danger "the reply"
-rectangle 236,449.25 66x18 color=input radius=round tag=retry_turn
-text 241,452.25 12x12 role=ui color=strong "↻" icon=refresh
-text 257,450.25 40x16 role=ui color=strong "Retry"
-border 236,449.25 66x18 color=border kind=thin radius=round width=1,1,1,1 tag=retry_turn
+text 376,12 16x16 role=ui color=muted "⋯" icon=more
+text 761,13 14x14 role=ui color=muted "+" icon=plus
+text 782,12 16x16 role=ui color=muted "◨" icon=panel_right
+border 208,0 600x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
+rectangle 208,40 600x760 color=background radius=none
+scissor_start 232,56 552x616
+rectangle 358,56 426x59 color=title_bar radius=bubble tag=user_bubble
+text 370,64 400x16 role=ui color=strong "Please explain why the timeline cuts long lines at"
+text 370,85.5 160x16 role=ui color=strong "the edge of the pane"
+border 358,56 426x59 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
+text 232,147.5 304x16 role=ui color=text "The view gives each line one row, so a"
+text 544,147.5 32x16 role=bold color=strong "long"
+text 576,147.5 80x16 role=ui color=text " line with"
+rectangle 664,149.5 98x17.5 color=text radius=chip
+text 669,150.25 88x16 role=mono color=text "inline code"
+text 232,169 440x16 role=ui color=text "ends at the edge of the pane and the last word is lost."
+text 236,203.25 8x16 role=ui color=muted "•"
+text 256,200.5 488x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines"
+text 256,222 112x16 role=ui color=text "under its text"
+text 232,253.5 552x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pan"
+text 232,275 8x16 role=ui color=text "e"
+scissor_start 232,306.5 552x65.5
+rectangle 232,306.5 552x65.5 color=title_bar radius=card tag=markdown_fence
+text 246,340.5 520x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, d"
+border 232,306.5 552x65.5 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
 scissor_end 0,0 0x0
-composer_hill 493,672 32x18
-text 502,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
-scissor_start 220,690 578x96
-rectangle 220,690 578x96 color=input radius=pill tag=prompt_card
-scissor_start 226,694 566x56
+text 232,382 536x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of"
+text 232,403.5 72x16 role=ui color=danger "the reply"
+rectangle 232,425.25 66x18 color=input radius=round tag=retry_turn
+text 237,428.25 12x12 role=ui color=strong "↻" icon=refresh
+text 253,426.25 40x16 role=ui color=strong "Retry"
+border 232,425.25 66x18 color=border kind=thin radius=round width=1,1,1,1 tag=retry_turn
 scissor_end 0,0 0x0
-scissor_start 220,750 578x36
-text 234,756 16x16 role=ui color=muted "&" icon=paperclip
-scissor_start 648,750 74x28
-text 656,757 56x14 role=small color=muted "Access ▾"
+composer_hill 492,674 32x18
+text 501,678 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
+scissor_start 216,692 584x96
+rectangle 216,692 584x96 color=input radius=card tag=prompt_card
+scissor_start 222,696 572x56
 scissor_end 0,0 0x0
-text 729,756 16x16 role=ui color=muted "♪" icon=mic
-rectangle 762,750 28x28 color=off radius=pill tag=send
-text 768,756 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 216,752 584x36
+text 230,758 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 650,752 74x28
+text 658,759 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-border 220,690 578x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+text 731,758 16x16 role=ui color=muted "♪" icon=mic
+rectangle 764,752 28x28 color=off radius=pill tag=send
+text 770,758 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+border 216,692 584x96 color=border kind=thin radius=card width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

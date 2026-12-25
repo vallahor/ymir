@@ -345,7 +345,7 @@ const DOC_PREVIEW_MARKDOWN =
 
 const DOC_PREVIEW_BASELINE_S1 =
     \\frame pixel 640x960
-    \\rectangle 0,0 640x960 color=background radius=card
+    \\rectangle 0,0 640x960 color=background radius=none
     \\scissor_start 0,0 640x960
     \\scissor_start 8,6 600x16
     \\text 8,6 48x16 role=ui color=muted "doc.md"
@@ -391,6 +391,7 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\text 22,411.5 16x16 role=ui color=muted "▯" icon=file
     \\text 22,436.5 144x16 role=mono color=text "const answer = 42;"
     \\text 22,456 112x16 role=mono color=text "return answer;"
+    \\border 8,402.5 624x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 8,497.5 164x100.5 color=surface radius=round
     \\rectangle 8,497.5 164x33.5 color=raised radius=round
@@ -431,7 +432,7 @@ const DOC_PREVIEW_BASELINE_S1 =
 
 const DOC_PREVIEW_BASELINE_S2 =
     \\frame pixel 1280x1920
-    \\rectangle 0,0 1280x1920 color=background radius=card
+    \\rectangle 0,0 1280x1920 color=background radius=none
     \\scissor_start 0,0 1280x1920
     \\scissor_start 16,20 1200x16
     \\text 16,20 48x16 role=ui color=muted "doc.md"
@@ -477,6 +478,7 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\text 44,823 32x32 role=ui color=muted "▯" icon=file
     \\text 44,873 144x16 role=mono color=text "const answer = 42;"
     \\text 44,912 112x16 role=mono color=text "return answer;"
+    \\border 16,805 1248x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 16,995 216x201 color=surface radius=round
     \\rectangle 16,995 216x67 color=raised radius=round

@@ -1,154 +1,169 @@
 frame pixel 800x720
-rectangle 0,0 800x720 color=tab_bar radius=none tag=app
-rectangle 2,2 796x30 color=title_bar radius=none tag=title
-scissor_start 343.5,5 96x24
-text 347.5,9 88x16 role=ui color=strong "New session"
+rectangle 0,0 800x720 color=background radius=none tag=app
+scissor_start 0,0 208x720
+rectangle 0,0 208x720 color=surface radius=none
+rectangle 8,4 114x32 color=title_bar radius=round tag=side_search
+text 19,13 14x14 role=ui color=muted "⌕" icon=oct_search
+text 44,12 48x16 role=ui color=muted "Search"
+border 8,4 114x32 color=border_variant kind=thin radius=round width=1,1,1,1 tag=side_search
+text 129,13 14x14 role=ui color=muted "◉" icon=eye
+text 153,13 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 177,13 14x14 role=ui color=muted "✎" icon=square_pen
+border 0,0 208x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=side_hdr
+scissor_start 8,42 192x634
+text 23,51 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 48,50 140x16
+text 48,50 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 443.5,9 16x16 role=ui color=muted "⋯" icon=more
-rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
-rectangle 751,7 20x20 color=selection radius=inner tag=toggle_side
-text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
-text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
-border 2,2 796x30 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
-scissor_start 2,32 208x686
-rectangle 2,34 208x684 color=surface radius=none
-rectangle 14,46 106x32 color=title_bar radius=round tag=side_search
-text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
-text 50,54 48x16 role=ui color=muted "Search"
-border 14,46 106x32 color=border_variant kind=thin radius=round width=1,1,1,1 tag=side_search
-text 127,55 14x14 role=ui color=muted "◉" icon=eye
-text 151,55 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 175,55 14x14 role=ui color=muted "✎" icon=square_pen
-scissor_start 10,84 192x590
-rectangle 10,84 192x132 color=background radius=card
-text 25,93 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
-scissor_start 50,92 140x16
-text 50,92 64x16 role=bold color=strong "Sessions"
+text 31,84 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 56,83 73x16
+text 56,83 72x16 role=medium color=text "Fix the …"
 scissor_end 0,0 0x0
-text 33,126 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,125 73x16
-text 58,125 72x16 role=medium color=text "Fix the …"
+text 139,84 49x14 role=small color=accent_text "running"
+rectangle 12,108 184x30 color=selection radius=round tag=session_1
+text 31,116 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 56,115 94x16
+text 56,115 88x16 role=medium color=strong "New session"
 scissor_end 0,0 0x0
-text 141,126 49x14 role=small color=accent_text "running"
-rectangle 14,150 184x30 color=selection radius=round tag=session_1
-text 33,158 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,157 94x16
-text 58,157 88x16 role=medium color=strong "New session"
-scissor_end 0,0 0x0
-text 162,158 28x14 role=small color=faint "idle"
-text 33,190 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,189 132x16
-text 58,189 112x16 role=medium color=text "Write the docs"
+text 160,116 28x14 role=small color=faint "idle"
+border 12,108 184x30 color=accent kind=thin radius=round width=1,0,0,0 tag=session_1
+text 31,148 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 56,147 132x16
+text 56,147 112x16 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 13,689 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 35,689 14x14 role=ui color=muted "⧉" icon=layers_2
-text 57,689 14x14 role=ui color=muted "◷" icon=timer
-text 79,689 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
-border 10,674 192x44 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
-border 2,34 208x684 color=border_variant kind=thin radius=none width=0,1,0,0
+text 11,691 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 33,691 14x14 role=ui color=muted "⧉" icon=layers_2
+text 55,691 14x14 role=ui color=muted "◷" icon=timer
+text 77,691 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+border 8,676 192x44 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
+border 0,0 208x720 color=border_variant kind=thin radius=none width=0,1,0,0
 scissor_end 0,0 0x0
-scissor_start 212,32 586x686
-rectangle 212,32 586x32 color=tab_bar radius=none tag=center_tabs
-rectangle 212,34 48x30 color=tab_active radius=round tag=main_tab
-text 222,41.5 28x14 role=small color=text "Main"
-text 266,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 212,64 586x654 color=background radius=card
-scissor_start 236,80 538x510
-text 240,84.75 16x16 role=ui color=muted "‹" icon=chevron_left
-text 264,84.75 144x16 role=ui color=muted "Hide Work · 1 tool"
-text 759,84.75 16x16 role=ui color=muted "▾" icon=chevron_down
-rectangle 236,105.5 538x21.5 color=bubble radius=round
-text 244,108.25 16x16 role=ui color=success "ϟ" icon=zap
-text 268,108.25 48x16 role=ui color=tool "Script"
-scissor_start 320,108.25 384x16
-text 320,108.25 96x16 role=ui color=strong "Edited a.zig"
+scissor_start 208,0 592x720
+rectangle 208,0 592x40 color=background radius=none tag=title
+rectangle 216,10 20x20 color=selection radius=inner tag=toggle_side
+text 218,12 16x16 role=ui color=strong "◧" icon=panel_left
+text 238,12 16x16 role=ui color=muted "‹" icon=chevron_left
+text 258,12 16x16 role=ui color=muted "›" icon=chevron_right
+scissor_start 278,8 96x24
+text 282,12 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 708,109.25 42x14 role=small color=muted "1 call" tag=script_count
-text 754,108.25 16x16 role=ui color=muted "▾" icon=chevron_down
-border 236,105.5 538x21.5 color=border kind=thin radius=round width=1,1,1,1
-text 256,141 12x12 role=ui color=muted "▾" icon=chevron_down
-scissor_start 270,139 448x16
-text 270,139 32x16 role=ui color=muted "Code"
+text 376,12 16x16 role=ui color=muted "⋯" icon=more
+text 753,13 14x14 role=ui color=muted "+" icon=plus
+text 774,12 16x16 role=ui color=muted "◨" icon=panel_right
+border 208,0 592x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
+rectangle 208,40 592x680 color=background radius=none
+scissor_start 232,56 544x536
+rectangle 232,58 544x21.5 color=code radius=none
+text 236,60.75 16x16 role=ui color=muted "‹" icon=chevron_left
+text 260,60.75 144x16 role=ui color=muted "Hide Work · 1 tool"
+text 761,60.75 16x16 role=ui color=muted "▾" icon=chevron_down
+border 232,58 544x21.5 color=border kind=thin radius=none width=1,1,0,0
+rectangle 232,81.5 544x21.5 color=bubble radius=none
+text 240,84.25 16x16 role=ui color=success "ϟ" icon=zap
+text 264,84.25 48x16 role=ui color=tool "Script"
+scissor_start 316,84.25 390x16
+text 316,84.25 96x16 role=ui color=strong "Edited a.zig"
 scissor_end 0,0 0x0
-scissor_start 236,163 538x199.5
-rectangle 236,163 538x199.5 color=title_bar radius=card tag=markdown_fence
-text 250,175 176x16 role=mono color=text "-- rename in two files" code=comment
-text 250,194.5 40x16 role=mono color=text "local" code=keyword
-text 298,194.5 64x16 role=mono color=text "paths = "
-text 362,194.5 8x16 role=mono color=text "{" code=punct_bracket
-text 370,194.5 56x16 role=mono color=text "\"a.zig\"" code=string
-text 426,194.5 16x16 role=mono color=text ", "
-text 442,194.5 56x16 role=mono color=text "'b.zig'" code=string
-text 498,194.5 8x16 role=mono color=text "}" code=punct_bracket
-text 250,214 24x16 role=mono color=text "for" code=keyword_control
-text 282,214 32x16 role=mono color=text "i = "
-text 314,214 8x16 role=mono color=text "1" code=number
-text 322,214 72x16 role=mono color=text ", #paths "
-text 394,214 16x16 role=mono color=text "do" code=keyword_control
-text 266,233.5 32x16 role=mono color=text "edit" code=function
-text 298,233.5 192x16 role=mono color=text "{path = paths[i], old = "
-text 490,233.5 24x16 role=mono color=text "\"x\"" code=string
-text 514,233.5 64x16 role=mono color=text ", new = "
-text 578,233.5 24x16 role=mono color=text "[[y" code=string
-text 250,253 24x16 role=mono color=text "z]]" code=string
-text 274,253 8x16 role=mono color=text "}"
-text 250,272.5 24x16 role=mono color=text "end" code=keyword
-text 250,292 104x16 role=mono color=text "--[==[ a long" code=comment
-text 250,311.5 96x16 role=mono color=text "comment ]==]" code=comment
-text 354,311.5 48x16 role=mono color=text "return" code=keyword_control
-text 410,311.5 32x16 role=mono color=text "0x1F" code=number
-text 450,311.5 16x16 role=mono color=text "+ "
-text 466,311.5 40x16 role=mono color=text "2.5e3" code=number
-text 250,331 32x16 role=mono color=text "text" code=function
-text 282,331 8x16 role=mono color=text "("
-text 290,331 48x16 role=mono color=text "\"done\"" code=string
-text 338,331 8x16 role=mono color=text ")"
+text 710,85.25 42x14 role=small color=muted "1 call" tag=script_count
+text 756,84.25 16x16 role=ui color=muted "▾" icon=chevron_down
+border 232,81.5 544x21.5 color=border kind=thin radius=none width=1,1,1,1
+rectangle 232,111 544x24 color=code radius=none
+text 252,117 12x12 role=ui color=muted "▾" icon=chevron_down
+scissor_start 266,115 454x16
+text 266,115 32x16 role=ui color=muted "Code"
 scissor_end 0,0 0x0
-text 256,374.5 12x12 role=ui color=muted "›" icon=chevron_right
-scissor_start 270,372.5 504x16
-text 270,372.5 144x16 role=ui color=muted "Executed calls (1)"
+border 232,111 544x24 color=border kind=thin radius=none width=1,1,0,0
+scissor_start 232,139 544x199.5
+rectangle 232,139 544x199.5 color=title_bar radius=card tag=markdown_fence
+text 246,151 176x16 role=mono color=text "-- rename in two files" code=comment
+text 246,170.5 40x16 role=mono color=text "local" code=keyword
+text 294,170.5 64x16 role=mono color=text "paths = "
+text 358,170.5 8x16 role=mono color=text "{" code=punct_bracket
+text 366,170.5 56x16 role=mono color=text "\"a.zig\"" code=string
+text 422,170.5 16x16 role=mono color=text ", "
+text 438,170.5 56x16 role=mono color=text "'b.zig'" code=string
+text 494,170.5 8x16 role=mono color=text "}" code=punct_bracket
+text 246,190 24x16 role=mono color=text "for" code=keyword_control
+text 278,190 32x16 role=mono color=text "i = "
+text 310,190 8x16 role=mono color=text "1" code=number
+text 318,190 72x16 role=mono color=text ", #paths "
+text 390,190 16x16 role=mono color=text "do" code=keyword_control
+text 262,209.5 32x16 role=mono color=text "edit" code=function
+text 294,209.5 192x16 role=mono color=text "{path = paths[i], old = "
+text 486,209.5 24x16 role=mono color=text "\"x\"" code=string
+text 510,209.5 64x16 role=mono color=text ", new = "
+text 574,209.5 24x16 role=mono color=text "[[y" code=string
+text 246,229 24x16 role=mono color=text "z]]" code=string
+text 270,229 8x16 role=mono color=text "}"
+text 246,248.5 24x16 role=mono color=text "end" code=keyword
+text 246,268 104x16 role=mono color=text "--[==[ a long" code=comment
+text 246,287.5 96x16 role=mono color=text "comment ]==]" code=comment
+text 350,287.5 48x16 role=mono color=text "return" code=keyword_control
+text 406,287.5 32x16 role=mono color=text "0x1F" code=number
+text 446,287.5 16x16 role=mono color=text "+ "
+text 462,287.5 40x16 role=mono color=text "2.5e3" code=number
+text 246,307 32x16 role=mono color=text "text" code=function
+text 278,307 8x16 role=mono color=text "("
+text 286,307 48x16 role=mono color=text "\"done\"" code=string
+text 334,307 8x16 role=mono color=text ")"
+border 232,139 544x199.5 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
 scissor_end 0,0 0x0
-text 256,403.25 16x16 role=ui color=faint "●" icon=dot
-text 276,404.25 42x14 role=small color=muted "Edited"
-text 322,404.25 35x14 role=small color=faint_text "a.zig"
-text 256,422 120x16 role=mono color=faint "@@ -1,1 +1,2 @@"
-rectangle 236,443.5 538x21.5 color=diff_remove radius=none
-rectangle 236,443.5 2x21.5 color=danger radius=none
-text 256,443.5 8x16 role=mono color=danger "-"
-text 272,443.5 8x16 role=mono color=text "x"
-rectangle 236,465 538x21.5 color=diff_add radius=none
-rectangle 236,465 2x21.5 color=success radius=none
-text 256,465 8x16 role=mono color=success "+"
-text 272,465 8x16 role=mono color=text "y"
-rectangle 236,486.5 538x21.5 color=diff_add radius=none
-rectangle 236,486.5 2x21.5 color=success radius=none
-text 256,486.5 8x16 role=mono color=success "+"
-text 272,486.5 8x16 role=mono color=text "z"
-text 256,514 12x12 role=ui color=muted "▾" icon=chevron_down
-scissor_start 270,512 448x16
-text 270,512 48x16 role=ui color=muted "Output"
+rectangle 232,344.5 544x24 color=code radius=none
+text 252,350.5 12x12 role=ui color=muted "›" icon=chevron_right
+scissor_start 266,348.5 510x16
+text 266,348.5 144x16 role=ui color=muted "Executed calls (1)"
 scissor_end 0,0 0x0
-scissor_start 236,536 538x43.5
-rectangle 236,536 538x43.5 color=title_bar radius=card tag=tool_output
-text 250,548 32x16 role=mono color=muted "done"
+border 232,344.5 544x24 color=border kind=thin radius=none width=1,1,0,0
+rectangle 232,376.5 544x21.5 color=code radius=none
+text 252,379.25 16x16 role=ui color=faint "●" icon=dot
+text 272,380.25 42x14 role=small color=muted "Edited"
+text 318,380.25 35x14 role=small color=faint_text "a.zig"
+border 232,376.5 544x21.5 color=border kind=thin radius=none width=1,1,0,0
+rectangle 232,398 544x21.5 color=code radius=none
+text 252,398 120x16 role=mono color=faint "@@ -1,1 +1,2 @@"
+border 232,398 544x21.5 color=border kind=thin radius=none width=1,1,0,0
+rectangle 232,419.5 544x21.5 color=diff_remove radius=none
+rectangle 232,419.5 2x21.5 color=danger radius=none
+text 252,419.5 8x16 role=mono color=danger "-"
+text 268,419.5 8x16 role=mono color=text "x"
+border 232,419.5 544x21.5 color=border kind=thin radius=none width=1,1,0,0
+rectangle 232,441 544x21.5 color=diff_add radius=none
+rectangle 232,441 2x21.5 color=success radius=none
+text 252,441 8x16 role=mono color=success "+"
+text 268,441 8x16 role=mono color=text "y"
+border 232,441 544x21.5 color=border kind=thin radius=none width=1,1,0,0
+rectangle 232,462.5 544x21.5 color=diff_add radius=none
+rectangle 232,462.5 2x21.5 color=success radius=none
+text 252,462.5 8x16 role=mono color=success "+"
+text 268,462.5 8x16 role=mono color=text "z"
+border 232,462.5 544x21.5 color=border kind=thin radius=none width=1,1,0,0
+rectangle 232,484 544x24 color=code radius=none
+text 252,490 12x12 role=ui color=muted "▾" icon=chevron_down
+scissor_start 266,488 454x16
+text 266,488 48x16 role=ui color=muted "Output"
+scissor_end 0,0 0x0
+border 232,484 544x24 color=border kind=thin radius=none width=1,1,0,0
+scissor_start 232,512 544x43.5
+rectangle 232,512 544x43.5 color=title_bar radius=card tag=tool_output
+text 246,524 32x16 role=mono color=muted "done"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-composer_hill 489,592 32x18
-text 498,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
-scissor_start 220,610 570x96
-rectangle 220,610 570x96 color=input radius=pill tag=prompt_card
-scissor_start 226,614 558x56
+composer_hill 488,594 32x18
+text 497,598 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
+scissor_start 216,612 576x96
+rectangle 216,612 576x96 color=input radius=card tag=prompt_card
+scissor_start 222,616 564x56
 scissor_end 0,0 0x0
-scissor_start 220,670 570x36
-text 234,676 16x16 role=ui color=muted "&" icon=paperclip
-scissor_start 640,670 74x28
-text 648,677 56x14 role=small color=muted "Access ▾"
+scissor_start 216,672 576x36
+text 230,678 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 642,672 74x28
+text 650,679 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-text 721,676 16x16 role=ui color=muted "♪" icon=mic
-rectangle 754,670 28x28 color=off radius=pill tag=send
-text 760,676 16x16 role=ui color=surface "↑" icon=arrow_up
+text 723,678 16x16 role=ui color=muted "♪" icon=mic
+rectangle 756,672 28x28 color=off radius=pill tag=send
+text 762,678 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
-border 220,610 570x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+border 216,612 576x96 color=border kind=thin radius=card width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

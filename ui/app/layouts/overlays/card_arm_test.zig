@@ -92,7 +92,7 @@ test "app card: arrival takes neither y nor Enter; a later Tab and decision work
         try s.receive(opened);
         try s.frame();
         try s.expect_quiet();
-        const regions = .{ "card_reason", "card_body", "prompt_card", "session_0", "main_tab" };
+        const regions = .{ "card_reason", "card_body", "prompt_card", "session_0", "title" };
         inline for (regions) |tag| try testing.expect(s.ctx.find_tag(tag) != null);
         try s.renderer.type_char('n');
         try s.renderer.paste("ignored");

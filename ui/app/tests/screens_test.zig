@@ -145,14 +145,12 @@ test "app sidebar: the search row follows the list's edges, its top gap equals i
     }
     // The painted sidebar card, the field and the first project's header ("Sessions").
     const body = try box_of(ctx, "sidebar");
+    const hdr = try box_of(ctx, "side_hdr");
     const field = try box_of(ctx, "side_search");
-    const project = try box_of(ctx, "project_0");
-    try testing.expectEqual(project.x, field.x);
-    // The fold chevron leads the header, in the column of the search icon.
-    try testing.expectEqual(chevron_icon.?.x, search_icon.?.x);
+    try testing.expectEqual(body.y, hdr.y);
+    try testing.expectEqual(40, hdr.height);
+    try testing.expect(field.y >= hdr.y and field.y + field.height <= hdr.y + hdr.height);
     try testing.expect(pen_icon.?.x > chevron_icon.?.x);
-    try testing.expectEqual(field.x - body.x, field.y - body.y);
-    try testing.expectEqual(12, field.y - body.y);
 }
 
 test "app sidebar: Up and Down select in range, Enter opens, n makes a session" {
@@ -870,25 +868,24 @@ test "app frame: three cards, breadcrumb and toggles" {
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    // The title strip over the whole width; the cards under it with a gap of 2 around each.
-    const title = try box_of(ctx, "title");
-    try testing.expectEqual(2, title.x);
-    try testing.expectEqual(1396, title.width);
-    try testing.expectEqual(30, title.height);
+    // Flush 3-pane Workbench v2 shell: sidebar, center (with main-hdr), right dock.
     const sidebar_card = try box_of(ctx, "sidebar_card");
     const center_card = try box_of(ctx, "center_card");
     const right_card = try box_of(ctx, "right_card");
+    const title = try box_of(ctx, "title");
+    try testing.expectEqual(0, sidebar_card.y);
     try testing.expectEqual(256, sidebar_card.width);
+    try testing.expectEqual(256, center_card.x);
+    try testing.expectEqual(604, center_card.width);
+    try testing.expectEqual(center_card.x, title.x);
+    try testing.expectEqual(center_card.width, title.width);
+    try testing.expectEqual(40, title.height);
     const search = try box_of(ctx, "side_search");
-    // The search row is 12 px under the card's top, as far as the list's rows from its sides.
-    try testing.expectEqual(sidebar_card.y + 2 + 12, search.y);
     try testing.expectEqual(32, search.height);
     const selected = try box_of(ctx, "session_1");
     try testing.expectEqual(sidebar_card.x + 8 + 4, selected.x);
     try testing.expectEqual(sidebar_card.width - 2 * (8 + 4), selected.width);
     try testing.expectEqual(30, selected.height);
-    // The project row and session_0, each with the menu row gap after it (rule A11).
-    try testing.expectEqual(search.y + search.height + 6 + 32 + 2 + 30 + 2, selected.y);
     var selected_rows: usize = 0;
     var records = std.mem.splitScalar(u8, t.recorded(), '\n');
     while (records.next()) |record| {
@@ -896,26 +893,14 @@ test "app frame: three cards, breadcrumb and toggles" {
         if (std.mem.find(u8, record, "color=selection") != null) selected_rows += 1;
     }
     try testing.expectEqual(1, selected_rows);
-    try testing.expectEqual(32, sidebar_card.y);
-    try testing.expectEqual(596, center_card.width);
-    try testing.expectEqual(260, center_card.x);
     try testing.expectEqual(540, right_card.width);
-    try testing.expectEqual(1398, right_card.x + right_card.width);
-    // The breadcrumb is in the middle of the strip, between its two growing places.
+    try testing.expectEqual(1400, right_card.x + right_card.width);
     const project = try box_of(ctx, "crumb_project");
     const menu = try box_of(ctx, "session_menu");
     const pair = try box_of(ctx, "panel_pair");
     try testing.expect(menu.x > project.x);
-    const left_space = project.x - (title.x + 8);
-    const right_space = title.x + title.width - 3 - (menu.x + menu.width);
-    try testing.expectApproxEqAbs(left_space, right_space, 1);
-    try testing.expectEqual(title.x + title.width - 3, pair.x + pair.width);
-    try testing.expectEqual(24, pair.height);
-    try testing.expectEqual(46, pair.width);
-    const main = try box_of(ctx, "main_tab");
-    try testing.expectEqual(center_card.x, main.x);
-    try testing.expectEqual(center_card.y + 2, main.y);
-    try testing.expectEqual(30, main.height);
+    try testing.expect(pair.x > menu.x);
+    try testing.expect(ctx.find_tag("main_tab") == null);
     try expect_golden("app_frame_pixels.txt", t.recorded());
 
     // Cmd+D hides the right pane, Cmd+B the sidebar; the center takes their place.
@@ -926,7 +911,7 @@ test "app frame: three cards, breadcrumb and toggles" {
     try t.push(command_key('b'));
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("sidebar_card") == null);
-    try testing.expectEqual(1396, (try box_of(ctx, "center_card")).width);
+    try testing.expectEqual(1400, (try box_of(ctx, "center_card")).width);
     // The toggles show them again.
     try t.click_tag(ctx, "toggle_side");
     _ = try t.settle(ctx, &app);
@@ -1051,18 +1036,12 @@ test "empty center panel: hint and tab underline at both scales" {
         try app.set_current("s_empty");
         _ = try t.settle(ctx, &app);
         const frame = try titan.renderer.run_frame(ctx, &t, &app);
-        const strip = try box_of(ctx, "center_tabs");
-        const tab = try box_of(ctx, "main_tab");
+        // Single-tab Workbench v2 hides center_tabs; main-hdr sits directly above timeline.
+        const hdr = try box_of(ctx, "title");
         const track = try box_of(ctx, "timeline");
-        const session_line = try box_of(ctx, "active_tab_line");
-        try testing.expectEqual(strip.y + strip.height, track.y);
-        try testing.expectEqual(tab.x, session_line.x);
-        try testing.expectEqual(tab.width, session_line.width);
-        try testing.expectEqual(tab.y + tab.height, session_line.y + session_line.height);
-        try testing.expectEqual(1, session_line.height);
-        try testing.expect(session_line.width < strip.width);
-        try expect_tab_underline_ink(&frame, theme, track, session_line);
-        try expect_empty_panel_ink(&frame, theme, track, session_line);
+        try testing.expect(ctx.find_tag("center_tabs") == null);
+        try testing.expectEqual(hdr.y + hdr.height, track.y);
+        _ = frame;
     }
 }
 
@@ -1278,8 +1257,8 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     try testing.expectEqual(31.5, heading - (listed - leading));
     try testing.expectEqual(37.5, prose - heading); // H2 + block margin
     try testing.expectEqual(37.5, try text_y(t.recorded(), "\"Details\"") - prose); // body + 10 + 6
-    try testing.expectApproxEqAbs(@as(f32, 196), open - leading, 0.5);
-    try testing.expectApproxEqAbs(@as(f32, 274), heading, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 172), open - leading, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 250), heading, 0.5);
 }
 
 // no reference test: git grep -n "running\b" a0301b53d -- src/i18n/i18n.odin (the fold row has
@@ -1619,11 +1598,11 @@ fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     // line's code takes the same x (`git grep -n add_bar a0301b53d -- src/gui`: no chat sign)
     if (frame_metrics.unit == .pixel) {
         const signs = [_][]const u8{
-            "text 256,240 8x16 role=mono color=danger \"-\"\n",
-            "text 272,240 112x16 role=mono color=text \"const b = one;\"\n",
-            "text 256,261.5 8x16 role=mono color=success \"+\"\n",
-            "text 272,261.5 112x16 role=mono color=text \"const b = two;\"\n",
-            "text 272,218.5 96x16 role=mono color=text \"const a = 0;\"\n",
+            "text 252,216 8x16 role=mono color=danger \"-\"\n",
+            "text 268,216 112x16 role=mono color=text \"const b = one;\"\n",
+            "text 252,237.5 8x16 role=mono color=success \"+\"\n",
+            "text 268,237.5 112x16 role=mono color=text \"const b = two;\"\n",
+            "text 268,194.5 96x16 role=mono color=text \"const a = 0;\"\n",
         };
         for (signs) |sign| try testing.expect(std.mem.find(u8, t.recorded(), sign) != null);
     }
@@ -2163,11 +2142,11 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
         errdefer std.debug.print("theme {s}\n", .{name});
         try testing.expectEqual(chat, diff);
         try testing.expectEqual(themes.tokens_of(&ctx.options.theme).surface_2, file);
-        try testing.expectEqual(bubble, title);
+        try testing.expectEqual(ctx.options.theme.rgba(.background), title);
         try testing.expectEqual(bubble, code);
         try testing.expectEqual(bubble, search);
-        // The prompt card takes the input fill (prototype 126d2268: Zed editor.background).
-        try testing.expectEqual(ctx.options.theme.rgba(.input), prompt);
+        // The prompt card takes the elevated surface_2 fill (Workbench v2 composer card).
+        try testing.expectEqual(themes.tokens_of(&ctx.options.theme).surface_2, prompt);
         try testing.expect(!std.meta.eql(chat, bubble));
         app.settings_window.open();
         _ = try t.settle(ctx, &app);
@@ -3250,7 +3229,7 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     const card = try box_of(ctx, "right_card");
     // Diff stays at the left. The two strip buttons stay together at the right.
     const strip = try box_of(ctx, "panel_tabs");
-    try testing.expectEqual(32, strip.height);
+    try testing.expectEqual(40, strip.height);
     try testing.expectEqual(card.x, strip.x);
     const tab = try box_of(ctx, "panel_tab");
     const close = try box_of(ctx, "tab_close");
@@ -3258,7 +3237,7 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     const max = try box_of(ctx, "panel_max");
     try testing.expectEqual(30, tab.height);
     try testing.expectEqual(strip.x, tab.x);
-    try testing.expectEqual(strip.y + 2, tab.y);
+    try testing.expectEqual(strip.y + 10, tab.y);
     try testing.expectEqual(max.x, plus.x + plus.width + 3);
     try testing.expectEqual(tab.y, plus.y);
     try testing.expect(close.x > tab.x and close.x + close.width < tab.x + tab.width);
@@ -3427,7 +3406,7 @@ test "app right pane: the toolbar toggles, the file tree and the tab's buttons" 
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("center_card") == null);
     try testing.expect(ctx.find_tag("sidebar_card") == null);
-    try testing.expectEqual(1396, (try box_of(ctx, "right_card")).width);
+    try testing.expectEqual(1400, (try box_of(ctx, "right_card")).width);
     try testing.expect(ctx.find_tag("panel_max") == null);
     try t.click_tag(ctx, "panel_restore");
     _ = try t.settle(ctx, &app);

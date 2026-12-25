@@ -580,7 +580,7 @@ test "ask card: arrow reveals clipped option and SQL preview emits keyword token
     try screen.init();
     defer screen.deinit();
     // Low enough that the second option has no room above the buttons.
-    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 440 }, 1);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 410 }, 1);
     try screen.apply(LONG_SQL);
 
     try testing.expect(screen.shows("CREATE"));
@@ -979,11 +979,11 @@ test "ask card: only the notices that fit above a tall card show, and the older 
     try screen.settle();
     // There is no room between the tab bar and the card: all wait.
     try testing.expect(screen.ctx.find_tag("toast") == null);
-    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 640 }, 1);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 634 }, 1);
     try screen.settle();
     const tall = try rect_of(&screen, "card");
     const above = try rect_of(&screen, "toast");
-    const tabs = try rect_of(&screen, "center_tabs");
+    const tabs = try rect_of(&screen, "title");
     try testing.expectEqual(tall.y - 8, above.y + 2 * above.height + 8);
     try testing.expect(above.y >= tabs.y + tabs.height);
     try testing.expect(screen.shows("The build is ready"));
@@ -1046,7 +1046,7 @@ test "ask card: the notices above a tall card never cover the tab bar" {
     while (height <= 900) : (height += 20) {
         screen.t.frame_metrics = .pixels(.{ .width = 900, .height = height }, 1);
         try screen.settle();
-        const strip = try rect_of(&screen, "center_tabs");
+        const strip = try rect_of(&screen, "title");
         const id = screen.ctx.find_tag("toast") orelse continue;
         const toast = screen.ctx.box_of(id) orelse return error.TagNotFound;
         shown += 1;

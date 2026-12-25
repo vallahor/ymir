@@ -239,7 +239,7 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     const parent = try arena.dupe(u8, app.session_id(0));
     try link.open(&app, &client, arena, parent);
     _ = try t.settle(ctx, &app);
-    try testing.expect(ctx.find_tag("main_tab") != null);
+    try testing.expect(ctx.find_tag("main_tab") == null);
     try testing.expect(ctx.find_tag("btw_tab") == null);
     try testing.expect(app.is_current(0));
 

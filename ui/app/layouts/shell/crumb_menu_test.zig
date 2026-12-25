@@ -105,7 +105,7 @@ test "subagent breadcrumb: pick the second subagent and return to Main without m
     // Main closes the unpinned subagent tab (user decision 2026-12-02).
     try testing.expectEqual(0, s.app.subagent_tab_count());
     try s.expect_text("\"Main\" tag=crumb_owner");
-    try s.expect_text("color=tab_active radius=round tag=main_tab");
+    try testing.expect(s.ctx.find_tag("main_tab") == null);
     try testing.expect(s.ctx.find_tag("prompt") != null);
     try testing.expectEqualStrings("root", s.app.current().?);
     for (&regions, boxes) |tag, rect| try testing.expectEqual(rect, try s.box(tag));
@@ -245,6 +245,8 @@ test "title strip: the title inset moves the breadcrumb past the buttons; the em
     var s: Screen = undefined;
     try s.init(&.{});
     defer s.deinit();
+    // Hide the sidebar so macOS window buttons sit in main-hdr's left inset.
+    try s.click("toggle_side");
     const before = try s.box("crumb_session");
     s.t.inset = 120;
     s.ctx.refresh(@src());
@@ -255,17 +257,14 @@ test "title strip: the title inset moves the breadcrumb past the buttons; the em
     const pair = try s.box("panel_pair");
     try testing.expect(session.x > before.x);
     const rects = s.t.drag.slice();
-    try testing.expectEqual(3, rects.len);
-    // The left part: from the window's left edge past the inset, up to the first crumb.
+    try testing.expectEqual(2, rects.len);
+    // The left inset drags the window past the traffic lights; the middle drags past crumbs.
     try testing.expectEqual(title.x, rects[0].x);
     try testing.expect(rects[0].width >= 120);
-    const nav_fwd = try s.box("hdr_nav_fwd");
-    try testing.expectEqual(nav_fwd.x + nav_fwd.width, rects[1].x);
-    try testing.expect(rects[1].x + rects[1].width <= crumb.x);
-    // The middle part: between the breadcrumb and the pane toggles.
-    try testing.expect(rects[2].x >= session.x + session.width);
-    try testing.expect(rects[2].x + rects[2].width <= pair.x);
-    try testing.expect(rects[2].width > 0);
+    try testing.expect(rects[0].x + rects[0].width <= crumb.x);
+    try testing.expect(rects[1].x >= session.x + session.width);
+    try testing.expect(rects[1].x + rects[1].width <= pair.x);
+    try testing.expect(rects[1].width > 0);
     for (rects) |rect| {
         try testing.expectEqual(title.y, rect.y);
         try testing.expectEqual(title.height, rect.height);

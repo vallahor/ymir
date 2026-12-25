@@ -67,6 +67,7 @@ pub const Action = union(enum) {
     toggle_btw,
     nav_back,
     nav_forward,
+    open_launcher: titan.Id,
 };
 
 pub fn draw(
@@ -84,7 +85,7 @@ pub fn draw(
     var title_tree = elements.open(ctx);
     var title_el = div().at(@src()).tag("title").w(.grow)
         .h(.{ .fixed = sizes.title }).items_center()
-        .bg(if (pixels) .title_bar else .none);
+        .bg(if (pixels) .background else .none);
     if (pixels) {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
         title_el = title_el.border(.thin).border_color(.border_variant)
@@ -131,45 +132,62 @@ pub fn draw(
         defer titan.view.end(ctx);
         const wide_actions = pixels and
             ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4;
-        // The window buttons float over the left of the strip (src/gui/app_header.odin:902).
+        const nav_visible = pixels and
+            ctx.metrics.size.width >= sizes.crumb_branch_min_width;
+        // The window buttons float over the left of the strip when sidebar is closed.
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            const pad_w = if (ctx.title_inset > 0 or
-                ctx.metrics.size.width >= sizes.crumb_branch_min_width)
+            const need_inset = ctx.title_inset > 0 and (!pixels or !panels.drawn(.left));
+            const pad_w = if (need_inset)
                 @max(sizes.title_pad_left, ctx.title_inset)
+            else if (pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width)
+                sizes.title_pad_left
+            else if (!pixels)
+                sizes.title_pad_left
             else
                 0;
             drag.pad = try tree.lower_id(ctx, div().at(@src())
                 .w(.{ .fixed = pad_w }).h(.grow));
         }
-        // Symmetric left and right growing containers keep the breadcrumb centered when wide;
-        // narrow windows let the left spacer shrink to zero so right toggles never overflow.
-        if (wide_actions) {
-            const left = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
-                .items_center());
-            defer left.end(ctx);
-            const back_hit = try icon_box(
+        if (pixels) {
+            // Workbench v2 main-hdr: left-aligned [sidebar toggle] [<] [>] [title · branch · project]
+            const left_shown = panels.shown(.left);
+            const left_tip = if (left_shown) "Hide left panel (⌘B)" else "Show left panel (⌘B)";
+            const left_hit = try icon_box(
                 ctx,
                 @src(),
-                .chevron_left,
+                .panel_left,
                 sizes.toggle,
-                false,
-                "hdr_nav_back",
-                if (app.nav_history.can_back()) "Back (⌘[)" else "No previous page",
+                left_shown,
+                "toggle_side",
+                left_tip,
             );
-            if (back_hit.fired and app.nav_history.can_back()) action = .nav_back;
-            const fwd_hit = try icon_box(
-                ctx,
-                @src(),
-                .chevron_right,
-                sizes.toggle,
-                false,
-                "hdr_nav_fwd",
-                if (app.nav_history.can_forward()) "Forward (⌘])" else "No next page",
-            );
-            if (fwd_hit.fired and app.nav_history.can_forward()) action = .nav_forward;
-            drag.left = try grow(ctx, @src());
+            if (left_hit.fired) action = .{ .toggle = .left };
+            if (nav_visible) {
+                const back_hit = try icon_box(
+                    ctx,
+                    @src(),
+                    .chevron_left,
+                    sizes.toggle,
+                    false,
+                    "hdr_nav_back",
+                    if (app.nav_history.can_back()) "Back (⌘[)" else "No previous page",
+                );
+                if (back_hit.fired and app.nav_history.can_back()) action = .nav_back;
+                const fwd_hit = try icon_box(
+                    ctx,
+                    @src(),
+                    .chevron_right,
+                    sizes.toggle,
+                    false,
+                    "hdr_nav_fwd",
+                    if (app.nav_history.can_forward()) "Forward (⌘])" else "No next page",
+                );
+                if (fwd_hit.fired and app.nav_history.can_forward()) action = .nav_forward;
+            }
+            try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.xs)));
+            drag.left = .none;
         } else {
             drag.left = try grow(ctx, @src());
         }
@@ -256,6 +274,19 @@ pub fn draw(
         const right = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
             .items_center());
         drag.middle = try grow(ctx, @src());
+        if (pixels and app.current() != null and app.subagent_tab_count() == 0 and !crumbs.btw_active) {
+            const plus_hit = try icon_box(
+                ctx,
+                @src(),
+                .plus,
+                sizes.toggle,
+                app.diff.launcher == .center,
+                "center_plus",
+                "Open view (Diff, Git, Files, Terminal)",
+            );
+            if (plus_hit.fired) action = .{ .open_launcher = plus_hit.id };
+            try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.xs)));
+        }
         if (wide_actions) {
             if (crumbs.session_open) {
                 const find_hit = try icon_box(
@@ -309,42 +340,61 @@ pub fn draw(
             if (wf_hit.fired) action = .open_workflows;
             try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
         }
-        const pair = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("panel_pair")
-            .h(.{ .fixed = sizes.chip }).p(.xs).gap(.xs).items_center().bg(.surface)
-            .rounded(if (ctx.metrics.unit == .pixel) .group else .round));
-        const left_shown = panels.shown(.left);
-        const left_tip = if (left_shown) "Hide left panel" else "Show left panel";
-        const left_hit = try icon_box(
-            ctx,
-            @src(),
-            .panel_left,
-            sizes.toggle,
-            left_shown,
-            "toggle_side",
-            left_tip,
-        );
-        if (left_hit.fired) {
-            action = .{ .toggle = .left };
-        }
-        if (!panels.absent.get(.right)) {
-            const right_shown = panels.shown(.right);
-            const right_tip = if (right_shown) "Hide right panel" else "Show right panel";
-            const right_hit = try icon_box(
+        if (pixels) {
+            if (!panels.absent.get(.right)) {
+                const pair = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .tag("panel_pair").h(.{ .fixed = sizes.chip }).items_center());
+                const right_shown = panels.shown(.right);
+                const right_tip = if (right_shown)
+                    "Hide right panel (⌘J)"
+                else
+                    "Show right panel (⌘J)";
+                const right_hit = try icon_box(
+                    ctx,
+                    @src(),
+                    .panel_right,
+                    sizes.toggle,
+                    right_shown,
+                    "toggle_diff",
+                    right_tip,
+                );
+                if (right_hit.fired) action = .{ .toggle = .right };
+                pair.end(ctx);
+            }
+        } else {
+            const pair = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .tag("panel_pair").h(.{ .fixed = sizes.chip }).p(.xs).gap(.xs)
+                .items_center().bg(.surface).rounded(.round));
+            const left_shown = panels.shown(.left);
+            const left_tip = if (left_shown) "Hide left panel" else "Show left panel";
+            const left_hit = try icon_box(
                 ctx,
                 @src(),
-                .panel_right,
+                .panel_left,
                 sizes.toggle,
-                right_shown,
-                "toggle_diff",
-                right_tip,
+                left_shown,
+                "toggle_side",
+                left_tip,
             );
-            if (right_hit.fired) {
-                action = .{ .toggle = .right };
+            if (left_hit.fired) action = .{ .toggle = .left };
+            if (!panels.absent.get(.right)) {
+                const right_shown = panels.shown(.right);
+                const right_tip = if (right_shown) "Hide right panel" else "Show right panel";
+                const right_hit = try icon_box(
+                    ctx,
+                    @src(),
+                    .panel_right,
+                    sizes.toggle,
+                    right_shown,
+                    "toggle_diff",
+                    right_tip,
+                );
+                if (right_hit.fired) action = .{ .toggle = .right };
             }
+            pair.end(ctx);
         }
-        pair.end(ctx);
         right.end(ctx);
-        try kit.Gap.put_w(ctx, @src(), sizes.title_pad_right);
+        try kit.Gap.put_w(ctx, @src(), if (pixels) sizes.title_pad_left else sizes.title_pad_right);
     }
     title.end(ctx);
     // The empty parts drag the window (src/gui/app_header.odin:939-941).

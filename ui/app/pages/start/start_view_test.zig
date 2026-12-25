@@ -208,7 +208,7 @@ test "start view: hides right Diff panel, its toggle, and Main tab strip until a
     try testing.expect(ctx.find_tag("start_view") == null);
     try testing.expect(ctx.find_tag("right_card") != null);
     try testing.expect(ctx.find_tag("toggle_diff") != null);
-    try testing.expect(ctx.find_tag("center_tabs") != null);
+    try testing.expect(ctx.find_tag("center_plus") != null);
 }
 // reference: src/gui/app_security.odin:131 (mode_set: with no agent the mode is kept for the
 // next start). The start view's access chip opens the access menu of the project's draft.

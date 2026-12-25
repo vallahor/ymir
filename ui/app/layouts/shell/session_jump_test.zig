@@ -27,7 +27,7 @@ fn send(t: *Testing, ctx: *titan.Context, app: *App, event: titan.event.Key) !vo
 }
 
 fn expect_regions(ctx: *titan.Context) !void {
-    for ([_][]const u8{ "title", "sidebar", "main_tab", "timeline", "prompt", "status" }) |tag| {
+    for ([_][]const u8{ "title", "sidebar", "prompt_card", "timeline", "prompt", "status" }) |tag| {
         const id = ctx.find_tag(tag) orelse return error.RegionMissing;
         const box = ctx.box_of(id) orelse return error.RegionMissing;
         try testing.expect(box.width > 0 and box.height > 0);

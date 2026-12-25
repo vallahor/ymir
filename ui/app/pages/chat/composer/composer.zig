@@ -2401,11 +2401,17 @@ pub const Composer = struct {
         composer.next_chip_target_count = 0;
         const card_id = try ctx.make_id(@src(), .none);
         var card_tree = elements.open(ctx);
-        const card_box = div().with_id(card_id).flex_col().tag("prompt_card").w(.grow).h(.grow)
-            .p(if (pixels) .none else .md).border(if (editing) .focus else .thin)
-            .border_color(if (editing) .focus else .border).bg(if (pixels) .input else .background)
-            .rounded(.pill).overflow_y_hidden();
-        if (pixels) _ = card_box.overlay_border();
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var card_box = div().with_id(card_id).flex_col().tag("prompt_card").w(.grow).h(.grow)
+            .p(if (pixels) .none else .md).border(if (editing and !pixels) .focus else .thin)
+            .border_color(if (editing) (if (pixels) .border_focus else .focus) else .border)
+            .bg(if (pixels) .input else .background)
+            .rounded(if (pixels) .card else .pill).overflow_y_hidden();
+        if (pixels) {
+            card_box = card_box.fill_override(tokens.surface_2)
+                .border_override(if (editing) tokens.border_focus else tokens.border)
+                .overlay_border();
+        }
         const card = try card_tree.begin_free(ctx, card_box);
         // In cells the field box has no padding: the field sits at its top, as over a spacer.
         var field_tree = elements.open(ctx);

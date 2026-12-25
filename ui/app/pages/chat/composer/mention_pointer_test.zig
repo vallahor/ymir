@@ -60,7 +60,7 @@ const Screen = struct {
     fn expect_regions(screen: *Screen) !void {
         const frame = screen.renderer.recorded();
         const tags = [_][]const u8{
-            "tag=session_0", "tag=main_tab", "tag=prompt_card", "tag=send",
+            "tag=session_0", "tag=title", "tag=prompt_card", "tag=send",
         };
         for (tags) |tag| {
             try testing.expect(std.mem.find(u8, frame, tag) != null);

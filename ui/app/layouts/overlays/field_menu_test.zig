@@ -301,7 +301,7 @@ test "field menu: all prompt rows draw above the unchanged page regions" {
     try screen.init();
     defer screen.deinit();
     const regions = [_][]const u8{
-        "prompt", "prompt_card", "composer_footer", "timeline", "main_tab",
+        "prompt", "prompt_card", "composer_footer", "timeline", "title",
     };
     var boxes: [regions.len]titan.metrics.Rect = undefined;
     for (regions, &boxes) |tag, *box| box.* = screen.ctx.box_of(screen.ctx.find_tag(tag).?).?;

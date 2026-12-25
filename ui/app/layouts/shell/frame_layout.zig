@@ -64,8 +64,8 @@ pub const Sizes = struct {
 
     /// The sizes in logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
-        .title = 30,
-        .gap = 2,
+        .title = 40,
+        .gap = 0,
         .sidebar = 256,
         .sidebar_min = 208,
         .center_min = 640,
@@ -110,7 +110,7 @@ pub const Sizes = struct {
             .cell => CELLS,
             .pixel => scaled(frame_metrics.line / PIXEL_LINE),
         };
-        sizes.gap = @floatFromInt(frame_metrics.space(.xs));
+        sizes.gap = if (frame_metrics.unit == .pixel) 0 else @floatFromInt(frame_metrics.space(.xs));
         return sizes;
     }
 
@@ -361,8 +361,12 @@ pub fn place(
         .{ .right = size.width - 2 * gap }
     else
         widths(sizes, panels, size.width);
-    const top = gap + sizes.title;
-    const height = @max(0, size.height - sizes.title - 2 * gap);
+    const inline_hdr = sizes.title > 1 and placed.cards.center > 0;
+    const top = if (inline_hdr) gap else gap + sizes.title;
+    const height = if (inline_hdr)
+        @max(0, size.height - 2 * gap)
+    else
+        @max(0, size.height - sizes.title - 2 * gap);
     placed.bottom = top + height;
     var x = gap;
     const cards = placed.cards;
@@ -680,12 +684,13 @@ pub fn drop_area(rect: Rect, drop: Drop) Rect {
 /// Opens the frame: a column with the gap around it. `frame_end` closes it. The gutters take
 /// the tab strip color: the window background outside the panes is one surface.
 pub fn frame_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
     _ = try titan.column_begin(ctx, src, .{
         .tag = "app",
         .width = .grow,
         .height = .grow,
-        .padding = .xs,
-        .fill = .tab_bar,
+        .padding = if (pixels) .none else .xs,
+        .fill = if (pixels) .background else .tab_bar,
     });
 }
 
@@ -695,11 +700,12 @@ pub fn frame_end(ctx: *Context) void {
 
 /// Opens the row of the cards under the title strip. `cards_end` closes it.
 pub fn cards_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
     _ = try titan.row_begin(ctx, src, .{
         .tag = "cards",
         .width = .grow,
         .height = .grow,
-        .gap = .xs,
+        .gap = if (pixels) .none else .xs,
     });
 }
 
@@ -766,6 +772,7 @@ pub fn sidebar_body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!voi
         .width = .grow,
         .height = .grow,
         .fill = .surface,
+        .fill_override = if (pixels and !has_pane_border) tokens.sidebar_bg else null,
         .radius = if (pixels and !has_pane_border) .none else .card,
         .border = if (has_pane_border or pixels) .thin else .none,
         .border_color = if (has_pane_border) .pane_border else .border_variant,
@@ -779,13 +786,15 @@ pub fn sidebar_body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!voi
 }
 
 pub fn pane_body_begin(ctx: *Context, src: std.lang.SourceLocation, top_edge: bool) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const has_pane_border = ctx.options.theme.rgba(.pane_border).a != 0;
     _ = try titan.column_begin(ctx, src, .{
         .width = .grow,
         .height = .grow,
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .surface,
-        .radius = .card,
+        .fill = if (pixels) ctx.options.theme.panel_fill else .surface,
+        .radius = if (pixels and !has_pane_border) .none else .card,
         // Pane outlines are optional. Do not move the tab strip or the body contents.
-        .border = if (ctx.options.theme.rgba(.pane_border).a != 0) .thin else .none,
+        .border = if (has_pane_border) .thin else .none,
         .border_color = .pane_border,
         .border_sides = .{ .top = top_edge },
         .overlay_border = true,
@@ -912,16 +921,18 @@ test "frame layout: a narrow frame hides the right pane first, then the sidebar"
     try std.testing.expect(panels.shown(.left));
     try std.testing.expect(panels.shown(.right));
     // The right pane needs 208 + 360 + 420 + 5 gaps beside the narrowest sidebar.
-    panels.fit(sizes, 997);
+    const both_min = sizes.sidebar_min + sizes.right_min + sizes.center_narrow + 5 * sizes.gap;
+    panels.fit(sizes, both_min - 1);
     try std.testing.expect(panels.shown(.left));
     try std.testing.expect(!panels.shown(.right));
-    panels.fit(sizes, 998);
+    panels.fit(sizes, both_min);
     try std.testing.expect(panels.shown(.right));
     // The sidebar needs 208 + 420 + 4 gaps.
-    panels.fit(sizes, 635);
+    const left_min = sizes.sidebar_min + sizes.center_narrow + 4 * sizes.gap;
+    panels.fit(sizes, left_min - 1);
     try std.testing.expect(!panels.shown(.left));
     try std.testing.expect(!panels.shown(.right));
-    panels.fit(sizes, 636);
+    panels.fit(sizes, left_min);
     try std.testing.expect(panels.shown(.left));
 }
 
@@ -955,13 +966,13 @@ test "frame layout: the cards' widths at 1400 and at 820 pixels" {
     const wide = widths(sizes, &panels, 1400);
     try std.testing.expectEqual(256, wide.sidebar);
     try std.testing.expectEqual(540, wide.right);
-    try std.testing.expectEqual(1400 - 4 * 2 - 256 - 540, wide.center);
+    try std.testing.expectEqual(1400 - 4 * sizes.gap - 256 - 540, wide.center);
     panels.fit(sizes, 820);
     const narrow = widths(sizes, &panels, 820);
     // The sidebar gives way for the center, and stops at its least width.
     try std.testing.expectEqual(208, narrow.sidebar);
     try std.testing.expectEqual(0, narrow.right);
-    try std.testing.expectEqual(820 - 3 * 2 - 208, narrow.center);
+    try std.testing.expectEqual(820 - 3 * sizes.gap - 208, narrow.center);
 }
 
 test "frame layout: a side that shows has its least width at every window width" {

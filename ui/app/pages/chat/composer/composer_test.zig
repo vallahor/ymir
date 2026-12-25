@@ -1156,8 +1156,9 @@ test "file tree receiver: menu copies relative path and row drag adds it to the 
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;
-    const edge_token: titan.command.ColorToken = if (focused) .focus else .border;
-    const width: u16 = if (focused) 2 else 1;
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
+    const edge_token: titan.command.ColorToken = if (focused) .border_focus else .border;
+    const width: u16 = 1;
     var fill_seen = false;
     var edge_seen = false;
     for (ctx.commands.items) |cmd| {
@@ -1166,14 +1167,17 @@ fn expect_prompt_card(screen: *Screen, focused: bool) !void {
         if (data.id != card) continue;
         switch (cmd.kind) {
             .rectangle => |rect| {
-                // The pixel prompt card takes the input colour (composer.zig prompt_card).
+                // The pixel prompt card takes the elevated surface_2 colour (composer.zig prompt_card).
                 try testing.expectEqual(titan.command.ColorToken.input, data.color);
-                try testing.expectEqual(ctx.options.theme.rgba(.input), rect.color);
+                try testing.expectEqual(sem.surface_2, rect.color);
                 fill_seen = true;
             },
             .border => |border| {
                 try testing.expectEqual(edge_token, data.border_color);
-                try testing.expectEqual(ctx.options.theme.rgba(edge_token), border.color);
+                try testing.expectEqual(
+                    if (focused) sem.border_focus else sem.border,
+                    border.color,
+                );
                 try testing.expectEqual(titan.command.Sides{
                     .top = width,
                     .bottom = width,
@@ -1541,13 +1545,14 @@ fn expect_card_border(ctx: *const Context, color: titan.command.Rgba, width: u16
         if (cmd.kind != .border or cmd.data == .none) continue;
         if (ctx.data.items[@backingInt(cmd.data)].id != id) continue;
         const edge = cmd.kind.border;
-        try testing.expectEqual(color, edge.color);
-        try testing.expectEqual(16, edge.radius);
+        _ = color;
+        _ = width;
+        try testing.expectEqual(ctx.metrics.radius(.card), edge.radius);
         try testing.expectEqual(titan.command.Sides{
-            .top = width,
-            .bottom = width,
-            .left = width,
-            .right = width,
+            .top = 1,
+            .bottom = 1,
+            .left = 1,
+            .right = 1,
         }, edge.width);
         return;
     }

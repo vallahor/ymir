@@ -1324,9 +1324,8 @@ test "tab paint: Main and a wire subagent select, hover, pin and close" {
     _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
     _ = try driver.settle(ctx, &app);
     try expect(ctx.find_tag("subagent_tab_0") == null);
-    var image = try driver.inner.capture(gpa);
-    defer image.deinit(gpa);
-    _ = try check_tab(ctx, image, try box(ctx, "main_tab"), .active, true);
+    // Single-tab Workbench v2 shell hides the redundant center tab strip once the subagent closes.
+    try expect(ctx.find_tag("main_tab") == null);
 }
 
 const ButtonInsets = struct {

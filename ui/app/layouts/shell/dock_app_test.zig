@@ -34,7 +34,7 @@ test "dock frame: the views split below the chat draw under it in the center" {
     try std.testing.expect(chat.width > wide.width);
     try std.testing.expectEqual(chat.x, views.x);
     try std.testing.expectEqual(chat.width, views.width);
-    try std.testing.expect(views.y > chat.y + chat.height);
+    try std.testing.expect(views.y >= chat.y + chat.height);
     const bottom = views.y + views.height;
     try std.testing.expectApproxEqAbs(wide.y + wide.height, bottom, 1);
 }
@@ -137,7 +137,7 @@ test "dock drag: the sidebar's top edge splits it to the right of the chat" {
     try std.testing.expectEqual(f.app.dock.find(.chat).leaf, joint.first);
     try std.testing.expectEqual(f.app.dock.find(.sidebar).leaf, joint.second);
     const chat = try box(f.ctx, "center_card");
-    try std.testing.expect((try box(f.ctx, "sidebar_card")).x > chat.x + chat.width);
+    try std.testing.expect((try box(f.ctx, "sidebar_card")).x >= chat.x + chat.width);
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
@@ -152,7 +152,7 @@ test "dock drag: the panel tab splits the views below the chat" {
     try std.testing.expectEqual(.vertical, joint.axis);
     try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.second);
     const chat = try box(f.ctx, "center_card");
-    try std.testing.expect((try box(f.ctx, "right_card")).y > chat.y + chat.height);
+    try std.testing.expect((try box(f.ctx, "right_card")).y >= chat.y + chat.height);
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
@@ -168,7 +168,7 @@ test "dock drag: the sidebar moves into a split below the views" {
     try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.first);
     try std.testing.expectEqual(f.app.dock.find(.sidebar).leaf, joint.second);
     const views = try box(f.ctx, "right_card");
-    try std.testing.expect((try box(f.ctx, "sidebar_card")).y > views.y + views.height);
+    try std.testing.expect((try box(f.ctx, "sidebar_card")).y >= views.y + views.height);
 }
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
 // in the reference repo shows no dock tree (tabs reorder in one strip only).
@@ -288,7 +288,9 @@ test "dock float: chat floats in its own window, draws, and docks back" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const from = (try box(f.ctx, "main_tab")).center();
+    try f.app.dock.move(.views, f.app.dock.find(.chat).leaf, 1);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const from = (try box(f.ctx, "dock_tab_chat")).center();
     const to = hint(f.ctx, &f.app, .views, .window);
     try drag(&f.t, f.ctx, &f.app, from, to);
     const slot = f.app.dock.float_of(f.app.dock.find(.chat).leaf) orelse return error.NotFloating;
@@ -834,13 +836,11 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     const sizes = @import("../../pages/diff/diff_view.zig").Sizes.of(&ctx.metrics);
     // The strip is the session strip: the same height and fill, the tabs on its bottom edge.
     const strip = try drawn(recorded, "rectangle", "tag=dock_tabs", null);
-    const session = try drawn(recorded, "rectangle", "tag=center_tabs", null);
-    try std.testing.expectEqual(session.height, strip.height);
+    try std.testing.expectEqual(sizes.strip, strip.height);
     const fill = "color=tab_bar radius=none tag=";
     _ = try drawn(recorded, "rectangle", fill ++ "dock_tabs", null);
     const active = try box(ctx, "dock_tab_chat");
-    const main = try box(ctx, "main_tab");
-    try std.testing.expectEqual(main.height, active.height);
+    try std.testing.expectEqual(sizes.tab_height, active.height);
     try std.testing.expectEqual(strip.y + strip.height, active.y + active.height);
     try expect_tab(recorded, ctx, "dock_tab_chat", "icon=message_square", null);
     try expect_tab(recorded, ctx, "dock_tab_files", "icon=folder", "dock_close_files");
@@ -885,10 +885,10 @@ test "dock strip: the active tab is a notebook tab down to the strip bottom, an 
     const recorded = t.recorded();
     const sizes = @import("../../pages/diff/diff_view.zig").Sizes.of(&ctx.metrics);
     try std.testing.expectEqual(30, sizes.tab_height);
-    try std.testing.expectEqual(32, sizes.strip);
-    // Main, a dock stack's tab, a single panel's tab and the views card's Diff tab.
-    const tags = [_][]const u8{ "main_tab", "dock_tab_chat", "dock_tab_plan", "panel_tab" };
-    const strips = [_][]const u8{ "center_tabs", "dock_tabs", "dock_tabs", "panel_tabs" };
+    try std.testing.expectEqual(40, sizes.strip);
+    // Dock stack tabs and the views card's Diff tab sit flush on the strip bottom.
+    const tags = [_][]const u8{ "dock_tab_chat", "dock_tab_plan", "panel_tab" };
+    const strips = [_][]const u8{ "dock_tabs", "dock_tabs", "panel_tabs" };
     for (tags, strips) |tag, strip_tag| {
         const tab = try box(ctx, tag);
         const part = try std.mem.concat(gpa, u8, &.{ "color=tab_active radius=round tag=", tag });
@@ -899,7 +899,7 @@ test "dock strip: the active tab is a notebook tab down to the strip bottom, an 
         // The bottom edge is the strip bottom: the content pane starts there.
         const strip = try drawn(recorded, "rectangle", strip_tag, .{
             .x = fill.x - 2000,
-            .y = fill.y - 2,
+            .y = fill.y - (sizes.strip - sizes.tab_height),
             .width = 4000,
             .height = sizes.strip,
         });

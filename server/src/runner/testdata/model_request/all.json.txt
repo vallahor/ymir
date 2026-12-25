@@ -95,51 +95,54 @@ cal q = ...` to reuse 1 scan):\n- :where{col=v, col2={op=v}, any={{...}}, not_={
 in|null=true/false|between={a,b}|within=\"7d\"|match|not_match; one_of=other:pluck(\"col\") pushes d
 own; ne skips missing/null — use not_={k=true} to keep missing; several values of one op go in one l
 ist: not_contains={\"a\",\"b\"} (also contains|prefix|suffix|not_prefix|not_suffix) — never repeat a
- key in one table, Lua keeps only the last).\n- :agg(group?, {out=\"count\"|\"co
-unt_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"coll
-ect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-out\") | :order_by(\"-col\") | :limit(n) | :offse
-t(k) | :distinct(k?) | :top_per(g,\"-col\",n) | :select{\"a\",alias=\"col\",calc=fn} | :rename{old=\
-"new\"} | :extend{k=fn} | :pluck(\"col\") | :inner_join/:left_join(rhs,{on=...}) | :union/:union_all
-(rhs).\n- :map/:flat_map/:group_by/:index_by/:reduce/:count/:sum/:first/:last/:any/:every/:entries |
- :slice(a,b?)->str (lines) | :split/:join | files{}:parse_files({json=true}|{jsonl=true}|fn) (flatte
-ns JSON keys + path,dir) | files{}:sections(pat?) | :read() | :edit(opts) | :rename(new,{dry?,expect
-?}) | :next() | :all(max_pages?=32).\n- Code structure -> symbols{} (not grep): use into=\"<dir|file
->\" across module boundaries for impact/callers (kind=\"callers\"|\"calls\"|\"refs\", :where{receive
-r=\"\"}), dead exports (defs:where{name={not_in=...}}), or usage/coupling (one_of=defs:pluck(\"name\
-") + :agg); add body=true or :read() to inspect/edit targets in 1 call. Literals/errors -> grep{body
-=true}.\n- Compute the final filter/join/agg directly in 1 call (glob=\"!*test*,!*Test*,!**/*test*/*
-*,!**/*Test*/**\" also drops test dirs, or :where{path={not_contains={\"test\",\"Test\"}}}; test_blo
-ck=false drops inline tests) instead of sampling first; bind `local q = ...` to reuse 1 scan for sev
-era
-l answers.\n- Batch independent queries top-level (parallel); use 1 repo-wide query or files{}:parse
-_files() instead of calling read{}/grep{} inside :map().\n\nEdit, FS & Exec:\n- edit (positional on 
-read files; edits={} uses original line numbers, atomic): edit{path, edits={{lines={\"a#tag\",\"b#ta
-g\"}, replace=[=e[...]=e]}, {line=\"c#tag\", before|after=[=e[...]=e]}}} (replace=\"\" deletes; \"\\
-n\" = 1 empty line; append at last #tag; seen=true only for check/lint/diff lines). Or anchor/bulk: 
-edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}}, regex?=false, expect?} (ex
-pect = total replacements across all steps/files). edit{} throws on a tag/find mismatch: no `if not 
-e.ok` branch after it.\n- write{path, content} | write{path, append=\"te
-xt\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|which|d
-iff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,st
-derr} (.stdout; help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=
-\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (no .stdout; ok iff exit==0; jobs: hel
-p{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround; help{load=\"regex\"}): skill{load=\"name\"}->str
-, json.encode(v), try(json.decode(s)):or_else(fb), re.match/find/find_all/gsub (s:re_gsub->str; `.` 
-matches \\n in re.*).\nHelp: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | help{load=\"htt
-p\"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|lessons|workflow|http) | help(\"word\")
- | signature(\"name\") | contract(\"name\").\nControl (help{load=\"workflow\"} | help{load=\"plan\"}
-): workflow.catalog{match?,tag?,tier?}->{workflows,count,text} | workflow.start{name|path|code,args?
-,model?,effort?,models?,context?}->{run,text} | workflow.wait{ids={...}} | workflow.{status,cancel,h
-andoff,list,cleanup,resume,patch} (async mail, never poll) | plan{title,steps={\"...\"}} | plan{step
-=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} | plan{action=\"list\"|\"show\"|\"dro
-p\",id=N} | ask_user{questions={{question,kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\",
-options?,input?,min?,max?,default?,presets?}}}->str | msg{to,text} | wait{mail=true,seconds?=30} | w
-ait_for{job=J}.","parameters":{"type":"object","properties":{"code":{"type":"string","description":"
-Lua 5.4 script (tagged raw strings [=tag[...]=tag], never [[...]] or [=[...]=])."}},"required":["cod
-e"]},"strict":false},{"type":"function","name":"check","description":"Check edited code before build
-s/tests: compiler/type/lint diagnostics, no tests. paths selects files/folders; empty checks changes
- since the last commit.","parameters":{"type":"object","properties":{"paths":{"type":"array","items"
-:{"type":"string"},"description":"files/folders; empty = uncommitted changes"}}},"strict":false}],"t
-ool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cach
-e_key":"s_request","context_management":[{"type":"compaction","compact_threshold":144500}],"reasonin
-g":{"summary":"auto"}}
+ key in one table, Lua keeps only the last).\n- :agg(group?, {out=\"count\"|\"count_if(expr)\"|\"cou
+nt_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collec
+t_distinct(f,N?)\"}, order?=\"-out\") | :order_by(\"-col\") | :limit(n) | :offset(k) | :distinct(k?)
+ | :top_per(g,\"-col\",n) | :window{partition?,order?,limit?,row_number?=true|\"rn\",rank?=true|\"rk
+\",pct?=true|\"col\",running_sum?=\"col\"} | :select{\"a\",alias=\"col\",calc=fn} | :rename{old=\"ne
+w\"} | :extend{k=fn} | :pluck(\"col\") | :inner_join/:left_join(rhs,{on=...}) | :union/:union_all(rh
+s).\n- :map/:flat_map/:group_by/:index_by/:reduce/:count/:sum/:first/:last/:any/:every/:entries | :s
+lice(a,b?)->str (lines) | :split/:join | files{}:parse_files({json=true}|{jsonl=true}|fn) (flattens 
+JSON keys + path,dir) | files{}:sections(pat?) | :read() | :edit(opts) | :rename(new,{dry?,expect?})
+ | :next() | :all(max_pages?=32).\n- Code structure -> symbols{} (not grep): use into=\"<dir|file>\"
+ with path={src dirs} across module boundaries (not repo-wide refs on \".\" or >4KB regexes; partial
+/more=true cannot prove absence) for callers/impact (kind=\"callers\"|\"calls\"|\"refs\", :where{rec
+eiver=\"\"}), dead exports (defs:where{name={not_in=...}}), or coupling (one_of=defs:pluck(\"name\")
+ + :agg); add body=true or :read() in 1 call. Syntax: in tail is workspace-only (installed grammars 
+work on external path= too; without a grammar, grep{extract=true} named captures + :agg(\"path\") + 
+files{}:inner_join stands in for symbols{}). Literals/errors -> grep{body=true}.\n- Compute the fina
+l filter/join/agg directly in 1 call (glob=\"!*test*,!*Test*\" drops test files & dirs; test_block=f
+alse drops inline tests) and keep outputs compact (prefer symbols{body=true}/:agg()/:limit(15) or <=
+180L read{} slices over batching large reads); bind `local q = ...` to reuse 1 scan.\n- Batch indepe
+ndent queries top-level (parallel); use 1 repo-wide query or files{}:parse_files() instead of callin
+g read{}/grep{} inside :map().\n\nEdit, FS & Exec:\n- edit (positional on read files; edits={} uses 
+original line numbers, atomic): edit{path, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}
+, {line=\"c#tag\", before|after=[=e[...]=e]}}} (replace=\"\" deletes; \"\\n\" = 1 empty line; append
+ at last #tag; seen=true only for check/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, f
+ind=..., with=..., steps?={{find,with,regex?}}, regex?=false, expect?} (expect = total replacements 
+across all steps/files). edit{} throws on a tag/find mismatch: no `if not e.ok` branch after it.\n- 
+write{path, content} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|c
+hmod|ln|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={.
+..}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; lines->rows: .stdout:split(\"\\n\"):re
+duce(...)->:entries():order_by(\"-value\"):inner_join(files{...},{on=\"path\"}); help{load=\"git\"})
+.\n- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exi
+t,state,text,tail,ms,job?} (no .stdout; ok iff exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex 
+(RE2+lookaround; help{load=\"regex\"}): skill{load=\"name\"}->str, json.encode(v), try(json.decode(s
+)):or_else(fb), re.match/find/find_all/gsub (s:re_gsub->str; `.` matches \\n in re.*).\nHelp: help{d
+b=\"session\"|\"project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | help{load=topic} (data|regex
+|expect|plan|waits|git|fs|lessons|workflow|http) | help(\"word\") | signature(\"name\") | contract(\
+"name\").\nControl (help{load=\"workflow\"} | help{load=\"plan\"}): workflow.catalog{match?,tag?,tie
+r?}->{workflows,count,text} | workflow.start{name|path|code,args?,model?,effort?,models?,context?}->
+{run,text} | workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (
+async mail, never poll) | plan{title,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done
+\"|\"skipped\"|\"blocked\"} | plan{action=\"list\"|\"show\"|\"drop\",id=N} | ask_user{questions={{qu
+estion,kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\",options?,input?,min?,max?,default?,
+presets?}}}->str | msg{to,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.","parameters":{"typ
+e":"object","properties":{"code":{"type":"string","description":"Lua 5.4 script (tagged raw strings 
+[=tag[...]=tag], never [[...]] or [=[...]=])."}},"required":["code"]},"strict":false},{"type":"funct
+ion","name":"check","description":"Check edited code before builds/tests: compiler/type/lint diagnos
+tics, no tests. paths selects files/folders; empty checks changes since the last commit.","parameter
+s":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"f
+iles/folders; empty = uncommitted changes"}}},"strict":false}],"tool_choice":"auto","parallel_tool_c
+alls":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_request","context_managem
+ent":[{"type":"compaction","compact_threshold":144500}],"reasoning":{"summary":"auto"}}

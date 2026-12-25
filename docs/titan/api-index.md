@@ -1240,79 +1240,79 @@ titan.content.kit_badge.new | fn | ui/ymui/titan/content/kit_badge.zig:31 | fn n
 titan.content.kit_badge.draw | fn | ui/ymui/titan/content/kit_badge.zig:50 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!void | The badge in begin/end code.
 titan.content.loading_row.Options | struct | ui/ymui/titan/content/loading_row.zig:15 | const Options = struct { key, tag }
 titan.content.loading_row.show | fn | ui/ymui/titan/content/loading_row.zig:20 | fn show(ctx: *Context, src: std.lang.SourceLocation, text: []const u8, options: Options) Error!void
-titan.content.markdown.DEFAULT_TAG | const | ui/ymui/titan/content/markdown.zig:38 | const DEFAULT_TAG = "kit_markdown"
-titan.content.markdown.BLOCKS_MAX | const | ui/ymui/titan/content/markdown.zig:39 | const BLOCKS_MAX: u32 = 512
-titan.content.markdown.FENCE_LINES_MAX | const | ui/ymui/titan/content/markdown.zig:40 | const FENCE_LINES_MAX: u32 = 512
-titan.content.markdown.TABLE_ROWS_MAX | const | ui/ymui/titan/content/markdown.zig:41 | const TABLE_ROWS_MAX: u32 = 128
-titan.content.markdown.INLINE_SPANS_MAX | const | ui/ymui/titan/content/markdown.zig:42 | const INLINE_SPANS_MAX: u32 = 1024
-titan.content.markdown.PATH_SPANS_MAX | const | ui/ymui/titan/content/markdown.zig:43 | const PATH_SPANS_MAX: usize = 64
-titan.content.markdown.INLINE_RUNS_MAX | const | ui/ymui/titan/content/markdown.zig:44 | const INLINE_RUNS_MAX: usize = 256
-titan.content.markdown.INLINE_CHIPS_MAX | const | ui/ymui/titan/content/markdown.zig:45 | const INLINE_CHIPS_MAX: usize = 32
-titan.content.markdown.PathMask | const | ui/ymui/titan/content/markdown.zig:46 | const PathMask = std.bit_set.Static(INLINE_SPANS_MAX)
-titan.content.markdown.CODE_PARTS_MAX | const | ui/ymui/titan/content/markdown.zig:47 | const CODE_PARTS_MAX: u32 = 64
-titan.content.markdown.LINE_BYTES_MAX | const | ui/ymui/titan/content/markdown.zig:48 | const LINE_BYTES_MAX: usize = 1024
-titan.content.markdown.MARKS_MAX | const | ui/ymui/titan/content/markdown.zig:49 | const MARKS_MAX: usize = 64
-titan.content.markdown.Mode | enum | ui/ymui/titan/content/markdown.zig:53 | const Mode = enum(u8) { chat, document } | Display mode of a Markdown view. `.document` adds document page insets for file previews.
-titan.content.markdown.Options | struct | ui/ymui/titan/content/markdown.zig:58 | const Options = struct { key, tag, mode, color, heading_color, fence_copy, wrap_lines, width, max_blocks }
-titan.content.markdown.MarkSpan | struct | ui/ymui/titan/content/markdown.zig:70 | const MarkSpan = struct { start, end }
-titan.content.markdown.TextMarks | struct | ui/ymui/titan/content/markdown.zig:76 | const TextMarks = struct { hits, current, body, pulse, selected } | Search hits, pulse and pointer selection ranges inside one source buffer.
-titan.content.markdown.TextMarks.label | fn | ui/ymui/titan/content/markdown.zig:87 | fn label(marks: TextMarks, ctx: *Context, src: SourceLocation, bytes: []const u8, options: element.LabelOptions) Error!void
-titan.content.markdown.TextMarks.label_id | fn | ui/ymui/titan/content/markdown.zig:98 | fn label_id(marks: TextMarks, ctx: *Context, src: SourceLocation, bytes: []const u8, options: element.LabelOptions) Error!Id | The label's box. Marks are painted under the text and never divide it.
-titan.content.markdown.CodeSpan | struct | ui/ymui/titan/content/markdown.zig:154 | const CodeSpan = struct { start, len, role }
-titan.content.markdown.DrawnRun | struct | ui/ymui/titan/content/markdown.zig:160 | const DrawnRun = struct { id, start, len, role }
-titan.content.markdown.InlineEvents | struct | ui/ymui/titan/content/markdown.zig:168 | const InlineEvents = struct { runs, run_count, skip_chips, skip_count, clicked_url, clicked_chip_id, clicked_chip_text } | Selection runs, skip chips and link clicks collected while drawing one inline sequence.
-titan.content.markdown.InlineEvents.add_run | fn | ui/ymui/titan/content/markdown.zig:177 | fn add_run(events: *InlineEvents, id: Id, start: u32, len: u32, role: TextRole) void
-titan.content.markdown.InlineEvents.add_skip | fn | ui/ymui/titan/content/markdown.zig:183 | fn add_skip(events: *InlineEvents, id: Id) void
-titan.content.markdown.LinkOptions | struct | ui/ymui/titan/content/markdown.zig:191 | const LinkOptions = struct { row_hash, body_base, list_clip, column_clip, record_runs, unescape_pipes, file_chip_mask } | Context for link click clipping, file-chip masks and byte-offset selection runs.
-titan.content.markdown.PathSpan | struct | ui/ymui/titan/content/markdown.zig:203 | const PathSpan = struct { index, text }
-titan.content.markdown.FenceAction | enum | ui/ymui/titan/content/markdown.zig:208 | const FenceAction = enum(u8) { none, toggle_wrap, run }
-titan.content.markdown.TableCopyFormat | enum | ui/ymui/titan/content/markdown.zig:214 | const TableCopyFormat = enum(u8) { none, csv, markdown }
-titan.content.markdown.Scope | struct | ui/ymui/titan/content/markdown.zig:220 | const Scope = struct { tree }
-titan.content.markdown.Scope.end | fn | ui/ymui/titan/content/markdown.zig:223 | fn end(scope: Scope, ctx: *Context) void
-titan.content.markdown.DrawResult | struct | ui/ymui/titan/content/markdown.zig:228 | const DrawResult = struct { clicked_url, clicked_path }
-titan.content.markdown.new | fn | ui/ymui/titan/content/markdown.zig:239 | fn new(source: []const u8) Element | Element API constructor: draws `source` as Markdown in an element tree with zero allocations.
-titan.content.markdown.with_options | fn | ui/ymui/titan/content/markdown.zig:244 | fn with_options(source: []const u8, options: Options) Element | Element API constructor with explicit `options`.
-titan.content.markdown.begin_body | fn | ui/ymui/titan/content/markdown.zig:263 | fn begin_body(ctx: *Context, id: Id, tag: []const u8) Error!Scope | Opens the Markdown body container with `tag` (used by chat replies and standalone `draw`).
-titan.content.markdown.rich_scale | fn | ui/ymui/titan/content/markdown.zig:269 | fn rich_scale(ctx: *const Context) f32
-titan.content.markdown.heading_role | fn | ui/ymui/titan/content/markdown.zig:273 | fn heading_role(level: u8) TextRole
-titan.content.markdown.bullet_of | fn | ui/ymui/titan/content/markdown.zig:281 | fn bullet_of(item: markdown.ListItem, buffer: *[16]u8) []const u8
-titan.content.markdown.file_icon | fn | ui/ymui/titan/content/markdown.zig:290 | fn file_icon(kind: FileIcon) Element
-titan.content.markdown.file_icon_of | fn | ui/ymui/titan/content/markdown.zig:294 | fn file_icon_of(path: []const u8) Element
-titan.content.markdown.fence_icon | fn | ui/ymui/titan/content/markdown.zig:299 | fn fence_icon(info: []const u8) FileIcon | Info strings start with a language name. Common short names are file extensions.
-titan.content.markdown.rule_element | fn | ui/ymui/titan/content/markdown.zig:313 | fn rule_element(ctx: *const Context) Element
-titan.content.markdown.task_box | fn | ui/ymui/titan/content/markdown.zig:319 | fn task_box(ctx: *const Context, task: markdown.Task) Element
-titan.content.markdown.blank | fn | ui/ymui/titan/content/markdown.zig:335 | fn blank(ctx: *Context, comptime src: SourceLocation, sample: []const u8) Error!void
-titan.content.markdown.collect_paths | fn | ui/ymui/titan/content/markdown.zig:344 | fn collect_paths(bytes: []const u8, from: u32, to: u32, out: *[PATH_SPANS_MAX]PathSpan) u8 | Collects whole `.path` spans in `bytes[from..to]` so a caller can check a file cache and
-titan.content.markdown.draw_rule | fn | ui/ymui/titan/content/markdown.zig:372 | fn draw_rule(ctx: *Context) Error!void
-titan.content.markdown.draw_heading | fn | ui/ymui/titan/content/markdown.zig:378 | fn draw_heading(ctx: *Context, content: []const u8, level: u8, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *InlineEvents) Error!void
-titan.content.markdown.draw_heading_span | fn | ui/ymui/titan/content/markdown.zig:400 | fn draw_heading_span(ctx: *Context, bytes: []const u8, from: u32, to: u32, level: u8, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *I...
-titan.content.markdown.draw_quote | fn | ui/ymui/titan/content/markdown.zig:431 | fn draw_quote(ctx: *Context, part: []const u8, from: u32, to: u32, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *InlineEvents) Error!...
-titan.content.markdown.draw_list_item | fn | ui/ymui/titan/content/markdown.zig:449 | fn draw_list_item(ctx: *Context, item: markdown.ListItem, continued: bool, from: u32, to: u32, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, e...
-titan.content.markdown.draw_inline | fn | ui/ymui/titan/content/markdown.zig:497 | fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *InlineEvents) Erro... | Draws inline Markdown spans in `bytes[from..to]` side by side: plain text, bold, italic,
-titan.content.markdown.draw_inline_role | fn | ui/ymui/titan/content/markdown.zig:510 | fn draw_inline_role(ctx: *Context, bytes: []const u8, from: u32, to: u32, base_role: TextRole, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, e...
-titan.content.markdown.draw_code_line | fn | ui/ymui/titan/content/markdown.zig:876 | fn draw_code_line(ctx: *Context, text: []const u8, from: u32, offset: u32, spans: []const CodeSpan, color: ColorToken, marks: TextMarks) Error!void | Draws a code line with syntax highlight spans and tab expansion to 4-column stops. Spans of
-titan.content.markdown.draw_code_label | fn | ui/ymui/titan/content/markdown.zig:929 | fn draw_code_label(ctx: *Context, marks: TextMarks, text: []const u8, options: element.LabelOptions) Error!void
-titan.content.markdown.begin_fence_card | fn | ui/ymui/titan/content/markdown.zig:966 | fn begin_fence_card(ctx: *Context, id: Id, width: f32) Error!Scope | Opens a borderless code fence card (`tag="markdown_fence"`).
-titan.content.markdown.draw_fence_header | fn | ui/ymui/titan/content/markdown.zig:977 | fn draw_fence_header(ctx: *Context, lane: Id, height: f32, pad_x: f32, icon: FileIcon, label_text: []const u8, language: []const u8, body: []const u8, hovere... | Draws a code fence header lane with file icon or language label, plus hover/focus-within
-titan.content.markdown.draw_grid_rule | fn | ui/ymui/titan/content/markdown.zig:1062 | fn draw_grid_rule(ctx: *Context, key: usize, x: f32, y: f32, width: f32, height: f32) Error!void | Draws a floating 1px grid rule inside a table card.
-titan.content.markdown.begin_table_card | fn | ui/ymui/titan/content/markdown.zig:1088 | fn begin_table_card(ctx: *Context, card_id: Id, total_width: f32, height: f32, col_widths: []const f32) Error!bool | Opens a rounded bordered Markdown table card (`tag="markdown_table"`). Returns whether the
-titan.content.markdown.end_table_card | fn | ui/ymui/titan/content/markdown.zig:1123 | fn end_table_card(ctx: *Context) void
-titan.content.markdown.table_copy_bar_id | fn | ui/ymui/titan/content/markdown.zig:1131 | fn table_copy_bar_id(card: Id) Id
-titan.content.markdown.draw_table_copy_bar | fn | ui/ymui/titan/content/markdown.zig:1137 | fn draw_table_copy_bar(ctx: *Context, card: Id, card_hovered: bool, bar_height: f32) Error!TableCopyFormat | Floating Copy-as-CSV and Copy-as-Markdown action bar at the top right of a table header.
-titan.content.markdown.draw | fn | ui/ymui/titan/content/markdown.zig:1204 | fn draw(ctx: *Context, src: SourceLocation, source: []const u8, options: Options) Error!DrawResult | Standalone Markdown renderer: parses `source` with `ymui.markdown` and draws all blocks
-titan.content.markdown.DocumentError | error_set | ui/ymui/titan/content/markdown.zig:1687 | const DocumentError = Error || std.mem.Allocator.Error
-titan.content.markdown.FencePlugin | struct | ui/ymui/titan/content/markdown.zig:1705 | const FencePlugin = struct { measure, draw } | Optional plugin for custom closed code fences (for example, diagram renderers).
-titan.content.markdown.PathCheck | struct | ui/ymui/titan/content/markdown.zig:1717 | const PathCheck = struct { ptr, exists } | Optional predicate checking whether a path span refers to an existing workspace file.
-titan.content.markdown.PathCheck.knows | fn | ui/ymui/titan/content/markdown.zig:1721 | fn knows(check: PathCheck, text: []const u8) bool
-titan.content.markdown.DocumentOptions | struct | ui/ymui/titan/content/markdown.zig:1726 | const DocumentOptions = struct { mode, tag, scroll_tag, document_key, wheel_area, focused, wrap_lines, has_dialog, paths, fence_plugin }
-titan.content.markdown.Document | struct | ui/ymui/titan/content/markdown.zig:2320 | const Document = struct { source, spans, lines, pieces, grids, fence_wrap, code_scrolls, table_scrolls, custom_entries, custom_count, custom_source, layout_v... | Virtualized, scrollable laid-out Markdown document renderer (`kit.Markdown.Document`).
-titan.content.markdown.Document.deinit | fn | ui/ymui/titan/content/markdown.zig:2347 | fn deinit(doc: *Document, gpa: std.mem.Allocator) void
-titan.content.markdown.Document.reset | fn | ui/ymui/titan/content/markdown.zig:2359 | fn reset(doc: *Document) void
-titan.content.markdown.Document.has_source | fn | ui/ymui/titan/content/markdown.zig:2381 | fn has_source(doc: *const Document) bool
-titan.content.markdown.Document.set_source | fn | ui/ymui/titan/content/markdown.zig:2385 | fn set_source(doc: *Document, gpa: std.mem.Allocator, text: []const u8, spans: []const CodeSpan) std.mem.Allocator.Error!void
-titan.content.markdown.Document.take_web_url | fn | ui/ymui/titan/content/markdown.zig:2411 | fn take_web_url(doc: *Document) ?[:0]const u8
-titan.content.markdown.Document.take_source | fn | ui/ymui/titan/content/markdown.zig:2418 | fn take_source(doc: *Document) ?markdown.SourceTarget
-titan.content.markdown.Document.draw | fn | ui/ymui/titan/content/markdown.zig:2824 | fn draw(doc: *Document, gpa: std.mem.Allocator, ctx: *Context, width: f32, height: f32, options: DocumentOptions) DocumentError!void
+titan.content.markdown.DEFAULT_TAG | const | ui/ymui/titan/content/markdown.zig:39 | const DEFAULT_TAG = "kit_markdown"
+titan.content.markdown.BLOCKS_MAX | const | ui/ymui/titan/content/markdown.zig:40 | const BLOCKS_MAX: u32 = 512
+titan.content.markdown.FENCE_LINES_MAX | const | ui/ymui/titan/content/markdown.zig:41 | const FENCE_LINES_MAX: u32 = 512
+titan.content.markdown.TABLE_ROWS_MAX | const | ui/ymui/titan/content/markdown.zig:42 | const TABLE_ROWS_MAX: u32 = 128
+titan.content.markdown.INLINE_SPANS_MAX | const | ui/ymui/titan/content/markdown.zig:43 | const INLINE_SPANS_MAX: u32 = 1024
+titan.content.markdown.PATH_SPANS_MAX | const | ui/ymui/titan/content/markdown.zig:44 | const PATH_SPANS_MAX: usize = 64
+titan.content.markdown.INLINE_RUNS_MAX | const | ui/ymui/titan/content/markdown.zig:45 | const INLINE_RUNS_MAX: usize = 256
+titan.content.markdown.INLINE_CHIPS_MAX | const | ui/ymui/titan/content/markdown.zig:46 | const INLINE_CHIPS_MAX: usize = 32
+titan.content.markdown.PathMask | const | ui/ymui/titan/content/markdown.zig:47 | const PathMask = std.bit_set.Static(INLINE_SPANS_MAX)
+titan.content.markdown.CODE_PARTS_MAX | const | ui/ymui/titan/content/markdown.zig:48 | const CODE_PARTS_MAX: u32 = 64
+titan.content.markdown.LINE_BYTES_MAX | const | ui/ymui/titan/content/markdown.zig:49 | const LINE_BYTES_MAX: usize = 1024
+titan.content.markdown.MARKS_MAX | const | ui/ymui/titan/content/markdown.zig:50 | const MARKS_MAX: usize = 64
+titan.content.markdown.Mode | enum | ui/ymui/titan/content/markdown.zig:54 | const Mode = enum(u8) { chat, document } | Display mode of a Markdown view. `.document` adds document page insets for file previews.
+titan.content.markdown.Options | struct | ui/ymui/titan/content/markdown.zig:59 | const Options = struct { key, tag, mode, color, heading_color, fence_copy, wrap_lines, width, max_blocks }
+titan.content.markdown.MarkSpan | struct | ui/ymui/titan/content/markdown.zig:71 | const MarkSpan = struct { start, end }
+titan.content.markdown.TextMarks | struct | ui/ymui/titan/content/markdown.zig:77 | const TextMarks = struct { hits, current, body, pulse, selected } | Search hits, pulse and pointer selection ranges inside one source buffer.
+titan.content.markdown.TextMarks.label | fn | ui/ymui/titan/content/markdown.zig:88 | fn label(marks: TextMarks, ctx: *Context, src: SourceLocation, bytes: []const u8, options: element.LabelOptions) Error!void
+titan.content.markdown.TextMarks.label_id | fn | ui/ymui/titan/content/markdown.zig:99 | fn label_id(marks: TextMarks, ctx: *Context, src: SourceLocation, bytes: []const u8, options: element.LabelOptions) Error!Id | The label's box. Marks are painted under the text and never divide it.
+titan.content.markdown.CodeSpan | struct | ui/ymui/titan/content/markdown.zig:155 | const CodeSpan = struct { start, len, role }
+titan.content.markdown.DrawnRun | struct | ui/ymui/titan/content/markdown.zig:161 | const DrawnRun = struct { id, start, len, role }
+titan.content.markdown.InlineEvents | struct | ui/ymui/titan/content/markdown.zig:169 | const InlineEvents = struct { runs, run_count, skip_chips, skip_count, clicked_url, clicked_chip_id, clicked_chip_text } | Selection runs, skip chips and link clicks collected while drawing one inline sequence.
+titan.content.markdown.InlineEvents.add_run | fn | ui/ymui/titan/content/markdown.zig:178 | fn add_run(events: *InlineEvents, id: Id, start: u32, len: u32, role: TextRole) void
+titan.content.markdown.InlineEvents.add_skip | fn | ui/ymui/titan/content/markdown.zig:184 | fn add_skip(events: *InlineEvents, id: Id) void
+titan.content.markdown.LinkOptions | struct | ui/ymui/titan/content/markdown.zig:192 | const LinkOptions = struct { row_hash, body_base, list_clip, column_clip, record_runs, unescape_pipes, file_chip_mask } | Context for link click clipping, file-chip masks and byte-offset selection runs.
+titan.content.markdown.PathSpan | struct | ui/ymui/titan/content/markdown.zig:204 | const PathSpan = struct { index, text }
+titan.content.markdown.FenceAction | enum | ui/ymui/titan/content/markdown.zig:209 | const FenceAction = enum(u8) { none, toggle_wrap, run }
+titan.content.markdown.TableCopyFormat | enum | ui/ymui/titan/content/markdown.zig:215 | const TableCopyFormat = enum(u8) { none, csv, markdown }
+titan.content.markdown.Scope | struct | ui/ymui/titan/content/markdown.zig:221 | const Scope = struct { tree }
+titan.content.markdown.Scope.end | fn | ui/ymui/titan/content/markdown.zig:224 | fn end(scope: Scope, ctx: *Context) void
+titan.content.markdown.DrawResult | struct | ui/ymui/titan/content/markdown.zig:229 | const DrawResult = struct { clicked_url, clicked_path }
+titan.content.markdown.new | fn | ui/ymui/titan/content/markdown.zig:240 | fn new(source: []const u8) Element | Element API constructor: draws `source` as Markdown in an element tree with zero allocations.
+titan.content.markdown.with_options | fn | ui/ymui/titan/content/markdown.zig:245 | fn with_options(source: []const u8, options: Options) Element | Element API constructor with explicit `options`.
+titan.content.markdown.begin_body | fn | ui/ymui/titan/content/markdown.zig:264 | fn begin_body(ctx: *Context, id: Id, tag: []const u8) Error!Scope | Opens the Markdown body container with `tag` (used by chat replies and standalone `draw`).
+titan.content.markdown.rich_scale | fn | ui/ymui/titan/content/markdown.zig:270 | fn rich_scale(ctx: *const Context) f32
+titan.content.markdown.heading_role | fn | ui/ymui/titan/content/markdown.zig:274 | fn heading_role(level: u8) TextRole
+titan.content.markdown.bullet_of | fn | ui/ymui/titan/content/markdown.zig:282 | fn bullet_of(item: markdown.ListItem, buffer: *[16]u8) []const u8
+titan.content.markdown.file_icon | fn | ui/ymui/titan/content/markdown.zig:291 | fn file_icon(kind: FileIcon) Element
+titan.content.markdown.file_icon_of | fn | ui/ymui/titan/content/markdown.zig:295 | fn file_icon_of(path: []const u8) Element
+titan.content.markdown.fence_icon | fn | ui/ymui/titan/content/markdown.zig:300 | fn fence_icon(info: []const u8) FileIcon | Info strings start with a language name. Common short names are file extensions.
+titan.content.markdown.rule_element | fn | ui/ymui/titan/content/markdown.zig:314 | fn rule_element(ctx: *const Context) Element
+titan.content.markdown.task_box | fn | ui/ymui/titan/content/markdown.zig:320 | fn task_box(ctx: *const Context, task: markdown.Task) Element
+titan.content.markdown.blank | fn | ui/ymui/titan/content/markdown.zig:336 | fn blank(ctx: *Context, comptime src: SourceLocation, sample: []const u8) Error!void
+titan.content.markdown.collect_paths | fn | ui/ymui/titan/content/markdown.zig:345 | fn collect_paths(bytes: []const u8, from: u32, to: u32, out: *[PATH_SPANS_MAX]PathSpan) u8 | Collects whole `.path` spans in `bytes[from..to]` so a caller can check a file cache and
+titan.content.markdown.draw_rule | fn | ui/ymui/titan/content/markdown.zig:373 | fn draw_rule(ctx: *Context) Error!void
+titan.content.markdown.draw_heading | fn | ui/ymui/titan/content/markdown.zig:379 | fn draw_heading(ctx: *Context, content: []const u8, level: u8, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *InlineEvents) Error!void
+titan.content.markdown.draw_heading_span | fn | ui/ymui/titan/content/markdown.zig:401 | fn draw_heading_span(ctx: *Context, bytes: []const u8, from: u32, to: u32, level: u8, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *I...
+titan.content.markdown.draw_quote | fn | ui/ymui/titan/content/markdown.zig:432 | fn draw_quote(ctx: *Context, part: []const u8, from: u32, to: u32, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *InlineEvents) Error!...
+titan.content.markdown.draw_list_item | fn | ui/ymui/titan/content/markdown.zig:450 | fn draw_list_item(ctx: *Context, item: markdown.ListItem, continued: bool, from: u32, to: u32, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, e...
+titan.content.markdown.draw_inline | fn | ui/ymui/titan/content/markdown.zig:498 | fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, events: *InlineEvents) Erro... | Draws inline Markdown spans in `bytes[from..to]` side by side: plain text, bold, italic,
+titan.content.markdown.draw_inline_role | fn | ui/ymui/titan/content/markdown.zig:511 | fn draw_inline_role(ctx: *Context, bytes: []const u8, from: u32, to: u32, base_role: TextRole, color: ColorToken, marks: TextMarks, link_opts: LinkOptions, e...
+titan.content.markdown.draw_code_line | fn | ui/ymui/titan/content/markdown.zig:877 | fn draw_code_line(ctx: *Context, text: []const u8, from: u32, offset: u32, spans: []const CodeSpan, color: ColorToken, marks: TextMarks) Error!void | Draws a code line with syntax highlight spans and tab expansion to 4-column stops. Spans of
+titan.content.markdown.draw_code_label | fn | ui/ymui/titan/content/markdown.zig:930 | fn draw_code_label(ctx: *Context, marks: TextMarks, text: []const u8, options: element.LabelOptions) Error!void
+titan.content.markdown.begin_fence_card | fn | ui/ymui/titan/content/markdown.zig:967 | fn begin_fence_card(ctx: *Context, id: Id, width: f32) Error!Scope | Opens a borderless code fence card (`tag="markdown_fence"`).
+titan.content.markdown.draw_fence_header | fn | ui/ymui/titan/content/markdown.zig:984 | fn draw_fence_header(ctx: *Context, lane: Id, height: f32, pad_x: f32, icon: FileIcon, label_text: []const u8, language: []const u8, body: []const u8, hovere... | Draws a code fence header lane with file icon or language label, plus hover/focus-within
+titan.content.markdown.draw_grid_rule | fn | ui/ymui/titan/content/markdown.zig:1069 | fn draw_grid_rule(ctx: *Context, key: usize, x: f32, y: f32, width: f32, height: f32) Error!void | Draws a floating 1px grid rule inside a table card.
+titan.content.markdown.begin_table_card | fn | ui/ymui/titan/content/markdown.zig:1095 | fn begin_table_card(ctx: *Context, card_id: Id, total_width: f32, height: f32, col_widths: []const f32) Error!bool | Opens a rounded bordered Markdown table card (`tag="markdown_table"`). Returns whether the
+titan.content.markdown.end_table_card | fn | ui/ymui/titan/content/markdown.zig:1130 | fn end_table_card(ctx: *Context) void
+titan.content.markdown.table_copy_bar_id | fn | ui/ymui/titan/content/markdown.zig:1138 | fn table_copy_bar_id(card: Id) Id
+titan.content.markdown.draw_table_copy_bar | fn | ui/ymui/titan/content/markdown.zig:1144 | fn draw_table_copy_bar(ctx: *Context, card: Id, card_hovered: bool, bar_height: f32) Error!TableCopyFormat | Floating Copy-as-CSV and Copy-as-Markdown action bar at the top right of a table header.
+titan.content.markdown.draw | fn | ui/ymui/titan/content/markdown.zig:1211 | fn draw(ctx: *Context, src: SourceLocation, source: []const u8, options: Options) Error!DrawResult | Standalone Markdown renderer: parses `source` with `ymui.markdown` and draws all blocks
+titan.content.markdown.DocumentError | error_set | ui/ymui/titan/content/markdown.zig:1694 | const DocumentError = Error || std.mem.Allocator.Error
+titan.content.markdown.FencePlugin | struct | ui/ymui/titan/content/markdown.zig:1712 | const FencePlugin = struct { measure, draw } | Optional plugin for custom closed code fences (for example, diagram renderers).
+titan.content.markdown.PathCheck | struct | ui/ymui/titan/content/markdown.zig:1724 | const PathCheck = struct { ptr, exists } | Optional predicate checking whether a path span refers to an existing workspace file.
+titan.content.markdown.PathCheck.knows | fn | ui/ymui/titan/content/markdown.zig:1728 | fn knows(check: PathCheck, text: []const u8) bool
+titan.content.markdown.DocumentOptions | struct | ui/ymui/titan/content/markdown.zig:1733 | const DocumentOptions = struct { mode, tag, scroll_tag, document_key, wheel_area, focused, wrap_lines, has_dialog, paths, fence_plugin }
+titan.content.markdown.Document | struct | ui/ymui/titan/content/markdown.zig:2327 | const Document = struct { source, spans, lines, pieces, grids, fence_wrap, code_scrolls, table_scrolls, custom_entries, custom_count, custom_source, layout_v... | Virtualized, scrollable laid-out Markdown document renderer (`kit.Markdown.Document`).
+titan.content.markdown.Document.deinit | fn | ui/ymui/titan/content/markdown.zig:2354 | fn deinit(doc: *Document, gpa: std.mem.Allocator) void
+titan.content.markdown.Document.reset | fn | ui/ymui/titan/content/markdown.zig:2366 | fn reset(doc: *Document) void
+titan.content.markdown.Document.has_source | fn | ui/ymui/titan/content/markdown.zig:2388 | fn has_source(doc: *const Document) bool
+titan.content.markdown.Document.set_source | fn | ui/ymui/titan/content/markdown.zig:2392 | fn set_source(doc: *Document, gpa: std.mem.Allocator, text: []const u8, spans: []const CodeSpan) std.mem.Allocator.Error!void
+titan.content.markdown.Document.take_web_url | fn | ui/ymui/titan/content/markdown.zig:2418 | fn take_web_url(doc: *Document) ?[:0]const u8
+titan.content.markdown.Document.take_source | fn | ui/ymui/titan/content/markdown.zig:2425 | fn take_source(doc: *Document) ?markdown.SourceTarget
+titan.content.markdown.Document.draw | fn | ui/ymui/titan/content/markdown.zig:2831 | fn draw(doc: *Document, gpa: std.mem.Allocator, ctx: *Context, width: f32, height: f32, options: DocumentOptions) DocumentError!void
 titan.content.marker.Tone | alias | ui/ymui/titan/content/marker.zig:10 | const Tone = badge.Tone
 titan.content.marker.Variant | enum | ui/ymui/titan/content/marker.zig:11 | const Variant = enum { plain, separator, border }
 titan.content.marker.MarkerOptions | struct | ui/ymui/titan/content/marker.zig:13 | const MarkerOptions = struct { key, tag, tone, variant, alignment, dot, icon, loading, disabled, tab_index }
