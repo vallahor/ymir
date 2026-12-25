@@ -1550,7 +1550,14 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         );
 
         const chat_label = chat_t.box;
-        const chat_m = try measure_button_insets(image, chat, density, bg, primary_fill, primary_border);
+        const chat_m = try measure_button_insets(
+            image,
+            chat,
+            density,
+            bg,
+            primary_fill,
+            primary_border,
+        );
         const wt_m = try measure_button_insets(image, worktree, density, bg, input_fill, border_col);
         // Drawn outer vertical bounds match exactly across both buttons.
         try std.testing.expectEqual(chat_m.outer_top, wt_m.outer_top);
