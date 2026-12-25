@@ -394,7 +394,8 @@ pub fn show(
                 const kv_open = elements.open(ctx);
                 const kv_tree = try kv_open.begin_and_close(
                     ctx,
-                    div().at(@src()).flex_row().w(.grow).h(.{ .fixed = kv_row_height(ctx) }).gap(.sm),
+                    div().at(@src()).flex_row().w(.grow)
+                        .h(.{ .fixed = kv_row_height(ctx) }).gap(.sm),
                 );
                 defer kv_tree.end(ctx);
                 const run_val = if (options.run_id.len > 0) options.run_id else "—";

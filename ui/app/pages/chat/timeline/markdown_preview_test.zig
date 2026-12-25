@@ -571,7 +571,8 @@ test "Markdown preview: scrolled code fence preserves gutter and real source lin
     try md.writer.writeAll("```zig\n");
     for (1..35) |n| {
         if (n == 1) {
-            try md.writer.writeAll("const wrapped_preview_code_line_must_stay_within_fence_bounds_after_gutter_subtraction = 42;\n");
+            try md.writer.writeAll("const wrapped_preview_code_line_must_stay_within_");
+            try md.writer.writeAll("fence_bounds_after_gutter_subtraction = 42;\n");
         } else {
             try md.writer.print("const row_{d} = {d};\n", .{ n, n });
         }

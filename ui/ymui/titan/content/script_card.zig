@@ -307,14 +307,16 @@ pub fn lua_token_rgba(theme: *const command.Theme, token: LuaToken) command.Rgba
 pub fn lua_token_for_role(role: command.CodeRole) LuaToken {
     return switch (role) {
         .none, .plain, .parameter, .parameter_reference, .text_literal => .plain,
-        .keyword, .keyword_control, .keyword_import, .keyword_operator, .keyword_directive, .tag => .keyword,
+        .keyword, .keyword_control, .keyword_import, .keyword_operator => .keyword,
+        .keyword_directive, .tag => .keyword,
         .function, .tag_tsx => .function,
         .type, .namespace, .module, .variable_builtin => .type_name,
         .function_macro, .constant_builtin, .lifetime => .macro,
         .string, .string_escape, .string_special, .text_uri => .string,
         .number, .boolean => .number,
         .property, .attribute, .constant, .macro, .tag_attribute, .label => .property,
-        .comment, .todo, .debug, .punctuation, .punct_bracket, .punct_delimiter, .punct_special, .operator, .tag_delimiter => .comment,
+        .comment, .todo, .debug, .punctuation, .punct_bracket => .comment,
+        .punct_delimiter, .punct_special, .operator, .tag_delimiter => .comment,
     };
 }
 
@@ -478,8 +480,9 @@ pub fn draw_bulk_file_header(
 
         var ctree = elements.open(ctx);
         defer ctree.close();
-        try ctree.lower(ctx, elements.text(if (is_open) "▾" else "▸").at(@src()).text_role(.mono)
-            .text_color(.muted).whitespace_nowrap());
+        const chev = elements.text(if (is_open) "▾" else "▸").at(@src())
+            .text_role(.mono).text_color(.muted).whitespace_nowrap();
+        try ctree.lower(ctx, chev);
         if (lang.len > 0) try draw_lang_badge(ctx, lang);
         var ptree = elements.open(ctx);
         defer ptree.close();

@@ -99,13 +99,17 @@ fn icon_el(icon: Icon, color: ColorToken) elements.Element {
         .whitespace_nowrap();
 }
 
+fn is_blank_line(ln: []const u8) bool {
+    return std.mem.trim(u8, ln, " \t\r").len == 0;
+}
+
 /// Counts non-empty lines in `text` (bounded to avoid unbounded work).
 pub fn count_lines(text: []const u8) u32 {
     if (text.len == 0) return 0;
     var count: u32 = 0;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |ln| {
-        if (std.mem.trim(u8, ln, " \t\r").len > 0) count += 1;
+        if (!is_blank_line(ln)) count += 1;
         if (count >= 1024) break;
     }
     return count;
@@ -128,7 +132,7 @@ pub fn measure_height(ctx: *const Context, options: Options) f32 {
     const is_long = line_count > options.folded_preview_lines or options.body.len > 340;
     const folded = is_long and !options.expanded;
     var total: f32 = hdr_height(ctx);
-    if (options.body.len > 0) {
+    if (line_count > 0) {
         const max_shown: u32 = if (folded) options.folded_preview_lines else 64;
         const shown: u32 = @min(line_count, max_shown);
         const pad_y: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm) * 2) else 0;
@@ -258,7 +262,7 @@ pub fn show(
     }
 
     // Message body (`.inbox-body-wrap`)
-    if (options.body.len > 0) {
+    if (line_count > 0) {
         const body_open = elements.open(ctx);
         var body_box = div().at(@src()).flex_col().w(.grow).gap(.xs);
         if (pixels) body_box = body_box.px(.md).py(.sm);
@@ -269,8 +273,8 @@ pub fn show(
         var shown: u32 = 0;
         var it = std.mem.splitScalar(u8, options.body, '\n');
         while (it.next()) |raw_ln| {
+            if (is_blank_line(raw_ln)) continue;
             const trimmed = std.mem.trimEnd(u8, raw_ln, "\r");
-            if (trimmed.len == 0) continue;
             if (shown >= max_shown) break;
             var ltree = elements.open(ctx);
             defer ltree.close();

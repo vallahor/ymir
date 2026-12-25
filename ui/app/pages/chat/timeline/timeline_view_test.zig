@@ -10849,7 +10849,7 @@ test "timeline workbench v2: responsive chat width modes and inline diff line se
     try testing.expect(w_wide > w_comf);
     try testing.expect(w_full > w_wide);
 
-    // Real multi-line drag across inline diff gutter (42 -> 44) -> persists across scroll -> comment modal.
+    // Multi-line drag across inline diff gutter (42 -> 44), scroll, comment modal.
     const frame_before = try f.frame();
     const pos_42 = try label_center(&frame_before, "42");
     const pos_44 = try label_center(&frame_before, "44");
@@ -10907,7 +10907,8 @@ test "timeline enhanced code block: gutter persists across scroll and wrapped li
     try body.writer.writeAll("```zig\n");
     for (1..31) |n| {
         if (n == 1) {
-            try body.writer.writeAll("const very_long_wrapped_identifier_that_must_wrap_cleanly_inside_the_gutter_width_without_clipping = 1234567890;\n");
+            try body.writer.writeAll("const very_long_wrapped_identifier_that_must_wrap_");
+            try body.writer.writeAll("cleanly_inside_the_gutter_width = 1234567890;\n");
         } else {
             try body.writer.print("const line_{d} = {d};\n", .{ n, n });
         }
@@ -10973,7 +10974,7 @@ test "timeline scroll: fx2_heights refreshes when set_open clears script_raw" {
     _ = try f.frame();
     try testing.expect(f.view.fx2_heights.get(1) == null);
 
-    // Close and reopen via set_open (clears script_raw) -> must bump script_raw_epoch and re-populate fx2_heights.
+    // Close and reopen via set_open (clears script_raw) -> bumps epoch & fx2_heights.
     f.view.set_open(1, false);
     _ = try f.frame();
     f.view.set_open(1, true);
@@ -10987,7 +10988,8 @@ test "timeline workbench v2: bulk multi-file codemode diffs render bar and toggl
     f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 800 }, 1);
     const json =
         \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
-        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed","data":{"text":"edit two"}},
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"edit two"}},
         \\ {"id":"cm1","turn":"t1","kind":"tool_call","status":"completed","data":{
         \\   "tool":"codemode","args":{"code":"edit{path=\"a.zig\"}\nedit{path=\"b.zig\"}"},
         \\   "output":"ok: true","x-ymir/call_id":"c1",
@@ -11022,10 +11024,67 @@ test "timeline workbench v2: bulk multi-file codemode diffs render bar and toggl
 }
 
 test "timeline workbench v2: SubagentEventCard Open transcript selects subagent index" {
-    var f = try notice_frame_at("[ymir_subagent completed] **reviewer** (runId `yw_99`)\\nAll good", 640);
+    var f = try notice_frame_at(
+        "[ymir_subagent completed] **reviewer** (runId `yw_99`)\\nAll good",
+        640,
+    );
     defer f.deinit();
     f.subagents = &.{.{ .index = 7, .run_id = "yw_99", .agent = "reviewer" }};
     _ = try f.record();
     try click(&f, try label_center(&try f.frame(), "Open transcript ↗"));
     try testing.expectEqual(@as(?u32, 7), f.view.take_open_subagent());
+}
+test "timeline workbench v2: standalone non-script multi-file patch shows all files" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 800 }, 1);
+    const patch = "=a.zig\n@@ -1,1 +1,1 @@\n-old_a\n+new_a\n" ++
+        "=b.zig\n@@ -1,1 +1,1 @@\n-old_b\n+new_b\n";
+    var json: std.Io.Writer.Allocating = .init(gpa);
+    defer json.deinit();
+    try json.writer.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"patch two"}},
+        \\ {"id":"e1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"edit","args":{"path":"a.zig"},"output":"ok","result":{"patch":
+    );
+    var jw: std.json.Stringify = .{ .writer = &json.writer };
+    try jw.write(patch);
+    try json.writer.writeAll("}}}]}");
+
+    try f.load(json.written());
+    f.view.groups_open.set(1);
+    f.view.set_open(1, true);
+    const rec = try f.record();
+    // Standalone non-script tools must not hide files 1..N behind script-only bulk bars.
+    try testing.expect(std.mem.find(u8, rec, "\"a.zig\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"b.zig\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"new_a\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"new_b\"") != null);
+}
+
+test "timeline scroll: Choices.exchange invalidates height caches and resets inline diff sel" {
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var saved: timeline_view.Choices = .{};
+    defer saved.deinit(gpa);
+
+    view.fx2_heights_key = 12345;
+    view.notice_card_heights_key = 67890;
+    const raw_ep = view.script_raw_epoch;
+    const notice_ep = view.notice_card_epoch;
+    view.inline_diff_sel.begin_drag(3, "a.zig", 1, 10);
+    try view.bulk_diff_open.put(gpa, .{ .row = 3, .start = 4 }, false);
+
+    saved.exchange(&view);
+
+    try testing.expectEqual(@as(u64, 0), view.fx2_heights_key);
+    try testing.expectEqual(@as(u64, 0), view.notice_card_heights_key);
+    try testing.expect(view.script_raw_epoch != raw_ep);
+    try testing.expect(view.notice_card_epoch != notice_ep);
+    try testing.expect(!view.inline_diff_sel.active);
+    try testing.expectEqual(@as(usize, 0), view.bulk_diff_open.count());
+    const saved_b = saved.bulk_diff_open.get(.{ .row = 3, .start = 4 });
+    try testing.expectEqual(@as(?bool, false), saved_b);
 }

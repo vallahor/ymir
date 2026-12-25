@@ -244,3 +244,34 @@ test "titan fx2_output: measure_height matches drawn Levi height with zero pixel
     const box = ctx.box_of(out_id).?;
     try expectEqual(screen.measured_h, box.height);
 }
+test "titan workbench cards: AgentInboxCard measure_height matches drawn height on blank lines" {
+    const cases = [_][]const u8{
+        "Alpha\n   \n\t\nBeta",
+        "   \n\t  \r\n",
+    };
+    for (cases) |body| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+        defer view.deinit();
+
+        const Screen = struct {
+            body: []const u8,
+            measured_h: f32 = 0,
+            pub fn run(self: *@This(), c: *context.Context) context.Error!void {
+                const opts: AgentInboxCard.Options = .{
+                    .from = "Coordinator",
+                    .body = self.body,
+                };
+                self.measured_h = AgentInboxCard.measure_height(c, opts);
+                _ = try AgentInboxCard.show(c, @src(), opts);
+            }
+        };
+
+        var screen: Screen = .{ .body = body };
+        _ = try view.settle(ctx, &screen);
+        const card_id = ctx.find_tag("agent_inbox_card").?;
+        const box = ctx.box_of(card_id).?;
+        try expectEqual(screen.measured_h, box.height);
+    }
+}

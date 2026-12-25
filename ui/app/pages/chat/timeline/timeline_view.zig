@@ -490,7 +490,7 @@ pub const Layout = struct {
     paths: ?*const PathCache = null,
     /// `DrawOptions.live`.
     live: bool = false,
-    /// Pixel metrics for enhanced code block line-number gutter wrapping (`code_gutter_width_from`).
+    /// Pixel metrics for enhanced code block line-number gutter wrapping.
     gutter_space_md: f32 = 0,
     gutter_gap_sm: f32 = 0,
 };
@@ -748,6 +748,7 @@ pub const Choices = struct {
     mermaid_source: std.hash_map.Auto(BlockKey, bool) = .empty,
     output_scrolls: std.hash_map.Auto(u32, OutputScroll) = .empty,
     code_scrolls: std.hash_map.Auto(BlockKey, CodeScrollEntry) = .empty,
+    bulk_diff_open: std.hash_map.Auto(BlockKey, bool) = .empty,
     pub fn exchange(choices: *Choices, view: *View) void {
         // The place of the user, not the row that shows until it is loaded.
         if (view.seek) |seek| {
@@ -761,6 +762,11 @@ pub const Choices = struct {
                 &@field(view.find, name);
             std.mem.swap(@FieldType(Choices, name), &@field(choices, name), live);
         }
+        view.fx2_heights_key = 0;
+        view.script_raw_epoch +%= 1;
+        view.notice_card_heights_key = 0;
+        view.notice_card_epoch +%= 1;
+        view.inline_diff_sel.reset();
     }
 
     pub fn deinit(choices: *Choices, gpa: Allocator) void {
@@ -775,6 +781,7 @@ pub const Choices = struct {
         choices.mermaid_source.deinit(gpa);
         choices.output_scrolls.deinit(gpa);
         choices.code_scrolls.deinit(gpa);
+        choices.bulk_diff_open.deinit(gpa);
     }
 };
 
@@ -2818,7 +2825,8 @@ pub const View = struct {
                     else => null,
                 };
                 if (h) |card_h| {
-                    try view.notice_card_heights.put(gpa, .{ .row = row_idx, .start = part.start }, card_h);
+                    const nkey: BlockKey = .{ .row = row_idx, .start = part.start };
+                    try view.notice_card_heights.put(gpa, nkey, card_h);
                 }
             }
         }
@@ -4050,7 +4058,9 @@ pub const View = struct {
         } else if (!empty_message) {
             try view.add_row(gpa, timeline, row, layout, fresh_key);
         }
-        if (fresh_key.card) try view.add_card(gpa, timeline, index, layout.root, layout.pixel_scale > 0);
+        if (fresh_key.card) {
+            try view.add_card(gpa, timeline, index, layout.root, layout.pixel_scale > 0);
+        }
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
@@ -4403,7 +4413,9 @@ pub const View = struct {
         // A click on the count of hidden lines shows the whole diff, not the open row.
         const diff_open = entry.open or view.diff_full.isSet(row.index);
         if (!entry.covered) {
-            if (!try view.add_patch(gpa, row, diff_open, layout.pixel_scale > 0)) return false;
+            const allow_bulk = layout.pixel_scale > 0 and
+                (is_card or script_of(timeline, row) != null);
+            if (!try view.add_patch(gpa, row, diff_open, allow_bulk)) return false;
         }
         // reference: src/gui/app_layout.odin:737-738 (expanded ask_user: Q and A pairs)
         if (entry.open and row.detail == .tool and row.detail.tool.verb == .ask_user and
@@ -5083,7 +5095,11 @@ pub const View = struct {
                             code_lines += 1;
                         }
                         if (code_lines > 0) {
-                            const zero_w = layout.measure.function(layout.measure.renderer, .mono, "0").width;
+                            const zero_w = layout.measure.function(
+                                layout.measure.renderer,
+                                .mono,
+                                "0",
+                            ).width;
                             const sp_md = if (layout.gutter_space_md > 0)
                                 layout.gutter_space_md
                             else
@@ -5092,7 +5108,12 @@ pub const View = struct {
                                 layout.gutter_gap_sm
                             else
                                 6 * layout.pixel_scale;
-                            fence_left_pad = kit.Markdown.code_gutter_width_from(zero_w, sp_md, code_lines) + gap_sm;
+                            const gw = kit.Markdown.code_gutter_width_from(
+                                zero_w,
+                                sp_md,
+                                code_lines,
+                            );
+                            fence_left_pad = gw + gap_sm;
                         }
                     }
                     if (view.rich_enabled and block_index < rich_view.BLOCKS_PER_ROW_MAX) {
@@ -5223,7 +5244,8 @@ pub const View = struct {
                         view.fence_wraps(fence_key, layout.wrap_lines))
                     {
                         const code_runs = plain_runs(content, .mono, &runs_buffer);
-                        const inner = @max(1, width - fence_left_pad - rich.FENCE_PAD_X * layout.pixel_scale);
+                        const pad_r = rich.FENCE_PAD_X * layout.pixel_scale;
+                        const inner = @max(1, width - fence_left_pad - pad_r);
                         try view.add_pieces(gpa, layout.measure, base, content, code_runs, inner);
                         continue;
                     }
@@ -5465,10 +5487,16 @@ pub const View = struct {
 
     /// The patch of a tool row under its line: all of it when `open`, else its first
     /// `PATCH_LINES_COLLAPSED` lines and a line with the count of the others.
-    fn add_patch(view: *View, gpa: Allocator, row: RowView, open: bool, pixels: bool) Allocator.Error!bool {
+    fn add_patch(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        open: bool,
+        allow_bulk: bool,
+    ) Allocator.Error!bool {
         if (row.patch.len == 0) return true;
         const file_count = patch_file_count(row.patch);
-        const is_bulk = pixels and file_count >= 2 and (open or file_count >= 3);
+        const is_bulk = allow_bulk and file_count >= 2 and (open or file_count >= 3);
         if (is_bulk) {
             if (!try view.add(gpa, .{
                 .row = row.index,
@@ -8384,7 +8412,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     );
                     break :body band(view, ctx, index);
                 },
-                .bulk_diff_bar, .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context => if (line.patch and
+                .bulk_diff_bar,
+                .patch_path,
+                .diff_meta,
+                .diff_add,
+                .diff_remove,
+                .diff_context,
+                => if (line.patch and
                     (is_script(row) or script_of(timeline, row) != null))
                 {
                     index = try draw_inline_diff_box(
@@ -10090,23 +10124,34 @@ fn draw_inline_diff_box(
             const caption = if (hunk_title.len > 0) hunk_title else file_path;
             var hdr_tree = elements.open(ctx);
             defer hdr_tree.close();
-            try hdr_tree.lower(ctx, div().at(@src()).w(.grow).overflow_x_hidden().items_center()
-                .child(elements.text(caption).text_role(.mono).text_color(.muted).whitespace_nowrap()));
+            const cap_txt = elements.text(caption).text_role(.mono)
+                .text_color(.muted).whitespace_nowrap();
+            try hdr_tree.lower(
+                ctx,
+                div().at(@src()).w(.grow).overflow_x_hidden().items_center().child(cap_txt),
+            );
 
             if (file_path.len > 0) {
                 const open_id = try ctx.make_id(@src(), .{ .number = diff_key });
                 const open_hit = try titan.element.interact(ctx, @src(), open_id, .{ .tab = null });
+                const open_bg = if (open_hit.hovered) tokens.hover else tokens.surface;
                 const open_btn = div().with_id(open_id).tag("cm_open_diff").semantic(.button)
                     .accessible_label("Open in Diff").px(.sm).rounded(.inner).items_center()
-                    .bg(.surface).fill_override(if (open_hit.hovered) tokens.hover else tokens.surface)
+                    .bg(.surface).fill_override(open_bg)
                     .border(.thin).border_color(.border).border_override(tokens.border_soft)
-                    .overlay_border()
+                    .overlay_border().hit(open_hit)
                     .child(elements.text("Open in Diff ↗").text_role(.small)
                     .text_color(if (open_hit.hovered) .strong else .muted).whitespace_nowrap());
                 try hdr_tree.lower(ctx, open_btn);
                 if (open_hit.clicked) {
-                    const start_ln = if (hunk_title.len > 0) parse_hunk_lines(hunk_title).new else 1;
-                    try open_path(view, ctx, diff, open_id, .{ .path = file_path, .line = start_ln });
+                    const start_ln = if (hunk_title.len > 0)
+                        parse_hunk_lines(hunk_title).new
+                    else
+                        1;
+                    try open_path(view, ctx, diff, open_id, .{
+                        .path = file_path,
+                        .line = start_ln,
+                    });
                 }
             }
         }
@@ -10153,7 +10198,8 @@ fn draw_inline_diff_box(
         if (ln.kind == .patch_path) {
             active_path = text;
             if (is_bulk) {
-                const hdr_wrap_id = try ctx.make_id(@src(), .{ .number = (@as(u64, diff_key) << 32) | ln.block_start });
+                const hdr_num = (@as(u64, diff_key) << 32) | ln.block_start;
+                const hdr_wrap_id = try ctx.make_id(@src(), .{ .number = hdr_num });
                 view.selection.add_skip(hdr_wrap_id);
                 const hdr_wrap = try elements.open(ctx).begin_and_close(
                     ctx,
@@ -10248,7 +10294,9 @@ fn draw_inline_diff_box(
             ctx.refresh(@src());
         } else if (drag_pt) |pt| {
             if (ctx.box_of(line_id)) |row_box| {
-                if (row_box.height > 0 and pt.y >= row_box.y and pt.y < row_box.y + row_box.height) {
+                if (row_box.height > 0 and pt.y >= row_box.y and
+                    pt.y < row_box.y + row_box.height)
+                {
                     if (view.inline_diff_sel.focus_idx != line_in_row) {
                         view.inline_diff_sel.extend_drag(diff_key, line_in_row, ln_num);
                         ctx.refresh(@src());
@@ -10554,9 +10602,14 @@ fn draw_fence_code(
             const tail = bytes[at..stop];
             at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
             const role: CodeRole = if (inside) code_role(span.?.role) else .none;
-            const ink_ov: ?titan.command.Rgba = if (lua_palette and ctx.metrics.unit == .pixel and role != .none) blk: {
+            const ink_ov: ?titan.command.Rgba = if (lua_palette and
+                ctx.metrics.unit == .pixel and role != .none)
+            blk: {
                 const tok = kit.ScriptCard.lua_token_for_role(role);
-                break :blk if (tok != .plain) kit.ScriptCard.lua_token_rgba(&ctx.options.theme, tok) else null;
+                break :blk if (tok != .plain)
+                    kit.ScriptCard.lua_token_rgba(&ctx.options.theme, tok)
+                else
+                    null;
             } else null;
             try marks.label(ctx, @src(), bytes[start..at], .{
                 .key = .{ .number = start },
@@ -13061,7 +13114,10 @@ fn draw_line(
                 );
                 const wrap_id = try ctx.make_id(@src(), .{ .number = key });
                 view.selection.add_skip(wrap_id);
-                const wrap_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(wrap_id).w(.grow));
+                const wrap_tree = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(wrap_id).w(.grow),
+                );
                 defer wrap_tree.end(ctx);
                 const res = try kit.SubagentEventCard.show(ctx, @src(), built.opts);
                 switch (res.action) {
@@ -13098,7 +13154,10 @@ fn draw_line(
                 );
                 const wrap_id = try ctx.make_id(@src(), .{ .number = key });
                 view.selection.add_skip(wrap_id);
-                const wrap_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(wrap_id).w(.grow));
+                const wrap_tree = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(wrap_id).w(.grow),
+                );
                 defer wrap_tree.end(ctx);
                 switch (try kit.AgentInboxCard.show(ctx, @src(), opts)) {
                     .none => {},
@@ -14250,7 +14309,10 @@ fn draw_card(
         }
         const wrap_id = try ctx.make_id(@src(), .{ .number = row });
         view.selection.add_skip(wrap_id);
-        const wrap_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(wrap_id).w(.grow));
+        const wrap_tree = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().with_id(wrap_id).w(.grow),
+        );
         defer wrap_tree.end(ctx);
         const act = try kit.FileSummaryCard.show(ctx, @src(), .{
             .key = .{ .number = row },
