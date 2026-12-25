@@ -137,7 +137,7 @@ Call done{} with the score table, the three bucket lists, and a final line exact
 local IMPLEMENT = [==[
 PHASE 3 IMPLEMENT (isolated worktree; zig-lang and codemode-style skills are loaded).
 - Implement ALL Bucket 1 runtime/API fixes before any Bucket 2 prompt/snippet edit. When several models stumbled on the same pattern, change the runtime, not the prompt. Accept a natural form that has one meaning; keep the refusal when the call is ambiguous.
-- Prompt edits in server/src/prompts/codemode.zig and related files; update comptime checked_cuts/tests in codemode/description.zig and sync .agents/skills/codemode-style/SKILL.md. Never drop tool contracts, return shapes or proven guards. Mirror every legacy-alias change in ALL switches (lazy_collection.zig). Register helpers in BOTH codemode and workflow VMs.
+- Prompt edits in server/src/prompts/codemode.zon, server/src/prompts/system.zon, and .ymir/prompts/*.zon (kept in sync); update tests/goldens in codemode/description.zig and prompts/texts.zig and sync .agents/skills/codemode-style/SKILL.md. Never drop tool contracts, return shapes, #ref:<name>:<hash> anchors, or proven guards. Mirror every legacy-alias change in ALL switches (lazy_collection.zig). Register helpers in BOTH codemode and workflow VMs.
 - Language-specific behavior lives in .zon config, never per-language Zig branches. Closed sets are enums.
 - Add focused regression tests that protect each fix (std.testing.allocator: 0 leaks); "No new tests needed" only if nothing silent can break.
 - Run zig build check, narrow -Dfilter tests, contract_parity_test, diff_lint -Dbase=<base>, zig fmt, verify_table. Debug builds only.
