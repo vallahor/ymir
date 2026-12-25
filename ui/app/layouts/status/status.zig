@@ -805,11 +805,11 @@ pub const Status = struct {
             face.overflow_x_hidden()
         else
             face);
-        if (running and status.terminal_focused) {
+        if (!pixels and running and status.terminal_focused) {
             const glyph = spinner_glyph(titan.animation.step_at(ctx, @src(), SPIN_MS));
             const spinner: titan.element.LabelOptions = .{
                 .tag = "spinner",
-                .role = if (pixels) .small else .ui,
+                .role = .ui,
                 .color = .accent,
                 .wrap = .none,
             };

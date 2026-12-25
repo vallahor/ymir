@@ -1388,11 +1388,11 @@ test "settings context: Summarize at and Keep show the reference titles and note
         try testing.expect(s.shows(text));
     }
     try testing.expect(try s.shows_wrapped("Context size where the model writes one summary of " ++
-        "the older steps. The default is the model's window less 15% (at least 16K), as in " ++
-        "opencode, but at most 180K; a set value may go up to that window limit. Agents and " ++
-        "subagents read it at their next request"));
+        "the older steps. The default is the model's window less 15% (at least 16K), capped at " ++
+        "180K; a set value may go up to that window limit. Agents and subagents read it at their " ++
+        "next request"));
     try testing.expect(try s.shows_wrapped("Tokens of the newest steps that stay as they are " ++
-        "after a summary (opencode: 15K). Agents and subagents read it at their next request"));
+        "after a summary (default: 15K). Agents and subagents read it at their next request"));
 }
 
 // reference: src/gui/app_settings.odin:533 (page_security: the mode row and its description;

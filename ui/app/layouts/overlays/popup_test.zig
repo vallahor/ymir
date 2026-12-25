@@ -2734,7 +2734,10 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     screen.t.frame_ms = 0;
     app.timeline.turn_status = .running;
     try screen.settle();
-    try testing.expect(screen.ctx.find_tag("spinner") != null);
+    if (frame_metrics.unit == .pixel)
+        try testing.expect(screen.ctx.find_tag("spinner") == null)
+    else
+        try testing.expect(screen.ctx.find_tag("spinner") != null);
     try testing.expect(screen.ctx.find_tag("access") != null);
     try expect_golden(golden, screen.t.recorded());
     if (frame_metrics.unit == .pixel) {
@@ -2775,7 +2778,10 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try testing.expect(screen.ctx.find_tag("spinner") == null);
     try screen.t.push(.focus_gained);
     try screen.settle();
-    try testing.expect(screen.ctx.find_tag("spinner") != null);
+    if (frame_metrics.unit == .pixel)
+        try testing.expect(screen.ctx.find_tag("spinner") == null)
+    else
+        try testing.expect(screen.ctx.find_tag("spinner") != null);
     app.timeline.turn_status = .completed;
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("spinner") == null);
