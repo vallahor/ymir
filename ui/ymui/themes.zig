@@ -19,6 +19,15 @@ pub const Colors = std.EnumArray(ColorToken, Rgba);
 pub const Code = std.EnumArray(CodeRole, Rgba);
 
 /// The presets, in the order a list shows them.
+/// The three canonical Titan L3 themes from spec 1.1 (`Targino Dark`, `Classic Dark`,
+/// `Ymir Light`). `targino` is also a `ThemeId`; `classic_dark` and `ymir_light` remain
+/// off `ThemeId` until `server/src/settings/table.zig` adds them to `THEME_VALUES`.
+pub const CanonicalTheme = enum(u8) {
+    targino,
+    classic_dark,
+    ymir_light,
+};
+
 pub const ThemeId = enum(u8) {
     terminal,
     targino,
@@ -109,8 +118,147 @@ pub const Preset = struct {
     diff_fills: DiffFills = .mixed,
     notice_success_border: ?Rgba = null,
     session_current_ink: ?Rgba = null,
+    semantic_tokens: ?SemanticTokens = null,
     colors: Colors,
     code: Code,
+};
+
+/// Complete Titan L3 semantic token set for a theme (surfaces, ink hierarchy, borders, accents,
+/// buttons, toggles, opaque semantic badges, diff gutters, status strip, context ring, gauge,
+/// popovers, and inline/image chips). Every canonical theme (`targino`, `classic_dark`,
+/// `ymir_light`) supplies exact curated tokens; other presets derive compliant tokens.
+pub const SemanticTokens = struct {
+    // Surfaces
+    bg: Rgba,
+    canvas: Rgba,
+    surface: Rgba,
+    surface_2: Rgba,
+    raised: Rgba,
+    code: Rgba,
+    input: Rgba,
+    bubble: Rgba,
+    hover: Rgba,
+    selection: Rgba,
+    text_selection: Rgba,
+
+    // Borders
+    border: Rgba,
+    border_soft: Rgba,
+    border_focus: Rgba,
+    rail: Rgba,
+
+    // Inks
+    strong: Rgba,
+    text: Rgba,
+    muted: Rgba,
+    faint: Rgba,
+    /// Calm slate-blue identifier ink for `#id` cells and references (never bright pink).
+    ink_id: Rgba,
+
+    // Accents & semantic status
+    accent: Rgba,
+    accent_fill: Rgba,
+    accent_active: Rgba,
+    accent_ink: Rgba,
+    accent_soft: Rgba,
+    session_current: Rgba,
+    tool: Rgba,
+    tool_soft: Rgba,
+    tool_border: Rgba,
+    success: Rgba,
+    success_soft: Rgba,
+    warning: Rgba,
+    warning_soft: Rgba,
+    danger: Rgba,
+    danger_soft: Rgba,
+    purple: Rgba,
+    purple_soft: Rgba,
+
+    // Buttons
+    btn_primary_bg: Rgba,
+    btn_primary_border: Rgba,
+    btn_primary_fg: Rgba,
+    btn_primary_hover_bg: Rgba,
+    btn_primary_hover_border: Rgba,
+    btn_primary_hover_fg: Rgba,
+    btn_primary_kbd_bg: Rgba,
+    btn_primary_kbd_border: Rgba,
+    btn_primary_kbd_fg: Rgba,
+
+    btn_sec_bg: Rgba,
+    btn_sec_border: Rgba,
+    btn_sec_fg: Rgba,
+    btn_sec_hover_bg: Rgba,
+    btn_sec_hover_border: Rgba,
+    btn_sec_hover_fg: Rgba,
+
+    btn_subtle_fg: Rgba,
+    btn_subtle_hover_bg: Rgba,
+    btn_subtle_hover_fg: Rgba,
+
+    btn_danger_bg: Rgba,
+    btn_danger_border: Rgba,
+    btn_danger_fg: Rgba,
+    btn_danger_hover_bg: Rgba,
+    btn_danger_hover_border: Rgba,
+    btn_danger_hover_fg: Rgba,
+
+    btn_warn_bg: Rgba,
+    btn_warn_border: Rgba,
+    btn_warn_fg: Rgba,
+    btn_warn_hover_bg: Rgba,
+    btn_warn_hover_border: Rgba,
+    btn_warn_hover_fg: Rgba,
+
+    // Toggle switch (plum-slate / blue-slate active track; never green)
+    toggle_off_bg: Rgba,
+    toggle_off_border: Rgba,
+    toggle_off_knob: Rgba,
+    toggle_on_bg: Rgba,
+    toggle_on_border: Rgba,
+    toggle_on_knob: Rgba,
+
+    // Opaque semantic badges (never shift color over selected rows)
+    badge_neutral_bg: Rgba,
+    badge_neutral_border: Rgba,
+    badge_neutral_fg: Rgba,
+    badge_accent_bg: Rgba,
+    badge_accent_border: Rgba,
+    badge_accent_fg: Rgba,
+    badge_success_bg: Rgba,
+    badge_success_border: Rgba,
+    badge_success_fg: Rgba,
+    badge_warn_bg: Rgba,
+    badge_warn_border: Rgba,
+    badge_warn_fg: Rgba,
+    badge_danger_bg: Rgba,
+    badge_danger_border: Rgba,
+    badge_danger_fg: Rgba,
+
+    // Diff & gutter
+    diff_add: Rgba,
+    diff_mod: Rgba,
+    diff_del: Rgba,
+    diff_sel_bg: Rgba,
+    diff_sel_bar: Rgba,
+    diff_ln_color: Rgba,
+
+    // Status strip, context ring, gauge & popover
+    strip_fg: Rgba,
+    ring_track: Rgba,
+    ring_fill: Rgba,
+    gauge_track: Rgba,
+    gauge_fill: Rgba,
+    gauge_tick: Rgba,
+    popover_bg: Rgba,
+    popover_border: Rgba,
+
+    // Image / inline chip
+    img_chip_bg: Rgba,
+    img_chip_hover_bg: Rgba,
+    img_chip_border: Rgba,
+    img_chip_fg: Rgba,
+    img_chip_icon: Rgba,
 };
 
 /// Where the diff line fills of a preset come from. `mixed`: the theme's green and red at
@@ -187,6 +335,210 @@ pub fn preset(id: ThemeId) *const Preset {
     return PRESETS.getPtrConst(id);
 }
 
+/// Preset definition for one of the three canonical Titan themes (spec 1.1).
+pub fn canonical_preset(id: CanonicalTheme) *const Preset {
+    return switch (id) {
+        .targino => &TARGINO,
+        .classic_dark => &CLASSIC_DARK,
+        .ymir_light => &YMIR_LIGHT,
+    };
+}
+
+/// Built `Theme` for one of the three canonical Titan themes (spec 1.1).
+pub fn canonical_theme(id: CanonicalTheme) Theme {
+    return theme_from_preset(canonical_preset(id));
+}
+
+/// Contrast-adjusted `Theme` for one of the three canonical Titan themes (spec 1.1).
+pub fn canonical_theme_at_contrast(id: CanonicalTheme, percent: i32) Theme {
+    return apply_contrast(canonical_theme(id), percent);
+}
+
+/// Complete curated semantic token table for one of the three canonical Titan themes (spec 1.1).
+pub fn canonical_tokens(id: CanonicalTheme) SemanticTokens {
+    return switch (id) {
+        .targino => TARGINO_TOKENS,
+        .classic_dark => CLASSIC_DARK_TOKENS,
+        .ymir_light => YMIR_LIGHT_TOKENS,
+    };
+}
+
+/// The complete semantic token table of preset `id`. `targino` returns its exact curated table;
+/// other `ThemeId` presets derive policy-compliant tokens.
+pub fn semantic_tokens(id: ThemeId) SemanticTokens {
+    const chosen = preset(id);
+    if (chosen.semantic_tokens) |tokens| return tokens;
+    const built = theme(id);
+    return derive_semantic_tokens(&built);
+}
+
+const CANONICAL_TARGINO_COLORS = theme_from_preset(&TARGINO).colors;
+const CANONICAL_CLASSIC_DARK_COLORS = theme_from_preset(&CLASSIC_DARK).colors;
+const CANONICAL_YMIR_LIGHT_COLORS = theme_from_preset(&YMIR_LIGHT).colors;
+
+/// The complete semantic token table for a runtime `Theme`. Returns the exact canonical table when
+/// `t.colors` matches an unmodified canonical theme; derives live tokens from `t.colors` whenever
+/// contrast adjustments, user overrides, or non-canonical themes are active.
+pub fn tokens_of(t: *const Theme) SemanticTokens {
+    if (std.meta.eql(t.colors, CANONICAL_TARGINO_COLORS)) return TARGINO_TOKENS;
+    if (std.meta.eql(t.colors, CANONICAL_CLASSIC_DARK_COLORS)) return CLASSIC_DARK_TOKENS;
+    if (std.meta.eql(t.colors, CANONICAL_YMIR_LIGHT_COLORS)) return YMIR_LIGHT_TOKENS;
+    return derive_semantic_tokens(t);
+}
+
+fn derive_semantic_tokens(t: *const Theme) SemanticTokens {
+    const light = t.tone == .light;
+    const canvas = t.rgba(.background);
+    const surface = t.rgba(.surface);
+    const raised = t.rgba(.raised);
+    const border = t.rgba(.border);
+    const border_focus = t.rgba(.border_focus);
+    const text = t.rgba(.text);
+    const strong = t.rgba(.strong);
+    const muted = t.rgba(.muted);
+    const faint = t.rgba(.faint);
+    const accent = t.rgba(.accent);
+    const accent_text = t.rgba(.accent_text);
+    const accent_ink = t.rgba(.accent_ink);
+    const accent_active = t.rgba(.accent_active);
+    const tool = t.rgba(.tool);
+    const success = t.rgba(.success);
+    const warning = t.rgba(.warning);
+    const danger = t.rgba(.danger);
+    const hover = t.rgba(.hover);
+    const selection = t.rgba(.selection);
+    const white = comptime hex("#ffffff");
+    const ink_id = if (light) comptime hex("#2e5c8a") else comptime hex("#7eb0eb");
+    const purple = if (light) comptime hex("#7a46a8") else comptime hex("#a584b8");
+    const toggle_on_bg = if (light)
+        comptime hex("#3d526b")
+    else
+        mix(surface, comptime hex("#4b637d"), 55);
+    const toggle_on_border = if (light)
+        mix(border_focus, comptime hex("#2c3f55"), 70)
+    else
+        mix(border_focus, comptime hex("#7a99b8"), 40);
+    const toggle_on_knob = if (light) white else mix(strong, white, 40);
+    return .{
+        .bg = t.rgba(.title_bar),
+        .canvas = canvas,
+        .surface = surface,
+        .surface_2 = raised,
+        .raised = mix(raised, strong, 4),
+        .code = t.rgba(.code),
+        .input = t.rgba(.input),
+        .bubble = t.rgba(.bubble),
+        .hover = hover,
+        .selection = selection,
+        .text_selection = t.rgba(.text_selection),
+        .border = border,
+        .border_soft = mix(surface, border, 55),
+        .border_focus = border_focus,
+        .rail = border,
+        .strong = strong,
+        .text = text,
+        .muted = muted,
+        .faint = faint,
+        .ink_id = ink_id,
+        .accent = accent_text,
+        .accent_fill = accent,
+        .accent_active = accent_active,
+        .accent_ink = accent_ink,
+        .accent_soft = with_alpha(accent, if (light) 31 else 41),
+        .session_current = t.session_current_ink orelse accent_text,
+        .tool = tool,
+        .tool_soft = with_alpha(tool, if (light) 31 else 38),
+        .tool_border = with_alpha(tool, if (light) 77 else 87),
+        .success = success,
+        .success_soft = with_alpha(success, if (light) 31 else 36),
+        .warning = warning,
+        .warning_soft = with_alpha(warning, if (light) 36 else 38),
+        .danger = danger,
+        .danger_soft = with_alpha(danger, if (light) 31 else 36),
+        .purple = purple,
+        .purple_soft = with_alpha(purple, if (light) 31 else 41),
+        .btn_primary_bg = mix(surface, accent, if (light) 16 else 28),
+        .btn_primary_border = mix(border, accent, if (light) 55 else 50),
+        .btn_primary_fg = if (light)
+            mix(accent, comptime hex("#0e2440"), 35)
+        else
+            mix(strong, white, 55),
+        .btn_primary_hover_bg = mix(surface, accent, if (light) 24 else 38),
+        .btn_primary_hover_border = accent_text,
+        .btn_primary_hover_fg = if (light) mix(accent, comptime hex("#0a1a30"), 50) else white,
+        .btn_primary_kbd_bg = if (light) accent else mix(surface, accent, 48),
+        .btn_primary_kbd_border = if (light) accent else mix(border, accent, 70),
+        .btn_primary_kbd_fg = if (light) white else mix(strong, white, 60),
+        .btn_sec_bg = if (light) white else mix(surface, raised, 60),
+        .btn_sec_border = border,
+        .btn_sec_fg = text,
+        .btn_sec_hover_bg = hover,
+        .btn_sec_hover_border = border_focus,
+        .btn_sec_hover_fg = strong,
+        .btn_subtle_fg = muted,
+        .btn_subtle_hover_bg = hover,
+        .btn_subtle_hover_fg = strong,
+        .btn_danger_bg = mix(surface, danger, if (light) 12 else 18),
+        .btn_danger_border = mix(border, danger, if (light) 45 else 48),
+        .btn_danger_fg = danger,
+        .btn_danger_hover_bg = mix(surface, danger, if (light) 20 else 28),
+        .btn_danger_hover_border = danger,
+        .btn_danger_hover_fg = if (light)
+            mix(danger, comptime hex("#400a08"), 30)
+        else
+            mix(danger, white, 30),
+        .btn_warn_bg = mix(surface, warning, if (light) 14 else 16),
+        .btn_warn_border = mix(border, warning, 45),
+        .btn_warn_fg = warning,
+        .btn_warn_hover_bg = mix(surface, warning, if (light) 22 else 24),
+        .btn_warn_hover_border = warning,
+        .btn_warn_hover_fg = if (light)
+            mix(warning, comptime hex("#3a2204"), 30)
+        else
+            mix(warning, white, 25),
+        .toggle_off_bg = if (light) mix(surface, border, 45) else raised,
+        .toggle_off_border = border,
+        .toggle_off_knob = muted,
+        .toggle_on_bg = toggle_on_bg,
+        .toggle_on_border = toggle_on_border,
+        .toggle_on_knob = toggle_on_knob,
+        .badge_neutral_bg = raised,
+        .badge_neutral_border = border,
+        .badge_neutral_fg = muted,
+        .badge_accent_bg = mix(surface, accent, if (light) 14 else 16),
+        .badge_accent_border = mix(border, accent, 38),
+        .badge_accent_fg = accent_text,
+        .badge_success_bg = mix(surface, success, if (light) 14 else 16),
+        .badge_success_border = mix(border, success, 38),
+        .badge_success_fg = success,
+        .badge_warn_bg = mix(surface, warning, if (light) 14 else 16),
+        .badge_warn_border = mix(border, warning, 38),
+        .badge_warn_fg = warning,
+        .badge_danger_bg = mix(surface, danger, if (light) 14 else 16),
+        .badge_danger_border = mix(border, danger, 42),
+        .badge_danger_fg = danger,
+        .diff_add = t.rgba(.diff_add),
+        .diff_mod = mix(surface, warning, if (light) 16 else 14),
+        .diff_del = t.rgba(.diff_remove),
+        .diff_sel_bg = t.diff_selection_bg orelse selection,
+        .diff_sel_bar = accent_text,
+        .diff_ln_color = t.diff_line_number orelse t.rgba(.line_number),
+        .strip_fg = muted,
+        .ring_track = border,
+        .ring_fill = muted,
+        .gauge_track = mix(surface, border, 70),
+        .gauge_fill = muted,
+        .gauge_tick = strong,
+        .popover_bg = if (light) white else surface,
+        .popover_border = border_focus,
+        .img_chip_bg = with_alpha(accent, if (light) 31 else 36),
+        .img_chip_hover_bg = with_alpha(accent, if (light) 48 else 56),
+        .img_chip_border = mix(border, accent, 45),
+        .img_chip_fg = accent_text,
+        .img_chip_icon = accent_text,
+    };
+}
+
 /// The diff line fill: the theme's green or red at this percent over the panel fill. A user
 /// decision (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
 /// asks for 10 to 14 %; 10 keeps every Catppuccin Mocha syntax color at a contrast of 4.5 or
@@ -224,9 +576,8 @@ pub fn follow_accent(colors: *Colors) void {
     for (ACCENT_ROLES) |pair| colors.set(pair.role, colors.get(pair.source));
 }
 
-/// The theme of a preset, with the default styles.
-pub fn theme(id: ThemeId) Theme {
-    const chosen = preset(id);
+/// Builds a `Theme` from any `Preset` definition, filling derived UI roles.
+pub fn theme_from_preset(chosen: *const Preset) Theme {
     var colors = chosen.colors;
     if (chosen.source == .rgb) {
         if (colors.get(.title_bar).a == 0) colors.set(.title_bar, colors.get(chosen.title_fill));
@@ -261,9 +612,18 @@ pub fn theme(id: ThemeId) Theme {
     };
 }
 
+/// The theme of a preset, with the default styles.
+pub fn theme(id: ThemeId) Theme {
+    return theme_from_preset(preset(id));
+}
+
 /// Derive each adjustment from the chosen palette. Terminal colors are SGR indices, not RGB.
 pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
-    var result = theme(id);
+    return apply_contrast(theme(id), percent);
+}
+
+fn apply_contrast(base: Theme, percent: i32) Theme {
+    var result = base;
     if (result.source == .terminal or percent == 100) return result;
     const pct = std.math.clamp(percent, 50, 200);
     const surface = result.rgba(.surface);
@@ -599,6 +959,121 @@ const TERMINAL: Preset = .{
     }),
 };
 
+/// Semantic token table for canonical Targino Dark (spec 1.1 / `tokens.css`).
+/// `muted` (#8d817e, recorded user decision 2026-12-22), `faint` (#7d757c, `tokens.css:92`),
+/// and `warning` (#af7c55, `tokens.css:104`) stay aligned with `tokens.css` and preserve a clear
+/// four-step ink hierarchy (`strong > text > muted > faint`). `warning_soft` uses alpha 28 (~11%)
+/// so `warning` on `warning_soft` over canvas hits 4.63:1 (>= 4.5:1 WCAG AA).
+const TARGINO_TOKENS: SemanticTokens = .{
+    .bg = hex("#191319"),
+    .canvas = hex("#121112"),
+    .surface = hex("#121112"),
+    .surface_2 = hex("#191319"),
+    .raised = hex("#1e161f"),
+    .code = hex("#121112"),
+    .input = hex("#121112"),
+    .bubble = hex("#191319"),
+    .hover = hex("#20151f"),
+    .selection = hex("#291c28"),
+    .text_selection = hex("#2d1524"),
+    .border = hex("#382536"),
+    .border_soft = hex("#261b25"),
+    .border_focus = hex("#715569"),
+    .rail = hex("#382536"),
+    .strong = hex("#c2adb0"),
+    .text = hex("#a98d92"),
+    .muted = hex("#8d817e"), // user 12-22 & tokens.css:91 (5.00:1 on canvas, 4.68:1 on raised)
+    .faint = hex("#7d757c"), // tokens.css:92 (4.22:1 on canvas; distinct step below muted)
+    .ink_id = hex("#95b1c8"),
+    .accent = hex("#c07585"),
+    .accent_fill = hex("#995464"),
+    .accent_active = hex("#7d4351"),
+    .accent_ink = hex("#ffffff"),
+    .accent_soft = with_alpha(hex("#995464"), 46),
+    .session_current = hex("#d16d8a"),
+    .tool = hex("#c58d5d"),
+    .tool_soft = with_alpha(hex("#c58d5d"), 41),
+    .tool_border = with_alpha(hex("#c58d5d"), 87),
+    .success = hex("#82af5f"),
+    .success_soft = with_alpha(hex("#82af5f"), 36),
+    .warning = hex("#af7c55"), // tokens.css:104 (5.24:1 on canvas, 4.63:1 on warning_soft)
+    .warning_soft = with_alpha(hex("#af7c55"), 28),
+    .danger = hex("#e2786e"),
+    .danger_soft = with_alpha(hex("#e2786e"), 36),
+    .purple = hex("#a584b8"),
+    .purple_soft = with_alpha(hex("#806292"), 46),
+    .btn_primary_bg = hex("#2d1524"),
+    .btn_primary_border = hex("#715569"),
+    .btn_primary_fg = hex("#f0e6e8"),
+    .btn_primary_hover_bg = hex("#3b1c2f"),
+    .btn_primary_hover_border = hex("#946880"),
+    .btn_primary_hover_fg = hex("#f8f0f2"),
+    .btn_primary_kbd_bg = hex("#4d2232"),
+    .btn_primary_kbd_border = hex("#8a4a5e"),
+    .btn_primary_kbd_fg = hex("#f0e6e8"),
+    .btn_sec_bg = hex("#1c151c"),
+    .btn_sec_border = hex("#382536"),
+    .btn_sec_fg = hex("#c2adb0"),
+    .btn_sec_hover_bg = hex("#251a25"),
+    .btn_sec_hover_border = hex("#5f4558"),
+    .btn_sec_hover_fg = hex("#ede2e4"),
+    .btn_subtle_fg = hex("#8d817e"),
+    .btn_subtle_hover_bg = hex("#20151f"),
+    .btn_subtle_hover_fg = hex("#c2adb0"),
+    .btn_danger_bg = hex("#2a1514"),
+    .btn_danger_border = hex("#6b2d29"),
+    .btn_danger_fg = hex("#e86b5e"),
+    .btn_danger_hover_bg = hex("#3b1b19"),
+    .btn_danger_hover_border = hex("#9c403a"),
+    .btn_danger_hover_fg = hex("#ff9489"),
+    .btn_warn_bg = hex("#241b14"),
+    .btn_warn_border = hex("#573d26"),
+    .btn_warn_fg = hex("#c58d5d"),
+    .btn_warn_hover_bg = hex("#322419"),
+    .btn_warn_hover_border = hex("#825b39"),
+    .btn_warn_hover_fg = hex("#deb083"),
+    .toggle_off_bg = hex("#1c151c"),
+    .toggle_off_border = hex("#362534"),
+    .toggle_off_knob = hex("#6f6266"),
+    .toggle_on_bg = hex("#3e293b"),
+    .toggle_on_border = hex("#7a5b73"),
+    .toggle_on_knob = hex("#f0e6e8"),
+    .badge_neutral_bg = hex("#1c151c"),
+    .badge_neutral_border = hex("#312130"),
+    .badge_neutral_fg = hex("#9f8a8f"),
+    .badge_accent_bg = hex("#251c1f"),
+    .badge_accent_border = hex("#4a3137"),
+    .badge_accent_fg = hex("#d993a4"),
+    .badge_success_bg = hex("#16231a"),
+    .badge_success_border = hex("#2c4a2f"),
+    .badge_success_fg = hex("#82af5f"),
+    .badge_warn_bg = hex("#241b14"),
+    .badge_warn_border = hex("#4e3621"),
+    .badge_warn_fg = hex("#c58d5d"),
+    .badge_danger_bg = hex("#2a1514"),
+    .badge_danger_border = hex("#6b2d29"),
+    .badge_danger_fg = hex("#e87a70"),
+    .diff_add = hex("#14221d"),
+    .diff_mod = hex("#261f1a"),
+    .diff_del = hex("#2e151b"),
+    .diff_sel_bg = hex("#2d1524"),
+    .diff_sel_bar = hex("#c07585"),
+    .diff_ln_color = hex("#493441"),
+    .strip_fg = hex("#9a878b"),
+    .ring_track = hex("#4a3746"),
+    .ring_fill = hex("#968488"),
+    .gauge_track = hex("#3b2a39"),
+    .gauge_fill = hex("#9e9094"),
+    .gauge_tick = hex("#dfd3d5"),
+    .popover_bg = hex("#141114"),
+    .popover_border = hex("#594456"),
+    .img_chip_bg = with_alpha(hex("#995464"), 36),
+    .img_chip_hover_bg = with_alpha(hex("#995464"), 56),
+    .img_chip_border = hex("#4c2d37"),
+    .img_chip_fg = hex("#d993a4"), // WCAG AA >= 4.5:1 on img_chip_hover_bg
+    .img_chip_icon = hex("#4d8ef7"),
+};
+
 /// Targino, the owner's theme (no third-party licence applies). The code colors are the
 /// tree-sitter groups of targino.nvim (https://github.com/vallahor/targino.nvim,
 /// lua/targino/init.lua at de5677577bc006752afd2ad83eaa8237bd09a18a); the UI colors are the
@@ -622,6 +1097,7 @@ const TARGINO: Preset = .{
     .diff_remove_ink = hex("#9d2640"), // zed version_control.deleted
     .diff_fills = .preset,
     .notice_success_border = hex("#887589"),
+    .semantic_tokens = TARGINO_TOKENS,
     // User decision 12-02 (Option A). The window background outside the panes (the title bar,
     // the tab strip, the gutters) is the title bar color of the reference Targino
     // (src/themes/presets.odin:123 at a0301b53d, zed title_bar.background #191319). The
@@ -651,7 +1127,7 @@ const TARGINO: Preset = .{
         .accent_active = hex("#7d4351"),
         .tool = hex("#c58d5d"), // nvim @function warm amber (6.59:1 on canvas)
         .focus = hex("#a98d92"), // zed text: a focus ring (border.focused is too faint)
-        .danger = hex("#d98592"),
+        .danger = hex("#e2786e"), // warm coral-red (spec 1.1: never pink on danger)
         .success = hex("#82af5f"),
         .warning = hex("#af7c55"),
         .selection = hex("#291c28"), // zed element.selected
@@ -661,7 +1137,7 @@ const TARGINO: Preset = .{
         .diff_remove = hex("#2e151b"), // zed editor.diff_hunk.deleted.background #9d264033
         .hover = hex("#20151f"), // zed element.hover
         .strong = hex("#c2adb0"), // zed terminal.bright_foreground
-        .faint = hex("#5d595d"), // zed icon.disabled, text.disabled
+        .faint = hex("#5d595d"), // zed icon.disabled, text.disabled (matches GUI goldens & TUI)
         .scrim = with_alpha(hex("#121112"), 0xa0),
         .line_number = hex("#493441"), // nvim LineNr, LineNrAbove, LineNrBelow (init.lua:42-44)
         .line_number_active = hex("#a1495c"), // nvim CursorLineNr fg (init.lua:45)
@@ -709,6 +1185,386 @@ const TARGINO: Preset = .{
         .tag_delimiter = hex("#95667c"), // nvim @tag.delimiter (init.lua:217)
         .tag_attribute = hex("#926c83"), // nvim @tag.attribute (init.lua:273)
         .tag_tsx = hex("#c58d5d"), // nvim @tag.tsx (init.lua:272)
+    }),
+};
+
+/// Semantic token table for canonical Classic Dark (spec 1.1 / `tokens.css`).
+/// `muted` (#8f9891) matches `tokens.css` (6.20:1 on canvas, 5.07:1 on selection). `faint`
+/// (#7d8683 vs `tokens.css` #626966 at 3.28:1) is lifted to hit WCAG AA (>= 4.5:1 on canvas,
+/// surface_2, and raised) while staying cleanly below `muted`; `accent_active` (#3a5b82 vs
+/// `tokens.css` #5685bd) keeps white `accent_ink` at 7.0:1 instead of 3.83:1.
+const CLASSIC_DARK_TOKENS: SemanticTokens = .{
+    .bg = hex("#060706"),
+    .canvas = hex("#0f1516"),
+    .surface = hex("#0f1516"),
+    .surface_2 = hex("#131a1b"),
+    .raised = hex("#161c1d"),
+    .code = hex("#0b1011"),
+    .input = hex("#0b0e0e"),
+    .bubble = hex("#1b2022"),
+    .hover = hex("#192021"),
+    .selection = hex("#1f2829"),
+    .text_selection = hex("#1c2f44"),
+    .border = hex("#22292a"),
+    .border_soft = hex("#1a2122"),
+    .border_focus = hex("#3b4648"),
+    .rail = hex("#262e30"),
+    .strong = hex("#e3eae3"),
+    .text = hex("#c8cac6"),
+    .muted = hex("#8f9891"), // tokens.css (6.20:1 on canvas, 5.07:1 on selection)
+    .faint = hex("#7d8683"), // lifted from tokens.css #626966 (4.92:1 canvas, 4.61:1 raised)
+    .ink_id = hex("#7eb0eb"),
+    .accent = hex("#6ca0e0"),
+    .accent_fill = hex("#47688f"),
+    .accent_active = hex("#3a5b82"), // darkened from #5685bd so white ink hits 7.0:1 >= 4.5:1
+    .accent_ink = hex("#ffffff"),
+    .accent_soft = with_alpha(hex("#6ca0e0"), 36),
+    .session_current = hex("#6ca0e0"),
+    .tool = hex("#5cbec8"),
+    .tool_soft = with_alpha(hex("#5cbec8"), 36),
+    .tool_border = with_alpha(hex("#5cbec8"), 87),
+    .success = hex("#4ba86e"),
+    .success_soft = with_alpha(hex("#4ba86e"), 36),
+    .warning = hex("#d6a038"),
+    .warning_soft = with_alpha(hex("#d6a038"), 36),
+    .danger = hex("#d67670"),
+    .danger_soft = with_alpha(hex("#d67670"), 36),
+    .purple = hex("#a58cd4"),
+    .purple_soft = with_alpha(hex("#a58cd4"), 36),
+    .btn_primary_bg = hex("#1a2838"),
+    .btn_primary_border = hex("#43668c"),
+    .btn_primary_fg = hex("#e3edf8"),
+    .btn_primary_hover_bg = hex("#22354a"),
+    .btn_primary_hover_border = hex("#6ca0e0"),
+    .btn_primary_hover_fg = hex("#f3f7fc"),
+    .btn_primary_kbd_bg = hex("#263d57"),
+    .btn_primary_kbd_border = hex("#5580b0"),
+    .btn_primary_kbd_fg = hex("#e3edf8"),
+    .btn_sec_bg = hex("#141c1d"),
+    .btn_sec_border = hex("#262f31"),
+    .btn_sec_fg = hex("#c8cac6"),
+    .btn_sec_hover_bg = hex("#1c2526"),
+    .btn_sec_hover_border = hex("#3d4b4d"),
+    .btn_sec_hover_fg = hex("#edf2ed"),
+    .btn_subtle_fg = hex("#8f9891"),
+    .btn_subtle_hover_bg = hex("#192021"),
+    .btn_subtle_hover_fg = hex("#e3eae3"),
+    .btn_danger_bg = hex("#291615"),
+    .btn_danger_border = hex("#63302c"),
+    .btn_danger_fg = hex("#e86f64"),
+    .btn_danger_hover_bg = hex("#3a1d1b"),
+    .btn_danger_hover_border = hex("#94443e"),
+    .btn_danger_hover_fg = hex("#ff9b92"),
+    .btn_warn_bg = hex("#241e12"),
+    .btn_warn_border = hex("#59461f"),
+    .btn_warn_fg = hex("#d6a038"),
+    .btn_warn_hover_bg = hex("#302817"),
+    .btn_warn_hover_border = hex("#82652a"),
+    .btn_warn_hover_fg = hex("#e6ba63"),
+    .toggle_off_bg = hex("#151c1d"),
+    .toggle_off_border = hex("#263032"),
+    .toggle_off_knob = hex("#6e7872"),
+    .toggle_on_bg = hex("#26384a"),
+    .toggle_on_border = hex("#557ca6"),
+    .toggle_on_knob = hex("#ebf2fa"),
+    .badge_neutral_bg = hex("#151c1d"),
+    .badge_neutral_border = hex("#252e30"),
+    .badge_neutral_fg = hex("#98a29b"),
+    .badge_accent_bg = hex("#182330"),
+    .badge_accent_border = hex("#314b69"),
+    .badge_accent_fg = hex("#7eb0eb"),
+    .badge_success_bg = hex("#13241a"),
+    .badge_success_border = hex("#264d36"),
+    .badge_success_fg = hex("#4ba86e"),
+    .badge_warn_bg = hex("#241e12"),
+    .badge_warn_border = hex("#4d3c1c"),
+    .badge_warn_fg = hex("#d6a038"),
+    .badge_danger_bg = hex("#261818"),
+    .badge_danger_border = hex("#54302e"),
+    .badge_danger_fg = hex("#d67670"),
+    .diff_add = hex("#14221c"),
+    .diff_mod = hex("#241f18"),
+    .diff_del = hex("#201b1b"),
+    .diff_sel_bg = hex("#1c2a3a"),
+    .diff_sel_bar = hex("#6ca0e0"),
+    .diff_ln_color = hex("#626966"),
+    .strip_fg = hex("#8f9891"),
+    .ring_track = hex("#263133"),
+    .ring_fill = hex("#8f9891"),
+    .gauge_track = hex("#222d2f"),
+    .gauge_fill = hex("#8f9891"),
+    .gauge_tick = hex("#dce4de"),
+    .popover_bg = hex("#0f1516"),
+    .popover_border = hex("#2e3a3d"),
+    .img_chip_bg = with_alpha(hex("#6ca0e0"), 36),
+    .img_chip_hover_bg = with_alpha(hex("#6ca0e0"), 56),
+    .img_chip_border = hex("#314b69"),
+    .img_chip_fg = hex("#9cc0eb"),
+    .img_chip_icon = hex("#6ca0e0"),
+};
+
+/// Canonical Classic Dark preset (Everforest / Slate, spec 1.1).
+pub const CLASSIC_DARK: Preset = .{
+    .name = "Classic Dark",
+    .tone = .dark,
+    .panel_fill = .background,
+    .title_fill = .title_bar,
+    .session_current_ink = hex("#6ca0e0"),
+    .diff_add_gutter = hex("#1d3b2b"),
+    .diff_remove_gutter = hex("#462324"),
+    .diff_selection_bg = hex("#1c2a3a"),
+    .diff_line_number = hex("#626966"),
+    .diff_add_ink = hex("#4ba86e"),
+    .diff_remove_ink = hex("#d67670"),
+    .diff_fills = .preset,
+    .semantic_tokens = CLASSIC_DARK_TOKENS,
+    .colors = semantic_colors(.{
+        .none = Rgba{},
+        .background = hex("#0f1516"),
+        .surface = hex("#0f1516"),
+        .raised = hex("#161c1d"),
+        .title_bar = hex("#060706"),
+        .tab_bar = hex("#060706"),
+        .tab_active = hex("#0f1516"),
+        .input = hex("#0b0e0e"),
+        .code = hex("#0b1011"),
+        .bubble = hex("#1b2022"),
+        .border = hex("#22292a"),
+        .border_variant = hex("#1a2122"),
+        .border_focus = hex("#3b4648"),
+        .text = hex("#c8cac6"),
+        .muted = hex("#8f9891"),
+        .accent = hex("#47688f"),
+        .accent_text = hex("#6ca0e0"),
+        .accent_ink = hex("#ffffff"),
+        .accent_active = hex("#3a5b82"),
+        .tool = hex("#5cbec8"),
+        .focus = hex("#6ca0e0"),
+        .danger = hex("#d67670"),
+        .success = hex("#4ba86e"),
+        .warning = hex("#d6a038"),
+        .selection = hex("#1f2829"),
+        .text_selection = hex("#1c2f44"),
+        .diff_add = hex("#14221c"),
+        .diff_remove = hex("#201b1b"),
+        .hover = hex("#192021"),
+        .strong = hex("#e3eae3"),
+        .faint = hex("#7d8683"),
+        .scrim = with_alpha(hex("#060706"), 0xa0),
+        .line_number = hex("#626966"),
+        .line_number_active = hex("#6ca0e0"),
+        .line_active_bg = hex("#192021"),
+    }),
+    .code = code_colors(.{
+        .none = .{},
+        .plain = hex("#c8cac6"),
+        .keyword = hex("#a58cd4"),
+        .keyword_control = hex("#a58cd4"),
+        .keyword_import = hex("#5cbec8"),
+        .type = hex("#d6a038"),
+        .function = hex("#6ca0e0"),
+        .constant = hex("#5cbec8"),
+        .constant_builtin = hex("#a58cd4"),
+        .string = hex("#4ba86e"),
+        .string_escape = hex("#d6a038"),
+        .number = hex("#d6a038"),
+        .boolean = hex("#d6a038"),
+        .comment = hex("#626966"),
+        .punctuation = hex("#8f9891"),
+        .punct_bracket = hex("#c8cac6"),
+        .variable_builtin = hex("#5cbec8"),
+        .property = hex("#7eb0eb"),
+        .attribute = hex("#a58cd4"),
+    }),
+};
+
+/// Semantic token table for canonical Ymir Light (spec 1.1 / `tokens.css`).
+/// `muted` (#58635b) matches `tokens.css` (5.92:1 on canvas, 4.83:1 on selection). `faint`
+/// (#5f6a62 vs #636e66 at 4.40:1 on raised), `accent` (#2560a8 vs #2c6cb8), `tool` (#8e521e vs
+/// #9a5b25), and `danger` (#ab3c36 vs #bc4842) are darkened slightly so raised-surface text and
+/// soft-pill badges pass WCAG AA (>= 4.5:1) on Ymir Light canvas (#f7f9f6).
+const YMIR_LIGHT_TOKENS: SemanticTokens = .{
+    .bg = hex("#ebeee8"),
+    .canvas = hex("#f7f9f6"),
+    .surface = hex("#f7f9f6"),
+    .surface_2 = hex("#eff3ee"),
+    .raised = hex("#e6ebe5"),
+    .code = hex("#eef2ec"),
+    .input = hex("#ffffff"),
+    .bubble = hex("#e6ece6"),
+    .hover = hex("#e5ebe4"),
+    .selection = hex("#dce4de"),
+    .text_selection = hex("#c5daf2"),
+    .border = hex("#cfd6cf"),
+    .border_soft = hex("#dce2dc"),
+    .border_focus = hex("#93a397"),
+    .rail = hex("#c4ccc5"),
+    .strong = hex("#121714"),
+    .text = hex("#272e29"),
+    .muted = hex("#58635b"), // tokens.css (5.92:1 on canvas, 4.83:1 on selection)
+    .faint = hex("#5f6a62"), // darkened from tokens.css #636e66 (5.36:1 canvas, 4.67:1 raised)
+    .ink_id = hex("#2e5c8a"),
+    .accent = hex("#2560a8"), // WCAG AA >= 4.5:1 on accent_soft (darkened from #2c6cb8)
+    .accent_fill = hex("#2560a8"),
+    .accent_active = hex("#205494"),
+    .accent_ink = hex("#ffffff"),
+    .accent_soft = with_alpha(hex("#2560a8"), 31),
+    .session_current = hex("#2560a8"),
+    .tool = hex("#8e521e"), // WCAG AA >= 4.5:1 on tool_soft (darkened from #9a5b25)
+    .tool_soft = with_alpha(hex("#8e521e"), 31),
+    .tool_border = with_alpha(hex("#8e521e"), 77),
+    .success = hex("#1f6e3f"),
+    .success_soft = with_alpha(hex("#1f6e3f"), 31),
+    .warning = hex("#8f5c0e"),
+    .warning_soft = with_alpha(hex("#a87314"), 36),
+    .danger = hex("#ab3c36"), // WCAG AA >= 4.5:1 on danger_soft (darkened from #bc4842)
+    .danger_soft = with_alpha(hex("#ab3c36"), 31),
+    .purple = hex("#7a46a8"),
+    .purple_soft = with_alpha(hex("#7a46a8"), 31),
+    .btn_primary_bg = hex("#e3edf9"),
+    .btn_primary_border = hex("#6697cf"),
+    .btn_primary_fg = hex("#1d4e89"),
+    .btn_primary_hover_bg = hex("#d3e3f6"),
+    .btn_primary_hover_border = hex("#2c6cb8"),
+    .btn_primary_hover_fg = hex("#143a68"),
+    .btn_primary_kbd_bg = hex("#2c6cb8"),
+    .btn_primary_kbd_border = hex("#2c6cb8"),
+    .btn_primary_kbd_fg = hex("#ffffff"),
+    .btn_sec_bg = hex("#ffffff"),
+    .btn_sec_border = hex("#cfd6cf"),
+    .btn_sec_fg = hex("#272e29"),
+    .btn_sec_hover_bg = hex("#edf2ec"),
+    .btn_sec_hover_border = hex("#93a397"),
+    .btn_sec_hover_fg = hex("#121714"),
+    .btn_subtle_fg = hex("#58635b"),
+    .btn_subtle_hover_bg = hex("#e5ebe4"),
+    .btn_subtle_hover_fg = hex("#121714"),
+    .btn_danger_bg = hex("#fdeceb"),
+    .btn_danger_border = hex("#e5a9a4"),
+    .btn_danger_fg = hex("#bf2e24"),
+    .btn_danger_hover_bg = hex("#fadad7"),
+    .btn_danger_hover_border = hex("#cf6b63"),
+    .btn_danger_hover_fg = hex("#991e16"),
+    .btn_warn_bg = hex("#f8eedc"),
+    .btn_warn_border = hex("#dbb777"),
+    .btn_warn_fg = hex("#87590e"),
+    .btn_warn_hover_bg = hex("#f2e2c6"),
+    .btn_warn_hover_border = hex("#a87314"),
+    .btn_warn_hover_fg = hex("#664208"),
+    .toggle_off_bg = hex("#dde2da"),
+    .toggle_off_border = hex("#c2cbc0"),
+    .toggle_off_knob = hex("#6f786e"),
+    .toggle_on_bg = hex("#3d526b"),
+    .toggle_on_border = hex("#2c3f55"),
+    .toggle_on_knob = hex("#ffffff"),
+    .badge_neutral_bg = hex("#eef2ec"),
+    .badge_neutral_border = hex("#cfd6cf"),
+    .badge_neutral_fg = hex("#4b554e"),
+    .badge_accent_bg = hex("#e4eef9"),
+    .badge_accent_border = hex("#bfd4ee"),
+    .badge_accent_fg = hex("#1f5394"),
+    .badge_success_bg = hex("#e3f2e8"),
+    .badge_success_border = hex("#b3dac0"),
+    .badge_success_fg = hex("#226b41"),
+    .badge_warn_bg = hex("#f8eedc"),
+    .badge_warn_border = hex("#e1c48b"),
+    .badge_warn_fg = hex("#87590e"),
+    .badge_danger_bg = hex("#fae8e7"),
+    .badge_danger_border = hex("#e3b0ad"),
+    .badge_danger_fg = hex("#9f2d27"),
+    .diff_add = hex("#e1f1e6"),
+    .diff_mod = hex("#f7edd4"),
+    .diff_del = hex("#f6e2e1"),
+    .diff_sel_bg = hex("#e2ecf8"),
+    .diff_sel_bar = hex("#2c6cb8"),
+    .diff_ln_color = hex("#64748b"),
+    .strip_fg = hex("#58635b"),
+    .ring_track = hex("#d4dcd4"),
+    .ring_fill = hex("#526158"),
+    .gauge_track = hex("#d9e0d9"),
+    .gauge_fill = hex("#58635b"),
+    .gauge_tick = hex("#121714"),
+    .popover_bg = hex("#ffffff"),
+    .popover_border = hex("#c4ccc5"),
+    .img_chip_bg = hex("#e8f0fa"),
+    .img_chip_hover_bg = hex("#d9e7f7"),
+    .img_chip_border = hex("#c1d5ee"),
+    .img_chip_fg = hex("#1d4e89"),
+    .img_chip_icon = hex("#2c6cb8"),
+};
+
+/// Canonical Ymir Light preset (spec 1.1).
+pub const YMIR_LIGHT: Preset = .{
+    .name = "Ymir Light",
+    .tone = .light,
+    .panel_fill = .background,
+    .title_fill = .title_bar,
+    .session_current_ink = hex("#2560a8"),
+    .diff_add_gutter = hex("#c7e7d0"),
+    .diff_remove_gutter = hex("#efc7c4"),
+    .diff_selection_bg = hex("#e2ecf8"),
+    .diff_line_number = hex("#64748b"),
+    .diff_add_ink = hex("#1f6e3f"),
+    .diff_remove_ink = hex("#ab3c36"),
+    .diff_fills = .preset,
+    .semantic_tokens = YMIR_LIGHT_TOKENS,
+    .colors = semantic_colors(.{
+        .none = Rgba{},
+        .background = hex("#f7f9f6"),
+        .surface = hex("#f7f9f6"),
+        .raised = hex("#e6ebe5"),
+        .title_bar = hex("#ebeee8"),
+        .tab_bar = hex("#ebeee8"),
+        .tab_active = hex("#f7f9f6"),
+        .input = hex("#ffffff"),
+        .code = hex("#eef2ec"),
+        .bubble = hex("#e6ece6"),
+        .border = hex("#cfd6cf"),
+        .border_variant = hex("#dce2dc"),
+        .border_focus = hex("#93a397"),
+        .text = hex("#272e29"),
+        .muted = hex("#58635b"),
+        .accent = hex("#2560a8"),
+        .accent_text = hex("#2560a8"),
+        .accent_ink = hex("#ffffff"),
+        .accent_active = hex("#205494"),
+        .tool = hex("#8e521e"),
+        .focus = hex("#2560a8"),
+        .danger = hex("#ab3c36"),
+        .success = hex("#1f6e3f"),
+        .warning = hex("#8f5c0e"),
+        .selection = hex("#dce4de"),
+        .text_selection = hex("#c5daf2"),
+        .diff_add = hex("#e1f1e6"),
+        .diff_remove = hex("#f6e2e1"),
+        .hover = hex("#e5ebe4"),
+        .strong = hex("#121714"),
+        .faint = hex("#5f6a62"),
+        .scrim = with_alpha(hex("#121714"), 0x50),
+        .line_number = hex("#64748b"),
+        .line_number_active = hex("#2560a8"),
+        .line_active_bg = hex("#e5ebe4"),
+    }),
+    .code = code_colors(.{
+        .none = .{},
+        .plain = hex("#272e29"),
+        .keyword = hex("#7a46a8"),
+        .keyword_control = hex("#7a46a8"),
+        .keyword_import = hex("#9a5b25"),
+        .type = hex("#2e5c8a"),
+        .function = hex("#2c6cb8"),
+        .constant = hex("#9a5b25"),
+        .constant_builtin = hex("#7a46a8"),
+        .string = hex("#1f6e3f"),
+        .string_escape = hex("#8f5c0e"),
+        .number = hex("#9a5b25"),
+        .boolean = hex("#9a5b25"),
+        .comment = hex("#636e66"),
+        .punctuation = hex("#58635b"),
+        .punct_bracket = hex("#272e29"),
+        .variable_builtin = hex("#2e5c8a"),
+        .property = hex("#2c6cb8"),
+        .attribute = hex("#7a46a8"),
     }),
 };
 

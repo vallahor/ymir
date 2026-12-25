@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const TextField = @import("../controls/text_field.zig");
+const tokens = @import("../tokens/tokens.zig");
 const themes = @import("ymui").themes;
 const command = @import("ymui").command;
 const context = @import("ymui").context;
@@ -81,20 +82,206 @@ test "themes: each theme has a danger_text of muted with danger, apart from dang
 }
 
 // User decision 12-22 (docs/lessons/decisions/targino-readable-ink-option-a.md).
-test "themes: only Targino names its accent roles; the others repeat accent, strong and focus" {
+test "themes: canonical themes name explicit accent roles; others repeat accent, strong and focus" {
     for (std.enums.values(themes.ThemeId)) |id| {
         errdefer std.debug.print("theme {t}\n", .{id});
         const theme = themes.theme(id);
-        if (id == .targino) {
-            try testing.expectEqual(try parse_hex("#c07585"), theme.rgba(.accent_text));
-            try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
-            try testing.expectEqual(try parse_hex("#7d4351"), theme.rgba(.accent_active));
-            try testing.expect(!std.meta.eql(theme.rgba(.focus), theme.rgba(.accent_active)));
-        } else {
-            try testing.expectEqual(theme.rgba(.accent), theme.rgba(.accent_text));
-            try testing.expectEqual(theme.rgba(.strong), theme.rgba(.accent_ink));
-            try testing.expectEqual(theme.rgba(.focus), theme.rgba(.accent_active));
+        switch (id) {
+            .targino => {
+                try testing.expectEqual(try parse_hex("#c07585"), theme.rgba(.accent_text));
+                try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
+                try testing.expectEqual(try parse_hex("#7d4351"), theme.rgba(.accent_active));
+                try testing.expect(!std.meta.eql(theme.rgba(.focus), theme.rgba(.accent_active)));
+                // Recorded user decision 2026-12-22 & GUI goldens.
+                try testing.expectEqual(try parse_hex("#8d817e"), theme.rgba(.muted));
+                try testing.expectEqual(try parse_hex("#5d595d"), theme.rgba(.faint));
+                try testing.expectEqual(try parse_hex("#af7c55"), theme.rgba(.warning));
+            },
+            else => {
+                try testing.expectEqual(theme.rgba(.accent), theme.rgba(.accent_text));
+                try testing.expectEqual(theme.rgba(.strong), theme.rgba(.accent_ink));
+                try testing.expectEqual(theme.rgba(.focus), theme.rgba(.accent_active));
+            },
         }
+    }
+    const classic = themes.canonical_theme(.classic_dark);
+    try testing.expectEqual(try parse_hex("#6ca0e0"), classic.rgba(.accent_text));
+    try testing.expectEqual(try parse_hex("#ffffff"), classic.rgba(.accent_ink));
+    try testing.expectEqual(try parse_hex("#3a5b82"), classic.rgba(.accent_active));
+    const light = themes.canonical_theme(.ymir_light);
+    try testing.expectEqual(try parse_hex("#2560a8"), light.rgba(.accent_text));
+    try testing.expectEqual(try parse_hex("#ffffff"), light.rgba(.accent_ink));
+    try testing.expectEqual(try parse_hex("#205494"), light.rgba(.accent_active));
+}
+
+test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contrast" {
+    for (std.enums.values(themes.CanonicalTheme)) |id| {
+        errdefer std.debug.print("canonical theme {t}\n", .{id});
+        const built = themes.canonical_theme(id);
+        const sem = themes.canonical_tokens(id);
+        try testing.expectEqualDeep(sem, themes.tokens_of(&built));
+
+        // 1. No green active toggles: track is plum-slate / blue-slate (never green-dominant).
+        const green_dom = sem.toggle_on_bg.g > sem.toggle_on_bg.r and
+            sem.toggle_on_bg.g > sem.toggle_on_bg.b;
+        try testing.expect(!green_dom);
+        try testing.expect(contrast(sem.toggle_on_knob, sem.toggle_on_bg) >= TEXT_CONTRAST_MIN);
+
+        // 2. No bright/neon pink on danger or structure (#id is calm slate-blue).
+        try testing.expect(sem.danger.r > sem.danger.g and sem.danger.r > sem.danger.b);
+        try testing.expect(sem.danger.g >= sem.danger.b);
+        try testing.expect(sem.badge_danger_fg.r > sem.badge_danger_fg.g);
+        try testing.expect(sem.badge_danger_fg.g >= sem.badge_danger_fg.b);
+        try testing.expect(sem.ink_id.b > sem.ink_id.r);
+
+        // 3. High-contrast primary button shortcut badge token (pure white on Ymir Light).
+        const kbd_cr = contrast(sem.btn_primary_kbd_fg, sem.btn_primary_kbd_bg);
+        try testing.expect(kbd_cr >= TEXT_CONTRAST_MIN);
+        if (id == .ymir_light) {
+            try testing.expectEqual(try parse_hex("#ffffff"), sem.btn_primary_kbd_fg);
+        }
+
+        // 4. Theme-scoped tool_soft / tool_border match the theme's own tool RGB.
+        try testing.expectEqual(sem.tool.r, sem.tool_soft.r);
+        try testing.expectEqual(sem.tool.g, sem.tool_soft.g);
+        try testing.expectEqual(sem.tool.b, sem.tool_soft.b);
+        try testing.expectEqual(sem.tool.r, sem.tool_border.r);
+        try testing.expectEqual(sem.tool.g, sem.tool_border.g);
+        try testing.expectEqual(sem.tool.b, sem.tool_border.b);
+
+        // 5. Strict 4-step ink hierarchy and WCAG AA (>= 4.5:1) across all surfaces & soft pills.
+        if (built.tone == .dark) {
+            try testing.expect(luminance(sem.strong) > luminance(sem.text));
+            try testing.expect(luminance(sem.text) > luminance(sem.muted));
+            try testing.expect(luminance(sem.muted) > luminance(sem.faint));
+        } else {
+            try testing.expect(luminance(sem.strong) < luminance(sem.text));
+            try testing.expect(luminance(sem.text) < luminance(sem.muted));
+            try testing.expect(luminance(sem.muted) < luminance(sem.faint));
+        }
+        const primary_surfaces = [_]Rgba{ sem.canvas, sem.surface_2, sem.raised };
+        const all_surfaces = [_]Rgba{
+            sem.canvas, sem.surface_2, sem.raised, sem.bubble, sem.hover, sem.selection,
+        };
+        for (all_surfaces) |surface| {
+            try testing.expect(contrast(sem.strong, surface) >= TEXT_CONTRAST_MIN);
+            try testing.expect(contrast(sem.text, surface) >= TEXT_CONTRAST_MIN);
+        }
+        // Muted passes WCAG AA across primary surfaces (and selection on Classic Dark / Light;
+        // Targino #8d817e is locked by user decision 2026-12-22 at 5.00:1 on canvas, 4.68:1 raised).
+        for (primary_surfaces) |surface| {
+            try testing.expect(contrast(sem.muted, surface) >= TEXT_CONTRAST_MIN);
+        }
+        if (id != .targino) {
+            try testing.expect(contrast(sem.muted, sem.selection) >= TEXT_CONTRAST_MIN);
+            for (primary_surfaces) |surface| {
+                try testing.expect(contrast(sem.faint, surface) >= TEXT_CONTRAST_MIN);
+            }
+        } else {
+            // Targino semantic faint (#7d757c from tokens.css:92) stays distinct below #8d817e.
+            try testing.expectEqual(try parse_hex("#7d757c"), sem.faint);
+            try testing.expect(contrast(sem.faint, sem.canvas) >= 4.2);
+        }
+        const soft_pills = [_]struct { Rgba, Rgba }{
+            .{ sem.accent, sem.accent_soft },
+            .{ sem.tool, sem.tool_soft },
+            .{ sem.success, sem.success_soft },
+            .{ sem.warning, sem.warning_soft },
+            .{ sem.danger, sem.danger_soft },
+            .{ sem.purple, sem.purple_soft },
+            .{ sem.img_chip_fg, sem.img_chip_bg },
+            .{ sem.img_chip_fg, sem.img_chip_hover_bg },
+        };
+        for (soft_pills) |pill| {
+            const bg = if (pill[1].a < 255)
+                composite(pill[1], pill[1].a, sem.canvas)
+            else
+                pill[1];
+            try testing.expect(contrast(pill[0], bg) >= TEXT_CONTRAST_MIN);
+        }
+        const pairs = [_]struct { Rgba, Rgba }{
+            .{ sem.ink_id, sem.canvas },
+            .{ sem.danger, sem.canvas },
+            .{ sem.badge_neutral_fg, sem.badge_neutral_bg },
+            .{ sem.badge_accent_fg, sem.badge_accent_bg },
+            .{ sem.badge_success_fg, sem.badge_success_bg },
+            .{ sem.badge_warn_fg, sem.badge_warn_bg },
+            .{ sem.badge_danger_fg, sem.badge_danger_bg },
+            .{ sem.btn_primary_fg, sem.btn_primary_bg },
+            .{ sem.btn_primary_hover_fg, sem.btn_primary_hover_bg },
+            .{ sem.btn_danger_fg, sem.btn_danger_bg },
+            .{ sem.btn_danger_hover_fg, sem.btn_danger_hover_bg },
+            .{ sem.btn_warn_fg, sem.btn_warn_bg },
+            .{ sem.btn_warn_hover_fg, sem.btn_warn_hover_bg },
+        };
+        for (pairs) |pair| {
+            try testing.expect(contrast(pair[0], pair[1]) >= TEXT_CONTRAST_MIN);
+        }
+    }
+
+    // 6. Titan token sources compile in pixel/cell units and satisfy WCAG AA on every recipe pair.
+    const sources = [_]struct { source: tokens.ThemeSource, mode: tokens.ThemeMode }{
+        .{ .source = tokens.targino_dark_source(), .mode = .dark },
+        .{ .source = tokens.classic_dark_source(), .mode = .dark },
+        .{ .source = tokens.ymir_light_source(), .mode = .light },
+    };
+    const recipe_pairs = [_]struct { tokens.ColorRole, tokens.ColorRole }{
+        .{ .ink_on_accent, .accent_bg },
+        .{ .ink_on_accent, .accent_bg_hover },
+        .{ .ink_on_accent, .accent_bg_active },
+        .{ .ink_on_accent, .danger_bg },
+        .{ .ink_on_accent, .danger_bg_hover },
+        .{ .ink_on_accent, .success_bg },
+        .{ .canvas, .warning_bg },
+        .{ .ink, .neutral_bg },
+        .{ .ink_muted, .neutral_bg },
+        .{ .toggle_on_knob, .toggle_on_bg },
+        .{ .btn_primary_kbd_fg, .btn_primary_kbd_bg },
+    };
+    for (sources) |entry| {
+        for ([_]tokens.Unit{ .pixel, .cell }) |unit| {
+            const compiled = try tokens.CompiledTheme.compile(&entry.source, .{
+                .mode = entry.mode,
+                .unit = unit,
+            });
+            try testing.expect(compiled.color(.toggle_on_bg).a == 255);
+            try testing.expect(compiled.color(.btn_primary_kbd_fg).a == 255);
+            for (recipe_pairs) |pair| {
+                const fg = compiled.color(pair[0]);
+                const bg = compiled.color(pair[1]);
+                try testing.expect(contrast(fg, bg) >= TEXT_CONTRAST_MIN);
+            }
+        }
+    }
+}
+
+test "themes: tokens_of reflects contrast adjustments and user color overrides" {
+    for (std.enums.values(themes.CanonicalTheme)) |id| {
+        const base = themes.canonical_theme(id);
+        const base_sem = themes.tokens_of(&base);
+
+        // Contrast changes text/muted/faint/border while leaving background and accent intact.
+        const high = themes.canonical_theme_at_contrast(id, 150);
+        const high_sem = themes.tokens_of(&high);
+        try testing.expectEqual(high.rgba(.text), high_sem.text);
+        try testing.expectEqual(high.rgba(.muted), high_sem.muted);
+        try testing.expectEqual(high.rgba(.faint), high_sem.faint);
+        try testing.expectEqual(high.rgba(.border), high_sem.border);
+        try testing.expectEqual(high.rgba(.muted), high_sem.badge_neutral_fg);
+        try testing.expectEqual(high.rgba(.muted), high_sem.toggle_off_knob);
+        try testing.expect(!std.meta.eql(base_sem.muted, high_sem.muted));
+
+        // User overrides to text/danger (without touching background or accent) also propagate.
+        var custom = base;
+        const custom_danger = try parse_hex("#e04020");
+        const custom_muted = try parse_hex("#b0b8c0");
+        custom.colors.set(.danger, custom_danger);
+        custom.colors.set(.muted, custom_muted);
+        const custom_sem = themes.tokens_of(&custom);
+        try testing.expectEqual(custom_danger, custom_sem.danger);
+        try testing.expectEqual(custom_danger, custom_sem.badge_danger_fg);
+        try testing.expectEqual(custom_muted, custom_sem.muted);
+        try testing.expectEqual(custom_muted, custom_sem.badge_neutral_fg);
     }
 }
 
@@ -209,14 +396,14 @@ test "themes: Targino has the values of its source table" {
         .{ .border, "#382536" }, // border
         .{ .text, "#a98d92" }, // text
         .{ .focus, "#a98d92" }, // text (the focus ring)
-        .{ .muted, "#8d817e" }, // user decision 12-22
-        .{ .faint, "#5d595d" }, // icon.disabled, text.disabled
+        .{ .muted, "#8d817e" }, // user 12-22: 5.0:1 on canvas (zed text.muted is 3.97:1)
+        .{ .faint, "#5d595d" }, // zed icon.disabled, text.disabled
         .{ .strong, "#c2adb0" }, // terminal.bright_foreground
         .{ .hover, "#20151f" }, // element.hover
         .{ .selection, "#291c28" }, // element.selected
         .{ .text_selection, "#2d1524" }, // element.selection_background
         .{ .accent, "#995464" }, // text.accent
-        .{ .danger, "#d98592" }, // danger
+        .{ .danger, "#e2786e" }, // warm coral-red danger (spec 1.1)
         .{ .success, "#82af5f" }, // add
         .{ .warning, "#af7c55" }, // warn
         .{ .diff_add, "#14221d" }, // editor.diff_hunk.added.background over the editor

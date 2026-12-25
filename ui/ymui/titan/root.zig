@@ -258,6 +258,9 @@ pub const tile_begin = grid_layout.tile_begin;
 pub const tile_end = grid_layout.tile_end;
 pub const questionnaires = containers.questionnaire;
 pub const questionnaire = questionnaires.questionnaire;
+pub const TriStat = content.diff_stat.TriStat;
+pub const ChipKind = content.badges.ChipKind;
+pub const ChipState = content.badges.ChipState;
 
 test {
     std.testing.refAllDecls(@This());

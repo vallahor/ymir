@@ -16,9 +16,9 @@ menu focus border:#5c76a5ff/1
 close normal
 close hot rectangle:#2a2a3bff
 close focus border:#5c76a5ff/1
-wrap normal rectangle:#89b4faff rectangle:#f5e0dcff
-wrap hot rectangle:#2a2a3bff rectangle:#89b4faff rectangle:#f5e0dcff
-wrap focus rectangle:#89b4faff rectangle:#f5e0dcff border:#5c76a5ff/1
+wrap normal rectangle:#344155ff rectangle:#f9eceaff border:#58667dff/1
+wrap hot rectangle:#2a2a3bff rectangle:#344155ff rectangle:#f9eceaff border:#424455ff/1
+wrap focus rectangle:#344155ff rectangle:#f9eceaff border:#58667dff/1 border:#5c76a5ff/1
 compact normal rectangle:#151520ff border:#282938ff/1
 compact hot rectangle:#151520ff border:#424455ff/1
 compact focus rectangle:#151520ff border:#282938ff/1 border:#5c76a5ff/1

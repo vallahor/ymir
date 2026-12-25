@@ -86,3 +86,48 @@ test "kit tag: element closable tag removes and clickable chip activates in pixe
         try std.testing.expectEqual(@as(u32, 1), screen.clicked);
     }
 }
+
+test "kit tag: unified inline chips share 22px height, 7px radius, eager and failed states" {
+    const frame_metrics = metrics.Metrics.pixels(.{ .width = 960, .height = 200 }, 1);
+    try std.testing.expectEqual(@as(f32, 7), frame_metrics.radius(.chip));
+    try std.testing.expectEqual(@as(f32, 22), frame_metrics.inline_chip_height());
+
+    const InlineScreen = struct {
+        pub fn run(_: *@This(), ctx: *Context) Error!void {
+            _ = try @import("ymui").element.box_begin(ctx, @src(), .{ .gap = .xs });
+            defer @import("ymui").element.box_end(ctx);
+            inline for (std.enums.values(Tag.ChipKind), 0..) |kind, idx| {
+                const label = switch (kind) {
+                    .image => "Screenshot 2026.png",
+                    else => @tagName(kind),
+                };
+                _ = try Tag.draw_inline_chip(ctx, @src(), label, kind, .{
+                    .key = .{ .number = idx },
+                    .tag = @tagName(kind),
+                    .state = switch (kind) {
+                        .symbol => .eager,
+                        .secret => .failed,
+                        .file => .deferred,
+                        else => .normal,
+                    },
+                });
+            }
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, frame_metrics);
+    defer view.deinit();
+    var screen: InlineScreen = .{};
+    _ = try view.settle(ctx, &screen);
+
+    inline for (std.enums.values(Tag.ChipKind)) |kind| {
+        const box = ctx.box_of(ctx.find_tag(@tagName(kind)).?).?;
+        try std.testing.expectEqual(@as(f32, 22), box.height);
+    }
+    const recorded = view.recorded();
+    try std.testing.expect(std.mem.find(u8, recorded, "\"Screenshot 2026.png\"") != null);
+    try std.testing.expect(std.mem.find(u8, recorded, "\"@\"") != null);
+    try std.testing.expect(std.mem.find(u8, recorded, "\"!\"") != null);
+}

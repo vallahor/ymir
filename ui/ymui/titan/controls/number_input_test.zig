@@ -369,3 +369,45 @@ test "ymui number_input: part tags address less, field, and more" {
     try probe.settle();
     try std.testing.expectEqual(10, value);
 }
+
+test "ymui number_input: bounded slider+input (.both) and direct input with quick-pick presets" {
+    const preset_values = [_]f64{ 3000, 5173, 8080, 9090 };
+    var port: f64 = 3000;
+    var changed = false;
+    var preset_probe: Probe = try .init(pixels, .{
+        .value = &port,
+        .changed = &changed,
+        .input = NumberInput.new(.none)
+            .min(1024)
+            .max(65535)
+            .step(1)
+            .mode(.input)
+            .presets(&preset_values)
+            .label("Port"),
+    });
+    defer preset_probe.deinit();
+    try std.testing.expect(preset_probe.ctx.find_tag("n.preset_2") != null);
+    try preset_probe.t.click_tag(preset_probe.ctx, "n.preset_2");
+    try preset_probe.settle();
+    try std.testing.expectEqual(@as(f64, 8080), port);
+    try std.testing.expect(preset_probe.has("\"8080\""));
+
+    var level: f64 = 20;
+    var both_changed = false;
+    var both_probe: Probe = try .init(pixels, .{
+        .value = &level,
+        .changed = &both_changed,
+        .input = NumberInput.new(.none)
+            .min(0)
+            .max(100)
+            .step(5)
+            .mode(.both)
+            .label("Budget"),
+    });
+    defer both_probe.deinit();
+    try std.testing.expect(both_probe.ctx.find_tag("n.slider") != null);
+    try std.testing.expect(both_probe.ctx.find_tag("n.field") != null);
+    try both_probe.click(.more);
+    try std.testing.expectEqual(@as(f64, 25), level);
+    try std.testing.expect(both_probe.has("\"25\""));
+}

@@ -317,7 +317,7 @@ pub const Metrics = struct {
                 .inner = 5 * scale,
                 .pill = 16 * scale,
                 .bubble = 10 * scale,
-                .chip = 4 * scale,
+                .chip = 7 * scale,
                 .checkbox = 3 * scale,
                 .field = 4 * scale,
             }),
@@ -361,6 +361,17 @@ pub const Metrics = struct {
             .medium => metrics.px(160, 20),
             .long => metrics.px(240, 30),
             .field => metrics.px(336, 42),
+        };
+    }
+
+    /// Unified inline chip height in logical pixels at scale 1 (spec 1.2).
+    pub const INLINE_CHIP_HEIGHT: f32 = 22;
+
+    /// Unified inline chip height in the frame's unit: 22 logical px at scale 1, one line in cells.
+    pub fn inline_chip_height(metrics: *const Metrics) f32 {
+        return switch (metrics.unit) {
+            .cell => metrics.line,
+            .pixel => INLINE_CHIP_HEIGHT * metrics.line / 20,
         };
     }
 

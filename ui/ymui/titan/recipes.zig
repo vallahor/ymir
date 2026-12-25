@@ -151,9 +151,9 @@ pub fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra) {
         .layout = .{ .direction = .row, .align_items = .center },
     });
     r.base.set(.track, .{
-        .fill = .{ .core = .neutral_bg },
+        .fill = .{ .core = .toggle_off_bg },
         .border = .thin,
-        .border_color = .{ .core = .border_strong },
+        .border_color = .{ .core = .toggle_off_border },
         .radius = .full,
         .pad_x = .{ .px = 2 },
         .height = .{ .px = 18 },
@@ -163,7 +163,7 @@ pub fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra) {
     r.base.set(
         .thumb,
         .{
-            .fill = .{ .core = .ink_muted },
+            .fill = .{ .core = .toggle_off_knob },
             .radius = .full,
             .height = .{ .px = 12 },
             .pad_x = .{ .px = 6 },
@@ -171,12 +171,12 @@ pub fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra) {
     );
     r.base.set(.label, .{ .type_role = .control, .text_color = .{ .core = .ink } });
     r.states.getPtr(.checked).set(.track, .{
-        .fill = .{ .core = .accent_bg },
-        .border_color = .{ .core = .accent_border },
+        .fill = .{ .core = .toggle_on_bg },
+        .border_color = .{ .core = .toggle_on_border },
         .layout = .{ .justify_content = .flex_end },
     });
-    r.states.getPtr(.checked).set(.thumb, .{ .fill = .{ .core = .ink_on_accent } });
-    r.states.getPtr(.indeterminate).set(.track, .{ .fill = .{ .core = .accent_bg_active } });
+    r.states.getPtr(.checked).set(.thumb, .{ .fill = .{ .core = .toggle_on_knob } });
+    r.states.getPtr(.indeterminate).set(.track, .{ .fill = .{ .core = .toggle_on_bg } });
     r.states.getPtr(.focus_visible).set(
         .track,
         .{ .border = .focus, .border_color = .{ .core = .focus_ring } },
@@ -192,7 +192,7 @@ pub fn default_toggle_for(comptime Extra: type) ToggleRecipe(Extra) {
         .{
             .require_states = .{ .hovered = true, .checked = true },
             .part = .track,
-            .patch = .{ .fill = .{ .core = .accent_bg_hover } },
+            .patch = .{ .border_color = .{ .core = .border_focus } },
         },
     };
     return r;

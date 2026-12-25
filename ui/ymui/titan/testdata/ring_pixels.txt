@@ -6,4 +6,5 @@ border 2,2 316x32 color=focus kind=thin radius=round width=1,1,1,1 tag=inbox
 text 10,44 32x16 role=ui color=text "sent"
 rectangle 2,70 36x20 color=accent radius=pill
 rectangle 20,72 16x16 color=strong radius=card
+border 2,70 36x20 color=border kind=thin radius=pill width=1,1,1,1
 text 46,72 32x16 role=ui color=text "wrap"
