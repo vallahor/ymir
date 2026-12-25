@@ -835,9 +835,27 @@ test "profiler model: TTFT prefers recorded turn.first over answer duration" {
         .{
             .run = "s_ttft",
             .turns = &.{
-                .{ .start = 1_000, .first = 1_900, .answer = 10_000, .end = 12_000, .measured = true },
-                .{ .start = 13_000, .first = 13_300, .answer = 18_000, .end = 18_000, .measured = true },
-                .{ .start = 20_000, .first = 0, .answer = 21_500, .end = 22_000, .measured = true },
+                .{
+                    .start = 1_000,
+                    .first = 1_900,
+                    .answer = 10_000,
+                    .end = 12_000,
+                    .measured = true,
+                },
+                .{
+                    .start = 13_000,
+                    .first = 13_300,
+                    .answer = 18_000,
+                    .end = 18_000,
+                    .measured = true,
+                },
+                .{
+                    .start = 20_000,
+                    .first = 0,
+                    .answer = 21_500,
+                    .end = 22_000,
+                    .measured = true,
+                },
             },
         },
     };
