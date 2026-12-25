@@ -568,6 +568,8 @@ pub const App = struct {
     new_draft_key: []const u8 = "",
     current_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
     current_len: u32 = 0,
+    /// Bounded Back/Forward navigation stack across sessions and Home Hub (F-02.5).
+    nav_history: NavHistory = .{},
     /// Owned prefix from the current subscription; the session list's title takes priority.
     crumb_title_bytes: [TITLE_BYTES_MAX]u8 = undefined,
     crumb_title_len: u32 = 0,
@@ -3243,6 +3245,7 @@ pub const App = struct {
         }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
+        if (!same) app.nav_history.record(id);
         if (app.find_session(id)) |index| app.selected = index;
         app.reset_panels();
         if (!same) app.restore_choices(id);
@@ -3554,6 +3557,7 @@ pub const App = struct {
         app.order_pending = false;
         app.shell_item_len = 0;
         app.current_len = 0;
+        app.nav_history.record("");
         app.composer.clear_failure_notice();
         if (app.new_draft_key.len != 0) app.composer.arrive(app.gpa, app.new_draft_key);
         app.release_timeline();
@@ -5226,6 +5230,22 @@ pub const App = struct {
                 }
                 ctx.refresh(@src());
             },
+            .nav_back => app.nav_step(ctx, .back),
+            .nav_forward => app.nav_step(ctx, .forward),
+            .open_find => {
+                if (app.current() != null) {
+                    try timeline_view.Find.toggle(&app.view, ctx, &app.focus);
+                    ctx.refresh(@src());
+                }
+            },
+            .open_workflows => app.open_workflows(ctx),
+            .toggle_btw => {
+                if (app.current() != null) {
+                    app.ask(.{ .btw = .side });
+                    app.focus = .composer;
+                    ctx.refresh(@src());
+                }
+            },
         }
         if (app.diff.launcher == .session and app.header_session_menu_id != .none and
             app.launcher_button == app.header_session_menu_id)
@@ -5455,6 +5475,78 @@ pub const App = struct {
         if (app.settings_window.shown) app.palette.providers.open_native_subscription();
     }
 
+    pub const NavEntry = struct {
+        bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
+        len: u32 = 0,
+
+        pub fn slice(self: *const NavEntry) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+
+    pub const NavHistory = struct {
+        pub const MAX = 16;
+        entries: [MAX]NavEntry = @splat(.{}),
+        len: u8 = 0,
+        cursor: u8 = 0,
+        navigating: bool = false,
+
+        pub fn record(self: *NavHistory, id: []const u8) void {
+            if (self.navigating or id.len > SESSION_ID_BYTES_MAX) return;
+            if (self.len > 0 and std.mem.eql(u8, self.entries[self.cursor].slice(), id)) return;
+            if (self.len == 0) {
+                self.set_at(0, id);
+                self.len = 1;
+                self.cursor = 0;
+                return;
+            }
+            const next = self.cursor + 1;
+            if (next < MAX) {
+                self.set_at(next, id);
+                self.cursor = next;
+                self.len = next + 1;
+            } else {
+                for (0..MAX - 1) |i| self.entries[i] = self.entries[i + 1];
+                self.set_at(MAX - 1, id);
+                self.cursor = MAX - 1;
+                self.len = MAX;
+            }
+        }
+
+        fn set_at(self: *NavHistory, idx: u8, id: []const u8) void {
+            @memcpy(self.entries[idx].bytes[0..id.len], id);
+            self.entries[idx].len = @intCast(id.len);
+        }
+
+        pub fn can_back(self: *const NavHistory) bool {
+            return self.len > 1 and self.cursor > 0;
+        }
+
+        pub fn can_forward(self: *const NavHistory) bool {
+            return self.len > 1 and self.cursor + 1 < self.len;
+        }
+    };
+
+    pub fn nav_step(app: *App, ctx: *Context, dir: enum { back, forward }) void {
+        const target: []const u8 = switch (dir) {
+            .back => if (app.nav_history.can_back()) blk: {
+                app.nav_history.cursor -= 1;
+                break :blk app.nav_history.entries[app.nav_history.cursor].slice();
+            } else return,
+            .forward => if (app.nav_history.can_forward()) blk: {
+                app.nav_history.cursor += 1;
+                break :blk app.nav_history.entries[app.nav_history.cursor].slice();
+            } else return,
+        };
+        app.nav_history.navigating = true;
+        defer app.nav_history.navigating = false;
+        if (target.len == 0) {
+            app.leave_session() catch {};
+        } else if (app.find_session(target)) |idx| {
+            app.ask(.{ .open = idx });
+        }
+        ctx.refresh(@src());
+    }
     pub fn open_profiler(app: *App, ctx: *Context) void {
         app.status.more.close();
         app.skills.close();
@@ -5464,6 +5556,8 @@ pub const App = struct {
     }
 
     pub fn open_workflows(app: *App, ctx: *Context) void {
+        app.status.more.close();
+        app.skills.close();
         app.workflows.show();
         if (app.workflows.popped) app.select_page_tab(ctx, .workflows);
         ctx.focus = .none;
@@ -8639,7 +8733,7 @@ pub const App = struct {
     }
 
     /// ⌘K: workspace actions, plus session actions when Main is open.
-    fn open_command_palette(app: *App, ctx: *Context) void {
+    pub fn open_command_palette(app: *App, ctx: *Context) void {
         app.palette.open_command();
         app.palette.workspace_actions_only = app.current() == null;
         app.palette.can_copy_session_path = app.session_path_len != 0;

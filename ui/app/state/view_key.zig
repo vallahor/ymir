@@ -18,6 +18,11 @@ pub const Title = struct {
     menu_kind: u8 = 0,
     session_menu_open: bool = false,
     inset: f32 = 0,
+    find_open: bool = false,
+    workflows_open: bool = false,
+    wide_actions: bool = false,
+    can_back: bool = false,
+    can_forward: bool = false,
 };
 
 pub const Toolbar = struct {

@@ -2162,7 +2162,7 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
         const file = try surface_color(ctx, &frame, "file_0");
         errdefer std.debug.print("theme {s}\n", .{name});
         try testing.expectEqual(chat, diff);
-        try testing.expectEqual(chat, file);
+        try testing.expectEqual(themes.tokens_of(&ctx.options.theme).surface_2, file);
         try testing.expectEqual(bubble, title);
         try testing.expectEqual(bubble, code);
         try testing.expectEqual(bubble, search);
@@ -2222,8 +2222,8 @@ test "app Diff: the file header hover overlays only a 3 px stripe at alpha 61" {
         count += 1;
     }
     try testing.expectEqual(1, count);
-    const panel = try panel_color(ctx, &frame, "diff_view");
-    try testing.expectEqual(panel, try surface_color(ctx, &frame, "file_0"));
+    const header_bg = titan.themes.tokens_of(&ctx.options.theme).surface_2;
+    try testing.expectEqual(header_bg, try surface_color(ctx, &frame, "file_0"));
 }
 
 fn record_diff_row(

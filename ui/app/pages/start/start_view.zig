@@ -406,69 +406,80 @@ pub fn is_two_column(width: f32, scale: f32) bool {
 pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     std.debug.assert(ctx.metrics.unit == .pixel);
     const scale = ctx.metrics.line / 20;
-    const two_col = is_two_column(width, scale);
-    var action: Action = .none;
-
+    const inner_width = @min(
+        @max(width - 48 * scale, 280 * scale),
+        MAIN_COL_MAX_WIDTH * scale,
+    );
     var tree = elements.open(ctx);
     defer tree.close();
     var view = try tree.begin(ctx, div().at(@src()).tag("start_view").flex_col().size_full()
-        .overflow_hidden().items_center().justify_center().p(.xxl).gap(.xl));
+        .overflow_hidden().items_center().justify_center().p(.xxl).gap(.lg));
     defer view.end(ctx);
-
-    if (two_col) {
-        const projects_w = PROJECTS_COL_WIDTH * scale;
-        const max_right = MAIN_COL_MAX_WIDTH * scale;
-        const avail_right = @max(
-            MAIN_COL_MIN_WIDTH * scale,
-            width - projects_w - TWO_COL_GUTTER * scale,
-        );
-        const right_w = @min(avail_right, max_right);
-
-        var cols = try tree.begin(ctx, div().at(@src()).tag("home_columns").flex_row()
-            .items_start().justify_center().gap(.xxxl));
-        defer cols.end(ctx);
-
-        const proj_act = try draw_projects_column(ctx, app, projects_w, false);
-        if (proj_act != .none) action = proj_act;
-
-        const main_act = try draw_main_column(ctx, app, right_w);
-        if (main_act != .none) action = main_act;
-    } else {
-        const inner_width = @min(
-            @max(width - 48 * scale, 280 * scale),
-            MAIN_COL_MAX_WIDTH * scale,
-        );
-        const main_act = try draw_main_column(ctx, app, inner_width);
-        if (main_act != .none) action = main_act;
-        const proj_act = try draw_projects_column(ctx, app, inner_width, true);
-        if (proj_act != .none) action = proj_act;
-    }
-    return action;
+    return try draw_main_column(ctx, app, inner_width);
 }
 
 /// Left column (wide) or compact footer list (narrow): known projects, No project, and Open folder.
 /// Borderless on canvas so it integrates cleanly without duplicating the sidebar frame.
-fn draw_projects_column(
+fn draw_project_pill(
     ctx: *Context,
-    app: *const App,
-    col_width: f32,
-    compact: bool,
-) Error!Action {
+    src: std.lang.SourceLocation,
+    key: titan.id.Key,
+    tag: []const u8,
+    icon: titan.command.Icon,
+    label: []const u8,
+    count_text: []const u8,
+    active: bool,
+) Error!bool {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const id = try ctx.make_id(src, key);
+    const hit = try titan.element.interact(ctx, src, id, .{ .tab = null });
+    const border_col = if (active)
+        tokens.accent
+    else if (hit.hovered)
+        tokens.border_focus
+    else
+        tokens.border_soft;
+    const fill_col = if (active)
+        tokens.accent_soft
+    else if (hit.hovered)
+        tokens.hover
+    else
+        tokens.surface_2;
+    const ink: titan.command.ColorToken = if (active or hit.hovered) .strong else .muted;
+    const icon_ink: titan.command.ColorToken = if (active) .accent_text else .muted;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var pill = div().with_id(id).hit(hit).tag(tag).semantic(.button)
+        .accessible_label(label).flex_row().h(.{ .fixed = ctx.metrics.control_height(.compact) })
+        .px(.md).gap(.xs).items_center().rounded(.pill)
+        .bg(.surface).fill_override(fill_col)
+        .border(.thin).border_color(.border).border_override(border_col)
+        .child(elements.text(icon.glyph()).icon(icon).icon_size(.small).text_color(icon_ink))
+        .child(elements.text(label).text_role(.small).text_color(ink).whitespace_nowrap());
+    if (count_text.len > 0) {
+        pill = pill.child(
+            elements.text(count_text).text_role(.small).text_color(.faint_text).whitespace_nowrap(),
+        );
+    }
+    try tree.lower(ctx, pill);
+    return hit.fired();
+}
+
+/// Horizontal project pill bar centered under the Home Hub hero (`hub-proj-bar`).
+fn draw_projects_bar(ctx: *Context, app: *const App, max_width: f32) Error!Action {
     var action: Action = .none;
     const active = active_project_index(app);
     const project_count = @max(@as(u8, 1), app.side.project_count);
+    const no_proj = app.start_worktree.no_project;
 
     var tree = elements.open(ctx);
     defer tree.close();
-    var col = try tree.begin(ctx, div().at(@src()).tag("home_projects_col").flex_col()
-        .w(.{ .fixed = col_width }).gap(.menu_row_gap).pt(.sm));
-    defer col.end(ctx);
+    var bar = try tree.begin(ctx, div().at(@src()).tag("home_projects_col").flex_row()
+        .w(.{ .fixed = max_width }).justify_center().items_center().gap(.sm).overflow_x_hidden());
+    defer bar.end(ctx);
 
-    try kit.SectionHeader.new("Projects").compact(true).show(ctx, @src());
-
-    const no_proj = app.start_worktree.no_project;
     var shown_projects: usize = 0;
-    const max_shown: usize = if (compact) 4 else project_count;
+    const max_shown: usize = 5;
     for (0..project_count) |i| {
         if (shown_projects >= max_shown) break;
         const p_idx: u8 = @intCast(i);
@@ -483,35 +494,27 @@ fn draw_projects_column(
             "Project";
         const is_active = !no_proj and p_idx == active;
         const sess_count = project_session_count(app, p_idx);
-
         var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "home_project_{d}", .{p_idx}) catch "home_project";
         var meta_buf: [32]u8 = undefined;
         const meta: []const u8 = if (sess_count > 0)
             std.mem.print(&meta_buf, "{d}", .{sess_count}) catch ""
-        else if (proj.branch.len > 0)
-            proj.branch.get()
         else
             "";
-        const row = try kit.ListRow.begin(ctx, @src(), .{
-            .key = .{ .number = p_idx },
-            .tag = tag,
-            .lead = .{ .icon = .{
-                .icon = .oct_folder,
-                .color = if (is_active) .accent_text else .muted,
-            } },
-            .title = raw_name,
-            .detail = meta,
-            .selected = is_active,
-            .tab_stop = false,
-        });
-        if (try kit.ListRow.end(ctx, row)) action = .{ .focus_project = p_idx };
+        if (try draw_project_pill(
+            ctx,
+            @src(),
+            .{ .number = p_idx },
+            tag,
+            .oct_folder,
+            raw_name,
+            meta,
+            is_active,
+        )) {
+            action = .{ .focus_project = p_idx };
+        }
     }
 
-    try col.lower(ctx, div().w(.grow).px(.md).py(.sm)
-        .child(kit.Rule.h(kit.Rule.hairline(ctx)).bg(.border_variant)));
-
-    // "No project" option: lets the user start a general chat without selecting a repo/folder.
     {
         const loose_count = loose_session_count(app);
         var np_meta_buf: [32]u8 = undefined;
@@ -519,32 +522,32 @@ fn draw_projects_column(
             std.mem.print(&np_meta_buf, "{d}", .{loose_count}) catch ""
         else
             "";
-        const row = try kit.ListRow.begin(ctx, @src(), .{
-            .tag = "home_no_project",
-            .lead = .{ .icon = .{
-                .icon = .archive,
-                .color = if (no_proj) .accent_text else .muted,
-            } },
-            .title = "No project",
-            .detail = np_meta,
-            .selected = no_proj,
-            .tab_stop = false,
-        });
-        if (try kit.ListRow.end(ctx, row)) action = .focus_no_project;
+        if (try draw_project_pill(
+            ctx,
+            @src(),
+            .none,
+            "home_no_project",
+            .archive,
+            "No project",
+            np_meta,
+            no_proj,
+        )) {
+            action = .focus_no_project;
+        }
     }
 
-    var open_wrap = try col.begin(ctx, div().at(@src()).w(.grow).pt(.xs));
-    if (try titan.Button.draw(ctx, @src(), "Open folder", .{
-        .tag = "home_open_folder",
-        .variant = .subtle,
-        .size = .medium,
-        .role = .small,
-        .icon = .folder_plus,
-        .full_width = true,
-    })) {
+    if (try draw_project_pill(
+        ctx,
+        @src(),
+        .none,
+        "home_open_folder",
+        .folder_plus,
+        "Open folder",
+        "",
+        false,
+    )) {
         action = .open_folder;
     }
-    open_wrap.end(ctx);
     return action;
 }
 
@@ -567,7 +570,8 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     }
 
     try draw_location_tray(ctx, app);
-
+    const bar_act = try draw_projects_bar(ctx, app, inner_width);
+    if (bar_act != .none) action = bar_act;
     const prompt = &app.start_worktree;
     if (!prompt.no_project and prompt.list_state == .idle) {
         prompt.list_state = .requested;
@@ -747,11 +751,10 @@ const QUICK_STARTS = [_]QuickStart{
     },
 };
 
-/// The suggestions fill the place of the recent sessions of a project that has none yet.
+/// Quick-start cards sit under the composer whenever the worktree form is closed.
 fn shows_quick_starts(app: *const App) bool {
     const prompt = &app.start_worktree;
-    if (prompt.no_project or prompt.open or prompt.draft_len > 0) return false;
-    return project_session_count(app, active_project_index(app)) == 0;
+    return !prompt.no_project and !prompt.open and prompt.draft_len == 0;
 }
 
 /// Three cards that put a first prompt in the draft. The user reads it, then starts.
@@ -809,12 +812,22 @@ fn draw_location_tray(ctx: *Context, app: *const App) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
     var tray = try tree.begin(ctx, div().at(@src()).tag("home_location_tray").flex_col()
-        .w(.grow).px(.xs).gap(.sm));
+        .w(.grow).items_center().gap(.xs));
     defer tray.end(ctx);
 
-    var top = try tray.begin(ctx, div().at(@src()).w(.grow).flex_row().items_center().gap(.md));
-    try top.lower(ctx, elements.text(proj_name).text_role(.h2).text_color(.strong)
-        .whitespace_nowrap());
+    var top = try tray.begin(ctx, div().at(@src()).flex_row().items_center()
+        .justify_center().gap(.xs));
+    if (no_proj) {
+        try top.lower(ctx, elements.text("What are we building?").text_role(.h2)
+            .text_color(.strong).whitespace_nowrap());
+    } else {
+        try top.lower(ctx, elements.text("What are we building in").text_role(.h2)
+            .text_color(.strong).whitespace_nowrap());
+        try top.lower(ctx, elements.text(proj_name).text_role(.h2)
+            .text_color(.accent).whitespace_nowrap());
+        try top.lower(ctx, elements.text("?").text_role(.h2)
+            .text_color(.strong).whitespace_nowrap());
+    }
     if (branch_name.len > 0) {
         _ = try kit.Tag.draw(ctx, @src(), branch_name, .{
             .tag = "home_location_branch",

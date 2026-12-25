@@ -8,6 +8,7 @@ text 243.5,9 16x16 role=ui color=muted "⋯" icon=more
 rectangle 349,5 46x24 color=surface radius=group tag=panel_pair
 text 353,9 16x16 role=ui color=muted "◧" icon=panel_left
 text 375,9 16x16 role=ui color=muted "◨" icon=panel_right
+border 2,2 396x30 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
 scissor_start 2,32 396x766
 rectangle 2,32 396x32 color=tab_bar radius=none tag=center_tabs
 rectangle 2,34 48x30 color=tab_active radius=round tag=main_tab

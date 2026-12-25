@@ -62,6 +62,11 @@ pub const Action = union(enum) {
     toggle: Side,
     select: crumb_menu.Choice,
     session_menu: titan.Id,
+    open_find,
+    open_workflows,
+    toggle_btw,
+    nav_back,
+    nav_forward,
 };
 
 pub fn draw(
@@ -75,9 +80,18 @@ pub fn draw(
 ) Error!Action {
     assert(sizes.title > 0);
     var action: Action = .none;
-    const title = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("title").w(.grow)
+    const pixels = ctx.metrics.unit == .pixel;
+    var title_tree = elements.open(ctx);
+    var title_el = div().at(@src()).tag("title").w(.grow)
         .h(.{ .fixed = sizes.title }).items_center()
-        .bg(if (ctx.metrics.unit == .pixel) .title_bar else .none));
+        .bg(if (pixels) .title_bar else .none);
+    if (pixels) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        title_el = title_el.border(.thin).border_color(.border_variant)
+            .border_override(tokens.border_soft).overlay_border()
+            .border_sides(.{ .bottom = true, .top = false, .left = false, .right = false });
+    }
+    const title = try title_tree.begin_and_close(ctx, title_el);
     const subagents = &app.subagents;
     const active = subagents.active;
     var name_buffer: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
@@ -106,18 +120,58 @@ pub fn draw(
         .menu_kind = @backingInt(menu.kind),
         .session_menu_open = crumbs.session_menu_open,
         .inset = ctx.title_inset,
+        .find_open = app.view.find.shown,
+        .workflows_open = app.workflows.open,
+        .wide_actions = pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4,
+        .can_back = app.nav_history.can_back(),
+        .can_forward = app.nav_history.can_forward(),
     } });
     // A replayed row keeps the crumb IDs of its last build in `menu`.
     if (try titan.view.begin(ctx, @src(), key)) {
         defer titan.view.end(ctx);
+        const wide_actions = pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4;
         // The window buttons float over the left of the strip (src/gui/app_header.odin:902).
         {
             var tree = elements.open(ctx);
             defer tree.close();
+            const pad_w = if (ctx.title_inset > 0 or
+                ctx.metrics.size.width >= sizes.crumb_branch_min_width)
+                @max(sizes.title_pad_left, ctx.title_inset)
+            else
+                0;
             drag.pad = try tree.lower_id(ctx, div().at(@src())
-                .w(.{ .fixed = @max(sizes.title_pad_left, ctx.title_inset) }).h(.grow));
+                .w(.{ .fixed = pad_w }).h(.grow));
         }
-        drag.left = try grow(ctx, @src());
+        // Symmetric left and right growing containers keep the breadcrumb centered when wide;
+        // narrow windows let the left spacer shrink to zero so right toggles never overflow.
+        if (wide_actions) {
+            const left = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
+                .items_center());
+            defer left.end(ctx);
+            const back_hit = try icon_box(
+                ctx,
+                @src(),
+                .chevron_left,
+                sizes.toggle,
+                false,
+                "hdr_nav_back",
+                if (app.nav_history.can_back()) "Back (⌘[)" else "No previous page",
+            );
+            if (back_hit.fired and app.nav_history.can_back()) action = .nav_back;
+            const fwd_hit = try icon_box(
+                ctx,
+                @src(),
+                .chevron_right,
+                sizes.toggle,
+                false,
+                "hdr_nav_fwd",
+                if (app.nav_history.can_forward()) "Forward (⌘])" else "No next page",
+            );
+            if (fwd_hit.fired and app.nav_history.can_forward()) action = .nav_forward;
+            drag.left = try grow(ctx, @src());
+        } else {
+            drag.left = try grow(ctx, @src());
+        }
         var project_id: titan.Id = .none;
         if (crumbs.project.len > 0) {
             const proj_open = menu.kind == .project and menu.anchor != .none and
@@ -201,6 +255,59 @@ pub fn draw(
         const right = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
             .items_center());
         drag.middle = try grow(ctx, @src());
+        if (wide_actions) {
+            if (crumbs.session_open) {
+                const find_hit = try icon_box(
+                    ctx,
+                    @src(),
+                    .search,
+                    sizes.toggle,
+                    app.view.find.shown,
+                    "hdr_find",
+                    "Find in conversation (⌘F)",
+                );
+                if (find_hit.fired) action = .open_find;
+                try kit.Gap.put_w(ctx, @src(), sizes.gap);
+                const btw_id = try ctx.make_id(@src(), .none);
+                const btw_hit = try titan.element.interact(ctx, @src(), btw_id, .{ .tab = null });
+                const btw_fill: ColorToken = if (crumbs.btw_active)
+                    .selection
+                else if (btw_hit.hovered)
+                    .hover
+                else
+                    .none;
+                const btw_color: ColorToken = if (crumbs.btw_active)
+                    .accent
+                else if (btw_hit.hovered)
+                    .strong
+                else
+                    .muted;
+                var btw_tree = elements.open(ctx);
+                defer btw_tree.close();
+                try btw_tree.lower(
+                    ctx,
+                    div().with_id(btw_id).tag("hdr_btw").semantic(.button)
+                        .h(.{ .fixed = sizes.toggle }).px(.sm).rounded(.round)
+                        .items_center().bg(btw_fill)
+                        .child(elements.text("btw").text_role(.small).text_color(btw_color)
+                        .whitespace_nowrap()),
+                );
+                try titan.Tooltip.new(btw_id).text("Side chat /btw (⌘/)").side(.below).show(ctx);
+                if (btw_hit.fired()) action = .toggle_btw;
+                try kit.Gap.put_w(ctx, @src(), sizes.gap);
+            }
+            const wf_hit = try icon_box(
+                ctx,
+                @src(),
+                .layers_2,
+                sizes.toggle,
+                app.workflows.open,
+                "hdr_workflows",
+                "Workflows (.zon Builder & Catalog)",
+            );
+            if (wf_hit.fired) action = .open_workflows;
+            try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
+        }
         const pair = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("panel_pair")
             .h(.{ .fixed = sizes.chip }).p(.xs).gap(.xs).items_center().bg(.surface)
             .rounded(if (ctx.metrics.unit == .pixel) .group else .round));

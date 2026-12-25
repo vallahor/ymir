@@ -267,6 +267,11 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.fill_override = rgba;
         return e;
     }
+    /// Paint `rgba` in place of the border token (e.g. semantic `border_soft`).
+    pub fn border_override(e: Element, rgba: command.Rgba) Element {
+        if (extra_of(e)) |x| x.border_override = rgba;
+        return e;
+    }
     /// Align the fill to logical points without moving the text or the hit box.
     pub fn snap_fill_origin(e: Element) Element {
         if (node_of(e)) |n| n.flags.snap_fill_origin = true;
@@ -1448,6 +1453,7 @@ pub const Window = struct {
         const x = read_extra(window, node);
         var options = box_options(window.context(), window, node, x, .row);
         options.fill_override = x.fill_override;
+        options.border_override = x.border_override;
         options.snap_fill_origin = node.flags.snap_fill_origin;
         options.square_bottom = node.flags.square_bottom;
         options.join = x.join;

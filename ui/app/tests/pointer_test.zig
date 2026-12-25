@@ -390,15 +390,25 @@ fn check_pixel_wheel(density: f32) !f32 {
     const clipped = try screen.box("user_bubble");
     try testing.expect(clipped.height < bubble.height);
     try testing.expectEqual(bubble.width, clipped.width);
-    const glyph = titan.command.Icon.copy.glyph();
-    try testing.expectError(error.LabelNotFound, label_box(&away, glyph));
+    const copy_in_list = struct {
+        fn find(frame: *const titan.Frame, area: titan.metrics.Rect) !titan.metrics.Rect {
+            const glyph = titan.command.Icon.copy.glyph();
+            for (frame.commands) |item| {
+                if (item.kind != .text) continue;
+                if (!area.contains(item.box.center())) continue;
+                if (std.mem.eql(u8, glyph, frame.bytes(item.kind.text.text))) return item.box;
+            }
+            return error.LabelNotFound;
+        }
+    }.find;
+    try testing.expectError(error.LabelNotFound, copy_in_list(&away, list));
     // The top of the bubble is above the list: point at the part in view.
     const bottom = clipped.y + clipped.height;
     try testing.expect(clipped.y < list.y and bottom > list.y);
     const visible: Point = .{ .x = clipped.center().x, .y = (list.y + bottom) / 2 };
     try screen.t.push(.{ .motion = .{ .position = visible } });
     const hover = try titan.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    _ = try label_box(&hover, glyph);
+    _ = try copy_in_list(&hover, list);
     try testing.expectEqual(clipped, try screen.box("user_bubble"));
     return movement;
 }

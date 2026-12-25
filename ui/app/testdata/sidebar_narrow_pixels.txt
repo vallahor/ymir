@@ -9,11 +9,13 @@ rectangle 649,5 46x24 color=surface radius=group tag=panel_pair
 rectangle 651,7 20x20 color=selection radius=inner tag=toggle_side
 text 653,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
+border 2,2 696x30 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
 scissor_start 2,32 208x166
-rectangle 2,34 208x164 color=surface radius=card
+rectangle 2,34 208x164 color=surface radius=none
 rectangle 14,46 106x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 50,54 48x16 role=ui color=muted "Search"
+border 14,46 106x32 color=border_variant kind=thin radius=round width=1,1,1,1 tag=side_search
 text 127,55 14x14 role=ui color=muted "◉" icon=eye
 text 151,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 175,55 14x14 role=ui color=muted "✎" icon=square_pen
@@ -36,7 +38,11 @@ text 58,155 112x16 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 13,169 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 185,169 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+text 35,169 14x14 role=ui color=muted "⧉" icon=layers_2
+text 57,169 14x14 role=ui color=muted "◷" icon=timer
+text 79,169 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+border 10,154 192x44 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
+border 2,34 208x164 color=border_variant kind=thin radius=none width=0,1,0,0
 scissor_end 0,0 0x0
 scissor_start 212,32 486x166
 rectangle 212,32 486x32 color=tab_bar radius=none tag=center_tabs

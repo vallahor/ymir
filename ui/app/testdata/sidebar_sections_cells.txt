@@ -19,6 +19,7 @@ text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 27x21
 text 0,2 1x1 role=ui color=faint "⌖" icon=oct_pin
 text 2,2 6x1 role=small color=muted "Pinned"
+text 9,2 1x1 role=small color=faint_text "1"
 text 0,3 1x1 role=ui color=faint "△" icon=pyramid
 scissor_start 2,3 16x1
 text 2,3 16x1 role=medium color=text "Release checkli…"

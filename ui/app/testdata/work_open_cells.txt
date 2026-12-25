@@ -28,7 +28,7 @@ text 9,4 12x1 role=ui color=text "src/main.zig"
 text 1,5 1x1 role=ui color=muted "⌕" icon=search
 text 3,5 6x1 role=ui color=tool "Listed"
 text 10,5 6x1 role=mono color=text "ls -la"
-text 1,6 1x1 role=ui color=muted "ϟ" icon=zap
+text 1,6 1x1 role=ui color=success "ϟ" icon=zap
 text 3,6 6x1 role=ui color=tool "Script"
 scissor_start 10,6 67x1
 text 10,6 11x1 role=ui color=muted "local a = 1"

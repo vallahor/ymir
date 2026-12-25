@@ -235,7 +235,7 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\scissor_end 0,0 0x0
         \\scissor_start 0,66 540x54
         \\scissor_start 0,66 540x32
-        \\rectangle 0,66 540x32 color=background radius=none tag=file_0
+        \\rectangle 0,66 540x32 color=bubble radius=none tag=file_0
         \\text 8,74 16x16 role=ui color=muted "▾" icon=chevron_down
         \\rectangle 24,73 23x18 color=raised radius=pill
         \\text 32,75 7x14 role=small color=warning "M"
@@ -247,6 +247,7 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\text 174,76 12x12 role=ui color=faint_text "▯" icon=file
         \\text 480,74 24x16 role=mono color=success "+12"
         \\text 511,74 16x16 role=mono color=danger "-3"
+        \\border 0,66 540x32 color=border kind=thin radius=none width=0,0,1,1 tag=file_0
         \\scissor_end 0,0 0x0
         \\scissor_end 0,0 0x0
         \\

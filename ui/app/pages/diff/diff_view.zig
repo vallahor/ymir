@@ -4122,15 +4122,22 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     const sizes: Sizes = .of(m);
     const pixels = m.unit == .pixel;
     const theme = &window.context().options.theme;
-    const fill: ColorToken = if (pixels) theme.panel_fill else .raised;
+    const tokens = titan.themes.tokens_of(theme);
+    const fill: ColorToken = if (pixels) .bubble else .raised;
     var row = ListRow.new().key(index).tag(frame_tag(window, "file", index))
         .w(.{ .percent = 1 }).h(.{ .fixed = sizes.row }).px(.md).bg(fill).items_center()
         .overflow_x_hidden();
     if (!file.omitted) row = row.on_click(row_listener(cx, .toggle));
-    if (pixels) row = row.pr(.lg).snap_fill_origin();
+    if (pixels) {
+        row = row.pr(.lg).snap_fill_origin()
+            .fill_override(tokens.surface_2)
+            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .overlay_border()
+            .border_sides(.{ .top = true, .bottom = true, .left = false, .right = false });
+    }
     if (pass.percent > 0) {
         row = row.fill_override(titan.themes.mix(
-            theme.rgba(fill),
+            if (pixels) tokens.surface_2 else theme.rgba(fill),
             theme.rgba(.accent),
             pass.percent,
         ));

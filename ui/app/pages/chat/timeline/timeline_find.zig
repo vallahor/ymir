@@ -153,6 +153,26 @@ pub const Find = struct {
     opened_row: timeline.RowIndex = .none,
     opened_group: timeline.RowIndex = .none,
 
+    pub fn toggle(view: *View, ctx: *Context, pane: *Pane) Error!void {
+        const find = &view.find;
+        if (find.shown) {
+            try close(view, ctx);
+            return;
+        }
+        var bookmark: ?Bookmark = null;
+        if (view.last_list != .none) bookmark = try Bookmark.save(ctx, view.last_list);
+        find.* = .{
+            .shown = true,
+            .saved_focus = ctx.focus,
+            .saved_pane = pane.*,
+            .saved_list = view.last_list,
+            .saved_shift = view.shift,
+            .saved_fraction = view.shift_remainder,
+            .saved_scroll = bookmark,
+        };
+        pane.* = .timeline;
+    }
+
     pub fn keys(view: *View, ctx: *Context, pane: *Pane) Error!bool {
         const find = &view.find;
         for (ctx.frame_events()) |*event| {

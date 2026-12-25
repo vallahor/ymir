@@ -558,16 +558,16 @@ test "home hub: two-column >= 860 px, single-column below, projects focus withou
     app.side.projects[0].branch.set("main");
     const second_idx = try sidebar.add_project_group(app, "/repo/second-proj");
     app.side.projects[second_idx].branch.set("feat/hub");
-    // Wide center pane (>= 860 px): two-column layout renders home_columns, projects col, main col.
+    // Centered Home Hub renders the project pill bar, hero tray, and main column.
     if (app.panels.shown(.right)) app.panels.toggle(.right);
     try screen.settle();
 
-    try testing.expect(ctx.find_tag("home_columns") != null);
     try testing.expect(ctx.find_tag("home_projects_col") != null);
     try testing.expect(ctx.find_tag("home_main_col") != null);
     try testing.expect(ctx.find_tag("home_location_tray") != null);
     try testing.expect(ctx.find_tag("home_open_folder") != null);
-    // The accent fill is too dark for an icon on the selected row.
+    try testing.expect(ctx.find_tag("home_quick") != null);
+    // The accent fill is too dark for an icon on the selected pill.
     try testing.expectEqual(.accent_text, try screen.icon_color("home_project_0"));
     try testing.expectEqual(.muted, try screen.icon_color("home_project_1"));
     try testing.expectEqual(.muted, try screen.icon_color("home_no_project"));
@@ -578,18 +578,17 @@ test "home hub: two-column >= 860 px, single-column below, projects focus withou
     try testing.expectEqual(null, app.current());
     try testing.expectEqual(Intent.none, app.take_intent());
 
-    // Clicking "+ Open folder" requests the native folder picker without creating a session.
+    // Clicking "Open folder" requests the native folder picker without creating a session.
     try screen.t.click_tag(ctx, "home_open_folder");
     try screen.settle();
     try testing.expect(app.take_folder_picker());
     try testing.expectEqual(null, app.current());
     try testing.expectEqual(Intent.none, app.take_intent());
 
-    // Narrow (< 860 px center): drops to single-column layout (`home_columns == null`).
+    // Narrow (< 860 px center): keeps the centered Home Hub cleanly without overflow.
     screen.t.deinit();
     screen.t = .init(gpa, .pixels(.{ .width = 760, .height = 900 }, 1));
     try screen.settle();
-    try testing.expect(ctx.find_tag("home_columns") == null);
     try testing.expect(ctx.find_tag("home_main_col") != null);
     try testing.expect(ctx.find_tag("home_projects_col") != null);
 }

@@ -11227,21 +11227,33 @@ fn draw_script_head(
     var name_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
     const name = script_card.accessible_name(phase_now, summary, time, &name_buffer);
 
+    const pixels = ctx.metrics.unit == .pixel;
     const failure = phase_now.is_failure();
-    const icon_color: ColorToken = if (running) .accent else if (failure) .danger else .muted;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const card_box = if (pixels)
+        try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).h(.grow)
+            .px(.sm).gap(.sm).items_center().rounded(.round)
+            .bg(.bubble).fill_override(tokens.surface_2)
+            .border(.thin).border_color(if (failure) .danger else .border)
+            .border_override(if (failure) tokens.danger else tokens.border).overlay_border())
+    else
+        null;
+    defer if (card_box) |b| b.end(ctx);
+    const icon_color: ColorToken = if (running) .accent else if (failure) .danger else .success;
     const icon = tool_row.tool_row_icon(row.title, row.subject);
     const action = try tree.lower_id(ctx, kit.IconTile.lane(icon).text_color(icon_color)
         .semantic(.button).accessible_label(name).at(@src()));
     chevron_press(view, ctx, timeline, action, row.index);
-    const step = if (running and ctx.metrics.unit == .pixel) titan.anim_step(ctx, @src()) else null;
+    const step = if (running and pixels) titan.anim_step(ctx, @src()) else null;
     try tree.lower(ctx, kit.ShimmerLabel.new("Script", live_sweep(ctx, step))
-        .text_color(if (row_hot) .text else .tool));
+        .text_color(if (row_hot) .strong else .tool));
 
     const summary_id = try ctx.make_id(@src(), .none);
     var fit_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
     const shown = fit_room(ctx, summary_id, 0, .ui, summary, &fit_buffer);
+    const summary_ink: ColorToken = if (pixels) .strong else .muted;
     try tree.lower(ctx, div().with_id(summary_id).w(.grow).items_center().overflow_x_hidden()
-        .child(elements.text(shown).text_color(.muted).whitespace_nowrap()));
+        .child(elements.text(shown).text_color(summary_ink).whitespace_nowrap()));
     if (shown.len != summary.len) {
         try titan.Tooltip.new(summary_id).text(summary).side(.above).show(ctx);
     }
@@ -11256,8 +11268,7 @@ fn draw_script_head(
     }
     if (word.len > 0) {
         var pill = div().items_center();
-        if (ctx.metrics.unit == .pixel) {
-            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        if (pixels) {
             const fill = if (failure) tokens.danger_soft else tokens.badge_neutral_bg;
             pill = pill.px(.sm).rounded(.round).bg(.hover).fill_override(fill);
         }
@@ -11265,7 +11276,7 @@ fn draw_script_head(
         try tree.lower(ctx, pill.child(label));
     }
     const columns = view.wrap_width / ctx.metrics.line;
-    if (running and calls.total > 0 and columns >= SCRIPT_COUNT_LINES_MIN) {
+    if (calls.total > 0 and columns >= SCRIPT_COUNT_LINES_MIN) {
         const noun = if (calls.total == 1) "call" else "calls";
         const count = elements.fmt_text("{d} {s}", .{ calls.total, noun });
         try tree.lower(ctx, small_text(count.tag("script_count"), .muted));

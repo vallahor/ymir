@@ -718,6 +718,8 @@ pub fn card_begin(
 ) Error!void {
     assert(region != .title);
     const cells = ctx.metrics.unit == .cell;
+    const has_pane_border = ctx.options.theme.rgba(.pane_border).a != 0;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var options: titan.element.BoxOptions = .{
         .key = .{ .number = @backingInt(region) },
         .tag = switch (region) {
@@ -740,7 +742,13 @@ pub fn card_begin(
             options.border = .thin;
             options.border_sides = .{ .right = false, .top = false, .bottom = false };
         },
-    };
+    } else if (region == .right and !has_pane_border) {
+        options.border = .thin;
+        options.border_color = .border_variant;
+        options.border_override = tokens.border_soft;
+        options.border_sides = .{ .left = true, .right = false, .top = false, .bottom = false };
+        options.overlay_border = true;
+    }
     _ = try titan.box_begin(ctx, src, options);
 }
 
@@ -751,13 +759,21 @@ pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
 
 /// Sidebar panel body: grounded panel surface (`.surface`) with optional `pane_border`.
 pub fn sidebar_body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
+    const has_pane_border = ctx.options.theme.rgba(.pane_border).a != 0;
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     _ = try titan.column_begin(ctx, src, .{
         .width = .grow,
         .height = .grow,
         .fill = .surface,
-        .radius = .card,
-        .border = if (ctx.options.theme.rgba(.pane_border).a != 0) .thin else .none,
-        .border_color = .pane_border,
+        .radius = if (pixels and !has_pane_border) .none else .card,
+        .border = if (has_pane_border or pixels) .thin else .none,
+        .border_color = if (has_pane_border) .pane_border else .border_variant,
+        .border_override = if (pixels and !has_pane_border) tokens.border_soft else null,
+        .border_sides = if (has_pane_border)
+            .all
+        else
+            .{ .left = false, .top = false, .bottom = false, .right = true },
         .overlay_border = true,
     });
 }

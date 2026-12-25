@@ -259,7 +259,8 @@ test "title strip: the title inset moves the breadcrumb past the buttons; the em
     // The left part: from the window's left edge past the inset, up to the first crumb.
     try testing.expectEqual(title.x, rects[0].x);
     try testing.expect(rects[0].width >= 120);
-    try testing.expectEqual(rects[0].x + rects[0].width, rects[1].x);
+    const nav_fwd = try s.box("hdr_nav_fwd");
+    try testing.expectEqual(nav_fwd.x + nav_fwd.width, rects[1].x);
     try testing.expect(rects[1].x + rects[1].width <= crumb.x);
     // The middle part: between the breadcrumb and the pane toggles.
     try testing.expect(rects[2].x >= session.x + session.width);

@@ -437,7 +437,7 @@ pub const Gap = enum(u8) { folder, folded };
 
 /// One line of the list.
 pub const Line = union(enum) {
-    pinned_head,
+    pinned_head: u32,
     project: ProjectHead,
     loose: LooseHead,
     session: SessionLine,
@@ -1884,7 +1884,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     } else false;
     const pinned = planned.pins.len > 0 or pins_failed;
     if (pinned) {
-        try side.add(app.gpa, .{ .line = .pinned_head });
+        try side.add(app.gpa, .{ .line = .{ .pinned_head = @intCast(planned.pins.len) } });
         for (planned.pins) |ref| {
             const s_idx = project_indices[ref.project].items[ref.session];
             try add_session(app, arena, s_idx, true, false, &jump_n);
@@ -3080,11 +3080,16 @@ fn search_build(
         "Search";
     var tree = elements.open(ctx);
     defer tree.close();
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var field = div().with_id(id).tag("side_search").semantic(.button).flex_row().w(.grow)
         .h(.{ .fixed = sizes.search }).gap(if (pixels) .row_gap else .md)
         .bg(fill).rounded(.round).items_center()
         .child(kit.IconTile.new(.oct_search, sizes.icon_tile).text_color(color));
-    if (pixels) field = field.pl(.row_gap).pr(.md);
+    if (pixels) {
+        field = field.pl(.row_gap).pr(.xs)
+            .border(.thin).border_color(.border_variant).overlay_border()
+            .border_override(if (hit.hovered) tokens.border else tokens.border_soft);
+    }
     if (caption.len > 0) {
         if (!pixels) {
             const gap: f32 = @floatFromInt(ctx.metrics.space(.md));
@@ -3092,6 +3097,26 @@ fn search_build(
             field = field.min_w(sizes.icon_tile + gap + cap_w);
         }
         field = field.child(elements.text(caption).text_color(color).whitespace_nowrap());
+    }
+    const kbd_label = if (@import("builtin").os.tag == .macos) "⌘K" else "Ctrl+K";
+    const kbd_room = ctx.text_size(.small, kbd_label).width +
+        @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2));
+    const caption_w = if (caption.len > 0) ctx.text_size(.ui, caption).width else 0;
+    const show_kbd = pixels and width > row_min + caption_w + kbd_room;
+    if (show_kbd) {
+        const kbd_id = try ctx.make_id(@src(), .none);
+        const kbd_hit = try titan.element.interact(ctx, @src(), kbd_id, .{ .tab = null });
+        if (kbd_hit.fired()) app.open_command_palette(ctx);
+        field = field.overflow_x_hidden().child(div().w(.grow)).child(
+            div().with_id(kbd_id).hit(kbd_hit).tag("side_kbd").semantic(.button)
+                .px(.xs).rounded(.inner)
+                .bg(.surface).fill_override(if (kbd_hit.hovered) tokens.hover else tokens.surface_2)
+                .border(.thin).border_color(.border_variant)
+                .border_override(if (kbd_hit.hovered) tokens.border_focus else tokens.border_soft)
+                .child(elements.text(kbd_label).text_role(.small)
+                .text_color(if (kbd_hit.hovered) .strong else .faint_text)
+                .whitespace_nowrap()),
+        );
     }
     try tree.lower(ctx, field);
     const filter_active = app.side.active_only or app.side.filter != .all;
@@ -3196,35 +3221,63 @@ fn render_foot_root(app: *App, window: *elements.Window, _: *FootCx) Element {
     std.hash.autoHash(&hasher, @as(u32, @bitCast(sizes.foot)));
     std.hash.autoHash(&hasher, @as(u32, @bitCast(sizes.action_button)));
     std.hash.autoHash(&hasher, @backingInt(ctx.metrics.unit));
-    return elements.view(App, app, render_foot_body)
+    std.hash.autoHash(&hasher, app.settings_window.shown);
+    std.hash.autoHash(&hasher, app.workflows.open);
+    std.hash.autoHash(&hasher, app.profiler.open);
+    std.hash.autoHash(&hasher, app.usage_page.shown);
+    var root = elements.view(App, app, render_foot_body)
         .tag("side_foot")
         .flex_row()
         .w(.grow)
         .h(.{ .fixed = sizes.foot })
-        .items_center()
-        .cached("side_foot", hasher.final());
+        .items_center();
+    if (ctx.metrics.unit == .pixel) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        root = root.border(.thin).border_color(.border_variant)
+            .border_override(tokens.border_soft).overlay_border()
+            .border_sides(.{ .top = true, .bottom = false, .left = false, .right = false });
+    }
+    return root.cached("side_foot", hasher.final());
 }
 
 fn render_foot_body(app: *App, window: *elements.Window, cx: *FootCx) Element {
     const ctx = window.context();
     const sizes: Sizes = .of(&ctx.metrics, app.spacing);
     const button = sizes.action_button;
-    var row = div().flex_row().size_full().items_center();
+    var row = div().flex_row().size_full().items_center().gap(.xs);
     _ = row.child(
         kit.IconButton.action("side_settings", .oct_gear, button)
             .tag("side_settings")
-            .tooltip("Settings")
+            .selected(app.settings_window.shown)
+            .tooltip("Settings (⌘,)")
             .on_click(cx.listener(on_foot_settings)),
     );
     if (ctx.metrics.unit == .pixel) {
-        _ = row.child(div().size_full());
+        _ = row.child(
+            kit.IconButton.action("side_workflows", .layers_2, button)
+                .tag("side_workflows")
+                .selected(app.workflows.open)
+                .tooltip("Workflows (.zon Builder & Catalog)")
+                .accessible_label("Workflows")
+                .on_click(cx.listener(on_foot_workflows)),
+        );
+        _ = row.child(
+            kit.IconButton.action("side_profiler", .timer, button)
+                .tag("side_profiler")
+                .selected(app.profiler.open)
+                .tooltip("Session DB Profiler")
+                .accessible_label("Profiler")
+                .on_click(cx.listener(on_foot_profiler)),
+        );
         _ = row.child(
             kit.IconButton.action("side_usage", .chart_no_axes_column, button)
                 .tag("side_usage")
-                .tooltip("Usage")
+                .selected(app.usage_page.shown)
+                .tooltip("Usage & Spend")
                 .accessible_label("Usage")
                 .on_click(cx.listener(on_foot_usage)),
         );
+        _ = row.child(div().size_full());
     }
     return row;
 }
@@ -3233,10 +3286,17 @@ fn on_foot_settings(app: *App, cx: *FootCx) void {
     app.toggle_settings_window(cx.window.context());
 }
 
+fn on_foot_workflows(app: *App, cx: *FootCx) void {
+    app.open_workflows(cx.window.context());
+}
+
+fn on_foot_profiler(app: *App, cx: *FootCx) void {
+    app.open_profiler(cx.window.context());
+}
+
 fn on_foot_usage(app: *App, cx: *FootCx) void {
     app.open_usage_screen(cx.window.context(), .global);
 }
-
 /// The height of a line of the list.
 fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
@@ -3487,8 +3547,8 @@ fn draw_line(
     // The row gap under a row with a fill; a tree row's lines run on through it.
     const gap = if (item.gap_after) sizes.row_gap else 0;
     switch (item.line) {
-        .pinned_head => {
-            var line: PlainLine = .{ .sizes = sizes, .line = .pinned, .at = at };
+        .pinned_head => |count| {
+            var line: PlainLine = .{ .sizes = sizes, .line = .{ .pinned = count }, .at = at };
             try elements.mount(ctx, PlainLine, &line, PlainLine.render);
         },
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
@@ -3542,7 +3602,7 @@ fn draw_line(
 const PlainLine = struct {
     sizes: Sizes,
     line: union(enum) {
-        pinned,
+        pinned: u32,
         divider,
         rest: struct { rest: SubagentRest, card: bool },
         more: struct { more: More, card: bool, less: bool },
@@ -3560,11 +3620,20 @@ const PlainLine = struct {
         const name = std.mem.print(&plain.name, "side_line_{d}", .{plain.at}) catch unreachable;
         const row = div().id(name).flex_row().w(.{ .percent = 1 }).items_center();
         switch (plain.line) {
-            .pinned => return row.tag("pinned").h(.{ .fixed = s.folder }).gap(.md)
-                .child(kit.Gap.w(s.row_left))
-                .child(titan.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint))
-                .child(elements.text("Pinned").text_role(.small).text_color(.muted)
-                .whitespace_nowrap()),
+            .pinned => |count| {
+                var head = row.tag("pinned").h(.{ .fixed = s.folder }).gap(.md)
+                    .child(kit.Gap.w(s.row_left))
+                    .child(titan.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint))
+                    .child(elements.text("Pinned").text_role(.small).text_color(.muted)
+                    .whitespace_nowrap());
+                if (count > 0) {
+                    head = head.child(
+                        elements.fmt_text("{d}", .{count}).text_role(.small)
+                            .text_color(.faint_text).whitespace_nowrap(),
+                    );
+                }
+                return head;
+            },
             .divider => return row.tag("side_divider").h(.{ .fixed = s.divider })
                 .child(div().w(.{ .percent = 1 }).h(.{ .fixed = 1 }).bg(.border)),
             .rest => |line| {
