@@ -1,0 +1,65 @@
+# Wave 2 / Lane 2B: Flat Editorial Usage Dashboard & Tracy-Inspired Session DB Profiler
+# Exercises both Modal and Center Tab surfaces (#3355 / #3359) with 0 audit-frame violations.
+size 1400 900
+density 1
+wait "Send a prompt to start"
+
+# 1. Usage Dashboard in Modal surface
+key cmd+shift+u
+wait "All providers"
+settle
+shot build/headless-shots/wbv2_2b_usage_modal.png
+audit-frame
+
+# 2. Expand Usage to Center Tab surface
+click "<Maximize_2>" #2
+settle
+wait "=Chat"
+shot build/headless-shots/wbv2_2b_usage_tab.png
+audit-frame
+
+# 3. Switch Usage tabs (Tokens & Limits) and close back to chat
+click "=Tokens"
+settle
+click "=Limits"
+settle
+click "<Chevrons_Down_Up>"
+settle
+key esc
+wait-gone "All providers"
+
+# 4. Tracy-Inspired Session DB Profiler in Modal surface
+profile-reply uxa_work_profiler.json
+wait "=Profiler"
+settle
+shot build/headless-shots/wbv2_2b_profiler_modal.png
+audit-frame
+
+# 5. Category filter & Runs / Audit views
+click "=Tools"
+settle
+click "=Runs"
+settle
+shot build/headless-shots/wbv2_2b_profiler_runs.png
+audit-frame
+click "=Audit"
+settle
+click "=All"
+settle
+click "=Tools" #2
+settle
+wait "=Calls"
+
+# 6. Expand Profiler to Center Tab surface
+click "<Maximize_2>" #2
+settle
+wait "=Chat"
+shot build/headless-shots/wbv2_2b_profiler_tab.png
+audit-frame
+
+# 7. Dock back to modal and dismiss with Escape
+click "<Chevrons_Down_Up>"
+settle
+key esc
+wait-gone "=Profiler"
+quit

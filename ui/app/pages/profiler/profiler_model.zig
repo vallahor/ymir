@@ -113,6 +113,39 @@ pub const Cause = enum {
 /// A turn that wrote the cache again instead of reading it.
 pub const Break = struct { lane: u32, turn: u32, before: i64, cause: Cause };
 
+pub const HIST_BINS = 18;
+
+pub const ZoneCategory = enum(u8) {
+    all,
+    llm,
+    codemode,
+    tools,
+    check,
+
+    pub fn label(cat: ZoneCategory) []const u8 {
+        return switch (cat) {
+            .all => "All",
+            .llm => "LLM",
+            .codemode => "Codemode",
+            .tools => "Tools",
+            .check => "Check",
+        };
+    }
+};
+
+const TOOL_CATEGORY_MAP = std.StaticStringMap(ZoneCategory).initComptime(.{
+    .{ "codemode", .codemode },
+    .{ "codemode.exec", .codemode },
+    .{ "check", .check },
+    .{ "tests", .check },
+    .{ "bash", .check },
+    .{ "run", .check },
+});
+
+pub fn tool_category(name: []const u8) ZoneCategory {
+    return TOOL_CATEGORY_MAP.get(name) orelse .tools;
+}
+
 pub const ToolStat = struct {
     name: []const u8,
     count: u32 = 0,
@@ -120,12 +153,14 @@ pub const ToolStat = struct {
     /// The calls with a recorded duration, and the sum of those durations.
     timed: u32 = 0,
     total_ms: i64 = 0,
+    p95_ms: i64 = 0,
+    max_ms: i64 = 0,
     bytes: i64 = 0,
     /// The cost of the calling turns, shared among their calls.
     equiv: f64 = 0,
 };
 
-pub const Column = enum { name, count, total, mean, tokens, cost };
+pub const Column = enum { name, count, total, mean, p95, max, tokens, cost };
 pub const Sort = struct { column: Column, descending: bool };
 
 pub const Model = struct {
@@ -138,6 +173,11 @@ pub const Model = struct {
     breaks: []const Break = &.{},
     start: i64 = 0,
     end: i64 = 0,
+    ttft_p50_ms: i64 = 0,
+    ttft_p95_ms: i64 = 0,
+    ttft_mean_ms: i64 = 0,
+    latency_bins: [HIST_BINS]u32 = @splat(0),
+    latency_max_ms: i64 = 0,
     /// The zones with a time that the session does not record.
     gaps: u32 = 0,
     truncated: bool = false,
@@ -222,8 +262,10 @@ pub const Model = struct {
                 stat.bytes += tool.bytes;
                 if (tool.@"error") stat.errors += 1;
                 if (tool.measured and tool.end > 0) {
+                    const dur = @max(tool.end - tool.start, 0);
                     stat.timed += 1;
-                    stat.total_ms += tool.end - tool.start;
+                    stat.total_ms += dur;
+                    stat.max_ms = @max(stat.max_ms, dur);
                 }
                 if (turn_of(lane, tool)) |turn|
                     stat.equiv += equiv(lane.turns[turn]) / float(calls[turn]);
@@ -238,6 +280,60 @@ pub const Model = struct {
         model.tools = tools.values();
         model.folds = folds.items;
         model.breaks = breaks.items;
+
+        // Per-tool p95 duration from timed calls.
+        for (tools.values()) |*stat| {
+            if (stat.timed == 0) continue;
+            var samples = try arena.alloc(i64, stat.timed);
+            var n: usize = 0;
+            for (result.lanes) |lane| {
+                for (lane.tools) |tool| {
+                    if (!tool.measured or tool.end <= 0) continue;
+                    if (!std.mem.eql(u8, tool.name, stat.name)) continue;
+                    if (n < samples.len) {
+                        samples[n] = @max(tool.end - tool.start, 0);
+                        n += 1;
+                    }
+                }
+            }
+            if (n > 0) {
+                std.mem.sort(i64, samples[0..n], {}, std.sort.asc(i64));
+                const p95_idx = @min(n - 1, (n * 95 + 99) / 100 -| 1);
+                stat.p95_ms = samples[p95_idx];
+            }
+        }
+
+        // Turn TTFT / latency distribution for KPI summary and Zone Info histogram.
+        var ttfts: std.ArrayList(i64) = .empty;
+        for (result.lanes) |lane| {
+            for (lane.turns) |turn| {
+                const dur = if (turn.first > turn.start)
+                    turn.first - turn.start
+                else if (turn.answer > turn.start)
+                    turn.answer - turn.start
+                else if (turn.end > turn.start)
+                    turn.end - turn.start
+                else
+                    0;
+                if (dur > 0) try ttfts.append(arena, dur);
+            }
+        }
+        if (ttfts.items.len > 0) {
+            std.mem.sort(i64, ttfts.items, {}, std.sort.asc(i64));
+            const n = ttfts.items.len;
+            model.ttft_p50_ms = ttfts.items[n / 2];
+            const p95_idx = @min(n - 1, (n * 95 + 99) / 100 -| 1);
+            model.ttft_p95_ms = ttfts.items[p95_idx];
+            var sum: i128 = 0;
+            for (ttfts.items) |v| sum += v;
+            model.ttft_mean_ms = @intCast(@divTrunc(sum, @as(i128, @intCast(n))));
+            const ceiling = @max(ttfts.items[n - 1], 1);
+            model.latency_max_ms = ceiling;
+            for (ttfts.items) |v| {
+                const scaled: usize = @intCast(@divTrunc(@as(i128, v) * (HIST_BINS - 1), ceiling));
+                model.latency_bins[@min(scaled, HIST_BINS - 1)] += 1;
+            }
+        }
         return model;
     }
 
@@ -270,6 +366,8 @@ pub const Model = struct {
             .count => float(s.count),
             .total => if (s.timed > 0) float(s.total_ms) else -1,
             .mean => if (s.timed > 0) float(s.total_ms) / float(s.timed) else -1,
+            .p95 => if (s.timed > 0) float(s.p95_ms) else -1,
+            .max => if (s.timed > 0) float(s.max_ms) else -1,
             .tokens => float(@divTrunc(s.bytes, 4)),
             .cost => s.equiv,
         };
@@ -282,6 +380,7 @@ pub const Model = struct {
             .count => float(t.turns),
             .total => float(t.busy_ms),
             .mean => if (t.turns > 0) float(t.busy_ms) / float(t.turns) else -1,
+            .p95, .max => -1,
             .tokens => float(t.tokens()),
             .cost => t.equiv,
         };
@@ -711,4 +810,61 @@ test "profiler model: a count that rounds up to 1000 takes the next unit" {
         try write_count(&w, case.n);
         try testing.expectEqualStrings(case.text, w.buffered());
     }
+}
+
+test "profiler model: p95, max, TTFT latency histogram, and zone category mapping" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const model: Model = try .init(arena, .{ .lanes = &TEST_LANES });
+    try testing.expectEqual(@as(i64, 3000), model.tools[0].p95_ms);
+    try testing.expectEqual(@as(i64, 3000), model.tools[0].max_ms);
+    try testing.expect(model.ttft_p50_ms > 0);
+    try testing.expect(model.ttft_p95_ms >= model.ttft_p50_ms);
+    try testing.expect(model.latency_max_ms > 0);
+    var total_bins: u32 = 0;
+    for (model.latency_bins) |b| total_bins += b;
+    try testing.expect(total_bins > 0);
+    try testing.expectEqual(ZoneCategory.codemode, tool_category("codemode"));
+    try testing.expectEqual(ZoneCategory.check, tool_category("check"));
+    try testing.expectEqual(ZoneCategory.tools, tool_category("read"));
+}
+
+test "profiler model: TTFT prefers recorded turn.first over answer duration" {
+    const lanes = [_]Lane{
+        .{
+            .run = "s_ttft",
+            .turns = &.{
+                .{
+                    .start = 1_000,
+                    .first = 1_900,
+                    .answer = 10_000,
+                    .end = 12_000,
+                    .measured = true,
+                },
+                .{
+                    .start = 13_000,
+                    .first = 13_300,
+                    .answer = 18_000,
+                    .end = 18_000,
+                    .measured = true,
+                },
+                .{
+                    .start = 20_000,
+                    .first = 0,
+                    .answer = 21_500,
+                    .end = 22_000,
+                    .measured = true,
+                },
+            },
+        },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const model: Model = try .init(arena_state.allocator(), .{ .lanes = &lanes });
+    // Sorted TTFTs: 300ms (recorded first), 900ms (recorded first), 1500ms (fallback answer-start).
+    try testing.expectEqual(@as(i64, 900), model.ttft_p50_ms);
+    try testing.expectEqual(@as(i64, 1500), model.ttft_p95_ms);
+    try testing.expectEqual(@as(i64, 900), model.ttft_mean_ms);
+    try testing.expectEqual(@as(i64, 1500), model.latency_max_ms);
 }
