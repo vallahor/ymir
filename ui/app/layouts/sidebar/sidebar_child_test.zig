@@ -234,11 +234,8 @@ test "sidebar subagent tree: a default subagent row is arrow, name, then status 
     const status = try s.text_box("child_0_0", "Failed");
     try T.expectEqual(title.x, status.x);
     try T.expect(status.y >= title.y + title.height);
-    // An unknown diff shows the reference's "—" at the right edge (padding 8).
-    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
-    const counts = try s.text_box("child_0_0", "—");
-    try T.expectApproxEqAbs(row.x + row.width - 8, counts.x + counts.width, 1);
-    try T.expect(counts.y > title.y);
+    // Workbench v2 pixel mode omits the placeholder "—" when diff counts are not ready.
+    try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
 }
 
 // reference: src/gui/app_ctxmenu.odin:131 (Escape closes the menu); the menu opens at the
@@ -1214,12 +1211,20 @@ test "sidebar subagent tree: the role icon on the name line, the state under the
 fn tree_lines(s: *const Screen, tag: []const u8, out: []titan.metrics.Rect) ![]titan.metrics.Rect {
     const row = s.ctx.box_of(s.ctx.find_tag(tag) orelse return error.TagNotFound) orelse
         return error.TagNotFound;
+    const sb = s.ctx.box_of(s.ctx.find_tag("sidebar") orelse return error.TagNotFound) orelse
+        row;
+    const band: titan.metrics.Rect = .{
+        .x = sb.x,
+        .y = row.y,
+        .width = sb.width,
+        .height = row.height,
+    };
     var count: usize = 0;
     for (s.ctx.commands.items) |c| {
         if (c.kind != .rectangle or c.data == .none) continue;
         if (s.ctx.data.items[@backingInt(c.data)].color != .faint) continue;
         if (c.box.width > 1 and c.box.height > 1) continue;
-        if (!row.contains(c.box.center())) continue;
+        if (!band.contains(c.box.center())) continue;
         if (count == out.len) return error.TooManyLines;
         out[count] = c.box;
         count += 1;
@@ -1328,8 +1333,8 @@ test "sidebar subagent rows: a running subagent shows its git counts; no counts 
     try s.app.subagents.update(.{ .session = "edits", .state = "running" });
     try s.app.subagents.update(.{ .session = "none", .state = "running" });
     try s.frame();
-    _ = try s.text_box("child_0_0", "—");
-    _ = try s.text_box("child_0_1", "—");
+    try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
+    try T.expectError(error.TextNotFound, s.text_box("child_0_1", "—"));
     const SubagentDiff = @import("../../pages/chat/subagents/SubagentDiff.zig");
     const candidate: SubagentDiff.Candidate = .of(
         "edits",
@@ -1343,7 +1348,7 @@ test "sidebar subagent rows: a running subagent shows its git counts; no counts 
     try T.expectEqual(.success, try text_color(&s, "child_0_0", "+377"));
     try T.expectEqual(.danger, try text_color(&s, "child_0_0", "-8"));
     try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
-    _ = try s.text_box("child_0_1", "—");
+    try T.expectError(error.TextNotFound, s.text_box("child_0_1", "—"));
 }
 
 test "sidebar subagent card: task brief replaces empty description up to 2 lines" {
@@ -3692,8 +3697,13 @@ test "sidebar workbench v2: project profile lock, gear settings, pinned collapse
     try T.expect(s.shown("pinned"));
     try T.expect(s.shown("pinned_count"));
     try T.expect(s.shown("project_lock_0"));
-    try T.expect(s.shown("session_dot_0"));
     try T.expect(s.shown("side_update_btn"));
+    // Verify compact 18px ⌘K pill sits cleanly inside side_search.
+    const srch = s.ctx.box_of(s.ctx.find_tag("side_search").?).?;
+    const kbd = s.ctx.box_of(s.ctx.find_tag("side_kbd").?).?;
+    try T.expectApproxEqAbs(@as(f32, 18), kbd.height, 1.0);
+    try T.expect(kbd.x >= srch.x and kbd.x + kbd.width <= srch.x + srch.width);
+    try T.expect(kbd.y > srch.y and kbd.y + kbd.height < srch.y + srch.height);
     const sb = s.ctx.box_of(s.ctx.find_tag("sidebar").?).?;
     const na = s.ctx.box_of(s.ctx.find_tag("needs_attention_strip").?).?;
     try T.expectApproxEqAbs(@as(f32, 6), na.x - sb.x, 1.0);

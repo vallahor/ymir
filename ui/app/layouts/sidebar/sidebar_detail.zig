@@ -350,7 +350,8 @@ pub fn draw(
     col_width: f32,
 ) titan.context.Error!void {
     var bufs: DetailBuffers = .{};
-    const detail = format_detail(snapshot, diff, base_color, &bufs);
+    var detail = format_detail(snapshot, diff, base_color, &bufs);
+    if (ctx.metrics.unit == .pixel and !diff.ready) detail.added = "";
     const counts_w = (if (detail.added.len > 0) ctx.text_size(.mono, detail.added).width else 0) +
         (if (detail.added.len > 0 and detail.deleted.len > 0) gap_run else 0) +
         (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);

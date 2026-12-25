@@ -1836,13 +1836,15 @@ fn add_session(
         } },
         .card = card,
     });
-    if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
-        try app.side.add(app.gpa, .{
-            .line = .{ .btw = .{ .owner = index, .oracle = false } },
-            .card = card,
-        });
+    if (!pinned) {
+        if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
+            try app.side.add(app.gpa, .{
+                .line = .{ .btw = .{ .owner = index, .oracle = false } },
+                .card = card,
+            });
+        }
+        try add_children(app, arena, index, card);
     }
-    try add_children(app, arena, index, card);
 }
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
 /// and "Show N more", then No Project for loose folders
@@ -2059,6 +2061,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
                 .next_page = false,
                 .pins = true,
             } } });
+            if (planned.projects.len > 0) try side.add(app.gpa, .{ .line = .divider });
         }
     }
     var card = pinned;
@@ -3357,6 +3360,23 @@ fn session_needs_you(app: *const App, index: u32, current: ?u32, status: RowStat
     return false;
 }
 
+fn session_has_live_subagent(app: *const App, index: u32, is_current: bool) bool {
+    if (is_current) {
+        const sub_count = app.subagent_count();
+        for (0..sub_count) |k| {
+            if (app.subagents.states[k].is_live()) return true;
+        }
+        return false;
+    }
+    const owner_id = app.session_id(index);
+    const range = app.side.background.range(owner_id);
+    const end = @min(range.start + range.count, app.side.background.count);
+    for (range.start..end) |k| {
+        if (app.side.background.states[k].is_live()) return true;
+    }
+    return false;
+}
+
 /// Compact 1-click Sort-By and Status Filter chip strip below the search row.
 /// Returns vertical height consumed (0 when hidden at default state).
 fn draw_view_controls(app: *App, ctx: *Context, width: f32) Error!f32 {
@@ -3481,7 +3501,7 @@ fn search_build(
         .bg(fill).rounded(if (pixels) .card else .round).items_center()
         .child(kit.IconTile.new(.oct_search, sizes.icon_tile).text_color(color));
     if (pixels) {
-        field = field.pl(.md).pr(.toolbar_pad)
+        field = field.pl(.md).pr(.sm)
             .fill_override(if (hit.hovered) tokens.hover else tokens.canvas)
             .border(.thin).border_color(.border_variant).overlay_border()
             .border_override(if (hit.hovered) tokens.border else tokens.border_soft);
@@ -3505,9 +3525,10 @@ fn search_build(
         if (kbd_hit.fired()) app.open_command_palette(ctx);
         field = field.overflow_x_hidden().child(div().w(.grow)).child(
             div().with_id(kbd_id).hit(kbd_hit).tag("side_kbd").semantic(.button)
-                .px(.sm).rounded(.field)
+                .h(.{ .fixed = ctx.metrics.px(18, 1) }).px(.sm)
+                .justify_center().items_center().rounded(.field)
                 .bg(.surface).fill_override(if (kbd_hit.hovered) tokens.hover else tokens.surface_2)
-                .border(.thin).border_color(.border_variant)
+                .border(.thin).border_color(.border_variant).overlay_border()
                 .border_override(if (kbd_hit.hovered) tokens.border_focus else tokens.border_soft)
                 .child(elements.text(kbd_label).text_role(.small)
                 .text_color(if (kbd_hit.hovered) .strong else .faint_text)
@@ -4789,10 +4810,16 @@ fn draw_session_body(
     // (src/gui/app_sidebar.odin:740-765).
     var inner = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
         .w(.grow).h(.fit).gap(.row_gap).items_center());
+    const live_sub = session_has_live_subagent(app, index, current);
     const mark = status_icon(status);
     var icon_color = mark.color;
-    if (status == .idle and hit.hovered) icon_color = .muted;
-    const tinted = current and status != .waiting and status != .failed;
+    if (status == .idle and live_sub) {
+        icon_color = .success;
+    } else if (status == .idle and hit.hovered) {
+        icon_color = .muted;
+    }
+    const tinted = current and status != .waiting and status != .failed and !live_sub and
+        status != .running;
     if (tinted) icon_color = .focus;
     const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
     if (ctx.metrics.unit == .pixel) {
@@ -4834,11 +4861,12 @@ fn draw_session_body(
     var room = if (show_detail) base_room - detail_width - gap else base_room;
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
     const arrow = kit.Chevron.icon_of(!is_subagents_collapsed(app, index));
-    const fold_text = if (count > 0)
+    const show_fold = count > 0 and !(ctx.metrics.unit == .pixel and session.pinned);
+    const fold_text = if (show_fold)
         std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
     else
         "";
-    if (count > 0) room -= ctx.text_size(.small, fold_text).width + pill_pad + gap;
+    if (show_fold) room -= ctx.text_size(.small, fold_text).width + gap;
     const held_mail = app.sessions.items[index].held_mail;
     var held_buf: [TAG_BYTES_MAX]u8 = undefined;
     const held_text = if (held_mail == 1)
@@ -4850,7 +4878,7 @@ fn draw_session_body(
     if (held_mail > 0) room -= sizes.icon_tile + gap;
     const dot_side = ctx.metrics.px(6, 1);
     const dot_w = dot_side + gap;
-    const show_dot = ctx.metrics.unit == .pixel and
+    const show_dot = ctx.metrics.unit == .pixel and !session.pinned and
         (status == .running or status == .unread or status == .failed) and
         room - dot_w >= min_title;
     if (show_dot) room -= dot_w;
@@ -5025,16 +5053,12 @@ fn draw_session_body(
             .accessible_label(held_text).w(tile).h(tile).justify_center().items_center()
             .child(kit.Icon.new(.message_square).text_color(.focus)));
     }
-    if (count > 0) {
+    if (show_fold) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
         const fold_name = std.mem.print(&fold_tag, "subagent_fold_{d}", .{index}) catch unreachable;
         if (ctx.metrics.unit == .pixel) {
-            const tokens = titan.themes.tokens_of(&ctx.options.theme);
             try inner.lower(ctx, div().with_id(fold_id).tag(fold_name).semantic(.button)
-                .px(.sm).py(.xs).rounded(.field).items_center()
-                .bg(.surface).fill_override(tokens.badge_neutral_bg)
-                .border(.thin).border_color(.border_variant)
-                .border_override(tokens.badge_neutral_border)
+                .px(.xs).rounded(.field).items_center()
                 .child(elements.text(fold_text).text_role(.small).text_color(.muted)
                 .whitespace_nowrap()));
         } else {
@@ -5088,6 +5112,10 @@ fn draw_session_body(
             var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
             const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
             try detail.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
+            if (pinned_slot) {
+                try detail.lower(ctx, kit.Gap.w(@floatFromInt(ctx.metrics.space(.xs))));
+                try detail.lower(ctx, kit.Icon.new(.oct_pin).text_color(.accent_text));
+            }
         } else if (ungrouped) {
             try detail.lower(ctx, kit.SideRow.meta(status_text, status_color(status).text_ink()));
         } else if (app.side.now_s > 0 and active_s > 0) {
@@ -5680,20 +5708,29 @@ fn draw_child(
     else
         false;
     var tag: [TAG_BYTES_MAX]u8 = undefined;
+    const pixels = ctx.metrics.unit == .pixel;
     const look: kit.SideRow.Look = .{
         .height = sizes.subagent + (if (child.has_detail) sizes.reason else 0),
-        .hot = hit.hovered,
-        .selected = selected,
+        .hot = if (pixels) false else hit.hovered,
+        .selected = if (pixels) false else selected,
     };
     // The row and the gap under it; the tree lines run through both.
     var tree = elements.open(ctx);
     defer tree.close();
     var outer = try tree.begin(ctx, div().key(@backingInt(id)).flex_col()
         .w(.{ .percent = 1 }).h(.{ .fixed = look.height + gap }));
-    var row = try elements.open(ctx).begin_and_close(ctx, kit.SideRow.new(id, hit, look)
-        .semantic(.button)
-        .tag(std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable)
-        .overflow_x_hidden());
+    const child_tag = std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable;
+    var row = try elements.open(ctx).begin_and_close(
+        ctx,
+        if (pixels)
+            div().at(@src()).key(@backingInt(id)).flex_row()
+                .w(.{ .percent = 1 }).h(.{ .fixed = look.height }).overflow_x_hidden()
+        else
+            kit.SideRow.new(id, hit, look)
+                .semantic(.button)
+                .tag(child_tag)
+                .overflow_x_hidden(),
+    );
     const level = tree_level(.{ .child = child }).?;
     const depth_indent = @as(f32, @floatFromInt(level)) * sizes.subagent_indent;
     // In pixels the icon's center is one indent right of its parent's line (lesson 205); in
@@ -5742,8 +5779,22 @@ fn draw_child(
     else
         app.side.background.meta[i].specialty;
     const role_icon = subagent_activity.subagent_role_icon(role, specialty);
-    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-        .w(.grow).h(.{ .fixed = look.height }).overflow_x_hidden());
+    var col_el = if (pixels)
+        div().with_id(id).hit(hit).semantic(.button).tag(child_tag)
+            .flex_col().w(.grow).h(.{ .fixed = look.height }).overflow_x_hidden()
+    else
+        div().at(@src()).flex_col().w(.grow).h(.{ .fixed = look.height }).overflow_x_hidden();
+    if (pixels and (selected or hit.hovered)) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        col_el = col_el.rounded(.card)
+            .bg(if (selected) .selection else .hover)
+            .fill_override(if (selected) tokens.selection else tokens.hover);
+        if (selected) {
+            col_el = col_el.border(.thin).border_color(.border)
+                .border_override(tokens.border).overlay_border();
+        }
+    }
+    const column = try elements.open(ctx).begin_and_close(ctx, col_el);
     try kit.Gap.put_h(ctx, @src(), name_top);
     var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
         .w(.grow).h(.{ .fixed = name_h }).items_center());
