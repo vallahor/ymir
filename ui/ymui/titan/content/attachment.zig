@@ -11,6 +11,7 @@ const Badge = @import("kit_badge.zig");
 const image = @import("ymui").images;
 const Key = @import("ymui").id.Key;
 const Space = @import("ymui").metrics.Space;
+const themes = @import("ymui").themes;
 
 pub const Kind = enum {
     file,
@@ -18,6 +19,14 @@ pub const Kind = enum {
     video,
     audio,
     archive,
+
+    /// Maps an attachment kind to its unified inline `ChipKind` (spec 1.2).
+    pub fn chip_kind(kind: Kind) badge.ChipKind {
+        return switch (kind) {
+            .image => .image,
+            .file, .video, .audio, .archive => .file,
+        };
+    }
 
     fn icon(kind: Kind) command.Icon {
         return switch (kind) {
@@ -81,6 +90,10 @@ pub fn attachment(
 ) context.Error!Result {
     const id = try ctx.make_id(src, options.key);
     // The separate controls consume their events first. Their ids live in this scope.
+    const pixel = ctx.metrics.unit == .pixel;
+    const chip_failed = options.variant == .chip and options.state == .failed and !options.disabled;
+    const sem = themes.tokens_of(&ctx.options.theme);
+    const danger_bc = badge.badge_colors(.danger, sem);
     try element.box_open(ctx, id, .{
         .tag = options.tag,
         .accessible_label = name,
@@ -92,7 +105,10 @@ pub fn attachment(
         .padding = if (options.variant == .card) .md else .sm,
         .insets = compact_ink_insets(ctx, options),
         .fill = if (options.variant == .card) .surface else .raised,
-        .border = if (options.variant == .card) .thin else .none,
+        .fill_override = if (pixel and chip_failed) danger_bc.bg else null,
+        .border = if (options.variant == .card or chip_failed) .thin else .none,
+        .border_color = if (chip_failed) .danger else .border,
+        .border_override = if (pixel and chip_failed) danger_bc.border else null,
         .overlay_border = true,
         .radius = if (options.variant == .card) .card else .chip,
         .clip_x = true,
@@ -244,14 +260,21 @@ fn draw_media(
             return;
         }
     }
+    const is_failed_chip = options.variant == .chip and options.state == .failed and !options.disabled;
     const icon = options.kind.icon();
+    const sem = themes.tokens_of(&ctx.options.theme);
+    const icon_ink: ?command.Rgba = if (ctx.metrics.unit == .pixel and options.variant == .chip and !options.disabled)
+        (if (is_failed_chip) sem.badge_danger_fg else options.kind.chip_kind().icon_color(sem))
+    else
+        null;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = if (options.variant == .chip or compact_card(options))
             badge.CHIP_ICON_SIZE
         else
             .normal,
-        .color = color,
+        .color = if (is_failed_chip) .danger else color,
+        .ink_override = icon_ink,
         .wrap = .none,
     });
 }

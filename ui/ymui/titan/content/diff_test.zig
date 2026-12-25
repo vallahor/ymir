@@ -203,3 +203,32 @@ test "ymui diff: pair split changes, fold context and preserve source indices" {
         try expect(ctx.find_tag("patch.0.new") != null);
     }
 }
+
+test "ymui diff_stat: TriStat pairs modified lines without double-counting and draws +add ~mod -del" {
+    const diff_stat = @import("diff_stat.zig");
+    var counts: diff_stat.TriCounts = .{};
+    counts.accumulate_hunk(5, 3);
+    counts.accumulate_hunk(0, 4);
+    try equal(@as(u64, 2), counts.add);
+    try equal(@as(u64, 3), counts.mod);
+    try equal(@as(u64, 4), counts.del);
+    try equal(@as(u64, 9), counts.total());
+
+    const TriScreen = struct {
+        c: diff_stat.TriCounts,
+        pub fn run(self: @This(), ctx: *context.Context) context.Error!void {
+            _ = try @import("ymui").element.box_begin(ctx, @src(), .{});
+            defer @import("ymui").element.box_end(ctx);
+            try diff_stat.TriStat.draw_counts(ctx, self.c, 4);
+        }
+    };
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 60 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, TriScreen{ .c = counts });
+    const rec = t.recorded();
+    try expect(std.mem.find(u8, rec, "color=success \"+2\"") != null);
+    try expect(std.mem.find(u8, rec, "color=warning \"~3\"") != null);
+    try expect(std.mem.find(u8, rec, "color=danger \"-4\"") != null);
+}

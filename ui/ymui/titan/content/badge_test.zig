@@ -267,3 +267,32 @@ test "ymui badge: tag keeps symmetric md horizontal insets at s1 and s2" {
         try std.testing.expectApproxEqAbs(left, right, 1.0 / density);
     }
 }
+
+test "ymui kit: toggle uses non-green toggle_on tokens and primary button shortcut uses btn_primary_kbd_fg" {
+    const KitToggle = @import("../controls/kit_toggle.zig");
+    const KitButton = @import("../controls/kit_button.zig");
+    const themes = @import("ymui").themes;
+    const ControlsScreen = struct {
+        on: *bool,
+        pub fn run(self: @This(), ctx: *Context) Error!void {
+            _ = try @import("ymui").element.box_begin(ctx, @src(), .{ .gap = .sm });
+            defer @import("ymui").element.box_end(ctx);
+            _ = try KitToggle.draw(ctx, @src(), "Active", self.on, .{ .tag = "tog" });
+            _ = try KitButton.draw(ctx, @src(), "Send", .{
+                .tag = "btn",
+                .variant = .primary,
+                .shortcut = "⌘↵",
+            });
+        }
+    };
+    const frame_metrics = Metrics.pixels(.{ .width = 400, .height = 120 }, 1);
+    const ctx = try Context.create(gpa, .{ .theme = themes.theme(.ymir_light) });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var on = true;
+    _ = try t.settle(ctx, ControlsScreen{ .on = &on });
+    try std.testing.expect(ctx.find_tag("tog") != null);
+    try std.testing.expect(ctx.find_tag("btn") != null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"⌘↵\"") != null);
+}

@@ -8,6 +8,7 @@ const context = @import("ymui").context;
 const element = @import("ymui").element;
 const elements = @import("ymui").elements;
 const id_file = @import("ymui").id;
+const themes = @import("ymui").themes;
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -55,6 +56,12 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         look.look.border = badge_file.tone_color(options.tone);
     }
     look.radius = .pill;
+    const pixel = ctx.metrics.unit == .pixel;
+    const badge_cols: ?badge_file.BadgeColors = if (pixel and !options.disabled)
+        badge_file.badge_colors(options.tone, themes.tokens_of(&ctx.options.theme))
+    else
+        null;
+    if (badge_cols) |bc| look.fill_override = bc.bg;
     try element.styled_open(ctx, id, look, .{
         .tag = options.tag,
         .semantic = .status,
@@ -63,7 +70,13 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .padding_x = .md,
         .align_y = .center,
         .overlay_border = true,
+        .border_override = if (badge_cols) |bc| bc.border else null,
     });
-    _ = try element.label(ctx, src, text, .{ .role = .small, .color = look.text(), .wrap = .none });
+    _ = try element.label(ctx, src, text, .{
+        .role = .small,
+        .color = look.text(),
+        .ink_override = if (badge_cols) |bc| bc.fg else null,
+        .wrap = .none,
+    });
     ctx.close();
 }

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const TextField = @import("../controls/text_field.zig");
+const tokens = @import("../tokens/tokens.zig");
 const themes = @import("ymui").themes;
 const command = @import("ymui").command;
 const context = @import("ymui").context;
@@ -81,19 +82,100 @@ test "themes: each theme has a danger_text of muted with danger, apart from dang
 }
 
 // User decision 12-22 (docs/lessons/decisions/targino-readable-ink-option-a.md).
-test "themes: only Targino names its accent roles; the others repeat accent, strong and focus" {
+test "themes: canonical themes name explicit accent roles; others repeat accent, strong and focus" {
     for (std.enums.values(themes.ThemeId)) |id| {
         errdefer std.debug.print("theme {t}\n", .{id});
         const theme = themes.theme(id);
-        if (id == .targino) {
-            try testing.expectEqual(try parse_hex("#c07585"), theme.rgba(.accent_text));
-            try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
-            try testing.expectEqual(try parse_hex("#7d4351"), theme.rgba(.accent_active));
-            try testing.expect(!std.meta.eql(theme.rgba(.focus), theme.rgba(.accent_active)));
-        } else {
-            try testing.expectEqual(theme.rgba(.accent), theme.rgba(.accent_text));
-            try testing.expectEqual(theme.rgba(.strong), theme.rgba(.accent_ink));
-            try testing.expectEqual(theme.rgba(.focus), theme.rgba(.accent_active));
+        switch (id) {
+            .targino => {
+                try testing.expectEqual(try parse_hex("#c07585"), theme.rgba(.accent_text));
+                try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
+                try testing.expectEqual(try parse_hex("#7d4351"), theme.rgba(.accent_active));
+                try testing.expect(!std.meta.eql(theme.rgba(.focus), theme.rgba(.accent_active)));
+            },
+            .classic_dark => {
+                try testing.expectEqual(try parse_hex("#6ca0e0"), theme.rgba(.accent_text));
+                try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
+                try testing.expectEqual(try parse_hex("#3a5b82"), theme.rgba(.accent_active));
+            },
+            .ymir_light => {
+                try testing.expectEqual(try parse_hex("#2c6cb8"), theme.rgba(.accent_text));
+                try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
+                try testing.expectEqual(try parse_hex("#205494"), theme.rgba(.accent_active));
+            },
+            else => {
+                try testing.expectEqual(theme.rgba(.accent), theme.rgba(.accent_text));
+                try testing.expectEqual(theme.rgba(.strong), theme.rgba(.accent_ink));
+                try testing.expectEqual(theme.rgba(.focus), theme.rgba(.accent_active));
+            },
+        }
+    }
+}
+
+test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contrast" {
+    const canonical = [_]themes.ThemeId{ .targino, .classic_dark, .ymir_light };
+    for (canonical) |id| {
+        errdefer std.debug.print("canonical theme {t}\n", .{id});
+        const built = themes.theme(id);
+        const sem = themes.semantic_tokens(id);
+        try testing.expectEqualDeep(sem, themes.tokens_of(&built));
+
+        // 1. No green active toggles: active track is plum-slate / blue-slate (never green-dominant).
+        try testing.expect(!(sem.toggle_on_bg.g > sem.toggle_on_bg.r and sem.toggle_on_bg.g > sem.toggle_on_bg.b));
+        try testing.expect(contrast(sem.toggle_on_knob, sem.toggle_on_bg) >= TEXT_CONTRAST_MIN);
+
+        // 2. No bright/neon pink on danger or structure (#id is calm slate-blue).
+        try testing.expect(sem.danger.r > sem.danger.g and sem.danger.r > sem.danger.b);
+        try testing.expect(sem.danger.g >= sem.danger.b);
+        try testing.expect(sem.badge_danger_fg.r > sem.badge_danger_fg.g and sem.badge_danger_fg.g >= sem.badge_danger_fg.b);
+        try testing.expect(sem.ink_id.b > sem.ink_id.r);
+
+        // 3. High-contrast primary button shortcut badge token (pure white on Ymir Light).
+        try testing.expect(contrast(sem.btn_primary_kbd_fg, sem.btn_primary_kbd_bg) >= TEXT_CONTRAST_MIN);
+        if (id == .ymir_light) {
+            try testing.expectEqual(try parse_hex("#ffffff"), sem.btn_primary_kbd_fg);
+        }
+
+        // 4. Theme-scoped tool_soft / tool_border match the theme's own tool RGB.
+        try testing.expectEqual(sem.tool.r, sem.tool_soft.r);
+        try testing.expectEqual(sem.tool.g, sem.tool_soft.g);
+        try testing.expectEqual(sem.tool.b, sem.tool_soft.b);
+        try testing.expectEqual(sem.tool.r, sem.tool_border.r);
+        try testing.expectEqual(sem.tool.g, sem.tool_border.g);
+        try testing.expectEqual(sem.tool.b, sem.tool_border.b);
+
+        // 5. WCAG AA (>= 4.5:1) contrast on text, muted, faint, ink_id, danger, badges, and buttons.
+        try testing.expect(contrast(sem.text, sem.canvas) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.muted, sem.canvas) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.faint, sem.canvas) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.faint, sem.surface_2) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.faint, sem.raised) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.ink_id, sem.canvas) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.danger, sem.canvas) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.badge_neutral_fg, sem.badge_neutral_bg) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.badge_accent_fg, sem.badge_accent_bg) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.badge_success_fg, sem.badge_success_bg) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.badge_warn_fg, sem.badge_warn_bg) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.badge_danger_fg, sem.badge_danger_bg) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.btn_primary_fg, sem.btn_primary_bg) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.btn_danger_fg, sem.btn_danger_bg) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(sem.btn_warn_fg, sem.btn_warn_bg) >= TEXT_CONTRAST_MIN);
+    }
+
+    // 6. Titan token sources for all 3 canonical themes compile in pixel and cell units.
+    const sources = [_]struct { source: tokens.ThemeSource, mode: tokens.ThemeMode }{
+        .{ .source = tokens.targino_dark_source(), .mode = .dark },
+        .{ .source = tokens.classic_dark_source(), .mode = .dark },
+        .{ .source = tokens.ymir_light_source(), .mode = .light },
+    };
+    for (sources) |entry| {
+        for ([_]tokens.Unit{ .pixel, .cell }) |unit| {
+            const compiled = try tokens.CompiledTheme.compile(&entry.source, .{
+                .mode = entry.mode,
+                .unit = unit,
+            });
+            try testing.expect(compiled.color(.toggle_on_bg).a == 255);
+            try testing.expect(compiled.color(.btn_primary_kbd_fg).a == 255);
         }
     }
 }
@@ -210,13 +292,13 @@ test "themes: Targino has the values of its source table" {
         .{ .text, "#a98d92" }, // text
         .{ .focus, "#a98d92" }, // text (the focus ring)
         .{ .muted, "#8d817e" }, // user decision 12-22
-        .{ .faint, "#5d595d" }, // icon.disabled, text.disabled
+        .{ .faint, "#887f87" }, // WCAG AA subtle ink (spec 1.1)
         .{ .strong, "#c2adb0" }, // terminal.bright_foreground
         .{ .hover, "#20151f" }, // element.hover
         .{ .selection, "#291c28" }, // element.selected
         .{ .text_selection, "#2d1524" }, // element.selection_background
         .{ .accent, "#995464" }, // text.accent
-        .{ .danger, "#d98592" }, // danger
+        .{ .danger, "#e2786e" }, // warm coral-red danger (spec 1.1)
         .{ .success, "#82af5f" }, // add
         .{ .warning, "#af7c55" }, // warn
         .{ .diff_add, "#14221d" }, // editor.diff_hunk.added.background over the editor
