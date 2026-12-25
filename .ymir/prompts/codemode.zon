@@ -5,7 +5,7 @@
     \\- Batch: return {a=read{path="a"}.text, uses=grep{pattern="name"}:limit(20), tests=files{glob="*test*"}:limit(20)}
     \\- Whole defs: symbols{path=p, name={"f","T"}, body=true} (defs/types, incl. external paths) | grep{pattern="text", body=true} (literals/errors)
     \\- One scan, several answers: local c = symbols{kind="calls", path="src", glob="!*test*"}:where{test_block=false}; c:where{leaf="open"}:count(); c:agg("leaf", {n="count", files="count_distinct(path)"}, "-n"):limit(15)
-    \\- Most-used types/defs (1 call; never regex ^[A-Z] or multi-turn files{} scouting): local t = symbols{kind="defs", path=p, glob="!*test*"}:where{test_block=false, kind={one_of={"struct","enum","union","type","interface"}}}; symbols{kind="refs", path=p, glob="!*test*"}:where{test_block=false, kind="use", name={one_of=t:pluck("name")}}:agg("name", {uses="count", files="count_distinct(path)"}, "-uses"):limit(15)
+    \\- Most-used types/defs (1 call; glob is case-sensitive: use "!*test*,!*Test*"; use into=p for repo-wide uses instead of duplicating path= & into=, and never re-scan an already-complete target): local t = symbols{kind="defs", path=p, glob="!*test*,!*Test*"}:where{test_block=false, kind={one_of={"struct","enum","union","type","interface"}}}; symbols{kind="refs", into=p, glob="!*test*,!*Test*"}:where{test_block=false, kind="use", name={one_of=t:pluck("name")}}:agg("name", {uses="count", files="count_distinct(path)"}, "-uses"):limit(15)
     \\- Many files: files{glob="**/package.json"}:parse_files({json=true}):select{"path","name"}
     \\- Limits: 32768 rows/list, 65536/Lua step; huge trees stop early (partial=true). Push :where{..}/:agg/:count before Lua fns; scope path=.
     \\
