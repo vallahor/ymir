@@ -154,6 +154,26 @@ stale: Roaring = .empty,
 pub const empty: RepoIrIndex = .{};
 
 pub fn deinit(index: *RepoIrIndex, gpa: Allocator) void {
+    index.free_tables(gpa);
+    index.* = undefined;
+}
+
+/// Frees every table and leaves the index empty, with no change to `rwlock`: a caller that holds
+/// the lock may call it. `generation` goes up, so no reader keeps a result of the old tables.
+pub fn clear(index: *RepoIrIndex, gpa: Allocator) void {
+    index.free_tables(gpa);
+    index.file_ids = .empty;
+    index.files = .empty;
+    index.dir_ids = .empty;
+    index.dir_count = 0;
+    index.names = .empty;
+    index.reexports = .empty;
+    index.resolved = .empty;
+    index.stale = .empty;
+    index.generation += 1;
+}
+
+fn free_tables(index: *RepoIrIndex, gpa: Allocator) void {
     const slice = index.files.slice();
     for (slice.items(.path), slice.items(.keys)) |path, *keys| {
         gpa.free(path);
@@ -170,7 +190,6 @@ pub fn deinit(index: *RepoIrIndex, gpa: Allocator) void {
     index.reexports.deinit(gpa);
     index.resolved.deinit(gpa);
     index.stale.deinit(gpa);
-    index.* = undefined;
 }
 
 pub fn file_count(index: *const RepoIrIndex) u32 {
@@ -228,7 +247,8 @@ pub fn clear_resolved(index: *RepoIrIndex) void {
 
 /// A path changed on disk. A lowered source keeps its postings, marked stale, until it is
 /// indexed again. Any other path (a manifest, a config file, a new or deleted file) may
-/// change how imports resolve, so it clears the memo.
+/// change how imports resolve, so it clears the memo. A memo that resolves to the changed
+/// source goes too: the change may be a delete or a move.
 pub fn invalidate(index: *RepoIrIndex, gpa: Allocator, path: []const u8) Allocator.Error!void {
     const id = index.file_id(path) orelse {
         index.clear_resolved();
@@ -243,6 +263,13 @@ pub fn invalidate(index: *RepoIrIndex, gpa: Allocator, path: []const u8) Allocat
     _ = try index.stale.add(gpa, id);
     present[at] = false;
     index.generation += 1;
+    var memos = index.resolved.valueIterator();
+    while (memos.next()) |memo| {
+        if (memo.file == id) {
+            index.clear_resolved();
+            break;
+        }
+    }
 }
 
 /// Indexes the buffer of `path` (a delta against its last buffer).

@@ -3341,10 +3341,7 @@ fn code_ir_index(store: *Store, io: std.Io, path: []const u8, buffer: []align(8)
     index.rwlock.lockUncancelable(io);
     defer index.rwlock.unlock(io);
     _ = index.update_file(store.gpa, path, .init(buffer), .{}) catch |err| switch (err) {
-        error.OutOfMemory, error.TooManyFiles => {
-            index.deinit(store.gpa);
-            index.* = .empty;
-        },
+        error.OutOfMemory, error.TooManyFiles => index.clear(store.gpa),
     };
 }
 
@@ -3601,6 +3598,8 @@ fn code_ir_fuse_excludes(
 ) bool {
     const binary_fuse = code_ir.binary_fuse;
     if (view.filter.len == 0) return false;
+    // Extra names match rows that the probes below do not ask for.
+    if (name_filter.extra_name_set != null) return false;
     const wanted_names = name_filter.names;
     switch (entity) {
         .calls => {

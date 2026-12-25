@@ -140,8 +140,8 @@ pub fn init(gpa: Allocator, tag: [TAG_BYTES]u8) Store {
 /// A file changed on disk (a watcher event or an edit): its stamp no longer names its rows or
 /// its CodeIr record, in memory and on disk, and its postings in `repo_index` are stale. A
 /// path that is not an indexed source (a manifest, a new file) clears the resolve memo. The
-/// records stay for a content lookup. On a canceled lock or no memory the index is cleared, so
-/// no stale posting can prune a file away.
+/// records stay for a content lookup. The lock is taken with `lockUncancelable`; on no memory
+/// the index is cleared, so no stale posting can prune a file away.
 pub fn invalidate_path(store: *Store, io: std.Io, path: []const u8) void {
     const path_hash = AstCache.make_path_hash(path);
     store.ast_cache.drop_path_stamps(io, path_hash);
@@ -150,10 +150,7 @@ pub fn invalidate_path(store: *Store, io: std.Io, path: []const u8) void {
     index.rwlock.lockUncancelable(io);
     defer index.rwlock.unlock(io);
     index.invalidate(store.gpa, path) catch |err| switch (err) {
-        error.OutOfMemory => {
-            index.deinit(store.gpa);
-            index.* = .empty;
-        },
+        error.OutOfMemory => index.clear(store.gpa),
     };
 }
 

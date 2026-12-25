@@ -3,6 +3,10 @@ const testing = std.testing;
 const dep_graph = @import("dep_graph.zig");
 const import_config = @import("../syntax/import_config.zig");
 const tree_module = @import("tree.zig");
+const repo_query = @import("repo_query.zig");
+const Store = @import("store.zig");
+const Scout = @import("tool.zig").Scout;
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 fn write_file(io: std.Io, dir: std.Io.Dir, rel: []const u8, content: []const u8) !void {
     if (std.mem.lastIndexOfScalar(u8, rel, '/')) |slash| {
@@ -2142,6 +2146,116 @@ test "dep_graph: into= calls and refs populate enclosing_type" {
         }
     }
     try testing.expect(saw_worker_ref);
+}
+
+fn row_text(row: dep_graph.Row, key: []const u8) []const u8 {
+    const value = row.get(key) orelse return "nil";
+    return if (value == .string) value.string else "nil";
+}
+
+/// The rows of an `into=kit` calls query over `app`, one line each, read with CodeIr in
+/// `mode` (`.off`: each file is parsed); `stats` gets the store's counts after the query.
+fn into_calls_text(
+    arena: std.mem.Allocator,
+    dir: std.Io.Dir,
+    root_path: []const u8,
+    mode: Store.CodeIrMode,
+    stats: *Store.AstCache.Stats,
+) ![]const u8 {
+    var disk: tree_module.DiskTree = .{ .io = testing.io, .root = dir };
+    var tree_finder: TreeFinder = .{ .io = testing.io, .store = null };
+    defer tree_finder.deinit();
+    var store = Store.init(testing.allocator, "ci".*);
+    defer store.deinit();
+    store.root = root_path;
+    store.ast_cache.code_ir_mode = mode;
+    var tree = disk.tree();
+    tree.checkout = root_path;
+    var scout: Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = tree_finder.finder(),
+        .store = &store,
+        .session = "sess-ci",
+    };
+    var source = try repo_query.CodeIrSource.init(&scout, arena);
+    defer if (source) |*ir| ir.deinit();
+    const result = try dep_graph.execute(testing.io, arena, dir, .{
+        .table = .callers,
+        .path = "app",
+        .into = "kit",
+        .into_kind = .calls,
+        .ir = if (source) |*ir| ir.source() else null,
+    }, .{});
+    try testing.expect(!result.failed);
+    stats.* = store.ast_cache.stats(testing.io);
+    var out: std.ArrayList(u8) = .empty;
+    for (result.rows) |row| {
+        try out.print(arena, "{d} {s} {s} {s} {s}\n", .{
+            row.get("line").?.int,
+            row_text(row, "callee"),
+            row_text(row, "name"),
+            row_text(row, "via"),
+            row_text(row, "target"),
+        });
+    }
+    return out.items;
+}
+
+test "dep_graph: into= calls from CodeIr place chained callees as the parse does" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/ops.zig",
+        \\pub const Counter = struct {
+        \\    pub fn add(self: Counter, n: u32) Counter {
+        \\        _ = n;
+        \\        return self;
+        \\    }
+        \\    pub fn next(self: Counter) Counter {
+        \\        return self;
+        \\    }
+        \\};
+        \\pub fn add(n: u32) Counter {
+        \\    _ = n;
+        \\    return .{};
+        \\}
+        \\pub fn next() Counter {
+        \\    return .{};
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/main.zig",
+        \\const ops = @import("../kit/ops.zig");
+        \\const next = ops.next;
+        \\const add = ops.add;
+        \\pub fn run() void {
+        \\    _ = next().next();
+        \\    _ = add(1).add(2);
+        \\    _ = ops.add(1).add(2);
+        \\    _ = ops.next().next().add(3);
+        \\}
+        \\
+    );
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var stats: Store.AstCache.Stats = undefined;
+    const parsed = try into_calls_text(arena, tmp.dir, root_path, .off, &stats);
+    errdefer std.debug.print("parsed rows:\n{s}\n", .{parsed});
+    try testing.expect(std.mem.find(u8, parsed, "7 ops.add ") != null);
+    try testing.expect(std.mem.find(u8, parsed, "8 ops.next ") != null);
+
+    const on = try into_calls_text(arena, tmp.dir, root_path, .on, &stats);
+    try testing.expectEqualStrings(parsed, on);
+    try testing.expect(stats.code_ir_lowerings > 0);
+
+    const shadow = try into_calls_text(arena, tmp.dir, root_path, .shadow, &stats);
+    try testing.expectEqualStrings(parsed, shadow);
+    try testing.expect(stats.shadow_files > 0);
+    try testing.expectEqual(0, stats.shadow_diffs);
+    try testing.expectEqual(0, stats.shadow_fallbacks);
 }
 
 test "dep_graph: into= follows proven barrel re-exports and excludes external aliases" {

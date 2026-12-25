@@ -1292,6 +1292,8 @@ const IndexSample = struct {
     defs: []const []const u8 = &.{},
     calls: []const []const u8 = &.{},
     reexports: []const []const u8 = &.{},
+    /// False: the imports of `reexports` are plain imports, not re-exports.
+    exported: bool = true,
 };
 
 /// One top-level def per name, then the calls and the exported imports, one byte each.
@@ -1323,7 +1325,7 @@ fn build_index_sample(gpa: std.mem.Allocator, sample: IndexSample) ![]align(8) u
     for (sample.reexports) |target| {
         _ = try b.leaf(gpa, .{
             .tag = .import,
-            .flags = .{ .exported = true },
+            .flags = .{ .exported = sample.exported },
             .name = try b.intern(gpa, target),
             .start_byte = at,
             .end_byte = at,
@@ -1507,12 +1509,18 @@ test "code_ir: RepoIrIndex clears the resolve memo on a manifest change, not a s
     var index: RepoIrIndex = .empty;
     defer index.deinit(gpa);
     _ = try index_sample(gpa, &index, "src/a.zig", .{ .content = "0123", .defs = &.{"x"} });
+    _ = try index_sample(gpa, &index, "src/b.zig", .{ .content = "0123", .defs = &.{"y"} });
     const a = index.file_id("src/a.zig").?;
+    const b = index.file_id("src/b.zig").?;
     const key: RepoIrIndex.ResolveKey = .{ .dir_id = 0, .target_hash = 7 };
     try index.put_resolved(gpa, key, .{ .file = a, .status = .file });
 
-    try index.invalidate(gpa, "src/a.zig");
+    try index.invalidate(gpa, "src/b.zig");
     try testing.expect(index.get_resolved(key) != null);
+    // The edit may be a delete or a move: a memo that resolves to the file goes.
+    try index.invalidate(gpa, "src/a.zig");
+    try testing.expectEqual(null, index.get_resolved(key));
+    try index.put_resolved(gpa, key, .{ .file = b, .status = .file });
     try testing.expect(index.stale.contains(a));
     try testing.expect(!index.ir_present(a));
     // The stale file keeps its postings until it is indexed again.
@@ -1526,6 +1534,47 @@ test "code_ir: RepoIrIndex clears the resolve memo on a manifest change, not a s
     try index.put_resolved(gpa, key, .{ .file = a, .status = .file });
     _ = try index_sample(gpa, &index, "src/new.zig", .{ .content = "0123" });
     try testing.expectEqual(null, index.get_resolved(key));
+}
+
+test "code_ir: RepoIrIndex takes an exported toggle on an import as an item change" {
+    const gpa = testing.allocator;
+    var index: RepoIrIndex = .empty;
+    defer index.deinit(gpa);
+    _ = try index_sample(gpa, &index, "src/b.zig", .{ .content = "0123", .defs = &.{"x"} });
+    const exported = try index_sample(gpa, &index, "src/a.zig", .{
+        .content = "0123",
+        .reexports = &.{"./b"},
+    });
+    try testing.expectEqual(.added, exported);
+    try testing.expectEqual(1, index.reexports.items.len);
+    const plain = try index_sample(gpa, &index, "src/a.zig", .{
+        .content = "0124",
+        .reexports = &.{"./b"},
+        .exported = false,
+    });
+    try testing.expectEqual(.changed, plain);
+    try testing.expectEqual(0, index.reexports.items.len);
+}
+
+test "code_ir: RepoIrIndex clear empties the tables under a held lock" {
+    const gpa = testing.allocator;
+    var index: RepoIrIndex = .empty;
+    defer index.deinit(gpa);
+    _ = try index_sample(gpa, &index, "src/a.zig", .{ .content = "0123", .defs = &.{"x"} });
+    try index.put_resolved(gpa, .{ .dir_id = 0, .target_hash = 7 }, .{ .status = .external });
+    const generation = index.generation;
+    index.rwlock.lockUncancelable(testing.io);
+    index.clear(gpa);
+    index.rwlock.unlock(testing.io);
+    try testing.expect(index.generation > generation);
+    try testing.expectEqual(null, index.file_id("src/a.zig"));
+    try testing.expectEqual(null, index.name_postings("x"));
+    try testing.expectEqual(null, index.get_resolved(.{ .dir_id = 0, .target_hash = 7 }));
+    // The cleared index takes files again.
+    try testing.expectEqual(.added, try index_sample(gpa, &index, "src/a.zig", .{
+        .content = "0123",
+        .defs = &.{"x"},
+    }));
 }
 
 fn assert_worker(worker: u32) void {

@@ -13114,6 +13114,51 @@ test "codemode edit: same-line steps preserves read history; line shift invalida
     try expect_has(shifted_res.text, "changed since last read");
 }
 
+test "codemode edit: each happy-path edit and write invalidates the scout store" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample.lua", .data = "line 1\nline 2\nline 3\n" });
+
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // `sample.lua` is not indexed: its invalidation clears the resolve memo, which shows it.
+    const index = &session.recalls.repo_index;
+    const key: @TypeOf(index.*).ResolveKey = .{ .dir_id = 0, .target_hash = 7 };
+    const scripts = [_][]const u8{
+        \\read{ path = "sample.lua", lines = {1, 3} }
+        \\edit{ path = "sample.lua", line = 2, replace = "line two" }
+        ,
+        \\read{ path = "sample.lua", lines = {1, 3} }
+        \\edit{ path = "sample.lua", steps = {{ find = "line 3", with = "line three" }},
+        \\      expect = 1 }
+        ,
+        \\write{ path = "sample.lua", append = "line 4\n" }
+        ,
+        \\write{ path = "sample.lua", content = "line 1\n" }
+        ,
+    };
+    for (scripts) |script| {
+        try index.put_resolved(gpa, key, .{ .status = .external });
+        const res = try run_session_cm(arena, session.tools(), &stop, script);
+        errdefer std.debug.print("script: {s}\nresult: {s}\n", .{ script, res.text });
+        try testing.expect(!res.is_error);
+        try testing.expectEqual(null, index.get_resolved(key));
+    }
+}
+
 test "codemode read: batch read aliases items to entries" {
     const gpa = testing.allocator;
     const io = testing.io;

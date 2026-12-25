@@ -1286,6 +1286,7 @@ fn exec_rm(
                     };
                 },
             }
+            try codemode.note_path_changed(ev, it.resolved);
             try removed.append(ev.arena, it.display);
         }
         failed = false;
@@ -1525,6 +1526,8 @@ fn exec_mv(
                     ));
                 },
             };
+            try codemode.note_path_changed(ev, pair.src_resolved);
+            try codemode.note_path_changed(ev, pair.dst_resolved);
             try moved.append(ev.arena, pair.dst_display);
         }
         failed = false;
@@ -1591,6 +1594,7 @@ fn exec_cp(
                     ));
                 },
             };
+            try codemode.note_path_changed(ev, pair.dst_resolved);
             try copied.append(ev.arena, pair.dst_display);
         }
         failed = false;

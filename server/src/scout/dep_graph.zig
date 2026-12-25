@@ -1626,6 +1626,8 @@ fn last_name(text: []const u8) []const u8 {
 
 /// The offset of the last name of a call from its first byte.
 fn receiver_end(source: []const u8, call: universal.CallRow, leaf: []const u8) usize {
+    // A callee with no place in the source has no receiver bytes to read.
+    if (!callee_in_source(source, call.callee)) return 0;
     const callee_start = @intFromPtr(call.callee.ptr) - @intFromPtr(source.ptr);
     return callee_start + call.callee.len - leaf.len -| call.start_byte;
 }
@@ -2986,12 +2988,16 @@ fn ir_calls_rows(
         result.facts.typed = &.{};
     }
     switch (want.read) {
-        .defs => return result,
+        // The facts above are read only with `want.facts`; the parse gives any other form.
+        .defs => return if (want.facts) result else null,
         .calls => {
             if (flags.calls_truncated) return null;
             const all = try materialize.calls(arena, view, source);
             const kept = if (filter.active()) try calls_matching(arena, all, filter) else all;
-            result.rows = (try calls_in_source(arena, kept, source.content)) orelse return null;
+            // `receiver_end` reads each callee in place: a callee that the source does not
+            // hold (a made-up name) is the parse's to give.
+            for (kept) |row| if (!callee_in_source(source.content, row.callee)) return null;
+            result.rows = kept;
             if (want.highlighter != null and want.needs_types(result.rows)) {
                 result.facts.typed = typed_all;
             }
@@ -3013,22 +3019,11 @@ fn ir_calls_rows(
     }
 }
 
-/// `receiver_end` reads where a callee starts from its slice of the source, and a CodeIr
-/// callee is a string of the buffer: each row gets the copy at its call start. Null: a callee
-/// that starts elsewhere (`new C()`), so the parse gives its place.
-fn calls_in_source(
-    arena: Allocator,
-    rows: []const universal.CallRow,
-    content: []const u8,
-) Allocator.Error!?[]const universal.CallRow {
-    const placed = try arena.dupe(universal.CallRow, rows);
-    for (placed) |*row| {
-        if (row.start_byte > content.len) return null;
-        const rest = content[row.start_byte..];
-        if (!std.mem.startsWith(u8, rest, row.callee)) return null;
-        row.callee = rest[0..row.callee.len];
-    }
-    return placed;
+/// True when `callee` is a slice of `content` (`receiver_end` reads where it starts).
+fn callee_in_source(content: []const u8, callee: []const u8) bool {
+    const base = @intFromPtr(content.ptr);
+    const at = @intFromPtr(callee.ptr);
+    return at >= base and at - base <= content.len and content.len - (at - base) >= callee.len;
 }
 
 /// The callees that start at another byte of `content` (`receiver_end` reads the start).
