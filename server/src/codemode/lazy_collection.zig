@@ -1583,12 +1583,33 @@ pub const Store = struct {
                 target.post_steps,
             );
         }
-        // The row cap cut the db rows that the Lua steps read: their values are partial too.
+        // The row cap cut the db rows that the Lua steps read: wrap row-array outputs as a
+        // Collection with more=true, or set more=true on an existing Collection object. Never
+        // write "more" onto raw .array lists (breaks json.encode/store/TOON), row sinks, or maps.
         const is_db = target.source.is_sql or target.source.helper == .db;
-        const cut_input = is_db and value.truthy(orig_more) and target.post_steps.len > 0 and
-            cur.kind == .table and !value.is_soft_error(&ev.o, cur);
+        if (is_db and value.truthy(orig_more) and target.post_steps.len > 0 and
+            target.sink == null and cur.kind == .table and !value.is_soft_error(&ev.o, cur))
+        {
+            const meta = ev.o.tables.items(.meta)[@backingInt(cur.u.t)];
+            if (meta == .object and value.raw_get_str(&ev.o, cur.u.t, "rows").kind == .table) {
+                try value.raw_set_str(&ev.o, ev.arena, cur.u.t, "more", value.TRUE);
+            } else if (meta == .array) {
+                const last_method = target.post_steps[target.post_steps.len - 1].method;
+                const first_v = value.raw_get(&ev.o, cur.u.t, value.int_value(1));
+                const is_row_list = last_method != .pluck and
+                    (value.raw_len(&ev.o, cur.u.t) == 0 or first_v.kind == .table);
+                if (is_row_list) {
+                    cur = try wrap_sql_rows_as_collection(
+                        ev,
+                        cur.u.t,
+                        if (target.wrap_sql_collection) orig_columns else NIL,
+                        value.TRUE,
+                        target.post_steps,
+                    );
+                }
+            }
+        }
         if (target.target_table == .none) {
-            if (cut_input) try value.raw_set_str(&ev.o, ev.arena, cur.u.t, "more", value.TRUE);
             target.sink_result = cur;
             return;
         }
@@ -1600,9 +1621,6 @@ pub const Store = struct {
                 swap_table_into(ev, target.target_table, cur.u.t);
                 if (is_more and target.plan_id != 0) {
                     try self.partial_plans.put(ev.arena, target.target_table, target.plan_id);
-                }
-                if (cut_input) {
-                    try value.raw_set_str(&ev.o, ev.arena, target.target_table, "more", value.TRUE);
                 }
             } else {
                 ev.o.tables.items(.lazy_plan)[@backingInt(target.target_table)] = 0;

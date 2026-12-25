@@ -1195,7 +1195,7 @@ const Reference = struct {
         else if (column.path) |path|
             // A row whose JSON is malformed reads as null, not as a failure of the whole read.
             try arena.print(
-                "json_extract(CASE WHEN json_valid({s}, 6) THEN {s} END, '{s}')",
+                "json_extract(CASE WHEN json_valid({s}) THEN {s} END, '{s}')",
                 .{ base, base, path },
             )
         else if (column.cast_integer)

@@ -539,8 +539,8 @@ test "syntax finder: a declaration has the kind of the type or function that it 
         },
         .{
             .path = "b.zig",
-            .data = "const Err = error{Bad};\nconst Bus = opaque {};\nconst Count = u32;\n" ++
-                "const Name = []const u8;\nconst k: u32 = 4;\n",
+            .data = "const Err = // note\n error{Bad};\nconst Bus = opaque {};\n" ++
+                "const Count = u32;\nconst Name = []const u8;\nconst k: u32 = 4;\n",
             .want = &.{
                 .{ "Err", .type },  .{ "Bus", .type },   .{ "Count", .type },
                 .{ "Name", .type }, .{ "k", .variable },
@@ -1591,8 +1591,14 @@ fn held_kind(
 
 /// Whether `value` follows the `=` of its declaration: the type of `x: T` with no value is not.
 fn is_assigned(value: ts.Node) bool {
-    const before = ts.ts_node_prev_sibling(value);
-    return !ts.ts_node_is_null(before) and std.mem.eql(u8, ts.kind(before), "=");
+    var before = ts.ts_node_prev_sibling(value);
+    var steps: usize = 0;
+    while (!ts.ts_node_is_null(before) and steps < 64) : (steps += 1) {
+        if (std.mem.eql(u8, ts.kind(before), "=")) return true;
+        if (!ts.ts_node_is_extra(before)) return false;
+        before = ts.ts_node_prev_sibling(before);
+    }
+    return false;
 }
 /// The kind of each node type met in one outline, so a type's name is classified once, not
 /// once per item. The key is the address of the type's name: tree-sitter returns the same

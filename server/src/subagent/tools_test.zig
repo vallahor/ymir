@@ -2752,12 +2752,21 @@ test "subagents tools: query reads malformed report JSON as null and marks a cut
     const joined = try rig.go_linked(
         "local per = db{from='reports'}:agg('run', {reports='count'}) " ++
             "local a = db{from='runs'}:rename{id='run'}:left_join(per, {on='run'})" ++
-            ":agg({n='count'}) text(a.rows[1].n .. ' ' .. (a.more and 'more' or 'all'))",
+            ":agg({n='count'}) " ++
+            "local enc = json.encode(a) " ++
+            "local g = db{from='runs'}:group_by('state') " ++
+            "local g_ok = g.more == nil and " ++
+            "g:entries():every(function(e) return #e.value > 0 end) " ++
+            "local r1 = db{from='runs'}:rename{id='run'}:first() " ++
+            "text(a.rows[1].n .. ' ' .. (a.more and 'more' or 'all') .. ' ' .. " ++
+            "(#enc > 0 and 'json' or 'bad') .. ' ' .. (g_ok and 'g_ok' or 'g_bad') .. ' ' .. " ++
+            "(r1.more == nil and 'r_ok' or 'r_bad'))",
     );
     errdefer std.debug.print("{s}\n", .{joined.text});
     try testing.expect(!joined.failed);
-    // The rig reads at most one page of runs: the totals over the cut input say `more`.
-    try testing.expect(std.mem.find(u8, joined.text, " more") != null);
+    // The rig reads at most one page of runs: the totals over the cut input say `more`,
+    // json.encode succeeds, group_by maps are unpolluted, and :first() rows stay clean.
+    try testing.expect(std.mem.find(u8, joined.text, " more json g_ok r_ok") != null);
 }
 
 /// A query script, the text its result holds, and whether it fails.

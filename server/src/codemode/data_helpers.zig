@@ -3572,7 +3572,12 @@ fn has_value(ev: *const Eval, v: Value) bool {
         .int => v.u.i != 0,
         .float => v.u.f != 0,
         .string => value.as_str(&ev.o, v).len > 0,
-        .table => !(ev.json_null != .none and v.u.t == ev.json_null),
+        .table => if (ev.json_null != .none and v.u.t == ev.json_null)
+            false
+        else if (value.table_next(&ev.o, v.u.t, NIL)) |entry|
+            entry.k.kind != .nil
+        else
+            false,
         else => true,
     };
 }
@@ -6363,8 +6368,8 @@ test "data helpers: count_if negated methods, unquoted enum RHS, :union method, 
 test "data helpers: count_if takes infix text tests and counts \"\" and 0 as falsy" {
     try expect_output(
         \\local rows = {
-        \\  {path = "server/a.zig", enclosing = "", line = 0},
-        \\  {path = "ui/b.zig", enclosing = "run", line = 4},
+        \\  {path = "server/a.zig", enclosing = "", line = 0, tags = {}},
+        \\  {path = "ui/b.zig", enclosing = "run", line = 4, tags = {"x"}},
         \\  {path = "ui/c.txt", line = 7},
         \\}
         \\local a = rows:agg({
@@ -6373,12 +6378,15 @@ test "data helpers: count_if takes infix text tests and counts \"\" and 0 as fal
         \\  top = "count_if(!enclosing)",
         \\  inside = "count_if(enclosing)",
         \\  no_line = "count_if(!line)",
+        \\  empty_tags = "count_if(!tags)",
+        \\  has_tags = "count_if(tags)",
         \\  both = "count_if(path prefix 'ui' and !enclosing)",
         \\}):first()
         \\local bad = try(rows:agg({n = "count_if(enclosing == nil)"}))
-        \\print(a.outside, a.zig, a.top, a.inside, a.no_line, a.both, bad.ok == false)
+        \\print(a.outside, a.zig, a.top, a.inside, a.no_line,
+        \\  a.empty_tags, a.has_tags, a.both, bad.ok == false)
     ,
-        "2 2 2 1 1 1 true\n",
+        "2 2 2 1 1 2 1 1 true\n",
     );
 }
 
