@@ -1076,7 +1076,15 @@ pub const Queue = struct {
         max_pixel_height: ?f32,
         opts: DrawOpts,
     ) ImagePreview.DrawError!?Action {
-        if (budget == 0) return null;
+        if (budget == 0) {
+            if (opts.working) |working| {
+                const work_h = working_row_height(ctx);
+                if (max_pixel_height == null or max_pixel_height.? >= work_h) {
+                    try draw_working_row(ctx, working);
+                }
+            }
+            return null;
+        }
         if (ctx.metrics.unit == .pixel and (source == .local or opts.queue_update)) {
             return q.draw_pixel_local(
                 ctx,
@@ -1090,6 +1098,9 @@ pub const Queue = struct {
                 max_pixel_height,
                 opts,
             );
+        }
+        if (opts.working) |working| {
+            try draw_working_row(ctx, working);
         }
         const window = try titan.scroll.scroll_list_begin(ctx, src, lines, .{
             .tag = if (source == .local) "queue_list" else "pending_list",
@@ -1578,7 +1589,13 @@ pub const Queue = struct {
         max_height: ?f32,
         opts: DrawOpts,
     ) ImagePreview.DrawError!?Action {
+        var remaining_max = max_height;
         if (opts.working) |working| {
+            const work_h = working_row_height(ctx);
+            if (remaining_max) |limit| {
+                if (limit < work_h) return null;
+                remaining_max = limit - work_h;
+            }
             try draw_working_row(ctx, working);
         }
         var match_buf: [ROWS_MAX]u32 = undefined;
@@ -1589,7 +1606,7 @@ pub const Queue = struct {
         const chip_h = timeline_layout.image_chip_height(ctx);
         const col_h = @max(0, ctx.metrics.size.height - 9 * line_h);
         const raw_cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
-        const cap = if (max_height) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
+        const cap = if (remaining_max) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
         if (cap <= 0) return null;
         var vis_buf: [ROWS_MAX]u32 = undefined;
         const split = q.shown_split(matching, editing, &vis_buf);

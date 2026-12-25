@@ -337,6 +337,10 @@ pub const Palette = struct {
     model_provider_kind: enum(u8) { all, pinned, provider } = .all,
     model_provider_bytes: [64]u8 = @splat(0),
     model_provider_len: u8 = 0,
+    /// Pinned favorite model identifiers (`provider/id`), preserved across `fill()` refreshes.
+    favorite_names: [FAVORITES_MAX][FAV_NAME_BYTES_MAX]u8 = @splat(@splat(0)),
+    favorite_lens: [FAVORITES_MAX]u8 = @splat(0),
+    favorite_count: u8 = 0,
     /// A model was picked since the models level opened: its close keeps no filter.
     model_picked: bool = false,
     model_offset: f32 = 0,
@@ -410,6 +414,61 @@ pub const Palette = struct {
 
     pub fn filter(palette: *const Palette) []const u8 {
         return palette.filter_bytes[0..palette.filter_len];
+    }
+    const FAVORITES_MAX = 32;
+    const FAV_NAME_BYTES_MAX = 128;
+
+    pub fn is_favorite(palette: *const Palette, name: []const u8) bool {
+        if (name.len == 0 or name.len > FAV_NAME_BYTES_MAX) return false;
+        for (0..palette.favorite_count) |i| {
+            const len = palette.favorite_lens[i];
+            if (std.mem.eql(u8, palette.favorite_names[i][0..len], name)) return true;
+        }
+        return false;
+    }
+
+    pub fn set_favorite(palette: *Palette, name: []const u8, pinned: bool) void {
+        if (name.len == 0 or name.len > FAV_NAME_BYTES_MAX) return;
+        var found: ?usize = null;
+        for (0..palette.favorite_count) |i| {
+            const len = palette.favorite_lens[i];
+            if (std.mem.eql(u8, palette.favorite_names[i][0..len], name)) {
+                found = i;
+                break;
+            }
+        }
+        if (pinned) {
+            if (found == null and palette.favorite_count < FAVORITES_MAX) {
+                const idx = palette.favorite_count;
+                @memcpy(palette.favorite_names[idx][0..name.len], name);
+                palette.favorite_lens[idx] = @intCast(name.len);
+                palette.favorite_count += 1;
+            }
+        } else if (found) |idx| {
+            const last = palette.favorite_count - 1;
+            if (idx != last) {
+                const last_len = palette.favorite_lens[last];
+                @memcpy(
+                    palette.favorite_names[idx][0..last_len],
+                    palette.favorite_names[last][0..last_len],
+                );
+                palette.favorite_lens[idx] = last_len;
+            }
+            palette.favorite_lens[last] = 0;
+            palette.favorite_count = last;
+        }
+        for (palette.entries.items) |*entry| {
+            if (entry.kind != .model) continue;
+            if (std.mem.eql(u8, palette.text(entry.name), name)) {
+                entry.favorite = pinned;
+            }
+        }
+    }
+
+    pub fn toggle_favorite(palette: *Palette, name: []const u8) bool {
+        const next = !palette.is_favorite(name);
+        palette.set_favorite(name, next);
+        return next;
     }
 
     pub fn typed(palette: *const Palette) []const u8 {
@@ -734,6 +793,11 @@ pub const Palette = struct {
         models: wire.ModelListResult,
         settings: []const wire.SettingSchema,
     ) Allocator.Error!void {
+        for (palette.entries.items) |entry| {
+            if (entry.kind == .model and entry.favorite) {
+                palette.set_favorite(palette.text(entry.name), true);
+            }
+        }
         palette.entries.clearRetainingCapacity();
         palette.store.clearRetainingCapacity();
         palette.loaded = true;
@@ -769,6 +833,7 @@ pub const Palette = struct {
             try palette.add(gpa, .model, name, model.name);
             if (palette.entries.items.len > before) {
                 palette.entries.items[before].context_window = model.context_window;
+                palette.entries.items[before].favorite = palette.is_favorite(name);
             }
         }
         if (settings.len == 0) return;
@@ -1675,9 +1740,17 @@ pub const Palette = struct {
         const rows_now = palette.rows(status, &buffer);
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(rows_now.len -| 1)));
         const list = model_list_size(rows_now, palette.cursor, row_height, head_height, row_gap);
+        const highlighted: ?Row = if (rows_now.len > 0) rows_now[palette.cursor] else null;
         var title_buffer: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
-        const column: ThinkingColumn = .init(ctx, status, palette, scale, &title_buffer);
-        const left_base: f32 = if (column.count > 0)
+        const column: ThinkingColumn = .init(
+            ctx,
+            status,
+            palette,
+            highlighted,
+            scale,
+            &title_buffer,
+        );
+        const left_base: f32 = if (column.visible())
             ctx.metrics.px(408, 0)
         else
             ctx.metrics.px(420, 0);
@@ -1752,7 +1825,7 @@ pub const Palette = struct {
         return n;
     }
 
-    fn set_provider_filter(
+    pub fn set_provider_filter(
         palette: *Palette,
         kind: @TypeOf(palette.model_provider_kind),
         filter_text: []const u8,
@@ -1962,12 +2035,14 @@ pub const Palette = struct {
                 .wrap = .none,
             });
             try titan.spacer(ctx, @src(), .none);
-            const sb_on = status.current[status_file.SANDBOX_SETTING] == 0;
-            _ = try titan.label(ctx, @src(), if (sb_on) "Sandbox on" else "Sandbox off", .{
-                .role = .small,
-                .color = if (sb_on) .success else .faint_text,
-                .wrap = .none,
-            });
+            if (status.current[status_file.SANDBOX_SETTING]) |sb_val| {
+                const sb_on = sb_val == 0;
+                _ = try titan.label(ctx, @src(), if (sb_on) "Sandbox on" else "Sandbox off", .{
+                    .role = .small,
+                    .color = if (sb_on) .success else .faint_text,
+                    .wrap = .none,
+                });
+            }
             hdr.end(ctx);
         }
         var picked: ?Action = null;
@@ -2202,8 +2277,8 @@ pub const Palette = struct {
         const sem = titan.themes.tokens_of(&ctx.options.theme);
         const id = try ctx.make_id(@src(), .{ .number = index });
         const fav_id = try ctx.make_id(@src(), .{ .number = index + ROWS_MAX });
-        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
         const fav_hit = try titan.element.interact(ctx, @src(), fav_id, .{ .tab = null });
+        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
         const model_entry_idx: ?u32 = switch (row.action) {
             .chosen => |c| switch (c) {
                 .model => |mi| mi,
@@ -2211,14 +2286,14 @@ pub const Palette = struct {
             },
             else => null,
         };
-        if (fav_hit.fired()) {
+        const fav_fired = fav_hit.fired();
+        if (fav_fired) {
             if (model_entry_idx) |mi| {
                 if (mi < palette.entries.items.len) {
-                    palette.entries.items[mi].favorite = !palette.entries.items[mi].favorite;
+                    _ = palette.toggle_favorite(palette.text(palette.entries.items[mi].name));
                     ctx.refresh(@src());
                 }
             }
-            return false;
         }
         if (hit.target) |target| for (ctx.frame_events()) |event| {
             if (event.data != .motion) continue;
@@ -2274,7 +2349,7 @@ pub const Palette = struct {
         if (lit) _ = box.tag("palette_selected");
         if (row.marked) _ = box.child(picker_check());
         try tree.lower(ctx, box);
-        return hit.fired();
+        return !fav_fired and hit.fired();
     }
 
     const CommandRows = struct {
@@ -2457,12 +2532,20 @@ pub const Palette = struct {
         var actions: [ROWS_MAX]Row = undefined;
         const listing = palette.command_rows(app, &sessions, &actions);
         const search = &app.session_search;
-        const picked =
-            try palette.draw_command_rows(ctx, listing, search, header, row_height, scale);
+        const footer_height = ctx.metrics.px(26, 0);
+        const picked = try palette.draw_command_rows(
+            ctx,
+            listing,
+            search,
+            header,
+            footer_height,
+            row_height,
+            scale,
+        );
         {
             var foot_tree = elements.open(ctx);
             const foot = try foot_tree.begin_free(ctx, div().at(@src()).tag("palette_footer")
-                .w(.grow).px(.xl).py(.xs).items_center().gap(.sm)
+                .w(.grow).h(.{ .fixed = footer_height }).px(.xl).items_center().gap(.sm)
                 .bg(.surface)
                 .border(.thin).border_color(.border_variant).overlay_border()
                 .border_sides(.{ .left = false, .right = false, .bottom = false }));
@@ -2498,6 +2581,7 @@ pub const Palette = struct {
         listing: CommandRows,
         search: *const SessionSearch,
         header: f32,
+        footer_height: f32,
         row_height: f32,
         scale: f32,
     ) Error!?Row {
@@ -2515,7 +2599,8 @@ pub const Palette = struct {
             @intFromBool(listing.actions.len > 0);
         const count = listing.count() + groups;
         const row_gap = ctx.metrics.gap(.menu_row_gap);
-        const available = ctx.metrics.size.height - (COMMAND_TOP + 24) * scale - header;
+        const available = ctx.metrics.size.height - (COMMAND_TOP + 24) * scale - header -
+            footer_height;
         const fit = @max(3, @floor((available + row_gap) / (row_height + row_gap)));
         const count_f: f32 = @floatFromInt(count);
         const visible: u16 = @intFromFloat(@min(count_f, fit));
@@ -3170,10 +3255,15 @@ const ThinkingColumn = struct {
     /// The box of `picker_check`.
     const CHECK_WIDTH: f32 = 16;
 
+    fn visible(column: *const ThinkingColumn) bool {
+        return column.count > 0 or column.model_label.len > 0;
+    }
+
     fn init(
         ctx: *Context,
         status: *const Status,
         palette: *const Palette,
+        highlighted: ?Row,
         scale: f32,
         title_buffer: *[status_file.THINKING_LABEL_BYTES_MAX]u8,
     ) ThinkingColumn {
@@ -3183,8 +3273,38 @@ const ThinkingColumn = struct {
             "Thinking"
         else
             std.mem.print(title_buffer, "Thinking · {s}", .{source}) catch unreachable;
+
+        var inspected_full: []const u8 = status.model();
+        var model_label: []const u8 = status.model_chip_name();
         var ctx_win: i64 = status.context_window;
-        if (ctx_win <= 0) {
+        var inspected_from_row = false;
+
+        if (highlighted) |row| {
+            switch (row.action) {
+                .chosen => |chosen| switch (chosen) {
+                    .model => |mi| if (mi < palette.entries.items.len) {
+                        const entry = palette.entries.items[mi];
+                        inspected_full = palette.text(entry.name);
+                        const detail = palette.text(entry.detail);
+                        if (detail.len > 0) {
+                            model_label = detail;
+                        } else if (std.mem.cutScalar(u8, inspected_full, '/')) |parts| {
+                            model_label = parts[1];
+                        } else {
+                            model_label = inspected_full;
+                        }
+                        ctx_win = entry.context_window;
+                        if (ctx_win <= 0 and std.mem.eql(u8, inspected_full, status.model())) {
+                            ctx_win = status.context_window;
+                        }
+                        inspected_from_row = true;
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+        }
+        if (!inspected_from_row and ctx_win <= 0) {
             for (palette.entries.items) |entry| {
                 if (entry.kind != .model) continue;
                 if (std.mem.eql(u8, palette.text(entry.name), status.model())) {
@@ -3193,21 +3313,28 @@ const ThinkingColumn = struct {
                 }
             }
         }
+
+        const session_has_model = status.model().len > 0;
+        const is_active_model = inspected_full.len > 0 and
+            std.mem.eql(u8, inspected_full, status.model());
         var column: ThinkingColumn = .{
             .current = if (read_only) .adaptive else status.thinking_level(),
             .read_only = read_only,
-            .title = title,
-            .model_label = status.model_chip_name(),
+            .title = if (session_has_model) title else "Model details",
+            .model_label = model_label,
             .context_window = ctx_win,
         };
-        const options = status.thinking_options();
-        if (options.count() == 0) return column;
+        const options = if (session_has_model)
+            Status.thinking_options_for(inspected_full)
+        else
+            status_file.ThinkingSet.empty;
+        if (options.count() == 0 and column.model_label.len == 0) return column;
         var iterator = options.iterator();
         while (iterator.next()) |level| {
             column.levels[column.count] = level;
             column.count += 1;
         }
-        if (!options.contains(column.current)) {
+        if (options.count() > 0 and is_active_model and !options.contains(column.current)) {
             column.levels[column.count] = column.current;
             column.count += 1;
         }
@@ -3223,20 +3350,23 @@ const ThinkingColumn = struct {
         const heading = inset + metrics.text_width(ctx.text_size(.small, title).width);
         const min_col = metrics.px(196, 0);
         column.width = @ceil(@max(min_col, @max(row_width, heading)));
-        const rows: f32 = @floatFromInt(column.count);
-        column.height = (TITLE_HEIGHT + ROW_HEIGHT * rows + SPEC_HEIGHT) * scale;
+        const rows_h: f32 = if (column.count > 0)
+            ROW_HEIGHT * @as(f32, @floatFromInt(column.count))
+        else
+            ROW_HEIGHT;
+        column.height = (TITLE_HEIGHT + rows_h + SPEC_HEIGHT) * scale;
         return column;
     }
 
-    /// The column with the gap and the rule before it; 0 with no level.
+    /// The column with the gap and the rule before it; 0 when hidden.
     fn outer_width(column: *const ThinkingColumn, ctx: *const Context) f32 {
-        if (column.count == 0) return 0;
+        if (!column.visible()) return 0;
         const metrics = &ctx.metrics;
         return 2 * metrics.gap(.toolbar_pad) + titan.components.Rule.hairline(ctx) + column.width;
     }
 
     fn draw(column: *const ThinkingColumn, ctx: *Context, scale: f32) Error!?Action {
-        if (column.count == 0) return null;
+        if (!column.visible()) return null;
         var tree = elements.open(ctx);
         defer tree.close();
         const rule = titan.components.Rule.v(titan.components.Rule.hairline(ctx));
@@ -3249,19 +3379,28 @@ const ThinkingColumn = struct {
         try rows.lower(ctx, div().w(.grow).h(.{ .fixed = TITLE_HEIGHT * scale }).px(.row_gap)
             .pt(.sm).items_center().overflow_x_hidden().child(title));
         var picked: ?Action = null;
-        for (column.levels[0..column.count]) |level| {
-            if (try column.draw_row(ctx, level, scale)) picked = thinking_action(level);
+        if (column.count > 0) {
+            for (column.levels[0..column.count]) |level| {
+                if (try column.draw_row(ctx, level, scale)) picked = thinking_action(level);
+            }
+        } else {
+            try rows.lower(ctx, div().w(.grow).h(.{ .fixed = ROW_HEIGHT * scale }).px(.row_gap)
+                .items_center().overflow_x_hidden()
+                .child(elements.text("No reasoning options").text_role(.small)
+                .text_color(.faint_text).whitespace_nowrap()));
         }
         try titan.spacer(ctx, @src(), .none);
         if (column.model_label.len > 0) {
             var ctx_win_buf: [16]u8 = undefined;
-            var ctx_buf: [40]u8 = undefined;
+            var ctx_buf: [48]u8 = undefined;
+            const kind_suffix = if (column.count > 0) "Reasoning" else "Standard";
             const ctx_line = if (column.context_window > 0)
-                std.mem.print(&ctx_buf, "{s} ctx · Reasoning", .{
+                std.mem.print(&ctx_buf, "{s} ctx · {s}", .{
                     format_ctx_window(&ctx_win_buf, column.context_window),
-                }) catch "Reasoning"
+                    kind_suffix,
+                }) catch kind_suffix
             else
-                "Reasoning · Tools";
+                std.mem.print(&ctx_buf, "{s} · Tools", .{kind_suffix}) catch kind_suffix;
             try rows.lower(ctx, div().tag("model_spec_box").flex_col().w(.grow).p(.sm).gap(.xs)
                 .bg(.input).border(.thin).border_color(.border_variant).overlay_border()
                 .rounded(.group).overflow_x_hidden()

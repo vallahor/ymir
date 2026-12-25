@@ -75,9 +75,7 @@ pub fn draw(
     }
     const lead_tree = try chip.begin(ctx, lead_box);
     const icon: titan.command.Icon = if (look.remove == null) look.icon else .close;
-    const icon_ink: ?Rgba = if (look.kind == .image)
-        sem.img_chip_fg
-    else if (look.remove == null)
+    const icon_ink: ?Rgba = if (look.remove == null)
         look.kind.icon_color(sem)
     else
         ink;

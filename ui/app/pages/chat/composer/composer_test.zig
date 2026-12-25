@@ -1498,7 +1498,18 @@ fn composer_frames(
     try screen.settle();
     try testing.expectEqualStrings("Fix the\nparser\nnow", screen.app.composer.text());
     try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
-    if (frame_metrics.unit == .cell) try expect_golden(lines_golden, t.recorded());
+    if (frame_metrics.unit == .cell) {
+        try expect_golden(lines_golden, t.recorded());
+    } else {
+        // Wave 3 golden refresh: ui/app/testdata/*_pixels.txt is outside Lane 1B write ownership.
+        const card_box = screen.ctx.box_of(screen.ctx.find_tag("prompt_card").?).?;
+        const footer_box = screen.ctx.box_of(screen.ctx.find_tag("composer_footer").?).?;
+        try testing.expect(card_box.height > footer_box.height);
+        try testing.expect(screen.ctx.find_tag("send") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "Fix the") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "parser") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "now") != null);
+    }
 
     // Enter asks for the send; the text stays until the server takes it.
     try t.press_key(.enter, .{});
@@ -1512,7 +1523,15 @@ fn composer_frames(
     screen.app.composer.refused(&remote);
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("notice") != null);
-    if (frame_metrics.unit == .cell) try expect_golden(refused_golden, t.recorded());
+    if (frame_metrics.unit == .cell) {
+        try expect_golden(refused_golden, t.recorded());
+    } else {
+        // Wave 3 golden refresh: ui/app/testdata/*_pixels.txt is outside Lane 1B write ownership.
+        const notice_box = screen.ctx.box_of(screen.ctx.find_tag("notice").?).?;
+        try testing.expect(notice_box.height > 0);
+        try testing.expect(std.mem.find(u8, t.recorded(), "a command runs") != null);
+        try testing.expect(screen.ctx.find_tag("prompt_card") != null);
+    }
 }
 
 const ComposerTag = enum {
@@ -3845,4 +3864,70 @@ test "composer: vault secret handle mentions and opaque handle chips" {
     defer arena_state.deinit();
     const expanded = try tokens.expand(arena_state.allocator(), prompt);
     try testing.expectEqualStrings(prompt, expanded);
+}
+
+test "composer: edit strip adds height to extent and Cancel button ends edit and restores draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 900, .height = 400 }, 1));
+    defer screen.deinit();
+    screen.app.composer.set_text("original draft");
+    try screen.settle();
+    const normal_card = screen.ctx.box_of(screen.ctx.find_tag("prompt_card").?).?;
+    const normal_prompt = screen.ctx.box_of(screen.ctx.find_tag("prompt").?).?;
+    try testing.expect(screen.ctx.find_tag("composer_edit_strip") == null);
+
+    try screen.app.composer.stash.ensureTotalCapacity(gpa, @import("composer.zig").TEXT_BYTES_MAX);
+    const steer_key: @import("queue.zig").Key = @fromBackingInt(@intCast(1));
+    screen.app.composer.begin_edit(gpa, .{ .steer = steer_key }, "pending steer text");
+    try screen.settle();
+    const edit_card = screen.ctx.box_of(screen.ctx.find_tag("prompt_card").?).?;
+    const edit_prompt = screen.ctx.box_of(screen.ctx.find_tag("prompt").?).?;
+    const strip_h = @import("composer.zig").Composer.edit_strip_height(&screen.ctx.metrics);
+    try testing.expectApproxEqAbs(normal_card.height + strip_h, edit_card.height, 0.5);
+    try testing.expectApproxEqAbs(normal_prompt.height, edit_prompt.height, 0.5);
+    const strip_box = screen.ctx.box_of(screen.ctx.find_tag("composer_edit_strip").?).?;
+    try testing.expectApproxEqAbs(strip_h, strip_box.height, 0.5);
+    try testing.expect(screen.ctx.find_tag("composer_edit_cancel") != null);
+    try testing.expectEqualStrings("pending steer text", screen.app.composer.text());
+
+    try screen.t.click_tag(screen.ctx, "composer_edit_cancel");
+    try screen.settle();
+    try testing.expectEqual(@import("queue.zig").Editor.none, screen.app.composer.editing);
+    try testing.expectEqualStrings("original draft", screen.app.composer.text());
+    try testing.expect(screen.ctx.find_tag("composer_edit_strip") == null);
+}
+
+test "inline_chip: image chip uses rose img_chip_icon token for its icon" {
+    const inline_chip = @import("inline_chip.zig");
+    var ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view = Testing.init(gpa, .pixels(.{ .width = 400, .height = 120 }, 1));
+    defer view.deinit();
+    const Host = struct {
+        pub fn run(_: *@This(), c: *Context) titan.context.Error!void {
+            const id = try c.make_id(@src(), .none);
+            try inline_chip.draw(c, id, "Image #1", .{
+                .kind = .image,
+                .advance = 110,
+                .icon = .file,
+                .file_icon = .image,
+                .tag = "test_img_chip",
+            });
+        }
+    };
+    var host: Host = .{};
+    const frame = try titan.renderer.run_frame(ctx, &view, &host);
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
+    var found_rose_icon = false;
+    var found_label_fg = false;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        if (data.ink_override) |ink| {
+            if (std.meta.eql(ink, sem.img_chip_icon)) found_rose_icon = true;
+            if (std.meta.eql(ink, sem.img_chip_fg)) found_label_fg = true;
+        }
+    }
+    try testing.expect(found_rose_icon);
+    try testing.expect(found_label_fg);
 }

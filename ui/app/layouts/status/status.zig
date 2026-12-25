@@ -523,7 +523,12 @@ pub const Status = struct {
 
     /// The model's choices, without any stored value that this model cannot send.
     pub fn thinking_options(status: *const Status) ThinkingSet {
-        const provider, const model_id = std.mem.cutScalar(u8, status.model(), '/') orelse
+        return thinking_options_for(status.model());
+    }
+
+    /// Thinking choices available for a given `provider/model_id` string.
+    pub fn thinking_options_for(model_name: []const u8) ThinkingSet {
+        const provider, const model_id = std.mem.cutScalar(u8, model_name, '/') orelse
             return .empty;
         return switch (THINKING_PROVIDERS.get(provider) orelse return .initOne(.adaptive)) {
             .anthropic => if (std.mem.startsWith(u8, model_id, "claude-opus-4-6") or
@@ -1248,6 +1253,7 @@ pub const Status = struct {
                     else
                         .accent;
                     try titan.progress_bar(ctx, @src(), pct, .{
+                        .tag = "status_ctx_progress",
                         .track = .thin,
                         .tone = tone,
                         .accessible_label = "Context fill",

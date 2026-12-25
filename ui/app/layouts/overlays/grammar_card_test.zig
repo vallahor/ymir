@@ -336,3 +336,22 @@ test "grammar card: the first open's card is a notice: the prompt keeps the keys
     try screen.settle();
     try testing.expect(!card.visible());
 }
+
+test "grammar card: pixel mode renders structured header, missing badge, and bordered rows" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&sessions);
+    try app.set_current("s_alpha");
+    app.focus = .composer;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t_view = Testing.init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    defer t_view.deinit();
+    app.grammars.fill(CENSUS, .open, false);
+    _ = try t_view.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("grammar_card") != null);
+    try testing.expect(ctx.find_tag("grammar_header") != null);
+    try testing.expect(ctx.find_tag("grammar_row") != null);
+    try testing.expect(ctx.find_tag("grammar_buttons") != null);
+    try testing.expect(std.mem.find(u8, t_view.recorded(), "2 missing") != null);
+}

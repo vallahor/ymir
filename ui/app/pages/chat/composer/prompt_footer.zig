@@ -149,11 +149,14 @@ pub fn draw(
         .access_text = mode_chip.text,
         .access_color = @backingInt(mode_chip.color),
     } });
+    const access_mode_icon = access_chip_icon(status, project_draft);
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
+    const icon_key: u64 = if (access_mode_icon) |ic| @as(u64, @backingInt(ic)) + 1 else 0;
     const controls_key = ((@as(u64, @backingInt(voice.state)) << 12) |
         (@as(u64, @intFromBool(model_known)) << 10) |
         (@as(u64, @intFromBool(project_draft)) << 9) |
-        (@as(u64, @intFromBool(attach_open != null)) << 8)) ^
+        (@as(u64, @intFromBool(attach_open != null)) << 8) |
+        (icon_key << 48)) ^
         (if (voice.state == .recording)
             (@as(u64, voice.elapsed_s) << 20) ^ (@as(u64, voice.level_gen) << 36)
         else
@@ -169,10 +172,7 @@ pub fn draw(
             std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
         else
             std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
-        const mode_raw = status.current[status_file.MODE_SETTING] orelse
-            @backingInt(status_file.Mode.ask);
-        const access_mode: status_file.Mode = @fromBackingInt(mode_raw);
-        const access_icon_pad: f32 = if (pixels)
+        const access_icon_pad: f32 = if (pixels and access_mode_icon != null)
             @as(f32, @floatFromInt(ctx.metrics.space(.lg) + ctx.metrics.space(.xs)))
         else
             0;
@@ -196,7 +196,7 @@ pub fn draw(
             .model = model,
             .access = access,
             .access_color = mode_chip.color,
-            .access_mode = access_mode,
+            .access_icon = access_mode_icon,
             .widths = widths,
         };
         try elements.mount(ctx, Footer, &footer, render);
@@ -227,7 +227,7 @@ const Footer = struct {
     model: []const u8,
     access: []const u8,
     access_color: ColorToken,
-    access_mode: status_file.Mode = .ask,
+    access_icon: ?Icon = null,
     widths: Widths,
     action: Action = .none,
     attach_toggled: bool = false,
@@ -296,7 +296,7 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         footer.access,
         footer.widths.access,
         footer.access_color,
-        access_icon(footer.access_mode),
+        footer.access_icon,
     );
     _ = row.child(access_el.on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (footer.voice.state == .recording) {
@@ -377,6 +377,20 @@ fn access_icon(mode: status_file.Mode) Icon {
         .auto => .circle_check,
         .full => .triangle_alert,
     };
+}
+
+/// Derives the leading icon for the access chip in lockstep with `status.mode_chip`.
+fn access_chip_icon(status: *const status_file.Status, project_draft: bool) ?Icon {
+    switch (status.gate_state) {
+        .no_gate, .unverified => return null,
+        .pending => return access_icon(status.pending_mode),
+        .ok => {},
+    }
+    if (status.policy_enabled == .off) return null;
+    if (status.current[status_file.MODE_SETTING]) |raw| {
+        return access_icon(@fromBackingInt(raw));
+    }
+    return if (project_draft) access_icon(.auto) else null;
 }
 
 fn gap(which: Gap, scale: f32) Element {
@@ -481,4 +495,34 @@ test "prompt footer: cap long labels and share the remaining width in proportion
     const minimum = chip_widths(&metrics, 203, .{ .model = 600, .access = 600 });
     try std.testing.expectEqual(40, minimum.model);
     try std.testing.expectEqual(40, minimum.access);
+}
+
+test "prompt footer: access_chip_icon matches status.mode_chip for every gate and policy state" {
+    var s: status_file.Status = .{};
+    // Unset non-draft has no leading icon.
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
+    // Project draft with null mode labels "Auto" -> circle_check, not shield.
+    try std.testing.expectEqual(@as(?Icon, .circle_check), access_chip_icon(&s, true));
+    // Active modes map to their distinct icons.
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "read-only" } });
+    try std.testing.expectEqual(@as(?Icon, .lock), access_chip_icon(&s, false));
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "ask" } });
+    try std.testing.expectEqual(@as(?Icon, .shield), access_chip_icon(&s, false));
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+    try std.testing.expectEqual(@as(?Icon, .circle_check), access_chip_icon(&s, false));
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "full" } });
+    try std.testing.expectEqual(@as(?Icon, .triangle_alert), access_chip_icon(&s, false));
+    // Pending mode shows pending_mode icon, not stale current mode icon.
+    s.gate_state = .pending;
+    s.pending_mode = .read_only;
+    try std.testing.expectEqual(@as(?Icon, .lock), access_chip_icon(&s, false));
+    // No security gate and unverified omit any mode icon.
+    s.gate_state = .no_gate;
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
+    s.gate_state = .unverified;
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
+    // Policy off omits any active mode icon.
+    s.gate_state = .ok;
+    s.policy_enabled = .off;
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
 }

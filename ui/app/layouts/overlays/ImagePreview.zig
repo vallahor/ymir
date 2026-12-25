@@ -163,7 +163,6 @@ fn draw_tabs(
     const body_width = @max(1, width);
     var tree = elements.open(ctx);
     defer tree.close();
-    // Keyboard stepping (←/→) and Escape close when viewing tabs.
     var active_idx: usize = 0;
     for (pipeline.tabs.items, 0..) |tab, idx| {
         if (std.mem.eql(u8, tab.src, pipeline.panel)) {
@@ -174,6 +173,33 @@ fn draw_tabs(
     const tab_count = pipeline.tabs.items.len;
     var switch_idx: ?usize = null;
     var close_idx: ?usize = null;
+    // Keyboard stepping (←/→) and Escape close when viewing tabs and not typing in the prompt.
+    const prompt_focused = if (ctx.find_tag("prompt")) |pid| ctx.focus == pid else false;
+    if (!prompt_focused) {
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (!key.mods.is_none()) continue;
+            switch (key.code) {
+                .escape => {
+                    ctx.handle(event, @src());
+                    preview.shown = false;
+                    pipeline.panel_on = false;
+                    ctx.refresh(@src());
+                    return;
+                },
+                .left => if (tab_count > 1 and active_idx > 0) {
+                    ctx.handle(event, @src());
+                    switch_idx = active_idx - 1;
+                },
+                .right => if (tab_count > 1 and active_idx + 1 < tab_count) {
+                    ctx.handle(event, @src());
+                    switch_idx = active_idx + 1;
+                },
+                else => {},
+            }
+        }
+    }
     // Top tab strip (switch tab, close tab, #N/M badge, prev/next, close panel).
     try diff_view.strip_begin(ctx, .of(&ctx.metrics), "image_tabs");
     for (pipeline.tabs.items, 0..) |tab, idx| {

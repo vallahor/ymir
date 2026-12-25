@@ -2111,6 +2111,7 @@ pub const Composer = struct {
         const wanted = pitch * @as(f32, @floatFromInt(lines)) + 2 * inner + top;
         const editor = std.math.clamp(wanted, minimum, cap);
         const footer_height = footer.height(metrics);
+        const edit_strip_h: f32 = if (composer.editing != .none) edit_strip_height(metrics) else 0;
         // `minimum` already reserves at least two lines; a small tolerance keeps `f32` rounding
         // at fractional UI scales (such as 1.05 or 1.15) from truncating `N.0` down to `N - 1`.
         const visible_lines: u16 = @intFromFloat(@max(
@@ -2119,9 +2120,14 @@ pub const Composer = struct {
         ));
         return .{
             // The window draws the notice above the status row, not in the composer.
-            .height = editor + footer_height,
+            .height = editor + footer_height + edit_strip_h,
             .visible_lines = visible_lines,
         };
+    }
+
+    pub fn edit_strip_height(metrics: *const titan.Metrics) f32 {
+        if (metrics.unit == .cell) return 0;
+        return metrics.control_height(.compact) + 2 * @as(f32, @floatFromInt(metrics.space(.xs)));
     }
     fn has_any_chip(composer: *const Composer) bool {
         const draft = composer.text();
@@ -2428,9 +2434,10 @@ pub const Composer = struct {
                 .queue => "Editing queued message — Enter saves, Esc cancels",
                 .none => unreachable,
             };
+            const strip_h = edit_strip_height(frame_metrics);
             var strip_tree = elements.open(ctx);
             const strip = try strip_tree.begin_free(ctx, div().at(@src()).tag("composer_edit_strip")
-                .w(.grow).px(.md).py(.xs).gap(.sm).items_center()
+                .w(.grow).h(.{ .fixed = strip_h }).px(.md).gap(.sm).items_center()
                 .bg(.surface).fill_override(tokens.badge_accent_bg)
                 .border(.thin).border_color(.border_variant)
                 .border_sides(.{ .left = false, .right = false, .top = false }));
@@ -2445,6 +2452,8 @@ pub const Composer = struct {
                 .variant = .subtle,
                 .size = .compact,
             })) {
+                composer.end_edit();
+                ctx.refresh(@src());
                 cancel_edit_clicked = true;
             }
             strip.end(ctx);
