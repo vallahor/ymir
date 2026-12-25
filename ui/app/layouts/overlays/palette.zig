@@ -634,6 +634,10 @@ pub const Palette = struct {
     /// Escape: back to the level above, with its filter and its row; the first level closes.
     pub fn back(palette: *Palette) void {
         if (palette.depth == 0) return palette.close();
+        if (palette.level == .models) {
+            palette.model_provider_kind = .all;
+            palette.model_provider_len = 0;
+        }
         palette.depth -= 1;
         const frame = &palette.stack[palette.depth];
         palette.level = frame.level;

@@ -2839,13 +2839,41 @@ pub const App = struct {
                 try app.draw_settings(ctx);
                 return false;
             },
-            .usage => try app.usage_page.draw(ctx, size.width),
-            .profiler => try app.profiler.draw(
-                ctx,
-                &app.ui_state.settings.profiler_live,
-                app.wall_ms,
-                size,
-            ),
+            .usage => {
+                try app.usage_page.draw(ctx, size.width);
+                if (app.usage_page.take_surface_action() == .open_profiler) {
+                    const popped = app.usage_page.popped;
+                    app.profiler.popped = popped;
+                    app.profiler.open = true;
+                    if (popped) {
+                        app.select_page_tab(ctx, .profiler);
+                    } else {
+                        app.usage_page.close(ctx);
+                        _ = app.usage_page.take_surface_action();
+                    }
+                    ctx.refresh(@src());
+                }
+            },
+            .profiler => {
+                try app.profiler.draw(
+                    ctx,
+                    &app.ui_state.settings.profiler_live,
+                    app.wall_ms,
+                    size,
+                );
+                if (app.profiler.take_surface_action() == .open_usage) {
+                    const popped = app.profiler.popped;
+                    app.usage_page.popped = popped;
+                    app.usage_page.shown = true;
+                    if (popped) {
+                        app.select_page_tab(ctx, .usage);
+                    } else {
+                        app.profiler.close(ctx);
+                        _ = app.profiler.take_surface_action();
+                    }
+                    ctx.refresh(@src());
+                }
+            },
             .workflows => try workflows_page.view.draw(
                 &app.workflows,
                 ctx,
@@ -7891,6 +7919,18 @@ pub const App = struct {
                 app.ask(.interrupt);
                 ctx.refresh(@src());
             },
+        }
+        if (typed.cancel_edit and app.composer.editing != .none) {
+            if (app.remote_edit.active) {
+                app.ask(.{ .queue_action = .{
+                    .source = .remote,
+                    .key = .none,
+                    .kind = .cancel_edit,
+                } });
+            } else {
+                app.composer.end_edit();
+            }
+            ctx.refresh(@src());
         }
         if (typed.activated_chip) |chip| app.activate_composer_chip(ctx, chip);
         if (typed.focused) app.focus = .composer;

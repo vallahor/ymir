@@ -617,11 +617,10 @@ test "usage page: SurfaceMode, Targino chart toggle, and flat editorial layout" 
     try s.press("usage_chart_style.1");
     try testing.expectEqual(UsagePage.ChartStyle.area, s.app.usage_page.chart_style);
 
-    // Cross-jump Profiler pill records .open_profiler surface action for Wave 3 host wiring.
+    // Cross-jump Profiler pill switches directly from Usage modal to Profiler modal.
     try testing.expect(s.has("usage_open_profiler"));
     try s.press("usage_open_profiler");
-    const first_act = s.app.usage_page.take_surface_action();
-    try testing.expectEqual(UsagePage.SurfaceAction.open_profiler, first_act);
-    const next_act = s.app.usage_page.take_surface_action();
-    try testing.expectEqual(UsagePage.SurfaceAction.none, next_act);
+    try testing.expect(s.app.profiler.open);
+    try testing.expect(!s.app.usage_page.shown);
+    try testing.expectEqual(UsagePage.SurfaceAction.none, s.app.usage_page.take_surface_action());
 }

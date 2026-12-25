@@ -1810,7 +1810,10 @@ pub const ProfilerView = struct {
             });
             try titan.spacer(ctx, @src(), .none);
             const lane_lbl = if (view.picked) |pick|
-                view.model.lane_name(pick.lane)
+                (if (pick.lane < view.model.lanes.len)
+                    view.model.lane_name(pick.lane)
+                else
+                    view.model.lane_name(view.focus))
             else
                 view.model.lane_name(view.focus);
             _ = try titan.label(ctx, @src(), lane_lbl, .{
@@ -1966,8 +1969,9 @@ pub const ProfilerView = struct {
         const ceil_f: f32 = @floatFromInt(@max(view.model.latency_max_ms, 1));
         const p50_f: f32 = @floatFromInt(view.model.ttft_p50_ms);
         const p95_f: f32 = @floatFromInt(view.model.ttft_p95_ms);
-        const p50_x = std.math.clamp(p50_f / ceil_f, 0, 1) * area.width;
-        const p95_x = std.math.clamp(p95_f / ceil_f, 0, 1) * area.width;
+        const max_x = @max(0, area.width - 1.5);
+        const p50_x = @min(std.math.clamp(p50_f / ceil_f, 0, 1) * area.width, max_x);
+        const p95_x = @min(std.math.clamp(p95_f / ceil_f, 0, 1) * area.width, max_x);
         try rect(canvas, .{ .x = p50_x, .y = 0, .width = 1.5, .height = area.height }, .{
             .fill_rgba = tokens.success,
         });
