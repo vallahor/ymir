@@ -707,7 +707,8 @@ test "unified_read: batch byte, line, and ContextBudget caps stay under agent_to
     try testing.expect(tall_shown.complete);
     try testing.expectEqualStrings(tall.text, tall_shown.text);
 
-    // 3. A 128K window keeps the default limits; a 200K window shows a 60 KiB batch whole.
+    // 3. Windows under 180K give the default 44 KiB under each policy that has the room; a 200K
+    // window shows a 60 KiB batch whole.
     const whole_paths = [_][]const u8{ "whole_a.zig", "whole_b.zig", "whole_c.zig" };
     for (whole_paths) |name| {
         var buf: std.Io.Writer.Allocating = .init(arena);
@@ -716,13 +717,23 @@ test "unified_read: batch byte, line, and ContextBudget caps stay under agent_to
         }
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = buf.written() });
     }
-    {
-        const guard = context_budget.WindowGuard.enter(128_000);
+    for ([_]struct { context_budget.BudgetInputs, u32 }{
+        .{ .{ .context_window = 32_768 }, 44 * 1024 },
+        .{ .{ .context_window = 128_000 }, 44 * 1024 },
+        .{ .{ .context_window = 128_000, .policy = .dynamic_headroom }, 43_520 },
+    }) |case| {
+        const inputs, const batch_bytes = case;
+        const guard = context_budget.WindowGuard.enter_with_budget(inputs);
         defer guard.exit();
+        try testing.expectEqual(batch_bytes, context_budget.active().?.batch_read_max.bytes);
+        // Two of the files (about 39 KiB) come whole; the third is over the limit.
+        const two = try unified_read.execute(arena, &c, .{ .paths = whole_paths[0..2] });
+        try testing.expect(!two.truncated);
+        try testing.expect(two.text.len > 36 * 1024);
         const res = try unified_read.execute(arena, &c, .{ .paths = &whole_paths });
         try testing.expect(res.truncated);
-        try testing.expect(res.text.len <= unified_read.DEFAULT_BATCH_OUTPUT_BYTES);
-        try testing.expect((try tool.capped(arena, "batch-128k", res.text)).complete);
+        try testing.expect(res.text.len <= batch_bytes);
+        try testing.expect((try tool.capped(arena, "batch-small", res.text)).complete);
     }
     for ([_]u64{ 200_000, 1_000_000 }) |window| {
         const guard = context_budget.WindowGuard.enter(window);

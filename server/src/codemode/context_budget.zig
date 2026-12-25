@@ -136,7 +136,8 @@ pub const ContextBudget = struct {
     query_body_bytes_max: u32,
     /// Maximum rendered packet bytes for a `query={{clone=qid}}` subagent handoff.
     query_handoff_bytes_max: u32,
-    /// The size limit of a whole script result (`AgentTool.capped`).
+    /// The size limit of a whole script result (`AgentTool.capped`). A transport limit does not
+    /// change it: the MCP server makes that one cut, and its spill file keeps the whole result.
     result_max: output_cap.Limits = .standard,
     /// The size limit of one batch read (`read{path={...}}`), always under `result_max`.
     batch_read_max: output_cap.Limits = BATCH_READ_STANDARD,
@@ -222,8 +223,6 @@ pub const ContextBudget = struct {
         if (context_window >= LARGE_RESULT_WINDOW_MIN) {
             out.result_max = .large;
             out.batch_read_max = BATCH_READ_LARGE;
-        } else {
-            out.batch_read_max.bytes = @min(out.batch_read_max.bytes, out.inline_code_bytes);
         }
         return out;
     }
@@ -310,7 +309,6 @@ pub const ContextBudget = struct {
         out.query_inline_bytes = @min(self.query_inline_bytes, safe_code);
         out.query_body_bytes_max = @min(self.query_body_bytes_max, safe_body);
         out.query_handoff_bytes_max = @min(self.query_handoff_bytes_max, safe_code);
-        out.result_max.bytes = @min(self.result_max.bytes, transport_max);
         out.batch_read_max.bytes = @min(self.batch_read_max.bytes, safe_code);
         return out;
     }
@@ -470,23 +468,36 @@ test "codemode context_budget: a window of 180K tokens or more lifts the result 
     for ([_]u64{ 0, 32_768, 128_000, LARGE_RESULT_WINDOW_MIN - 1 }) |window| {
         const small = ContextBudget.for_window(window);
         try testing.expectEqual(Limits.standard, small.result_max);
-        try testing.expectEqual(small.inline_code_bytes, small.batch_read_max.bytes);
-        try testing.expectEqual(BATCH_READ_STANDARD.lines, small.batch_read_max.lines);
+        try testing.expectEqual(BATCH_READ_STANDARD, small.batch_read_max);
     }
     for ([_]u64{ LARGE_RESULT_WINDOW_MIN, 200_000, 400_000, 1_048_576 }) |window| {
         const large = ContextBudget.for_window(window);
         try testing.expectEqual(Limits.large, large.result_max);
         try testing.expectEqual(BATCH_READ_LARGE, large.batch_read_max);
 
-        // A smaller transport limit binds; a larger one does not.
+        // A smaller transport limit binds the batch, and the MCP server cuts the whole result.
         const narrow = large.clamp_to_transport(9_200);
-        try testing.expectEqual(9_200, narrow.result_max.bytes);
+        try testing.expectEqual(Limits.large, narrow.result_max);
         try testing.expectEqual(8_400, narrow.batch_read_max.bytes);
         const wide = large.clamp_to_transport(200 * 1024);
         try testing.expectEqual(Limits.large, wide.result_max);
         try testing.expectEqual(BATCH_READ_LARGE, wide.batch_read_max);
     }
-    // The headroom policy still binds a batch read near the end of the window.
+    // The headroom policy binds a batch read with its own inline cap, not with the tier's.
+    for ([_]struct { u64, u32 }{
+        .{ 64_000, 19_200 },
+        .{ 128_000, 43_520 },
+        .{ 0, BATCH_READ_STANDARD.bytes },
+    }) |case| {
+        const window, const batch_bytes = case;
+        const scaled = ContextBudget.for_budget(.{
+            .context_window = window,
+            .policy = .dynamic_headroom,
+        });
+        try testing.expectEqual(batch_bytes, scaled.batch_read_max.bytes);
+        try testing.expect(batch_bytes <= scaled.inline_code_bytes);
+    }
+    // It still binds near the end of the window.
     const tight = ContextBudget.for_budget(.{
         .context_window = 200_000,
         .ctx_tokens = 190_000,

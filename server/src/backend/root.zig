@@ -18,6 +18,7 @@ test {
     _ = descriptor;
     _ = child;
     _ = mcp_server;
+    _ = @import("mcp_server_test.zig");
     _ = wire;
     _ = wire_stream_json;
     _ = wire_acp;
