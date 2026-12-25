@@ -141,6 +141,8 @@
             .instructions =
             \\PHASE 2A — SYNTHESIZE Q ROUND INTO CANDIDATE vN + 5 DIVERSE GENERALIST PROBE TASKS.
             \\Cross-check all 3 questionnaire answers against ground-truth Zig runtime (Bucket 1 > Bucket 2).
+            \\IMPORTANT: inline the FULL vN text and ALL 5 tasks directly in done{summary=...}
+            \\(NEVER write or reference an external file — blind probes are pure read-only!).
             \\Call done{status="pass", summary=...} with:
             \\1. Top recurring thinking-drag / under-used ORM+symbols findings.
             \\2. Full self-contained CANDIDATE REFERENCE (`vN`: system + codemode) teaching general,
@@ -217,10 +219,11 @@
             \\   scan reuse, smart 1-turn or fast-scout+compute 2-turn (zero timid sampling/rescans).
             \\3. Generality: reject any single-benchmark recipe; preserve every micro-contract.
             \\4. 11 edge-case dimensions (docs/codemode-fine-tuning.md §B) & zero relapses.
-            \\- If round < probe_rounds and another Q+P round helps, output vN+1 + targeted follow-up
+            \\- IMPORTANT: inline vN+1 / locked spec directly in done{summary=...} (never an external file).
+            \\- If round < probe_rounds and another Q+P round helps, output full vN+1 + targeted follow-up
             \\  questions and call done{status="issues", summary=...}.
-            \\- Once converged (or on final round), output the locked Bucket 1/2/3 spec + acceptance
-            \\  criteria and call done{status="pass", summary=...}.
+            \\- Once converged OR on the final round (round == probe_rounds), ALWAYS call
+            \\  done{status="pass", summary=...} with the complete locked Bucket 1/2/3 spec + acceptance.
             ,
             .task = "Score P round and produce locked spec (or next Q round vN+1) for:\n{task}\n\nCandidate vN:\n{stage.questionnaire_synth}\n\nProbe outputs:\n{stage.probe_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
             .next = "return cb.route_after_probe(ctx, args, ok)",
