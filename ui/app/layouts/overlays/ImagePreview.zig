@@ -23,6 +23,8 @@ request: ?Images.ImageId = null,
 shown: bool = false,
 active: ?Images.ImageId = null,
 pixels: [Images.STORAGE_COUNT_MAX]?Display = @splat(null),
+owned_ids: [32]titan.Id = @splat(.none),
+owned_count: u8 = 0,
 
 pub fn add(preview: *ImagePreview, id: titan.Id, image: Images.ImageId) void {
     if (preview.count == preview.targets.len) return;
@@ -171,28 +173,41 @@ fn draw_tabs(
         }
     }
     const tab_count = pipeline.tabs.items.len;
+    const vp_id = try ctx.make_id(@src(), .none);
+    try ctx.tabs.add(vp_id, 0);
+    const overlay_above = has_overlay_above(preview, ctx);
+    if (!overlay_above) {
+        if (ctx.target_of(vp_id)) |vp_target| {
+            _ = ctx.take_focus(vp_target);
+        }
+    }
     var switch_idx: ?usize = null;
     var close_idx: ?usize = null;
-    // Keyboard stepping (←/→) and Escape close when viewing tabs and not typing in the prompt.
-    const prompt_focused = if (ctx.find_tag("prompt")) |pid| ctx.focus == pid else false;
-    if (!prompt_focused) {
+    // Keyboard stepping (←/→) and Escape close only when ImagePreview itself owns focus and
+    // no menu or modal overlay is above it.
+    if (!overlay_above and preview.owns_focus(ctx, vp_id)) {
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;
             if (!key.mods.is_none()) continue;
             switch (key.code) {
-                .escape => {
+                .escape => if (key.action == .press) {
                     ctx.handle(event, @src());
                     preview.shown = false;
                     pipeline.panel_on = false;
+                    if (preview.owns_focus(ctx, vp_id)) ctx.focus = .none;
                     ctx.refresh(@src());
                     return;
                 },
-                .left => if (tab_count > 1 and active_idx > 0) {
+                .left => if ((key.action == .press or key.action == .repeat) and
+                    tab_count > 1 and active_idx > 0)
+                {
                     ctx.handle(event, @src());
                     switch_idx = active_idx - 1;
                 },
-                .right => if (tab_count > 1 and active_idx + 1 < tab_count) {
+                .right => if ((key.action == .press or key.action == .repeat) and
+                    tab_count > 1 and active_idx + 1 < tab_count)
+                {
                     ctx.handle(event, @src());
                     switch_idx = active_idx + 1;
                 },
@@ -200,60 +215,70 @@ fn draw_tabs(
             }
         }
     }
+    preview.owned_count = 0;
+    preview.record_owned(vp_id);
     // Top tab strip (switch tab, close tab, #N/M badge, prev/next, close panel).
-    try diff_view.strip_begin(ctx, .of(&ctx.metrics), "image_tabs");
-    for (pipeline.tabs.items, 0..) |tab, idx| {
-        var label_buf: [256]u8 = undefined;
-        const tab_id = try ctx.make_id(@src(), .{ .number = idx });
-        try tree.lower(ctx, titan.components.Tab.new(
-            pipeline.tab_name(&label_buf, tab.src),
-            .{
-                .active = idx == active_idx,
-                .close_tag = "image_tab_close",
-                .join = if (idx == 0) .flush_left else .curved,
-            },
-        ).with_id(tab_id).tag("image_tab"));
-        switch (titan.components.Tab.action(ctx, tab_id)) {
-            .none => {},
-            .select => switch_idx = idx,
-            .close => close_idx = idx,
+    {
+        try diff_view.strip_begin(ctx, .of(&ctx.metrics), "image_tabs");
+        defer diff_view.strip_end(ctx);
+        for (pipeline.tabs.items, 0..) |tab, idx| {
+            var label_buf: [256]u8 = undefined;
+            const tab_id = try ctx.make_id(@src(), .{ .number = idx });
+            preview.record_owned(tab_id);
+            try tree.lower(ctx, titan.components.Tab.new(
+                pipeline.tab_name(&label_buf, tab.src),
+                .{
+                    .active = idx == active_idx,
+                    .close_tag = "image_tab_close",
+                    .join = if (idx == 0) .flush_left else .curved,
+                },
+            ).with_id(tab_id).tag("image_tab"));
+            switch (titan.components.Tab.action(ctx, tab_id)) {
+                .none => {},
+                .select => switch_idx = idx,
+                .close => close_idx = idx,
+            }
+        }
+        try tree.lower(ctx, div().w(.grow).h(.grow));
+        if (tab_count > 1) {
+            const sem = titan.themes.tokens_of(&ctx.options.theme);
+            var idx_buf: [24]u8 = undefined;
+            const idx_text = std.mem.print(
+                &idx_buf,
+                "#{d} / {d}",
+                .{ active_idx + 1, tab_count },
+            ) catch "";
+            try tree.lower(ctx, div().tag("image_index_badge").px(.xs).items_center()
+                .rounded(.group)
+                .bg(.surface).fill_override(sem.badge_neutral_bg)
+                .border(.thin).border_color(.border)
+                .border_override(sem.badge_neutral_border).overlay_border()
+                .child(text_of(idx_text).text_role(.small).text_color(.muted)
+                .whitespace_nowrap()));
+            if (try titan.IconButton.button(ctx, @src(), .chevron_left, .{
+                .tag = "image_prev",
+                .accessible_label = "Previous image",
+                .disabled = active_idx == 0,
+            })) {
+                switch_idx = active_idx -| 1;
+            }
+            if (ctx.find_tag("image_prev")) |id| preview.record_owned(id);
+            if (try titan.IconButton.button(ctx, @src(), .chevron_right, .{
+                .tag = "image_next",
+                .accessible_label = "Next image",
+                .disabled = active_idx + 1 >= tab_count,
+            })) {
+                switch_idx = @min(tab_count - 1, active_idx + 1);
+            }
+            if (ctx.find_tag("image_next")) |id| preview.record_owned(id);
+        }
+        if (try titan.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
+            preview.shown = false;
+            pipeline.panel_on = false;
+            if (preview.owns_focus(ctx, vp_id)) ctx.focus = .none;
+            ctx.refresh(@src());
         }
     }
-    try tree.lower(ctx, div().w(.grow).h(.grow));
-    if (tab_count > 1) {
-        const sem = titan.themes.tokens_of(&ctx.options.theme);
-        var idx_buf: [24]u8 = undefined;
-        const idx_text = std.mem.print(
-            &idx_buf,
-            "#{d} / {d}",
-            .{ active_idx + 1, tab_count },
-        ) catch "";
-        try tree.lower(ctx, div().tag("image_index_badge").px(.xs).items_center().rounded(.group)
-            .bg(.surface).fill_override(sem.badge_neutral_bg)
-            .border(.thin).border_color(.border)
-            .border_override(sem.badge_neutral_border).overlay_border()
-            .child(text_of(idx_text).text_role(.small).text_color(.muted).whitespace_nowrap()));
-        if (try titan.IconButton.button(ctx, @src(), .chevron_left, .{
-            .tag = "image_prev",
-            .accessible_label = "Previous image",
-            .disabled = active_idx == 0,
-        })) {
-            switch_idx = active_idx -| 1;
-        }
-        if (try titan.IconButton.button(ctx, @src(), .chevron_right, .{
-            .tag = "image_next",
-            .accessible_label = "Next image",
-            .disabled = active_idx + 1 >= tab_count,
-        })) {
-            switch_idx = @min(tab_count - 1, active_idx + 1);
-        }
-    }
-    if (try titan.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
-        preview.shown = false;
-        pipeline.panel_on = false;
-        ctx.refresh(@src());
-    }
-    diff_view.strip_end(ctx);
     if (close_idx) |idx| {
         const src = pipeline.tabs.items[idx].src;
         var copy_buf: [ImagePipeline.SRC_BYTES_MAX]u8 = undefined;
@@ -266,13 +291,12 @@ fn draw_tabs(
     }
     if (switch_idx) |idx| {
         try pipeline.tab_show(gpa, idx);
+        ctx.focus = vp_id;
         ctx.refresh(@src());
     }
-
     const active_src = pipeline.panel;
     const entry = try pipeline.get(gpa, active_src, ctx.now_ms);
     const vp_h = @max(1, @min(body_width, ctx.metrics.size.height * 0.65));
-    const vp_id = try ctx.make_id(@src(), .none);
 
     const scale = @max(1, ctx.metrics.density);
     var actual_zoom: f32 = 1;
@@ -302,24 +326,26 @@ fn draw_tabs(
         );
     }
 
-    const viewport = try tree.begin(ctx, div().with_id(vp_id).tag("image_viewport")
-        .w(.{ .fixed = body_width }).h(.{ .fixed = vp_h }).overflow_hidden().justify_center()
-        .items_center());
-    const unreadable = if (pipeline.dims_of(active_src)) |d| d == .unreadable else false;
-    const loading = entry.loading and entry.source == null and !unreadable;
-    _ = try titan.image(ctx, @src(), .{
-        .width = body_width,
-        .height = vp_h,
-        .source = entry.source,
-        .source_size = if (entry.width > 0 and entry.height > 0) .{
-            .width = @floatFromInt(entry.width),
-            .height = @floatFromInt(entry.height),
-        } else null,
-        .placement = placement,
-        .loading = loading,
-        .alt = if (entry.source == null) entry.failure_label() else "Image preview unavailable",
-    });
-    viewport.end(ctx);
+    {
+        const viewport = try tree.begin(ctx, div().with_id(vp_id).tag("image_viewport")
+            .w(.{ .fixed = body_width }).h(.{ .fixed = vp_h }).overflow_hidden().justify_center()
+            .items_center());
+        defer viewport.end(ctx);
+        const unreadable = if (pipeline.dims_of(active_src)) |d| d == .unreadable else false;
+        const loading = entry.loading and entry.source == null and !unreadable;
+        _ = try titan.image(ctx, @src(), .{
+            .width = body_width,
+            .height = vp_h,
+            .source = entry.source,
+            .source_size = if (entry.width > 0 and entry.height > 0) .{
+                .width = @floatFromInt(entry.width),
+                .height = @floatFromInt(entry.height),
+            } else null,
+            .placement = placement,
+            .loading = loading,
+            .alt = if (entry.source == null) entry.failure_label() else "Image preview unavailable",
+        });
+    }
 
     // Bottom bar: source message link on left, Fit button + zoom percentage on right.
     var bar = try tree.begin(ctx, div().at(@src()).tag("image_bar").w(.grow).p(.sm).gap(.sm)
@@ -367,6 +393,41 @@ fn draw_tabs(
     const pct: u32 = @intFromFloat(@max(1, @round(actual_zoom * 100)));
     const pct_text = std.mem.print(&pct_buf, "{d}%", .{pct}) catch "100%";
     try bar.lower(ctx, text_of(pct_text).text_role(.small).text_color(.muted).whitespace_nowrap());
+}
+fn record_owned(preview: *ImagePreview, id: titan.Id) void {
+    if (id == .none or preview.owned_count >= preview.owned_ids.len) return;
+    preview.owned_ids[preview.owned_count] = id;
+    preview.owned_count += 1;
+}
+
+fn owns_focus(preview: *const ImagePreview, ctx: *const titan.Context, vp_id: titan.Id) bool {
+    if (ctx.focus == .none) return false;
+    if (ctx.focus == vp_id) return true;
+    for (preview.owned_ids[0..preview.owned_count]) |id| {
+        if (id != .none and ctx.focus == id) return true;
+    }
+    return false;
+}
+/// True while ImagePreview is open and owns keyboard focus.
+pub fn is_focused(preview: *const ImagePreview, ctx: *const titan.Context) bool {
+    if (!preview.shown or ctx.focus == .none) return false;
+    for (preview.owned_ids[0..preview.owned_count]) |id| {
+        if (id != .none and ctx.focus == id) return true;
+    }
+    return false;
+}
+
+fn has_overlay_above(preview: *const ImagePreview, ctx: *const titan.Context) bool {
+    if (preview.menu != null) return true;
+    if (ctx.menu_open()) return true;
+    if (ctx.tabs.trap_count > 0) return true;
+    for (ctx.occluders.items) |occ| {
+        if (occ.layer == .menu or occ.layer == .modal) return true;
+    }
+    for (ctx.layer_ids.items) |entry| {
+        if (entry.layer == .menu or entry.layer == .modal) return true;
+    }
+    return false;
 }
 
 fn handle_viewport_input(

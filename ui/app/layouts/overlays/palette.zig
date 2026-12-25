@@ -343,6 +343,11 @@ pub const Palette = struct {
     favorite_count: u8 = 0,
     /// A model was picked since the models level opened: its close keeps no filter.
     model_picked: bool = false,
+    /// Pending model name chosen in this open models picker (before host ack updates `status`).
+    picked_model_bytes: [FAV_NAME_BYTES_MAX]u8 = @splat(0),
+    picked_model_len: u8 = 0,
+    /// Initialize `cursor` to the active model row when opening with an empty filter.
+    model_cursor_init: bool = false,
     model_offset: f32 = 0,
     model_reveal: bool = true,
     /// The pixel model filter puts its caret at the end of the kept text in its next frame.
@@ -532,6 +537,8 @@ pub const Palette = struct {
         palette.open_settings();
         palette.level = .models;
         palette.model_picked = false;
+        palette.picked_model_len = 0;
+        palette.model_cursor_init = true;
         const len = palette.model_filter_len;
         @memcpy(palette.filter_bytes[0..len], palette.model_filter_bytes[0..len]);
         palette.filter_len = len;
@@ -599,6 +606,8 @@ pub const Palette = struct {
         palette.note_len = 0;
         palette.model_offset = 0;
         palette.model_reveal = true;
+        palette.picked_model_len = 0;
+        palette.model_cursor_init = false;
     }
 
     /// Opens `level` under the one that shows; Escape comes back to this filter and row.
@@ -619,6 +628,7 @@ pub const Palette = struct {
         palette.filter_len = 0;
         palette.cursor = 0;
         palette.note_len = 0;
+        if (level == .models) palette.model_cursor_init = true;
     }
 
     /// Escape: back to the level above, with its filter and its row; the first level closes.
@@ -1540,7 +1550,9 @@ pub const Palette = struct {
             .escape => palette.back(),
             .up, .down, .home, .end => {
                 var buffer: [ROWS_MAX]Row = undefined;
-                const count = palette.rows(status, &buffer).len;
+                const listed = palette.rows(status, &buffer);
+                if (palette.level == .models) palette.init_model_cursor(listed);
+                const count = listed.len;
                 if (count == 0) return null;
                 palette.cursor = switch (pressed.code) {
                     .home => 0,
@@ -1551,12 +1563,14 @@ pub const Palette = struct {
             .backspace => {
                 palette.filter_len = drop_last_codepoint(palette.filter());
                 palette.cursor = 0;
+                palette.model_cursor_init = false;
                 palette.note_len = 0;
             },
             .enter => {
                 if (palette.level == .edit) return palette.commit_edit();
                 var buffer: [ROWS_MAX]Row = undefined;
                 const listed = palette.rows(status, &buffer);
+                if (palette.level == .models) palette.init_model_cursor(listed);
                 if (listed.len == 0) return null;
                 return palette.take(listed[@min(palette.cursor, listed.len - 1)].action, status);
             },
@@ -1567,6 +1581,7 @@ pub const Palette = struct {
                     @memcpy(room[0..typed_text.len], typed_text);
                     palette.filter_len += @intCast(typed_text.len);
                     palette.cursor = 0;
+                    palette.model_cursor_init = false;
                     palette.note_len = 0;
                 }
             },
@@ -1604,8 +1619,17 @@ pub const Palette = struct {
                 // the same picker.
                 const models = palette.level == .models;
                 switch (chosen) {
-                    .model, .typed => if (models) {
+                    .model => |index| if (models) {
                         palette.model_picked = true;
+                        if (index < palette.entries.items.len) {
+                            const entry_name = palette.text(palette.entries.items[index].name);
+                            palette.set_picked_model(entry_name);
+                        }
+                        return action;
+                    },
+                    .typed => if (models) {
+                        palette.model_picked = true;
+                        palette.set_picked_model(palette.typed());
                         return action;
                     },
                     .thinking => if (models) return action,
@@ -1738,6 +1762,7 @@ pub const Palette = struct {
         const row_gap = ctx.metrics.gap(.menu_row_gap);
         var buffer: [ROWS_MAX]Row = undefined;
         const rows_now = palette.rows(status, &buffer);
+        palette.init_model_cursor(rows_now);
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(rows_now.len -| 1)));
         const list = model_list_size(rows_now, palette.cursor, row_height, head_height, row_gap);
         const highlighted: ?Row = if (rows_now.len > 0) rows_now[palette.cursor] else null;
@@ -1798,19 +1823,24 @@ pub const Palette = struct {
             try palette.draw_model_provider_bar(ctx, scale, prov_bar_height);
         }
         const list_height = @max(0, height - chrome);
-        var body_tree = elements.open(ctx);
-        const body = try body_tree.begin_free(ctx, div().flex_row().w(.grow)
-            .h(.{ .fixed = list_height }).overflow_y_hidden());
-        var left_tree = elements.open(ctx);
-        const models = try left_tree.begin_free(ctx, div().flex_col().w(.grow).h(.grow));
-        var picked = try palette.draw_model_view(ctx, status, rows_now, .{
-            .scale = scale,
-            .height = list_height,
-            .content = list,
-        });
-        models.end(ctx);
-        if (try column.draw(ctx, scale)) |action| picked = action;
-        body.end(ctx);
+        var picked: ?Action = null;
+        {
+            var body_tree = elements.open(ctx);
+            const body = try body_tree.begin_free(ctx, div().flex_row().w(.grow)
+                .h(.{ .fixed = list_height }).overflow_y_hidden());
+            defer body.end(ctx);
+            {
+                var left_tree = elements.open(ctx);
+                const models = try left_tree.begin_free(ctx, div().flex_col().w(.grow).h(.grow));
+                defer models.end(ctx);
+                picked = try palette.draw_model_view(ctx, status, rows_now, .{
+                    .scale = scale,
+                    .height = list_height,
+                    .content = list,
+                });
+            }
+            if (try column.draw(ctx, scale)) |action| picked = action;
+        }
         try palette.draw_model_footer(ctx, rows_now.len, foot_height, sem);
         const action = picked orelse return null;
         ctx.refresh(@src());
@@ -1824,6 +1854,32 @@ pub const Palette = struct {
         }
         return n;
     }
+    fn picked_model(palette: *const Palette) []const u8 {
+        return palette.picked_model_bytes[0..palette.picked_model_len];
+    }
+
+    fn set_picked_model(palette: *Palette, name: []const u8) void {
+        const n = @min(name.len, palette.picked_model_bytes.len);
+        @memcpy(palette.picked_model_bytes[0..n], name[0..n]);
+        palette.picked_model_len = @intCast(n);
+    }
+
+    fn init_model_cursor(palette: *Palette, rows_now: []const Row) void {
+        if (!palette.model_cursor_init) return;
+        if (rows_now.len == 0) {
+            if (palette.loaded) palette.model_cursor_init = false;
+            return;
+        }
+        palette.model_cursor_init = false;
+        if (palette.filter_len != 0) return;
+        for (rows_now, 0..) |row, idx| {
+            if (row.marked) {
+                palette.cursor = @intCast(idx);
+                palette.model_reveal = true;
+                return;
+            }
+        }
+    }
 
     pub fn set_provider_filter(
         palette: *Palette,
@@ -1835,6 +1891,7 @@ pub const Palette = struct {
         @memcpy(palette.model_provider_bytes[0..n], filter_text[0..n]);
         palette.model_provider_len = @intCast(n);
         palette.cursor = 0;
+        palette.model_cursor_init = false;
         palette.model_offset = 0;
         palette.model_reveal = true;
     }
@@ -2029,6 +2086,7 @@ pub const Palette = struct {
                 .w(.grow).h(.{ .fixed = hdr_height }).px(.sm).pb(.xs).items_center().gap(.sm)
                 .border(.thin).border_color(.border_variant).overlay_border()
                 .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer hdr.end(ctx);
             _ = try titan.label(ctx, @src(), "Execution & Access Policy", .{
                 .role = .bold,
                 .color = .strong,
@@ -2043,7 +2101,6 @@ pub const Palette = struct {
                     .wrap = .none,
                 });
             }
-            hdr.end(ctx);
         }
         var picked: ?Action = null;
         const line_height = (row_height - 12 * scale) / 2;
@@ -2110,12 +2167,12 @@ pub const Palette = struct {
                 .w(.grow).h(.{ .fixed = foot_height }).px(.sm).pt(.xs).items_center()
                 .border(.thin).border_color(.border_variant).overlay_border()
                 .border_sides(.{ .left = false, .right = false, .bottom = false }));
+            defer foot.end(ctx);
             _ = try titan.label(ctx, @src(), "Sandbox & rules: Settings → Security", .{
                 .role = .small,
                 .color = .faint_text,
                 .wrap = .none,
             });
-            foot.end(ctx);
         }
         const action = picked orelse return null;
         ctx.refresh(@src());
@@ -2150,6 +2207,7 @@ pub const Palette = struct {
         palette.filter_len = @intCast(text_buffer.len);
         if (input.changed) {
             palette.cursor = 0;
+            palette.model_cursor_init = false;
             palette.note_len = 0;
             palette.model_offset = 0;
             palette.model_reveal = true;
@@ -2299,6 +2357,7 @@ pub const Palette = struct {
             if (event.data != .motion) continue;
             if (ctx.match_point(event.data.motion.position, target) == .yes) palette.cursor = index;
         };
+        if (!fav_fired and hit.fired()) palette.cursor = index;
         const lit = palette.cursor == index;
         var tree = elements.open(ctx);
         defer tree.close();
@@ -2549,12 +2608,12 @@ pub const Palette = struct {
                 .bg(.surface)
                 .border(.thin).border_color(.border_variant).overlay_border()
                 .border_sides(.{ .left = false, .right = false, .bottom = false }));
+            defer foot.end(ctx);
             _ = try titan.label(ctx, @src(), "↑↓ navigate · ↵ run · Esc close", .{
                 .role = .small,
                 .color = .faint_text,
                 .wrap = .none,
             });
-            foot.end(ctx);
         }
         const row = picked orelse if (input.submitted and listing.count() > 0)
             listing.at(palette.cursor)
@@ -2668,6 +2727,7 @@ pub const Palette = struct {
         var picked: ?Action = null;
         var buffer: [ROWS_MAX]Row = undefined;
         const listed = palette.rows(status, &buffer);
+        if (palette.level == .models) palette.init_model_cursor(listed);
         const last: u32 = @intCast(listed.len -| 1);
         palette.cursor = @min(palette.cursor, last);
         const line = ctx.metrics.line;
@@ -3241,6 +3301,7 @@ const ThinkingColumn = struct {
     count: u8 = 0,
     current: Thinking,
     read_only: bool,
+    is_active_model: bool = false,
     title: []const u8,
     model_label: []const u8 = "",
     context_window: i64 = 0,
@@ -3314,12 +3375,20 @@ const ThinkingColumn = struct {
             }
         }
 
-        const session_has_model = status.model().len > 0;
-        const is_active_model = inspected_full.len > 0 and
+        const active_model = if (palette.picked_model().len > 0)
+            palette.picked_model()
+        else
+            status.model();
+        const session_has_model = active_model.len > 0;
+        const is_active_model = session_has_model and
+            inspected_full.len > 0 and
+            std.mem.eql(u8, inspected_full, active_model);
+        const is_confirmed_session_model = status.model().len > 0 and
             std.mem.eql(u8, inspected_full, status.model());
         var column: ThinkingColumn = .{
             .current = if (read_only) .adaptive else status.thinking_level(),
             .read_only = read_only,
+            .is_active_model = is_active_model,
             .title = if (session_has_model) title else "Model details",
             .model_label = model_label,
             .context_window = ctx_win,
@@ -3334,7 +3403,9 @@ const ThinkingColumn = struct {
             column.levels[column.count] = level;
             column.count += 1;
         }
-        if (options.count() > 0 and is_active_model and !options.contains(column.current)) {
+        if (options.count() > 0 and is_confirmed_session_model and
+            !options.contains(column.current))
+        {
             column.levels[column.count] = column.current;
             column.count += 1;
         }
@@ -3421,11 +3492,12 @@ const ThinkingColumn = struct {
         const name = @tagName(level);
         const sub = effort_subtitle(level);
         const id = try ctx.make_id(@src(), .{ .number = @backingInt(level) });
+        const disabled = column.read_only or !column.is_active_model;
         const hit = try titan.element.interact(ctx, @src(), id, .{
             .tab = null,
-            .disabled = column.read_only,
+            .disabled = disabled,
         });
-        const on = level == column.current;
+        const on = column.is_active_model and level == column.current;
         const tag = switch (level) {
             inline else => |value| "model_effort_" ++ @tagName(value),
         };
@@ -3433,11 +3505,11 @@ const ThinkingColumn = struct {
         defer tree.close();
         const fill: ColorToken = if (on)
             .selection
-        else if (hit.hovered and !column.read_only)
+        else if (hit.hovered and !disabled)
             .hover
         else
             .none;
-        const ink: ColorToken = if (column.read_only)
+        const ink: ColorToken = if (disabled)
             .faint_text
         else if (on)
             .strong
@@ -3456,7 +3528,7 @@ const ThinkingColumn = struct {
             .child(elements.text(sub).text_role(.small).text_color(.faint_text)
             .whitespace_nowrap()));
         // A draft can save its effective default explicitly, even when it is checked.
-        return hit.fired();
+        return !disabled and hit.fired();
     }
 };
 

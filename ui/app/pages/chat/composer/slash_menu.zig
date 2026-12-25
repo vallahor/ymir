@@ -302,6 +302,7 @@ pub const SlashMenu = struct {
                 .w(.grow).px(.md).pb(.xs).items_center().gap(.sm)
                 .border(.thin).border_color(.border_variant)
                 .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer hdr.end(ctx);
             _ = try titan.label(ctx, @src(), hdr_title, .{
                 .role = .small,
                 .color = .muted,
@@ -313,7 +314,6 @@ pub const SlashMenu = struct {
                 .color = .faint_text,
                 .wrap = .none,
             });
-            hdr.end(ctx);
         }
         for (listed, 0..) |row, index| {
             const selected = index == menu.cursor;

@@ -382,6 +382,7 @@ pub const GrammarCard = struct {
                 .w(.grow).pb(.xs).gap(.sm).items_center()
                 .border(.thin).border_color(.border_variant).overlay_border()
                 .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer hdr.end(ctx);
             _ = try titan.label(ctx, @src(), titan.command.Icon.package.glyph(), .{
                 .icon = .package,
                 .color = .accent_text,
@@ -408,7 +409,6 @@ pub const GrammarCard = struct {
                 .child(elements.text(status_pill).text_role(.small)
                 .text_color(if (miss == 0) .success else .muted).whitespace_nowrap()));
             badge_tree.close();
-            hdr.end(ctx);
         } else {
             _ = try titan.label(ctx, @src(), card.heading(), .{
                 .role = .bold,
@@ -433,6 +433,7 @@ pub const GrammarCard = struct {
                     .key(index).tag("grammar_row").w(.grow).px(.sm).py(.xs).gap(.sm)
                     .items_center().bg(.input).border(.thin).border_color(.border_variant)
                     .overlay_border().rounded(.group));
+                defer row_box.end(ctx);
                 const icon: titan.command.Icon = switch (language.status) {
                     .builtin, .installed => .circle_check,
                     .unknown => .package,
@@ -465,7 +466,6 @@ pub const GrammarCard = struct {
                     .color = .text,
                     .wrap = .none,
                 });
-                row_box.end(ctx);
             } else {
                 _ = try titan.label(ctx, @src(), text, .{
                     .key = .{ .number = @intCast(index) },

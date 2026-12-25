@@ -666,6 +666,13 @@ pub const Composer = struct {
         composer.editing = .none;
         composer.clear_notice();
     }
+    /// True while editing a remote steer/queue row (`key == .none`) needing host cancel.
+    pub fn is_remote_edit(composer: *const Composer) bool {
+        return switch (composer.editing) {
+            .none => false,
+            .queue, .steer => |key| key == .none,
+        };
+    }
 
     /// The text of the user, also while the box shows a queued message or an earlier prompt.
     pub fn own_draft(composer: *const Composer) Images.Draft {
@@ -2405,7 +2412,8 @@ pub const Composer = struct {
             null;
         const has_chips = pixels and composer.footer_first > 0;
         const activated_chip = if (has_chips) try composer.take_chip_activations(ctx) else null;
-        const editing = options.focused and !composer.chip_focused(ctx);
+        const image_focused = composer.image_preview.is_focused(ctx);
+        const editing = options.focused and !composer.chip_focused(ctx) and !image_focused;
         composer.next_chip_target_count = 0;
         const card_id = try ctx.make_id(@src(), .none);
         var card_tree = elements.open(ctx);
@@ -2441,6 +2449,7 @@ pub const Composer = struct {
                 .bg(.surface).fill_override(tokens.badge_accent_bg)
                 .border(.thin).border_color(.border_variant)
                 .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer strip.end(ctx);
             _ = try titan.label(ctx, @src(), edit_label, .{
                 .role = .small,
                 .color = .accent_text,
@@ -2452,11 +2461,13 @@ pub const Composer = struct {
                 .variant = .subtle,
                 .size = .compact,
             })) {
-                composer.end_edit();
+                // Local edits (key != .none) end inline; remote edits (key == .none) defer via
+                // DrawResult.cancel_edit so callers route remote cancel_edit without orphaning
+                // remote_edit state.
+                if (!composer.is_remote_edit()) composer.end_edit();
                 ctx.refresh(@src());
                 cancel_edit_clicked = true;
             }
-            strip.end(ctx);
         }
         // In cells the field box has no padding: the field sits at its top, as over a spacer.
         var field_tree = elements.open(ctx);
@@ -2499,7 +2510,7 @@ pub const Composer = struct {
             .enter(.submit)
             .history_keys(true)
             .focus(if (composer.image_preview.menu != null or composer.attach_open or
-                options.menu_holds_focus)
+                options.menu_holds_focus or image_focused)
                 null
             else
                 editing)

@@ -3897,6 +3897,61 @@ test "composer: edit strip adds height to extent and Cancel button ends edit and
     try testing.expect(screen.ctx.find_tag("composer_edit_strip") == null);
 }
 
+test "composer: edit strip Cancel defers remote edit via DrawResult without ending edit" {
+    const Composer = @import("composer.zig").Composer;
+    const Status = @import("../../../layouts/status/status.zig").Status;
+    const Timeline = @import("ymir_client").timeline.Timeline;
+    const RunError = titan.context.Error || std.mem.Allocator.Error;
+    const Host = struct {
+        composer: Composer = .{},
+        status: Status = .{},
+        timeline: Timeline = .init(gpa),
+        last_cancel_edit: bool = false,
+        pub fn run(self: *@This(), ctx: *Context) RunError!void {
+            const root = try titan.elements.open(ctx).begin_and_close(
+                ctx,
+                titan.elements.div().flex_col().w(.{ .fixed = 800 }).h(.{ .fixed = 300 }),
+            );
+            defer root.end(ctx);
+            const ext = self.composer.extent(ctx, 800, 2);
+            const res = try self.composer.draw(gpa, ctx, .{
+                .status = &self.status,
+                .running = false,
+                .can_find_files = false,
+                .allow_drop = false,
+                .width = 800,
+                .focused = true,
+                .timeline = &self.timeline,
+                .height = ext.height,
+                .visible_lines = ext.visible_lines,
+            });
+            if (res.cancel_edit) self.last_cancel_edit = true;
+        }
+    };
+    var host: Host = .{};
+    defer host.composer.deinit(gpa);
+    defer host.timeline.deinit();
+    host.composer.set_text("saved draft");
+    try host.composer.stash.ensureTotalCapacity(gpa, @import("composer.zig").TEXT_BYTES_MAX);
+    // Remote edit uses key == .none (see queue_link.zig).
+    host.composer.begin_edit(gpa, .{ .steer = .none }, "remote steer text");
+
+    var ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view = Testing.init(gpa, .pixels(.{ .width = 800, .height = 300 }, 1));
+    defer view.deinit();
+
+    _ = try view.settle(ctx, &host);
+    try testing.expect(host.composer.is_remote_edit());
+    try testing.expect(ctx.find_tag("composer_edit_cancel") != null);
+
+    try view.click_tag(ctx, "composer_edit_cancel");
+    _ = try view.settle(ctx, &host);
+    try testing.expect(host.last_cancel_edit);
+    try testing.expectEqual(@import("queue.zig").Editor{ .steer = .none }, host.composer.editing);
+    try testing.expectEqualStrings("remote steer text", host.composer.text());
+}
+
 test "inline_chip: image chip uses rose img_chip_icon token for its icon" {
     const inline_chip = @import("inline_chip.zig");
     var ctx = try Context.create(gpa, .{});

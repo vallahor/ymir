@@ -1232,17 +1232,25 @@ pub const Status = struct {
         for (labels[0..count], values[0..count], 0..) |label, value, index| {
             const key: titan.id.Key = .{ .number = index };
             const row_id = try ctx.make_id(@src(), key);
-            const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow)
-                .h(.{ .fixed = row_height }).items_center());
-            _ = try titan.label(ctx, @src(), label, .{
-                .key = key,
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
-            try titan.spacer(ctx, @src(), .none);
-            _ = try titan.label(ctx, @src(), value, .{ .key = key, .color = .text, .wrap = .none });
-            line.end(ctx);
+            {
+                const line = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(row_id).w(.grow).h(.{ .fixed = row_height }).items_center(),
+                );
+                defer line.end(ctx);
+                _ = try titan.label(ctx, @src(), label, .{
+                    .key = key,
+                    .role = .small,
+                    .color = .faint_text,
+                    .wrap = .none,
+                });
+                try titan.spacer(ctx, @src(), .none);
+                _ = try titan.label(ctx, @src(), value, .{
+                    .key = key,
+                    .color = .text,
+                    .wrap = .none,
+                });
+            }
             if (index == 0) {
                 if (status.context_share()) |share| {
                     const pct: f32 = @floatCast(std.math.clamp(share / 100.0, 0.0, 1.0));

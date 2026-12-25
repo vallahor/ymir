@@ -1964,6 +1964,7 @@ pub const Menu = struct {
                 .w(.grow).px(.sm).pb(.xs).items_center().gap(.sm)
                 .border(.thin).border_color(.border_variant)
                 .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer hdr.end(ctx);
             _ = try titan.label(ctx, @src(), hdr_title, .{
                 .role = .small,
                 .color = .muted,
@@ -1975,7 +1976,6 @@ pub const Menu = struct {
                 .color = .faint_text,
                 .wrap = .none,
             });
-            hdr.end(ctx);
         }
         if (menu.status(listed.len)) |status_text| {
             var tree = elements.open(ctx);

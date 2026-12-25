@@ -3824,3 +3824,133 @@ test "image preview: renders #N/M badge, prev/next buttons, and handles arrow ke
     try testing.expect(!host.preview.shown);
     try testing.expect(!host.pipeline.panel_on);
 }
+
+test "model picker: opens on active model; preview hides checkmark and blocks effort clicks" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    const models: []const wire.ModelInfo = &.{
+        .{
+            .provider = "anthropic",
+            .id = "claude-opus-4-6",
+            .name = "Live Opus",
+            .context_window = 200_000,
+        },
+        .{
+            .provider = "openai-codex",
+            .id = "gpt-5.4",
+            .name = "GPT 5.4",
+            .context_window = 400_000,
+        },
+    };
+    try app.palette.fill(gpa, .{}, .{ .models = models }, &.{});
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "openai-codex/gpt-5.4" } });
+    app.status.set_setting(.{ .key = "thinking", .value = .{ .string = "high" } });
+    try screen.settle();
+
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+
+    // Cursor initializes to active model row 1 (gpt-5.4), exposing xhigh and hiding off.
+    try testing.expectEqual(@as(u32, 1), app.palette.cursor);
+    try testing.expect(screen.ctx.find_tag("model_effort_xhigh") != null);
+    try testing.expect(screen.ctx.find_tag("model_effort_off") == null);
+
+    // Active model's effort row is checked and interactive.
+    const band = try picker_box(&screen, "model_thinking");
+    var has_check = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        if (!band.contains(cmd.box.center())) continue;
+        if (screen.ctx.data.items[@backingInt(cmd.data)].icon == .check) has_check = true;
+    }
+    try testing.expect(has_check);
+    try screen.t.click_tag(screen.ctx, "model_effort_xhigh");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .write_setting = .{ .thinking = .xhigh } }, app.take_intent());
+
+    // Arrow up to preview row 0 (anthropic/claude-opus-4-6) without picking it.
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqual(@as(u32, 0), app.palette.cursor);
+    try testing.expect(screen.ctx.find_tag("model_effort_xhigh") == null);
+    try testing.expect(screen.ctx.find_tag("model_effort_high") != null);
+
+    // Non-active model preview must not draw an active checkmark or emit set_thinking on click.
+    const band2 = try picker_box(&screen, "model_thinking");
+    var preview_has_check = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        if (!band2.contains(cmd.box.center())) continue;
+        if (screen.ctx.data.items[@backingInt(cmd.data)].icon == .check) preview_has_check = true;
+    }
+    try testing.expect(!preview_has_check);
+    try screen.t.click_tag(screen.ctx, "model_effort_high");
+    try screen.settle();
+    try testing.expectEqual(Intent.none, app.take_intent());
+}
+
+test "image preview: keys scope to preview focus, ignore repeat Esc, and yield to overlays" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.images.panel_open(gpa, "/tmp/img_one.png", null, 0);
+    try app.images.panel_open(gpa, "/tmp/img_two.png", null, 0);
+    try app.images.tab_show(gpa, 0);
+    app.composer.image_preview.shown = true;
+    app.panels.hidden.set(.right, false);
+    try screen.settle();
+
+    // Unfocused ImagePreview must not steal ArrowRight or Escape from App.late_keys.
+    screen.ctx.focus = .none;
+    app.panel_maxed = true;
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/tmp/img_one.png", app.images.panel);
+
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!app.panel_maxed);
+    try testing.expect(app.composer.image_preview.shown);
+
+    // Click viewport to give ImagePreview focus -> ArrowRight steps tabs.
+    try screen.t.click_tag(screen.ctx, "image_viewport");
+    try screen.settle();
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/tmp/img_two.png", app.images.panel);
+
+    // When a menu overlay (status.context_open) is above, ImagePreview must not consume keys.
+    app.status.set_setting(.{
+        .key = "model",
+        .value = .{ .string = "anthropic/claude-opus-4-6" },
+    });
+    app.status.update_stats(.{ .context_tokens = 10_000, .context_window = 200_000, .cost = 0.05 });
+    app.status.context_open = true;
+    screen.ctx.refresh(@src());
+    try screen.settle();
+    try screen.t.press_key(.left, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/tmp/img_two.png", app.images.panel);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!app.status.context_open);
+    try testing.expect(app.composer.image_preview.shown);
+
+    // Re-focus ImagePreview: Escape repeat does not close; Escape press closes.
+    try screen.t.click_tag(screen.ctx, "image_viewport");
+    try screen.settle();
+    try screen.t.push(.{ .key = .{ .code = .escape, .action = .repeat } });
+    try screen.settle();
+    try testing.expect(app.composer.image_preview.shown);
+
+    try screen.t.click_tag(screen.ctx, "image_viewport");
+    try screen.settle();
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!app.composer.image_preview.shown);
+    try testing.expect(!app.images.panel_on);
+}
