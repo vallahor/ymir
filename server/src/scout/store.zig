@@ -236,6 +236,9 @@ pub const AstCache = struct {
         map: std.hash_map.Auto(Key, CachedEntry) = .empty,
         stamp_map: std.hash_map.Auto(StampKey, CachedEntry) = .empty,
         bytes_used: usize = 0,
+        /// The live `PinnedCodeIr` values that read this arena; guarded by `pin_mutex`.
+        /// `reset` waits for zero (see `put_with_stamp`).
+        readers: u32 = 0,
 
         fn init(gpa: Allocator) Gen {
             return .{ .arena = .init(gpa) };
@@ -261,6 +264,13 @@ pub const AstCache = struct {
     gens: [2]Gen,
     /// Times `put_with_stamp` swapped generations and dropped the older one (cache churn).
     rotations: u32 = 0,
+    /// The entries of one generation before a rotation (tests make it small).
+    gen_entries_max: u32 = GEN_ENTRIES_MAX,
+    /// Guards `Gen.readers`. Lock order: `rwlock`, then `pin_mutex`; `unpin` takes only
+    /// `pin_mutex`, so a reader always unpins while a writer waits.
+    pin_mutex: std.Io.Mutex = .init,
+    /// Broadcast when the readers of a generation reach zero.
+    pin_released: std.Io.Condition = .init,
     code_ir_mode: CodeIrMode = .on,
     /// `.shadow`: the files whose CodeIr rows were compared with the extractor rows.
     shadow_files: std.atomic.Value(u32) = .init(0),
@@ -272,6 +282,8 @@ pub const AstCache = struct {
     code_ir_lowerings: std.atomic.Value(u32) = .init(0),
     /// `.shadow` and `.on`: the CodeIr buffers read from the disk cache.
     code_ir_disk_hits: std.atomic.Value(u32) = .init(0),
+    /// `.on`: the rows that a `where` pushdown dropped on the CodeIr view, before any row.
+    code_ir_pre_dropped: std.atomic.Value(u32) = .init(0),
 
     pub const Stats = struct {
         entries: u32,
@@ -283,10 +295,15 @@ pub const AstCache = struct {
         shadow_fallbacks: u32 = 0,
         code_ir_lowerings: u32 = 0,
         code_ir_disk_hits: u32 = 0,
+        code_ir_pre_dropped: u32 = 0,
     };
 
     pub fn note_lowering(self: *AstCache) void {
         _ = self.code_ir_lowerings.fetchAdd(1, .monotonic);
+    }
+
+    pub fn note_pre_dropped(self: *AstCache, rows: u32) void {
+        _ = self.code_ir_pre_dropped.fetchAdd(rows, .monotonic);
     }
 
     pub fn note_disk_hit(self: *AstCache) void {
@@ -311,6 +328,9 @@ pub const AstCache = struct {
     }
 
     pub fn deinit(self: *AstCache) void {
+        // A pin lives for one call of its owner, so no pin outlives the cache.
+        assert(self.gens[0].readers == 0);
+        assert(self.gens[1].readers == 0);
         self.gens[0].deinit(self.gpa);
         self.gens[1].deinit(self.gpa);
         self.* = undefined;
@@ -391,6 +411,7 @@ pub const AstCache = struct {
             .shadow_fallbacks = self.shadow_fallbacks.load(.monotonic),
             .code_ir_lowerings = self.code_ir_lowerings.load(.monotonic),
             .code_ir_disk_hits = self.code_ir_disk_hits.load(.monotonic),
+            .code_ir_pre_dropped = self.code_ir_pre_dropped.load(.monotonic),
         };
     }
 
@@ -456,6 +477,109 @@ pub const AstCache = struct {
         return try copy_cached(dst_arena, hit);
     }
 
+    /// A CodeIr buffer read in place, with no copy: its generation is not reset until
+    /// `unpin`. The owner holds it for one call, makes no other `AstCache` call meanwhile,
+    /// and copies out each byte that must stay after `unpin`.
+    pub const PinnedCodeIr = struct {
+        cache: *AstCache,
+        gen: u1,
+        buffer: []align(8) const u8,
+        grammar_hash: u64,
+        schema_hash: u64,
+        complete: bool,
+
+        pub fn unpin(pinned: PinnedCodeIr, io: std.Io) void {
+            const cache = pinned.cache;
+            cache.pin_mutex.lockUncancelable(io);
+            defer cache.pin_mutex.unlock(io);
+            const gen = &cache.gens[pinned.gen];
+            assert(gen.readers > 0);
+            gen.readers -= 1;
+            if (gen.readers == 0) cache.pin_released.broadcast(io);
+        }
+    };
+
+    /// Pins the CodeIr buffer of `key` when it has the grammar and schema hashes; no copy and
+    /// no allocation. Null on a miss, a stale hash or a cancel.
+    pub fn get_code_ir_pinned(
+        self: *AstCache,
+        io: std.Io,
+        key: Key,
+        grammar_hash: u64,
+        schema_hash: u64,
+    ) ?PinnedCodeIr {
+        self.rwlock.lockShared(io) catch return null;
+        defer self.rwlock.unlockShared(io);
+        const cur = self.active;
+        if (self.gens[cur].map.get(key)) |hit| {
+            return self.pin_locked(io, cur, hit, grammar_hash, schema_hash);
+        }
+        const hit = self.gens[1 - cur].map.get(key) orelse return null;
+        return self.pin_locked(io, 1 - cur, hit, grammar_hash, schema_hash);
+    }
+
+    /// `get_code_ir_pinned` by file stamp (no read of the file).
+    pub fn get_code_ir_pinned_by_stamp(
+        self: *AstCache,
+        io: std.Io,
+        stamp_key: StampKey,
+        grammar_hash: u64,
+        schema_hash: u64,
+    ) ?PinnedCodeIr {
+        self.rwlock.lockShared(io) catch return null;
+        defer self.rwlock.unlockShared(io);
+        const cur = self.active;
+        if (self.gens[cur].stamp_map.get(stamp_key)) |hit| {
+            return self.pin_locked(io, cur, hit, grammar_hash, schema_hash);
+        }
+        const hit = self.gens[1 - cur].stamp_map.get(stamp_key) orelse return null;
+        return self.pin_locked(io, 1 - cur, hit, grammar_hash, schema_hash);
+    }
+
+    /// The caller holds `rwlock` shared, so no writer resets `gen` before the pin counts.
+    fn pin_locked(
+        self: *AstCache,
+        io: std.Io,
+        gen: u1,
+        hit: CachedEntry,
+        grammar_hash: u64,
+        schema_hash: u64,
+    ) ?PinnedCodeIr {
+        const ir = switch (hit.entry) {
+            .code_ir => |ir| ir,
+            else => return null,
+        };
+        if (ir.grammar_hash != grammar_hash or ir.schema_hash != schema_hash) return null;
+        self.pin_mutex.lockUncancelable(io);
+        defer self.pin_mutex.unlock(io);
+        self.gens[gen].readers += 1;
+        return .{
+            .cache = self,
+            .gen = gen,
+            .buffer = ir.buffer,
+            .grammar_hash = ir.grammar_hash,
+            .schema_hash = ir.schema_hash,
+            .complete = hit.complete,
+        };
+    }
+
+    fn readers_of(self: *AstCache, io: std.Io, gen: u1) u32 {
+        self.pin_mutex.lockUncancelable(io);
+        defer self.pin_mutex.unlock(io);
+        return self.gens[gen].readers;
+    }
+
+    /// Blocks with no `rwlock` held until `gen` has no reader.
+    fn wait_unpinned(self: *AstCache, io: std.Io, gen: u1) std.Io.Cancelable!void {
+        try self.pin_mutex.lock(io);
+        defer self.pin_mutex.unlock(io);
+        while (self.gens[gen].readers > 0) try self.pin_released.wait(io, &self.pin_mutex);
+    }
+
+    /// The passes of `put_with_stamp` that find the older generation pinned; past it the
+    /// entry is not cached.
+    const ROTATION_WAITS_MAX: u32 = 8;
+
     pub fn put(
         self: *AstCache,
         io: std.Io,
@@ -489,8 +613,29 @@ pub const AstCache = struct {
         defer free_cached(self.gpa, compact);
         const needed = cached_bytes(compact);
         if (needed > GEN_BYTES_MAX / 2) return;
+        // A pinned older generation is not reset: wait for its readers with no lock held,
+        // then take the exclusive lock again and check all again.
+        var waits: u32 = 0;
+        while (waits < ROTATION_WAITS_MAX) : (waits += 1) {
+            const pinned = (try self.insert_locked(io, key, stamp_key, compact, needed)) orelse
+                return;
+            // Skipping cache insert on cancellation is intentional; caller handles stop.
+            self.wait_unpinned(io, pinned) catch return;
+        }
+    }
+
+    /// Inserts `compact` under the exclusive lock. Returns the generation to drop when it is
+    /// pinned: then nothing changed, and the caller waits for its readers.
+    fn insert_locked(
+        self: *AstCache,
+        io: std.Io,
+        key: Key,
+        stamp_key: ?StampKey,
+        compact: CachedEntry,
+        needed: usize,
+    ) Allocator.Error!?u1 {
         // Skipping cache insert on cancellation is intentional; caller handles stop.
-        self.rwlock.lock(io) catch return;
+        self.rwlock.lock(io) catch return null;
         defer self.rwlock.unlock(io);
         var cur = self.active;
         if (self.gens[cur].map.get(key)) |existing| {
@@ -499,11 +644,13 @@ pub const AstCache = struct {
                     try self.gens[cur].stamp_map.put(self.gpa, sk, existing);
                 }
             }
-            return;
+            return null;
         }
-        if (self.gens[cur].map.count() >= GEN_ENTRIES_MAX or
+        if (self.gens[cur].map.count() >= self.gen_entries_max or
             self.gens[cur].bytes_used + needed > GEN_BYTES_MAX)
         {
+            // New pins need `rwlock` shared, so zero readers stays zero until the reset.
+            if (self.readers_of(io, 1 - cur) > 0) return 1 - cur;
             cur = 1 - cur;
             self.active = cur;
             self.rotations +|= 1;
@@ -515,6 +662,7 @@ pub const AstCache = struct {
         if (stamp_key) |sk| {
             try self.gens[cur].stamp_map.put(self.gpa, sk, cached);
         }
+        return null;
     }
 
     /// The string fields of a row type: every `[]const u8` field, found at compile time, so a
