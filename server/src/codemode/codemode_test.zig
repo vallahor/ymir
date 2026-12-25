@@ -20621,3 +20621,38 @@ test "codemode window: bool flags and non-destructive pct column naming" {
     try expect_has(got.text, "alias_pct: 75");
     try expect_has(got.text, "tbl_pct: 25");
 }
+
+test "codemode rename: falls back to row paths when scout qid is absent from handle store" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "dup.zig",
+        .data = "fn alpha() void {}\nfn run() void { alpha(); }\n",
+    });
+
+    const got = try tree.run(
+        \\local refs = {
+        \\  qid = "s3-se",
+        \\  rows = {
+        \\    { path = "dup.zig", line = 1, name = "alpha" },
+        \\    { path = "dup.zig", line = 2, name = "alpha" },
+        \\  },
+        \\}
+        \\local res = refs:rename("alpha_v2", { dry = true })
+        \\return {
+        \\  ok = res.ok,
+        \\  edits = res.edits_applied,
+        \\  files = res.files_changed,
+        \\  written = res.written,
+        \\}
+    );
+    errdefer std.debug.print("rename fallback: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "ok: true");
+    try expect_has(got.text, "edits: 2");
+    try expect_has(got.text, "files: 1");
+    try expect_has(got.text, "written: false");
+}

@@ -4376,6 +4376,28 @@ fn pipe_extract_paths(ev: *Eval, tbl: TableId) LuaFailure!?TableId {
     return if (out_n > 0) out else null;
 }
 
+fn pipe_bind_targets(ev: *Eval, src: TableId, call_tbl: TableId) LuaFailure!bool {
+    const qid_v = value.raw_get_str(&ev.o, src, "qid");
+    const qid = if (qid_v.kind == .string) value.as_str(&ev.o, qid_v) else "";
+    if (qid.len > 0) {
+        if (runner_of(ev).handle_store_const()) |store| {
+            if (store.get(qid) != null) {
+                try set_val(ev, call_tbl, "qid", qid_v);
+                return true;
+            }
+        }
+    }
+    if (try pipe_extract_paths(ev, src)) |paths_t| {
+        try set_val(ev, call_tbl, "paths", value.table_value(paths_t));
+        return true;
+    }
+    if (qid.len > 0) {
+        try set_val(ev, call_tbl, "qid", qid_v);
+        return true;
+    }
+    return false;
+}
+
 fn pipe_is_empty_result(ev: *Eval, tbl: TableId) bool {
     const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
     if (qid_v.kind == .string and value.as_str(&ev.o, qid_v).len > 0) {
@@ -4602,12 +4624,7 @@ fn lua_pipe_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
     } else if (opts_v.kind != .nil) {
         return eval.throw_at_caller(ev, "r:read(opts?): expected an optional options table");
     }
-    const qid_v = value.raw_get_str(&ev.o, self_v.u.t, "qid");
-    if (qid_v.kind == .string and value.as_str(&ev.o, qid_v).len > 0) {
-        try set_val(ev, call_tbl, "qid", qid_v);
-    } else if (try pipe_extract_paths(ev, self_v.u.t)) |paths_t| {
-        try set_val(ev, call_tbl, "paths", value.table_value(paths_t));
-    } else {
+    if (!try pipe_bind_targets(ev, self_v.u.t, call_tbl)) {
         return lib.ret1(ev, try pipe_empty_read(ev));
     }
     return eval.call_value(ev, read_fn, &.{value.table_value(call_tbl)});
@@ -5020,12 +5037,7 @@ fn lua_pipe_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const V
         k = entry.k;
         try value.raw_set(&ev.o, ev.arena, call_tbl, entry.k, entry.v);
     }
-    const qid_v = value.raw_get_str(&ev.o, self_v.u.t, "qid");
-    if (qid_v.kind == .string and value.as_str(&ev.o, qid_v).len > 0) {
-        try set_val(ev, call_tbl, "qid", qid_v);
-    } else if (try pipe_extract_paths(ev, self_v.u.t)) |paths_t| {
-        try set_val(ev, call_tbl, "paths", value.table_value(paths_t));
-    } else {
+    if (!try pipe_bind_targets(ev, self_v.u.t, call_tbl)) {
         return lib.ret1(ev, try pipe_empty_edit(ev, self_v.u.t, "edit"));
     }
     return edit_rows(ev, edit_fn, call_tbl);
@@ -5112,12 +5124,7 @@ fn lua_pipe_rename(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const
     } else if (opts_v.kind != .nil) {
         return eval.throw_at_caller(ev, "r:rename(new_name, opts?): opts must be a table or nil");
     }
-    const qid_v = value.raw_get_str(&ev.o, self_v.u.t, "qid");
-    if (qid_v.kind == .string and value.as_str(&ev.o, qid_v).len > 0) {
-        try set_val(ev, call_tbl, "qid", qid_v);
-    } else if (try pipe_extract_paths(ev, self_v.u.t)) |paths_t| {
-        try set_val(ev, call_tbl, "paths", value.table_value(paths_t));
-    } else {
+    if (!try pipe_bind_targets(ev, self_v.u.t, call_tbl)) {
         return eval.throw_at_caller(
             ev,
             "r:rename(): rows have no \"path\" column and no qid " ++

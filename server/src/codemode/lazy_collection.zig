@@ -2032,7 +2032,17 @@ fn lua_lazy_chain(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
         const direct = ev.o.tables.items(.lazy_plan)[@backingInt(recv.u.t)];
         break :blk if (direct != 0) direct else (store.partial_plans.get(recv.u.t) orelse 0);
     } else 0;
-    if (parent_id == 0 or !store.can_add()) {
+    const is_ast_rename = method == .rename and lib.arg(args, 1).kind == .string;
+    if (is_ast_rename and parent_id != 0 and recv.kind == .table) {
+        try store.force_table(ev, recv.u.t);
+    }
+    if (parent_id == 0 or !store.can_add() or is_ast_rename) {
+        if (is_ast_rename) {
+            if (data_helpers.list_methods(ev)) |methods| {
+                const pipe_fn = value.raw_get_str(&ev.o, methods, "rename");
+                if (pipe_fn.kind == .function) return eval.call_value(ev, pipe_fn, args);
+            }
+        }
         // Fallback to eager helper if called on non-lazy table.
         const eager = value.raw_get_str(&ev.o, ev.globals, @tagName(method));
         if (eager.kind == .function) return eval.call_value(ev, eager, args);
