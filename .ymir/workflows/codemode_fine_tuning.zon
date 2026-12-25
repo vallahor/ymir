@@ -100,6 +100,9 @@
                 \\if m ~= "full" and m ~= "probe_only" and m ~= "verify_only" then
                 \\  return { ok = false, output = "invalid mode (expected full|probe_only|verify_only): " .. m }
                 \\end
+                \\if m == "verify_only" and not ctx.runs.implement then
+                \\  return { ok = false, output = "verify_only mode requires existing='yw_...' run id" }
+                \\end
                 \\local pr = tonumber(args.probe_rounds or "2")
                 \\if not pr or pr < 1 or pr > 10 then
                 \\  return { ok = false, output = "invalid probe_rounds (expected 1..10)" }
@@ -236,7 +239,7 @@
         .{
             .id = "probe_score",
             .kind = .agent,
-            .role = .eval,
+            .role = .investigate,
             .model = "claude-subscription/claude-fable-5-2",
             .effort = .high,
             .worktree = false,
@@ -255,9 +258,9 @@
                 \\Prefer Zig runtime fixes (Bucket 1) over prompt warnings (Bucket 2).
                 \\- If another probe round is needed (round < probe_rounds) to test a tightened
                 \\  candidate vN+1 + 5 fresh tasks, output the updated vN+1 + tasks and call
-                \\  done{status="issues", verdict="fail", summary=...}.
+                \\  done{status="issues", summary=...}.
                 \\- Once converged (or on final round), output the locked Bucket 1/2/3 spec and
-                \\  concrete acceptance criteria, and call done{status="pass", verdict="pass", ...}.
+                \\  concrete acceptance criteria, and call done{status="pass", summary=...}.
             ,
             .task = "Score probe round and produce locked implementation spec (or next candidate vN+1) for:\n{task}\n\nProbe outputs:\n{stage.probe_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
             .next =
