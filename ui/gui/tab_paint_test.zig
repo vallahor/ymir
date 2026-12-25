@@ -1495,7 +1495,9 @@ test "start view paint: Start chat and Start worktree share height and inner pad
                 return .{ c.r, c.g, c.b, c.a };
             }
         }.f;
-        const accent = rgba_bytes(theme.rgba(.accent));
+        const sem_tok = ymui.themes.tokens_of(theme);
+        const primary_fill = rgba_bytes(sem_tok.btn_primary_bg);
+        const primary_border = rgba_bytes(sem_tok.btn_primary_border);
         const input_fill = rgba_bytes(theme.rgba(.input));
         const border_col = rgba_bytes(theme.rgba(.border));
         const d: f32 = @floatFromInt(density);
@@ -1536,7 +1538,7 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         // Same corner radius; primary Start chat uses accent/.ui while secondary Start worktree
         // uses input fill with .small role and a leading git_branch icon (Home Hub redesign).
         try std.testing.expectEqual(chat_r.kind.rectangle.radius, wt_r.kind.rectangle.radius);
-        try std.testing.expectEqual(theme.rgba(.accent), chat_r.kind.rectangle.color);
+        try std.testing.expectEqual(sem_tok.btn_primary_bg, chat_r.kind.rectangle.color);
         try std.testing.expectEqual(theme.rgba(.input), wt_r.kind.rectangle.color);
         try std.testing.expectEqual(
             ymui.metrics.TextRole.ui,
@@ -1548,7 +1550,7 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         );
 
         const chat_label = chat_t.box;
-        const chat_m = try measure_button_insets(image, chat, density, bg, accent, null);
+        const chat_m = try measure_button_insets(image, chat, density, bg, primary_fill, primary_border);
         const wt_m = try measure_button_insets(image, worktree, density, bg, input_fill, border_col);
         // Drawn outer vertical bounds match exactly across both buttons.
         try std.testing.expectEqual(chat_m.outer_top, wt_m.outer_top);
