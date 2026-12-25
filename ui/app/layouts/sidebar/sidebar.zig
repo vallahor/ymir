@@ -214,7 +214,7 @@ const Sizes = struct {
                 s.child_icon = @round(s.child_icon_em * scale * density) / density;
                 s.icon_tile = @max(14, icon_px + 2) * scale;
                 s.subagent_arrow = @max(12, icon_px) * scale;
-                s.subagent_indent = icon_px * scale;
+                s.subagent_indent = (icon_px + 2) * scale;
                 s.tree_line = @max(1, @round(PIXELS.tree_line * density)) / density;
                 break :blk s;
             },
@@ -4766,11 +4766,16 @@ fn draw_session_body(
     defer tree.close();
     var row_el = kit.SideRow.new(id, hit, look).tag(tag)
         .gap(if (ctx.metrics.unit == .pixel) .none else .md);
-    if (selected and ctx.metrics.unit == .pixel) {
+    if (ctx.metrics.unit == .pixel) {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        row_el = row_el.border(.focus).border_color(.accent)
-            .border_override(tokens.accent).overlay_border()
-            .border_sides(.{ .left = true, .right = false, .top = false, .bottom = false });
+        row_el = row_el.rounded(.card);
+        if (selected) {
+            row_el = row_el.bg(.selection).fill_override(tokens.selection)
+                .border(.thin).border_color(.border)
+                .border_override(tokens.border).overlay_border();
+        } else if (hit.hovered) {
+            row_el = row_el.bg(.hover).fill_override(tokens.hover);
+        }
     }
     if (parent_active and !look.hot and !look.cursor) {
         row_el = row_el.bg(.hover);
@@ -4966,13 +4971,13 @@ fn draw_session_body(
     if (show_diff) room -= diff_w;
     const title_room = @max(@as(f32, 0), room);
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
-    const shown = fit_text(ctx, .medium, title_or_id, title_room, &title_buffer);
+    const shown = fit_text(ctx, .ui, title_or_id, title_room, &title_buffer);
     const title_box_id = try ctx.make_id(@src(), .{ .text = session_id });
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
     } else {
         const strong = cursor or selected or status == .unread or hit.hovered;
-        const title = elements.text(shown).text_role(.medium)
+        const title = elements.text(shown).text_role(.ui)
             .text_color(if (strong) .strong else .text).whitespace_nowrap();
         var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
         if (reason.len > 0) {
@@ -5130,7 +5135,7 @@ fn draw_session_body(
     try row.lower(ctx, kit.Gap.w(sizes.row_right - pin_overhang));
     if (hit.hovered and !renaming) {
         const title_clipped = if (ctx.box_of(title_box_id)) |tb|
-            tb.width > 0 and ctx.text_size(.medium, title_or_id).width > tb.width
+            tb.width > 0 and ctx.text_size(.ui, title_or_id).width > tb.width
         else
             false;
         const cut = !std.mem.eql(u8, shown, title_or_id) or title_clipped;
@@ -5735,11 +5740,19 @@ fn draw_child(
     const depth_indent = @as(f32, @floatFromInt(level)) * sizes.subagent_indent;
     // In pixels the icon's center is one indent right of its parent's line (lesson 205); in
     // cells, which draw no lines, the icon starts at the row's room.
+    const parent_rail = tree_trunk_x(sizes, card) + depth_indent;
     const row_left = if (sizes.tree_line > 0)
-        tree_trunk_x(sizes, card) + depth_indent + sizes.subagent_indent - sizes.subagent_arrow / 2
+        parent_rail + sizes.subagent_indent - sizes.subagent_arrow / 2
     else
         sizes.subagent_left + depth_indent + if (card) sizes.card_indent else 0;
-    try row.lower(ctx, kit.Gap.w(row_left));
+    const card_gap: f32 = if (pixels and sizes.tree_line > 0)
+        @min(ctx.metrics.px(4, 0), @max(0, row_left - parent_rail - ctx.metrics.px(4, 0)))
+    else
+        0;
+    const card_left: f32 = if (pixels and sizes.tree_line > 0) parent_rail + card_gap else row_left;
+    const card_pad_left: f32 = if (pixels) @max(0, row_left - card_left) else 0;
+    const card_pad_right: f32 = if (pixels) sizes.row_right else 0;
+    try row.lower(ctx, kit.Gap.w(card_left));
     // The role icon sits on the name line, in the middle of the title (lesson 205); the state
     // line goes under the title. The name line has a fixed place in the row, so the tree
     // lines know the icon's middle.
@@ -5796,6 +5809,10 @@ fn draw_child(
     }
     const column = try elements.open(ctx).begin_and_close(ctx, col_el);
     try kit.Gap.put_h(ctx, @src(), name_top);
+    var pad_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row().w(.grow));
+    if (card_pad_left > 0) try pad_row.lower(ctx, kit.Gap.w(card_pad_left));
+    var content_col = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+        .w(.grow).overflow_x_hidden());
     var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
         .w(.grow).h(.{ .fixed = name_h }).items_center());
     const arrow = try subagent_arrow_icon(ctx, sizes, role_icon, col);
@@ -5910,8 +5927,11 @@ fn draw_child(
         app.spacing.pixels(&ctx.metrics, .run),
         col_width,
     );
+    content_col.end(ctx);
+    if (card_pad_right > 0) try pad_row.lower(ctx, kit.Gap.w(card_pad_right));
+    pad_row.end(ctx);
     column.end(ctx);
-    try row.lower(ctx, kit.Gap.w(sizes.row_right));
+    if (!pixels) try row.lower(ctx, kit.Gap.w(sizes.row_right));
     row.end(ctx);
     // Over the row's fill, and on through the gap below it, clipped to the list viewport.
     try draw_tree_lines(
@@ -5980,8 +6000,20 @@ fn draw_btw(
         .hot = hit.hovered,
         .selected = btw_selected,
     };
-    var line = try tree.begin(ctx, kit.SideRow.new(id, hit, look)
-        .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button).overflow_x_hidden());
+    var btw_el = kit.SideRow.new(id, hit, look)
+        .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button).overflow_x_hidden();
+    if (ctx.metrics.unit == .pixel) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        btw_el = btw_el.rounded(.card);
+        if (btw_selected) {
+            btw_el = btw_el.bg(.selection).fill_override(tokens.selection)
+                .border(.thin).border_color(.border)
+                .border_override(tokens.border).overlay_border();
+        } else if (hit.hovered) {
+            btw_el = btw_el.bg(.hover).fill_override(tokens.hover);
+        }
+    }
+    var line = try tree.begin(ctx, btw_el);
     var btw_buf: [6 + @import("../../pages/chat/Btw.zig").ASKED_BYTES_MAX]u8 = undefined;
     const asked = if (!btw.oracle) app.btw.asked_of(session_id) else "";
     const btw_label: []const u8 = if (asked.len > 0)

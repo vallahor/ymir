@@ -1299,7 +1299,7 @@ test "sidebar subagent tree: lines run from each parent's icon into each child's
     try T.expectApproxEqAbs(sub_row.y, child.y + child.height, 0.01);
     // The first child: one indent right; its parent's line goes on to the second child.
     const sub = try row_icon_box(&s, "child_0_1", .square);
-    try T.expectApproxEqAbs(lead_x + 14, sub.x + sub.width / 2, 0.01);
+    try T.expectApproxEqAbs(lead_x + 16, sub.x + sub.width / 2, 0.01);
     const sub_lines = try tree_lines(&s, "child_0_1", &buffer);
     try T.expectEqual(3, sub_lines.len);
     const on = try line_at(sub_lines, lead_x, sub_row.y + sub_row.height - 0.5);
