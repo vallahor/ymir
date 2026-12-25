@@ -321,7 +321,8 @@ fn node_passes(
             const sub = view.subs[node];
             if (kernel.kind_states[sub] == KIND_UNKNOWN) {
                 const name = materialize.kind_name(view.tags[node], sub);
-                kernel.kind_states[sub] = if (string_passes(predicate, name)) KIND_PASS else KIND_FAIL;
+                const passes = string_passes(predicate, name);
+                kernel.kind_states[sub] = if (passes) KIND_PASS else KIND_FAIL;
             }
             return kernel.kind_states[sub] == KIND_PASS;
         },

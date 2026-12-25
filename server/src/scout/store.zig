@@ -282,6 +282,8 @@ pub const AstCache = struct {
     code_ir_lowerings: std.atomic.Value(u32) = .init(0),
     /// `.shadow` and `.on`: the CodeIr buffers read from the disk cache.
     code_ir_disk_hits: std.atomic.Value(u32) = .init(0),
+    /// `.on`: the rows that a `where` pushdown dropped on the CodeIr view, before any row.
+    code_ir_pre_dropped: std.atomic.Value(u32) = .init(0),
 
     pub const Stats = struct {
         entries: u32,
@@ -293,10 +295,15 @@ pub const AstCache = struct {
         shadow_fallbacks: u32 = 0,
         code_ir_lowerings: u32 = 0,
         code_ir_disk_hits: u32 = 0,
+        code_ir_pre_dropped: u32 = 0,
     };
 
     pub fn note_lowering(self: *AstCache) void {
         _ = self.code_ir_lowerings.fetchAdd(1, .monotonic);
+    }
+
+    pub fn note_pre_dropped(self: *AstCache, rows: u32) void {
+        _ = self.code_ir_pre_dropped.fetchAdd(rows, .monotonic);
     }
 
     pub fn note_disk_hit(self: *AstCache) void {
@@ -404,6 +411,7 @@ pub const AstCache = struct {
             .shadow_fallbacks = self.shadow_fallbacks.load(.monotonic),
             .code_ir_lowerings = self.code_ir_lowerings.load(.monotonic),
             .code_ir_disk_hits = self.code_ir_disk_hits.load(.monotonic),
+            .code_ir_pre_dropped = self.code_ir_pre_dropped.load(.monotonic),
         };
     }
 

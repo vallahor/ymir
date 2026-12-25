@@ -1640,7 +1640,9 @@ fn run_batch_parallel(
                             shared.oom.store(true, .release);
                             return;
                         };
-                        if (buffer) |held| {
+                        if (buffer) |fetched| {
+                            defer release_fetched(fetched, shared.scout.io);
+                            const held = fetched.buffer;
                             for (PRESCAN_ENTITIES, 0..) |ent, bit| {
                                 const bm = @as(u8, 1) << @intCast(bit);
                                 if ((missing_mask & bm) == 0) continue;
@@ -1653,6 +1655,7 @@ fn run_batch_parallel(
                                     .{},
                                     false,
                                     false,
+                                    .{ .pinned = fetched.pin != null },
                                 ) catch {
                                     shared.oom.store(true, .release);
                                     return;
@@ -2937,6 +2940,8 @@ const FileScanContext = struct {
     zone_want: ZoneWant = .{},
     /// True: ungrouped pure `:count()` with no row filters; `Zone.counts` answers directly.
     pure_zone_count: bool = false,
+    /// The `where` terms that the CodeIr scan checks before it makes rows.
+    pushdown: CodeIrPushdown = .{},
 };
 
 /// The `where` terms that the `Zone` of a CodeIr buffer answers with no read of its nodes
@@ -3149,6 +3154,9 @@ const FileScan = union(enum) {
 const FileScanOut = struct {
     scan: FileScan,
     complete: bool = true,
+    /// The rows that the CodeIr pushdown dropped before they were made; each one fails the
+    /// `where`, so the gate counts it in `dropped`.
+    pre_dropped: u32 = 0,
 };
 
 /// Parses `src` once and reads the entity's items and the enclosing definitions from that
@@ -3481,14 +3489,28 @@ fn code_ir_buffer(
     src: scout_query.Source,
     builtin: grammars.Builtin,
     stop: Stop,
-) Allocator.Error!?[]align(8) const u8 {
-    const fetched = (try code_ir_fetch(scout, arena, plan, parser, src, builtin, stop)) orelse
-        return null;
-    return fetched.buffer;
+) Allocator.Error!?CodeIrFetched {
+    return code_ir_fetch(scout, arena, plan, parser, src, builtin, stop);
 }
 
 const CodeIrOrigin = enum { memory, disk, lowered };
-const CodeIrFetched = struct { buffer: []align(8) const u8, origin: CodeIrOrigin };
+const CodeIrFetched = struct {
+    buffer: []align(8) const u8,
+    origin: CodeIrOrigin,
+    /// A memory hit: `buffer` is the cache's own bytes, read in place until `release`. The
+    /// holder makes no other `AstCache` call before `release`.
+    pin: ?Store.AstCache.PinnedCodeIr = null,
+};
+
+fn note_pre_dropped(scout: *Scout, rows: u32) void {
+    if (rows == 0) return;
+    const store = scout.store orelse return;
+    store.ast_cache.note_pre_dropped(rows);
+}
+
+fn release_fetched(fetched: CodeIrFetched, io: std.Io) void {
+    if (fetched.pin) |pinned| pinned.unpin(io);
+}
 
 /// The disk record of a file: by its stamp (no hash of the content), then by its content.
 /// The disk cache checks a record before it gives it.
@@ -3565,16 +3587,11 @@ fn code_ir_fetch_buffer(
     const identity = plan.identity(scout, src.path, builtin);
     const file_hash = Store.AstCache.make_file_hash(src.path, src.data);
     const key = file_hash.for_code_ir(identity.grammar_hash, identity.schema_hash);
-    if (try store.ast_cache.get_copy(scout.io, arena, key)) |hit| {
-        // A key collision with other hashes or another entry kind is a miss, not a panic.
-        switch (hit.entry) {
-            .code_ir => |ir| {
-                const same = ir.grammar_hash == identity.grammar_hash and
-                    ir.schema_hash == identity.schema_hash;
-                if (same) return .{ .buffer = ir.buffer, .origin = .memory };
-            },
-            else => {},
-        }
+    // A key collision with other hashes or another entry kind is a miss, not a panic.
+    const grammar_hash = identity.grammar_hash;
+    const schema_hash = identity.schema_hash;
+    if (store.ast_cache.get_code_ir_pinned(scout.io, key, grammar_hash, schema_hash)) |pinned| {
+        return .{ .buffer = pinned.buffer, .origin = .memory, .pin = pinned };
     }
     if (store.disk_cache) |cache| {
         const path_hash = file_hash.path_hash;
@@ -3691,6 +3708,7 @@ pub const CodeIrWarmer = struct {
         const fetched = code_ir_fetch(scout, arena, self.plan, parser, src, builtin, stop) catch
             return .failed;
         const result = fetched orelse return .skipped;
+        release_fetched(result, scout.io);
         return switch (result.origin) {
             .memory, .disk => .cached,
             .lowered => .lowered,
@@ -3764,7 +3782,12 @@ pub const CodeIrSource = struct {
         // A fetch error (no memory, a stop) falls back to the parse of the caller.
         const fetched = fetch catch return null;
         const result = fetched orelse return null;
-        return result.buffer;
+        defer release_fetched(result, self.scout.io);
+        if (result.pin == null) return result.buffer;
+        // The graph keeps the buffer after this call: copy the pinned bytes to its arena.
+        const copy = arena.alignedAlloc(u8, .@"8", result.buffer.len) catch return null;
+        @memcpy(copy, result.buffer);
+        return copy;
     }
 };
 
@@ -3780,6 +3803,7 @@ fn code_ir_scan(
     zone_want: ZoneWant,
     pure_zone_count: bool,
     without_content: bool,
+    options: CodeIrScanOptions,
 ) Allocator.Error!?ScanCache.BatchScan {
     const view: code_ir.CodeIr.View = .init(buffer);
     const flags = view.header_flags();
@@ -3804,11 +3828,150 @@ fn code_ir_scan(
         .content = src.data,
         .without_content = without_content,
     };
-    const scan = code_ir_rows(arena, view, source, entity) catch |err| switch (err) {
+    const pinned: ?[]const u8 = if (options.pinned) buffer else null;
+    const nodes: ?[]const u32 = if (options.pre_dropped) |pre_dropped| nodes: {
+        const pushdown = options.pushdown;
+        if (pushdown.predicates.len == 0) break :nodes null;
+        const tag = entity_tag(entity);
+        const survivors = (try code_ir_pushdown_nodes(arena, view, source, tag, pushdown)) orelse
+            break :nodes null;
+        const total = view.header.zone.counts[@backingInt(tag)];
+        pre_dropped.* = total - @as(u32, @intCast(survivors.len));
+        break :nodes survivors;
+    } else null;
+    const scan = code_ir_rows(arena, view, source, entity, nodes, pinned) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         error.SourceMismatch => return null,
     };
     return .{ .scan = scan, .complete = complete };
+}
+
+const CodeIrScanOptions = struct {
+    /// True: the buffer is pinned in the cache; the rows copy their strings out of it.
+    pinned: bool = false,
+    pushdown: CodeIrPushdown = .{},
+    /// Out: the rows that `pushdown` dropped. Null: no pushdown.
+    pre_dropped: ?*u32 = null,
+};
+
+/// The `where` terms that `code_ir_scan` checks on the view, so that it makes only the rows
+/// that can pass (design §7). Each dropped row fails the full `where` too.
+const CodeIrPushdown = struct {
+    predicates: []const code_ir.query_eval.Predicate = &.{},
+    /// A row that passes holds one of these names (`eq` or `one_of` on a filter column).
+    needles: []const []const u8 = &.{},
+};
+
+/// The nodes whose rows can pass `pushdown`; null: check the rows (a source mismatch).
+fn code_ir_pushdown_nodes(
+    arena: Allocator,
+    view: code_ir.CodeIr.View,
+    source: code_ir.materialize.SourceView,
+    tag: code_ir.CodeIr.Tag,
+    pushdown: CodeIrPushdown,
+) Allocator.Error!?[]const u32 {
+    const query_eval = code_ir.query_eval;
+    if (query_eval.fuse_excludes(view, pushdown.needles)) return &.{};
+    return query_eval.select(arena, view, source, tag, pushdown.predicates, null) catch |err|
+        switch (err) {
+            error.OutOfMemory => |oom| return oom,
+            error.SourceMismatch, error.TooManyPredicates, error.Unsupported => return null,
+        };
+}
+
+/// The view column of a `where` slot of `entity`; null: no column has the row meaning.
+fn pushdown_column(entity: RepoEntity, slot: u8) ?code_ir.query_eval.Column {
+    const names = entity_slot_names(entity) orelse return null;
+    const Column = code_ir.query_eval.Column;
+    const by_name: std.StaticStringMap(Column) = .initComptime(.{
+        .{ "line", .line },
+        .{ "end_line", .end_line },
+        .{ "name", .name },
+        .{ "target", .name },
+        .{ "alias", .alias },
+        .{ "kind", .kind },
+        .{ "callee", .callee },
+        .{ "resolved_callee", .resolved_callee },
+        .{ "test_block", .test_block },
+    });
+    if (slot >= names.len) return null;
+    return by_name.get(names[slot]);
+}
+
+/// The pushdown of `compiled`: only for a gate that drops and counts each row that fails
+/// (`drop_immediately`), so a row dropped on the view counts the same in `gate.dropped`.
+fn code_ir_pushdown_of(
+    arena: Allocator,
+    entity: RepoEntity,
+    compiled: ?CompiledWhere,
+    drop_immediately: bool,
+    name_filter: universal.NameFilter,
+    ast_filtered: bool,
+) Allocator.Error!CodeIrPushdown {
+    const query_eval = code_ir.query_eval;
+    const cw = compiled orelse return .{};
+    if (!drop_immediately or ast_filtered or !is_code_ir_entity(entity)) return .{};
+    // A name filter drops rows before the gate with no count: keep `gate.dropped` exact.
+    if ((entity == .calls or entity == .refs) and name_filter.active()) return .{};
+    const tag = entity_tag(entity);
+    const predicates = try arena.alloc(query_eval.Predicate, query_eval.PREDICATES_MAX);
+    var count: u32 = 0;
+    var needles: []const []const u8 = &.{};
+    for (cw.clauses[0..cw.len]) |clause| {
+        if (count == predicates.len) break;
+        const column = pushdown_column(entity, clause.slot) orelse continue;
+        const op: query_eval.Op = switch (clause.op) {
+            inline else => |tag_op| @field(query_eval.Op, @tagName(tag_op)),
+        };
+        switch (op) {
+            // A `Matcher` is not shared with the scan workers.
+            .match_re, .not_match_re => continue,
+            // The gate searches with `fast_find`: an empty needle stays with the gate.
+            .contains, .not_contains, .icontains, .not_icontains => {
+                if (clause.str.len == 0) continue;
+            },
+            else => {},
+        }
+        const predicate: query_eval.Predicate = .{
+            .column = column,
+            .op = op,
+            .str = clause.str,
+            .int = clause.int,
+            .boolean = clause.boolean,
+            .str_set = clause.str_set,
+        };
+        if (!query_eval.supports(tag, predicate)) continue;
+        predicates[count] = predicate;
+        count += 1;
+        if (needles.len > 0) continue;
+        if (column != .name and column != .alias) continue;
+        needles = try pushdown_needles(arena, predicate);
+    }
+    return .{ .predicates = predicates[0..count], .needles = needles };
+}
+
+/// The names of which a row that passes `predicate` holds one; empty: any name.
+fn pushdown_needles(
+    arena: Allocator,
+    predicate: code_ir.query_eval.Predicate,
+) Allocator.Error![]const []const u8 {
+    switch (predicate.op) {
+        .eq_str => {
+            const one = try arena.alloc([]const u8, 1);
+            one[0] = predicate.str;
+            return one;
+        },
+        .in_str_set => {
+            const set = predicate.str_set.?;
+            if (set.count() > code_ir.query_eval.FUSE_PROBES_MAX) return &.{};
+            const names = try arena.alloc([]const u8, set.count());
+            var it = set.keyIterator();
+            var index: usize = 0;
+            while (it.next()) |name| : (index += 1) names[index] = name.*;
+            return names;
+        },
+        else => return &.{},
+    }
 }
 fn approx_rule_active(rule: import_config.ApproxRule) bool {
     return rule.line_comments.len > 0 or
@@ -3849,19 +4012,12 @@ fn code_ir_approx_scan(
         .stamp = st,
     } else null;
 
-    var held_buf: ?[]align(8) const u8 = null;
-    if (try store.ast_cache.get_copy(scout.io, arena, key)) |hit| {
-        switch (hit.entry) {
-            .code_ir => |ir| {
-                if (ir.grammar_hash == identity.grammar_hash and
-                    ir.schema_hash == identity.schema_hash)
-                {
-                    held_buf = ir.buffer;
-                }
-            },
-            else => {},
-        }
-    }
+    const grammar_hash = identity.grammar_hash;
+    const schema_hash = identity.schema_hash;
+    // A pinned buffer makes no put below: the puts run only when `held_buf` is null.
+    const pinned = store.ast_cache.get_code_ir_pinned(scout.io, key, grammar_hash, schema_hash);
+    defer if (pinned) |held| held.unpin(scout.io);
+    var held_buf: ?[]align(8) const u8 = if (pinned) |held| held.buffer else null;
     if (held_buf == null) {
         if (store.disk_cache) |cache| {
             if (try code_ir_disk_get(cache, arena, file_hash.path_hash, src, identity)) |buf| {
@@ -3920,6 +4076,7 @@ fn code_ir_approx_scan(
         zone_want,
         pure_zone_count,
         false,
+        .{ .pinned = pinned != null },
     );
 }
 
@@ -3966,23 +4123,89 @@ fn code_ir_fuse_excludes(
     }
 }
 
+/// The rows of `entity` from `view`: of all its nodes, or of `nodes` only (late
+/// materialization). With `pinned` (the cache's own buffer), each row string that points into
+/// it is copied to `arena`, so the rows stay valid after the unpin.
 fn code_ir_rows(
     arena: Allocator,
     view: code_ir.CodeIr.View,
     source: code_ir.materialize.SourceView,
     entity: RepoEntity,
+    nodes: ?[]const u32,
+    pinned: ?[]const u8,
 ) code_ir.materialize.Error!FileScan {
-    assert(is_code_ir_entity(entity));
-    const materialize = code_ir.materialize;
     return switch (entity) {
-        .symbols => .{ .symbols = try materialize.symbols(arena, view, source) },
-        .calls => .{ .calls = try materialize.calls(arena, view, source) },
-        .imports => .{ .imports = try materialize.imports(arena, view, source) },
-        .refs => .{ .refs = try materialize.refs(arena, view, source) },
-        .strings => .{ .strings = try materialize.strings(arena, view, source) },
-        .comments => .{ .comments = try materialize.comments(arena, view, source) },
+        .symbols => .{ .symbols = try code_ir_rows_of(.def, arena, view, source, nodes, pinned) },
+        .calls => .{ .calls = try code_ir_rows_of(.call, arena, view, source, nodes, pinned) },
+        .imports => .{ .imports = try code_ir_rows_of(.import, arena, view, source, nodes, pinned) },
+        .refs => .{ .refs = try code_ir_rows_of(.ref, arena, view, source, nodes, pinned) },
+        .strings => .{ .strings = try code_ir_rows_of(.string, arena, view, source, nodes, pinned) },
+        .comments => .{
+            .comments = try code_ir_rows_of(.comment, arena, view, source, nodes, pinned),
+        },
         else => unreachable,
     };
+}
+
+fn code_ir_rows_of(
+    comptime tag: code_ir.CodeIr.Tag,
+    arena: Allocator,
+    view: code_ir.CodeIr.View,
+    source: code_ir.materialize.SourceView,
+    nodes: ?[]const u32,
+    pinned: ?[]const u8,
+) code_ir.materialize.Error![]code_ir.materialize.RowOf(tag) {
+    const materialize = code_ir.materialize;
+    const rows = if (nodes) |listed|
+        try materialize.rows_at(tag, arena, view, source, listed)
+    else switch (tag) {
+        .def => try materialize.symbols(arena, view, source),
+        .call => try materialize.calls(arena, view, source),
+        .import => try materialize.imports(arena, view, source),
+        .ref => try materialize.refs(arena, view, source),
+        .string => try materialize.strings(arena, view, source),
+        .comment => try materialize.comments(arena, view, source),
+        else => comptime unreachable,
+    };
+    if (pinned) |bytes| try detach_rows(materialize.RowOf(tag), arena, rows, bytes);
+    return rows;
+}
+
+fn holds_pointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .optional => |optional| holds_pointer(optional.child),
+        .array => |array| holds_pointer(array.child),
+        .@"struct" => |info| for (info.field_types) |field| {
+            if (holds_pointer(field)) break true;
+        } else false,
+        .@"union" => true,
+        else => false,
+    };
+}
+
+/// Copies each string of `rows` that points into `buffer` to `arena`.
+fn detach_rows(
+    comptime Item: type,
+    arena: Allocator,
+    rows: []Item,
+    buffer: []const u8,
+) Allocator.Error!void {
+    const fields = @typeInfo(Item).@"struct";
+    const lo = @intFromPtr(buffer.ptr);
+    for (rows) |*row| {
+        inline for (fields.field_names, fields.field_types) |name, T| {
+            if (T == []const u8) {
+                const value = @field(row, name);
+                const at = @intFromPtr(value.ptr);
+                if (value.len > 0 and at >= lo and at < lo + buffer.len) {
+                    @field(row, name) = try arena.dupe(u8, value);
+                }
+            } else if (comptime holds_pointer(T)) {
+                @compileError("detach_rows: a row field of this type can point into the buffer");
+            }
+        }
+    }
 }
 
 /// `.shadow`: a lowering of the parsed file, not cached, owned by `plan.gpa`; null: refused
@@ -4021,7 +4244,8 @@ fn code_ir_compare(
         ),
         else => return,
     };
-    const hit = (try code_ir_scan(arena, buffer, entity, src, .{}, .{}, false, false)) orelse {
+    const scanned = code_ir_scan(arena, buffer, entity, src, .{}, .{}, false, false, .{});
+    const hit = (try scanned) orelse {
         store.ast_cache.note_fallback();
         return;
     };
@@ -4114,7 +4338,7 @@ fn scan_file(
     }
     if (context.code_ir) |plan| {
         if (plan.mode == .on and is_code_ir_entity(context.entity)) {
-            const buffer = try code_ir_buffer(
+            const fetched = try code_ir_buffer(
                 context.scout,
                 arena,
                 plan,
@@ -4123,21 +4347,30 @@ fn scan_file(
                 task.builtin,
                 context.stop,
             );
-            if (buffer) |held| {
+            if (fetched) |held| {
+                // Released before the parse below, which may put into the cache.
+                defer release_fetched(held, context.scout.io);
                 const filter = context.name_filter;
+                var pre_dropped: u32 = 0;
                 if (try code_ir_scan(
                     arena,
-                    held,
+                    held.buffer,
                     context.entity,
                     src,
                     filter,
                     context.zone_want,
                     context.pure_zone_count,
                     false,
+                    .{
+                        .pinned = held.pin != null,
+                        .pushdown = context.pushdown,
+                        .pre_dropped = &pre_dropped,
+                    },
                 )) |hit| {
                     return .{
                         .scan = try filter_cached_scan(arena, hit.scan, filter),
                         .complete = hit.complete,
+                        .pre_dropped = pre_dropped,
                     };
                 }
             }
@@ -5574,6 +5807,7 @@ pub const LateFiles = struct {
         needs_content: bool,
         zone_want: ZoneWant,
         pure_zone_count: bool,
+        pushdown: CodeIrPushdown,
     ) Allocator.Error!?FileScanOut {
         const store = scout.store orelse return null;
         const key = stamp_key(scout, entity, source, name_filter.active()) orelse return null;
@@ -5592,31 +5826,30 @@ pub const LateFiles = struct {
                     .path_hash = key.path_hash,
                     .stamp = key.stamp,
                 };
-                if (try store.ast_cache.get_copy_by_stamp(scout.io, arena, cir_key)) |hit| {
-                    switch (hit.entry) {
-                        .code_ir => |ir| {
-                            const same = ir.grammar_hash == identity.grammar_hash and
-                                ir.schema_hash == identity.schema_hash;
-                            if (same) {
-                                if (try code_ir_scan(
-                                    arena,
-                                    ir.buffer,
-                                    entity,
-                                    source,
-                                    name_filter,
-                                    zone_want,
-                                    pure_zone_count,
-                                    true,
-                                )) |scanned| {
-                                    return .{
-                                        .scan = try filter_cached_scan(arena, scanned.scan, name_filter),
-                                        .complete = scanned.complete,
-                                    };
-                                }
-                            }
-                        },
-                        else => {},
-                    }
+                const pinned = store.ast_cache.get_code_ir_pinned_by_stamp(
+                    scout.io,
+                    cir_key,
+                    identity.grammar_hash,
+                    identity.schema_hash,
+                ) orelse return null;
+                defer pinned.unpin(scout.io);
+                var pre_dropped: u32 = 0;
+                if (try code_ir_scan(
+                    arena,
+                    pinned.buffer,
+                    entity,
+                    source,
+                    name_filter,
+                    zone_want,
+                    pure_zone_count,
+                    true,
+                    .{ .pinned = true, .pushdown = pushdown, .pre_dropped = &pre_dropped },
+                )) |scanned| {
+                    return .{
+                        .scan = try filter_cached_scan(arena, scanned.scan, name_filter),
+                        .complete = scanned.complete,
+                        .pre_dropped = pre_dropped,
+                    };
                 }
             }
         }
@@ -5796,7 +6029,12 @@ pub const ScanPrefetch = struct {
     /// The scan loop's own parser; used only while no worker runs.
     main_parser: universal.ReusedParser = .{},
 
-    const Slot = struct { ready: bool, result: FileScan, complete: bool = true };
+    const Slot = struct {
+        ready: bool,
+        result: FileScan,
+        complete: bool = true,
+        pre_dropped: u32 = 0,
+    };
 
     pub fn init(worker_count: u32) ScanPrefetch {
         assert(worker_count >= 1 and worker_count <= SCAN_THREADS_MAX);
@@ -5930,6 +6168,7 @@ pub const ScanPrefetch = struct {
                 .ready = true,
                 .result = result.scan,
                 .complete = result.complete,
+                .pre_dropped = result.pre_dropped,
             };
         }
     }
@@ -6101,6 +6340,16 @@ fn scan_entity(
         stream_distinct_opt != null and
         stream_distinct_opt.?.is_pure_zone_count();
     const needs_content = if (pure_zone_count) false else query_needs_source_content(entity, obj);
+    const is_aggregate_query = obj.get("group") != null or obj.get("agg") != null;
+    const compiled_where = try CompiledWhere.compile(arena, entity, where_prefilter);
+    const pushdown: CodeIrPushdown = if (scan_code_ir != null) try code_ir_pushdown_of(
+        arena,
+        entity,
+        compiled_where,
+        is_aggregate_query,
+        scan_name_filter,
+        ast_inside.len > 0 or ast_not_inside.len > 0,
+    ) else .{};
     const file_context: FileScanContext = .{
         .scout = scout,
         .entity = entity,
@@ -6112,13 +6361,13 @@ fn scan_entity(
         .code_ir = scan_code_ir,
         .zone_want = zone_want,
         .pure_zone_count = pure_zone_count,
+        .pushdown = pushdown,
     };
     var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
     defer prefetch.deinit();
-    const is_aggregate_query = obj.get("group") != null or obj.get("agg") != null;
     var gate: RowGate = .{
         .where = where_prefilter,
-        .compiled_where = try CompiledWhere.compile(arena, entity, where_prefilter),
+        .compiled_where = compiled_where,
         .drop_immediately = is_aggregate_query,
         .stream_distinct = if (stream_distinct_opt != null) &stream_distinct_opt.? else null,
     };
@@ -6351,6 +6600,7 @@ fn scan_entity(
                     needs_content,
                     zone_want,
                     pure_zone_count,
+                    file_context.pushdown,
                 );
             };
             if (stored) |held| if (files_parsed < parses_max) {
@@ -6361,6 +6611,8 @@ fn scan_entity(
                     truncated_count += 1;
                     if (truncated_files.items.len < 16) try truncated_files.append(arena, src.path);
                 }
+                gate.dropped += held.pre_dropped;
+                note_pre_dropped(scout, held.pre_dropped);
                 try append_scan_rows(arena, &rows, &scratch_row, &gate, held.scan, &modules, true);
                 continue;
             };
@@ -6806,7 +7058,11 @@ fn scan_entity(
             }
             if (found) |held| {
                 if (held.ready) break :scanned .{
-                    FileScanOut{ .scan = held.result, .complete = held.complete },
+                    FileScanOut{
+                        .scan = held.result,
+                        .complete = held.complete,
+                        .pre_dropped = held.pre_dropped,
+                    },
                     true,
                 };
             }
@@ -6817,6 +7073,8 @@ fn scan_entity(
             };
         };
         const scanned = scanned_out.scan;
+        gate.dropped += scanned_out.pre_dropped;
+        note_pre_dropped(scout, scanned_out.pre_dropped);
         if (!scanned_out.complete) {
             truncated_count += 1;
             if (truncated_files.items.len < 16) try truncated_files.append(arena, src.path);

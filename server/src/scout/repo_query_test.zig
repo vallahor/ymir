@@ -4824,3 +4824,113 @@ test "repo_query: grammar-less language lowers through CodeIr approximate fronte
     try std.testing.expect(std.mem.find(u8, custom_defs.text, "ignored_comment") == null);
     try std.testing.expect(std.mem.find(u8, custom_defs.text, "approximate fallback") != null);
 }
+
+test "repo_query: CodeIr where pushdown and pinned buffers match off mode" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for (pushdown_cases) |case| try expect_pushdown_parity(a, case.query, case.pushdown);
+}
+
+/// The CodeIr results of `query` equal `.off`, on a fresh fixture (no rows cached by an
+/// earlier query), cold and warm; `pushdown` tells if the view dropped rows before the gate.
+/// The queries with no name filter take the prescan, which makes and caches all rows.
+fn expect_pushdown_parity(a: Allocator, query: []const u8, pushdown: bool) !void {
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "z/fns.zig",
+        \\const std = @import("std");
+        \\pub fn alpha() void {
+        \\    beta();
+        \\}
+        \\pub fn beta() void {}
+        \\pub fn alphabet() u32 {
+        \\    alpha();
+        \\    return 1;
+        \\}
+        \\test "alpha" {
+        \\    alpha();
+        \\}
+        \\
+    );
+    try TestFixture.write_file(fx.tmp.dir, "z/box.zig",
+        \\const fns = @import("fns.zig");
+        \\pub const Box = struct { x: u32 };
+        \\pub fn make() Box {
+        \\    fns.alpha();
+        \\    return Box{ .x = 1 };
+        \\}
+        \\test "box" {
+        \\    _ = Box{ .x = 1 };
+        \\}
+        \\
+    );
+
+    const cache = &fx.scout.store.?.ast_cache;
+    cache.code_ir_mode = .off;
+    const off_res = try run_repo_query(&fx.scout, a, query, true);
+    try std.testing.expect(!off_res.failed);
+    const off_facts = try result_facts(a, off_res.details_json);
+    cache.code_ir_mode = .on;
+    // Cold lowers each file; warm reads the pinned cache buffers in place.
+    for (0..2) |_| {
+        cache.code_ir_pre_dropped.store(0, .monotonic);
+        const on_res = try run_repo_query(&fx.scout, a, query, true);
+        try std.testing.expect(!on_res.failed);
+        try std.testing.expectEqualStrings(off_facts, try result_facts(a, on_res.details_json));
+        const pre_dropped = cache.code_ir_pre_dropped.load(.monotonic);
+        if (pushdown != (pre_dropped > 0)) {
+            std.debug.print("pushdown={} pre_dropped={d}: {s}\n", .{ pushdown, pre_dropped, query });
+            return error.TestPushdownMismatch;
+        }
+    }
+}
+
+const PushdownCase = struct { query: []const u8, pushdown: bool };
+const pushdown_cases = [_]PushdownCase{
+    .{ .query =
+    \\{"from":"symbols","path":"z","where":{"name":"alpha"},"agg":{"n":"count"}}
+    , .pushdown = true },
+    .{ .query =
+    \\{"from":"symbols","path":"z","where":{"name":"alpha"},"group":"kind",
+    ++
+        \\"agg":{"n":"count","files":"count_distinct(path)"}}
+    , .pushdown = true },
+    .{ .query =
+    \\{"from":"symbols","path":"z","where":{"name":"alpha"}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"refs","path":"z","where":{"test_block":false,"kind":"use",
+    ++
+        \\"name":{"one_of":["Box","beta","alpha"]}},"group":"name",
+    ++
+        \\"agg":{"n":"count","files":"count_distinct(path)"}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"symbols","path":"z","where":{"kind":"function","line":{"gt":2}},
+    ++
+        \\"agg":{"n":"count"}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"symbols","path":"z","where":{"kind":"function","line":{"gt":2}}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"symbols","path":"z","where":{"name":{"prefix":"al"}},"group":"kind",
+    ++
+        \\"agg":{"n":"count"}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"symbols","path":"z","where":{"test_block":true},"agg":{"n":"count"}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"imports","path":"z","where":{"target":"std"},"agg":{"n":"count"}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"refs","path":"z","agg":{"n":"count"}}
+    , .pushdown = false },
+    .{ .query =
+    \\{"from":"ast","path":"z","lang":"zig",
+    ++
+        \\"match":"(call_expression function: (identifier) @f (#eq? @f \"alpha\"))"}
+    , .pushdown = false },
+};
