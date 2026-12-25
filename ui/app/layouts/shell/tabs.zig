@@ -335,11 +335,39 @@ pub fn draw_center_tabs(
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const bar_h = state.height(ctx);
     const tab_h = ctx.metrics.px(26, 1);
+    const bar_id = try ctx.make_id(@src(), .none);
+    const bar_w = if (ctx.box_of(bar_id)) |b| b.width else ctx.metrics.size.width;
+    const last_bar_w = try ctx.state(f32, bar_id, 0, -1);
+    if (last_bar_w.* != bar_w) {
+        last_bar_w.* = bar_w;
+        ctx.refresh(@src());
+    }
+    const bar_pad_x: f32 = @floatFromInt(ctx.metrics.space(.md) * 2);
+    const bar_gap = ctx.metrics.gap(.sm);
+    const tab_pad_x: f32 = @floatFromInt(ctx.metrics.space(.md) * 2);
+    const tab_gap = ctx.metrics.gap(.toolbar_pad);
+    const icon_w = ctx.metrics.px(14, 1);
+    const close_side = ctx.metrics.px(16, 1);
+    var util_w: f32 = 0;
+    var util_it = state.open.iterator();
+    while (util_it.next()) |tab| {
+        util_w += tab_pad_x + icon_w + tab_gap + ctx.text_size(.small, tab.label()).width +
+            tab_gap + close_side + bar_gap;
+    }
+    const pop_w: f32 = if (state.active != null)
+        ctx.metrics.px(titan.IconButton.DEFAULT_SIDE, 1) + bar_gap * 2
+    else
+        bar_gap;
+    const cap_tab_w = ctx.metrics.px(200, 24);
+    const min_tab_w = ctx.metrics.px(64, 8);
+    const avail_tab_w = @max(min_tab_w, bar_w - bar_pad_x - util_w - pop_w);
+    const session_max_w = @min(cap_tab_w, avail_tab_w);
+
     var tree = titan.elements.open(ctx);
     defer tree.close();
-    var bar_el = titan.elements.div().at(@src()).tag("center_tabs_bar").flex_row()
+    var bar_el = titan.elements.div().with_id(bar_id).tag("center_tabs_bar").flex_row()
         .w(.grow).h(.{ .fixed = bar_h }).px(.md).pt(if (pixels) .sm else .none)
-        .gap(.sm).items_end().bg(.background);
+        .gap(.sm).items_end().overflow_x_hidden().bg(.background);
     if (pixels) {
         bar_el = bar_el.fill_override(tokens.bg)
             .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
@@ -355,14 +383,24 @@ pub fn draw_center_tabs(
         const id = try ctx.make_id(@src(), .none);
         const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
         if (hit.fired()) action = .select_session;
+        const label_room = @max(@as(f32, 0), session_max_w - tab_pad_x - icon_w - tab_gap);
+        var label_buf: [titan.components.CutLabel.LINE_BYTES_MAX]u8 = undefined;
+        const cut = titan.components.CutLabel.cut_end(
+            ctx,
+            .small,
+            chat_label,
+            label_room,
+            &label_buf,
+        );
         var tab_el = titan.elements.div().with_id(id).hit(hit).tag("center_tab_session")
             .semantic(.tab).accessible_label(chat_label).flex_row()
-            .h(.{ .fixed = tab_h }).px(.md).gap(.toolbar_pad).items_center()
+            .h(.{ .fixed = tab_h }).max_w(session_max_w).overflow_x_hidden()
+            .px(.md).gap(.toolbar_pad).items_center()
             .rounded(if (pixels) .group else .none)
             .bg(if (chat_active) .tab_active else if (hit.hovered) .hover else .none)
             .child(titan.components.Icon.new(.message_square).icon_size(.small)
                 .text_color(if (chat_active or hit.hovered) .strong else .muted))
-            .child(titan.elements.text(chat_label).text_role(.small)
+            .child(titan.elements.text(cut.text).text_role(.small)
             .text_color(if (chat_active or hit.hovered) .strong else .muted).whitespace_nowrap());
         if (pixels and chat_active) {
             tab_el = tab_el.fill_override(tokens.canvas)
@@ -370,6 +408,9 @@ pub fn draw_center_tabs(
                 .border_sides(.{ .top = true, .left = true, .right = true, .bottom = false });
         }
         try bar.lower(ctx, tab_el);
+        if (cut.cut) {
+            try titan.Tooltip.new(id).text(chat_label).side(.below).show(ctx);
+        }
     }
 
     var it = state.open.iterator();
@@ -386,7 +427,6 @@ pub fn draw_center_tabs(
             action = .{ .select_utility = tab };
         }
         const ink: titan.command.ColorToken = if (is_active or tab_hit.hovered) .strong else .muted;
-        const close_side = ctx.metrics.px(16, 1);
         var tab_el = titan.elements.div().with_id(tab_id).hit(tab_hit).tag(tab.tag())
             .semantic(.tab).accessible_label(tab.label()).flex_row()
             .h(.{ .fixed = tab_h }).px(.md).gap(.toolbar_pad).items_center()

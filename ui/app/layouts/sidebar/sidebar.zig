@@ -2927,11 +2927,16 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
 
 fn draw_update_popover_post(app: *App, ctx: *Context) Error!bool {
     const upd = &app.side.update;
-    if (!upd.visible() or ctx.metrics.unit != .pixel) {
+    if (!upd.visible() or ctx.metrics.unit != .pixel or !app.panels.drawn(.left)) {
         upd.popover_open = false;
+        upd.overlay_id = .none;
         return false;
     }
-    const anchor = ctx.find_tag("side_update_btn") orelse upd.button_id;
+    const anchor = ctx.find_tag("side_update_btn") orelse {
+        upd.popover_open = false;
+        upd.overlay_id = .none;
+        return false;
+    };
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const pop_w = @min(
         ctx.metrics.px(360, 44),

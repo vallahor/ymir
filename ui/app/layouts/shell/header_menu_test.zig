@@ -503,7 +503,7 @@ test "header: empty or unmatched project_root does not inherit projects[0] metad
 
         const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 700 }, 1));
         defer t.deinit();
         _ = try t.settle(ctx, &app);
 
@@ -590,5 +590,52 @@ test "header: codemode expand popover toggles defaults and profile lock badge re
     // Escape closes the popover cleanly.
     try t.press_key(.escape, .{});
     _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("cm_expand_popover") == null);
+}
+
+test "header: 3-pane narrow center keeps toggle_diff inside title and closes cm popover on resize" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project("ymir");
+    app.set_project_root("/work/ymir");
+    try app.set_sessions(&.{
+        .{
+            .id = "s_0",
+            .title = "Very long session title that must truncate instead of clipping header toggles",
+            .status = .idle,
+        },
+    });
+    try app.set_current("s_0");
+    app.side.projects[0].cwd.set("/work/ymir");
+    app.side.projects[0].set_profile("prod-isolated-vault", true);
+
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    // 1000x200 3-pane layout has sidebar=256, right=444, center=300 (same as screens_test).
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 200 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    const title_box = ctx.box_of(ctx.find_tag("title") orelse return error.MissingTitle).?;
+    const toggle_box = ctx.box_of(
+        ctx.find_tag("toggle_diff") orelse return error.MissingRightToggle,
+    ).?;
+    try testing.expect(toggle_box.x >= title_box.x);
+    try testing.expect(toggle_box.x + toggle_box.width <= title_box.x + title_box.width + 0.5);
+    try testing.expect(ctx.find_tag("hdr_cm_expand") == null);
+    try testing.expect(ctx.find_tag("hdr_workflows") == null);
+    try testing.expect(ctx.find_tag("hdr_profile_lock") == null);
+
+    // Widen to 1400x900, open cm_expand_popover, then resize back to 1000x200: must close and settle.
+    t.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "hdr_cm_expand");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("cm_expand_popover") != null);
+    try testing.expect(app.title_drag.cm_expand.open);
+
+    t.frame_metrics = .pixels(.{ .width = 1000, .height = 200 }, 1);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.title_drag.cm_expand.open);
     try testing.expect(ctx.find_tag("cm_expand_popover") == null);
 }

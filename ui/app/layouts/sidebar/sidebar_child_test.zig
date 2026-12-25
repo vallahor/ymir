@@ -3725,6 +3725,16 @@ test "sidebar workbench v2: project profile lock, gear settings, pinned collapse
     try T.expect(s.app.side.update.take_install_request());
     try T.expect(!s.shown("side_update_popover"));
 
+    // Hiding the sidebar while update popover is open closes it cleanly without spinning.
+    try s.click("side_update_btn");
+    try T.expect(s.shown("side_update_popover"));
+    s.app.panels.toggle(.left);
+    try s.frame();
+    try T.expect(!s.app.side.update.popover_open);
+    try T.expect(!s.shown("side_update_popover"));
+    s.app.panels.toggle(.left);
+    try s.frame();
+
     // Dismiss hides update button completely.
     try s.click("side_update_btn");
     try T.expect(s.shown("side_update_popover"));

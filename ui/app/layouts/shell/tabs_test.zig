@@ -131,3 +131,67 @@ test "center tabs bar: hidden on single session, shows utility tabs with close a
     state.close_tab(.settings);
     try testing.expect(!state.visible());
 }
+
+test "center tabs bar: long session title truncates and keeps utility tabs and pop button inside bar" {
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 420, .height = 200 }, 1));
+    defer t.deinit();
+
+    var state: tabs.CenterTabState = .{};
+    state.open_tab(.settings);
+    state.open_tab(.usage);
+
+    const long_title =
+        "Extremely long session title that would overflow a narrow center pane and push tabs off";
+    const Harness = struct {
+        state: *tabs.CenterTabState,
+        last: tabs.CenterTabAction = .none,
+
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
+            const act = try tabs.draw_center_tabs(c, long_title, self.state);
+            if (act != .none) self.last = act;
+        }
+    };
+
+    var h: Harness = .{ .state = &state };
+    _ = try t.settle(ctx, &h);
+
+    const bar_box = ctx.box_of(
+        ctx.find_tag("center_tabs_bar") orelse return error.MissingCenterTabsBar,
+    ).?;
+    const sess_box = ctx.box_of(
+        ctx.find_tag("center_tab_session") orelse return error.MissingSessionTab,
+    ).?;
+    const settings_box = ctx.box_of(
+        ctx.find_tag("center_tab_settings") orelse return error.MissingSettingsTab,
+    ).?;
+    const usage_box = ctx.box_of(
+        ctx.find_tag("center_tab_usage") orelse return error.MissingUsageTab,
+    ).?;
+    const close_usage_box = ctx.box_of(
+        ctx.find_tag("center_tab_close_usage") orelse return error.MissingCloseUsage,
+    ).?;
+    const pop_box = ctx.box_of(
+        ctx.find_tag("center_tab_pop_modal") orelse return error.MissingPopModal,
+    ).?;
+
+    try testing.expect(sess_box.width <= 200.5);
+    try testing.expect(settings_box.x + settings_box.width <= bar_box.x + bar_box.width + 0.5);
+    try testing.expect(usage_box.x + usage_box.width <= bar_box.x + bar_box.width + 0.5);
+    try testing.expect(
+        close_usage_box.x + close_usage_box.width <= bar_box.x + bar_box.width + 0.5,
+    );
+    try testing.expect(pop_box.x + pop_box.width <= bar_box.x + bar_box.width + 0.5);
+
+    // Clicking the pop button and utility close button still works inside the narrow bar.
+    h.last = .none;
+    try t.click_tag(ctx, "center_tab_pop_modal");
+    _ = try t.settle(ctx, &h);
+    try testing.expectEqual(tabs.CenterTabAction{ .pop_to_modal = .usage }, h.last);
+
+    h.last = .none;
+    try t.click_tag(ctx, "center_tab_close_usage");
+    _ = try t.settle(ctx, &h);
+    try testing.expectEqual(tabs.CenterTabAction{ .close_utility = .usage }, h.last);
+}

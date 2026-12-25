@@ -135,6 +135,109 @@ pub fn draw(
     else
         "Main";
     const active_proj_info = active_project_profile(app);
+    const strip_w = if (pixels)
+        frame_layout.widths(sizes, panels, ctx.metrics.size.width).center
+    else
+        ctx.metrics.size.width;
+    const strip_w_q: u32 = @intFromFloat(@max(@as(f32, 0), @round(strip_w)));
+    const wide_actions = pixels and strip_w >= ctx.metrics.px(520, 0);
+    const nav_visible = pixels and strip_w >= ctx.metrics.px(460, 0);
+    const show_proj_branch = if (pixels)
+        strip_w >= ctx.metrics.px(380, 0)
+    else
+        strip_w >= sizes.crumb_branch_min_width;
+    const need_inset = ctx.title_inset > 0 and (!pixels or !panels.drawn(.left));
+    const pad_w = if (need_inset)
+        @max(sizes.title_pad_left, ctx.title_inset)
+    else if (!pixels or strip_w >= ctx.metrics.px(380, 0))
+        sizes.title_pad_left
+    else
+        0;
+    const show_center_plus = pixels and app.current() != null and
+        app.subagent_tab_count() == 0 and !crumbs.btw_active;
+    const xs_gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const sm_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const tpad_x: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad) * 2);
+    const icon_sm = ctx.metrics.px(14, 1);
+    const prof_label = if (active_proj_info.name.len > 0)
+        active_proj_info.name
+    else
+        "Isolated";
+    const has_profile = pixels and (active_proj_info.strict or active_proj_info.name.len > 0);
+    const prof_w: f32 = if (has_profile)
+        sm_gap + tpad_x + (if (active_proj_info.strict) icon_sm + ctx.metrics.gap(.xs) else 0) +
+            ctx.text_size(.small, prof_label).width
+    else
+        0;
+    var reserved: f32 = 0;
+    if (pixels) {
+        const btw_w = tpad_x + icon_sm + ctx.metrics.gap(.xs) + ctx.text_size(.small, "btw").width;
+        const left_chrome = pad_w + sizes.toggle + xs_gap +
+            (if (nav_visible) sizes.toggle * 2 else 0);
+        const wide_chrome = if (wide_actions)
+            (sizes.toggle + xs_gap) +
+                (if (crumbs.session_open) sizes.toggle + sizes.gap + btw_w + sizes.gap else 0) +
+                (sizes.toggle + sm_gap)
+        else
+            0;
+        const right_chrome = (if (show_center_plus) sizes.toggle + xs_gap else 0) +
+            wide_chrome +
+            (if (!panels.absent.get(.right)) sizes.toggle else 0) +
+            sizes.title_pad_left;
+        const menu_w = if (crumbs.session_open) sizes.gap + sizes.toggle else 0;
+        const sep_w = (if (crumbs.project.len > 0) sizes.crumb_separator else 0) +
+            (if (show_owner_crumb) sizes.crumb_separator else 0);
+        reserved = left_chrome + right_chrome + menu_w + sep_w;
+    }
+    const show_profile_lock = has_profile and
+        strip_w >= ctx.metrics.px(480, 0) and
+        (strip_w - reserved - prof_w) >= ctx.metrics.px(120, 0);
+    if (show_profile_lock) reserved += prof_w;
+    var proj_sizes = sizes;
+    var sess_sizes = sizes;
+    var sub_sizes = sizes;
+    if (pixels) {
+        const crumb_pad_x: f32 = @floatFromInt(ctx.metrics.space(.sm) * 2);
+        const min_crumb = ctx.metrics.px(32, 0);
+        const crumb_count: f32 = @floatFromInt(
+            @as(u8, 1) +
+                @intFromBool(crumbs.project.len > 0) +
+                @intFromBool(show_owner_crumb),
+        );
+        const avail_crumbs = @max(@as(f32, 0), strip_w - reserved);
+        const sub_nat: f32 = if (show_owner_crumb)
+            @min(sizes.crumb_max, ctx.text_size(.ui, subagent_label).width + crumb_pad_x)
+        else
+            0;
+        const proj_text_pre = if (crumbs.project_place.len > 0)
+            crumbs.project_place
+        else
+            crumbs.project;
+        const proj_branch_pre = if (show_proj_branch) crumbs.project_branch else "";
+        const proj_nat: f32 = if (crumbs.project.len > 0) blk: {
+            var w = ctx.text_size(.ui, proj_text_pre).width + crumb_pad_x;
+            if (proj_branch_pre.len > 0) {
+                w += ctx.metrics.gap(.sm) + ctx.text_size(.small, proj_branch_pre).width;
+            }
+            break :blk @min(sizes.crumb_max, w);
+        } else 0;
+        const sub_budget: f32 = if (show_owner_crumb)
+            @min(sub_nat, @max(min_crumb, avail_crumbs / crumb_count))
+        else
+            0;
+        const rem_after_sub = @max(@as(f32, 0), avail_crumbs - sub_budget);
+        const proj_budget: f32 = if (crumbs.project.len > 0)
+            @min(proj_nat, @max(min_crumb, rem_after_sub / 2))
+        else
+            0;
+        const sess_budget = @min(
+            sizes.crumb_max,
+            @max(min_crumb, rem_after_sub - proj_budget),
+        );
+        proj_sizes.crumb_max = @min(sizes.crumb_max, @max(min_crumb, proj_budget));
+        sess_sizes.crumb_max = sess_budget;
+        sub_sizes.crumb_max = @min(sizes.crumb_max, @max(min_crumb, sub_budget));
+    }
     const base_key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
         .project_place = crumbs.project_place,
@@ -154,11 +257,15 @@ pub fn draw(
         .inset = ctx.title_inset,
         .find_open = app.view.find.shown,
         .workflows_open = app.workflows.open,
-        .wide_actions = pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4,
+        .wide_actions = wide_actions,
         .can_back = app.nav_history.can_back(),
         .can_forward = app.nav_history.can_forward(),
     } });
     var key_hasher: std.hash.Wyhash = .init(base_key);
+    std.hash.autoHash(&key_hasher, strip_w_q);
+    std.hash.autoHash(&key_hasher, nav_visible);
+    std.hash.autoHash(&key_hasher, show_proj_branch);
+    std.hash.autoHash(&key_hasher, show_profile_lock);
     key_hasher.update(active_proj_info.name);
     std.hash.autoHash(&key_hasher, active_proj_info.strict);
     std.hash.autoHash(&key_hasher, drag.cm_expand.open);
@@ -167,23 +274,10 @@ pub fn draw(
     // A replayed row keeps the crumb IDs of its last build in `menu`.
     if (try titan.view.begin(ctx, @src(), key)) {
         defer titan.view.end(ctx);
-        const wide_actions = pixels and
-            ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4;
-        const nav_visible = pixels and
-            ctx.metrics.size.width >= sizes.crumb_branch_min_width;
         // The window buttons float over the left of the strip when sidebar is closed.
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            const need_inset = ctx.title_inset > 0 and (!pixels or !panels.drawn(.left));
-            const pad_w = if (need_inset)
-                @max(sizes.title_pad_left, ctx.title_inset)
-            else if (pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width)
-                sizes.title_pad_left
-            else if (!pixels)
-                sizes.title_pad_left
-            else
-                0;
             drag.pad = try tree.lower_id(ctx, div().at(@src())
                 .w(.{ .fixed = pad_w }).h(.grow));
         }
@@ -238,14 +332,14 @@ pub fn draw(
                 crumbs.project_place
             else
                 crumbs.project;
-            const proj_branch = if (ctx.metrics.size.width >= sizes.crumb_branch_min_width)
+            const proj_branch = if (show_proj_branch)
                 crumbs.project_branch
             else
                 "";
             const proj = try crumb_part(
                 ctx,
                 @src(),
-                sizes,
+                proj_sizes,
                 proj_text,
                 proj_branch,
                 .project,
@@ -264,7 +358,7 @@ pub fn draw(
         const session = try crumb_part(
             ctx,
             @src(),
-            sizes,
+            sess_sizes,
             crumbs.session,
             "",
             .session,
@@ -283,7 +377,7 @@ pub fn draw(
             const subagent = try crumb_part(
                 ctx,
                 @src(),
-                sizes,
+                sub_sizes,
                 subagent_label,
                 "",
                 .subagent,
@@ -310,16 +404,12 @@ pub fn draw(
             );
             if (menu_btn.fired) action = .{ .session_menu = menu_btn.id };
         }
-        if (pixels and (active_proj_info.strict or active_proj_info.name.len > 0)) {
-            const prof_label = if (active_proj_info.name.len > 0)
-                active_proj_info.name
-            else
-                "Isolated";
+        if (show_profile_lock) {
             const prof_color: ColorToken = if (active_proj_info.strict) .warning else .muted;
             var prof_tree = elements.open(ctx);
             defer prof_tree.close();
             const prof_id = try ctx.make_id(@src(), .none);
-            try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
+            try kit.Gap.put_w(ctx, @src(), sm_gap);
             var prof_el = div().with_id(prof_id).tag("hdr_profile_lock").flex_row()
                 .h(.{ .fixed = sizes.chip }).px(.toolbar_pad).gap(.xs).items_center()
                 .rounded(.field);
@@ -336,9 +426,7 @@ pub fn draw(
         const right = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
             .items_center());
         drag.middle = try grow(ctx, @src());
-        if (pixels and app.current() != null and
-            app.subagent_tab_count() == 0 and !crumbs.btw_active)
-        {
+        if (show_center_plus) {
             const plus_hit = try icon_box(
                 ctx,
                 @src(),
@@ -509,8 +597,11 @@ pub fn draw(
             action = .{ .select = choice };
         }
     }
-    if (pixels) {
+    if (pixels and wide_actions) {
         try draw_cm_expand_popover(ctx, &drag.cm_expand);
+    } else if (drag.cm_expand.open) {
+        drag.cm_expand.open = false;
+        drag.cm_expand.overlay_id = .none;
     }
     return action;
 }
@@ -532,7 +623,11 @@ fn active_project_profile(app: *const App) ProjectProfileInfo {
 }
 
 fn draw_cm_expand_popover(ctx: *Context, cm: *CmExpandState) Error!void {
-    const anchor = ctx.find_tag("hdr_cm_expand") orelse cm.anchor_id;
+    const anchor = ctx.find_tag("hdr_cm_expand") orelse {
+        cm.open = false;
+        cm.overlay_id = .none;
+        return;
+    };
     const pop_w = @min(
         ctx.metrics.px(274, 34),
         @max(ctx.metrics.px(200, 24), ctx.metrics.size.width - ctx.metrics.px(16, 2)),
