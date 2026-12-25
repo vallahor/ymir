@@ -16,7 +16,6 @@ const EmptyState = titan.components.EmptyState;
 const Tooltip = titan.components.Tooltip;
 const LoadingRow = titan.components.LoadingRow;
 const SectionHeader = titan.components.SectionHeader;
-const StatTile = titan.components.StatTile;
 const DialogHeader = titan.components.DialogHeader;
 const elements = titan.elements;
 const div = elements.div;
@@ -24,9 +23,17 @@ const chart = titan.chart;
 
 pub const Error = titan.context.Error;
 
+/// Utility surface hosting mode (Modal dialog vs Center pane tab, #3355 / #3359).
+pub const SurfaceMode = enum { modal, center_tab };
+
+/// Pending surface or cross-utility navigation action consumed by the host shell (`app.zig`).
+pub const SurfaceAction = enum { none, expand_to_tab, pop_to_modal, close, open_profiler };
+
+/// Daily/hourly chart presentation mode on the Cost and Tokens views.
+pub const ChartStyle = enum { bars, area };
+
 /// The view shown in the standalone Usage screen.
 pub const UsageTab = enum { cost, tokens, limits };
-
 /// The state of the summary call.
 pub const Fetch = enum(u8) { idle, requested, loading, ready, failed, no_session };
 
@@ -180,6 +187,8 @@ pub const OverridesState = enum(u8) { idle, requested, ready, failed };
 shown: bool = false,
 /// The page is a tab of the center, not a modal.
 popped: bool = false,
+chart_style: ChartStyle = .bars,
+surface_action: SurfaceAction = .none,
 scope: wire.UsageScope = .global,
 window: wire.UsageWindow = .d30,
 group_by: wire.UsageGroupBy = .model,
@@ -241,6 +250,7 @@ pub fn modal_max_size(m: *const titan.Metrics) titan.metrics.Size {
 
 pub fn open(page: *UsagePage, scope: ?wire.UsageScope, ctx: *titan.Context) void {
     page.shown = true;
+    page.surface_action = .none;
     page.overrides_open = false;
     page.model_dialog.deinit();
     if (scope) |next| {
@@ -255,9 +265,52 @@ pub fn open_scope(page: *UsagePage, scope: wire.UsageScope, ctx: *titan.Context)
     page.open(scope, ctx);
 }
 
+/// Returns whether the Usage dashboard is hosted as a modal dialog or a center pane tab.
+pub fn surface_mode(page: *const UsagePage) SurfaceMode {
+    return if (page.popped) .center_tab else .modal;
+}
+
+/// Switches the hosting surface between `.modal` and `.center_tab` without losing filter state.
+pub fn set_surface_mode(page: *UsagePage, mode: SurfaceMode) void {
+    page.popped = mode == .center_tab;
+}
+
+/// Consumes any pending surface transition or cross-utility navigation request.
+pub fn take_surface_action(page: *UsagePage) SurfaceAction {
+    const action = page.surface_action;
+    page.surface_action = .none;
+    return action;
+}
+
+/// Draws the Usage dashboard inside its centered modal dialog shell when in `.modal` mode.
+pub fn draw_modal(
+    page: *UsagePage,
+    ctx: *titan.Context,
+    inset_px: f32,
+) Error!titan.components.Dialog.Result {
+    var closed_modal = false;
+    const modal = titan.components.Dialog.new()
+        .inset(inset_px)
+        .max_size(modal_max_size(&ctx.metrics))
+        .padding(.none)
+        .tag("usage_screen")
+        .close_on_escape(false);
+    const result = try modal.begin(
+        ctx,
+        @src(),
+        if (page.popped) &closed_modal else &page.shown,
+    );
+    if (result.card != null) {
+        defer modal.end(ctx);
+        try page.draw(ctx, result.size.width);
+    }
+    return result;
+}
+
 /// Closes the standalone Usage screen back to the chat workspace.
 pub fn close(page: *UsagePage, ctx: *titan.Context) void {
     page.shown = false;
+    page.surface_action = .close;
     page.overrides_open = false;
     page.model_dialog.deinit();
     ctx.focus = .none;
@@ -575,9 +628,10 @@ const Layout = struct {
 /// Draws the standalone Usage screen inside a host panel of width `panel_width`.
 pub fn draw(page: *UsagePage, ctx: *titan.Context, panel_width: f32) Error!void {
     if (page.fetch == .idle) page.fetch = .requested;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const layout = Layout.of(ctx, panel_width);
     const root = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_root")
-        .flex_col().w_full().h_full());
+        .flex_col().w_full().h_full().fill_override(tokens.canvas));
     defer root.end(ctx);
 
     try page.draw_header(ctx, layout);
@@ -596,11 +650,12 @@ pub fn draw(page: *UsagePage, ctx: *titan.Context, panel_width: f32) Error!void 
 }
 
 fn draw_header(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const header = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_header")
         .flex_col().w_full().min_h(layout.header_min_h).px(.lg).py(.sm).gap(.sm)
-        .border(.hairline).border_sides(BOTTOM_BORDER).border_color(.border_variant));
+        .fill_override(tokens.canvas)
+        .border(.hairline).border_sides(BOTTOM_BORDER).border_override(tokens.border_soft));
     defer header.end(ctx);
-
     if (layout.single_row_header) {
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .flex_row().w_full().items_center().gap(.sm));
@@ -712,7 +767,7 @@ fn draw_subtle_segmented(
 ) Error!bool {
     const group = try elements.open(ctx).begin_and_close(ctx, div().at(src).tag(tag)
         .semantic(.segmented)
-        .flex_row().items_center().p(.xs).gap(.xs).rounded(.group).bg(.surface));
+        .flex_row().items_center().gap(.xs));
     defer group.end(ctx);
     var changed = false;
     for (labels, 0..) |text_label, at| {
@@ -759,6 +814,15 @@ fn draw_tab_control(page: *UsagePage, ctx: *titan.Context) Error!void {
 }
 
 fn draw_header_actions(page: *UsagePage, ctx: *titan.Context, layout: Layout) Error!void {
+    if (layout.single_row_header and try titan.Button.draw(ctx, @src(), "Profiler", .{
+        .tag = "usage_open_profiler",
+        .variant = .subtle,
+        .size = .medium,
+        .role = .small,
+    })) {
+        page.surface_action = .open_profiler;
+        ctx.refresh(@src());
+    }
     if (try IconButton.button(ctx, @src(), .refresh, .{
         .shape = .action,
         .side = layout.action_side,
@@ -768,14 +832,18 @@ fn draw_header_actions(page: *UsagePage, ctx: *titan.Context, layout: Layout) Er
     })) {
         page.request(ctx);
     }
+    const was_popped = page.popped;
     try page_tabs.pop_button(ctx, &page.popped, "usage_pop_out");
+    if (page.popped != was_popped) {
+        page.surface_action = if (page.popped) .expand_to_tab else .pop_to_modal;
+    }
     // The tab of a popped page has the close button.
     if (page.popped) return;
     if (try IconButton.button(ctx, @src(), .close, .{
         .shape = .action,
         .side = layout.action_side,
         .tag = "usage_close",
-        .tooltip_text = "Close",
+        .tooltip_text = "Close (Esc)",
         .accessible_label = "Close usage",
     })) {
         page.close(ctx);
@@ -912,68 +980,53 @@ const ProviderStyle = struct {
     color: titan.command.Rgba,
 };
 
-fn mix_channel(a: u8, b: u8, k: f32) u8 {
-    const af: f32 = @floatFromInt(a);
-    const bf: f32 = @floatFromInt(b);
-    return @intFromFloat(@round(af * (1.0 - k) + bf * k));
-}
-
-fn mix_rgba(a: titan.command.Rgba, b: titan.command.Rgba, t: f32) titan.command.Rgba {
-    const k = std.math.clamp(t, 0, 1);
-    return .{
-        .r = mix_channel(a.r, b.r, k),
-        .g = mix_channel(a.g, b.g, k),
-        .b = mix_channel(a.b, b.b, k),
-        .a = 255,
-    };
-}
-
-/// Monochrome `ink(percent)` scale interpolated between theme background and foreground.
-fn ink_rgba(theme: *const titan.command.Theme, percent: f32) titan.command.Rgba {
-    return mix_rgba(theme.rgba(.background), theme.rgba(.strong), percent / 100.0);
-}
-
 fn provider_presentation(raw: []const u8, theme: *const titan.command.Theme) ProviderStyle {
-    const fg = theme.rgba(.strong);
-    const bg = theme.rgba(.background);
-    if (std.ascii.eqlIgnoreCase(raw, "antigravity")) {
-        return .{ .label = "Antigravity", .color = .{ .r = 0x8c, .g = 0x7b, .b = 0xd1, .a = 255 } };
-    }
+    const tokens = titan.themes.tokens_of(theme);
     if (std.ascii.eqlIgnoreCase(raw, "claude") or
         std.ascii.eqlIgnoreCase(raw, "claude_code") or
         std.ascii.eqlIgnoreCase(raw, "claude-code") or
+        std.ascii.eqlIgnoreCase(raw, "claude-subscription") or
         std.ascii.eqlIgnoreCase(raw, "anthropic"))
     {
-        return .{ .label = "Claude Code", .color = .{ .r = 0xd9, .g = 0x77, .b = 0x57, .a = 255 } };
+        return .{ .label = "Claude Code", .color = tokens.accent };
+    }
+    if (std.ascii.eqlIgnoreCase(raw, "antigravity")) {
+        return .{ .label = "Antigravity", .color = tokens.purple };
+    }
+    if (std.ascii.eqlIgnoreCase(raw, "aws-bedrock") or
+        std.ascii.eqlIgnoreCase(raw, "bedrock"))
+    {
+        return .{ .label = "AWS Bedrock", .color = tokens.tool };
     }
     if (std.ascii.eqlIgnoreCase(raw, "pi")) {
-        return .{ .label = "Pi", .color = .{ .r = 0x4d, .g = 0x9f, .b = 0x8a, .a = 255 } };
+        return .{ .label = "Pi", .color = tokens.tool };
     }
     if (std.ascii.eqlIgnoreCase(raw, "opencode")) {
-        return .{ .label = "OpenCode", .color = .{ .r = 0x5b, .g = 0x9b, .b = 0xbd, .a = 255 } };
+        return .{ .label = "OpenCode", .color = tokens.ink_id };
     }
     if (std.ascii.eqlIgnoreCase(raw, "cursor")) {
-        return .{ .label = "Cursor", .color = .{ .r = 0x8b, .g = 0x8b, .b = 0x8b, .a = 255 } };
+        return .{ .label = "Cursor", .color = tokens.success };
     }
     if (std.ascii.eqlIgnoreCase(raw, "codex") or
         std.ascii.eqlIgnoreCase(raw, "openai") or
         std.ascii.eqlIgnoreCase(raw, "openai-chatgpt") or
         std.ascii.eqlIgnoreCase(raw, "openai_chatgpt"))
     {
-        return .{ .label = "Codex", .color = fg };
+        return .{ .label = "Codex", .color = tokens.ink_id };
     }
     if (std.ascii.eqlIgnoreCase(raw, "grok") or std.ascii.eqlIgnoreCase(raw, "xai")) {
-        return .{ .label = "Grok Build", .color = mix_rgba(bg, fg, 0.72) };
+        return .{ .label = "Grok Build", .color = tokens.warning };
     }
     if (std.ascii.eqlIgnoreCase(raw, "muse")) {
-        return .{ .label = "Muse Code", .color = .{ .r = 0x08, .g = 0x66, .b = 0xff, .a = 255 } };
+        return .{ .label = "Muse Code", .color = tokens.purple };
     }
     const fallback_palette = [_]titan.command.Rgba{
-        .{ .r = 0x8c, .g = 0x7b, .b = 0xd1, .a = 255 },
-        .{ .r = 0xd9, .g = 0x77, .b = 0x57, .a = 255 },
-        .{ .r = 0x4d, .g = 0x9f, .b = 0x8a, .a = 255 },
-        .{ .r = 0x5b, .g = 0x9b, .b = 0xbd, .a = 255 },
-        .{ .r = 0x8b, .g = 0x8b, .b = 0x8b, .a = 255 },
+        tokens.accent,
+        tokens.purple,
+        tokens.tool,
+        tokens.ink_id,
+        tokens.success,
+        tokens.warning,
     };
     var hash: usize = 0;
     for (raw) |c| hash = hash *% 31 +% c;
@@ -1026,6 +1079,54 @@ fn color_dot(
         .rounded(.pill).fill_override(color));
 }
 
+/// Pure flat editorial metric readout on canvas (zero boxed card background or radius).
+fn draw_flat_stat(
+    ctx: *titan.Context,
+    comptime src: std.lang.SourceLocation,
+    label: []const u8,
+    value: []const u8,
+    opts: struct {
+        key: titan.id.Key = .none,
+        tag: []const u8 = "",
+        detail: []const u8 = "",
+        value_role: titan.metrics.TextRole = .h3,
+        value_color: titan.command.ColorToken = .strong,
+        detail_color: titan.command.ColorToken = .muted,
+        grow: bool = true,
+    },
+) Error!void {
+    const id = try ctx.make_id(src, opts.key);
+    const box = try elements.open(ctx).begin_and_close(ctx, if (opts.grow)
+        div().with_id(id).tag(opts.tag).semantic(.group)
+            .flex_col().flex_1().min_w(0).gap(.xs)
+    else
+        div().with_id(id).tag(opts.tag).semantic(.group)
+            .flex_col().w_full().gap(.xs));
+    defer box.end(ctx);
+    if (label.len > 0) {
+        _ = try titan.label(ctx, @src(), label, .{
+            .key = opts.key,
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
+    _ = try titan.label(ctx, @src(), value, .{
+        .key = opts.key,
+        .role = opts.value_role,
+        .color = opts.value_color,
+        .mods = .{ .bold = true },
+        .wrap = .none,
+    });
+    if (opts.detail.len > 0) {
+        _ = try titan.label(ctx, @src(), opts.detail, .{
+            .key = opts.key,
+            .role = .small,
+            .color = opts.detail_color,
+        });
+    }
+}
+
 fn draw_hero(
     page: *UsagePage,
     ctx: *titan.Context,
@@ -1033,13 +1134,14 @@ fn draw_hero(
     rollups: []const ProviderRollup,
     layout: Layout,
 ) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const hero = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
         div().at(@src()).tag("usage_hero").flex_row().w_full().gap(.lg).items_start()
     else
         div().at(@src()).tag("usage_hero").flex_col().w_full().gap(.lg));
     defer hero.end(ctx);
 
-    // Left column (~276 px when wide): total headline + provider breakdown rows.
+    // Left column (~276 px when wide): pure canvas hero headline + clickable provider filter rows.
     const left = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
         div().at(@src()).tag("usage_hero_left").flex_col()
             .w(.{ .fixed = layout.hero_left_w }).gap(.md)
@@ -1048,6 +1150,7 @@ fn draw_hero(
     {
         const summary = page.summary;
         var val_buf: [format.TEXT_MAX]u8 = undefined;
+        var sav_buf: [format.TEXT_MAX]u8 = undefined;
         var subtitle: Message = .{};
         const sess_word: []const u8 = if (summary.totals.sessions_count == 1)
             "session"
@@ -1064,10 +1167,29 @@ fn draw_hero(
                     subtitle.print("{d} calls · API estimate", .{summary.totals.model_calls});
                 }
                 const total = format.money(&val_buf, summary.cost.total);
-                try StatTile.show(ctx, @src(), "Total cost", total, .{
+                try draw_flat_stat(ctx, @src(), "", total, .{
                     .tag = "usage_kpi_cost",
                     .detail = subtitle.get(),
+                    .value_role = .h1,
+                    .grow = false,
                 });
+                if (summary.cost.cache_savings >= 0.005) {
+                    const gross = summary.cost.total + summary.cost.cache_savings;
+                    const saved_pct: f64 = if (gross > 0)
+                        (summary.cost.cache_savings / gross) * 100.0
+                    else
+                        0;
+                    var sav_line: Message = .{};
+                    sav_line.print("{d:.0}% saved by cache ({s})", .{
+                        saved_pct,
+                        format.money(&sav_buf, summary.cost.cache_savings),
+                    });
+                    _ = try titan.label(ctx, @src(), sav_line.get(), .{
+                        .role = .small,
+                        .color = .success,
+                        .wrap = .none,
+                    });
+                }
             },
             .tokens => {
                 subtitle.print("{d} calls · {d} {s}", .{
@@ -1076,21 +1198,24 @@ fn draw_hero(
                     sess_word,
                 });
                 const total = format.tokens(&val_buf, summary.totals.total_tokens);
-                try StatTile.show(ctx, @src(), "Total tokens", total, .{
+                try draw_flat_stat(ctx, @src(), "", total, .{
                     .tag = "usage_kpi_tokens",
                     .detail = subtitle.get(),
+                    .value_role = .h1,
+                    .grow = false,
                 });
             },
         }
 
         if (rollups.len > 0) {
             const list = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-                .tag("usage_providers").flex_col().w_full().gap(.sm));
+                .tag("usage_providers").flex_col().w_full().gap(.xs));
             defer list.end(ctx);
 
             var total_val: f64 = 0;
             for (rollups) |item| total_val += item.metric_value(metric);
 
+            const active_filter = page.provider.get();
             for (rollups, 0..) |item, at| {
                 const row_val = item.metric_value(metric);
                 const frac = if (total_val > 0) row_val / total_val else 0;
@@ -1109,12 +1234,24 @@ fn draw_hero(
                     }),
                 }
                 const style = provider_presentation(item.name, &ctx.options.theme);
+                const selected = active_filter.len > 0 and
+                    std.mem.eql(u8, active_filter, item.name);
+                const dimmed = active_filter.len > 0 and !selected;
                 const key: titan.id.Key = .{ .number = at };
                 const item_id = try ctx.make_id(@src(), key);
-                const item_box = try elements.open(ctx).begin_and_close(
+                const item_hit = try titan.element.interact(
                     ctx,
-                    div().with_id(item_id).flex_col().w_full().gap(.xs),
+                    @src(),
+                    item_id,
+                    .{ .click = true },
                 );
+                const item_box = try elements.open(ctx).begin_and_close(ctx, blk: {
+                    var el = div().with_id(item_id).hit(item_hit)
+                        .flex_col().w_full().px(.xs).py(.xs).gap(.xs).rounded(.chip)
+                        .hover(.{ .bg = .hover });
+                    if (selected) el = el.fill_override(tokens.selection);
+                    break :blk el;
+                });
                 const row_id = try ctx.make_id(@src(), key);
                 const row = try elements.open(ctx).begin_and_close(
                     ctx,
@@ -1124,7 +1261,8 @@ fn draw_hero(
                 _ = try titan.label(ctx, @src(), style.label, .{
                     .key = key,
                     .role = .ui,
-                    .color = .text,
+                    .color = if (dimmed) .muted else .strong,
+                    .mods = .{ .bold = !dimmed },
                     .wrap = .none,
                 });
                 if (item.sessions > 0) {
@@ -1136,7 +1274,7 @@ fn draw_hero(
                     _ = try titan.label(ctx, @src(), sess_msg.get(), .{
                         .key = key,
                         .role = .small,
-                        .color = .muted,
+                        .color = .faint_text,
                         .wrap = .none,
                     });
                 }
@@ -1144,7 +1282,8 @@ fn draw_hero(
                 _ = try titan.label(ctx, @src(), amount_text(&amt_buf, metric, row_val), .{
                     .key = key,
                     .role = .ui,
-                    .color = .strong,
+                    .color = if (dimmed) .muted else .strong,
+                    .mods = .{ .bold = !dimmed },
                     .wrap = .none,
                 });
                 row.end(ctx);
@@ -1158,17 +1297,23 @@ fn draw_hero(
                 _ = try titan.label(ctx, @src(), share_line.get(), .{
                     .key = key,
                     .role = .small,
-                    .color = .muted,
+                    .color = if (dimmed) .faint_text else .muted,
                     .wrap = .none,
                 });
                 sub_row.end(ctx);
                 item_box.end(ctx);
+
+                const is_other = std.mem.eql(u8, item.name, "Other");
+                if (item_hit.fired() and item.name.len > 0 and !is_other) {
+                    page.provider.set(if (selected) "" else item.name);
+                    page.request(ctx);
+                }
             }
         }
     }
     left.end(ctx);
 
-    // Right column (flex grow): Daily cost / Daily tokens smooth curved multi-series area chart.
+    // Right column (flex grow): Daily/Hourly stacked bars or smooth curved multi-series area chart.
     const right = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
         div().at(@src()).tag("usage_hero_right").flex_col().flex_1().min_w(0).gap(.sm)
     else
@@ -1184,11 +1329,15 @@ fn draw_totals_strip(
     metric: Metric,
     layout: Layout,
 ) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const totals = page.summary.totals;
     const cost = page.summary.cost;
 
     const section = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .tag("usage_totals_strip").flex_col().w_full().gap(.sm));
+        .tag("usage_totals_strip").flex_col().w_full().pt(.md).gap(.sm)
+        .border(.hairline)
+        .border_sides(.{ .top = true, .bottom = false, .left = false, .right = false })
+        .border_override(tokens.border_soft));
     defer section.end(ctx);
 
     try SectionHeader.new("Totals").show(ctx, @src());
@@ -1198,10 +1347,29 @@ fn draw_totals_strip(
     var cw_tok: [format.TEXT_MAX]u8 = undefined;
     var out_tok: [format.TEXT_MAX]u8 = undefined;
     var sav_usd: [format.TEXT_MAX]u8 = undefined;
+    var hit_buf: [format.TEXT_MAX]u8 = undefined;
+    var rate_buf: [format.TEXT_MAX]u8 = undefined;
+
+    const total_in = totals.input_tokens +| totals.cache_read_tokens +| totals.cache_write_tokens;
+    const hit_detail: []const u8 = if (total_in > 0)
+        format.percent(&hit_buf, @as(f64, @floatFromInt(totals.cache_read_tokens)) /
+            @as(f64, @floatFromInt(total_in)))
+    else
+        "";
+    const priced_tokens = totals.total_tokens -| totals.unpriced_tokens;
+    var eff_detail: Message = .{};
+    if (priced_tokens > 0 and cost.total > 0) {
+        const eff = (cost.total / @as(f64, @floatFromInt(priced_tokens))) * 1_000_000.0;
+        eff_detail.print("{s}/1M tok", .{format.money(&rate_buf, eff)});
+    }
+    var hit_line: Message = .{};
+    if (hit_detail.len > 0) hit_line.print("{s} cache hit", .{hit_detail});
 
     const Cell = struct {
         label: []const u8,
         value: []const u8,
+        detail: []const u8 = "",
+        color: titan.command.ColorToken = .strong,
         tag: []const u8 = "",
     };
 
@@ -1209,11 +1377,13 @@ fn draw_totals_strip(
         .{
             .label = "Input",
             .value = format.tokens(&in_tok, totals.input_tokens),
+            .detail = eff_detail.get(),
             .tag = if (metric == .cost) "usage_kpi_tokens" else "",
         },
         .{
             .label = "Cache read",
             .value = format.tokens(&cr_tok, totals.cache_read_tokens),
+            .detail = hit_line.get(),
         },
         .{
             .label = "Cache write",
@@ -1226,6 +1396,7 @@ fn draw_totals_strip(
         .{
             .label = "Cache savings",
             .value = format.money(&sav_usd, cost.cache_savings),
+            .color = if (cost.cache_savings >= 0.005) .success else .strong,
             .tag = "usage_kpi_savings",
         },
     };
@@ -1237,12 +1408,14 @@ fn draw_totals_strip(
         const row_id = try ctx.make_id(@src(), .{ .number = start });
         const row = try elements.open(ctx).begin_and_close(
             ctx,
-            div().with_id(row_id).flex_row().w_full().gap(.md),
+            div().with_id(row_id).flex_row().w_full().gap(.lg),
         );
         for (cells[start..end], start..) |cell, at| {
-            try StatTile.show(ctx, @src(), cell.label, cell.value, .{
+            try draw_flat_stat(ctx, @src(), cell.label, cell.value, .{
                 .key = .{ .number = at },
                 .tag = cell.tag,
+                .detail = cell.detail,
+                .value_color = cell.color,
             });
         }
         row.end(ctx);
@@ -1256,40 +1429,42 @@ const Part = struct {
 };
 
 fn cost_parts(cost: wire.XUsageCostTotals, theme: *const titan.command.Theme) [5]Part {
+    const tokens = titan.themes.tokens_of(theme);
     return .{
-        .{ .name = "Input", .value = cost.input, .color = ink_rgba(theme, 60) },
-        .{ .name = "Cache read", .value = cost.cache_read, .color = ink_rgba(theme, 30) },
-        .{ .name = "Cache write", .value = cost.cache_write, .color = ink_rgba(theme, 72) },
-        .{ .name = "Output", .value = cost.output, .color = ink_rgba(theme, 100) },
+        .{ .name = "Input", .value = cost.input, .color = tokens.accent },
+        .{ .name = "Cache read", .value = cost.cache_read, .color = tokens.success },
+        .{ .name = "Cache write", .value = cost.cache_write, .color = tokens.tool },
+        .{ .name = "Output", .value = cost.output, .color = tokens.purple },
         .{
             .name = "Other",
             .value = if (cost.other >= 0.005) cost.other else 0,
-            .color = ink_rgba(theme, 44),
+            .color = tokens.ink_id,
         },
     };
 }
 
 fn token_parts(totals: wire.XUsageTokenTotals, theme: *const titan.command.Theme) [4]Part {
+    const tokens = titan.themes.tokens_of(theme);
     return .{
         .{
             .name = "Input",
             .value = @floatFromInt(totals.input_tokens),
-            .color = ink_rgba(theme, 60),
+            .color = tokens.accent,
         },
         .{
             .name = "Cache read",
             .value = @floatFromInt(totals.cache_read_tokens),
-            .color = ink_rgba(theme, 30),
+            .color = tokens.success,
         },
         .{
             .name = "Cache write",
             .value = @floatFromInt(totals.cache_write_tokens),
-            .color = ink_rgba(theme, 72),
+            .color = tokens.tool,
         },
         .{
             .name = "Output",
             .value = @floatFromInt(totals.output_tokens),
-            .color = ink_rgba(theme, 100),
+            .color = tokens.purple,
         },
     };
 }
@@ -1628,7 +1803,7 @@ fn format_hour_tooltip(hour_iso: []const u8, buffer: *[16]u8) []const u8 {
     return buffer[0..n];
 }
 
-/// Smooth curved multi-series `.area` chart with zero-filled daily or hourly buckets.
+/// Stacked daily/hourly bars (default) or smooth curved multi-series area chart.
 fn draw_daily(
     page: *UsagePage,
     ctx: *titan.Context,
@@ -1636,7 +1811,42 @@ fn draw_daily(
     rollups: []const ProviderRollup,
     layout: Layout,
 ) Error!void {
-    _ = layout;
+    const is_hourly = page.window == .h24 or page.summary.resolution == .hour;
+    const title: []const u8 = if (is_hourly)
+        (if (metric == .cost) "Hourly cost" else "Hourly tokens")
+    else
+        (if (metric == .cost) "Daily cost" else "Daily tokens");
+
+    const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .flex_row().w_full().items_center().gap(.sm));
+    _ = try titan.label(ctx, @src(), title, .{
+        .key = .{ .number = @backingInt(metric) },
+        .role = .ui,
+        .color = .strong,
+        .mods = .{ .bold = true },
+        .wrap = .none,
+    });
+    try titan.spacer(ctx, @src(), .{ .number = @backingInt(metric) });
+    if (layout.wide_hero and rollups.len > 0) {
+        for (rollups[0..@min(rollups.len, 3)], 0..) |item, at| {
+            const style = provider_presentation(item.name, &ctx.options.theme);
+            const lk: titan.id.Key = .{ .number = 900 + at };
+            try color_dot(ctx, @src(), lk, style.color, layout);
+            _ = try titan.label(ctx, @src(), style.label, .{
+                .key = lk,
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        }
+    }
+    var style_sel: u32 = @backingInt(page.chart_style);
+    const style_labels = [_][]const u8{ "Bars", "Area" };
+    if (try draw_subtle_segmented(ctx, @src(), &style_sel, &style_labels, "usage_chart_style")) {
+        page.chart_style = std.enums.values(ChartStyle)[style_sel];
+    }
+    hdr.end(ctx);
+
     try draw_summary_chart(
         ctx,
         @src(),
@@ -1645,6 +1855,8 @@ fn draw_daily(
         page.fetched_at_ms,
         metric,
         rollups,
+        page.chart_style,
+        false,
         "usage_daily_chart",
         @backingInt(metric),
         ctx.metrics.line * 9.5,
@@ -1659,24 +1871,27 @@ fn draw_summary_chart(
     reference_ms: i64,
     metric: Metric,
     rollups: []const ProviderRollup,
+    chart_style: ChartStyle,
+    draw_title: bool,
     chart_tag: []const u8,
     key_num: u64,
     height_px: f32,
 ) Error!void {
     const is_hourly = window == .h24 or summary.resolution == .hour;
-    const title: []const u8 = if (is_hourly)
-        (if (metric == .cost) "Hourly cost" else "Hourly tokens")
-    else
-        (if (metric == .cost) "Daily cost" else "Daily tokens");
+    if (draw_title) {
+        const title: []const u8 = if (is_hourly)
+            (if (metric == .cost) "Hourly cost" else "Hourly tokens")
+        else
+            (if (metric == .cost) "Daily cost" else "Daily tokens");
 
-    _ = try titan.label(ctx, @src(), title, .{
-        .key = .{ .number = key_num },
-        .role = .ui,
-        .color = .strong,
-        .mods = .{ .bold = true },
-        .wrap = .none,
-    });
-
+        _ = try titan.label(ctx, @src(), title, .{
+            .key = .{ .number = key_num },
+            .role = .ui,
+            .color = .strong,
+            .mods = .{ .bold = true },
+            .wrap = .none,
+        });
+    }
     const has_points = if (is_hourly)
         (summary.hourly.len > 0 or summary.daily.len > 0)
     else
@@ -1814,9 +2029,17 @@ fn draw_summary_chart(
     }
 
     var series_peak: f64 = 0;
-    for (0..names_len) |line| {
+    if (chart_style == .bars) {
         for (0..bucket_len) |at| {
-            if (values[line][at] > series_peak) series_peak = values[line][at];
+            var stack_sum: f64 = 0;
+            for (0..names_len) |line| stack_sum += values[line][at];
+            if (stack_sum > series_peak) series_peak = stack_sum;
+        }
+    } else {
+        for (0..names_len) |line| {
+            for (0..bucket_len) |at| {
+                if (values[line][at] > series_peak) series_peak = values[line][at];
+            }
         }
     }
 
@@ -1831,26 +2054,45 @@ fn draw_summary_chart(
         };
     }
     const y_axis = nice_y_axis(series_peak, metric);
-    try draw_chart(ctx, @src(), .{ .area = series[0..names_len] }, .{
-        .key = .{ .number = key_num },
-        .tag = chart_tag,
-        .height = .{ .fixed = height_px },
-        .x_scale = .{ .point = labels[0..bucket_len] },
-        .y_scale = .{ .linear = .{ .start = 0, .end = y_axis.max } },
-        .x_ticks = @intCast(@min(bucket_len, 3)),
-        .y_ticks = y_axis.ticks,
-        .y_tick_format = if (metric == .cost) .usd else .compact,
-        .grid_lines = .horizontal,
-        .smooth = true,
-        .stacked = false,
-        .area_alpha = 0.12,
-        .area_stroke = true,
-        .stroke_width = 2.0,
-        .crosshair_mode = .vertical,
-        .tooltip_mode = .column_card,
-        .x_tooltip_labels = tip_labels[0..bucket_len],
-        .legend = .hide,
-    });
+    if (chart_style == .bars) {
+        try draw_chart(ctx, @src(), .{ .bar = series[0..names_len] }, .{
+            .key = .{ .number = key_num },
+            .tag = chart_tag,
+            .height = .{ .fixed = height_px },
+            .x_scale = .{ .category = labels[0..bucket_len] },
+            .y_scale = .{ .linear = .{ .start = 0, .end = y_axis.max } },
+            .x_ticks = @intCast(@min(bucket_len, 4)),
+            .y_ticks = y_axis.ticks,
+            .y_tick_format = if (metric == .cost) .usd else .compact,
+            .grid_lines = .horizontal,
+            .stacked = true,
+            .crosshair_mode = .vertical,
+            .tooltip_mode = .column_card,
+            .x_tooltip_labels = tip_labels[0..bucket_len],
+            .legend = .hide,
+        });
+    } else {
+        try draw_chart(ctx, @src(), .{ .area = series[0..names_len] }, .{
+            .key = .{ .number = key_num },
+            .tag = chart_tag,
+            .height = .{ .fixed = height_px },
+            .x_scale = .{ .point = labels[0..bucket_len] },
+            .y_scale = .{ .linear = .{ .start = 0, .end = y_axis.max } },
+            .x_ticks = @intCast(@min(bucket_len, 3)),
+            .y_ticks = y_axis.ticks,
+            .y_tick_format = if (metric == .cost) .usd else .compact,
+            .grid_lines = .horizontal,
+            .smooth = true,
+            .stacked = false,
+            .area_alpha = 0.14,
+            .area_stroke = true,
+            .stroke_width = 2.0,
+            .crosshair_mode = .vertical,
+            .tooltip_mode = .column_card,
+            .x_tooltip_labels = tip_labels[0..bucket_len],
+            .legend = .hide,
+        });
+    }
 }
 
 const NiceYAxis = struct { max: f64, ticks: u8 };
@@ -2086,12 +2328,18 @@ fn draw_breakdown(
             });
             title_row.end(ctx);
 
-            try titan.progress_bar(ctx, @src(), rel, .{
-                .key = key,
-                .tag = bar_tag.get(),
-                .width = .{ .fixed = layout.row_bar_w },
-                .accessible_label = share_text,
-            });
+            {
+                const bar_h = ctx.metrics.px(2.5, 1);
+                const fill_w = @max(ctx.metrics.px(8, 1), layout.row_bar_w * rel);
+                var bar_tree = elements.open(ctx);
+                defer bar_tree.close();
+                try bar_tree.lower(ctx, div()
+                    .with_id(try ctx.make_id(@src(), key))
+                    .tag(bar_tag.get())
+                    .w(.{ .fixed = fill_w }).h(.{ .fixed = bar_h })
+                    .rounded(.pill)
+                    .fill_override(prov_style.color));
+            }
             name_stack.end(ctx);
             if (can_inspect and line_hit.fired()) {
                 const cost_share = if (page.summary.cost.total > 0)
@@ -2445,15 +2693,17 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
         .{ .label = "Cache hit", .value = hit_text },
     };
     const stat_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .flex_row().w_full().gap(.md));
+        .flex_row().w_full().gap(.lg));
     for (stats, 0..) |stat, at| {
-        try StatTile.show(ctx, @src(), stat.label, stat.value, .{ .key = .{ .number = at } });
+        try draw_flat_stat(ctx, @src(), stat.label, stat.value, .{
+            .key = .{ .number = at },
+        });
     }
     stat_row.end(ctx);
 
     try Gap.put_h(ctx, @src(), ctx.metrics.gap(.lg));
 
-    // Smooth single-provider area chart for this model.
+    // Single-provider usage history chart for this model.
     const chart_metric: Metric = if (cost_unknown or page.tab == .tokens) .tokens else .cost;
     const single_rollup = [_]ProviderRollup{.{
         .name = dlg.provider.get(),
@@ -2469,6 +2719,8 @@ fn draw_model_dialog(page: *UsagePage, ctx: *titan.Context, layout: Layout) Erro
             page.fetched_at_ms,
             chart_metric,
             &single_rollup,
+            page.chart_style,
+            true,
             "usage_model_chart",
             99,
             ctx.metrics.line * 8.5,

@@ -20,7 +20,6 @@ const elements = titan.elements;
 const element = titan.element;
 const div = elements.div;
 const components = titan.components;
-const DialogHeader = components.DialogHeader;
 const page_tabs = @import("../settings/page_tabs.zig");
 const Model = model_file.Model;
 const Pick = model_file.Pick;
@@ -56,7 +55,17 @@ const BUTTON_ZOOM = 0.5;
 /// A press that moves less than this is a click.
 const DRAG_MIN = 3;
 
+/// Utility surface hosting mode (Modal dialog vs Center pane tab, #3355 / #3359).
+pub const SurfaceMode = enum { modal, center_tab };
+
+/// Pending surface or cross-utility navigation action consumed by the host shell (`app.zig`).
+pub const SurfaceAction = enum { none, expand_to_tab, pop_to_modal, close, open_usage };
+
 pub const Tab = enum { tools, runs, audit };
+
+const BOTTOM_SIDE: element.Sides = .{ .top = false, .bottom = true, .left = false, .right = false };
+const RIGHT_SIDE: element.Sides = .{ .top = false, .bottom = false, .left = false, .right = true };
+const TOP_SIDE: element.Sides = .{ .top = true, .bottom = false, .left = false, .right = false };
 
 const Drag = union(enum) {
     none,
@@ -65,7 +74,6 @@ const Drag = union(enum) {
     /// Selects turns of the strip.
     brush: struct { from: u32, to: u32 },
 };
-
 /// The sizes of the parts, in layout units.
 const Sizes = struct {
     unit: f32,
@@ -131,6 +139,8 @@ pub const ProfilerView = struct {
     open: bool = false,
     /// The profiler is a tab of the center, not a modal.
     popped: bool = false,
+    surface_action: SurfaceAction = .none,
+    category: model_file.ZoneCategory = .all,
     /// The next sync asks the server for the profile.
     fetch_wanted: bool = false,
     loading: bool = false,
@@ -185,16 +195,61 @@ pub const ProfilerView = struct {
             view.session_len = @intCast(len);
         }
         view.open = true;
+        view.surface_action = .none;
         view.refresh();
+    }
+
+    /// Returns whether the Profiler is hosted as a modal dialog or a center pane tab.
+    pub fn surface_mode(view: *const ProfilerView) SurfaceMode {
+        return if (view.popped) .center_tab else .modal;
+    }
+
+    /// Switches the hosting surface between `.modal` and `.center_tab` while keeping state.
+    pub fn set_surface_mode(view: *ProfilerView, mode: SurfaceMode) void {
+        view.popped = mode == .center_tab;
+    }
+
+    /// Consumes any pending surface transition or cross-utility navigation request.
+    pub fn take_surface_action(view: *ProfilerView) SurfaceAction {
+        const action = view.surface_action;
+        view.surface_action = .none;
+        return action;
+    }
+
+    /// Draws the Profiler inside its centered modal dialog shell when in `.modal` mode.
+    pub fn draw_modal(
+        view: *ProfilerView,
+        ctx: *Context,
+        live: *bool,
+        now_ms: i64,
+        inset_px: f32,
+    ) Error!components.Dialog.Result {
+        var closed_modal = false;
+        const modal = components.Dialog.new()
+            .inset(inset_px)
+            .max_size(modal_max_size(&ctx.metrics))
+            .padding(.none)
+            .tag("profiler_modal")
+            .close_on_escape(false);
+        const result = try modal.begin(
+            ctx,
+            @src(),
+            if (view.popped) &closed_modal else &view.open,
+        );
+        if (result.card != null) {
+            defer modal.end(ctx);
+            try view.draw(ctx, live, now_ms, result.size);
+        }
+        return result;
     }
 
     pub fn close(view: *ProfilerView, ctx: *Context) void {
         view.open = false;
+        view.surface_action = .close;
         view.drag = .none;
         ctx.focus = .none;
         ctx.refresh(@src());
     }
-
     /// Closes the page and its tab if they show another session than `session`.
     pub fn close_other(view: *ProfilerView, session: []const u8) void {
         if (std.mem.eql(u8, session, view.session_id())) return;
@@ -480,23 +535,52 @@ pub const ProfilerView = struct {
                 ctx.refresh(@src());
             }
         }
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         var sizes: Sizes = .of(&ctx.metrics);
         // The lanes keep most of a narrow window; the names shrink with an ellipsis.
-        sizes.names = @min(sizes.names, @floor(size.width * 0.3));
-        const inner: element.Sizing = .{
-            .fixed = @max(1, size.width - 2 * ctx.metrics.gap(.compact_height)),
-        };
+        sizes.names = @min(sizes.names, @floor(size.width * 0.28));
         const root = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .w(.{ .fixed = size.width }).h(.{ .fixed = size.height })
-            .p(.compact_height).gap(.sm));
+            .fill_override(tokens.canvas));
         defer root.end(ctx);
         {
-            const header = try elements.open(ctx).begin_and_close(ctx, DialogHeader.new(
-                "Profiler",
-                .{ .width = inner, .title_tag = "profiler_title" },
-            ).at(@src()));
-            defer header.end(ctx);
+            const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+                .w(.grow).px(.md).py(.xs).items_center().gap(.sm)
+                .fill_override(tokens.surface_2)
+                .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft));
+            defer hdr.end(ctx);
+            _ = try titan.label(ctx, @src(), "Profiler", .{
+                .tag = "profiler_title",
+                .role = .ui,
+                .color = .strong,
+                .mods = .{ .bold = true },
+                .wrap = .none,
+            });
+            var state_buf: [256]u8 = undefined;
+            var sw: Writer = .fixed(&state_buf);
+            view.write_state(&sw) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+            try components.CutLabel.show(ctx, @src(), sw.buffered(), .{
+                .tag = "profiler_state",
+                .role = .small,
+                .color = if (view.failed_len > 0) .danger_text else .muted,
+            });
+            const show_usage = size.width >= ctx.metrics.px(980, 100);
+            if (show_usage and try titan.Button.draw(ctx, @src(), "Usage", .{
+                .tag = "profiler_open_usage",
+                .variant = .subtle,
+                .size = .medium,
+                .role = .small,
+            })) {
+                view.surface_action = .open_usage;
+                ctx.refresh(@src());
+            }
+            const was_popped = view.popped;
             try page_tabs.pop_button(ctx, &view.popped, "profiler_pop_out");
+            if (view.popped != was_popped) {
+                view.surface_action = if (view.popped) .expand_to_tab else .pop_to_modal;
+            }
             // The tab of a popped page has the close button.
             if (!view.popped and try titan.IconButton.button(ctx, @src(), .close, .{
                 .tag = "profiler_close",
@@ -505,33 +589,38 @@ pub const ProfilerView = struct {
             })) return view.close(ctx);
         }
         if (!view.model.empty()) view.take_input(ctx);
-        try view.draw_toolbar(ctx, live);
+        try view.draw_toolbar(ctx, live, size.width);
         if (view.model.empty()) return view.draw_empty(ctx);
 
         // A window with too little height scrolls the parts; none of them gets lost.
         const parts = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_parts").w(.grow).h(.grow).min_h(0).gap(.sm).overflow_y_scroll());
+            .tag("profiler_parts").w(.grow).h(.grow).min_h(0).overflow_y_scroll());
         defer parts.end(ctx);
         const narrow = size.width < ctx.metrics.px(SIDE_WIDTH, SIDE_CELLS);
-        try view.draw_tiles(ctx, size.width);
         try view.draw_strip(ctx, sizes);
+        try view.draw_tiles(ctx, size.width);
         try view.draw_timeline(ctx, sizes);
         try view.draw_plot(ctx, sizes);
-        try view.draw_tabs(ctx);
         // A low window shortens the table first, down to its head and three rows.
         const above = ctx.metrics.px(FRAME_HEIGHT, FRAME_LINES) + sizes.strip + sizes.ruler +
             2 * sizes.lane + sizes.plot;
-        const share = @min(sizes.bottom, size.height * 0.28, size.height - above);
-        const high = @max(4 * sizes.row, share);
+        const share = @min(sizes.bottom, size.height * 0.30, size.height - above);
+        const high = @max(5 * sizes.row, share);
         const bottom = try elements.open(ctx).begin_and_close(ctx, if (narrow)
-            div().at(@src()).flex_col().w(.grow).gap(.sm)
+            div().at(@src()).flex_col().w(.grow)
         else
-            div().at(@src()).flex_row().w(.grow).h(.{ .fixed = high }).gap(.md));
+            div().at(@src()).flex_row().w(.grow).h(.{ .fixed = high }));
         defer bottom.end(ctx);
         {
-            const table = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-                .w(.grow).h(.{ .fixed = high }).min_w(0));
-            defer table.end(ctx);
+            const table_pane = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().at(@src()).flex_col().w(.grow).h(.{ .fixed = high }).min_w(0)
+                    .border(.hairline)
+                    .border_sides(if (narrow) BOTTOM_SIDE else RIGHT_SIDE)
+                    .border_override(tokens.border_soft),
+            );
+            defer table_pane.end(ctx);
+            try view.draw_tabs(ctx);
             switch (view.tab) {
                 .tools => try view.draw_table(ctx, sizes, .tools),
                 .runs => try view.draw_table(ctx, sizes, .runs),
@@ -542,20 +631,32 @@ pub const ProfilerView = struct {
         try view.draw_info(ctx, if (narrow) .grow else .{ .fixed = sizes.info });
     }
 
-    fn draw_toolbar(view: *ProfilerView, ctx: *Context, live: *bool) Error!void {
+    fn draw_toolbar(view: *ProfilerView, ctx: *Context, live: *bool, width: f32) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-            .w(.grow).items_center().gap(.sm));
+            .w(.grow).px(.md).py(.xs).items_center().gap(.sm)
+            .fill_override(tokens.surface_2)
+            .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft));
         defer bar.end(ctx);
-        var buffer: [256]u8 = undefined;
-        var w: Writer = .fixed(&buffer);
-        view.write_state(&w) catch {
-            // A long error text is cut at the buffer.
-        };
-        try components.CutLabel.show(ctx, @src(), w.buffered(), .{
-            .tag = "profiler_state",
-            .role = .small,
-            .color = if (view.failed_len > 0) .danger_text else .muted,
-        });
+        if (width >= ctx.metrics.px(780, 88)) {
+            const cats = std.enums.values(model_file.ZoneCategory);
+            for (cats, 0..) |cat, ci| {
+                var cat_tag: [24]u8 = undefined;
+                const tag_str = std.mem.print(&cat_tag, "profiler_cat_{d}", .{ci}) catch "";
+                if (try titan.Button.draw(ctx, @src(), cat.label(), .{
+                    .key = .{ .number = ci },
+                    .tag = tag_str,
+                    .variant = .subtle,
+                    .size = .medium,
+                    .role = .small,
+                    .on = view.category == cat,
+                })) {
+                    view.category = cat;
+                    ctx.refresh(@src());
+                }
+            }
+        }
+        try titan.spacer(ctx, @src(), .none);
         if (try titan.Toggle.draw(ctx, @src(), "Live", live, .{ .tag = "profiler_live" })) {
             if (live.*) view.refresh();
             ctx.refresh(@src());
@@ -643,11 +744,13 @@ pub const ProfilerView = struct {
     }
 
     fn draw_tiles(view: *ProfilerView, ctx: *Context, width: f32) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const all = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("profiler_kpis").w(.grow).gap(.sm));
+            .tag("profiler_kpis").w(.grow)
+            .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft));
         defer all.end(ctx);
         const names = [_][]const u8{
-            "Cost", "Tokens", "Cache hit", "Max context", "Folds", "Turns",
+            "Cost", "Tokens", "Cache hit", "Max context", "TTFT / Folds", "Turns",
         };
         const narrow = width < ctx.metrics.px(TILES_WIDTH, TILES_CELLS);
         const in_row: usize = if (narrow) 3 else names.len;
@@ -658,23 +761,54 @@ pub const ProfilerView = struct {
         }
         var first: usize = 0;
         while (first < names.len) : (first += in_row) {
+            const no_sides: element.Sides = .{
+                .top = false,
+                .bottom = false,
+                .left = false,
+                .right = false,
+            };
             const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(first)
-                .flex_row().w(.grow).gap(.sm));
+                .flex_row().w(.grow)
+                .border(.hairline)
+                .border_sides(if (first > 0) TOP_SIDE else no_sides)
+                .border_override(tokens.border_soft));
             defer row.end(ctx);
             for (names[first..][0..in_row], first..) |name, i| {
                 var value_buffer: [32]u8 = undefined;
                 var sub_buffer: [96]u8 = undefined;
                 var value: Writer = .fixed(&value_buffer);
                 var sub: Writer = .fixed(&sub_buffer);
-                write_tile(&value, &sub, i, t, &view.model, runs) catch {
-                    // The buffers hold the longest numbers; a cut text is still true.
+                write_tile(&value, &sub, i, t, &view.model, runs) catch |err| switch (err) {
+                    error.WriteFailed => {},
                 };
                 const hit = if (i == 2) t.hit() else null;
-                try components.StatTile.show(ctx, @src(), name, value.buffered(), .{
+                const val_color: ColorToken = if (hit) |share| hit_color(share) else .strong;
+                const last_in_row = (i - first) + 1 == in_row;
+                const cell = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .key(i).semantic(.group).flex_col().flex_1().min_w(0).px(.md).py(.sm).gap(.xs)
+                    .fill_override(tokens.canvas)
+                    .border(.hairline)
+                    .border_sides(if (last_in_row) no_sides else RIGHT_SIDE)
+                    .border_override(tokens.border_soft));
+                defer cell.end(ctx);
+                try components.CutLabel.show(ctx, @src(), name, .{
                     .key = .{ .number = i },
-                    .detail = sub.buffered(),
-                    .tone = if (hit) |share| hit_tone(share) else .neutral,
+                    .role = .small,
+                    .color = .faint_text,
                 });
+                try components.CutLabel.show(ctx, @src(), value.buffered(), .{
+                    .key = .{ .number = i },
+                    .role = .ui,
+                    .color = val_color,
+                    .mods = .{ .bold = true },
+                });
+                if (sub.buffered().len > 0) {
+                    try components.CutLabel.show(ctx, @src(), sub.buffered(), .{
+                        .key = .{ .number = i },
+                        .role = .small,
+                        .color = .muted,
+                    });
+                }
             }
         }
     }
@@ -690,11 +824,15 @@ pub const ProfilerView = struct {
         const main = model.totals[0];
         switch (index) {
             0 => {
-                try model_file.write_count(value, @intFromFloat(t.equiv));
-                if (t.cost_micros == 0) return sub.writeAll("input-equivalent tokens");
-                try model_file.write_money(sub, t.cost_micros);
-                if (t.costs < t.turns) try sub.writeAll("+");
-                try sub.writeAll(" · input-equivalent");
+                if (t.cost_micros > 0) {
+                    try model_file.write_money(value, t.cost_micros);
+                    if (t.costs < t.turns) try value.writeAll("+");
+                    try model_file.write_count(sub, @intFromFloat(t.equiv));
+                    try sub.writeAll(" input-equiv");
+                } else {
+                    try model_file.write_count(value, @intFromFloat(t.equiv));
+                    try sub.writeAll("input-equivalent tokens");
+                }
             },
             1 => {
                 try model_file.write_count(value, t.tokens());
@@ -709,16 +847,24 @@ pub const ProfilerView = struct {
                 else
                     try value.writeAll("-");
                 try model_file.write_count(sub, t.cache_read);
-                try sub.writeAll(" read from the cache");
+                try sub.print(" read · {d} breaks", .{t.breaks});
             },
             3 => {
                 try model_file.write_count(value, t.context_max);
                 try sub.writeAll("main ");
                 try model_file.write_count(sub, main.context_max);
+                try sub.print(" · {d} folds", .{t.folds});
             },
             4 => {
-                try value.print("{d}", .{t.folds});
-                try sub.print("main {d}", .{main.folds});
+                if (model.ttft_p50_ms > 0) {
+                    try model_file.write_duration(value, model.ttft_p50_ms);
+                    try sub.writeAll("p95 ");
+                    try model_file.write_duration(sub, model.ttft_p95_ms);
+                    try sub.print(" · {d} folds", .{t.folds});
+                } else {
+                    try value.print("{d}", .{t.folds});
+                    try sub.print("main {d}", .{main.folds});
+                }
             },
             5 => {
                 try value.print("{d}", .{t.turns});
@@ -729,12 +875,14 @@ pub const ProfilerView = struct {
         }
     }
 
-    /// The turns of the focused run, one bar each, or one for some turns when they do not fit:
-    /// the height is the cost, the color the cache hit.
+    /// Full-session activity minimap: one bar per turn/bucket with a viewport window overlay.
     fn draw_strip(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
             .tag("profiler_turn_strip").w(.grow).h(.{ .fixed = sizes.strip })
-            .bg(.input).rounded(.card).overflow_hidden());
+            .fill_override(tokens.code)
+            .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft)
+            .overflow_hidden());
         defer box.end(ctx);
         const canvas = try titan.canvas_begin(ctx, @src(), .{
             .label = "Turns of the focused run",
@@ -781,6 +929,37 @@ pub const ProfilerView = struct {
                 .alpha = if (shown) 0.85 else 0.3,
             });
         }
+        // Viewport window indicator when zoomed (`prof-mm-win`).
+        if (!view.fitted and !view.scale.unset() and turns.len > 0) {
+            var win_lo: ?f32 = null;
+            var win_hi: f32 = 0;
+            for (turns, 0..) |turn, ti| {
+                const t_from: f64 = @floatFromInt(turn.start);
+                const t_to: f64 = @floatFromInt(@max(turn.end, turn.answer));
+                if (t_to >= view.scale.t0 and t_from <= view.scale.t1) {
+                    const x0 = @as(f32, @floatFromInt(ti)) * pitch;
+                    const x1 = @as(f32, @floatFromInt(ti + 1)) * pitch;
+                    if (win_lo == null) win_lo = x0;
+                    win_hi = @max(win_hi, x1);
+                }
+            }
+            if (win_lo) |lo| {
+                const w = @max(win_hi - lo, 2 * sizes.unit);
+                const edge_w = @max(1.5 * sizes.unit, 1);
+                try rect(canvas, .{ .x = lo, .y = 0, .width = w, .height = area.height }, .{
+                    .fill_rgba = tokens.accent_soft,
+                });
+                try rect(canvas, .{ .x = lo, .y = 0, .width = edge_w, .height = area.height }, .{
+                    .fill_rgba = tokens.accent,
+                });
+                try rect(canvas, .{
+                    .x = @max(lo, lo + w - edge_w),
+                    .y = 0,
+                    .width = edge_w,
+                    .height = area.height,
+                }, .{ .fill_rgba = tokens.accent });
+            }
+        }
         switch (view.drag) {
             .brush => |brush| {
                 const a: f32 = @floatFromInt(@min(brush.from, brush.to));
@@ -789,7 +968,7 @@ pub const ProfilerView = struct {
                     .x = a * pitch,
                     .width = (b - a) * pitch,
                     .height = area.height,
-                }, .{ .fill = .accent, .alpha = 0.25 });
+                }, .{ .fill_rgba = tokens.accent_soft });
             },
             .none, .pan => {},
         }
@@ -806,17 +985,35 @@ pub const ProfilerView = struct {
     }
 
     fn draw_timeline(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const panel = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("profiler_timeline_body").w(.grow).h(.grow).min_h(sizes.ruler + 2 * sizes.lane)
-            .bg(.input).rounded(.card).overflow_hidden());
+            .fill_override(tokens.canvas)
+            .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border)
+            .overflow_hidden());
         defer panel.end(ctx);
         const panel_box = ctx.box_of(panel.id);
 
         {
             const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-                .w(.grow).h(.{ .fixed = sizes.ruler }));
+                .w(.grow).h(.{ .fixed = sizes.ruler })
+                .fill_override(tokens.surface_2)
+                .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft));
             defer row.end(ctx);
-            try blank(ctx, @src(), .{ .fixed = sizes.names });
+            {
+                const hdr_lbl = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().at(@src()).flex_row().w(.{ .fixed = sizes.names }).h(.grow)
+                        .px(.sm).items_center().border(.hairline)
+                        .border_sides(RIGHT_SIDE).border_override(tokens.border_soft),
+                );
+                defer hdr_lbl.end(ctx);
+                _ = try titan.label(ctx, @src(), "Agent Lanes", .{
+                    .role = .small,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+            }
             const canvas = try titan.canvas_begin(ctx, @src(), .{ .label = "Time" });
             defer titan.canvas_end(ctx);
             if (canvas.last_box) |area| try view.draw_ruler(canvas, area, sizes, true);
@@ -895,9 +1092,12 @@ pub const ProfilerView = struct {
         index: u32,
         body: ?Rect,
     ) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const lane = &view.model.lanes[index];
+        const hairline: f32 = @floatFromInt(ctx.metrics.border(.hairline));
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(index)
-            .flex_row().w(.grow).h(.{ .fixed = sizes.lane })
+            .flex_row().w(.grow).h(.{ .fixed = sizes.lane + hairline })
+            .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft)
             .bg(if (view.focus == index) .selection else .none));
         defer row.end(ctx);
         try view.draw_lane_name(ctx, sizes, index);
@@ -911,6 +1111,18 @@ pub const ProfilerView = struct {
         if (area.width < 1) return;
         if (body) |b| if (area.y > b.y + b.height or area.y + area.height < b.y) return;
         try view.draw_ruler(canvas, area, sizes, false);
+
+        // Vertical context-fold markers on the lane track (calm Targino warm amber).
+        for (view.model.folds) |fold| {
+            if (fold.lane != index) continue;
+            const at = view.scale.part(@floatFromInt(lane.turns[fold.turn].start));
+            if (at < 0 or at > 1) continue;
+            try rect(canvas, .{
+                .x = @as(f32, @floatCast(at)) * area.width,
+                .width = @max(1.5 * sizes.unit, 1),
+                .height = area.height,
+            }, .{ .fill_rgba = tokens.tool, .alpha = 0.72 });
+        }
 
         const hovered: ?Pick = if (view.drag == .none and ctx.pointer_in(area))
             switch (view.zone_at(ctx, ctx.pointer_position)) {
@@ -930,20 +1142,27 @@ pub const ProfilerView = struct {
                 const one = block.count == 1;
                 const hot = one and std.meta.eql(hovered, pick);
                 const picked = one and std.meta.eql(view.picked, pick);
-                var color: ColorToken = if (index == 0) .accent else .success;
+                var fill_rgba = if (index == 0) tokens.accent_fill else tokens.purple;
+                var border_rgba = if (index == 0) tokens.accent else tokens.purple;
                 var bad = false;
                 var measured = true;
-                var alpha: f32 = if (!one) 0.3 else if (hot or picked) 0.75 else 0.55;
+                var alpha: f32 = if (!one) 0.42 else if (hot or picked) 0.94 else 0.78;
                 switch (kind) {
-                    .turn => measured = lane.turns[block.first].measured,
+                    .turn => {
+                        measured = lane.turns[block.first].measured;
+                        if (view.category != .all and view.category != .llm) alpha *= 0.24;
+                    },
                     .tool => {
                         const tool = lane.tools[block.first];
-                        color = tool_color(tool.name);
+                        const cat = model_file.tool_category(tool.name);
+                        fill_rgba = tool_fill_rgba(tool.name, tokens);
+                        border_rgba = fill_rgba;
                         bad = tool.@"error";
                         measured = tool.measured and tool.end > 0;
+                        if (view.category != .all and view.category != cat) alpha *= 0.24;
                         if (view.tool) |only| {
                             if (!std.mem.eql(u8, view.model.tools[only].name, tool.name))
-                                alpha *= 0.25;
+                                alpha *= 0.24;
                         }
                     },
                 }
@@ -955,8 +1174,9 @@ pub const ProfilerView = struct {
                 };
                 const wide = bounds.width >= 4 * sizes.unit;
                 try rect(canvas, bounds, .{
-                    .fill = color,
+                    .fill_rgba = fill_rgba,
                     .stroke = if (picked) .strong else if (bad and one) .danger else .none,
+                    .stroke_rgba = if (picked or (bad and one)) null else border_rgba,
                     .stroke_width = sizes.unit,
                     .alpha = alpha,
                     .radius = if (wide and ctx.metrics.unit == .pixel) 2 * sizes.unit else 0,
@@ -1026,42 +1246,49 @@ pub const ProfilerView = struct {
             view.focus = index;
             ctx.refresh(@src());
         }
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const pad_x = @max(depth * sizes.depth, 4 * sizes.unit);
         const cell = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
-            .flex_col().w(.{ .fixed = sizes.names }).h(.grow).justify_center()
-            .inset_x(@max(depth * sizes.depth, 4 * sizes.unit)).overflow_hidden()
-            .bg(if (hit.hovered) .hover else .none));
+            .flex_row().w(.{ .fixed = sizes.names }).h(.grow).items_center().gap(.xs)
+            .inset_x(pad_x).overflow_hidden()
+            .fill_override(if (hit.hovered) tokens.hover else tokens.surface_2)
+            .border(.hairline).border_sides(RIGHT_SIDE).border_override(tokens.border_soft));
         defer cell.end(ctx);
-        const room = sizes.names - 2 * @max(depth * sizes.depth, 4 * sizes.unit) - 16 * sizes.unit;
-        var cut: [96]u8 = undefined;
-        {
-            const line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-                .w(.grow).items_center().gap(.xs));
-            defer line.end(ctx);
-            if (arrow) |on| {
-                const box = try elements.open(ctx).begin_and_close(
-                    ctx,
-                    div().with_id(arrow_id).hit(on).semantic(.button)
-                        .accessible_label(if (view.folded[index]) "Show runs" else "Hide runs"),
-                );
-                defer box.end(ctx);
-                const icon = components.Chevron.icon_of(!view.folded[index]);
-                _ = try titan.label(ctx, @src(), icon.glyph(), .{
-                    .icon = icon,
-                    .role = .small,
-                    .color = .muted,
-                });
-            }
-            _ = try titan.label(
+        const arrow_side = ctx.metrics.px(24, 1);
+        const room = @max(
+            1,
+            sizes.names - 2 * pad_x - (if (arrow != null) arrow_side + 4 * sizes.unit else 0),
+        );
+        if (arrow) |on| {
+            const box = try elements.open(ctx).begin_and_close(
                 ctx,
-                @src(),
-                sidebar.fit_text(ctx, .small, view.model.lane_name(index), room, &cut),
-                .{
-                    .role = .small,
-                    .color = if (index == 0) .accent_text else .strong,
-                    .wrap = .none,
-                },
+                div().with_id(arrow_id).hit(on).semantic(.button)
+                    .w(.{ .fixed = arrow_side }).h(.{ .fixed = arrow_side })
+                    .items_center().justify_center()
+                    .accessible_label(if (view.folded[index]) "Show runs" else "Hide runs"),
             );
+            defer box.end(ctx);
+            const icon = components.Chevron.icon_of(!view.folded[index]);
+            _ = try titan.label(ctx, @src(), icon.glyph(), .{
+                .icon = icon,
+                .role = .small,
+                .color = .muted,
+            });
         }
+        const meta = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .flex_1().min_w(0).justify_center().overflow_hidden());
+        defer meta.end(ctx);
+        var cut: [96]u8 = undefined;
+        _ = try titan.label(
+            ctx,
+            @src(),
+            sidebar.fit_text(ctx, .small, view.model.lane_name(index), room, &cut),
+            .{
+                .role = .small,
+                .color = if (index == 0) .accent_text else .strong,
+                .wrap = .none,
+            },
+        );
         // A lane of the terminal has one row for its name and one for its numbers.
         var buffer: [96]u8 = undefined;
         var w: Writer = .fixed(&buffer);
@@ -1072,7 +1299,7 @@ pub const ProfilerView = struct {
         _ = try titan.label(
             ctx,
             @src(),
-            sidebar.fit_text(ctx, .small, w.buffered(), room + 16 * sizes.unit, &cut_line),
+            sidebar.fit_text(ctx, .small, w.buffered(), room, &cut_line),
             .{ .role = .small, .color = .faint_text, .wrap = .none },
         );
     }
@@ -1096,17 +1323,27 @@ pub const ProfilerView = struct {
 
     /// The context of the focused run on the time axis of the lanes.
     fn draw_plot(view: *ProfilerView, ctx: *Context, sizes: Sizes) Error!void {
+        const sem = titan.themes.tokens_of(&ctx.options.theme);
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
             .tag("profiler_context_plot").w(.grow).h(.{ .fixed = sizes.plot })
-            .bg(.input).rounded(.card).overflow_hidden());
+            .fill_override(sem.canvas)
+            .border(.hairline).border_sides(BOTTOM_SIDE).border_override(sem.border)
+            .overflow_hidden());
         defer row.end(ctx);
         const lane = view.focused();
         const totals = view.model.totals[@min(view.focus, view.model.totals.len - 1)];
         {
             const names = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-                .w(.{ .fixed = sizes.names }).h(.grow).px(.sm).justify_center().overflow_hidden());
+                .w(.{ .fixed = sizes.names }).h(.grow).px(.sm).justify_center().overflow_hidden()
+                .fill_override(sem.surface_2)
+                .border(.hairline).border_sides(RIGHT_SIDE).border_override(sem.border_soft));
             defer names.end(ctx);
-            _ = try titan.label(ctx, @src(), "Context", .{ .role = .small, .color = .muted });
+            _ = try titan.label(ctx, @src(), "Context & Folds", .{
+                .role = .small,
+                .color = .tool,
+                .mods = .{ .bold = true },
+                .wrap = .none,
+            });
             var cut: [96]u8 = undefined;
             _ = try titan.label(ctx, @src(), sidebar.fit_text(
                 ctx,
@@ -1165,7 +1402,7 @@ pub const ProfilerView = struct {
                 .x = @as(f32, @floatCast(at)) * area.width,
                 .width = 2 * sizes.unit,
                 .height = area.height,
-            }, .{ .fill = .warning });
+            }, .{ .fill_rgba = sem.tool });
         }
     }
 
@@ -1188,16 +1425,23 @@ pub const ProfilerView = struct {
         bottom: f32,
         sizes: Sizes,
     ) Error!void {
+        const sem = titan.themes.tokens_of(&canvas.ctx.options.theme);
         const height = @as(f32, @floatFromInt(tokens)) / top * high;
         const box: Rect = .{ .x = x0, .y = bottom - height, .width = x1 - x0, .height = height };
-        try rect(canvas, box, .{ .fill = .accent, .alpha = 0.35 });
+        try rect(canvas, box, .{ .fill_rgba = sem.tool, .alpha = 0.24 });
         if (canvas.ctx.metrics.unit != .pixel) return;
         try rect(canvas, .{ .x = x0, .y = box.y, .width = box.width, .height = sizes.unit }, .{
-            .fill = .accent,
+            .fill_rgba = sem.tool,
         });
     }
 
     fn draw_tabs(view: *ProfilerView, ctx: *Context) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .w(.grow).px(.sm).py(.xs).items_center().gap(.sm)
+            .fill_override(tokens.surface_2)
+            .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft));
+        defer hdr.end(ctx);
         var selected: u32 = @backingInt(view.tab);
         const result = try components.Tabs.new(&selected, &.{ "Tools", "Runs", "Audit" })
             .tag("profiler_tab").accessible_label("Profiler tables").show(ctx, @src());
@@ -1211,10 +1455,12 @@ pub const ProfilerView = struct {
     fn column_width(column: Column) f32 {
         return switch (column) {
             .name => 0,
-            .count => 64,
-            .total => 92,
-            .mean => 84,
-            .tokens, .cost => 76,
+            .count => 56,
+            .total => 78,
+            .mean => 72,
+            .p95 => 68,
+            .max => 68,
+            .tokens, .cost => 68,
         };
     }
 
@@ -1223,12 +1469,13 @@ pub const ProfilerView = struct {
             .name => if (table == .tools) "Tool" else "Run",
             .count => if (table == .tools) "Calls" else "Turns",
             .total => "Total",
-            .mean => "Mean",
+            .mean => "Avg",
+            .p95 => "p95",
+            .max => "Max",
             .tokens => "Tokens",
             .cost => "Cost",
         };
     }
-
     fn cell_width(ctx: *const Context, logical: f32) element.Sizing {
         if (logical == 0) return .grow;
         if (ctx.metrics.unit != .pixel) return .{ .fixed = @ceil(logical / 8) };
@@ -1368,6 +1615,8 @@ pub const ProfilerView = struct {
                     .count => "profiler_sort_count",
                     .total => "profiler_sort_total",
                     .mean => "profiler_sort_mean",
+                    .p95 => "profiler_sort_p95",
+                    .max => "profiler_sort_max",
                     .tokens => "profiler_sort_tokens",
                     .cost => "profiler_sort_cost",
                 }).flex_row().w(cell_width(ctx, logical));
@@ -1393,7 +1642,7 @@ pub const ProfilerView = struct {
         switch (column) {
             .name => unreachable,
             .count => try w.print("{d:.0}", .{value}),
-            .total, .mean => try model_file.write_duration(w, @intFromFloat(value)),
+            .total, .mean, .p95, .max => try model_file.write_duration(w, @intFromFloat(value)),
             .tokens, .cost => try model_file.write_count(w, @intFromFloat(value)),
         }
     }
@@ -1529,35 +1778,191 @@ pub const ProfilerView = struct {
         try model_file.write_count(w, turn.context);
     }
 
-    /// The clicked zone, and what the times are.
+    /// Zone Info inspector: pane header, KV summary, child breakdown, and latency histogram.
     fn draw_info(view: *ProfilerView, ctx: *Context, width: element.Sizing) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("profiler_zone_detail").w(width)
-            .h(if (width == .grow) .fit else .grow).p(.md).gap(.xs)
-            .bg(.input).border_1().border_color(.border).rounded(.card).overflow_y_scroll());
+            .h(if (width == .grow) .fit else .grow)
+            .fill_override(tokens.canvas));
         defer box.end(ctx);
-        _ = try titan.label(ctx, @src(), "Zone", .{ .role = .small, .color = .muted });
+        {
+            const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+                .w(.grow).px(.md).py(.xs).items_center().gap(.sm)
+                .fill_override(tokens.surface_2)
+                .border(.hairline).border_sides(BOTTOM_SIDE).border_override(tokens.border_soft));
+            defer hdr.end(ctx);
+            _ = try titan.label(ctx, @src(), "Zone Info", .{
+                .role = .small,
+                .color = .strong,
+                .mods = .{ .bold = true },
+                .wrap = .none,
+            });
+            try titan.spacer(ctx, @src(), .none);
+            const lane_lbl = if (view.picked) |pick|
+                view.model.lane_name(pick.lane)
+            else
+                view.model.lane_name(view.focus);
+            _ = try titan.label(ctx, @src(), lane_lbl, .{
+                .role = .small,
+                .color = .accent_text,
+                .wrap = .none,
+            });
+        }
+        const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .w(.grow).h(if (width == .grow) .fit else .grow).min_h(0)
+            .p(.sm).gap(.xs).overflow_y_scroll());
+        defer body.end(ctx);
         if (view.picked) |pick| {
             var buffer: [DETAIL_BYTES_MAX]u8 = undefined;
             var w: Writer = .fixed(&buffer);
-            view.model.describe(&w, pick) catch {
-                // A long argument is cut at the buffer.
+            view.model.describe(&w, pick) catch |err| switch (err) {
+                error.WriteFailed => {},
             };
             _ = try titan.label(ctx, @src(), w.buffered(), .{ .role = .small, .color = .strong });
-        } else _ = try titan.label(ctx, @src(), "Click a zone to see its details.", .{
-            .role = .small,
-            .color = .faint_text,
-        });
+            if (pick.kind == .turn and pick.lane < view.model.lanes.len) {
+                try view.draw_child_tools(ctx, pick.lane, pick.index);
+            }
+        } else _ = try titan.label(
+            ctx,
+            @src(),
+            "Click a zone to inspect duration, TTFT, cache & child spans.",
+            .{ .role = .small, .color = .faint_text },
+        );
+        if (view.model.latency_max_ms > 0) {
+            try view.draw_latency_histogram(ctx);
+        }
         var foot: [256]u8 = undefined;
         var w: Writer = .fixed(&foot);
         if (view.model.gaps > 0) w.print(
-            "{d} zones have a time that the session does not record; their left edge is marked. ",
+            "{d} unmeasured zones marked on left. ",
             .{view.model.gaps},
         ) catch unreachable;
-        w.writeAll("Wheel: zoom. Drag: move. Wheel over the names: scroll.") catch unreachable;
+        w.writeAll("Wheel: zoom · Drag: pan · Click row: filter") catch unreachable;
         _ = try titan.label(ctx, @src(), w.buffered(), .{ .role = .small, .color = .faint_text });
     }
 
+    fn draw_child_tools(
+        view: *const ProfilerView,
+        ctx: *Context,
+        lane_idx: u32,
+        turn_idx: u32,
+    ) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const lane = view.model.lanes[lane_idx];
+        const turn = lane.turns[turn_idx];
+        const turn_dur = @max(turn.end - turn.start, 1);
+        var count: usize = 0;
+        for (lane.tools) |tool| {
+            if (tool.turn == turn_idx) count += 1;
+        }
+        if (count == 0) return;
+        _ = try titan.label(ctx, @src(), "Child zones breakdown", .{
+            .role = .small,
+            .color = .faint_text,
+            .wrap = .none,
+        });
+        var shown: usize = 0;
+        for (lane.tools, 0..) |tool, ti| {
+            if (tool.turn != turn_idx) continue;
+            if (shown >= 5) break;
+            shown += 1;
+            const dur = if (tool.measured and tool.end > tool.start) tool.end - tool.start else 0;
+            const frac: f32 = @floatCast(std.math.clamp(
+                @as(f64, @floatFromInt(dur)) / @as(f64, @floatFromInt(turn_dur)),
+                0.06,
+                1.0,
+            ));
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(ti)
+                .flex_row().w(.grow).items_center().gap(.xs));
+            defer row.end(ctx);
+            _ = try titan.label(ctx, @src(), tool.name, .{
+                .key = .{ .number = ti },
+                .role = .small,
+                .color = .text,
+                .wrap = .none,
+            });
+            try titan.spacer(ctx, @src(), .{ .number = ti });
+            {
+                const bar_w = ctx.metrics.px(80, 10) * frac;
+                const bar_h = ctx.metrics.px(4, 1);
+                var bt = elements.open(ctx);
+                defer bt.close();
+                try bt.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = ti }))
+                    .w(.{ .fixed = bar_w }).h(.{ .fixed = bar_h })
+                    .rounded(.pill)
+                    .fill_override(tool_fill_rgba(tool.name, tokens)));
+            }
+            var dbuf: [24]u8 = undefined;
+            var dw: Writer = .fixed(&dbuf);
+            model_file.write_duration(&dw, dur) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+            _ = try titan.label(ctx, @src(), dw.buffered(), .{
+                .key = .{ .number = ti },
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        }
+    }
+    fn draw_latency_histogram(view: *const ProfilerView, ctx: *Context) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const hist_h = ctx.metrics.px(44, 3);
+        var hdr_buf: [96]u8 = undefined;
+        var hw: Writer = .fixed(&hdr_buf);
+        write_latency_header(&hw, view.model.ttft_p50_ms, view.model.ttft_p95_ms) catch |err|
+            switch (err) {
+                error.WriteFailed => {},
+            };
+        _ = try titan.label(ctx, @src(), hw.buffered(), .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+        const wrap = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .tag("profiler_latency_hist").w(.grow).h(.{ .fixed = hist_h })
+            .fill_override(tokens.code)
+            .border(.hairline).border_override(tokens.border_soft));
+        defer wrap.end(ctx);
+        const canvas = try titan.canvas_begin(ctx, @src(), .{ .label = "Latency histogram" });
+        defer titan.canvas_end(ctx);
+        const area = canvas.last_box orelse return;
+        if (area.width < 4 or area.height < 4) return;
+        var peak: u32 = 1;
+        for (view.model.latency_bins) |b| peak = @max(peak, b);
+        const slot = area.width / @as(f32, model_file.HIST_BINS);
+        const gap = @min(2.0, slot * 0.22);
+        const bw = @max(1.0, slot - gap);
+        const pad = ctx.metrics.px(3, 0);
+        const usable_h = @max(1.0, area.height - 2 * pad);
+        for (view.model.latency_bins, 0..) |count, i| {
+            if (count == 0) continue;
+            const frac = @as(f32, @floatFromInt(count)) / @as(f32, @floatFromInt(peak));
+            const bh = @max(2.0, frac * usable_h);
+            const bx = @as(f32, @floatFromInt(i)) * slot + gap * 0.5;
+            try rect(canvas, .{
+                .x = bx,
+                .y = area.height - pad - bh,
+                .width = bw,
+                .height = bh,
+            }, .{
+                .fill_rgba = if (i < model_file.HIST_BINS / 2) tokens.purple else tokens.accent,
+                .alpha = 0.82,
+            });
+        }
+        const ceil_f: f32 = @floatFromInt(@max(view.model.latency_max_ms, 1));
+        const p50_f: f32 = @floatFromInt(view.model.ttft_p50_ms);
+        const p95_f: f32 = @floatFromInt(view.model.ttft_p95_ms);
+        const p50_x = std.math.clamp(p50_f / ceil_f, 0, 1) * area.width;
+        const p95_x = std.math.clamp(p95_f / ceil_f, 0, 1) * area.width;
+        try rect(canvas, .{ .x = p50_x, .y = 0, .width = 1.5, .height = area.height }, .{
+            .fill_rgba = tokens.success,
+        });
+        try rect(canvas, .{ .x = p95_x, .y = 0, .width = 1.5, .height = area.height }, .{
+            .fill_rgba = tokens.tool,
+        });
+    }
     /// A card beside the pointer with what is under it.
     fn draw_tip(
         view: *const ProfilerView,
@@ -1618,8 +2023,11 @@ fn bar_cost(turns: []const model_file.Turn) f64 {
     return sum;
 }
 
-fn hit_tone(hit: f64) @FieldType(components.StatTile.Options, "tone") {
-    return if (hit >= 0.8) .success else if (hit >= 0.5) .warning else .danger;
+fn write_latency_header(w: *Writer, p50_ms: i64, p95_ms: i64) Writer.Error!void {
+    try w.writeAll("Latency · p50 ");
+    try model_file.write_duration(w, p50_ms);
+    try w.writeAll(" · p95 ");
+    try model_file.write_duration(w, p95_ms);
 }
 
 fn hit_color(hit: f64) ColorToken {
@@ -1627,6 +2035,28 @@ fn hit_color(hit: f64) ColorToken {
 }
 
 const Family = enum { bash, codemode, read, ls, edit, write, grep, find, lsp, check };
+
+fn tool_fill_rgba(name: []const u8, tokens: titan.themes.SemanticTokens) titan.command.Rgba {
+    const family = std.meta.stringToEnum(Family, name) orelse {
+        const others = [_]titan.command.Rgba{
+            tokens.tool,
+            tokens.ink_id,
+            tokens.purple,
+            tokens.success,
+        };
+        var hash: u32 = 0;
+        for (name) |byte| hash = hash *% 31 +% byte;
+        return others[hash % others.len];
+    };
+    return switch (family) {
+        .bash => tokens.warning,
+        .codemode => tokens.tool,
+        .read, .ls => tokens.ink_id,
+        .edit, .write => tokens.success,
+        .grep, .find, .lsp => tokens.purple,
+        .check => tokens.purple,
+    };
+}
 
 fn tool_color(name: []const u8) ColorToken {
     const family = std.meta.stringToEnum(Family, name) orelse {
@@ -1637,14 +2067,13 @@ fn tool_color(name: []const u8) ColorToken {
     };
     return switch (family) {
         .bash => .warning,
-        .codemode => .accent,
-        .read, .ls => .tool,
+        .codemode => .tool,
+        .read, .ls => .accent,
         .edit, .write => .success,
         .grep, .find, .lsp => .focus,
         .check => .muted,
     };
 }
-
 /// An empty box of a fixed width.
 fn blank(ctx: *Context, comptime src: std.lang.SourceLocation, width: element.Sizing) Error!void {
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(src).w(width));
@@ -1692,4 +2121,19 @@ test "profiler view: a failed read names the failure, not an empty profile" {
     _ = try t.settle(ctx, &screen);
     try std.testing.expect(std.mem.find(u8, t.recorded(), "The profile is not available") != null);
     try std.testing.expect(std.mem.find(u8, t.recorded(), "No model calls to show") == null);
+}
+
+test "profiler view: SurfaceMode transitions and cross-jump actions" {
+    var view: ProfilerView = .{};
+    defer view.deinit();
+    try std.testing.expectEqual(SurfaceMode.modal, view.surface_mode());
+    view.set_surface_mode(.center_tab);
+    try std.testing.expectEqual(SurfaceMode.center_tab, view.surface_mode());
+    try std.testing.expect(view.popped);
+    view.set_surface_mode(.modal);
+    try std.testing.expectEqual(SurfaceMode.modal, view.surface_mode());
+    try std.testing.expect(!view.popped);
+    view.surface_action = .open_usage;
+    try std.testing.expectEqual(SurfaceAction.open_usage, view.take_surface_action());
+    try std.testing.expectEqual(SurfaceAction.none, view.take_surface_action());
 }

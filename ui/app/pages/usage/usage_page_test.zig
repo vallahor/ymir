@@ -597,3 +597,31 @@ test "usage page: brand labels, 24h hourly curve, and clicking a model opens Usa
     try s.press("usage_model_dialog_close");
     try testing.expect(!s.has("usage_model_dialog"));
 }
+
+test "usage page: SurfaceMode, Targino chart toggle, and flat editorial layout" {
+    var s: Screen = undefined;
+    try s.init(WIDE);
+    defer s.deinit();
+    _ = try s.query();
+    try s.load(SUMMARY);
+
+    try testing.expectEqual(UsagePage.SurfaceMode.modal, s.app.usage_page.surface_mode());
+    s.app.usage_page.set_surface_mode(.center_tab);
+    try testing.expectEqual(UsagePage.SurfaceMode.center_tab, s.app.usage_page.surface_mode());
+    try testing.expect(s.app.usage_page.popped);
+    s.app.usage_page.set_surface_mode(.modal);
+    try testing.expectEqual(UsagePage.SurfaceMode.modal, s.app.usage_page.surface_mode());
+
+    // Default chart style is stacked bars; switching to Area updates chart_style cleanly.
+    try testing.expectEqual(UsagePage.ChartStyle.bars, s.app.usage_page.chart_style);
+    try s.press("usage_chart_style.1");
+    try testing.expectEqual(UsagePage.ChartStyle.area, s.app.usage_page.chart_style);
+
+    // Cross-jump Profiler pill records .open_profiler surface action for Wave 3 host wiring.
+    try testing.expect(s.has("usage_open_profiler"));
+    try s.press("usage_open_profiler");
+    const first_act = s.app.usage_page.take_surface_action();
+    try testing.expectEqual(UsagePage.SurfaceAction.open_profiler, first_act);
+    const next_act = s.app.usage_page.take_surface_action();
+    try testing.expectEqual(UsagePage.SurfaceAction.none, next_act);
+}
