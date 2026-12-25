@@ -16,6 +16,7 @@ const div = elements.div;
 const kit = titan.components;
 const ymir_client = @import("ymir_client");
 const jj_panel = @import("jj_panel.zig");
+const status_pill = @import("../diff/status_pill.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -1428,6 +1429,15 @@ pub const Panel = struct {
         }
     }
 
+    /// The status pill of a file row, then its line counts. The host sends plain totals with no
+    /// patch, so a row cannot tell the modified lines from the added and the removed ones.
+    fn draw_change(ctx: *Context, f: FileEntry, counts: bool) Error!void {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, status_pill.new(ctx, f.status).tag("git_file_status"));
+        if (counts) try tree.lower(ctx, kit.TriStat.new(f.add, 0, f.del, ctx.metrics.gap(.sm)));
+    }
+
     fn draw_status_file(panel: *Panel, ctx: *Context, id: titan.Id, idx: u32) Error!void {
         const f = panel.files.items[idx];
         const status_file = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
@@ -1457,6 +1467,7 @@ pub const Panel = struct {
             .size = .compact,
             .selected = panel.cursor_active and panel.cursor == idx,
         });
+        try draw_change(ctx, f, true);
         if (try kit.ListRow.end(ctx, row)) {
             panel.open_in_files(idx);
             give_keys(ctx);
@@ -1863,6 +1874,8 @@ pub const Panel = struct {
                 .selected = opened or (panel.cursor_active and panel.cursor == position),
                 .size = .compact,
             });
+            // The totals of a file in both sections are the sum of its two halves.
+            try draw_change(ctx, f, !(f.staged and f.working));
 
             if (staged_half) {
                 if (try titan.Button.draw(ctx, @src(), Strings.unstage, .{
@@ -2005,9 +2018,10 @@ pub const Panel = struct {
             defer row.end(ctx);
 
             if (!panel.is_jj) {
-                if (try titan.Checkbox.new(.none).label(Strings.amend).checked(&panel.amend)
-                    .tag("git_amend").disabled(panel.busy).show(ctx, @src()))
-                {
+                if (try titan.Toggle.draw(ctx, @src(), Strings.amend, &panel.amend, .{
+                    .tag = "git_amend",
+                    .disabled = panel.busy,
+                })) {
                     ctx.refresh(@src());
                 }
             } else {

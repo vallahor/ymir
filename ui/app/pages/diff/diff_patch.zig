@@ -9,7 +9,54 @@ pub const Section = struct {
     count: u32 = 0,
     digits: u8 = 1,
     kind: enum { changed, added, deleted } = .changed,
+    /// The removed lines that an added line of the same change block replaces.
+    modified: u32 = 0,
 };
+
+/// Pairs the removed and the added lines of one change block: each pair is one modified line.
+/// A block ends at a context line, a gap or a hunk header.
+const Pairing = struct {
+    removed: u32 = 0,
+    added: u32 = 0,
+    modified: u32 = 0,
+
+    fn take(p: *Pairing, kind: RowKind) void {
+        switch (kind) {
+            .removed => p.removed += 1,
+            .added => p.added += 1,
+            .context, .gap, .note => p.end_block(),
+        }
+    }
+
+    fn end_block(p: *Pairing) void {
+        p.modified += @min(p.removed, p.added);
+        p.removed = 0;
+        p.added = 0;
+    }
+};
+
+/// The modified lines of one unified patch, for a view that keeps no rows of it.
+pub fn modified_lines(patch: []const u8) u32 {
+    var pairs: Pairing = .{};
+    var hunk = false;
+    var lines = std.mem.splitScalar(u8, patch, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "@@")) hunk = true;
+        if (!hunk or line.len == 0) continue;
+        switch (line[0]) {
+            '+' => pairs.take(.added),
+            '-' => pairs.take(.removed),
+            NO_NEWLINE_MARK => {},
+            else => pairs.take(.context),
+        }
+    }
+    pairs.end_block();
+    return pairs.modified;
+}
+
+/// The first byte of the "No newline at end of file" note, which can stand inside a block.
+const NO_NEWLINE_MARK = '\\';
+
 pub const LoadError = error{
     OutOfMemory,
     TooManyFiles,
@@ -111,6 +158,7 @@ pub const Store = struct {
                     try rows.recorded(gpa, file_section, part.text, part.spans, &last);
                 }
             }
+            file_section.modified = rows.modified();
             row_count += file_section.count;
         }
         s.deinit(gpa);
@@ -209,6 +257,17 @@ const FileRows = struct {
 
     fn count(s: *const FileRows) u32 {
         return @intCast(s.lines.len);
+    }
+
+    fn modified(s: *const FileRows) u32 {
+        var pairs: Pairing = .{};
+        for (s.lines.items(.row), s.lines.items(.raw)) |line, raw| {
+            const bytes = raw.bytes(s.bytes.items);
+            if (line.kind == .note and bytes.len > 0 and bytes[0] == NO_NEWLINE_MARK) continue;
+            pairs.take(line.kind);
+        }
+        pairs.end_block();
+        return pairs.modified;
     }
 
     fn validate_spans(patch: []const u8, input: []const Span) LoadError!void {
@@ -473,6 +532,13 @@ test "diff patch: frozen changes scene" {
     try testing.expectEqual(7, s.section(1).first);
     try testing.expectEqual(1, s.section(1).count);
     try testing.expectEqual(0, s.section(2).count);
+    try testing.expectEqual(1, s.section(0).modified);
+    try testing.expectEqual(1, modified_lines(files[0].patch));
+    try testing.expectEqual(0, s.section(1).modified);
+    try testing.expectEqual(0, modified_lines(files[1].patch));
+    // The note between the two lines of a pair does not end their block; a context line does.
+    try testing.expectEqual(1, modified_lines("@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b"));
+    try testing.expectEqual(0, modified_lines("@@ -1,2 +1,2 @@\n-a\n same\n+b\n"));
     const kinds = [_]RowKind{
         .context,
         .context,

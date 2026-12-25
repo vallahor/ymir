@@ -11,6 +11,7 @@ const ImagePipeline = @import("../../services/ImagePipeline.zig");
 const MarkdownPreview = @import("../chat/timeline/MarkdownPreview.zig");
 const DiffView = @import("../diff/diff_view.zig").DiffView;
 const DiffFind = @import("../diff/diff_find.zig");
+const status_pill = @import("../diff/status_pill.zig");
 const diff_body = @import("../diff/diff_body.zig");
 const sel = @import("../diff/diff_selection.zig");
 const PathCache = @import("../../state/PathCache.zig");
@@ -890,6 +891,14 @@ fn draw_preview(
             try ctx.copy(name);
             ctx.refresh(@src());
         }
+        if (options.diff) |diff| if (diff.find_path(name)) |index| {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const status = diff.files[index].status;
+            try tree.lower(ctx, status_pill.new(ctx, status).tag("preview_status"));
+            const counts = diff.line_counts(index);
+            try tree.lower(ctx, kit.TriStat.from_counts(counts, ctx.metrics.gap(.sm)));
+        };
         head.end(ctx);
     } else if (std.fs.path.dirnamePosix(name)) |folder| {
         var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
@@ -1551,6 +1560,49 @@ test "files view: pixel mode draws Refresh and Copy path icon buttons" {
     _ = try t.settle(ctx, &screen);
     try testing.expect(ctx.find_tag("copy_path") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Binary file, 3 KB") != null);
+}
+
+test "files view: the preview header shows the status and the line counts of a changed file" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
+    defer t.deinit();
+
+    var diff: DiffView = .{ .gpa = gpa };
+    defer diff.deinit();
+    try diff.load(&.{.{
+        .path = "a.zig",
+        .add = 2,
+        .del = 1,
+        .patch = "@@ -1 +1,2 @@\n-old\n+new\n+more\n",
+    }}, "feat", "main");
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{ "a.zig", "same.zig" });
+    const Screen = struct {
+        files: *Files,
+        diff: *DiffView,
+        pub fn run(self: *@This(), c: *titan.Context) Error!void {
+            try self.files.draw(gpa, c, 500, .{
+                .font = 0,
+                .focused = true,
+                .composer = .none,
+                .diff = self.diff,
+            });
+        }
+    };
+    var screen: Screen = .{ .files = &files, .diff = &diff };
+    try testing.expect(files.open(.{ .path = "a.zig" }));
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("preview_status") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"+1\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"~1\"") != null);
+
+    try testing.expect(files.open(.{ .path = "same.zig" }));
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(null, ctx.find_tag("preview_status"));
 }
 
 // no reference test: user decision (lesson 164) docs/lessons/decisions/

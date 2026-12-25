@@ -185,6 +185,28 @@ test "git_panel: stage, unstage, hunk actions and discard confirm" {
     try testing.expectEqual(git_panel.Confirm.none, h.panel.confirm);
 }
 
+test "git_panel: file rows show the status and the line counts of the file" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    h.panel.set_branch("feat", false, 0, 0, true);
+    h.panel.set_tab(.files);
+    try h.panel.set_files(&.{
+        .{ .path = "a.txt", .status = .deleted, .del = 41, .working = true },
+        .{ .path = "both.txt", .add = 73, .staged = true, .working = true },
+    });
+    try h.draw();
+    try testing.expect(h.shows("\"D\""));
+    try testing.expect(h.shows("\"M\""));
+    try testing.expect(h.shows("-41"));
+    // One total covers both halves of the file, so neither section row claims it.
+    try testing.expect(!h.shows("+73"));
+    // The first file row is the staged half of `both.txt`.
+    const pill = try h.box("git_file_status");
+    const unstage = try h.box("git_unstage_btn");
+    try testing.expect(pill.width > 0 and pill.x + pill.width <= unstage.x);
+}
+
 // reference: src/gui/app_git_panel.odin:200-205
 test "git_panel: commit composer validates message, staged count, amend and push" {
     var h: Harness = undefined;

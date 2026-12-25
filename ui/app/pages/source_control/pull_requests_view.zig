@@ -441,7 +441,13 @@ fn files(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
             var tree = elements.open(ctx);
             defer tree.close();
             const gap = ctx.metrics.gap(.sm);
-            try tree.lower(ctx, components.DiffStat.new(file.additions, file.deletions, gap));
+            const modified = @min(file.modified, file.additions, file.deletions);
+            try tree.lower(ctx, components.TriStat.new(
+                file.additions - modified,
+                modified,
+                file.deletions - modified,
+                gap,
+            ));
         }
         if (try components.ListRow.end(ctx, row) and patch.len > 0) {
             state.opened_file = if (state.opened_file == index) null else index;

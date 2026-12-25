@@ -3,6 +3,7 @@ const Source = @This();
 const std = @import("std");
 const builtin = @import("builtin");
 const gh = @import("github.zig");
+const diff_patch = @import("../diff/diff_patch.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const TIMEOUT_MS = 2000;
@@ -283,7 +284,11 @@ fn detail(
         .pull = pull,
     };
     const files = gh.decode([]const gh.File, arena, responses[0].body) catch &.{};
-    for (files[0..@min(gh.ROWS_MAX, files.len)]) |file| try result.files.append(arena, file);
+    for (files[0..@min(gh.ROWS_MAX, files.len)]) |file| {
+        var counted = file;
+        counted.modified = diff_patch.modified_lines(file.patch orelse "");
+        try result.files.append(arena, counted);
+    }
     try collect_timeline(arena, &result, responses[1..4]);
     try collect_checks(arena, &result, responses[4..6]);
     return .{ .detail = result };

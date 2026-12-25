@@ -241,6 +241,8 @@ pub const File = struct {
     additions: u32 = 0,
     deletions: u32 = 0,
     patch: ?[]const u8 = null,
+    /// The changed lines that `patch` pairs, counted once when the answer arrives.
+    modified: u32 = 0,
 };
 pub const ReviewState = enum { APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED, PENDING };
 pub const Comment = struct {
