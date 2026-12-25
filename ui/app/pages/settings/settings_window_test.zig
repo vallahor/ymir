@@ -1758,6 +1758,102 @@ test "settings scoped: project reset, scoped writes, and utility_surface restore
     try testing.expect(sess_reset.value == .null);
 }
 
+test "settings scoped: default scopes restore while open and number/text edits use active scope" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{
+            .key = "auto_download",
+            .type = .boolean,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .bool = false },
+        },
+        .{
+            .key = "max_steps",
+            .type = .integer,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .integer = 10 },
+        },
+        .{
+            .key = "custom_note",
+            .type = .string,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .string = "hi" },
+        },
+    });
+    s.app.settings_window.open_page(.advanced);
+    try s.settle();
+
+    // Pop Settings into a Center Tab and select Project scope
+    try s.click("settings_pop_out");
+    try testing.expect(s.app.settings_window.popped);
+    try s.click("settings_scope_project");
+
+    // 1. Toggle writes with .project; next frame restores default_scope while Settings stays open
+    const toggle_idx = s.app.palette.schema.find("auto_download").?;
+    const toggle_default = s.app.palette.schema.entries[toggle_idx].default_scope;
+    try testing.expectEqual(.session, toggle_default);
+    try s.scroll_to("auto_download");
+    try s.click("auto_download");
+    const toggle_write = try s.take_write();
+    try testing.expectEqualStrings("auto_download", toggle_write.key);
+    try testing.expectEqual(.project, toggle_write.scope);
+
+    // Next frame with Settings still open/popped restores default_scope (no palette/composer leak)
+    try s.settle();
+    try testing.expectEqual(toggle_default, s.app.palette.schema.entries[toggle_idx].scope);
+    const external_write = s.app.palette.write_of(.{
+        .toggle = .{ .entry = toggle_idx, .on = false },
+    }).?;
+    try testing.expectEqual(toggle_default, external_write.scope);
+
+    // 2. Number row (.number) edits route through the active Project scope via palette.edit_field
+    const num_idx = s.app.palette.schema.find("max_steps").?;
+    const num_default = s.app.palette.schema.entries[num_idx].default_scope;
+    try s.scroll_to("max_steps");
+    try s.click("max_steps");
+    try testing.expect(s.app.palette.shown);
+    try testing.expectEqual(.project, s.app.palette.schema.entries[num_idx].scope);
+    try s.settle();
+    // Scope stays .project while the field editor popup is open
+    try testing.expectEqual(.project, s.app.palette.schema.entries[num_idx].scope);
+    s.app.palette.filter_len = 0;
+    try s.renderer.write_text("42");
+    try s.settle();
+    try s.renderer.press_key(.enter, .{});
+    _ = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    const num_write = try s.take_write();
+    try testing.expectEqualStrings("max_steps", num_write.key);
+    try testing.expectEqual(@as(i64, 42), num_write.value.integer);
+    try testing.expectEqual(.project, num_write.scope);
+    // After the editor closes, default scope is restored on the next frame
+    try s.settle();
+    try testing.expect(!s.app.palette.shown);
+    try testing.expectEqual(num_default, s.app.palette.schema.entries[num_idx].scope);
+
+    // 3. Text row (.text) edits route through the active Global scope via palette.edit_field
+    try s.click("settings_scope_global");
+    const text_idx = s.app.palette.schema.find("custom_note").?;
+    const text_default = s.app.palette.schema.entries[text_idx].default_scope;
+    try s.scroll_to("custom_note");
+    try s.click("custom_note");
+    try testing.expect(s.app.palette.shown);
+    try testing.expectEqual(.global, s.app.palette.schema.entries[text_idx].scope);
+    s.app.palette.filter_len = 0;
+    try s.renderer.write_text("global-val");
+    try s.settle();
+    try s.renderer.press_key(.enter, .{});
+    _ = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    const text_write = try s.take_write();
+    try testing.expectEqualStrings("custom_note", text_write.key);
+    try testing.expectEqualStrings("global-val", text_write.value.string);
+    try testing.expectEqual(.global, text_write.scope);
+    try s.settle();
+    try testing.expectEqual(text_default, s.app.palette.schema.entries[text_idx].scope);
+}
+
 // reference: src/gui/app_statusrow.odin:527-556 (settings_status_row), :584 (sfmt_inherit);
 // texts: src/i18n/i18n.odin:2264-2271, :2275-2294 (sfmt_*)
 test "settings status bar: the format note, fields list and inherit note" {

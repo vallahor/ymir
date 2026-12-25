@@ -277,7 +277,8 @@ form: ?Form = null,
 
 builder: Builder = .{},
 visual: visual_graph.VisualGraph = .{},
-visual_drives_source: bool = false,
+/// Last `builder.source.version` written by `apply_visual_to_source`; null after open/manual edits.
+visual_source_version: ?u64 = null,
 
 /// The newest first.
 runs: std.ArrayList(Run) = .empty,
@@ -318,14 +319,28 @@ pub fn apply_visual_to_source(studio: *Studio, gpa: Allocator) error{OutOfMemory
     if (builder.source.bytes.len == 0) {
         builder.source.bytes = try gpa.alloc(u8, SOURCE_BYTES_MAX);
     }
-    var zon_buf: [SOURCE_BYTES_MAX]u8 = undefined;
-    const zon = studio.visual.build_zon(builder.name.get(), &zon_buf);
+    const zon_buf = try gpa.alloc(u8, SOURCE_BYTES_MAX);
+    defer gpa.free(zon_buf);
+    const zon = studio.visual.build_zon(builder.name.get(), zon_buf);
     builder.source.set(zon) catch return;
     builder.source.caret_to = 0;
     builder.loaded = true;
     builder.format = .zon;
     builder.replace_tier = null;
-    studio.visual_drives_source = true;
+    studio.visual_source_version = builder.source.version;
+}
+
+/// Syncs `visual` immediately after a manual `.zon` edit so visual controls never overwrite
+/// unsynced code changes or unmodeled fields before the delayed server `.validate` arrives.
+pub fn sync_visual_from_source(studio: *Studio, gpa: Allocator) void {
+    studio.visual_source_version = null;
+    if (studio.builder.format == .zon) {
+        if (!studio.visual.sync_from_zon(gpa, studio.builder.source.text())) {
+            studio.visual.lossless = false;
+        }
+    } else {
+        studio.visual.lossless = false;
+    }
 }
 
 /// Creates a new workflow from the `+ New Workflow` creation flow and opens it in Builder.
@@ -378,6 +393,7 @@ pub fn duplicate_current(studio: *Studio, gpa: Allocator) error{OutOfMemory}!voi
         try studio.apply_visual_to_source(gpa);
     } else {
         builder.source.version +%= 1;
+        studio.visual_source_version = null;
     }
     studio.say(.success, "Duplicated as {s}.zon (unsaved)", .{copy_name});
 }
@@ -751,14 +767,15 @@ pub fn receive(
                 .run => try studio.finish_run(gpa, kept, now_ms),
                 .validate => {
                     studio.builder.take_result(kept);
-                    if (!studio.visual_drives_source) {
+                    if (studio.visual_source_version != studio.builder.source.version) {
                         if (studio.builder.format == .zon and
                             studio.visual.sync_from_zon(gpa, studio.builder.source.text()))
                         {} else if (studio.builder.graph()) |g| {
                             studio.visual.sync_from_wire(g);
+                        } else {
+                            studio.visual.lossless = false;
                         }
                     }
-                    studio.visual_drives_source = false;
                 },
                 .save => studio.finish_save(kept),
                 .start => studio.finish_start(kept),
@@ -837,7 +854,7 @@ fn finish_open(
         .diagnostics = file.diagnostics,
         .graph = file.graph,
     } });
-    studio.visual_drives_source = false;
+    studio.visual_source_version = null;
     if (file.format == .zon and studio.visual.sync_from_zon(gpa, file.source)) {
         // Hydrated directly from .zon source (lossless flag accurately reflects unmodeled fields).
     } else if (builder.graph()) |g| {

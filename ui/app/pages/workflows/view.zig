@@ -515,6 +515,7 @@ fn draw_builder(
         }
     }
 
+    var source_changed = false;
     // Right / Live `.zon` Source Pane (in Split or Code mode)
     if (!pixel_zon or split_mode != .graph) {
         const zon_width: titan.element.Sizing = if (pixel_zon and split_mode == .split and !narrow)
@@ -549,8 +550,13 @@ fn draw_builder(
         if (builder.focus_source) editor = editor.focus(true);
         builder.focus_source = false;
         const typed = try editor.show(ctx, @src());
-        if (studio.validate_due(ctx.now_ms, typed.changed)) |due_ms| ctx.wake_at(due_ms, @src());
+        source_changed = typed.changed;
+        if (typed.changed) {
+            studio.sync_visual_from_source(gpa);
+            ctx.refresh(@src());
+        }
     }
+    if (studio.validate_due(ctx.now_ms, source_changed)) |due_ms| ctx.wake_at(due_ms, @src());
 
     // Non-pixel or Lua fallback graph column
     if (!pixel_zon) {

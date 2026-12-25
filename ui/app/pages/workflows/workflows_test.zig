@@ -642,3 +642,86 @@ test "workflows studio v2: opening zon hydrates losslessly and locks advanced fi
     try testing.expect(std.mem.find(u8, dup_src, ".callbacks = \"adv_cb.lua\"") != null);
     try testing.expect(std.mem.find(u8, dup_src, "Never wipe this") != null);
 }
+
+test "workflows studio v2: manual zon edits after visual edit sync immediately and never wipe" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+    try screen.open(.catalog);
+    try screen.answer(.catalog, CATALOG);
+
+    // Create a lossless workflow and perform a visual edit in Graph mode
+    try screen.click("workflows_new_btn");
+    try screen.click("workflows_create_submit");
+    try testing.expect(studio.visual.lossless);
+    try testing.expectEqual(@as(?u64, studio.builder.source.version), studio.visual_source_version);
+
+    studio.visual.split_mode = .graph;
+    try screen.settle();
+    try screen.click("workflows_add_gate");
+    try testing.expectEqual(@as(?u64, studio.builder.source.version), studio.visual_source_version);
+    // Graph mode still schedules validation on visual edits
+    try testing.expect(studio.builder.validate_at_ms > 0 or studio.wanted.contains(.validate));
+
+    // Switch to Split mode and manually edit .zon with a valid lossless description change
+    studio.visual.split_mode = .split;
+    try screen.settle();
+    const valid_manual =
+        ".{\n .name = \"my_workflow\",\n .description = \"Manual edit kept\",\n" ++
+        " .entry = \"code\",\n .stages = .{\n" ++
+        "  .{ .id = \"code\", .kind = .agent, .role = .code," ++
+        " .task = \"Keep manual task\", .on_ok = \"done\" },\n },\n}\n";
+    try studio.builder.source.set(valid_manual);
+    studio.sync_visual_from_source(std.testing.allocator);
+    try testing.expectEqual(@as(?u64, null), studio.visual_source_version);
+    try testing.expect(studio.visual.lossless);
+    try testing.expectEqualStrings("Manual edit kept", studio.visual.description.get());
+
+    // Clicking a visual control BEFORE VALIDATE_DELAY_MS preserves the manual .zon edit
+    try screen.settle();
+    try screen.click("workflows_add_gate");
+    const after_visual = studio.builder.source.text();
+    try testing.expect(std.mem.find(u8, after_visual, "Manual edit kept") != null);
+    try testing.expect(std.mem.find(u8, after_visual, "Keep manual task") != null);
+
+    // Manually typing an unparseable edit in the code editor immediately locks visual controls
+    try screen.click("workflows_source");
+    try screen.t.write_text("broken_syntax");
+    try screen.settle();
+    try testing.expectEqual(@as(?u64, null), studio.visual_source_version);
+    try testing.expect(!studio.visual.lossless);
+    try testing.expect(screen.has("workflows_visual_locked"));
+    try testing.expect(!screen.has("workflows_add_gate"));
+
+    // Editing .zon to add .callbacks after a visual edit: .validate syncs and keeps lossless=false
+    try studio.builder.source.set(valid_manual);
+    studio.sync_visual_from_source(std.testing.allocator);
+    try screen.settle();
+    try screen.click("workflows_add_gate");
+    try testing.expectEqual(@as(?u64, studio.builder.source.version), studio.visual_source_version);
+
+    const with_callbacks =
+        ".{\n .name = \"my_workflow\",\n .callbacks = \"hooks.lua\",\n" ++
+        " .entry = \"code\",\n .stages = .{\n" ++
+        "  .{ .id = \"code\", .kind = .agent, .role = .code, .task = \"Keep me\" },\n },\n}\n";
+    try studio.builder.source.set(with_callbacks);
+    // Even before typed.changed fires, source.version != visual_source_version so .validate syncs
+    try testing.expect(studio.visual_source_version != studio.builder.source.version);
+    studio.builder.validated_version = studio.builder.source.version;
+    studio.in_flight.set(.validate, 77);
+    const validate_reply =
+        \\{"jsonrpc":"2.0","id":77,"result":{
+        \\ "ok":true,"diagnostics":[],
+        \\ "graph":{"entry":"code","max_revisions":2,
+        \\  "stages":[{"id":"code","kind":"agent","role":"code"}],
+        \\  "edges":[{"from":"code","to":"done","label":"ok"}]}
+        \\}}
+    ;
+    try studio.receive(std.testing.allocator, 77, validate_reply, 0);
+    try testing.expect(!studio.visual.lossless);
+    try screen.settle();
+    try testing.expect(screen.has("workflows_visual_locked"));
+    const kept = studio.builder.source.text();
+    try testing.expect(std.mem.find(u8, kept, ".callbacks = \"hooks.lua\"") != null);
+}

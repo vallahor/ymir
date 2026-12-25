@@ -594,6 +594,7 @@ pub const Window = struct {
         }
         // A schema refresh can remove the open field and take the old list back to its root.
         if (palette.shown and palette.level == .settings) palette.close();
+        if (!palette.shown) palette.schema.restore_default_scopes();
         const editing = palette.shown;
         const panel = if (window.panel_size.width > 0 and window.panel_size.height > 0)
             window.panel_size
@@ -775,6 +776,10 @@ pub const Window = struct {
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
             if (palette.shown) {
+                var edit_tree = elements.open(ctx);
+                const edit_box = try edit_tree.begin_free(ctx, div().at(@src())
+                    .flex_col().w(.grow).h(.grow));
+                defer edit_box.end(ctx);
                 const rows = sizes.rows(3 * ctx.metrics.line, ctx.metrics.line);
                 return palette.draw_list(ctx, status, true, @min(rows, palette_file.ROWS_SHOWN));
             }
@@ -2452,6 +2457,7 @@ pub const Window = struct {
                 if (!try value_field(ctx, key, name, value)) return null;
                 ctx.focus = .none;
                 ctx.refresh(@src());
+                entry.scope = entry.write_scope_for(window.write_scope());
                 return palette.edit_field(row, status);
             },
         }
@@ -2612,14 +2618,14 @@ pub const Window = struct {
     /// A select of the session's models ("NAME · provider"), with an item first that resets
     /// the key. A pick writes at once.
     fn model_select(
-        _: *Window,
+        window: *Window,
         ctx: *Context,
         palette: *const Palette,
         row: u8,
         options: ModelOptions,
     ) Error!?Action {
         const entry = &palette.schema.entries[row];
-        const scope = options.scope orelse entry.scope;
+        const scope = options.scope orelse entry.write_scope_for(window.write_scope());
         var bytes: [MODELS_MAX * MODEL_LABEL_BYTES_MAX]u8 = undefined;
         var labels: [MODELS_MAX + 2][]const u8 = undefined;
         var models: [MODELS_MAX + 2]?u32 = undefined;
