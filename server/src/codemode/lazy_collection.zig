@@ -1447,6 +1447,13 @@ pub const Store = struct {
             cur.kind == .table and !value.is_soft_error(&ev.o, cur))
         {
             const eff_more = if (post_truncated) value.bool_value(true) else orig_more;
+            var has_projection = false;
+            for (target.post_steps) |step| {
+                switch (step.method) {
+                    .select, .extend, .rename => has_projection = true,
+                    else => {},
+                }
+            }
             cur = try wrap_rows_as_collection(
                 ev,
                 cur.u.t,
@@ -1454,6 +1461,7 @@ pub const Store = struct {
                 eff_more,
                 orig_qid,
                 orig_skipped,
+                has_projection,
             );
         }
         if (cut) |rows| try rows.refuse(ev);
@@ -2868,6 +2876,7 @@ fn wrap_rows_as_collection(
     orig_more: Value,
     orig_qid: Value,
     orig_skipped: Value,
+    has_projection: bool,
 ) LuaFailure!Value {
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     const n = value.raw_len(&ev.o, rows_tbl);
@@ -2935,10 +2944,27 @@ fn wrap_rows_as_collection(
             const ts = value.as_str(&ev.o, tv);
             const tag = model_text.line_tag(ts);
             if (ps.len > 0) {
-                w.print("  {s}:{d}#{s}\t{s}\n", .{ ps, lv.u.i, &tag, ts }) catch return error.OutOfMemory;
+                w.print("  {s}:{d}#{s}", .{ ps, lv.u.i, &tag }) catch return error.OutOfMemory;
             } else {
-                w.print("  {d}#{s}\t{s}\n", .{ lv.u.i, &tag, ts }) catch return error.OutOfMemory;
+                w.print("  {d}#{s}", .{ lv.u.i, &tag }) catch return error.OutOfMemory;
             }
+            if (has_projection) {
+                var extra_first = true;
+                var it: @import("../lua/json.zig").Entries = .{};
+                while (it.next(&ev.o, row.u.t)) |entry| {
+                    if (entry.k.kind != .string) continue;
+                    const k = value.as_str(&ev.o, entry.k);
+                    const BaseCol = enum { path, line, text };
+                    if (std.meta.stringToEnum(BaseCol, k) != null) continue;
+                    w.writeAll(if (extra_first) " [" else ", ") catch return error.OutOfMemory;
+                    extra_first = false;
+                    var num_buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+                    const vs = value.basic_tostring(&ev.o, &num_buf, entry.v);
+                    w.print("{s}={s}", .{ k, vs }) catch return error.OutOfMemory;
+                }
+                if (!extra_first) w.writeByte(']') catch return error.OutOfMemory;
+            }
+            w.print("\t{s}\n", .{ts}) catch return error.OutOfMemory;
         } else {
             // Render all present selected columns cleanly instead of dropping non-path/line/text fields.
             w.writeAll("  ") catch return error.OutOfMemory;

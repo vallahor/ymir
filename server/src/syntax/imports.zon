@@ -133,6 +133,7 @@
             .alias_stop_nodes = .{"use_list"},
             .target_fields = .{"path"},
             .unwrap_alias_target = true,
+            .builtins = .{ "std", "core", "alloc" },
         },
         .{
             .lang = "python",
@@ -207,6 +208,7 @@
             },
             .relative_prefixes = .{ "./", "../" },
             .alias_nodes = .{ "namespace_import", "namespace_export" },
+            .builtins = .{ "node:", "bun:", "deno:" },
         },
         .{
             .lang = "tsx",
@@ -250,6 +252,7 @@
             },
             .relative_prefixes = .{ "./", "../" },
             .alias_nodes = .{ "namespace_import", "namespace_export" },
+            .builtins = .{ "node:", "bun:", "deno:" },
         },
         .{
             .lang = "javascript",
@@ -293,6 +296,7 @@
             },
             .relative_prefixes = .{ "./", "../" },
             .alias_nodes = .{ "namespace_import", "namespace_export" },
+            .builtins = .{ "node:", "bun:", "deno:" },
         },
         .{
             .lang = "lua",
@@ -447,6 +451,7 @@
             .separator = "/",
             .allow_dir = true,
             .alias_fields = .{"alias"},
+            .builtins = .{ "core:", "base:", "vendor:" },
             .prefilter_tokens = .{"import"},
             .lower = .{ .approx = .{
                 .line_comments = .{"//"},

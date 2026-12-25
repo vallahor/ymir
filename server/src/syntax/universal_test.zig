@@ -341,6 +341,25 @@ test "universal: fallback_extract_imports covers all supported languages and ski
         try std.testing.expectEqualStrings("./c", rows[2].target);
         try std.testing.expectEqual(universal.ImportKind.require, rows[2].kind);
     }
+    // Multi-line ES brace import in fallback language (e.g. .svelte)
+    {
+        const src =
+            \\<script lang="ts">
+            \\import {
+            \\  alpha,
+            \\  beta,
+            \\} from "./utils";
+            \\import type {
+            \\  Gamma,
+            \\} from "../types";
+            \\</script>
+            \\
+        ;
+        const rows = try universal.fallback_extract_imports(arena, "App.svelte", src);
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        try std.testing.expectEqualStrings("./utils", rows[0].target);
+        try std.testing.expectEqualStrings("../types", rows[1].target);
+    }
 
     // Python fallback
     {

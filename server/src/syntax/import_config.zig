@@ -214,7 +214,17 @@ pub const LangRule = struct {
 
     pub fn is_builtin(rule: *const LangRule, target: []const u8) bool {
         for (rule.builtins) |name| {
+            if (name.len == 0) continue;
             if (std.mem.eql(u8, target, name)) return true;
+            if (rule.separator.len > 0 and
+                std.mem.startsWith(u8, target, name) and
+                std.mem.startsWith(u8, target[name.len..], rule.separator))
+            {
+                return true;
+            }
+            if (name[name.len - 1] == ':' and std.mem.startsWith(u8, target, name)) {
+                return true;
+            }
         }
         return false;
     }

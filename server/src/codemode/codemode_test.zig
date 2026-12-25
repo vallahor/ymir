@@ -17181,6 +17181,15 @@ test "codemode e2e: re.match integer index diagnostics and pathless grep select 
     try testing.expect(std.mem.find(u8, r_sel.text, "0 files") == null);
     try testing.expect(std.mem.find(u8, r_sel.text, "  :1#") == null);
     try expect_has(r_sel.text, "  1#");
+    const r_sel_extra = try tree.run(
+        \\local g = grep{pattern = "fn ", path = "dup.zig"}
+        \\  :select{"path", "line", "test_block", "text"}
+        \\return { txt = g.text }
+    );
+    errdefer std.debug.print("r_sel_extra: {s}\n", .{r_sel_extra.text});
+    try testing.expect(!r_sel_extra.is_error);
+    try expect_has(r_sel_extra.text, "dup.zig:1#");
+    try expect_has(r_sel_extra.text, "test_block=false");
 }
 test "codemode lazy pushdown: reject operator negation merge, partial scan warning, and next_file :all()" {
     const FakeCoord = struct {

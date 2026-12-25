@@ -4847,6 +4847,7 @@ pub fn fallback_extract_imports(
     var rows: std.ArrayList(ImportRow) = .empty;
     const syntax = line_finder.syntax_of(path);
     var in_go_import_block = false;
+    var in_brace_import = false;
     var line_num: u32 = 0;
     var pos: usize = 0;
     while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
@@ -4863,6 +4864,29 @@ pub fn fallback_extract_imports(
             continue;
         }
 
+        // Multi-line JS/TS/Svelte: import { ... } from "..."
+        if (in_brace_import) {
+            if (find_from_clause_target(line)) |target| {
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = line_num,
+                    .target = target,
+                    .alias = "",
+                    .text = line,
+                    .kind = .import,
+                });
+                in_brace_import = false;
+                continue;
+            }
+            if (std.mem.findScalar(u8, line, '}') != null or
+                std.mem.startsWith(u8, line, "</script") or
+                std.mem.startsWith(u8, line, "export ") or
+                std.mem.startsWith(u8, line, "function "))
+            {
+                in_brace_import = false;
+            }
+            continue;
+        }
         // Go grouped import ( ... ) block
         if (in_go_import_block) {
             if (std.mem.startsWith(u8, line, ")")) {
@@ -5032,6 +5056,10 @@ pub fn fallback_extract_imports(
                         .kind = .import,
                     });
                 }
+            } else if (std.mem.findScalar(u8, rest, '{') != null and
+                std.mem.findScalar(u8, rest, '}') == null)
+            {
+                in_brace_import = true;
             } else {
                 const raw = std.mem.trim(u8, rest, " \t;\"'");
                 const before_as = if (std.mem.find(u8, raw, " as ")) |as_idx|
@@ -5045,7 +5073,9 @@ pub fn fallback_extract_imports(
                         before_as
                 else
                     before_as;
-                if (target.len > 0) {
+                if (target.len > 0 and
+                    (is_fallback_ident_byte(target[0]) or target[0] == '.'))
+                {
                     try rows.append(arena, .{
                         .path = path,
                         .line = line_num,

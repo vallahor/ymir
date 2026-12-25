@@ -3751,3 +3751,96 @@ test "dep_graph: refs into skip only the files that cannot reach into" {
     errdefer std.debug.print("{s}\n", .{res.text});
     for (seen) |hit| try testing.expect(hit);
 }
+
+test "dep_graph: into note skips configured builtins and names unresolved imports" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "kit/ctx.zig",
+        \\const std = @import("std");
+        \\const builtin = @import("builtin");
+        \\pub const Context = struct { w: u32 };
+        \\pub fn make() Context {
+        \\    _ = std;
+        \\    _ = builtin;
+        \\    return .{ .w = 1 };
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "app.zig",
+        \\const std = @import("std");
+        \\const kit = @import("kit/ctx.zig");
+        \\pub fn run(c: kit.Context) void {
+        \\    _ = std;
+        \\    _ = c;
+        \\}
+        \\
+    );
+
+    const req = try parse_json(arena, "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"}");
+    const clean = try dep_graph.execute_json(io, arena, tmp.dir, null, req, .{});
+    try testing.expect(!clean.failed);
+    try testing.expect(std.mem.find(u8, clean.test_note, "imports with no file") == null);
+
+    try write_file(io, tmp.dir, "ext.zig",
+        \\const std = @import("std");
+        \\const build_options = @import("build_options");
+        \\const kit = @import("kit/ctx.zig");
+        \\pub fn run2(c: kit.Context) void {
+        \\    _ = std;
+        \\    _ = build_options;
+        \\    _ = c;
+        \\}
+        \\
+    );
+    const with_ext = try dep_graph.execute_json(io, arena, tmp.dir, null, req, .{});
+    try testing.expect(!with_ext.failed);
+    try testing.expect(std.mem.find(u8, with_ext.test_note, "zig 1 (build_options)") != null);
+    try testing.expect(std.mem.find(u8, with_ext.test_note, "std") == null);
+}
+
+test "dep_graph: unknown-language relative imports are not marked external" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "App.svelte",
+        \\<script lang="ts">
+        \\import {
+        \\    foo,
+        \\    bar,
+        \\} from "./utils";
+        \\import pkg from "svelte";
+        \\</script>
+        \\
+    );
+
+    const req = try parse_json(arena, "{\"from\":\"imports\",\"path\":\".\"}");
+    const res = try dep_graph.execute_json(io, arena, tmp.dir, null, req, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 2), res.rows.len);
+    var saw_utils = false;
+    var saw_svelte = false;
+    for (res.rows) |row| {
+        const target = row.get("target").?.string;
+        const is_ext = row.get("is_external").?.boolean;
+        try testing.expect(!std.mem.eql(u8, target, "{"));
+        if (std.mem.eql(u8, target, "./utils")) {
+            saw_utils = true;
+            try testing.expect(!is_ext);
+        } else if (std.mem.eql(u8, target, "svelte")) {
+            saw_svelte = true;
+            try testing.expect(is_ext);
+        }
+    }
+    try testing.expect(saw_utils and saw_svelte);
+}

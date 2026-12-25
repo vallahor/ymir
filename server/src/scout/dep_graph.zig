@@ -801,8 +801,15 @@ pub fn execute(
                     );
                     if (into.len > 0) {
                         if (resolved.path.len == 0) {
-                            const language = universal.language_for_path(file.path).id;
-                            try IntoCounts.add(arena, &into_counts.no_file, language);
+                            if (!resolved.is_builtin) {
+                                const language = universal.language_for_path(file.path).id;
+                                try IntoCounts.add_named(
+                                    arena,
+                                    &into_counts.no_file,
+                                    language,
+                                    target_copy,
+                                );
+                            }
                             continue;
                         }
                         if (!repo_query.root_covers_path(into, resolved.path)) continue;
@@ -1040,16 +1047,33 @@ const Unproved = struct { count: usize = 0, names: std.ArrayList([]const u8) = .
 
 const IntoCounts = struct {
     const ByLanguage = std.array_hash_map.String(usize);
+    const NamedByLanguage = std.array_hash_map.String(Unproved);
 
     /// The rows with `via="text"`.
     text: ByLanguage = .empty,
-    /// The imports that the resolver gives no file.
-    no_file: ByLanguage = .empty,
-    unproved: std.array_hash_map.String(Unproved) = .empty,
+    /// Non-builtin imports that the resolver gives no file, with sample target names.
+    no_file: NamedByLanguage = .empty,
+    unproved: NamedByLanguage = .empty,
 
     fn add(arena: Allocator, counts: *ByLanguage, language: []const u8) Allocator.Error!void {
         const slot = try counts.getOrPutValue(arena, language, 0);
         slot.value_ptr.* += 1;
+    }
+
+    fn add_named(
+        arena: Allocator,
+        counts: *NamedByLanguage,
+        language: []const u8,
+        name: []const u8,
+    ) Allocator.Error!void {
+        const slot = try counts.getOrPutValue(arena, language, .{});
+        slot.value_ptr.count += 1;
+        const names = &slot.value_ptr.names;
+        if (name.len == 0 or names.items.len >= INTO_NAMES_SHOWN_MAX) return;
+        for (names.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) return;
+        }
+        try names.append(arena, try arena.dupe(u8, name));
     }
 };
 
@@ -2462,8 +2486,10 @@ fn execute_into(
     scan: for (found.files, resolved_files, extracted) |source_file, file, one| {
         truncated = truncated or one.truncated;
         const language = universal.language_for_path(file.path).id;
-        for (file.imported) |imp| {
-            if (imp.path.len == 0) try IntoCounts.add(arena, &counts.no_file, language);
+        for (file.imported, one.facts.imports) |imp, raw_imp| {
+            if (imp.path.len == 0 and !imp.is_builtin) {
+                try IntoCounts.add_named(arena, &counts.no_file, language, raw_imp.target);
+            }
         }
         for (one.refs) |ref| {
             const proof = try join.ref_proof(&file, ref) orelse continue;
@@ -2510,13 +2536,7 @@ fn execute_into(
                 {
                     continue;
                 }
-                const slot = try counts.unproved.getOrPutValue(arena, language, .{});
-                slot.value_ptr.count += 1;
-                const names = &slot.value_ptr.names;
-                if (names.items.len >= INTO_NAMES_SHOWN_MAX) continue;
-                for (names.items) |name| {
-                    if (std.mem.eql(u8, name, leaf)) break;
-                } else try names.append(arena, try arena.dupe(u8, leaf));
+                try IntoCounts.add_named(arena, &counts.unproved, language, leaf);
                 continue;
             }
             if (req.into_kind == .callers and
@@ -3199,33 +3219,41 @@ fn into_note(
 ) Allocator.Error![]const u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(arena, test_note);
-    const lines = [_]struct { IntoCounts.ByLanguage, []const u8 }{
-        .{ counts.text, "into: rows via=\"text\", not proved, no grammar:" },
+    if (counts.text.count() > 0) {
+        try text.print(arena, "{s}into: rows via=\"text\", not proved, no grammar:", .{
+            if (text.items.len > 0) "\n" else "",
+        });
+        for (counts.text.keys(), counts.text.values(), 0..) |language, count, i| {
+            try text.print(arena, "{s} {s} {d}", .{
+                if (i > 0) "," else "",
+                language,
+                count,
+            });
+        }
+    }
+    const named_lines = [_]struct { IntoCounts.NamedByLanguage, []const u8 }{
         .{
             counts.no_file,
             "into: imports with no file (a library, or a form that does not " ++
                 "resolve to a file yet), so uses can be missing here:",
         },
+        .{
+            counts.unproved,
+            "into: calls with no row, their name is defined there but not proved:",
+        },
     };
-    for (lines) |line| {
-        const by_language, const label = line;
+    for (named_lines) |entry| {
+        const by_language, const label = entry;
         if (by_language.count() == 0) continue;
         try text.print(arena, "{s}{s}", .{ if (text.items.len > 0) "\n" else "", label });
-        for (by_language.keys(), by_language.values(), 0..) |language, count, i| {
-            try text.print(arena, "{s} {s} {d}", .{ if (i > 0) "," else "", language, count });
-        }
-    }
-    if (counts.unproved.count() > 0) {
-        try text.print(arena, "{s}into: calls with no row, their name is defined there but not " ++
-            "proved:", .{if (text.items.len > 0) "\n" else ""});
-        for (counts.unproved.keys(), counts.unproved.values(), 0..) |language, calls, i| {
-            const names = try std.mem.join(arena, ", ", calls.names.items);
-            try text.print(arena, "{s} {s} {d} ({s})", .{
-                if (i > 0) "," else "",
-                language,
-                calls.count,
-                names,
-            });
+        for (by_language.keys(), by_language.values(), 0..) |language, item, i| {
+            const sep = if (i > 0) "," else "";
+            if (item.names.items.len > 0) {
+                const names = try std.mem.join(arena, ", ", item.names.items);
+                try text.print(arena, "{s} {s} {d} ({s})", .{ sep, language, item.count, names });
+            } else {
+                try text.print(arena, "{s} {s} {d}", .{ sep, language, item.count });
+            }
         }
     }
     return text.items;
@@ -4315,11 +4343,16 @@ const ResolvedImport = struct {
     path: []const u8 = "",
     is_dir: bool = false,
     is_external: bool = true,
+    is_builtin: bool = false,
 
     fn file(path: []const u8) ResolvedImport {
         return .{ .path = path, .is_dir = false, .is_external = false };
     }
 };
+
+fn is_generic_relative_target(target: []const u8) bool {
+    return std.mem.startsWith(u8, target, "./") or std.mem.startsWith(u8, target, "../");
+}
 
 fn matches_resolved_target(place_path: []const u8, target: ResolvedImport) bool {
     if (target.path.len == 0) return false;
@@ -4376,7 +4409,9 @@ fn resolve_import_target(
         state.config = try import_config.ImportConfig.load(io, arena, tree, null);
     }
     const lang_id = universal.language_for_path(importer_path).id;
-    const rule = state.config.?.get(lang_id) orelse return .{};
+    const rule = state.config.?.get(lang_id) orelse {
+        return .{ .is_external = !is_generic_relative_target(target) };
+    };
     const is_rel = rule.is_relative_target(target);
     if (rule.styles.len == 0) return .{ .is_external = !is_rel };
 
@@ -4449,8 +4484,11 @@ fn resolve_import_uncached(
     state: *ImportResolverState,
 ) Allocator.Error!ResolvedImport {
     const target = strip_configured_prefixes(raw_target, rule.strip_prefixes);
-    if (target.len == 0 or rule.is_builtin(target)) {
+    if (target.len == 0) {
         return .{ .is_external = !is_rel };
+    }
+    if (rule.is_builtin(target)) {
+        return .{ .is_external = true, .is_builtin = true };
     }
 
     for (rule.styles) |style| {
