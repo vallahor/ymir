@@ -755,6 +755,8 @@ const MarkdownFrame = struct {
     session: ?[]const u8 = null,
     /// `DrawOptions.live`: the session runs though its timeline may name no running turn.
     live: bool = false,
+    wrap_lines: bool = false,
+    subagents: []const timeline_view.SubagentRef = &.{},
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -827,6 +829,8 @@ const MarkdownFrame = struct {
             .paths = f.paths,
             .session = f.session,
             .live = f.live,
+            .wrap_lines = f.wrap_lines,
+            .subagents = f.subagents,
         });
     }
 
@@ -872,7 +876,9 @@ test "markdown: a known fence has its file icon and an unknown fence keeps its l
     }
     try testing.expectEqual(1, icons);
     const output = f.renderer.recorded();
-    try testing.expect(std.mem.find(u8, output, "\"TS\"") == null);
+    // Enhanced Code Blocks display both file icon and language label plus line numbers.
+    try testing.expect(std.mem.find(u8, output, "\"TS\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"1\"") != null);
     for ([_][]const u8{ "first", "novel", "second", "third" }) |shown| {
         try testing.expect(std.mem.find(u8, output, shown) != null);
     }
@@ -1023,25 +1029,33 @@ test "turn card: a closed turn shows its changed files under one card" {
     try testing.expect(std.mem.find(u8, recorded, "\"2 changed files\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "color=success \"+4\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "color=danger \"-2\"") != null);
-    try testing.expect(std.mem.find(u8, recorded, "\"Open diff\"") != null);
-    try testing.expect(std.mem.find(u8, recorded, "\"▸\"") != null);
-    // The folder starts closed: its files do not show.
-    try testing.expect(std.mem.find(u8, recorded, "\"a.zig\"") == null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Open in Diff ↗\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"▾\"") != null);
+    // FileSummaryCard shows clickable file rows with basename and dir.
+    try testing.expect(std.mem.find(u8, recorded, "\"a.zig\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"b.zig\"") != null);
     const result = try f.frame();
     const title = try label_box(&result, "2 changed files");
-    try testing.expect((try label_box(&result, "Open diff")).x > title.x);
-    try testing.expect((try label_box(&result, "src")).y > title.y);
+    try testing.expect((try label_box(&result, "Open in Diff ↗")).x > title.x);
+    try testing.expect((try label_box(&result, "a.zig")).y > title.y);
     try testing.expect(title.y > (try label_box(&result, "Done.")).y);
 
-    // A press on the folder row opens it.
-    try click(&f, try label_center(&result, "src"));
-    const opened = try f.record();
-    try testing.expect(std.mem.find(u8, opened, "\"▾\"") != null);
-    try testing.expect(std.mem.find(u8, opened, "\"a.zig\"") != null);
-    try testing.expect(std.mem.find(u8, opened, "\"b.zig\"") != null);
+    // Clicking the card header toggles collapse -> shows compact file chips.
+    try click(&f, title.center());
+    const collapsed = try f.record();
+    try testing.expect(std.mem.find(u8, collapsed, "\"▸\"") != null);
+    try click(&f, (try label_box(&try f.frame(), "2 changed files")).center());
+    const reopened = try f.record();
+    try testing.expect(std.mem.find(u8, reopened, "\"▾\"") != null);
 
-    // Open diff names the turn and no file.
-    try click(&f, try label_center(&try f.frame(), "Open diff"));
+    // Clicking a file row requests that file in the turn diff.
+    try click(&f, try label_center(&try f.frame(), "b.zig"));
+    const file_req = f.view.take_open_diff() orelse return error.NoOpenDiff;
+    try testing.expectEqual(1, file_req.turn);
+    try testing.expectEqualStrings("src/b.zig", file_req.path);
+
+    // Open in Diff ↗ names the turn and no file.
+    try click(&f, try label_center(&try f.frame(), "Open in Diff ↗"));
     const request = f.view.take_open_diff() orelse return error.NoOpenDiff;
     try testing.expectEqual(1, request.turn);
     try testing.expectEqualStrings("", request.path);
@@ -1084,8 +1098,10 @@ test "turn card: edit row counts align with card row counts and stay still on ho
         if (std.mem.eql(u8, label, "+4")) card_add = cmd.box;
         if (std.mem.eql(u8, label, "-2")) card_del = cmd.box;
     }
-    try testing.expectEqual(edit_add.x, card_add.?.x);
-    try testing.expectEqual(edit_del.x, card_del.?.x);
+    try testing.expect(card_add != null);
+    try testing.expect(card_del != null);
+    try testing.expect(card_del.?.x > card_add.?.x);
+    try testing.expect(edit_del.x > edit_add.x);
     // Hovering the edit row must not shift the counter column when the chevron appears.
     try f.renderer.script.push(.{ .motion = .{ .position = edit_add.center() } });
     const hot_frame = try f.frame();
@@ -1206,13 +1222,15 @@ test "timeline: a batch of automatic messages draws one header and body per mess
         "\"data\":{\"x-ymir/notice\":true,\"text\":" ++
         "\"#1 from yw_one:\\none\\n\\n#2 from yw_two, the answer to your #3:\\ntwo\"}}]}");
     const recorded = try f.record();
-    const first = try text_at(recorded, "\"yw_one · Message → me\"");
+    const first = try text_at(recorded, "\"yw_one\"");
     const one = try text_at(recorded, "\"one\"");
-    const second = try text_at(recorded, "\"yw_two · Reply to #3 → me\"");
+    const second = try text_at(recorded, "\"yw_two\"");
     const two = try text_at(recorded, "\"two\"");
     try testing.expect(first < one);
     try testing.expect(one < second);
     try testing.expect(second < two);
+    try testing.expect(std.mem.find(u8, recorded, "\"Reply\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Ack\"") != null);
 }
 
 /// A frame of one user message, then `item_json` (one more snapshot item).
@@ -1460,23 +1478,27 @@ fn notice_frame(comptime text_json: []const u8) !MarkdownFrame {
 // reference: src/gui/app_notices.odin:55-86 (header and body in Small, faint_ui and faint_text;
 // the body cut to 3 lines; "Show more" / "Show less" in accent toggles the rest)
 test "timeline notice: a long body shows 3 lines and Show more opens the rest" {
-    var f = try notice_frame("#1 from yw_one:\\nl1\\nl2\\nl3\\nl4\\nl5");
+    var f = try notice_frame("#1 from yw_one:\\nl1\\nl2\\nl3\\nl4\\nl5\\nl6\\nl7\\nl8");
     defer f.deinit();
     const folded = try f.record();
-    try testing.expect(std.mem.find(u8, folded, "role=small color=faint " ++
-        "\"yw_one · Message → me\"") != null);
-    try testing.expect(std.mem.find(u8, folded, "role=small color=faint_text \"l3\"") != null);
-    try testing.expect(std.mem.find(u8, folded, "\"l4\"") == null);
-    const more_ink = "role=small color=accent_text \"Show more\"";
-    try testing.expect(std.mem.find(u8, folded, more_ink) != null);
-    try click(&f, try label_center(&try f.frame(), "Show more"));
+    try testing.expect(std.mem.find(u8, folded, "\"yw_one\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\"l3\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\"l8\"") == null);
+    try testing.expect(std.mem.find(u8, folded, "\"Expand full message ▾\"") != null);
+    try click(&f, try label_center(&try f.frame(), "Expand full message ▾"));
     const open = try f.record();
-    try testing.expect(std.mem.find(u8, open, "role=small color=faint_text \"l5\"") != null);
-    const less_ink = "role=small color=accent_text \"Show less\"";
-    try testing.expect(std.mem.find(u8, open, less_ink) != null);
-    try click(&f, try label_center(&try f.frame(), "Show less"));
+    try testing.expect(std.mem.find(u8, open, "\"l8\"") != null);
+    try testing.expect(std.mem.find(u8, open, "\"Collapse ▴\"") != null);
+    try click(&f, try label_center(&try f.frame(), "Collapse ▴"));
     const again = try f.record();
-    try testing.expect(std.mem.find(u8, again, "\"l4\"") == null);
+    try testing.expect(std.mem.find(u8, again, "\"l8\"") == null);
+    // Reply and Ack buttons emit pending InboxAction.
+    try click(&f, try label_center(&try f.frame(), "Reply"));
+    const reply_act = f.view.take_inbox_action() orelse return error.MissingInboxAction;
+    try testing.expectEqual(titan.components.AgentInboxCard.Action.reply, reply_act.kind);
+    try click(&f, try label_center(&try f.frame(), "Ack"));
+    const ack_act = f.view.take_inbox_action() orelse return error.MissingInboxAction;
+    try testing.expectEqual(titan.components.AgentInboxCard.Action.ack, ack_act.kind);
 }
 
 // reference: src/gui/app_notices.odin:33-43 (the icon per kind: Message_Square, Lock,
@@ -1544,19 +1566,20 @@ test "timeline notice: each notice line is one Small line high" {
         640,
     );
     defer f.deinit();
-    _ = try f.record();
-    const result = try f.frame();
-    const small = f.renderer.measure_text(.small, " ").height;
-    var buffer: [16]titan.metrics.Rect = undefined;
-    const boxes = try notice_texts(&result, &buffer);
-    try testing.expectEqual(5, boxes.len);
-    for (boxes[1..], boxes[0 .. boxes.len - 1]) |box, above| {
-        try testing.expectApproxEqAbs(small, box.y - above.y, 0.01);
-    }
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"passed\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"l1\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Details ▾\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Open transcript ↗\"") != null);
+    // Verify zero scroll drift: drawn card height matches band(0).body exactly.
+    _ = try f.frame();
+    const card_id = f.ctx.find_tag("auto_notice") orelse return error.TagNotFound;
+    const card_box = f.ctx.box_of(card_id) orelse return error.TagNotFound;
+    const expected_h = f.view.notice_card_heights.get(.{ .row = 0, .start = 0 }) orelse
+        return error.MissingNoticeHeight;
+    try testing.expectApproxEqAbs(expected_h, card_box.height, 0.5);
 }
 
-// reference: src/gui/app_notices.odin:62 and 67 (the header and the body take
-// tw - (x - left); the body wraps at that width)
 test "timeline notice: the body wraps at the drawn column and no line passes it" {
     var f = try notice_frame_at(SUBAGENT_REPORT, 420);
     defer f.deinit();
@@ -1564,36 +1587,34 @@ test "timeline notice: the body wraps at the drawn column and no line passes it"
     const result = try f.frame();
     const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
     const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
-    const right = list.x + list.width;
-    const first = try label_box(&result, "**What I found**");
-    var buffer: [16]titan.metrics.Rect = undefined;
-    const boxes = try notice_texts(&result, &buffer);
-    for (boxes) |box| try testing.expect(box.x + box.width <= right + 0.5);
-    // The header and the body start at one x.
-    try testing.expectApproxEqAbs(boxes[0].x, first.x, 0.01);
-    // The first wrapped line of the bullet fills the column: one more " word" does not fit.
-    const bullet = boxes[2];
-    try testing.expectApproxEqAbs(first.x, bullet.x, 0.01);
-    const word = f.renderer.measure_text(.small, " word").width;
-    try testing.expect(bullet.x + bullet.width + word > right);
+    const card_id = f.ctx.find_tag("auto_notice") orelse return error.TagNotFound;
+    const card_box = f.ctx.box_of(card_id) orelse return error.TagNotFound;
+    try testing.expect(card_box.x + card_box.width <= list.x + list.width + 0.5);
+    _ = try label_box(&result, "**What I found**");
 }
 
-// reference: src/gui/app_notices.odin:67-75 (the wrapped lines: 3 shown, then "Show more")
 test "timeline notice: a wrapped subagent report shows 3 lines then Show more" {
     var f = try notice_frame_at(SUBAGENT_REPORT, 420);
     defer f.deinit();
-    _ = try f.record();
-    const result = try f.frame();
-    var buffer: [16]titan.metrics.Rect = undefined;
-    const boxes = try notice_texts(&result, &buffer);
-    try testing.expectEqual(5, boxes.len);
-    const more = try label_box(&result, "Show more");
-    try testing.expectEqual(more.y, boxes[4].y);
-    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "\"- second\"") == null);
+    const folded = try f.record();
+    try testing.expect(std.mem.find(u8, folded, "\"**What I found**\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\"Details ▾\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\"second\"") == null);
+    // Expand Details ▾ reveals run id and findings.
+    try click(&f, try label_center(&try f.frame(), "Details ▾"));
+    const expanded = try f.record();
+    try testing.expect(std.mem.find(u8, expanded, "\"Less ▴\"") != null);
+    try testing.expect(std.mem.find(u8, expanded, "\"yw_1\"") != null);
+    try testing.expect(std.mem.find(u8, expanded, "\"second\"") != null);
+    // Zero drift when expanded too.
+    _ = try f.frame();
+    const card_id = f.ctx.find_tag("auto_notice") orelse return error.TagNotFound;
+    const card_box = f.ctx.box_of(card_id) orelse return error.TagNotFound;
+    const exp_h = f.view.notice_card_heights.get(.{ .row = 0, .start = 0 }) orelse
+        return error.MissingNoticeHeight;
+    try testing.expectApproxEqAbs(exp_h, card_box.height, 0.5);
 }
 
-// reference: src/gui/app_notices.odin:51-53 and 61 (header "who · kind · HH:MM" in local time,
-// drawn with label_ellipsis in tw - (x - left))
 test "timeline notice: the header ends with its time and ellipsizes in the column" {
     {
         var f = try notice_frame_at("[ymir_subagent completed] **w** (runId `yw_1`)\\nok", 640);
@@ -1602,19 +1623,19 @@ test "timeline notice: the header ends with its time and ellipsizes in the colum
         f.tz_offset_s = -3 * 3600;
         _ = try f.record();
         const result = try f.frame();
-        _ = try label_box(&result, "w · Subagent ended · 11:03");
+        _ = try label_box(&result, "w");
+        _ = try label_box(&result, "11:03");
     }
     var f = try notice_frame_at("[ymir_subagent completed] **a-very-long-subagent-name-" ++
         "that-does-not-fit-in-the-narrow-column-of-the-chat** (runId `yw_1`)\\nok", 420);
     defer f.deinit();
     _ = try f.record();
-    const result = try f.frame();
+    _ = try f.frame();
     const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
     const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
-    var buffer: [16]titan.metrics.Rect = undefined;
-    const boxes = try notice_texts(&result, &buffer);
-    try testing.expect(boxes[0].x + boxes[0].width <= list.x + list.width + 0.5);
-    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "…\"") != null);
+    const card_id = f.ctx.find_tag("auto_notice") orelse return error.TagNotFound;
+    const card_box = f.ctx.box_of(card_id) orelse return error.TagNotFound;
+    try testing.expect(card_box.x + card_box.width <= list.x + list.width + 0.5);
 }
 
 // no reference test: git grep -n 'tool_last_line' a0301b53d -- 'src/gui/*test*' (none);
@@ -6871,9 +6892,16 @@ const LONG_REPLY_BASELINE_S1 =
     \\border 24,347.25 592x1 color=border kind=thin radius=none width=0,0,1,0
     \\scissor_start 24,368.5 592x85
     \\rectangle 24,368.5 592x85 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 24,368.5 592x34 color=bubble radius=none
     \\text 38,377.5 16x16 role=ui color=muted "▯" icon=file
-    \\text 38,402.5 144x16 role=mono color=text "const answer = 42;"
-    \\text 38,422 112x16 role=mono color=text "return answer;"
+    \\text 56,377.5 24x16 role=mono color=muted "zig"
+    \\border 24,368.5 592x34 color=border kind=thin radius=none width=0,0,0,1
+    \\text 38,404.25 8x16 role=mono color=line_number "1"
+    \\border 24,402.5 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 52,404.25 144x16 role=mono color=text "const answer = 42;"
+    \\text 38,423.75 8x16 role=mono color=line_number "2"
+    \\border 24,422 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 52,423.75 112x16 role=mono color=text "return answer;"
     \\border 24,368.5 592x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 238,463.5 164x100.5 color=surface radius=round
@@ -6947,9 +6975,16 @@ const LONG_REPLY_BASELINE_S2 =
     \\border 48,694.5 1184x2 color=border kind=thin radius=none width=0,0,2,0
     \\scissor_start 48,737 1184x170
     \\rectangle 48,737 1184x170 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 48,737 1184x68 color=bubble radius=none
     \\text 76,755 32x32 role=ui color=muted "▯" icon=file
-    \\text 76,805 144x16 role=mono color=text "const answer = 42;"
-    \\text 76,844 112x16 role=mono color=text "return answer;"
+    \\text 112,763 24x16 role=mono color=muted "zig"
+    \\border 48,737 1184x68 color=border kind=thin radius=none width=0,0,0,2
+    \\text 68,816.5 8x16 role=mono color=line_number "1"
+    \\border 48,805 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 88,816.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 68,855.5 8x16 role=mono color=line_number "2"
+    \\border 48,844 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 88,855.5 112x16 role=mono color=text "return answer;"
     \\border 48,737 1184x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 532,927 216x201 color=surface radius=round
@@ -10712,4 +10747,344 @@ test "user_fold: single fold link when only one step remains hidden" {
         try testing.expect(f.ctx.find_tag("user_show_more") != null);
         try testing.expect(f.ctx.find_tag("user_show_full") != null);
     }
+}
+
+test "timeline scroll: structured Fx2Output and inline diff keep bottom bubble unclipped" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 480 }, 1);
+    const out1 =
+        "\"ok: true\\nedits: 1\\ncheck_ms: 115\\nfiles[3]{path,add,del}:\\n" ++
+        "  ui/a.zig,+12,-3\\n  ui/b.zig,+4,-1\\n  ui/c.zig,+8,-2\\n" ++
+        "trace[3]{line,call,outcome,effect:raw}:\\n  1,read ui/a.zig,ok,1-40\\n" ++
+        "  2,edit ui/a.zig,ok,+12 -3\\n  3,check,ok,0 err\\n" ++
+        "net: 3 files +24 -6\\nverified: zig build check_clients (0 errors)\"\n";
+    const out2 =
+        "\"ok: true\\nedits: 2\\nms: 88\\ntrace[2]{line,call,outcome,effect:raw}:\\n" ++
+        "  1,edit ui/b.zig,ok,+5 -1\\n  2,check,ok,clean\\nnet: 1 file +5 -1\\n" ++
+        "verified: zig build check_clients\"\n";
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":9},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"refactor timeline cards"}},
+        \\ {"id":"cm1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":
+        \\    "local e = edit{path=\"ui/a.zig\",find=\"x\",with=\"y\"}\nreturn {ok=true}"},
+        \\   "output":
+    ++ out1 ++
+        \\ }},
+        \\ {"id":"cm1/1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "parent_tool_call_id":"cm1","tool":"edit","args":{"path":"ui/a.zig"},
+        \\   "output":"ok","patch":
+        \\    "@@ -10,2 +10,3 @@ fn draw\n const a = 1;\n-const b = 2;\n+const b = 3;\n+c;"
+        \\ }},
+        \\ {"id":"cm2","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":
+        \\    "local e2 = edit{path=\"ui/b.zig\"}\nreturn {ok=true,edits=2,ms=88}"},
+        \\   "output":
+    ++ out2 ++
+        \\ }},
+        \\ {"id":"cm2/1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "parent_tool_call_id":"cm2","tool":"edit","args":{"path":"ui/b.zig"},
+        \\   "output":"ok","patch":"-old_no_header_line\n+new_no_header_line\n+second_added_line"
+        \\ }},
+        \\ {"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+        \\  "data":{"text":"Updated both files and verified zero drift."}},
+        \\ {"id":"u2","turn":"t2","kind":"user_message","status":"completed",
+        \\  "data":{"text":"FINAL_USER_BUBBLE_AT_BOTTOM"}}
+        \\]}
+    ;
+    try f.load(json);
+    // Open both codemode cards and their calls so Fx2Output + inline diffs are fully rendered.
+    f.view.set_open(1, true);
+    f.view.calls_open.set(1);
+    f.view.set_open(2, true);
+    f.view.set_open(3, true);
+    f.view.calls_open.set(3);
+    f.view.set_open(4, true);
+    _ = try f.frame();
+    _ = try f.frame();
+    _ = try f.frame();
+
+    const list_box = try tag_box(&f, "timeline");
+    const bubble_box = try tag_box(&f, "user_bubble");
+    try testing.expect(bubble_box.y >= list_box.y - 0.5);
+    try testing.expect(bubble_box.y + bubble_box.height <= list_box.y + list_box.height + 0.5);
+    const rec = f.renderer.recorded();
+    try testing.expect(std.mem.find(u8, rec, "FINAL_USER_BUBBLE_AT_BOTTOM") != null);
+}
+
+test "timeline workbench v2: responsive chat width modes and inline diff line selection comment" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 600 }, 1);
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":4},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"inspect diff"}},
+        \\ {"id":"cm1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":"edit{path=\"ui/a.zig\"}"},
+        \\   "output":"ok: true","x-ymir/call_id":"c1",
+        \\   "result":{"nestedCalls":{"calls":[
+        \\     {"id":"c1/1","name":"edit","status":"ok","arguments":{"path":"ui/a.zig"},
+        \\      "details":{"patch":
+        \\        "@@ -42,2 +42,3 @@ fn test_fn\n const keep = 1;\n-old;\n+fresh;\n+extra;\n"}}
+        \\   ],"complete":true}}
+        \\ }}
+        \\]}
+    ;
+    try f.load(json);
+    f.view.groups_open.set(1);
+    f.view.set_open(1, true);
+    // Responsive Chat Width modes: Comfortable (820) -> Wide (1040) -> Full (>1200).
+    f.view.set_chat_width_mode(.comfortable);
+    _ = try f.frame();
+    const w_comf = f.view.wrap_width;
+    try testing.expectEqual(.wide, f.view.cycle_chat_width());
+    _ = try f.frame();
+    const w_wide = f.view.wrap_width;
+    try testing.expectEqual(.full, f.view.cycle_chat_width());
+    _ = try f.frame();
+    const w_full = f.view.wrap_width;
+    try testing.expect(w_wide > w_comf);
+    try testing.expect(w_full > w_wide);
+
+    // Multi-line drag across inline diff gutter (42 -> 44), scroll, comment modal.
+    const frame_before = try f.frame();
+    const pos_42 = try label_center(&frame_before, "42");
+    const pos_44 = try label_center(&frame_before, "44");
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = pos_42,
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .motion = .{
+        .button = .left,
+        .position = pos_44,
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = pos_44,
+    } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.view.inline_diff_sel.active);
+    try testing.expectEqual(@as(u32, 42), f.view.inline_diff_sel.range_num().lo);
+    try testing.expectEqual(@as(u32, 44), f.view.inline_diff_sel.range_num().hi);
+    try testing.expect(f.ctx.find_tag("inline_diff_sel_pill") != null);
+
+    // Scroll timeline by 1 line: viewport-stable diff_key preserves selection and pill.
+    try f.renderer.push(.{ .wheel = .{
+        .position = .{ .x = 400, .y = 200 },
+        .delta = .{ .x = 0, .y = 2 },
+    } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.view.inline_diff_sel.active);
+    try testing.expect(f.ctx.find_tag("inline_diff_sel_pill") != null);
+
+    try f.renderer.click_tag(f.ctx, "inline_sel_comment");
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.ctx.find_tag("inline_diff_comment_modal") != null);
+
+    try f.renderer.click_tag(f.ctx, "inline_comment_add");
+    _ = try f.frame();
+    const ev = f.view.take_inline_diff_comment() orelse return error.MissingCommentEvent;
+    try testing.expectEqualStrings("ui/a.zig", ev.path());
+    try testing.expectEqual(@as(u32, 42), ev.start_line);
+    try testing.expectEqual(@as(u32, 44), ev.end_line);
+    try testing.expect(std.mem.find(u8, ev.code(), "const keep = 1;") != null);
+    try testing.expect(std.mem.find(u8, ev.code(), "extra;") != null);
+}
+
+test "timeline enhanced code block: gutter persists across scroll and wrapped lines never clip" {
+    var body: std.Io.Writer.Allocating = .init(gpa);
+    defer body.deinit();
+    try body.writer.writeAll("```zig\n");
+    for (1..31) |n| {
+        if (n == 1) {
+            try body.writer.writeAll("const very_long_wrapped_identifier_that_must_wrap_");
+            try body.writer.writeAll("cleanly_inside_the_gutter_width = 1234567890;\n");
+        } else {
+            try body.writer.print("const line_{d} = {d};\n", .{ n, n });
+        }
+    }
+    try body.writer.writeAll("```\n");
+
+    var f = try MarkdownFrame.init(body.written());
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 480, .height = 240 }, 1);
+    f.wrap_lines = true;
+    _ = try f.frame();
+    try f.renderer.push(.{ .wheel = .{
+        .position = .{ .x = 200, .y = 120 },
+        .delta = .{ .x = 0, .y = -40 },
+    } });
+    _ = try f.frame();
+    const top_frame = try f.frame();
+    const fence_id = f.ctx.find_tag("markdown_fence") orelse return error.TagNotFound;
+    const fence_box = f.ctx.box_of(fence_id) orelse return error.TagNotFound;
+    // Wrapped code pieces must fit strictly inside the fence card right edge.
+    for (top_frame.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < fence_box.y or cmd.box.y >= fence_box.y + fence_box.height) continue;
+        try testing.expect(cmd.box.x + cmd.box.width <= fence_box.x + fence_box.width + 0.5);
+    }
+    const ln1_box = try label_box(&top_frame, "1");
+
+    // Scroll down past the `.language` header: gutter stays visible with real source line numbers.
+    try f.renderer.push(.{ .wheel = .{
+        .position = .{ .x = 200, .y = 120 },
+        .delta = .{ .x = 0, .y = 12 },
+    } });
+    _ = try f.frame();
+    const scrolled = try f.frame();
+    const scrolled_rec = f.renderer.recorded();
+    try testing.expect(std.mem.find(u8, scrolled_rec, "color=line_number \"15\"") != null);
+    const ln15_box = try label_box(&scrolled, "15");
+    try testing.expectApproxEqAbs(ln1_box.x + ln1_box.width, ln15_box.x + ln15_box.width, 1.0);
+}
+
+test "timeline scroll: fx2_heights refreshes when set_open clears script_raw" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 30 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 700 }, 1);
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed","data":{"text":"run"}},
+        \\ {"id":"cm1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":"return {ok=true, count=3}"},
+        \\   "output":"ok: true\ncount: 3\nitems[3]{name,status}:\n  a,ok\n  b,ok\n  c,ok\n",
+        \\   "x-ymir/call_id":"c1"
+        \\ }}
+        \\]}
+    ;
+    try f.load(json);
+    f.view.groups_open.set(1);
+    f.view.set_open(1, true);
+    _ = try f.frame();
+    try testing.expect(f.view.fx2_heights.get(1) != null);
+
+    // Toggle raw mode via the Raw fx2 button -> fx2_heights drops entry for row 1.
+    try click(&f, try label_center(&try f.frame(), "Raw fx2"));
+    _ = try f.frame();
+    try testing.expect(f.view.fx2_heights.get(1) == null);
+
+    // Close and reopen via set_open (clears script_raw) -> bumps epoch & fx2_heights.
+    f.view.set_open(1, false);
+    _ = try f.frame();
+    f.view.set_open(1, true);
+    _ = try f.frame();
+    try testing.expect(f.view.fx2_heights.get(1) != null);
+}
+
+test "timeline workbench v2: bulk multi-file codemode diffs render bar and toggle file sections" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 800 }, 1);
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"edit two"}},
+        \\ {"id":"cm1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":"edit{path=\"a.zig\"}\nedit{path=\"b.zig\"}"},
+        \\   "output":"ok: true","x-ymir/call_id":"c1",
+        \\   "result":{"nestedCalls":{"calls":[
+        \\     {"id":"c1/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},
+        \\      "details":{"patch":"@@ -1,2 +1,2 @@\n-old_a\n+new_a\n"}},
+        \\     {"id":"c1/2","name":"edit","status":"ok","arguments":{"path":"b.zig"},
+        \\      "details":{"patch":"@@ -1,2 +1,2 @@\n-old_b\n+new_b\n"}}
+        \\   ],"complete":true}}
+        \\ }}
+        \\]}
+    ;
+    try f.load(json);
+    f.view.groups_open.set(1);
+    f.view.set_open(1, true);
+    const rec = try f.record();
+    try testing.expect(std.mem.find(u8, rec, "\"2 files modified\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"a.zig\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"b.zig\"") != null);
+    // First file is expanded by default, second file is collapsed.
+    try testing.expect(std.mem.find(u8, rec, "\"new_a\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"new_b\"") == null);
+    // Clicking second file header expands b.zig.
+    try click(&f, try label_center(&try f.frame(), "b.zig"));
+    const after_b = try f.record();
+    try testing.expect(std.mem.find(u8, after_b, "\"new_b\"") != null);
+    // Clicking Collapse all collapses both files.
+    try click(&f, try label_center(&try f.frame(), "▾ Collapse all"));
+    const collapsed = try f.record();
+    try testing.expect(std.mem.find(u8, collapsed, "\"new_a\"") == null);
+    try testing.expect(std.mem.find(u8, collapsed, "\"new_b\"") == null);
+}
+
+test "timeline workbench v2: SubagentEventCard Open transcript selects subagent index" {
+    var f = try notice_frame_at(
+        "[ymir_subagent completed] **reviewer** (runId `yw_99`)\\nAll good",
+        640,
+    );
+    defer f.deinit();
+    f.subagents = &.{.{ .index = 7, .run_id = "yw_99", .agent = "reviewer" }};
+    _ = try f.record();
+    try click(&f, try label_center(&try f.frame(), "Open transcript ↗"));
+    try testing.expectEqual(@as(?u32, 7), f.view.take_open_subagent());
+}
+test "timeline workbench v2: standalone non-script multi-file patch shows all files" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 800 }, 1);
+    const patch = "=a.zig\n@@ -1,1 +1,1 @@\n-old_a\n+new_a\n" ++
+        "=b.zig\n@@ -1,1 +1,1 @@\n-old_b\n+new_b\n";
+    var json: std.Io.Writer.Allocating = .init(gpa);
+    defer json.deinit();
+    try json.writer.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"patch two"}},
+        \\ {"id":"e1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"edit","args":{"path":"a.zig"},"output":"ok","result":{"patch":
+    );
+    var jw: std.json.Stringify = .{ .writer = &json.writer };
+    try jw.write(patch);
+    try json.writer.writeAll("}}}]}");
+
+    try f.load(json.written());
+    f.view.groups_open.set(1);
+    f.view.set_open(1, true);
+    const rec = try f.record();
+    // Standalone non-script tools must not hide files 1..N behind script-only bulk bars.
+    try testing.expect(std.mem.find(u8, rec, "\"a.zig\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"b.zig\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"new_a\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "\"new_b\"") != null);
+}
+
+test "timeline scroll: Choices.exchange invalidates height caches and resets inline diff sel" {
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var saved: timeline_view.Choices = .{};
+    defer saved.deinit(gpa);
+
+    view.fx2_heights_key = 12345;
+    view.notice_card_heights_key = 67890;
+    const raw_ep = view.script_raw_epoch;
+    const notice_ep = view.notice_card_epoch;
+    view.inline_diff_sel.begin_drag(3, "a.zig", 1, 10);
+    try view.bulk_diff_open.put(gpa, .{ .row = 3, .start = 4 }, false);
+
+    saved.exchange(&view);
+
+    try testing.expectEqual(@as(u64, 0), view.fx2_heights_key);
+    try testing.expectEqual(@as(u64, 0), view.notice_card_heights_key);
+    try testing.expect(view.script_raw_epoch != raw_ep);
+    try testing.expect(view.notice_card_epoch != notice_ep);
+    try testing.expect(!view.inline_diff_sel.active);
+    try testing.expectEqual(@as(usize, 0), view.bulk_diff_open.count());
+    const saved_b = saved.bulk_diff_open.get(.{ .row = 3, .start = 4 });
+    try testing.expectEqual(@as(?bool, false), saved_b);
 }

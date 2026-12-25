@@ -161,29 +161,69 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const style_id = variant.style();
     var resolved = try element.resolve_hover(ctx, src, id, style_id, states);
     const pixel = ctx.metrics.unit == .pixel;
+    const is_targino = pixel and std.meta.eql(
+        ctx.options.theme.colors,
+        themes.theme(.targino).colors,
+    );
     const need_sem = pixel and
-        ((!disabled_look and variant == .primary) or options.shortcut.len > 0);
+        ((!disabled_look and (variant == .primary or
+            (is_targino and (variant == .danger or variant == .secondary)))) or
+            options.shortcut.len > 0);
     const sem_opt: ?themes.SemanticTokens = if (need_sem)
         themes.tokens_of(&ctx.options.theme)
     else
         null;
     var border_override: ?command.Rgba = null;
     var ink_override: ?command.Rgba = null;
-    if (pixel and !disabled_look and variant == .primary) {
-        const sem = sem_opt.?;
-        if (!states.active) {
-            resolved.fill_override = if (states.hover)
-                sem.btn_primary_hover_bg
-            else
-                sem.btn_primary_bg;
-            ink_override = if (states.hover) sem.btn_primary_hover_fg else sem.btn_primary_fg;
-        }
-        if (!states.focus) {
-            resolved.border = .thin;
-            border_override = if (states.hover or states.active)
-                sem.btn_primary_hover_border
-            else
-                sem.btn_primary_border;
+    if (pixel and !disabled_look) {
+        if (variant == .primary) {
+            const sem = sem_opt.?;
+            if (!states.active) {
+                resolved.fill_override = if (states.hover)
+                    sem.btn_primary_hover_bg
+                else
+                    sem.btn_primary_bg;
+                ink_override = if (states.hover) sem.btn_primary_hover_fg else sem.btn_primary_fg;
+            }
+            if (!states.focus) {
+                resolved.border = .thin;
+                border_override = if (states.hover or states.active)
+                    sem.btn_primary_hover_border
+                else
+                    sem.btn_primary_border;
+            }
+        } else if (is_targino and variant == .danger) {
+            const sem = sem_opt.?;
+            if (!states.active) {
+                resolved.fill_override = if (states.hover)
+                    sem.btn_danger_hover_bg
+                else
+                    sem.btn_danger_bg;
+                ink_override = if (states.hover) sem.btn_danger_hover_fg else sem.btn_danger_fg;
+            }
+            if (!states.focus) {
+                resolved.border = .thin;
+                border_override = if (states.hover or states.active)
+                    sem.btn_danger_hover_border
+                else
+                    sem.btn_danger_border;
+            }
+        } else if (is_targino and variant == .secondary) {
+            const sem = sem_opt.?;
+            if (!states.active) {
+                resolved.fill_override = if (states.hover)
+                    sem.btn_sec_hover_bg
+                else
+                    sem.btn_sec_bg;
+                ink_override = if (states.hover) sem.btn_sec_hover_fg else sem.btn_sec_fg;
+            }
+            if (!states.focus) {
+                resolved.border = .thin;
+                border_override = if (states.hover or states.active)
+                    sem.btn_sec_hover_border
+                else
+                    sem.btn_sec_border;
+            }
         }
     }
     const height = ctx.metrics.control_height(size);

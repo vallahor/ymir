@@ -287,7 +287,85 @@ fn classify_value(val: []const u8, buf: *[104]u8) struct { text: []const u8, ton
     return .{ .text = val, .tone = .plain };
 }
 
+/// Computes the exact pixel height drawn by `draw()` for `parsed` at `width` and `row_height`,
+/// so virtualized timeline rows match Levi layout with zero pixel drift.
+pub fn measure_height(
+    ctx: *const Context,
+    width: f32,
+    parsed: *const Parsed,
+    row_height: f32,
+) f32 {
+    const pad_x: f32 = @floatFromInt(ctx.metrics.space(.md));
+    const pad_y: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const gap_y: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const inner_w = @max(1, width - pad_x * 2);
+    const kv_row_h = kv_line_height(ctx, row_height);
+
+    var total: f32 = pad_y * 2;
+    var sections: u32 = 0;
+
+    // 1. Scalar KV pill rows
+    if (parsed.kv_count > 0) {
+        var idx: usize = 0;
+        const gap_w: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const pill_extra: f32 = @floatFromInt(ctx.metrics.space(.md) * 2 + ctx.metrics.space(.xs));
+        while (idx < parsed.kv_count) {
+            var used: f32 = 0;
+            while (idx < parsed.kv_count) {
+                const kv = parsed.kvs[idx];
+                var vbuf: [104]u8 = undefined;
+                const cls = classify_value(kv.val, &vbuf);
+                const est_w = ctx.text_advance(.mono, kv.key) +
+                    ctx.text_advance(.mono, cls.text) + pill_extra;
+                if (used > 0 and used + gap_w + est_w > inner_w) break;
+                used += (if (used > 0) gap_w else 0) + est_w;
+                idx += 1;
+            }
+            if (sections > 0) total += gap_y;
+            total += kv_row_h;
+            sections += 1;
+        }
+    }
+
+    // 2. Structured fx2 tables
+    for (parsed.tables[0..parsed.table_count]) |*tbl| {
+        const shown_rows = @min(@as(usize, tbl.row_count), 12);
+        const tbl_h = @as(f32, @floatFromInt(1 + shown_rows)) * row_height;
+        if (sections > 0) total += gap_y;
+        total += tbl_h;
+        sections += 1;
+    }
+
+    // 3. Trace / net / verified receipt box
+    const trace_h = trace_box_height(ctx, parsed, row_height);
+    if (trace_h > 0) {
+        if (sections > 0) total += gap_y;
+        total += trace_h;
+        sections += 1;
+    }
+
+    return @max(total, row_height);
+}
+
+fn kv_line_height(ctx: *const Context, row_height: f32) f32 {
+    const mono_h = ctx.text_size(.mono, "x").height;
+    const pill_pad: f32 = @floatFromInt(ctx.metrics.space(.xs) * 2);
+    return @max(row_height, mono_h + pill_pad);
+}
+
+fn trace_box_height(ctx: *const Context, parsed: *const Parsed, row_height: f32) f32 {
+    const items: u32 = @as(u32, parsed.trace_count) +
+        @as(u32, @intFromBool(parsed.net.len > 0)) +
+        @as(u32, @intFromBool(parsed.verified.len > 0));
+    if (items == 0) return 0;
+    const pad_y: f32 = @floatFromInt(ctx.metrics.space(.xs) * 2);
+    const gap_y: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    return pad_y + @as(f32, @floatFromInt(items)) * row_height +
+        @as(f32, @floatFromInt(items - 1)) * gap_y;
+}
+
 /// Renders structured fx2 output inside a Codemode card output body.
+/// Drawn Levi height is fixed to `measure_height(ctx, width, parsed, row_height)` (zero drift).
 pub fn draw(
     ctx: *Context,
     width: f32,
@@ -297,11 +375,14 @@ pub fn draw(
     const tokens = themes.tokens_of(&ctx.options.theme);
     const pad_x: f32 = @floatFromInt(ctx.metrics.space(.md));
     const inner_w = @max(1, width - pad_x * 2);
+    const total_h = measure_height(ctx, width, parsed, row_height);
+    const kv_row_h = kv_line_height(ctx, row_height);
 
     const col_open = elements.open(ctx);
     const col_scope = try col_open.begin_and_close(
         ctx,
-        div().at(@src()).flex_col().w(.{ .fixed = width }).px(.md).py(.sm).gap(.sm),
+        div().at(@src()).flex_col().w(.{ .fixed = width }).h(.{ .fixed = total_h })
+            .px(.md).py(.sm).gap(.sm).overflow_x_hidden(),
     );
     defer col_scope.end(ctx);
 
@@ -313,7 +394,8 @@ pub fn draw(
             const row_open = elements.open(ctx);
             const row_scope = try row_open.begin_and_close(
                 ctx,
-                div().at(@src()).key(line_idx).flex_row().w(.grow).gap(.sm).items_center(),
+                div().at(@src()).key(line_idx).flex_row().w(.grow).h(.{ .fixed = kv_row_h })
+                    .gap(.sm).items_center(),
             );
             defer row_scope.end(ctx);
             var used: f32 = 0;
@@ -335,25 +417,27 @@ pub fn draw(
 
     // 2. Structured fx2 tables (e.g. `cm_top[20]{...}:`).
     for (parsed.tables[0..parsed.table_count], 0..) |*tbl, tidx| {
+        const shown_rows = @min(@as(usize, tbl.row_count), 12);
+        const tbl_h = @as(f32, @floatFromInt(1 + shown_rows)) * row_height;
         const tbl_id = try ctx.make_id(@src(), .{ .number = tidx });
         const tbl_open = elements.open(ctx);
         const tbl_scope = try tbl_open.begin_and_close(
             ctx,
-            div().with_id(tbl_id).tag("cm_out_table").flex_col().w(.{ .fixed = inner_w })
+            div().with_id(tbl_id).tag("cm_out_table").flex_col()
+                .w(.{ .fixed = inner_w }).h(.{ .fixed = tbl_h })
                 .bg(.code).rounded(.card).overflow_x_hidden()
                 .border(.thin).border_color(.border).border_override(tokens.border_soft)
                 .overlay_border(),
         );
         defer tbl_scope.end(ctx);
 
-        // Header row: table title (if present) + column names
+        // Table header bar
         {
-            const hdr_open = elements.open(ctx);
-            const hdr_scope = try hdr_open.begin_and_close(
+            const hopen = elements.open(ctx);
+            const hdr_scope = try hopen.begin_and_close(
                 ctx,
-                div().at(@src()).key(tidx).flex_row().w(.grow).h(.{ .fixed = row_height })
-                    .px(.sm).gap(.md).items_center()
-                    .bg(.bubble).fill_override(tokens.surface_2)
+                div().at(@src()).flex_row().w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm)
+                    .items_center().bg(.bubble).fill_override(tokens.surface_2)
                     .border(.thin).border_color(.border).border_override(tokens.border_soft)
                     .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
                     .overlay_border(),
@@ -376,7 +460,6 @@ pub fn draw(
         }
 
         // Data rows
-        const shown_rows = @min(@as(usize, tbl.row_count), 12);
         for (tbl.rows[0..shown_rows], 0..) |*r, ridx| {
             const ropen = elements.open(ctx);
             var rdiv = div().at(@src()).key(ridx).flex_row().w(.grow).h(.{ .fixed = row_height })
@@ -393,7 +476,10 @@ pub fn draw(
             for (r.cells[0..r.cell_count]) |cell| {
                 var cbuf: [104]u8 = undefined;
                 const cls = classify_value(cell, &cbuf);
-                const ccolor: ColorToken = switch (cls.tone) {
+                const is_id = cell.len > 1 and cell[0] == '#';
+                const ccolor: ColorToken = if (is_id)
+                    .muted
+                else switch (cls.tone) {
                     .ok => .success,
                     .err => .danger,
                     .warn => .tool,

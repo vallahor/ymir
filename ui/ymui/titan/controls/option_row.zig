@@ -25,18 +25,42 @@ pub const Look = struct {
     keyed: bool = false,
     /// The row under the pointer.
     hot: bool = false,
+    /// Workbench v2 framed option card (`.ask-opt` with 1px border & calm surface).
+    framed: bool = false,
 };
 
 pub fn new(look: Look) Element {
     std.debug.assert(look.label.len > 0);
-    const fill: ColorToken = if (look.picked or look.keyed)
+
+    const fill: ColorToken = if (look.framed)
+        (if (look.picked)
+            .text_selection
+        else if (look.keyed)
+            .selection
+        else if (look.hot)
+            .hover
+        else
+            .bubble)
+    else if (look.picked or look.keyed)
         .selection
-    else if (look.hot) .hover else .none;
+    else if (look.hot)
+        .hover
+    else
+        .none;
     const hint = if (look.hint.len > 0)
         (if (look.picked) KeyHint.new_picked(look.hint) else KeyHint.new(look.hint))
     else
         .none;
-    const row = div().flex_row().w(.grow).px(.md).py(.sm).gap(.sm).bg(fill).rounded(.round);
+    var row = div().flex_row().w(.grow).px(.md).py(.sm).gap(.sm).bg(fill).rounded(.round);
+    if (look.framed) {
+        const border_tok: ColorToken = if (look.picked or look.keyed)
+            .border_focus
+        else if (look.hot)
+            .border
+        else
+            .border_variant;
+        row = row.border(.thin).border_color(border_tok).overlay_border();
+    }
     const aligned = if (look.one_line) row.items_center() else row.items_start();
     return aligned.child(hint).child(texts(look));
 }

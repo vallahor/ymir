@@ -68,6 +68,13 @@ const turn_fold = @import("turn_fold.zig");
 const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
+const inline_diff_comment = @import("inline_diff_comment.zig");
+pub const ChatWidthMode = timeline_layout.ChatWidthMode;
+pub const InlineDiffCommentEvent = inline_diff_comment.CommentEvent;
+pub const InboxAction = struct {
+    row: u32,
+    kind: kit.AgentInboxCard.Action,
+};
 const sidebar = @import("../../../layouts/sidebar/sidebar.zig");
 const inline_chip = @import("../composer/inline_chip.zig");
 const mention_chips = @import("../composer/mention_chips.zig");
@@ -368,6 +375,8 @@ pub const LineKind = enum(u8) {
     diff_meta,
     /// The path of a file of a script's patch.
     patch_path,
+    /// Header bar above a multi-file bulk inline diff (`.cm-bulk-bar`, `HTML 14988-15036`).
+    bulk_diff_bar,
     /// How many block lines a closed row hides, in `len`.
     more,
     /// The head of the card at the end of a turn that changed files (`turn_card`).
@@ -481,6 +490,9 @@ pub const Layout = struct {
     paths: ?*const PathCache = null,
     /// `DrawOptions.live`.
     live: bool = false,
+    /// Pixel metrics for enhanced code block line-number gutter wrapping.
+    gutter_space_md: f32 = 0,
+    gutter_gap_sm: f32 = 0,
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -736,6 +748,7 @@ pub const Choices = struct {
     mermaid_source: std.hash_map.Auto(BlockKey, bool) = .empty,
     output_scrolls: std.hash_map.Auto(u32, OutputScroll) = .empty,
     code_scrolls: std.hash_map.Auto(BlockKey, CodeScrollEntry) = .empty,
+    bulk_diff_open: std.hash_map.Auto(BlockKey, bool) = .empty,
     pub fn exchange(choices: *Choices, view: *View) void {
         // The place of the user, not the row that shows until it is loaded.
         if (view.seek) |seek| {
@@ -749,6 +762,11 @@ pub const Choices = struct {
                 &@field(view.find, name);
             std.mem.swap(@FieldType(Choices, name), &@field(choices, name), live);
         }
+        view.fx2_heights_key = 0;
+        view.script_raw_epoch +%= 1;
+        view.notice_card_heights_key = 0;
+        view.notice_card_epoch +%= 1;
+        view.inline_diff_sel.reset();
     }
 
     pub fn deinit(choices: *Choices, gpa: Allocator) void {
@@ -763,6 +781,7 @@ pub const Choices = struct {
         choices.mermaid_source.deinit(gpa);
         choices.output_scrolls.deinit(gpa);
         choices.code_scrolls.deinit(gpa);
+        choices.bulk_diff_open.deinit(gpa);
     }
 };
 
@@ -1142,6 +1161,24 @@ pub const View = struct {
     mermaid_source: std.hash_map.Auto(BlockKey, bool) = .empty,
     /// Cached measured height for rendered inline Mermaid diagrams.
     mermaid_heights: std.hash_map.Auto(BlockKey, f32) = .empty,
+    /// Cached measured height for structured `Fx2Output` script rows (zero-drift virtualization).
+    fx2_heights: std.hash_map.Auto(u32, f32) = .empty,
+    /// Input hash for `fx2_heights` so steady-state frames do zero measurement work.
+    fx2_heights_key: u64 = 0,
+    /// Monotonic counter bumped when `.script_raw` toggles so `fx2_heights` refreshes immediately.
+    script_raw_epoch: u32 = 0,
+    /// Optional responsive reading column width override (Comfortable/Wide/Full).
+    chat_width_mode: ?timeline_layout.ChatWidthMode = null,
+    /// Inline diff line-range drag selection, pill, and code comment modal (`F-08`).
+    inline_diff_sel: inline_diff_comment.State = .{},
+    /// Collapsible per-file state for multi-file bulk inline diffs (`renderBulkCallDiffs`).
+    bulk_diff_open: std.hash_map.Auto(BlockKey, bool) = .empty,
+    /// Cached measured heights for `SubagentEventCard` & `AgentInboxCard` rows (zero drift).
+    notice_card_heights: std.hash_map.Auto(BlockKey, f32) = .empty,
+    notice_card_heights_key: u64 = 0,
+    notice_card_epoch: u32 = 0,
+    /// Pending Reply / Ack action emitted by `AgentInboxCard` (Wave 3 `app.zig` hook).
+    inbox_action: ?InboxAction = null,
     /// Self-contained timeline context menu (image chips and text selection).
     ctx_menu: ctx_menu.CtxMenu = .{},
     user_images_heights: std.hash_map.Auto(u32, f32) = .empty,
@@ -1700,6 +1737,9 @@ pub const View = struct {
         view.fence_wrap.deinit(gpa);
         view.mermaid_source.deinit(gpa);
         view.mermaid_heights.deinit(gpa);
+        view.fx2_heights.deinit(gpa);
+        view.bulk_diff_open.deinit(gpa);
+        view.notice_card_heights.deinit(gpa);
         view.code_scrolls.deinit(gpa);
         view.output_scrolls.deinit(gpa);
         view.clear_lua_displays(gpa);
@@ -1773,6 +1813,14 @@ pub const View = struct {
         view.fence_wrap.clearRetainingCapacity();
         view.mermaid_source.clearRetainingCapacity();
         view.mermaid_heights.clearRetainingCapacity();
+        view.fx2_heights.clearRetainingCapacity();
+        view.fx2_heights_key = 0;
+        view.inline_diff_sel.reset();
+        view.bulk_diff_open.clearRetainingCapacity();
+        view.notice_card_heights.clearRetainingCapacity();
+        view.notice_card_heights_key = 0;
+        view.notice_card_epoch +%= 1;
+        view.inbox_action = null;
         view.code_scrolls.clearRetainingCapacity();
         view.output_scrolls.clearRetainingCapacity();
         view.output_box_count = 0;
@@ -1794,6 +1842,7 @@ pub const View = struct {
         view.calls_full = .empty;
         view.script_summary = .empty;
         view.script_raw = .empty;
+        view.script_raw_epoch +%= 1;
         view.copy_pending = null;
         view.copied = null;
         view.hot_script = null;
@@ -1872,6 +1921,13 @@ pub const View = struct {
         try shift_blocks(bool, gpa, &view.fence_wrap, added);
         try shift_blocks(bool, gpa, &view.mermaid_source, added);
         try shift_blocks(f32, gpa, &view.mermaid_heights, added);
+        try shift_map(u32, f32, gpa, &view.fx2_heights, added);
+        view.fx2_heights_key = 0;
+        try shift_blocks(bool, gpa, &view.bulk_diff_open, added);
+        try shift_blocks(f32, gpa, &view.notice_card_heights, added);
+        view.notice_card_heights_key = 0;
+        if (view.inline_diff_sel.active) view.inline_diff_sel.diff_key += added;
+        if (view.inbox_action) |*ia| ia.row += added;
         try shift_blocks(CodeScrollEntry, gpa, &view.code_scrolls, added);
         try view.flush_all_row_flags(gpa, null);
         try view.flush_turn_folds(gpa);
@@ -1996,7 +2052,10 @@ pub const View = struct {
         assert(row < timeline_file.ROWS_MAX);
         view.open.setValue(row, value);
         view.script_summary.unset(row);
-        view.script_raw.unset(row);
+        if (view.script_raw.isSet(row)) {
+            view.script_raw.unset(row);
+            view.script_raw_epoch +%= 1;
+        }
         view.flags_toggled.set(row);
         if (!value) view.diff_full.unset(row);
         view.check_from = @min(view.check_from, row);
@@ -2314,7 +2373,10 @@ pub const View = struct {
         view.diff_full.setValue(row, flags.diff_full);
         view.notice_details_open.setValue(row, flags.notice_details_open);
         view.script_summary.setValue(row, flags.script_summary);
-        view.script_raw.setValue(row, flags.script_raw);
+        if (view.script_raw.isSet(row) != flags.script_raw) {
+            view.script_raw.setValue(row, flags.script_raw);
+            view.script_raw_epoch +%= 1;
+        }
         if (before.groups_open != flags.groups_open or
             before.groups_touched != flags.groups_touched)
         {
@@ -2611,10 +2673,163 @@ pub const View = struct {
             .output_closed => view.output_closed.toggle(row),
             .output_full => view.output_full.toggle(row),
             .output_wrap => view.output_wrap.toggle(row),
-            .script_raw => view.script_raw.toggle(row),
+            .script_raw => {
+                view.script_raw.toggle(row);
+                view.script_raw_epoch +%= 1;
+            },
         }
         view.flags_toggled.set(row);
         view.check_from = @min(view.check_from, row);
+    }
+
+    /// Sets the Workbench v2 responsive chat width preset (Comfortable/Wide/Full).
+    pub fn set_chat_width_mode(view: *View, mode: ?timeline_layout.ChatWidthMode) void {
+        view.chat_width_mode = mode;
+    }
+
+    /// Cycles the Workbench v2 responsive chat width preset (`F-07.9`, `⌘\`).
+    pub fn cycle_chat_width(view: *View) timeline_layout.ChatWidthMode {
+        const cur: timeline_layout.ChatWidthMode = view.chat_width_mode orelse .comfortable;
+        const next = cur.next();
+        view.chat_width_mode = next;
+        return next;
+    }
+
+    /// Consumes a pending inline diff comment / quote / copy event (Wave 3 `app.zig` hook).
+    pub fn take_inline_diff_comment(view: *View) ?inline_diff_comment.CommentEvent {
+        return view.inline_diff_sel.take_event();
+    }
+
+    /// Consumes a pending Reply / Ack action from `AgentInboxCard` (Wave 3 `app.zig` hook).
+    pub fn take_inbox_action(view: *View) ?InboxAction {
+        const act = view.inbox_action orelse return null;
+        view.inbox_action = null;
+        return act;
+    }
+
+    /// Pre-measures exact `Fx2Output` heights for every open structured script row before
+    /// virtualized scroll math (`last_top`, `scroll_list_begin`) runs, guaranteeing zero drift.
+    fn sync_fx2_heights(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        ctx: *const Context,
+        width: f32,
+        scale: f32,
+    ) Allocator.Error!void {
+        const cells = ctx.metrics.unit == .cell;
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&timeline.revision));
+        hasher.update(std.mem.asBytes(&width));
+        hasher.update(std.mem.asBytes(&scale));
+        hasher.update(std.mem.asBytes(&view.script_raw_epoch));
+        const cells_b: u8 = @intFromBool(cells);
+        hasher.update(&.{cells_b});
+        const hkey = hasher.final();
+        if (view.fx2_heights_key == hkey) return;
+        view.fx2_heights_key = hkey;
+        view.fx2_heights.clearRetainingCapacity();
+        if (cells) return;
+        const row_h = rich.MONO_PITCH * scale;
+        const n = timeline.row_count();
+        for (0..n) |i| {
+            const row_idx: u32 = @intCast(i);
+            const row = timeline.row(row_idx);
+            if (!is_script(row)) continue;
+            if (view.script_raw.isSet(row_idx)) continue;
+            if (script_card.output_of(row).len == 0) continue;
+            const parsed = kit.Fx2Output.parse(row.body);
+            if (!parsed.has_structure()) continue;
+            const h = kit.Fx2Output.measure_height(ctx, width, &parsed, row_h);
+            try view.fx2_heights.put(gpa, row_idx, h);
+        }
+    }
+
+    /// Pre-measures exact `SubagentEventCard` / `AgentInboxCard` heights before virtualized scroll
+    /// math runs, guaranteeing zero scroll drift.
+    fn sync_notice_card_heights(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        ctx: *const Context,
+        width: f32,
+        scale: f32,
+        subagents: []const SubagentRef,
+        tz_offset_s: ?i64,
+    ) Allocator.Error!void {
+        const cells = ctx.metrics.unit == .cell;
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&timeline.revision));
+        hasher.update(std.mem.asBytes(&width));
+        hasher.update(std.mem.asBytes(&scale));
+        hasher.update(std.mem.asBytes(&view.notice_card_epoch));
+        const sub_len: usize = subagents.len;
+        hasher.update(std.mem.asBytes(&sub_len));
+        const cells_b: u8 = @intFromBool(cells);
+        hasher.update(&.{cells_b});
+        const hkey = hasher.final();
+        if (view.notice_card_heights_key == hkey) return;
+        view.notice_card_heights_key = hkey;
+        view.notice_card_heights.clearRetainingCapacity();
+        if (cells) return;
+        var wrefs: [64]timeline_layout.SubagentRef = undefined;
+        const wn = @min(subagents.len, wrefs.len);
+        for (subagents[0..wn], 0..) |w, wi| {
+            const lbl = if (w.agent.len > 0) w.agent else w.run_id;
+            wrefs[wi] = .{ .id = w.run_id, .label = lbl };
+        }
+        const n = timeline.row_count();
+        for (0..n) |i| {
+            const row_idx: u32 = @intCast(i);
+            const row = timeline.row(row_idx);
+            if (row.kind != .user_message or !row.automatic) continue;
+            var parts: [timeline_layout.NOTICE_PARTS_MAX]timeline_layout.NoticePart = undefined;
+            const opened = view.notice_open.get(row_idx) orelse 0;
+            for (timeline_layout.auto_notice_parts(row.body, &parts), 0..) |part, k| {
+                const raw = row.body[part.start..][0..part.len];
+                var hbuf: [256]u8 = undefined;
+                const parsed = timeline_layout.parse_automatic_notice(raw, wrefs[0..wn], &hbuf);
+                const is_open = (opened & (@as(u32, 1) << @intCast(k))) != 0;
+                const h: ?f32 = switch (parsed.kind) {
+                    .subagent_end, .subagent_failed => blk: {
+                        var tbuf: [16]u8 = undefined;
+                        var fbuf: [4]kit.SubagentEventCard.Finding = undefined;
+                        const built = build_subagent_card_opts(
+                            raw,
+                            parsed,
+                            row.at_s,
+                            tz_offset_s,
+                            subagents,
+                            is_open,
+                            width,
+                            .{ .number = (@as(u64, row_idx) << 32) | part.start },
+                            &tbuf,
+                            &fbuf,
+                        );
+                        break :blk kit.SubagentEventCard.measure_height(ctx, built.opts);
+                    },
+                    .message => blk: {
+                        var tbuf: [16]u8 = undefined;
+                        const opts = build_inbox_card_opts(
+                            raw,
+                            parsed,
+                            row.at_s,
+                            tz_offset_s,
+                            is_open,
+                            width,
+                            .{ .number = (@as(u64, row_idx) << 32) | part.start },
+                            &tbuf,
+                        );
+                        break :blk kit.AgentInboxCard.measure_height(ctx, opts);
+                    },
+                    else => null,
+                };
+                if (h) |card_h| {
+                    const nkey: BlockKey = .{ .row = row_idx, .start = part.start };
+                    try view.notice_card_heights.put(gpa, nkey, card_h);
+                }
+            }
+        }
     }
 
     /// The lines that tall output `row` is scrolled up from its end, at most `hidden`.
@@ -3107,6 +3322,7 @@ pub const View = struct {
             => true,
             // A wrapped output line shows all of its piece.
             .output => line.piece_end == 0,
+            .bulk_diff_bar,
             .section,
             .nested,
             .output_bar,
@@ -3842,7 +4058,9 @@ pub const View = struct {
         } else if (!empty_message) {
             try view.add_row(gpa, timeline, row, layout, fresh_key);
         }
-        if (fresh_key.card) try view.add_card(gpa, timeline, index, layout.root);
+        if (fresh_key.card) {
+            try view.add_card(gpa, timeline, index, layout.root, layout.pixel_scale > 0);
+        }
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
@@ -3927,6 +4145,7 @@ pub const View = struct {
         timeline: *const Timeline,
         index: u32,
         root: []const u8,
+        pixels: bool,
     ) Allocator.Error!void {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
@@ -3936,8 +4155,17 @@ pub const View = struct {
                 error.TooManyNodes => return,
             };
         const card = found orelse return;
-        if (!try view.add(gpa, .{ .row = index, .kind = .card_head })) return;
         const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
+        if (pixels) {
+            _ = try view.add(gpa, .{
+                .row = index,
+                .kind = .card_head,
+                .len = card.files,
+                .first = open,
+            });
+            return;
+        }
+        if (!try view.add(gpa, .{ .row = index, .kind = .card_head })) return;
         if (!open) return;
         // The depth of the closed folder whose rows are skipped.
         var skip: ?u32 = null;
@@ -3978,8 +4206,16 @@ pub const View = struct {
                             .first = k == 0,
                         };
                         if (!try view.add(gpa, head)) return;
-                        const open = entry.notice_open & (@as(u32, 1) << @intCast(k)) != 0;
-                        try view.add_notice_body(gpa, row, layout, head, open);
+                        const raw = row.body[part.start..][0..part.len];
+                        var hbuf: [256]u8 = undefined;
+                        const parsed = timeline_layout.parse_automatic_notice(raw, &.{}, &hbuf);
+                        const is_card = layout.pixel_scale > 0 and
+                            (parsed.kind == .subagent_end or parsed.kind == .subagent_failed or
+                                parsed.kind == .message);
+                        if (!is_card) {
+                            const open = entry.notice_open & (@as(u32, 1) << @intCast(k)) != 0;
+                            try view.add_notice_body(gpa, row, layout, head, open);
+                        }
                     }
                     return;
                 }
@@ -4177,7 +4413,9 @@ pub const View = struct {
         // A click on the count of hidden lines shows the whole diff, not the open row.
         const diff_open = entry.open or view.diff_full.isSet(row.index);
         if (!entry.covered) {
-            if (!try view.add_patch(gpa, row, diff_open)) return false;
+            const allow_bulk = layout.pixel_scale > 0 and
+                (is_card or script_of(timeline, row) != null);
+            if (!try view.add_patch(gpa, row, diff_open, allow_bulk)) return false;
         }
         // reference: src/gui/app_layout.odin:737-738 (expanded ask_user: Q and A pairs)
         if (entry.open and row.detail == .tool and row.detail.tool.verb == .ask_user and
@@ -4345,6 +4583,14 @@ pub const View = struct {
             // A closed section has no count: one line of one says that nothing is cut.
             view.cached.items[at].start = 1;
             view.cached.items[at].len = 1;
+            return;
+        }
+        if (layout.pixel_scale > 0 and !view.script_raw.isSet(row.index) and
+            kit.Fx2Output.parse(row.body).has_structure())
+        {
+            view.cached.items[at].start = 1;
+            view.cached.items[at].len = 1;
+            _ = try view.add(gpa, .{ .row = row.index, .kind = .output, .start = 0, .len = 0 });
             return;
         }
         _ = try view.add_output_lines(gpa, row, layout);
@@ -4813,6 +5059,7 @@ pub const View = struct {
         var lines: markdown.Lines = .init(prose, !user);
         var block_index: u8 = 0;
         var diagnostic: ?Line = null;
+        var fence_left_pad: f32 = rich.FENCE_PAD_X * layout.pixel_scale;
         while (lines.next()) |line| {
             if (view.cached.items.len - before >= LINES_MAX) break;
             if (sent_quote) |q| {
@@ -4830,6 +5077,7 @@ pub const View = struct {
             const runs: []const text_wrap.Run = switch (line.kind) {
                 .fence => {
                     if (!lines.in_code) {
+                        fence_left_pad = rich.FENCE_PAD_X * layout.pixel_scale;
                         if (diagnostic) |failure| try view.cached.append(gpa, failure);
                         diagnostic = null;
                         continue;
@@ -4837,6 +5085,37 @@ pub const View = struct {
                     const language = std.mem.trim(u8, part, " `\t");
                     block_start = line.start;
                     base.block_start = block_start;
+                    fence_left_pad = rich.FENCE_PAD_X * layout.pixel_scale;
+                    if (layout.pixel_scale > 0 and language.len > 0) {
+                        var fscan = lines;
+                        var code_lines: u32 = 0;
+                        for (0..LINES_MAX) |_| {
+                            const next = fscan.next() orelse break;
+                            if (next.kind != .code) break;
+                            code_lines += 1;
+                        }
+                        if (code_lines > 0) {
+                            const zero_w = layout.measure.function(
+                                layout.measure.renderer,
+                                .mono,
+                                "0",
+                            ).width;
+                            const sp_md = if (layout.gutter_space_md > 0)
+                                layout.gutter_space_md
+                            else
+                                12 * layout.pixel_scale;
+                            const gap_sm = if (layout.gutter_gap_sm > 0)
+                                layout.gutter_gap_sm
+                            else
+                                6 * layout.pixel_scale;
+                            const gw = kit.Markdown.code_gutter_width_from(
+                                zero_w,
+                                sp_md,
+                                code_lines,
+                            );
+                            fence_left_pad = gw + gap_sm;
+                        }
+                    }
                     if (view.rich_enabled and block_index < rich_view.BLOCKS_PER_ROW_MAX) {
                         const word = std.mem.trim(u8, std.mem.trimStart(u8, part, " `"), " \t");
                         if (rich_block.info_of(word)) |info| {
@@ -4965,7 +5244,8 @@ pub const View = struct {
                         view.fence_wraps(fence_key, layout.wrap_lines))
                     {
                         const code_runs = plain_runs(content, .mono, &runs_buffer);
-                        const inner = width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
+                        const pad_r = rich.FENCE_PAD_X * layout.pixel_scale;
+                        const inner = @max(1, width - fence_left_pad - pad_r);
                         try view.add_pieces(gpa, layout.measure, base, content, code_runs, inner);
                         continue;
                     }
@@ -5207,16 +5487,31 @@ pub const View = struct {
 
     /// The patch of a tool row under its line: all of it when `open`, else its first
     /// `PATCH_LINES_COLLAPSED` lines and a line with the count of the others.
-    fn add_patch(view: *View, gpa: Allocator, row: RowView, open: bool) Allocator.Error!bool {
+    fn add_patch(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        open: bool,
+        allow_bulk: bool,
+    ) Allocator.Error!bool {
         if (row.patch.len == 0) return true;
+        const file_count = patch_file_count(row.patch);
+        const is_bulk = allow_bulk and file_count >= 2 and (open or file_count >= 3);
+        if (is_bulk) {
+            if (!try view.add(gpa, .{
+                .row = row.index,
+                .kind = .bulk_diff_bar,
+                .start = 0,
+                .len = file_count,
+                .patch = true,
+            })) return false;
+        }
         var lines: markdown.Lines = .init(row.patch, false);
         var shown: u32 = 0;
         var hidden: u32 = 0;
+        var file_idx: u32 = 0;
+        var file_open: bool = true;
         while (lines.next()) |line| {
-            if (!open and shown >= PATCH_LINES_COLLAPSED) {
-                hidden += 1;
-                continue;
-            }
             var patch_line: Line = .{
                 .row = row.index,
                 .kind = patch_line_kind(lines.bytes(line)),
@@ -5228,6 +5523,22 @@ pub const View = struct {
                 // The path without its mark.
                 patch_line.start += 1;
                 patch_line.len -= 1;
+                if (is_bulk) {
+                    const file_key: BlockKey = .{ .row = row.index, .start = patch_line.start };
+                    file_open = view.bulk_diff_open.get(file_key) orelse (file_idx == 0);
+                    patch_line.block_start = file_idx;
+                    patch_line.display = true;
+                    patch_line.first = file_open;
+                    file_idx += 1;
+                    if (!try view.add(gpa, patch_line)) return false;
+                    continue;
+                }
+            } else if (is_bulk and !file_open) {
+                continue;
+            }
+            if (!open and shown >= PATCH_LINES_COLLAPSED) {
+                hidden += 1;
+                continue;
             }
             if (!try view.add(gpa, patch_line)) return false;
             shown += 1;
@@ -6151,6 +6462,8 @@ pub const DrawOptions = struct {
     width: f32,
     /// Settings > Chat width: the widest column, logical pixels (src/gui/app_state.odin:326).
     column_width: f32 = 736,
+    /// Optional Workbench v2 responsive reading column mode (Comfortable/Wide/Full).
+    chat_width_mode: ?timeline_layout.ChatWidthMode = null,
     /// The prompts that wait to be sent: the Scroll to end pill counts them.
     queued: u32 = 0,
     /// Stop sent the abort and the run has not ended: the working line says so.
@@ -6312,7 +6625,10 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         // reference: src/gui/app_turn_card.odin:78-82 and 130 (4 above, 14 below the card)
         .card_head => {
             b.before = 4 * scale;
-            b.body = ctx.metrics.line + 12 * scale;
+            b.body = if (ctx.metrics.unit == .pixel and line.len > 0)
+                kit.FileSummaryCard.measure_height(ctx, line.len, line.first)
+            else
+                ctx.metrics.line + 12 * scale;
             if (last) b.after = 14 * scale;
             return b;
         },
@@ -6365,6 +6681,14 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             if (line.first and timeline_layout.should_draw_unseen(line.row, view.unseen_at)) {
                 b.before += ctx.metrics.line;
             }
+            if (line.kind == .auto_notice) if (view.notice_card_heights.get(.{
+                .row = line.row,
+                .start = line.start,
+            })) |card_h| {
+                b.body = card_h;
+                if (last) b.after = s.notice;
+                return b;
+            };
             b.body = if (view.notice_line > 0) view.notice_line else s.action_line;
             if (last) b.after = s.notice;
             return b;
@@ -6429,7 +6753,13 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                 b.before = 6 * scale;
             }
         },
-        .output, .no_output => {
+        .output, .no_output => blk_out: {
+            if (line.kind == .output) if (view.fx2_heights.get(line.row)) |fx2_h| {
+                b.before = 0;
+                b.body = fx2_h;
+                b.after = 0;
+                break :blk_out;
+            };
             const first_out = prev == null or prev.?.row != line.row or
                 (prev.?.kind != .output and prev.?.kind != .no_output);
             const last_out = next == null or next.?.row != line.row or
@@ -6454,6 +6784,10 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.body = s.action_line;
         },
         .script_code => b.body = rich.MONO_PITCH * scale,
+        .bulk_diff_bar => b.body = kit.ScriptCard.bulk_bar_height(ctx),
+        .patch_path => if (line.display) {
+            b.body = kit.ScriptCard.bulk_file_header_height(ctx);
+        },
         .rich_block => b.body = rich_height,
         .mermaid_diagram => {
             const key: BlockKey = .{ .row = line.row, .start = line.block_start };
@@ -6709,7 +7043,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
-    const column = options.column_width - 32.0;
+    const active_width_mode = options.chat_width_mode orelse view.chat_width_mode;
+    const column = if (active_width_mode) |mode|
+        mode.max_column_px()
+    else
+        options.column_width - 32.0;
     const max_column: f32 = if (cells) std.math.inf(f32) else column * rich_scale(ctx);
     const vbar_gutter: f32 = if (view.has_vbar) titan.scroll.VerticalBar.gutter_width(ctx) else 0;
     const edge_inset = @max(inset, vbar_gutter);
@@ -6739,8 +7077,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const is_jump = view.find.go;
             view.find.unfold(view, timeline);
             if (is_jump) if (view.find.target_row.get()) |row| {
-                // The match can be in the code or the output.
-                if (view.disclosure(row) == .summary) view.toggle_script(row, .script_raw);
+                // The match can be in code or output (switch structured fx2 to raw on jump).
+                if (view.disclosure(row) == .summary or view.fx2_heights.contains(row)) {
+                    if (!view.script_raw.isSet(row)) view.toggle_script(row, .script_raw);
+                }
             };
             const bar_rows = Find.bar_rows(ctx);
             if (row_budget <= bar_rows) return;
@@ -6797,6 +7137,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .body_line = if (cells) ctx.metrics.line else view.pixel_chat.body_line,
         .chip_line = if (cells) ctx.metrics.line else chip_line(ctx),
         .bubble_inner = if (cells) 0 else bubble_edge(ctx, true),
+        .gutter_space_md = if (cells) 0 else @as(f32, @floatFromInt(ctx.metrics.space(.md))),
+        .gutter_gap_sm = if (cells) 0 else ctx.metrics.gap(.sm),
         .user_mark = if (cells)
             width * 0.18 + inset
         else
@@ -6812,6 +7154,18 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else if (timed) .incremental_lazy else .incremental_width;
     view.vbar_redo_pending = false;
     try view.build_with(gpa, timeline, layout, build_mode, is_width_redo, pre_resize != null);
+    try view.sync_fx2_heights(gpa, timeline, ctx, width, rich_scale(ctx));
+    try view.sync_notice_card_heights(
+        gpa,
+        timeline,
+        ctx,
+        width,
+        rich_scale(ctx),
+        options.subagents,
+        options.tz_offset_s,
+    );
+    view.inline_diff_sel.handle_events(ctx);
+    view.inline_diff_sel.begin_frame_capture();
     if (view.prepended > 0) {
         // The rows put before the first row push the line at the top down by their lines:
         // the list offset moves by as many, so the same row stays at the top.
@@ -8058,11 +8412,18 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     );
                     break :body band(view, ctx, index);
                 },
-                .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context => if (line.patch and
+                .bulk_diff_bar,
+                .patch_path,
+                .diff_meta,
+                .diff_add,
+                .diff_remove,
+                .diff_context,
+                => if (line.patch and
                     (is_script(row) or script_of(timeline, row) != null))
                 {
                     index = try draw_inline_diff_box(
                         view,
+                        gpa,
                         ctx,
                         timeline,
                         options.diff,
@@ -8456,6 +8817,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             else => {},
         };
     }
+    if (!cells) try view.inline_diff_sel.draw_overlay(ctx);
 }
 
 /// Floating icon toolbar shown by an assistant-message selection end inside `list`:
@@ -9041,14 +9403,46 @@ fn draw_fence(
     const key: BlockKey = .{ .row = row.index, .start = initial.block_start };
     const scale = rich_scale(ctx);
     const pad_x = rich.FENCE_PAD_X * scale;
-    const view_w = @max(width - 2 * pad_x, 0);
-    const cell_w = ctx.text_advance(.mono, " ");
     const of_script = initial.input and is_script(row);
+    // Scan full fence bounds in `view.cached` (not viewport-clipped `first..end`) so the
+    // language header, gutter width, and source line numbers remain invariant during scroll.
+    var fence_start = first;
+    while (fence_start > 0) {
+        const prev = view.line_at(fence_start - 1);
+        if ((prev.kind != .language and prev.kind != .code) or
+            prev.row != row.index or prev.block_start != key.start) break;
+        fence_start -= 1;
+    }
+    const fence_head = view.line_at(fence_start);
+    const has_lang = !of_script and fence_head.kind == .language and
+        view_part_of(view, fence_head, row).len > 0;
+    var code_line_count: u32 = 0;
+    var pre_code_lines: u32 = 0;
+    if (has_lang) {
+        const total_lines = view.line_count();
+        var cscan = fence_start;
+        while (cscan < total_lines) : (cscan += 1) {
+            const sl = view.line_at(cscan);
+            if (cscan != fence_start and (sl.kind != .code or sl.row != row.index or
+                sl.block_start != key.start)) break;
+            if (sl.kind == .code and sl.piece_start == 0) {
+                code_line_count += 1;
+                if (cscan < first) pre_code_lines += 1;
+            }
+        }
+    }
+    const gutter_w: f32 = if (has_lang and code_line_count > 0)
+        kit.Markdown.code_gutter_width(ctx, code_line_count)
+    else
+        0;
+    const left_pad: f32 = if (gutter_w > 0) gutter_w + ctx.metrics.gap(.sm) else pad_x;
+    const view_w = @max(width - left_pad - pad_x, 0);
+    const cell_w = ctx.text_advance(.mono, " ");
     const wrapped = if (of_script)
         view.out_wraps(row.index, true)
     else
         view.fence_wraps(key, wrap_lines or initial.input);
-    const card = try ctx.make_id(@src(), .{ .number = first });
+    const card = try ctx.make_id(@src(), .{ .number = (@as(u64, row.index) << 32) | key.start });
     const script_last = if (of_script) blk: {
         var scan_end = first;
         while (scan_end < end) : (scan_end += 1) {
@@ -9188,13 +9582,25 @@ fn draw_fence(
         try vertical_gap(ctx, @src(), i, inset);
         var lane_open = elements.open(ctx);
         var lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height - inset });
+        if (gutter_w > 0) lane_box = lane_box.items_center();
         // The failed statement: a fill over the width of the box, and a bar at its left edge, so
         // that color is not the only sign.
         if (failed != null and failed.?.has_line(line.start, line.start + line.len)) {
             const bar = div().w(.{ .fixed = mark_w }).h(.grow).bg(.danger);
             lane_box = lane_box.bg(.diff_remove).child(bar).child(kit.Gap.w(pad_x - mark_w));
-        } else lane_box = lane_box.child(kit.Gap.w(pad_x));
+        } else if (gutter_w == 0) {
+            lane_box = lane_box.child(kit.Gap.w(pad_x));
+        }
         const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
+        if (gutter_w > 0) {
+            if (line.piece_start == 0) {
+                pre_code_lines += 1;
+                try kit.Markdown.draw_code_gutter(ctx, pre_code_lines, gutter_w);
+            } else {
+                try kit.Gap.put_w(ctx, @src(), gutter_w);
+            }
+            try kit.Gap.put_w(ctx, @src(), ctx.metrics.gap(.sm));
+        }
         {
             const piece = clip(piece_of(view_part_of(view, line, row), line));
             const source = line_source(line);
@@ -9218,7 +9624,7 @@ fn draw_fence(
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
                         .clipped_code = true,
-                        .left_inset = pad_x,
+                        .left_inset = left_pad,
                         .scroll_x = eff_scroll,
                         .view_width = view_w,
                         .content_width = line_w,
@@ -9230,6 +9636,7 @@ fn draw_fence(
                     visible,
                     line.start + line.piece_start + @as(u32, @intCast(vis.start)),
                     code_of(view, line, row),
+                    of_script,
                 );
             } else {
                 const hang = if (line.input and line.continued)
@@ -9252,7 +9659,7 @@ fn draw_fence(
                         },
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
-                        .left_inset = pad_x + hang,
+                        .left_inset = left_pad + hang,
                     });
                 }
                 try draw_fence_code(
@@ -9261,6 +9668,7 @@ fn draw_fence(
                     piece,
                     line.start + line.piece_start,
                     code_of(view, line, row),
+                    of_script,
                 );
             }
         }
@@ -9556,6 +9964,7 @@ fn parse_hunk_lines(hunk: []const u8) HunkStart {
 /// with `[lang]` badge, `@@ hunk` header, `Open in Diff ↗` button, and numbered red/green rows.
 fn draw_inline_diff_box(
     view: *View,
+    gpa: Allocator,
     ctx: *Context,
     timeline: *const Timeline,
     diff: ?*DiffView,
@@ -9569,7 +9978,7 @@ fn draw_inline_diff_box(
         const ln = view.line_at(run_end);
         if (ln.row != row.index or !ln.patch) break;
         switch (ln.kind) {
-            .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context => {},
+            .bulk_diff_bar, .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context => {},
             else => break,
         }
     }
@@ -9590,8 +9999,26 @@ fn draw_inline_diff_box(
     } else false;
 
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const diff_key: u32 = row.index;
+    const row_base: u32 = if (row.index < view.line_starts.items.len)
+        view.line_starts.items[row.index]
+    else
+        0;
+    const diff_open = view.open.isSet(row.index) or view.diff_full.isSet(row.index);
+    const is_bulk = ctx.metrics.unit == .pixel and patch_file_count(row.patch) >= 2 and
+        (diff_open or patch_file_count(row.patch) >= 3);
+
+    if (view.inline_diff_sel.dragging and !ctx.pointer_down) {
+        view.inline_diff_sel.end_drag();
+    }
+    const drag_pt: ?titan.metrics.Point = if (view.inline_diff_sel.dragging and
+        view.inline_diff_sel.diff_key == diff_key)
+        ctx.pointer_any()
+    else
+        null;
+
     const outer_open = elements.open(ctx);
-    var outer = div().at(@src()).key(first).flex_col().w(.{ .fixed = width });
+    var outer = div().at(@src()).key(diff_key).flex_col().w(.{ .fixed = width });
     if (in_script) {
         const b_tok: ColorToken = if (script_fail) .danger else .border;
         const b_rgba = if (script_fail) tokens.danger else tokens.border;
@@ -9607,84 +10034,213 @@ fn draw_inline_diff_box(
     const outer_scope = try outer_open.begin_and_close(ctx, outer);
     defer outer_scope.end(ctx);
 
-    var file_path: []const u8 = first_line(row.subject);
-    var hunk_title: []const u8 = "";
-    var hdr_end = first;
-    while (hdr_end < run_end) : (hdr_end += 1) {
-        const ln = view.line_at(hdr_end);
-        const txt = clip(view_part_of(view, ln, row));
-        if (ln.kind == .patch_path) {
-            file_path = txt;
-            continue;
-        }
-        if (ln.kind == .diff_meta and std.mem.startsWith(u8, txt, "@@")) {
-            hunk_title = txt;
-            hdr_end += 1;
-            break;
-        }
-        break;
-    }
-
     const inset_px = if (in_script) @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2)) else 0;
     const card_w = @max(1, width - inset_px);
-    const diff_id = try ctx.make_id(@src(), .{ .number = first });
-    const diff_scope = try kit.ScriptCard.begin_inline_diff(ctx, diff_id, card_w);
+    const diff_id = try ctx.make_id(@src(), .{ .number = diff_key });
+    const diff_scope = if (is_bulk)
+        try kit.ScriptCard.begin_bulk_diffs(ctx, diff_id, card_w)
+    else
+        try kit.ScriptCard.begin_inline_diff(ctx, diff_id, card_w);
     defer diff_scope.end(ctx);
 
-    // Header bar: [lang] @@ hunk / path     Open in Diff ↗
+    // Recover active file path & hunk line numbers from lines scrolled above `first` within `row`.
+    var file_path: []const u8 = first_line(row.subject);
+    var hunk_title: []const u8 = "";
+    var old_ln: u32 = 1;
+    var new_ln: u32 = 1;
     {
-        var hdr_h: f32 = 0;
-        var h_idx = first;
-        while (h_idx < @max(hdr_end, first + 1)) : (h_idx += 1) {
-            hdr_h += band(view, ctx, h_idx).body;
+        var back = first;
+        var scan_start = first;
+        while (back > 0) {
+            const pl = view.line_at(back - 1);
+            if (pl.row != row.index or !pl.patch) break;
+            back -= 1;
+            scan_start = back;
         }
-        const hdr_open = elements.open(ctx);
-        const hdr_scope = try hdr_open.begin_and_close(
-            ctx,
-            div().at(@src()).key(first).flex_row().w(.grow).h(.{ .fixed = hdr_h })
-                .px(.sm).gap(.sm).items_center()
-                .bg(.bubble).fill_override(tokens.surface_2)
-                .border(.thin).border_color(.border).border_override(tokens.border_soft)
-                .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
-                .overlay_border(),
-        );
-        defer hdr_scope.end(ctx);
-
-        const lang = inline_diff_lang(file_path);
-        if (lang.len > 0) try kit.ScriptCard.draw_lang_badge(ctx, lang);
-        const caption = if (hunk_title.len > 0) hunk_title else file_path;
-        var hdr_tree = elements.open(ctx);
-        defer hdr_tree.close();
-        try hdr_tree.lower(ctx, div().at(@src()).w(.grow).overflow_x_hidden().items_center()
-            .child(elements.text(caption).text_role(.mono).text_color(.muted).whitespace_nowrap()));
-
-        if (file_path.len > 0) {
-            const open_id = try ctx.make_id(@src(), .{ .number = first });
-            const open_hit = try titan.element.interact(ctx, @src(), open_id, .{ .tab = null });
-            const open_btn = div().with_id(open_id).tag("cm_open_diff").semantic(.button)
-                .accessible_label("Open in Diff").px(.sm).rounded(.inner).items_center()
-                .bg(.surface).fill_override(if (open_hit.hovered) tokens.hover else tokens.surface)
-                .border(.thin).border_color(.border).border_override(tokens.border_soft)
-                .overlay_border()
-                .child(elements.text("Open in Diff ↗").text_role(.small)
-                .text_color(if (open_hit.hovered) .strong else .muted).whitespace_nowrap());
-            try hdr_tree.lower(ctx, open_btn);
-            if (open_hit.clicked) {
-                const start_ln = if (hunk_title.len > 0) parse_hunk_lines(hunk_title).new else 1;
-                try open_path(view, ctx, diff, open_id, .{ .path = file_path, .line = start_ln });
+        var pre = scan_start;
+        while (pre < first) : (pre += 1) {
+            const pl = view.line_at(pre);
+            const pt = clip(view_part_of(view, pl, row));
+            switch (pl.kind) {
+                .patch_path => file_path = pt,
+                .diff_meta => if (std.mem.startsWith(u8, pt, "@@")) {
+                    hunk_title = pt;
+                    const parsed = parse_hunk_lines(pt);
+                    old_ln = parsed.old;
+                    new_ln = parsed.new;
+                },
+                .diff_remove => old_ln += 1,
+                .diff_add => new_ln += 1,
+                .diff_context => {
+                    old_ln += 1;
+                    new_ln += 1;
+                },
+                else => {},
             }
         }
     }
 
-    const init_nums: HunkStart = if (hunk_title.len > 0) parse_hunk_lines(hunk_title) else .{};
-    var old_ln = init_nums.old;
-    var new_ln = init_nums.new;
+    var hdr_end = first;
+    if (!is_bulk) {
+        while (hdr_end < run_end) : (hdr_end += 1) {
+            const ln = view.line_at(hdr_end);
+            const txt = clip(view_part_of(view, ln, row));
+            if (ln.kind == .patch_path) {
+                file_path = txt;
+                continue;
+            }
+            if (ln.kind == .diff_meta and std.mem.startsWith(u8, txt, "@@")) {
+                hunk_title = txt;
+                const parsed = parse_hunk_lines(txt);
+                old_ln = parsed.old;
+                new_ln = parsed.new;
+                hdr_end += 1;
+                break;
+            }
+            break;
+        }
+
+        // Single-file header bar: [lang] @@ hunk / path     Open in Diff ↗
+        if (hdr_end > first) {
+            var hdr_h: f32 = 0;
+            var h_idx = first;
+            while (h_idx < hdr_end) : (h_idx += 1) {
+                hdr_h += band(view, ctx, h_idx).body;
+            }
+            const hdr_open = elements.open(ctx);
+            const hdr_scope = try hdr_open.begin_and_close(
+                ctx,
+                div().at(@src()).key(diff_key).flex_row().w(.grow).h(.{ .fixed = hdr_h })
+                    .px(.sm).gap(.sm).items_center()
+                    .bg(.bubble).fill_override(tokens.surface_2)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
+                    .overlay_border(),
+            );
+            defer hdr_scope.end(ctx);
+
+            const lang = inline_diff_lang(file_path);
+            if (lang.len > 0) try kit.ScriptCard.draw_lang_badge(ctx, lang);
+            const caption = if (hunk_title.len > 0) hunk_title else file_path;
+            var hdr_tree = elements.open(ctx);
+            defer hdr_tree.close();
+            const cap_txt = elements.text(caption).text_role(.mono)
+                .text_color(.muted).whitespace_nowrap();
+            try hdr_tree.lower(
+                ctx,
+                div().at(@src()).w(.grow).overflow_x_hidden().items_center().child(cap_txt),
+            );
+
+            if (file_path.len > 0) {
+                const open_id = try ctx.make_id(@src(), .{ .number = diff_key });
+                const open_hit = try titan.element.interact(ctx, @src(), open_id, .{ .tab = null });
+                const open_bg = if (open_hit.hovered) tokens.hover else tokens.surface;
+                const open_btn = div().with_id(open_id).tag("cm_open_diff").semantic(.button)
+                    .accessible_label("Open in Diff").px(.sm).rounded(.inner).items_center()
+                    .bg(.surface).fill_override(open_bg)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .overlay_border().hit(open_hit)
+                    .child(elements.text("Open in Diff ↗").text_role(.small)
+                    .text_color(if (open_hit.hovered) .strong else .muted).whitespace_nowrap());
+                try hdr_tree.lower(ctx, open_btn);
+                if (open_hit.clicked) {
+                    const start_ln = if (hunk_title.len > 0)
+                        parse_hunk_lines(hunk_title).new
+                    else
+                        1;
+                    try open_path(view, ctx, diff, open_id, .{
+                        .path = file_path,
+                        .line = start_ln,
+                    });
+                }
+            }
+        }
+    }
+
     const gutter_w = ctx.text_advance(.mono, "00000") + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
     var i = hdr_end;
+    var active_path = file_path;
     while (i < run_end) : (i += 1) {
         const ln = view.line_at(i);
         const text = clip(view_part_of(view, ln, row));
         const row_h = band(view, ctx, i).body;
+        if (ln.kind == .bulk_diff_bar) {
+            const bar_wrap_id = try ctx.make_id(@src(), .{ .number = diff_key });
+            view.selection.add_skip(bar_wrap_id);
+            const bar_wrap = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(bar_wrap_id).w(.grow),
+            );
+            defer bar_wrap.end(ctx);
+            const stats = patch_stats(row.patch);
+            const all_open = bulk_all_files_open(view, row.index, row.patch);
+            switch (try kit.ScriptCard.draw_bulk_bar(
+                ctx,
+                @src(),
+                stats.files,
+                stats.add,
+                stats.del,
+                all_open,
+            )) {
+                .none => {},
+                .toggle_all => {
+                    try set_bulk_all_files(view, gpa, row.index, row.patch, !all_open);
+                    view.rows.items[row.index].fence_changed = true;
+                    view.check_from = @min(view.check_from, row.index);
+                    ctx.refresh(@src());
+                },
+                .open_dock => {
+                    try open_path(view, ctx, diff, diff_id, .{ .path = active_path, .line = 1 });
+                },
+            }
+            continue;
+        }
+        if (ln.kind == .patch_path) {
+            active_path = text;
+            if (is_bulk) {
+                const hdr_num = (@as(u64, diff_key) << 32) | ln.block_start;
+                const hdr_wrap_id = try ctx.make_id(@src(), .{ .number = hdr_num });
+                view.selection.add_skip(hdr_wrap_id);
+                const hdr_wrap = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(hdr_wrap_id).w(.grow),
+                );
+                defer hdr_wrap.end(ctx);
+                const fstats = patch_file_stats(row.patch, ln.start);
+                const file_key: BlockKey = .{ .row = row.index, .start = ln.start };
+                const is_open = view.bulk_diff_open.get(file_key) orelse (ln.block_start == 0);
+                switch (try kit.ScriptCard.draw_bulk_file_header(
+                    ctx,
+                    @src(),
+                    ln.block_start,
+                    text,
+                    inline_diff_lang(text),
+                    fstats.add,
+                    fstats.del,
+                    fstats.hunks,
+                    is_open,
+                )) {
+                    .none => {},
+                    .toggle => {
+                        try view.bulk_diff_open.put(gpa, file_key, !is_open);
+                        view.rows.items[row.index].fence_changed = true;
+                        view.check_from = @min(view.check_from, row.index);
+                        ctx.refresh(@src());
+                    },
+                    .open_file => {
+                        try open_path(view, ctx, diff, diff_id, .{ .path = text, .line = 1 });
+                    },
+                }
+                continue;
+            }
+            var ptree = elements.open(ctx);
+            defer ptree.close();
+            try ptree.lower(ctx, div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
+                .px(.sm).items_center().bg(.bubble).fill_override(tokens.surface_2)
+                .child(elements.text(text).text_role(.mono).text_color(.strong)
+                .whitespace_nowrap()));
+            continue;
+        }
         if (ln.kind == .diff_meta) {
             if (std.mem.startsWith(u8, text, "@@")) {
                 const parsed = parse_hunk_lines(text);
@@ -9693,19 +10249,9 @@ fn draw_inline_diff_box(
             }
             var mtree = elements.open(ctx);
             defer mtree.close();
-            try mtree.lower(ctx, div().at(@src()).key(i).w(.grow).h(.{ .fixed = row_h }).px(.sm).items_center()
-                .bg(.bubble).fill_override(tokens.surface_2)
+            try mtree.lower(ctx, div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
+                .px(.sm).items_center().bg(.bubble).fill_override(tokens.surface_2)
                 .child(elements.text(text).text_role(.mono).text_color(.faint_text)
-                .whitespace_nowrap()));
-            continue;
-        }
-        if (ln.kind == .patch_path) {
-            file_path = text;
-            var ptree = elements.open(ctx);
-            defer ptree.close();
-            try ptree.lower(ctx, div().at(@src()).key(i).w(.grow).h(.{ .fixed = row_h }).px(.sm).items_center()
-                .bg(.bubble).fill_override(tokens.surface_2)
-                .child(elements.text(text).text_role(.mono).text_color(.strong)
                 .whitespace_nowrap()));
             continue;
         }
@@ -9737,10 +10283,44 @@ fn draw_inline_diff_box(
             .diff_remove => .danger,
             else => .faint_text,
         };
+        const line_in_row: u32 = i -| row_base;
+        const stable_key: u64 = (@as(u64, diff_key) << 32) | line_in_row;
+        const line_id = try ctx.make_id(@src(), .{ .number = stable_key });
+        const gutter_id = try ctx.make_id(@src(), .{ .number = stable_key });
+        view.selection.add_skip(gutter_id);
+        const gutter_hit = try titan.element.interact(ctx, @src(), gutter_id, .{ .tab = null });
+        if (gutter_hit.pressed and !view.inline_diff_sel.dragging) {
+            view.inline_diff_sel.begin_drag(diff_key, active_path, line_in_row, ln_num);
+            ctx.refresh(@src());
+        } else if (drag_pt) |pt| {
+            if (ctx.box_of(line_id)) |row_box| {
+                if (row_box.height > 0 and pt.y >= row_box.y and
+                    pt.y < row_box.y + row_box.height)
+                {
+                    if (view.inline_diff_sel.focus_idx != line_in_row) {
+                        view.inline_diff_sel.extend_drag(diff_key, line_in_row, ln_num);
+                        ctx.refresh(@src());
+                    }
+                }
+            }
+        }
+        const is_sel = view.inline_diff_sel.contains(diff_key, line_in_row);
+        const from: u32 = if (text.len > 0 and (text[0] == '+' or text[0] == '-' or text[0] == ' '))
+            1
+        else
+            0;
+        if (is_sel) {
+            view.inline_diff_sel.capture_line(text[from..], ctx.box_of(line_id));
+        }
+
         const row_open = elements.open(ctx);
-        var line_div = div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
+        var line_div = div().with_id(line_id).flex_row().w(.grow).h(.{ .fixed = row_h })
             .items_center().overflow_x_hidden().gap(.sm);
-        if (row_bg != .none) line_div = line_div.bg(row_bg);
+        if (is_sel) {
+            line_div = line_div.bg(.text_selection).fill_override(tokens.diff_sel_bg);
+        } else if (row_bg != .none) {
+            line_div = line_div.bg(row_bg);
+        }
         const line_scope = try row_open.begin_and_close(ctx, line_div);
         defer line_scope.end(ctx);
 
@@ -9748,18 +10328,20 @@ fn draw_inline_diff_box(
         const num_txt = std.mem.print(&num_buf, "{d}", .{ln_num}) catch "";
         var gtree = elements.open(ctx);
         defer gtree.close();
-        try gtree.lower(ctx, div().at(@src()).w(.{ .fixed = gutter_w }).h(.grow).px(.xs)
+        if (is_sel) {
+            try gtree.lower(ctx, kit.ScriptCard.selection_bar(tokens.diff_sel_bar));
+        }
+        try gtree.lower(ctx, div().with_id(gutter_id).hit(gutter_hit)
+            .semantic(.button).accessible_label("Select diff line")
+            .w(.{ .fixed = if (is_sel) @max(1, gutter_w - 3) else gutter_w }).h(.grow).px(.xs)
             .justify_end().items_center()
             .border(.thin).border_color(.border).border_override(tokens.border_soft)
             .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
             .overlay_border()
-            .child(elements.text(num_txt).text_role(.mono).text_color(ln_color)
+            .child(elements.text(num_txt).text_role(.mono)
+            .text_color(if (is_sel) .accent_text else ln_color)
             .whitespace_nowrap()));
 
-        const from: u32 = if (text.len > 0 and (text[0] == '+' or text[0] == '-' or text[0] == ' '))
-            1
-        else
-            0;
         const spans = code_of(view, ln, row);
         if (spans.len == 0) {
             if (from < text.len) {
@@ -9999,6 +10581,7 @@ fn draw_fence_code(
     bytes: []const u8,
     offset: u32,
     spans: []const CodeSpan,
+    lua_palette: bool,
 ) Error!void {
     var at: u32 = 0;
     var span_index = std.sort.partitionPoint(CodeSpan, spans, offset, ends_at_or_before);
@@ -10018,10 +10601,21 @@ fn draw_fence_code(
         } else {
             const tail = bytes[at..stop];
             at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
+            const role: CodeRole = if (inside) code_role(span.?.role) else .none;
+            const ink_ov: ?titan.command.Rgba = if (lua_palette and
+                ctx.metrics.unit == .pixel and role != .none)
+            blk: {
+                const tok = kit.ScriptCard.lua_token_for_role(role);
+                break :blk if (tok != .plain)
+                    kit.ScriptCard.lua_token_rgba(&ctx.options.theme, tok)
+                else
+                    null;
+            } else null;
             try marks.label(ctx, @src(), bytes[start..at], .{
                 .key = .{ .number = start },
                 .role = .mono,
-                .code = if (inside) code_role(span.?.role) else .none,
+                .code = role,
+                .ink_override = ink_ov,
                 .wrap = .none,
                 .text_width = .advance,
             });
@@ -10528,6 +11122,7 @@ fn part_of(line: Line, row: RowView) []const u8 {
         .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
         .more, .rich_failure, .card_head, .card_node => "",
+        .bulk_diff_bar => "",
         .section, .nested, .output_bar, .no_output, .section_rest => "",
         .turn_fold, .empty_response => "",
         else => row.body[line.start..][0..line.len],
@@ -12496,8 +13091,104 @@ fn draw_line(
             }
             var hbuf: [256]u8 = undefined;
             const parsed = timeline_layout.parse_automatic_notice(part, wrefs[0..wn], &hbuf);
-            // reference: src/gui/app_notices.odin:33-43 and 55-57 (the icon per kind; the
-            // header in Small, faint)
+            const pixels = ctx.metrics.unit == .pixel;
+            const key = (@as(u64, row.index) << 32) | line.start;
+
+            if (pixels and (parsed.kind == .subagent_end or parsed.kind == .subagent_failed)) {
+                const bit = notice_part_bit(row.body, line.start);
+                const opened = view.notice_open.get(row.index) orelse 0;
+                const is_open = (opened & bit) != 0;
+                var tbuf: [16]u8 = undefined;
+                var fbuf: [4]kit.SubagentEventCard.Finding = undefined;
+                const built = build_subagent_card_opts(
+                    part,
+                    parsed,
+                    row.at_s,
+                    draw_options.tz_offset_s,
+                    draw_options.subagents,
+                    is_open,
+                    view.wrap_width,
+                    .{ .number = key },
+                    &tbuf,
+                    &fbuf,
+                );
+                const wrap_id = try ctx.make_id(@src(), .{ .number = key });
+                view.selection.add_skip(wrap_id);
+                const wrap_tree = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(wrap_id).w(.grow),
+                );
+                defer wrap_tree.end(ctx);
+                const res = try kit.SubagentEventCard.show(ctx, @src(), built.opts);
+                switch (res.action) {
+                    .none, .cite => {},
+                    .toggle => {
+                        try view.notice_open.put(gpa, row.index, opened ^ bit);
+                        view.notice_card_epoch +%= 1;
+                        view.check_from = @min(view.check_from, row.index);
+                        ctx.refresh(@src());
+                    },
+                    .open_transcript => {
+                        if (built.subagent_index) |sidx| {
+                            view.open_subagent_index = sidx;
+                            ctx.refresh(@src());
+                        }
+                    },
+                }
+                return;
+            }
+            if (pixels and parsed.kind == .message) {
+                const bit = notice_part_bit(row.body, line.start);
+                const opened = view.notice_open.get(row.index) orelse 0;
+                const is_open = (opened & bit) != 0;
+                var tbuf: [16]u8 = undefined;
+                const opts = build_inbox_card_opts(
+                    part,
+                    parsed,
+                    row.at_s,
+                    draw_options.tz_offset_s,
+                    is_open,
+                    view.wrap_width,
+                    .{ .number = key },
+                    &tbuf,
+                );
+                const wrap_id = try ctx.make_id(@src(), .{ .number = key });
+                view.selection.add_skip(wrap_id);
+                const wrap_tree = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(wrap_id).w(.grow),
+                );
+                defer wrap_tree.end(ctx);
+                switch (try kit.AgentInboxCard.show(ctx, @src(), opts)) {
+                    .none => {},
+                    .toggle => {
+                        try view.notice_open.put(gpa, row.index, opened ^ bit);
+                        view.notice_card_epoch +%= 1;
+                        view.check_from = @min(view.check_from, row.index);
+                        ctx.refresh(@src());
+                    },
+                    .copy => {
+                        try ctx.copy(parsed.body);
+                        ctx.refresh(@src());
+                    },
+                    .reply => {
+                        view.inbox_action = .{ .row = row.index, .kind = .reply };
+                        ctx.refresh(@src());
+                    },
+                    .ack => {
+                        view.inbox_action = .{ .row = row.index, .kind = .ack };
+                        if (is_open) {
+                            try view.notice_open.put(gpa, row.index, opened ^ bit);
+                            view.notice_card_epoch +%= 1;
+                            view.check_from = @min(view.check_from, row.index);
+                        }
+                        ctx.refresh(@src());
+                    },
+                }
+                return;
+            }
+
+            // Compact inline notice for `.claim`, `.wake`, and TUI cell mode.
             const icon: titan.command.Icon = switch (parsed.kind) {
                 .message => .message_square,
                 .claim => .lock,
@@ -12506,18 +13197,18 @@ fn draw_line(
                 .subagent_failed => .circle_x,
             };
             const notice_icon = icon_text(icon).icon_size(.small).text_color(.faint_text);
-            // reference: src/gui/app_notices.odin:51-53 and 61 (the time at the end; the header
-            // ellipsized in the body's width)
             var stamped: [256 + NOTICE_TIME_BYTES]u8 = undefined;
             const header =
                 notice_header(&stamped, parsed.header, row.at_s, draw_options.tz_offset_s);
             const header_width = @max(0, view.wrap_width - notice_indent(rich_scale(ctx)));
             var fit_buffer: [256 + NOTICE_TIME_BYTES]u8 = undefined;
             const shown = sidebar.fit_text(ctx, .small, header, header_width, &fit_buffer);
-            const key = (@as(u64, row.index) << 32) | line.start;
-            try tree.lower(ctx, div().key(key).tag("auto_notice").w(.grow).items_center()
-                .child(div().w(.{ .fixed = notice_indent(rich_scale(ctx)) }).child(notice_icon))
-                .child(small_text(elements.text(clip(shown)), .faint)));
+            const lead = div().w(.{ .fixed = notice_indent(rich_scale(ctx)) })
+                .h(.grow).items_center().child(notice_icon);
+            const nrow = div().key(key).tag("auto_notice").w(.grow).h(.grow).items_center()
+                .child(lead)
+                .child(small_text(elements.text(clip(shown)), .faint));
+            try tree.lower(ctx, nrow);
         },
         .auto_notice_body => {
             var hbuf: [256]u8 = undefined;
@@ -13095,6 +13786,7 @@ fn draw_line(
             const path = elements.text(visible).text_role(.bold).text_color(.strong);
             try tree.lower(ctx, path.whitespace_nowrap());
         },
+        .bulk_diff_bar => {},
         .section => if (line.section == .result) {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             const label = if (row.detail.tool.presentation) |shown|
@@ -13233,14 +13925,46 @@ fn draw_line(
             var plain_buf: [LINE_BYTES_MAX]u8 = undefined;
             const piece = piece_of(part, line);
             const shown = ask.plain_slice(piece, &plain_buf);
-            try tree.lower(ctx, muted_text(clip(shown)).tag("ask_pair_question"));
+            if (ctx.metrics.unit == .pixel) {
+                const tokens = titan.themes.tokens_of(&ctx.options.theme);
+                try tree.lower(ctx, div().w(.grow).h(.grow).px(.sm).items_center()
+                    .bg(.bubble).fill_override(tokens.surface_2)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = true, .left = true, .right = true, .bottom = false })
+                    .overlay_border()
+                    .child(muted_text(clip(shown)).tag("ask_pair_question")));
+            } else {
+                try tree.lower(ctx, muted_text(clip(shown)).tag("ask_pair_question"));
+            }
         },
         .ask_answer => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
-            try app_file.blank(ctx, @src(), "  ");
             const piece = piece_of(part, line);
-            const answer = elements.text(clip(piece)).tag("ask_pair_answer").text_color(.text);
-            try tree.lower(ctx, answer.whitespace_nowrap());
+            if (ctx.metrics.unit == .pixel) {
+                const tokens = titan.themes.tokens_of(&ctx.options.theme);
+                const delegated = std.mem.indexOf(u8, piece, "You decide") != null;
+                const pill_bg = if (delegated) tokens.badge_warn_bg else tokens.badge_success_bg;
+                const pill_border = if (delegated)
+                    tokens.badge_warn_border
+                else
+                    tokens.badge_success_border;
+                const pill_fg: ColorToken = if (delegated) .tool else .success;
+                try tree.lower(ctx, div().w(.grow).h(.grow).px(.sm).items_center()
+                    .bg(.surface).fill_override(tokens.surface)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = false, .left = true, .right = true, .bottom = true })
+                    .overlay_border()
+                    .child(div().px(.sm).rounded(.inner).items_center()
+                    .bg(.hover).fill_override(pill_bg)
+                    .border(.thin).border_color(pill_fg).border_override(pill_border)
+                    .overlay_border()
+                    .child(elements.text(clip(piece)).tag("ask_pair_answer")
+                    .text_role(.mono).text_color(pill_fg).whitespace_nowrap())));
+            } else {
+                try app_file.blank(ctx, @src(), "  ");
+                const answer = elements.text(clip(piece)).tag("ask_pair_answer").text_color(.text);
+                try tree.lower(ctx, answer.whitespace_nowrap());
+            }
         },
         // reference: src/gui/app_tools.odin:732-741, src/i18n/i18n.odin:817
         .no_output => {
@@ -13562,8 +14286,61 @@ fn draw_card(
     const card = found orelse return last;
     const pixels = ctx.metrics.unit == .pixel;
     const scale = rich_scale(ctx);
-    const pad = if (pixels) 12 * scale else 1;
     const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
+    if (pixels) {
+        var entries: [turn_card.FILES_MAX]kit.FileSummaryCard.FileEntry = undefined;
+        var count: usize = 0;
+        for (card.nodes) |node| {
+            if (node.is_dir) continue;
+            if (count >= entries.len) break;
+            const st: kit.FileSummaryCard.Status = if (node.add > 0 and node.del == 0)
+                .added
+            else if (node.del > 0 and node.add == 0)
+                .deleted
+            else
+                .modified;
+            entries[count] = .{
+                .path = node.path,
+                .status = st,
+                .add = node.add,
+                .del = node.del,
+            };
+            count += 1;
+        }
+        const wrap_id = try ctx.make_id(@src(), .{ .number = row });
+        view.selection.add_skip(wrap_id);
+        const wrap_tree = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().with_id(wrap_id).w(.grow),
+        );
+        defer wrap_tree.end(ctx);
+        const act = try kit.FileSummaryCard.show(ctx, @src(), .{
+            .key = .{ .number = row },
+            .tag = "turn_card",
+            .files = entries[0..count],
+            .total_add = card.add,
+            .total_del = card.del,
+            .expanded = open,
+            .width = view.wrap_width,
+        });
+        switch (act) {
+            .none => {},
+            .toggle => {
+                try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
+                ctx.refresh(@src());
+            },
+            .open_diff => {
+                view.request_open_diff(card.number, "");
+                ctx.refresh(@src());
+            },
+            .open_file => |idx| if (idx < count) {
+                view.request_open_diff(card.number, entries[idx].path);
+                ctx.refresh(@src());
+            },
+        }
+        return last;
+    }
+    const pad = if (pixels) 12 * scale else 1;
     _ = try kit.Card.new().key(.{ .number = first }).tag("turn_card").variant(.inset_framed)
         .padding(.none).gap(.none).clip_x(true).begin(ctx, @src());
     defer kit.Card.end(ctx);
@@ -13622,20 +14399,25 @@ fn draw_card(
                     .text_color(.muted).whitespace_nowrap()
             else
                 file_icon_of(node.name);
-            try tree.lower(ctx, div().with_id(node_id).hit(hit).tag("turn_card_row")
+            var row_el = div().with_id(node_id).hit(hit).tag("turn_card_row")
                 .semantic(.button).w(.grow).h(.{ .fixed = height }).items_center()
                 .bg(if (hit.hovered) .hover else .none).rounded(.inner)
                 .child(kit.Gap.w(if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth))
                 .child(mark)
                 .child(kit.Gap.w(if (pixels) 6 * scale else 1))
                 .child(elements.text(node.name).text_role(.small)
-                    .text_color(if (node.is_dir) .text else .muted).whitespace_nowrap())
+                    .text_color(if (node.is_dir) .text else .strong).whitespace_nowrap())
                 .child(div().w(.grow).h(.grow))
-                .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
-                .child(kit.Gap.w(if (pixels)
+                .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1));
+            if (pixels and !node.is_dir and (node.add > 0 or node.del > 0)) {
+                row_el = row_el.child(kit.Gap.w(ctx.metrics.gap(.sm)))
+                    .child(kit.FileSummaryCard.minibar(ctx, node.add, node.del));
+            }
+            row_el = row_el.child(kit.Gap.w(if (pixels)
                 ctx.metrics.gap(.sm) + kit.Chevron.icon_of(false).side(&ctx.metrics)
             else
-                1)));
+                1));
+            try tree.lower(ctx, row_el);
         }
         if (hit.fired()) {
             if (node.is_dir) {
@@ -14375,6 +15157,216 @@ fn notice_header(
     return std.mem.print(buffer, "{s} · {d:0>2}:{d:0>2}", .{
         header, minutes / 60, minutes % 60,
     }) catch header;
+}
+
+fn notice_time_short(buf: *[16]u8, at_s: ?i64, tz_offset_s: ?i64) []const u8 {
+    const seconds = at_s orelse return "";
+    const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
+    const minutes: u16 = @intCast(@mod(@divFloor(seconds + offset, 60), 24 * 60));
+    return std.mem.print(buf, "{d:0>2}:{d:0>2}", .{ minutes / 60, minutes % 60 }) catch "";
+}
+
+fn notice_part_bit(body: []const u8, start: u32) u32 {
+    var parts: [timeline_layout.NOTICE_PARTS_MAX]timeline_layout.NoticePart = undefined;
+    for (timeline_layout.auto_notice_parts(body, &parts), 0..) |p, k| {
+        if (p.start == start) return @as(u32, 1) << @intCast(k);
+    }
+    return 1;
+}
+
+fn extract_notice_run_id(raw: []const u8) []const u8 {
+    const first_nl = std.mem.findScalar(u8, raw, '\n') orelse raw.len;
+    const head = raw[0..first_nl];
+    if (std.mem.find(u8, head, "runId `")) |pos| {
+        const rest = head[pos + "runId `".len ..];
+        if (std.mem.findScalar(u8, rest, '`')) |tick| return rest[0..tick];
+    }
+    return "";
+}
+
+fn build_subagent_card_opts(
+    raw: []const u8,
+    parsed: timeline_layout.AutoNotice,
+    at_s: ?i64,
+    tz_offset_s: ?i64,
+    subagents: []const SubagentRef,
+    expanded: bool,
+    width: f32,
+    key: titan.Key,
+    time_buf: *[16]u8,
+    findings_buf: *[4]kit.SubagentEventCard.Finding,
+) struct { opts: kit.SubagentEventCard.Options, subagent_index: ?u32 } {
+    const title = if (std.mem.find(u8, parsed.header, " · ")) |sep|
+        parsed.header[0..sep]
+    else
+        parsed.header;
+    const run_id = extract_notice_run_id(raw);
+    var sub_idx: ?u32 = null;
+    if (run_id.len > 0) {
+        for (subagents) |w| {
+            if (std.mem.eql(u8, w.run_id, run_id)) {
+                sub_idx = w.index;
+                break;
+            }
+        }
+    }
+    var summary: []const u8 = "";
+    var finding_n: usize = 0;
+    var it = std.mem.splitScalar(u8, parsed.body, '\n');
+    while (it.next()) |ln| {
+        const t = std.mem.trim(u8, ln, " \t\r");
+        if (t.len == 0) continue;
+        if (summary.len == 0) {
+            summary = t;
+        } else if (finding_n < findings_buf.len) {
+            const clean = if (std.mem.startsWith(u8, t, "- ")) t[2..] else t;
+            findings_buf[finding_n] = .{ .text = clean };
+            finding_n += 1;
+        }
+    }
+    const kind: kit.SubagentEventCard.Kind = if (std.mem.find(u8, title, "review") != null)
+        .review
+    else if (std.mem.find(u8, title, "workflow") != null or std.mem.find(u8, title, "lane") != null)
+        .workflow
+    else
+        .subagent;
+    return .{
+        .opts = .{
+            .key = key,
+            .tag = "auto_notice",
+            .title = if (title.len > 0) title else "Subagent",
+            .status = if (parsed.kind == .subagent_failed) .failed else .passed,
+            .kind = kind,
+            .time = notice_time_short(time_buf, at_s, tz_offset_s),
+            .summary = summary,
+            .run_id = run_id,
+            .findings = findings_buf[0..finding_n],
+            .expanded = expanded,
+            .show_open_transcript = sub_idx != null or run_id.len > 0,
+            .width = width,
+        },
+        .subagent_index = sub_idx,
+    };
+}
+
+fn build_inbox_card_opts(
+    raw: []const u8,
+    parsed: timeline_layout.AutoNotice,
+    at_s: ?i64,
+    tz_offset_s: ?i64,
+    expanded: bool,
+    width: f32,
+    key: titan.Key,
+    time_buf: *[16]u8,
+) kit.AgentInboxCard.Options {
+    const trimmed = std.mem.trimStart(u8, raw, " \t\r\n");
+    const from = if (std.mem.find(u8, parsed.header, " · ")) |sep|
+        parsed.header[0..sep]
+    else
+        parsed.header;
+    const kind: kit.AgentInboxCard.Kind = if (std.mem.startsWith(u8, trimmed, "[ymir steer"))
+        .dispatch
+    else if (std.mem.startsWith(u8, trimmed, "[ymir oracle"))
+        .rework
+    else
+        .peer;
+    const badge: []const u8 = switch (kind) {
+        .dispatch => "Dispatch",
+        .rework => "Oracle",
+        .peer => if (std.mem.find(u8, parsed.header, "Reply") != null) "Reply" else "Message",
+    };
+    return .{
+        .key = key,
+        .tag = "auto_notice",
+        .from = if (from.len > 0) from else "agent",
+        .kind = kind,
+        .badge = badge,
+        .time = notice_time_short(time_buf, at_s, tz_offset_s),
+        .body = parsed.body,
+        .expanded = expanded,
+        .show_actions = true,
+        .width = width,
+    };
+}
+
+fn patch_file_count(patch: []const u8) u32 {
+    if (patch.len == 0) return 0;
+    var count: u32 = 0;
+    var lines: markdown.Lines = .init(patch, false);
+    while (lines.next()) |line| {
+        if (patch_line_kind(lines.bytes(line)) == .patch_path) count += 1;
+    }
+    return count;
+}
+
+const PatchStats = struct { files: u32 = 0, add: u32 = 0, del: u32 = 0 };
+
+fn patch_stats(patch: []const u8) PatchStats {
+    var st: PatchStats = .{};
+    var lines: markdown.Lines = .init(patch, false);
+    while (lines.next()) |line| {
+        switch (patch_line_kind(lines.bytes(line))) {
+            .patch_path => st.files += 1,
+            .diff_add => st.add += 1,
+            .diff_remove => st.del += 1,
+            else => {},
+        }
+    }
+    return st;
+}
+
+const FilePatchStats = struct { add: u32 = 0, del: u32 = 0, hunks: u32 = 0 };
+
+fn patch_file_stats(patch: []const u8, path_start: u32) FilePatchStats {
+    var st: FilePatchStats = .{};
+    var lines: markdown.Lines = .init(patch, false);
+    var in_file = false;
+    while (lines.next()) |line| {
+        const bytes = lines.bytes(line);
+        const kind = patch_line_kind(bytes);
+        if (kind == .patch_path) {
+            if (in_file) break;
+            if (line.start + 1 == path_start) in_file = true;
+            continue;
+        }
+        if (!in_file) continue;
+        switch (kind) {
+            .diff_add => st.add += 1,
+            .diff_remove => st.del += 1,
+            .diff_meta => if (std.mem.startsWith(u8, bytes, "@@")) {
+                st.hunks += 1;
+            },
+            else => {},
+        }
+    }
+    return st;
+}
+
+fn bulk_all_files_open(view: *const View, row_idx: u32, patch: []const u8) bool {
+    var lines: markdown.Lines = .init(patch, false);
+    var file_idx: u32 = 0;
+    while (lines.next()) |line| {
+        if (patch_line_kind(lines.bytes(line)) != .patch_path) continue;
+        const fkey: BlockKey = .{ .row = row_idx, .start = line.start + 1 };
+        const is_open = view.bulk_diff_open.get(fkey) orelse (file_idx == 0);
+        if (!is_open) return false;
+        file_idx += 1;
+    }
+    return file_idx > 0;
+}
+
+fn set_bulk_all_files(
+    view: *View,
+    gpa: Allocator,
+    row_idx: u32,
+    patch: []const u8,
+    open_val: bool,
+) Allocator.Error!void {
+    var lines: markdown.Lines = .init(patch, false);
+    while (lines.next()) |line| {
+        if (patch_line_kind(lines.bytes(line)) != .patch_path) continue;
+        try view.bulk_diff_open.put(gpa, .{ .row = row_idx, .start = line.start + 1 }, open_val);
+    }
 }
 
 fn clip(text: []const u8) []const u8 {

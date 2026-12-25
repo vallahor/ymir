@@ -388,9 +388,16 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\border 8,381.25 624x1 color=border kind=thin radius=none width=0,0,1,0
     \\scissor_start 8,402.5 624x85
     \\rectangle 8,402.5 624x85 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 8,402.5 624x34 color=bubble radius=none
     \\text 22,411.5 16x16 role=ui color=muted "▯" icon=file
-    \\text 22,436.5 144x16 role=mono color=text "const answer = 42;"
-    \\text 22,456 112x16 role=mono color=text "return answer;"
+    \\text 40,411.5 24x16 role=mono color=muted "zig"
+    \\border 8,402.5 624x34 color=border kind=thin radius=none width=0,0,0,1
+    \\text 22,438.25 8x16 role=mono color=line_number "1"
+    \\border 8,436.5 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 36,438.25 144x16 role=mono color=text "const answer = 42;"
+    \\text 22,457.75 8x16 role=mono color=line_number "2"
+    \\border 8,456 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 36,457.75 112x16 role=mono color=text "return answer;"
     \\border 8,402.5 624x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 8,497.5 164x100.5 color=surface radius=round
@@ -475,9 +482,16 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\border 16,762.5 1248x2 color=border kind=thin radius=none width=0,0,2,0
     \\scissor_start 16,805 1248x170
     \\rectangle 16,805 1248x170 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 16,805 1248x68 color=bubble radius=none
     \\text 44,823 32x32 role=ui color=muted "▯" icon=file
-    \\text 44,873 144x16 role=mono color=text "const answer = 42;"
-    \\text 44,912 112x16 role=mono color=text "return answer;"
+    \\text 80,831 24x16 role=mono color=muted "zig"
+    \\border 16,805 1248x68 color=border kind=thin radius=none width=0,0,0,2
+    \\text 36,884.5 8x16 role=mono color=line_number "1"
+    \\border 16,873 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 56,884.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 36,923.5 8x16 role=mono color=line_number "2"
+    \\border 16,912 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 56,923.5 112x16 role=mono color=text "return answer;"
     \\border 16,805 1248x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 16,995 216x201 color=surface radius=round
@@ -549,4 +563,39 @@ test "Markdown preview: document draws through kit markdown at s1 and s2" {
         try testing.expect(table.y >= fence.y + fence.height);
         try testing.expect(table.y + table.height <= md_box.y + md_box.height);
     }
+}
+
+test "Markdown preview: scrolled code fence preserves gutter and real source line numbers" {
+    var md: std.Io.Writer.Allocating = .init(gpa);
+    defer md.deinit();
+    try md.writer.writeAll("```zig\n");
+    for (1..35) |n| {
+        if (n == 1) {
+            try md.writer.writeAll("const wrapped_preview_code_line_must_stay_within_");
+            try md.writer.writeAll("fence_bounds_after_gutter_subtraction = 42;\n");
+        } else {
+            try md.writer.print("const row_{d} = {d};\n", .{ n, n });
+        }
+    }
+    try md.writer.writeAll("```\n");
+
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 460, .height = 240 }, 1));
+    defer t.deinit();
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try open_markdown(&files, "long.md", md.written(), &.{});
+    var probe: Probe = .{ .files = &files, .width = 460 };
+    _ = try t.settle(ctx, &probe);
+
+    // Scroll down past the language header via wheel event.
+    try t.push(.{ .wheel = .{
+        .position = .{ .x = 200, .y = 120 },
+        .delta = .{ .x = 0, .y = 10 },
+    } });
+    _ = try t.settle(ctx, &probe);
+    const rec = t.recorded();
+    // Line 15 must appear in the line_number gutter even after scrolling past the header.
+    try testing.expect(std.mem.find(u8, rec, "color=line_number \"15\"") != null);
 }

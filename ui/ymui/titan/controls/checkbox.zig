@@ -14,6 +14,7 @@ const context = @import("ymui").context;
 const element_file = @import("ymui").element;
 const elements = @import("ymui").elements;
 const metrics = @import("ymui").metrics;
+const themes = @import("ymui").themes;
 
 const Context = context.Context;
 const Error = context.Error;
@@ -111,8 +112,31 @@ pub fn show(checkbox: Checkbox, ctx: *Context, src: SourceLocation) Error!bool {
     const shown_mixed = look.mixed and !toggled;
     var states = hit.states(value.* or shown_mixed, look.disabled);
     states.invalid = look.invalid;
-    const resolved = element_file.resolve(ctx, .check, .none, states);
+    var resolved = element_file.resolve(ctx, .check, .none, states);
     const pixel = ctx.metrics.unit == .pixel;
+    var box_border_override: ?command.Rgba = null;
+    var check_ink_override: ?command.Rgba = null;
+    if (pixel and !look.disabled) {
+        const sem = themes.tokens_of(&ctx.options.theme);
+        if (value.* or shown_mixed) {
+            resolved.fill_override = if (states.hover)
+                sem.btn_primary_hover_bg
+            else
+                sem.btn_primary_bg;
+            if (!states.focus and !look.invalid) {
+                box_border_override = if (states.hover)
+                    sem.btn_primary_hover_border
+                else
+                    sem.btn_primary_border;
+            }
+            check_ink_override = if (states.hover) sem.btn_primary_hover_fg else sem.btn_primary_fg;
+        } else {
+            resolved.fill_override = if (states.hover) sem.hover else sem.input;
+            if (!states.focus and !look.invalid) {
+                box_border_override = if (states.hover) sem.border_focus else sem.border;
+            }
+        }
+    }
     try element_file.box_open(ctx, id, .{
         .tag = look.tag,
         .semantic = .checkbox,
@@ -133,12 +157,14 @@ pub fn show(checkbox: Checkbox, ctx: *Context, src: SourceLocation) Error!bool {
             .align_x = .center,
             .align_y = .center,
             .overlay_border = true,
+            .border_override = box_border_override,
         });
         if (shown_mixed) {
             _ = try element_file.box_begin(ctx, @src(), .{
                 .width = .{ .fixed = BAR_WIDTH_PIXELS * scale },
                 .height = .{ .fixed = @max(1, BAR_HEIGHT_PIXELS * scale) },
                 .fill = resolved.text(),
+                .fill_override = check_ink_override,
             });
             ctx.close();
         } else if (value.*) {
@@ -146,6 +172,7 @@ pub fn show(checkbox: Checkbox, ctx: *Context, src: SourceLocation) Error!bool {
                 .icon = .check,
                 .icon_size = .small,
                 .color = resolved.text(),
+                .ink_override = check_ink_override,
                 .wrap = .none,
             });
         }

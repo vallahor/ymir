@@ -259,9 +259,13 @@ pub const Find = struct {
         paths: ?*const PathCache,
     ) Error!void {
         const find = &view.find;
+        const pixels = ctx.metrics.unit == .pixel;
         const rows: f32 = @floatFromInt(bar_rows(ctx));
-        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
-            .h(.{ .fixed = rows * ctx.metrics.line }).items_center());
+        const bar_open = elements.open(ctx);
+        var bar_row = div().at(@src()).w(.grow).h(.{ .fixed = rows * ctx.metrics.line })
+            .items_center();
+        if (pixels) bar_row = bar_row.justify_end();
+        const box = try bar_open.begin_and_close(ctx, bar_row);
         defer box.end(ctx);
         var buffer: titan.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
         // Take the keys and the new rows first, so that the count is the one of this frame.
@@ -270,6 +274,10 @@ pub const Find = struct {
         find.index.step(find.distance);
         find.distance = 0;
         const total = find.index.count;
+        const bar_w: titan.element.Sizing = if (pixels)
+            .{ .fixed = @min(360, @max(240, ctx.metrics.size.width - 40)) }
+        else
+            .grow;
         const shown = try titan.components.FindBar.show(ctx, @src(), &buffer, .{
             .tag = "timeline_find",
             .input_tag = "find_query",
@@ -277,12 +285,16 @@ pub const Find = struct {
             .previous_tag = "find_previous",
             .next_tag = "find_next",
             .close_tag = "find_close",
+            .case_tag = "find_case",
             .label = "Find in conversation",
             .matches = .{
                 .at = @min(@backingInt(find.index.current) + 1, total),
                 .total = total,
                 .capped = find.index.capped,
             },
+            .case_sensitive = &find.index.case_sensitive,
+            .floating = pixels,
+            .width = bar_w,
             .focus = true,
         });
         find.len = buffer.len;

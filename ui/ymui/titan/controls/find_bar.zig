@@ -33,10 +33,17 @@ pub const Options = struct {
     previous_tag: []const u8 = "",
     next_tag: []const u8 = "",
     close_tag: []const u8 = "",
+    case_tag: []const u8 = "",
     /// The accessible name of the field, and its placeholder.
     label: []const u8 = "Find",
     /// Null while the search runs, or when the view does not count.
     matches: ?Matches = null,
+    /// Optional case-sensitivity toggle (`Aa`). When non-null, a toggle button is shown.
+    case_sensitive: ?*bool = null,
+    /// Render match counter as `N/M` instead of `N of M` (Workbench v2 floating find bar).
+    compact_count: bool = false,
+    /// Render with a crisp 1px `border_focus` frame for floating top-right overlays.
+    floating: bool = false,
     /// True takes the focus in this frame: set it when the bar opens.
     focus: ?bool = null,
     width: element.Sizing = .grow,
@@ -72,6 +79,8 @@ pub fn show(
         .padding = .sm,
         .gap = .sm,
         .fill = .raised,
+        .border = if (options.floating) .thin else .none,
+        .border_color = if (options.floating) .border_focus else .border,
         .radius = .group,
     });
     defer ctx.close();
@@ -96,13 +105,42 @@ pub fn show(
     field.look.focus = options.focus;
     field.look.tab_index = options.tab_index;
     const input = try field.show(ctx, input_src);
+    var changed = input.changed;
     // The matches are those of the old query: after a change in this frame, only the view knows.
-    const none = if (input.changed) query.len == 0 else empty;
+    const none = if (changed) query.len == 0 else empty;
     if (none and (action == .previous or action == .next)) action = .none;
     if (options.matches) |matches| {
-        if (query.len > 0) try count(ctx, matches, options.count_tag);
+        if (query.len > 0) try count(ctx, matches, options.count_tag, options.compact_count);
     }
     const stop = options.tab_index;
+    if (options.case_sensitive) |cs| {
+        const case_id = try ctx.make_id(@src(), .none);
+        const case_hit = try element.interact(ctx, @src(), case_id, .{
+            .tab = .stop,
+            .tab_index = stop,
+        });
+        try element.box_open(ctx, case_id, .{
+            .tag = options.case_tag,
+            .semantic = .button,
+            .accessible_label = "Match case",
+            .align_y = .center,
+            .padding = .xs,
+            .fill = if (cs.*) .selection else if (case_hit.hovered) .hover else .none,
+            .border = if (cs.*) .thin else .none,
+            .border_color = .border_focus,
+            .radius = .inner,
+        });
+        _ = try element.label(ctx, @src(), "Aa", .{
+            .role = .mono,
+            .color = if (cs.*) .accent_text else if (case_hit.hovered) .strong else .muted,
+            .wrap = .none,
+        });
+        ctx.close();
+        if (case_hit.fired()) {
+            cs.* = !cs.*;
+            changed = true;
+        }
+    }
     const previous_tag = options.previous_tag;
     if (try button(ctx, previous_src, .chevron_up, "Previous match", previous_tag, empty, stop))
         action = .previous;
@@ -110,7 +148,7 @@ pub fn show(
         action = .next;
     if (try button(ctx, close_src, .close, "Close find", options.close_tag, false, stop))
         action = .close;
-    return .{ .changed = input.changed, .action = action, .input = input };
+    return .{ .changed = changed, .action = action, .input = input };
 }
 
 fn button(
@@ -130,19 +168,28 @@ fn button(
     });
 }
 
-fn count(ctx: *Context, matches: Matches, tag: []const u8) Error!void {
+fn count(ctx: *Context, matches: Matches, tag: []const u8, compact: bool) Error!void {
     assert(matches.at <= matches.total);
     var bytes: [COUNT_BYTES_MAX]u8 = undefined;
     const more = if (matches.capped) "+" else "";
     const text = if (matches.total == 0)
-        "No results"
+        (if (compact) "0/0" else "No results")
+    else if (compact)
+        std.mem.print(&bytes, "{d}/{d}{s}", .{
+            matches.at,
+            matches.total,
+            more,
+        }) catch unreachable
     else
-        std.mem.print(&bytes, "{d} of {d}{s}", .{ matches.at, matches.total, more }) catch
-            unreachable;
+        std.mem.print(&bytes, "{d} of {d}{s}", .{
+            matches.at,
+            matches.total,
+            more,
+        }) catch unreachable;
     _ = try element.label(ctx, @src(), text, .{
         .tag = tag,
         .semantic = .status,
-        .role = .small,
+        .role = if (compact) .mono else .small,
         .color = if (matches.total == 0) .danger else .muted,
         .wrap = .none,
     });
