@@ -205,6 +205,7 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\text 10,18.5 12x12 role=ui color=text "±" icon=file_diff
         \\text 29,17.5 28x14 role=small color=text "Diff"
         \\text 65,18.5 12x12 role=ui color=muted "×" icon=close
+        \\rectangle 0,39 83x1 color=accent radius=none tag=active_tab_line
         \\text 500,13 14x14 role=ui color=muted "+" icon=plus
         \\text 523,13 14x14 role=ui color=muted "⤢" icon=expand
         \\border 0,0 540x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=panel_tabs
@@ -218,14 +219,16 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\text 127,51 12x12 role=small color=faint "→" icon=arrow_right
         \\text 150,50 28x14 role=small color=text "main"
         \\text 182,51 12x12 role=small color=faint_text "▾" icon=chevron_down
-        \\text 290,49 24x16 role=mono color=success "+12"
-        \\text 318,49 16x16 role=mono color=danger "-3"
+        \\text 266,49 24x16 role=mono color=success "+12"
+        \\text 294,49 16x16 role=mono color=danger "-3"
+        \\text 323,50 14x14 role=ui color=muted "⌕" icon=search
         \\text 347,50 14x14 role=ui color=muted "↻" icon=refresh
         \\text 371,50 14x14 role=ui color=muted "⊟" icon=collapse_all
         \\rectangle 392,45 46x24 color=background radius=card tag=views
         \\rectangle 394,47 20x20 color=selection radius=round tag=stacked
         \\text 397,50 14x14 role=ui color=strong "☰" icon=stacked
         \\text 419,50 14x14 role=ui color=muted "◫" icon=split
+        \\border 392,45 46x24 color=border_variant kind=thin radius=card width=1,1,1,1 tag=views
         \\rectangle 442,47 20x20 color=selection radius=round tag=wrap
         \\text 445,50 14x14 role=ui color=strong "↩" icon=wrap
         \\rectangle 466,47 20x20 color=selection radius=round tag=ws
@@ -240,14 +243,14 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\scissor_start 0,74 540x32
         \\rectangle 0,74 540x32 color=bubble radius=none tag=file_0
         \\text 8,82 16x16 role=ui color=muted "▾" icon=chevron_down
-        \\text 25.5,82 8x16 role=mono color=warning "M"
-        \\scissor_start 41,82 89x16
-        \\text 41,82 88x16 role=ui color=strong "fixture.zig"
+        \\scissor_start 26,82 89x16
+        \\text 26,82 88x16 role=ui color=strong "fixture.zig"
         \\scissor_end 0,0 0x0
-        \\text 138,84 12x12 role=ui color=faint_text "⧉" icon=copy
-        \\text 162,84 12x12 role=ui color=faint_text "▯" icon=file
-        \\text 480,82 24x16 role=mono color=success "+12"
-        \\text 511,82 16x16 role=mono color=danger "-3"
+        \\text 123,84 12x12 role=ui color=faint_text "⧉" icon=copy
+        \\text 147,84 12x12 role=ui color=faint_text "▯" icon=file
+        \\text 465,82 24x16 role=mono color=success "+12"
+        \\text 496,82 16x16 role=mono color=danger "-3"
+        \\text 517.5,82 8x16 role=mono color=warning "M"
         \\border 0,74 540x32 color=border kind=thin radius=none width=0,0,0,1 tag=file_0
         \\scissor_end 0,0 0x0
         \\border 0,74 540x32 color=border kind=thin radius=group width=1,1,1,1
@@ -410,8 +413,8 @@ fn expect_recorded_edits_adapt(subagent: bool) !void {
         const wide_src_box = try box_of(ctx, "source");
         try testing.expect(wide_tree.y < wide_src_box.y + wide_src_box.height);
 
-        // Live resize to 360 px: single frame adapts without clipping; source ends with "…".
-        const narrow = 360 * scale;
+        // Live resize to 384 px: single frame adapts without clipping; source ends with "…".
+        const narrow = 384 * scale;
         st.inner.frame_metrics = .pixels(.{ .width = narrow, .height = 300 * scale }, scale);
         _ = try titan.renderer.run_frame(ctx, &st, &screen);
         try expect_controls_inside(ctx, st.inner.recorded(), narrow, false);

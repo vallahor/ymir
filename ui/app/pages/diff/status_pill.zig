@@ -13,14 +13,17 @@ pub fn new(ctx: *titan.Context, status: wire.VcsFileStatus) Element {
     if (ctx.metrics.unit == .pixel) {
         const padding: f32 = @floatFromInt(ctx.metrics.space(.xs));
         const width = @ceil(ctx.text_advance(.small, "M")) + 2 * padding;
-        const letter: []const u8, const color: titan.command.ColorToken = switch (status) {
-            .added => .{ "A", .success },
-            .deleted => .{ "D", .danger },
-            .renamed => .{ "R", .warning },
-            .modified => .{ "M", .warning },
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const Spec = struct { []const u8, titan.command.ColorToken, titan.command.Rgba };
+        const letter, const color, const rgba = switch (status) {
+            .added => Spec{ "A", .success, tokens.success },
+            .deleted => Spec{ "D", .danger, tokens.danger },
+            .renamed => Spec{ "R", .warning, tokens.tool },
+            .modified => Spec{ "M", .warning, tokens.tool },
         };
         return div().w(.{ .fixed = width }).items_center().justify_center().child(
-            titan.elements.text(letter).text_role(.mono).text_color(color).whitespace_nowrap(),
+            titan.elements.text(letter).text_role(.mono).text_color(color).ink(rgba)
+                .whitespace_nowrap(),
         );
     }
     const padding: f32 = @floatFromInt(ctx.metrics.space(.md));

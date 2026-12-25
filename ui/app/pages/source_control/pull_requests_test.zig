@@ -298,3 +298,45 @@ test "Pull requests: HTTP fixture decodes the anonymous rate limit" {
         try gh.api_error(arena.allocator(), parsed, false),
     );
 }
+test "Pull requests: flat Targino Issues workbench panel filters and renders detail" {
+    const view = @import("pull_requests_view.zig");
+    const search = @import("issue_pr_search.zig");
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 420 }, 1));
+    defer t.deinit();
+
+    var state: view.IssuesViewState = .{ .selected_number = 42 };
+    const items = [_]search.ForgeSearchItem{
+        .{
+            .kind = .issue,
+            .number = 42,
+            .title = "Port right dock workbench v2",
+            .body = "Calm Targino tokens and underlined tabs.",
+            .state = .open,
+            .author = "alice",
+        },
+        .{
+            .kind = .issue,
+            .number = 7,
+            .title = "Closed legacy bug",
+            .state = .closed,
+            .author = "bob",
+        },
+    };
+    const IssuesScreen = struct {
+        st: *view.IssuesViewState,
+        rows: []const search.ForgeSearchItem,
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
+            _ = try view.draw_issues(self.st, c, self.rows);
+        }
+    };
+    var screen: IssuesScreen = .{ .st = &state, .rows = &items };
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("issues_view") != null);
+    try testing.expect(ctx.find_tag("issue_row_42") != null);
+    try testing.expectEqual(null, ctx.find_tag("issue_row_7"));
+    try testing.expect(ctx.find_tag("issue_detail_card") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"#42\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Port right dock workbench v2\"") != null);
+}
