@@ -4880,7 +4880,8 @@ fn expect_pushdown_parity(a: Allocator, query: []const u8, pushdown: bool) !void
         try std.testing.expectEqualStrings(off_facts, try result_facts(a, on_res.details_json));
         const pre_dropped = cache.code_ir_pre_dropped.load(.monotonic);
         if (pushdown != (pre_dropped > 0)) {
-            std.debug.print("pushdown={} pre_dropped={d}: {s}\n", .{ pushdown, pre_dropped, query });
+            const format = "pushdown={} pre_dropped={d}: {s}\n";
+            std.debug.print(format, .{ pushdown, pre_dropped, query });
             return error.TestPushdownMismatch;
         }
     }

@@ -4137,9 +4137,13 @@ fn code_ir_rows(
     return switch (entity) {
         .symbols => .{ .symbols = try code_ir_rows_of(.def, arena, view, source, nodes, pinned) },
         .calls => .{ .calls = try code_ir_rows_of(.call, arena, view, source, nodes, pinned) },
-        .imports => .{ .imports = try code_ir_rows_of(.import, arena, view, source, nodes, pinned) },
+        .imports => .{
+            .imports = try code_ir_rows_of(.import, arena, view, source, nodes, pinned),
+        },
         .refs => .{ .refs = try code_ir_rows_of(.ref, arena, view, source, nodes, pinned) },
-        .strings => .{ .strings = try code_ir_rows_of(.string, arena, view, source, nodes, pinned) },
+        .strings => .{
+            .strings = try code_ir_rows_of(.string, arena, view, source, nodes, pinned),
+        },
         .comments => .{
             .comments = try code_ir_rows_of(.comment, arena, view, source, nodes, pinned),
         },
