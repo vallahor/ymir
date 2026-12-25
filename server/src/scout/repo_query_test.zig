@@ -4370,6 +4370,9 @@ test "repo_query: parse_count_if_expr rejects compound expressions with embedded
     try std.testing.expect(parse("kind=='function' or kind=='method'") == null);
     try std.testing.expect(parse("kind==\"function\" and kind!=\"test\"") == null);
     try std.testing.expect(parse("path:starts_with('a') or path:starts_with('b')") == null);
+    try std.testing.expect(parse("not_prefix(path, 'ui/ymui/')") != null);
+    try std.testing.expect(parse("prefix(path, 'ui/')") != null);
+    try std.testing.expect(parse("not_contains(path, 'test')") != null);
 }
 test "repo_query: test_block selects by the syntax tree and notes where no file has a test form" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);

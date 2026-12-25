@@ -8675,6 +8675,57 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
         }
         return null;
     }
+    // Function-call predicates matching :where{} op names:
+    // [!]prefix(col,'p'), [!]not_prefix(col,'p'), [!]suffix(col,'s'), [!]not_suffix(col,'s'),
+    // [!]contains(col,'x'), [!]not_contains(col,'x'), [!]starts_with(col,'p'), [!]ends_with(col,'s')
+    if (std.mem.findScalar(u8, body, '(')) |lp| {
+        if (body[body.len - 1] == ')') {
+            const FnPred = enum {
+                prefix,
+                not_prefix,
+                starts_with,
+                not_starts_with,
+                suffix,
+                not_suffix,
+                ends_with,
+                not_ends_with,
+                contains,
+                not_contains,
+            };
+            const fname = std.mem.trim(u8, body[0..lp], " \t");
+            if (std.meta.stringToEnum(FnPred, fname)) |fp| {
+                const args_body = body[lp + 1 .. body.len - 1];
+                if (std.mem.findScalar(u8, args_body, ',')) |comma| {
+                    const col = std.mem.trim(u8, args_body[0..comma], " \t");
+                    if (is_valid_agg_field(col)) {
+                        if (unquote_agg_lit(args_body[comma + 1 ..])) |lit| {
+                            const eff_neg = switch (fp) {
+                                .not_prefix, .not_starts_with, .not_suffix, .not_ends_with, .not_contains => !negated,
+                                else => negated,
+                            };
+                            return .{
+                                .field = col,
+                                .pred = switch (fp) {
+                                    .prefix, .not_prefix, .starts_with, .not_starts_with => if (eff_neg)
+                                        .{ .not_starts_with = lit }
+                                    else
+                                        .{ .starts_with = lit },
+                                    .suffix, .not_suffix, .ends_with, .not_ends_with => if (eff_neg)
+                                        .{ .not_ends_with = lit }
+                                    else
+                                        .{ .ends_with = lit },
+                                    .contains, .not_contains => if (eff_neg)
+                                        .{ .not_contains = lit }
+                                    else
+                                        .{ .contains = lit },
+                                },
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (negated) return null;
 
