@@ -2244,3 +2244,25 @@ test "queue: pending steer header draws above dashed bubble and below timeline w
     try t.expect(edit_box.x < tag_box.x);
     try t.expect(s.ctx.find_tag("queue_remove") != null);
 }
+
+test "queue: a steer header and its bubble share both edges, for a short and a long text" {
+    const texts = [_][]const u8{
+        "ok",
+        "Use the old parser for the tab fixtures and keep the new one for all the other files",
+    };
+    for (texts) |text| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        s.app.queue_update = true;
+        try s.app.pending.load(gpa, &.{.{ .id = "st_1", .text = text, .mode = .steer }});
+        try s.frame();
+        try s.frame();
+        const bubble = s.ctx.box_of(s.ctx.find_tag("queue_bubble") orelse
+            return error.NoBubble).?;
+        const back = s.ctx.box_of(s.ctx.find_tag("steer_back") orelse return error.NoBack).?;
+        const steer = s.ctx.box_of(s.ctx.find_tag("steer_tag") orelse return error.NoTag).?;
+        try t.expectEqual(bubble.x, back.x);
+        try t.expectEqual(bubble.x + bubble.width, steer.x + steer.width);
+    }
+}

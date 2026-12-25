@@ -69,6 +69,7 @@ const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
 const sidebar = @import("../../../layouts/sidebar/sidebar.zig");
+const inline_chip = @import("../composer/inline_chip.zig");
 const mention_chips = @import("../composer/mention_chips.zig");
 const context_block = @import("../composer/context_block.zig");
 const ctx_menu = @import("../../../layouts/overlays/ctx_menu.zig");
@@ -438,6 +439,8 @@ pub const Line = struct {
     more: bool = false,
     /// A pixel-mode user bubble's `cite_chip` row replacing the first `> ...` blockquote.
     cite: bool = false,
+    /// A pixel-mode user bubble's line that shows a chip: it takes `chip_line`.
+    chip: bool = false,
     heading_level: u8 = 0,
     section: Section = .calls,
     fence_icon: titan.command.FileIcon = .default,
@@ -469,6 +472,7 @@ pub const Layout = struct {
     wrap_lines: bool = false,
     /// Pixel body line height and vertical inner bubble edge for stepped user message folding.
     body_line: f32 = 21.5,
+    chip_line: f32 = 24,
     bubble_inner: f32 = 8,
     /// The answers of `x-ymir/fs/exists`: a path span is a file chip only when its file
     /// exists. Null: every path span is a file chip.
@@ -517,7 +521,8 @@ const RowLines = struct {
     user_more: u8 = 0,
     user_cut: bool = false,
     user_can_full: bool = false,
-    user_full_lines: u32 = 0,
+    /// The height of all the lines of the bubble, without its edges.
+    user_text_height: f32 = 0,
     /// Notice raw-error `Details` open state cached for this row.
     details_open: bool = false,
     /// Dismissed error/warning notice state cached for this row.
@@ -3457,7 +3462,7 @@ pub const View = struct {
                 .blank => {},
                 .user => {
                     has_user = true;
-                    h += s.body_line;
+                    h += if (line.chip) chip_line(ctx) else s.body_line;
                 },
                 .tool, .work => {
                     has_tool = true;
@@ -3796,7 +3801,7 @@ pub const View = struct {
         entry.rich_hash = view.rows.items[index].rich_hash;
         entry.user_cut = view.rows.items[index].user_cut;
         entry.user_can_full = view.rows.items[index].user_can_full;
-        entry.user_full_lines = view.rows.items[index].user_full_lines;
+        entry.user_text_height = view.rows.items[index].user_text_height;
         for (view.cached.items[start..]) |line| {
             if (line.kind == .rich_block) view.rich_count += 1;
         }
@@ -3931,11 +3936,6 @@ pub const View = struct {
                 if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
                 const user_start = view.cached.items.len;
                 try view.wrap_message(gpa, row, layout);
-                var user_lines: u32 = 0;
-                for (view.cached.items[user_start..]) |l| {
-                    if (l.kind == .user) user_lines += 1;
-                }
-                view.rows.items[row.index].user_full_lines = user_lines;
                 var arena: std.heap.ArenaAllocator = .init(gpa);
                 defer arena.deinit();
                 const chips: ContextChips = try .of(
@@ -3943,11 +3943,20 @@ pub const View = struct {
                     row.body,
                     row.mention_original_bytes,
                 );
+                var user_lines: u32 = 0;
+                var text_height: f32 = 0;
+                for (view.cached.items[user_start..]) |*l| {
+                    if (l.kind != .user) continue;
+                    user_lines += 1;
+                    l.chip = layout.pixel_scale > 0 and !l.cite and
+                        try shows_chip(arena.allocator(), piece_of(part_of(l.*, row), l.*), &chips);
+                    text_height += if (l.chip) layout.chip_line else layout.body_line;
+                }
+                view.rows.items[row.index].user_text_height = text_height;
                 const can_fold = timeline_layout.user_collapses(chips.prose()) and
                     layout.pixel_scale > 0 and user_lines > 0;
                 if (can_fold) {
-                    const full_h = @as(f32, @floatFromInt(user_lines)) * layout.body_line +
-                        2 * layout.bubble_inner;
+                    const full_h = text_height + 2 * layout.bubble_inner;
                     const more_h = @as(f32, @floatFromInt(entry.user_more)) *
                         timeline_layout.USER_MORE_H;
                     const max_h = if (entry.user_open)
@@ -3956,8 +3965,13 @@ pub const View = struct {
                         (timeline_layout.USER_FOLD_H + more_h) * layout.pixel_scale;
                     if (max_h > 0 and full_h > max_h) {
                         const avail = @max(layout.body_line, max_h - 2 * layout.bubble_inner);
-                        const fit: u32 = @intFromFloat(@floor(avail / layout.body_line));
-                        const shown = @max(@as(u32, 1), fit);
+                        var shown: u32 = 0;
+                        var shown_height: f32 = 0;
+                        for (view.cached.items[user_start..][0..user_lines]) |l| {
+                            shown_height += if (l.chip) layout.chip_line else layout.body_line;
+                            if (shown > 0 and shown_height > avail) break;
+                            shown += 1;
+                        }
                         if (shown < user_lines) {
                             view.cached.shrinkRetainingCapacity(user_start + shown);
                             view.rows.items[row.index].user_cut = true;
@@ -5854,6 +5868,24 @@ fn bubble_runs(
     return runs[0..count];
 }
 
+/// True when `bubble_text` draws a chip in this line of a sent message.
+fn shows_chip(
+    arena: Allocator,
+    text: []const u8,
+    chips: *const ContextChips,
+) Allocator.Error!bool {
+    if (next_bubble_chip(text, 0, chips) != null) return true;
+    const tokens = try mention_chips.bubble_mention_tokens(arena, text, &.{}, chips.records);
+    return tokens.spans.len > 0;
+}
+
+/// The height of a sent line with a chip: the chip and a gap, so that the chips of two
+/// consecutive lines do not touch.
+fn chip_line(ctx: *const Context) f32 {
+    const height = ctx.metrics.inline_chip_height() + ctx.metrics.gap(.xs);
+    return @max(ctx.metrics.chat.body_line, height);
+}
+
 fn bubble_width(layout: Layout, text: []const u8, chips: *const ContextChips) f32 {
     var runs: [BUBBLE_RUNS_MAX]text_wrap.Run = undefined;
     var width: f32 = 0;
@@ -6231,6 +6263,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         .user => {
             const last_user = next == null or next.?.row != line.row or next.?.kind != .user;
             const has_fold = next != null and next.?.row == line.row and next.?.kind == .user_fold;
+            if (line.chip) b.body = chip_line(ctx);
             if (line.first) b.before = bubble_edge(ctx, true);
             if (line.first and view.rows.items[line.row].steer) b.before += s.action_line;
             if (line.first and view.rows.items[line.row].image_chips) {
@@ -6663,6 +6696,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .wrap_lines = options.wrap_lines,
         .live = options.live,
         .body_line = if (cells) ctx.metrics.line else view.pixel_chat.body_line,
+        .chip_line = if (cells) ctx.metrics.line else chip_line(ctx),
         .bubble_inner = if (cells) 0 else bubble_edge(ctx, true),
         .user_mark = if (cells)
             width * 0.18 + inset
@@ -10355,8 +10389,10 @@ fn bubble(
         const line_text = piece_of(part_of(line, row), line);
         const box = try ctx.make_id(@src(), .{ .number = at });
         const line_open = elements.open(ctx);
-        var line_box = div().with_id(box).h(.{ .fixed = body });
-        if (std.mem.findScalar(u8, line_text, '@') != null) line_box = line_box.items_center();
+        const line_height = if (line.chip) chip_line(ctx) else body;
+        var line_box = div().with_id(box).h(.{ .fixed = line_height });
+        const has_mention = std.mem.findScalar(u8, line_text, '@') != null;
+        if (line.chip or has_mention) line_box = line_box.items_center();
         const line_tree = try line_open.begin_and_close(ctx, line_box);
         view.selection.run(
             box,
@@ -10794,44 +10830,40 @@ fn bubble_text_images(
             .image => |marker| {
                 var buffer: [9]u8 = undefined;
                 const name = marker.label(&buffer);
-                try Images.draw_chip(ctx, id, name, .{
-                    .pitch = ctx.metrics.chat.body_line,
+                try inline_chip.draw(ctx, id, name, .{
                     .advance = Images.sent_advance(ctx.measure.?, ctx.metrics.density, name),
-                    .ink = .strong,
+                    .kind = .image,
                     .tag = "message_image_chip",
                 });
             },
             .context => |record| {
                 const advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label);
-                const look: Images.ChipLook = switch (record.kind) {
+                const kind = inline_chip.kind_of(record.kind);
+                const look: inline_chip.Look = switch (record.kind) {
                     .workflow => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .icon = .layers_2,
                         .file_icon = null,
                     },
                     .secret => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "secret_mention_chip",
                         .icon = .lock,
                         .file_icon = null,
                     },
                     .quote, .subagent => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .icon = .message_square,
                         .file_icon = null,
                     },
                     .diff, .file, .symbol => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .file_icon = if (record.path.len > 0)
                             titan.command.FileIcon.from_path(record.path)
@@ -10839,22 +10871,20 @@ fn bubble_text_images(
                             .default,
                     },
                     .image => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .file_icon = .image,
                     },
                     .paste, .text => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .icon = .file,
                         .file_icon = null,
                     },
                 };
-                try Images.draw_chip(ctx, id, record.label, look);
+                try inline_chip.draw(ctx, id, record.label, look);
                 if (context_block.diff_ref(record.body)) |ref| {
                     if (ctx.target_of(id)) |target| {
                         if (ctx.hovered(target)) try draw_ref_card(ctx, target.box, ref);
@@ -10862,10 +10892,9 @@ fn bubble_text_images(
                 }
             },
             .file => |path| {
-                try Images.draw_chip(ctx, id, path, .{
-                    .pitch = ctx.metrics.chat.body_line,
+                try inline_chip.draw(ctx, id, path, .{
                     .advance = context_advance(ctx.measure.?, ctx.metrics.density, path),
-                    .ink = .strong,
+                    .kind = .file,
                     .tag = "message_file_chip",
                     .file_icon = titan.command.FileIcon.from_path(path),
                 });
@@ -11650,8 +11679,7 @@ fn draw_line(
                 .less => {
                     if (entry.user_open) {
                         const scale = rich_scale(ctx);
-                        const full_h = @as(f32, @floatFromInt(entry.user_full_lines)) *
-                            view.pixel_chat.body_line + 2 * bubble_edge(ctx, true);
+                        const full_h = entry.user_text_height + 2 * bubble_edge(ctx, true);
                         try view.user_folds.set_open(gpa, row.index, false);
                         try view.user_folds.user_more_set(
                             gpa,

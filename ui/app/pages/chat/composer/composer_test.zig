@@ -1607,6 +1607,16 @@ const ChipInsets = struct {
     icon_gap: f32,
 };
 
+/// The image chip in the prompt card and in a sent bubble, from the box that holds it.
+const DRAFT_CHIP_LINES = [_][]const u8{
+    "chip 12,11.75 182x22 img_chip radius=7",
+    "label 60,14.75 96x16 img_chip_fg pasted-1.png",
+};
+const SENT_CHIP_LINES = [_][]const u8{
+    "chip 12,9 142x22 img_chip radius=7",
+    "label 60,12 56x16 img_chip_fg Image 1",
+};
+
 fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipInsets {
     const ctx = screen.ctx;
     const parent_tag = if (sent) "user_bubble" else "prompt_card";
@@ -1617,42 +1627,39 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipI
     var chip: ?titan.metrics.Rect = null;
     var label_box: ?titan.metrics.Rect = null;
     var icon_box: ?titan.metrics.Rect = null;
-    const theme = &ctx.options.theme;
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
     var fill_count: u32 = 0;
     var text_count: u32 = 0;
     var edge_count: u32 = 0;
+    var fill_pair: u32 = 0;
+    var edge_pair: u32 = 0;
     for (ctx.commands.items) |cmd| {
         const data = if (cmd.data == .none) continue else ctx.data.items[@backingInt(cmd.data)];
         const box = cmd.box;
         switch (cmd.kind) {
             .rectangle => |fill| if (data.id == id) {
-                var color = theme.rgba(.accent);
-                color.a = 40;
-                try testing.expectEqual(color, fill.color);
-                try testing.expectEqual(0, cmd.surface_distance);
-                try testing.expectEqual(5, fill.radius);
+                try testing.expectEqual(sem.img_chip_bg, fill.color);
+                fill_pair = cmd.surface_distance;
+                try testing.expectEqual(7, fill.radius);
                 chip = box;
-                try writer.print("chip {d},{d} {d}x{d} accent alpha=40 radius=5\n", .{
+                try writer.print("chip {d},{d} {d}x{d} img_chip radius=7\n", .{
                     box.x - card.x, box.y - card.y, box.width, box.height,
                 });
                 fill_count += 1;
             },
             .border => |edge| if (data.id == id) {
-                var color = theme.rgba(.accent);
-                color.a = 90;
-                try testing.expectEqual(color, edge.color);
-                try testing.expectEqual(0, cmd.surface_distance);
+                try testing.expectEqual(sem.img_chip_border, edge.color);
+                edge_pair = cmd.surface_distance;
                 edge_count += 1;
             },
             .text => |ink| {
                 if (data.file_icon == .image) icon_box = box;
                 const label = ctx.text.items[ink.text.start..][0..ink.text.len];
                 if (!std.mem.eql(u8, label, if (sent) "Image 1" else "pasted-1.png")) continue;
-                const token: titan.command.ColorToken = if (sent) .strong else .accent_text;
-                try testing.expectEqual(theme.rgba(token), ink.color);
+                try testing.expectEqual(sem.img_chip_fg, ink.color);
                 label_box = box;
-                try writer.print("label {d},{d} {d}x{d} {t} {s}\n", .{
-                    box.x - card.x, box.y - card.y, box.width, box.height, token, label,
+                try writer.print("label {d},{d} {d}x{d} img_chip_fg {s}\n", .{
+                    box.x - card.x, box.y - card.y, box.width, box.height, label,
                 });
                 text_count += 1;
             },
@@ -1661,10 +1668,13 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipI
     }
     try testing.expectEqual(1, fill_count);
     try testing.expectEqual(1, edge_count);
+    // The opaque border and the fill of the chip draw as one surface.
+    try testing.expect(fill_pair > 0);
+    try testing.expectEqual(fill_pair, edge_pair);
     try testing.expectEqual(1, text_count);
     const outer = chip orelse return error.MissingChip;
     const inner = label_box orelse return error.MissingLabel;
-    try testing.expectEqual(19.5, outer.height);
+    try testing.expectEqual(22, outer.height);
     const icon = icon_box orelse return error.MissingIcon;
     const insets: ChipInsets = .{
         .left = icon.x - outer.x,
@@ -1760,7 +1770,20 @@ test "composer pixels: an image keeps the paperclip in place and the caret in it
         const line = lines.next() orelse break;
         // The centered icon is checked against its control, not its old left offset.
         if (std.mem.startsWith(u8, line, "paperclip ")) continue;
+        // `DRAFT_CHIP_LINES` and `SENT_CHIP_LINES` hold the chips: the record has an older one.
+        if (std.mem.startsWith(u8, line, "chip ")) continue;
+        if (std.mem.startsWith(u8, line, "label ")) continue;
         try testing.expectEqualStrings(line, actual.next() orelse return error.MissingLine);
+        const chip_lines = if (std.mem.endsWith(u8, line, " sent"))
+            SENT_CHIP_LINES
+        else if (std.mem.startsWith(u8, line, "caret 204,"))
+            DRAFT_CHIP_LINES
+        else
+            continue;
+        for (chip_lines) |chip_line| {
+            const found = actual.next() orelse return error.MissingLine;
+            try testing.expectEqualStrings(chip_line, found);
+        }
     }
     try testing.expectEqual(null, actual.next());
 }
@@ -2459,7 +2482,7 @@ test "composer pixels: a cite chip keeps the prompt on its line and a line gap b
         const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
         try testing.expectEqual(wrapped.x, next.x);
         try testing.expectEqual(
-            wrapped.y + wrapped.height / 2 + wrapped.height + gap,
+            wrapped.y + wrapped.height / 2 + ctx.metrics.chat.body_line + gap,
             next.y + next.height / 2,
         );
         // The cut cite shows its whole label on hover (ymir-ui D9).
@@ -3365,6 +3388,8 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     ));
     try screen.settle();
 
+    const field_id = screen.ctx.find_tag("prompt") orelse return error.MissingPrompt;
+    const field = screen.ctx.box_of(field_id) orelse return error.MissingPrompt;
     var image_side: ?f32 = null;
     var saw_file = false;
     var saw_diff = false;
@@ -3376,7 +3401,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
-        if (data.icon == .none or data.color != .accent_text) continue;
+        if (data.icon == .none or !field.contains(.{ .x = cmd.box.x, .y = cmd.box.y })) continue;
         if (data.file_icon == .image) image_side = cmd.box.width;
         if (data.file_icon == .zig) saw_file = true;
         if (data.file_icon == .rust) saw_diff = true;
@@ -3399,7 +3424,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
-        if (data.icon == .none or data.color != .accent_text) continue;
+        if (data.icon == .none or !field.contains(.{ .x = cmd.box.x, .y = cmd.box.y })) continue;
         try testing.expectEqual(image_side.?, cmd.box.width);
         try testing.expectEqual(image_side.?, cmd.box.height);
     }
@@ -3439,18 +3464,18 @@ test "composer chips: inline chips keep line pitch on same and following line" {
             const caret = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
 
             const chip_mid = chip.y + chip.height / 2;
-            const expected_pitch = screen.ctx.metrics.chat.body_line;
-            try testing.expectApproxEqAbs(expected_pitch, chip.height, 0.5);
+            try testing.expectEqual(screen.ctx.metrics.inline_chip_height(), chip.height);
             // Same line: horizontal spacing and vertical centering match the chip.
             try testing.expectApproxEqAbs(before.x + before.width, chip.x, 0.5);
             try testing.expectApproxEqAbs(chip.x + chip.width + 2 * scale, after.x, 0.5);
             try testing.expectApproxEqAbs(chip_mid, before.y + before.height / 2, 0.5);
             try testing.expectApproxEqAbs(chip_mid, after.y + after.height / 2, 0.5);
-            // Following line: one chip pitch and one line gap below, never overlapping the chip.
+            // Following line: one body line and one gap below, never overlapping the chip.
             try testing.expect(next.y >= chip.y + chip.height);
             const next_mid = next.y + next.height / 2;
             const gap: f32 = @floatFromInt(screen.ctx.metrics.space(.sm));
-            try testing.expectApproxEqAbs(chip.y + 1.5 * chip.height + gap, next_mid, 0.5);
+            const pitch = screen.ctx.metrics.chat.body_line;
+            try testing.expectApproxEqAbs(chip_mid + pitch + gap, next_mid, 0.5);
             try testing.expectApproxEqAbs(next_mid, caret.y + caret.height / 2, 0.5);
         }
     }
