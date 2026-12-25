@@ -587,8 +587,8 @@ pub fn mode_colors_from_semantic(sem: ymui.themes.SemanticTokens) ModeColors {
 pub fn targino_dark_source() ThemeSource {
     return .{
         .colors = .init(.{
-            .dark = mode_colors_from_semantic(ymui.themes.semantic_tokens(.targino)),
-            .light = mode_colors_from_semantic(ymui.themes.semantic_tokens(.ymir_light)),
+            .dark = mode_colors_from_semantic(ymui.themes.canonical_tokens(.targino)),
+            .light = mode_colors_from_semantic(ymui.themes.canonical_tokens(.ymir_light)),
         }),
     };
 }
@@ -597,15 +597,21 @@ pub fn targino_dark_source() ThemeSource {
 pub fn classic_dark_source() ThemeSource {
     return .{
         .colors = .init(.{
-            .dark = mode_colors_from_semantic(ymui.themes.semantic_tokens(.classic_dark)),
-            .light = mode_colors_from_semantic(ymui.themes.semantic_tokens(.ymir_light)),
+            .dark = mode_colors_from_semantic(ymui.themes.canonical_tokens(.classic_dark)),
+            .light = mode_colors_from_semantic(ymui.themes.canonical_tokens(.ymir_light)),
         }),
     };
 }
 
-/// Canonical ThemeSource for `Ymir Light` (light mode) paired with `Targino Dark` (dark mode).
+/// Canonical ThemeSource for `Ymir Light` (light mode; compile with `.mode = .light`) paired with
+/// `Targino Dark` as the dark fallback in the two-mode table.
 pub fn ymir_light_source() ThemeSource {
-    return targino_dark_source();
+    return .{
+        .colors = .init(.{
+            .dark = mode_colors_from_semantic(ymui.themes.canonical_tokens(.targino)),
+            .light = mode_colors_from_semantic(ymui.themes.canonical_tokens(.ymir_light)),
+        }),
+    };
 }
 
 /// The editable data of a theme: what a theme file changes.

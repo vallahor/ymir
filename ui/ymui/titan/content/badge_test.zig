@@ -286,13 +286,66 @@ test "ymui kit: toggle uses toggle_on tokens and primary shortcut uses btn_prima
         }
     };
     const frame_metrics = Metrics.pixels(.{ .width = 400, .height = 120 }, 1);
-    const ctx = try Context.create(gpa, .{ .theme = themes.theme(.ymir_light) });
+    const light = themes.canonical_theme(.ymir_light);
+    const sem = themes.canonical_tokens(.ymir_light);
+    const ctx = try Context.create(gpa, .{ .theme = light });
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, frame_metrics);
     defer t.deinit();
     var on = true;
-    _ = try t.settle(ctx, ControlsScreen{ .on = &on });
+    const screen: ControlsScreen = .{ .on = &on };
+    _ = try t.settle(ctx, screen);
+    const frame = try renderer.run_frame(ctx, &t, screen);
     try std.testing.expect(ctx.find_tag("tog") != null);
     try std.testing.expect(ctx.find_tag("btn") != null);
-    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"⌘↵\"") != null);
+    var saw_toggle_bg = false;
+    var saw_toggle_knob = false;
+    var saw_kbd_bg = false;
+    var saw_kbd_fg = false;
+    for (frame.commands) |cmd| switch (cmd.kind) {
+        .rectangle => |rect| {
+            if (std.meta.eql(rect.color, sem.toggle_on_bg)) saw_toggle_bg = true;
+            if (std.meta.eql(rect.color, sem.toggle_on_knob)) saw_toggle_knob = true;
+            if (std.meta.eql(rect.color, sem.btn_primary_kbd_bg)) saw_kbd_bg = true;
+        },
+        .text => |txt| {
+            if (std.mem.eql(u8, frame.bytes(txt.text), "⌘↵")) {
+                try std.testing.expectEqual(sem.btn_primary_kbd_fg, txt.color);
+                saw_kbd_fg = true;
+            }
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_toggle_bg);
+    try std.testing.expect(saw_toggle_knob);
+    try std.testing.expect(saw_kbd_bg);
+    try std.testing.expect(saw_kbd_fg);
+}
+
+test "ymui badge: failed inline chip keeps chip radius" {
+    const FailedChip = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try KitTag.draw(ctx, @src(), "bad/path.zig", .{
+                .tag = "failed_chip",
+                .chip_kind = .file,
+                .chip_state = .failed,
+            });
+        }
+    };
+    const frame_metrics = Metrics.pixels(.{ .width = 320, .height = 100 }, 1);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    _ = try t.settle(ctx, FailedChip{});
+    const frame = try renderer.run_frame(ctx, &t, FailedChip{});
+    const chip_radius = frame_metrics.radius(.chip);
+    var saw_chip_rect = false;
+    for (frame.commands) |cmd| switch (cmd.kind) {
+        .rectangle => |rect| {
+            if (rect.radius == chip_radius) saw_chip_rect = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_chip_rect);
 }

@@ -161,10 +161,15 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const style_id = variant.style();
     var resolved = try element.resolve_hover(ctx, src, id, style_id, states);
     const pixel = ctx.metrics.unit == .pixel;
-    const sem = themes.tokens_of(&ctx.options.theme);
+    const need_sem = pixel and ((!disabled_look and variant == .primary) or options.shortcut.len > 0);
+    const sem_opt: ?themes.SemanticTokens = if (need_sem)
+        themes.tokens_of(&ctx.options.theme)
+    else
+        null;
     var border_override: ?command.Rgba = null;
     var ink_override: ?command.Rgba = null;
     if (pixel and !disabled_look and variant == .primary) {
+        const sem = sem_opt.?;
         if (!states.active) {
             resolved.fill_override = if (states.hover)
                 sem.btn_primary_hover_bg
@@ -240,15 +245,15 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     });
     if (options.shortcut.len > 0) {
         const on_primary = variant == .primary and !disabled_look;
-        const kbd_bg: ?command.Rgba = if (pixel)
+        const kbd_bg: ?command.Rgba = if (sem_opt) |sem|
             (if (on_primary) sem.btn_primary_kbd_bg else sem.badge_neutral_bg)
         else
             null;
-        const kbd_border: ?command.Rgba = if (pixel)
+        const kbd_border: ?command.Rgba = if (sem_opt) |sem|
             (if (on_primary) sem.btn_primary_kbd_border else sem.badge_neutral_border)
         else
             null;
-        const kbd_fg: ?command.Rgba = if (pixel)
+        const kbd_fg: ?command.Rgba = if (sem_opt) |sem|
             (if (on_primary) sem.btn_primary_kbd_fg else sem.badge_neutral_fg)
         else
             null;

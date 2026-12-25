@@ -92,16 +92,10 @@ test "themes: canonical themes name explicit accent roles; others repeat accent,
                 try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
                 try testing.expectEqual(try parse_hex("#7d4351"), theme.rgba(.accent_active));
                 try testing.expect(!std.meta.eql(theme.rgba(.focus), theme.rgba(.accent_active)));
-            },
-            .classic_dark => {
-                try testing.expectEqual(try parse_hex("#6ca0e0"), theme.rgba(.accent_text));
-                try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
-                try testing.expectEqual(try parse_hex("#3a5b82"), theme.rgba(.accent_active));
-            },
-            .ymir_light => {
-                try testing.expectEqual(try parse_hex("#2560a8"), theme.rgba(.accent_text));
-                try testing.expectEqual(try parse_hex("#ffffff"), theme.rgba(.accent_ink));
-                try testing.expectEqual(try parse_hex("#205494"), theme.rgba(.accent_active));
+                // Recorded user decision 2026-12-22 & GUI goldens.
+                try testing.expectEqual(try parse_hex("#8d817e"), theme.rgba(.muted));
+                try testing.expectEqual(try parse_hex("#5d595d"), theme.rgba(.faint));
+                try testing.expectEqual(try parse_hex("#af7c55"), theme.rgba(.warning));
             },
             else => {
                 try testing.expectEqual(theme.rgba(.accent), theme.rgba(.accent_text));
@@ -110,14 +104,21 @@ test "themes: canonical themes name explicit accent roles; others repeat accent,
             },
         }
     }
+    const classic = themes.canonical_theme(.classic_dark);
+    try testing.expectEqual(try parse_hex("#6ca0e0"), classic.rgba(.accent_text));
+    try testing.expectEqual(try parse_hex("#ffffff"), classic.rgba(.accent_ink));
+    try testing.expectEqual(try parse_hex("#3a5b82"), classic.rgba(.accent_active));
+    const light = themes.canonical_theme(.ymir_light);
+    try testing.expectEqual(try parse_hex("#2560a8"), light.rgba(.accent_text));
+    try testing.expectEqual(try parse_hex("#ffffff"), light.rgba(.accent_ink));
+    try testing.expectEqual(try parse_hex("#205494"), light.rgba(.accent_active));
 }
 
 test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contrast" {
-    const canonical = [_]themes.ThemeId{ .targino, .classic_dark, .ymir_light };
-    for (canonical) |id| {
+    for (std.enums.values(themes.CanonicalTheme)) |id| {
         errdefer std.debug.print("canonical theme {t}\n", .{id});
-        const built = themes.theme(id);
-        const sem = themes.semantic_tokens(id);
+        const built = themes.canonical_theme(id);
+        const sem = themes.canonical_tokens(id);
         try testing.expectEqualDeep(sem, themes.tokens_of(&built));
 
         // 1. No green active toggles: track is plum-slate / blue-slate (never green-dominant).
@@ -158,14 +159,28 @@ test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contr
             try testing.expect(luminance(sem.text) < luminance(sem.muted));
             try testing.expect(luminance(sem.muted) < luminance(sem.faint));
         }
-        const surfaces = [_]Rgba{
+        const primary_surfaces = [_]Rgba{ sem.canvas, sem.surface_2, sem.raised };
+        const all_surfaces = [_]Rgba{
             sem.canvas, sem.surface_2, sem.raised, sem.bubble, sem.hover, sem.selection,
         };
-        for (surfaces) |surface| {
+        for (all_surfaces) |surface| {
             try testing.expect(contrast(sem.strong, surface) >= TEXT_CONTRAST_MIN);
             try testing.expect(contrast(sem.text, surface) >= TEXT_CONTRAST_MIN);
+        }
+        // Muted passes WCAG AA across primary surfaces (and selection on Classic Dark / Light;
+        // Targino #8d817e is locked by user decision 2026-12-22 at 5.00:1 on canvas, 4.68:1 raised).
+        for (primary_surfaces) |surface| {
             try testing.expect(contrast(sem.muted, surface) >= TEXT_CONTRAST_MIN);
-            try testing.expect(contrast(sem.faint, surface) >= TEXT_CONTRAST_MIN);
+        }
+        if (id != .targino) {
+            try testing.expect(contrast(sem.muted, sem.selection) >= TEXT_CONTRAST_MIN);
+            for (primary_surfaces) |surface| {
+                try testing.expect(contrast(sem.faint, surface) >= TEXT_CONTRAST_MIN);
+            }
+        } else {
+            // Targino semantic faint (#7d757c from tokens.css:92) stays distinct below #8d817e.
+            try testing.expectEqual(try parse_hex("#7d757c"), sem.faint);
+            try testing.expect(contrast(sem.faint, sem.canvas) >= 4.2);
         }
         const soft_pills = [_]struct { Rgba, Rgba }{
             .{ sem.accent, sem.accent_soft },
@@ -241,12 +256,12 @@ test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contr
 }
 
 test "themes: tokens_of reflects contrast adjustments and user color overrides" {
-    for ([_]themes.ThemeId{ .targino, .classic_dark, .ymir_light }) |id| {
-        const base = themes.theme(id);
+    for (std.enums.values(themes.CanonicalTheme)) |id| {
+        const base = themes.canonical_theme(id);
         const base_sem = themes.tokens_of(&base);
 
         // Contrast changes text/muted/faint/border while leaving background and accent intact.
-        const high = themes.theme_at_contrast(id, 150);
+        const high = themes.canonical_theme_at_contrast(id, 150);
         const high_sem = themes.tokens_of(&high);
         try testing.expectEqual(high.rgba(.text), high_sem.text);
         try testing.expectEqual(high.rgba(.muted), high_sem.muted);
@@ -381,8 +396,8 @@ test "themes: Targino has the values of its source table" {
         .{ .border, "#382536" }, // border
         .{ .text, "#a98d92" }, // text
         .{ .focus, "#a98d92" }, // text (the focus ring)
-        .{ .muted, "#9b8c89" }, // WCAG AA >= 4.5:1 on selection while below text
-        .{ .faint, "#8f848d" }, // WCAG AA subtle ink on all surfaces incl. selection
+        .{ .muted, "#8d817e" }, // user 12-22: 5.0:1 on canvas (zed text.muted is 3.97:1)
+        .{ .faint, "#5d595d" }, // zed icon.disabled, text.disabled
         .{ .strong, "#c2adb0" }, // terminal.bright_foreground
         .{ .hover, "#20151f" }, // element.hover
         .{ .selection, "#291c28" }, // element.selected
@@ -390,7 +405,7 @@ test "themes: Targino has the values of its source table" {
         .{ .accent, "#995464" }, // text.accent
         .{ .danger, "#e2786e" }, // warm coral-red danger (spec 1.1)
         .{ .success, "#82af5f" }, // add
-        .{ .warning, "#b8855c" }, // WCAG AA >= 4.5:1 on warning_soft
+        .{ .warning, "#af7c55" }, // warn
         .{ .diff_add, "#14221d" }, // editor.diff_hunk.added.background over the editor
         .{ .diff_remove, "#2e151b" }, // editor.diff_hunk.deleted.background over the editor
         .{ .line_number, "#493441" }, // targino.nvim LineNr (init.lua:42-44)

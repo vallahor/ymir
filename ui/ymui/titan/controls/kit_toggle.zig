@@ -110,7 +110,6 @@ fn paint(
     });
     const track_id = try ctx.make_id(src, .{ .text = "track" });
     const pixel = ctx.metrics.unit == .pixel;
-    const sem = themes.tokens_of(&ctx.options.theme);
     const scale = ctx.metrics.line / 20;
     const height: f32 = switch (options.size) {
         .compact => 16,
@@ -123,6 +122,7 @@ fn paint(
     var track_border_override: ?@import("ymui").command.Rgba = null;
     var knob_fill_override: ?@import("ymui").command.Rgba = null;
     if (pixel) {
+        const sem = themes.tokens_of(&ctx.options.theme);
         track.border = .thin;
         if (options.disabled) {
             track.fill_override = sem.toggle_off_bg;

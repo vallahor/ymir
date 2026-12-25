@@ -92,8 +92,10 @@ pub fn attachment(
     // The separate controls consume their events first. Their ids live in this scope.
     const pixel = ctx.metrics.unit == .pixel;
     const chip_failed = options.variant == .chip and options.state == .failed and !options.disabled;
-    const sem = themes.tokens_of(&ctx.options.theme);
-    const danger_bc = badge.badge_colors(.danger, sem);
+    const danger_bc: ?badge.BadgeColors = if (pixel and chip_failed)
+        badge.badge_colors(.danger, themes.tokens_of(&ctx.options.theme))
+    else
+        null;
     try element.box_open(ctx, id, .{
         .tag = options.tag,
         .accessible_label = name,
@@ -105,10 +107,10 @@ pub fn attachment(
         .padding = if (options.variant == .card) .md else .sm,
         .insets = compact_ink_insets(ctx, options),
         .fill = if (options.variant == .card) .surface else .raised,
-        .fill_override = if (pixel and chip_failed) danger_bc.bg else null,
+        .fill_override = if (danger_bc) |bc| bc.bg else null,
         .border = if (options.variant == .card or chip_failed) .thin else .none,
         .border_color = if (chip_failed) .danger else .border,
-        .border_override = if (pixel and chip_failed) danger_bc.border else null,
+        .border_override = if (danger_bc) |bc| bc.border else null,
         .overlay_border = true,
         .radius = if (options.variant == .card) .card else .chip,
         .clip_x = true,
@@ -263,13 +265,15 @@ fn draw_media(
     const is_failed_chip = options.variant == .chip and
         options.state == .failed and !options.disabled;
     const icon = options.kind.icon();
-    const sem = themes.tokens_of(&ctx.options.theme);
     const chip_pixel = ctx.metrics.unit == .pixel and
         options.variant == .chip and !options.disabled;
-    const icon_ink: ?command.Rgba = if (chip_pixel)
-        (if (is_failed_chip) sem.badge_danger_fg else options.kind.chip_kind().icon_color(sem))
-    else
-        null;
+    const icon_ink: ?command.Rgba = if (chip_pixel) blk: {
+        const sem = themes.tokens_of(&ctx.options.theme);
+        break :blk if (is_failed_chip)
+            sem.badge_danger_fg
+        else
+            options.kind.chip_kind().icon_color(sem);
+    } else null;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = if (options.variant == .chip or compact_card(options))

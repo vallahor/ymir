@@ -256,7 +256,7 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
         .eager_included = slot.options.eager_included,
         .max_width = slot.options.max_width,
     });
-    const fired = if (slot.options.clickable) res.clicked else res.removed;
+    const fired = res.clicked or res.removed;
     if (meta.click != .none and fired) {
         try window.queue(meta.click, .{ .click = .{} });
     }
@@ -286,7 +286,6 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         look = badge_file.chip_look(ctx, options.disabled);
     }
     const pixel = ctx.metrics.unit == .pixel;
-    const sem = themes.tokens_of(&ctx.options.theme);
     const is_failed = options.chip_state == .failed;
     const effective_tone: Tone = if (is_failed) .danger else options.tone;
     if (effective_tone != .neutral and !options.disabled) {
@@ -296,7 +295,12 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     var border_override: ?command.Rgba = null;
     var ink_override: ?command.Rgba = null;
     var icon_ink_override: ?command.Rgba = null;
-    if (pixel and !options.disabled) {
+    const sem_opt: ?themes.SemanticTokens = if (pixel and !options.disabled)
+        themes.tokens_of(&ctx.options.theme)
+    else
+        null;
+    if (sem_opt) |sem| {
+        if (options.chip_kind != null) look.radius = .chip;
         if (is_failed) {
             const danger_bc = badge_file.badge_colors(.danger, sem);
             look.fill_override = danger_bc.bg;
@@ -304,7 +308,6 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
             ink_override = danger_bc.fg;
             icon_ink_override = danger_bc.fg;
         } else if (options.chip_kind) |kind| {
-            look.radius = .chip;
             if (kind == .image) {
                 look.fill_override = if (look.states.hover)
                     sem.img_chip_hover_bg
@@ -396,22 +399,25 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .wrap = .none,
     });
     if (options.chip_state == .eager and !options.disabled) {
-        const tool_bc = badge_file.tool_badge_colors(sem);
+        const tool_bc: ?badge_file.BadgeColors = if (sem_opt) |sem|
+            badge_file.tool_badge_colors(sem)
+        else
+            null;
         _ = try element.box_begin(ctx, @src(), .{
             .padding_x = .xs,
             .radius = .chip,
             .fill = .raised,
-            .fill_override = if (pixel) tool_bc.bg else null,
+            .fill_override = if (tool_bc) |bc| bc.bg else null,
             .border = if (pixel) .thin else .none,
             .border_color = .tool,
-            .border_override = if (pixel) tool_bc.border else null,
+            .border_override = if (tool_bc) |bc| bc.border else null,
             .align_y = .center,
             .overlay_border = true,
         });
         _ = try element.label(ctx, @src(), "@", .{
             .role = .small,
             .color = .tool,
-            .ink_override = if (pixel) tool_bc.fg else null,
+            .ink_override = if (tool_bc) |bc| bc.fg else null,
             .wrap = .none,
         });
         element.box_end(ctx);
@@ -420,7 +426,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         _ = try element.label(ctx, @src(), "!", .{
             .role = .small,
             .color = .danger,
-            .ink_override = if (pixel) sem.badge_danger_fg else null,
+            .ink_override = if (sem_opt) |sem| sem.badge_danger_fg else null,
             .wrap = .none,
         });
     }

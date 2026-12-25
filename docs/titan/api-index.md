@@ -1795,8 +1795,8 @@ titan.controls.kit_button.danger | fn | ui/ymui/titan/controls/kit_button.zig:98
 titan.controls.kit_button.link | fn | ui/ymui/titan/controls/kit_button.zig:102 | fn link(name: []const u8) Element
 titan.controls.kit_button.wide | fn | ui/ymui/titan/controls/kit_button.zig:137 | fn wide(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | `draw` with the wide inset.
 titan.controls.kit_button.draw | fn | ui/ymui/titan/controls/kit_button.zig:145 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A button with a text, in the height of its size. True on a click (a left press and its
-titan.controls.kit_button.draw_inline | fn | ui/ymui/titan/controls/kit_button.zig:294 | fn draw_inline(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A faint small text in the height of its row, with no frame: an action that sits in a line of
-titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:343 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
+titan.controls.kit_button.draw_inline | fn | ui/ymui/titan/controls/kit_button.zig:299 | fn draw_inline(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A faint small text in the height of its row, with no frame: an action that sits in a line of
+titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:348 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
 titan.controls.kit_toggle.LabelPlacement | enum | ui/ymui/titan/controls/kit_toggle.zig:23 | const LabelPlacement = enum(u8) { before, after }
 titan.controls.kit_toggle.Options | struct | ui/ymui/titan/controls/kit_toggle.zig:25 | const Options = struct { key, tag, disabled, tab_index, label_placement, size, hint }
 titan.controls.kit_toggle.new | fn | ui/ymui/titan/controls/kit_toggle.zig:36 | fn new(name: []const u8) Element
@@ -3727,14 +3727,14 @@ titan.tokens.tokens.default_light_colors | const | ui/ymui/titan/tokens/tokens.z
 titan.tokens.tokens.mode_colors_from_semantic | fn | ui/ymui/titan/tokens/tokens.zig:502 | fn mode_colors_from_semantic(sem: ymui.themes.SemanticTokens) ModeColors | Builds a `ModeColors` table from a `ymui.themes.SemanticTokens` preset.
 titan.tokens.tokens.targino_dark_source | fn | ui/ymui/titan/tokens/tokens.zig:587 | fn targino_dark_source() ThemeSource | Canonical ThemeSource for `Targino Dark` (dark mode) paired with `Ymir Light` (light mode).
 titan.tokens.tokens.classic_dark_source | fn | ui/ymui/titan/tokens/tokens.zig:597 | fn classic_dark_source() ThemeSource | Canonical ThemeSource for `Classic Dark` (dark mode) paired with `Ymir Light` (light mode).
-titan.tokens.tokens.ymir_light_source | fn | ui/ymui/titan/tokens/tokens.zig:607 | fn ymir_light_source() ThemeSource | Canonical ThemeSource for `Ymir Light` (light mode) paired with `Targino Dark` (dark mode).
-titan.tokens.tokens.ThemeSource | struct | ui/ymui/titan/tokens/tokens.zig:612 | const ThemeSource = struct { primitives, colors, border_px, type_roles, elevation_blur_px, motion_step, components } | The editable data of a theme: what a theme file changes.
-titan.tokens.tokens.ResolveError | error_set | ui/ymui/titan/tokens/tokens.zig:648 | const ResolveError = error{ AliasCycle, AliasTooDeep, ScaleStepOutOfRange }
-titan.tokens.tokens.resolve_color | fn | ui/ymui/titan/tokens/tokens.zig:651 | fn resolve_color(colors: *const ModeColors, palette: *const Palette, role: ColorRole) ResolveError!Rgba | Resolves the color of `role` through its alias chain (at most `MAX_ALIAS_DEPTH` links).
-titan.tokens.tokens.resolve_value | fn | ui/ymui/titan/tokens/tokens.zig:671 | fn resolve_value(colors: *const ModeColors, palette: *const Palette, value: ColorValue) ResolveError!Rgba
-titan.tokens.tokens.SemanticTokens | struct | ui/ymui/titan/tokens/tokens.zig:683 | const SemanticTokens = struct { colors, space, radius, border, typography, elevation, motion, rem_px }
-titan.tokens.tokens.CompiledTheme | struct | ui/ymui/titan/tokens/tokens.zig:696 | const CompiledTheme = struct { env, semantic, component } | The frozen core tokens for one `ThemeEnv`: every alias resolved, every length in the unit.
-titan.tokens.tokens.CompiledTheme.compile | fn | ui/ymui/titan/tokens/tokens.zig:701 | fn compile(source: *const ThemeSource, env: ThemeEnv) ResolveError!CompiledTheme
-titan.tokens.tokens.CompiledTheme.color | fn | ui/ymui/titan/tokens/tokens.zig:792 | fn color(theme: *const CompiledTheme, role: ColorRole) Rgba
-titan.tokens.tokens.CoreTokens | alias | ui/ymui/titan/tokens/tokens.zig:798 | const CoreTokens = CompiledTheme | The compiled core tokens, as level-3 code names them.
+titan.tokens.tokens.ymir_light_source | fn | ui/ymui/titan/tokens/tokens.zig:608 | fn ymir_light_source() ThemeSource | Canonical ThemeSource for `Ymir Light` (light mode; compile with `.mode = .light`) paired with
+titan.tokens.tokens.ThemeSource | struct | ui/ymui/titan/tokens/tokens.zig:618 | const ThemeSource = struct { primitives, colors, border_px, type_roles, elevation_blur_px, motion_step, components } | The editable data of a theme: what a theme file changes.
+titan.tokens.tokens.ResolveError | error_set | ui/ymui/titan/tokens/tokens.zig:654 | const ResolveError = error{ AliasCycle, AliasTooDeep, ScaleStepOutOfRange }
+titan.tokens.tokens.resolve_color | fn | ui/ymui/titan/tokens/tokens.zig:657 | fn resolve_color(colors: *const ModeColors, palette: *const Palette, role: ColorRole) ResolveError!Rgba | Resolves the color of `role` through its alias chain (at most `MAX_ALIAS_DEPTH` links).
+titan.tokens.tokens.resolve_value | fn | ui/ymui/titan/tokens/tokens.zig:677 | fn resolve_value(colors: *const ModeColors, palette: *const Palette, value: ColorValue) ResolveError!Rgba
+titan.tokens.tokens.SemanticTokens | struct | ui/ymui/titan/tokens/tokens.zig:689 | const SemanticTokens = struct { colors, space, radius, border, typography, elevation, motion, rem_px }
+titan.tokens.tokens.CompiledTheme | struct | ui/ymui/titan/tokens/tokens.zig:702 | const CompiledTheme = struct { env, semantic, component } | The frozen core tokens for one `ThemeEnv`: every alias resolved, every length in the unit.
+titan.tokens.tokens.CompiledTheme.compile | fn | ui/ymui/titan/tokens/tokens.zig:707 | fn compile(source: *const ThemeSource, env: ThemeEnv) ResolveError!CompiledTheme
+titan.tokens.tokens.CompiledTheme.color | fn | ui/ymui/titan/tokens/tokens.zig:798 | fn color(theme: *const CompiledTheme, role: ColorRole) Rgba
+titan.tokens.tokens.CoreTokens | alias | ui/ymui/titan/tokens/tokens.zig:804 | const CoreTokens = CompiledTheme | The compiled core tokens, as level-3 code names them.
 ```
