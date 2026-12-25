@@ -293,6 +293,7 @@ pub const Find = struct {
                 .capped = find.index.capped,
             },
             .case_sensitive = &find.index.case_sensitive,
+            .compact_count = pixels,
             .floating = pixels,
             .width = bar_w,
             .focus = true,

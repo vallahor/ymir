@@ -356,7 +356,7 @@ test "timeline find: Cmd F directs typed text to the query and leaves the shell 
         try t.expectEqual(prompt, s.ctx.box_of(s.ctx.find_tag("prompt").?).?);
         try s.see("tag=prompt_card");
         try s.see("tag=send");
-        try s.see("1 of 4");
+        try s.see(if (metrics.unit == .pixel) "1/4" else "1 of 4");
     }
 }
 
@@ -377,13 +377,13 @@ test "timeline find: a new query starts at the first hit after the viewport top"
         try s.frame();
         try t.expect(s.app.view.last_first > 0);
         try s.open("pear");
-        try s.see("2 of 2");
+        try s.see("2/2");
         try s.renderer.press_key(.down, .{});
         try s.frame();
-        try s.see("1 of 2");
+        try s.see("1/2");
         try s.renderer.press_key(.up, .{});
         try s.frame();
-        try s.see("2 of 2");
+        try s.see("2/2");
     }
 }
 
@@ -427,10 +427,10 @@ test "timeline find file chip: matches drawn inline code and chip label, not hid
         expected: []const u8,
     };
     const cases = [_]Case{
-        .{ .drawn = "\"+/-\"", .query = "+/-", .expected = "1 of 1" },
-        .{ .query = "-", .expected = "1 of 1" },
-        .{ .drawn = "\"main.zig\"", .query = "main.zig", .expected = "1 of 1" },
-        .{ .query = "src/", .expected = "No results" },
+        .{ .drawn = "\"+/-\"", .query = "+/-", .expected = "1/1" },
+        .{ .query = "-", .expected = "1/1" },
+        .{ .drawn = "\"main.zig\"", .query = "main.zig", .expected = "1/1" },
+        .{ .query = "src/", .expected = "0/0" },
     };
     for (cases) |case| {
         var s: Screen = undefined;
@@ -451,7 +451,7 @@ test "timeline find: repeated occurrences have separate active and secondary tin
     try t.expectEqualStrings("One", try marked_text(&s, .ui, .text_selection));
     try t.expectEqualStrings("one", try marked_text(&s, .ui, .selection));
     try s.click("find_next");
-    try s.see("2 of 4");
+    try s.see("2/4");
     try t.expectEqualStrings("one", try marked_text(&s, .ui, .text_selection));
 }
 
@@ -461,7 +461,7 @@ test "timeline find: reveal opens the work group and scrolls to the matched outp
     defer s.deinit();
     try t.expect(std.mem.find(u8, s.renderer.recorded(), "at end") == null);
     try s.open("ONE at end");
-    try s.see("1 of 1");
+    try s.see("1/1");
     try s.see("role=mono color=muted \"ONE at end\"");
     // no reference test: app_tools.odin:705-718 (a tall output shows its end: the hit there
     // needs no Show all); `git grep -n tfind_out_line a0301b53d -- 'src/gui/*test*'` (none)
@@ -561,9 +561,24 @@ test "timeline find: a hit in the hidden start of a tall output shows the whole 
     try s.init(pixels, prefix ++ tall ++ "]}");
     defer s.deinit();
     try s.open("ONE at start");
-    try s.see("1 of 1");
+    try s.see("1/1");
     try s.see("role=mono color=muted \"ONE at start\"");
     try t.expect(s.app.view.output_full.isSet(1));
+}
+
+test "timeline find: pixel mode uses compact N/M counter and Aa case toggle filters hits" {
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ items ++ "]}");
+    defer s.deinit();
+    try s.open("One");
+    try s.see("1/4");
+    try t.expect(!s.app.view.find.index.case_sensitive);
+    try s.click("find_case");
+    try t.expect(s.app.view.find.index.case_sensitive);
+    try s.see("1/2");
+    try s.click("find_case");
+    try t.expect(!s.app.view.find.index.case_sensitive);
+    try s.see("1/4");
 }
 
 test "timeline find: a session switch forgets hits and cannot reopen the old output" {

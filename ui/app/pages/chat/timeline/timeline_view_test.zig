@@ -11088,3 +11088,41 @@ test "timeline scroll: Choices.exchange invalidates height caches and resets inl
     const saved_b = saved.bulk_diff_open.get(.{ .row = 3, .start = 4 });
     try testing.expectEqual(@as(?bool, false), saved_b);
 }
+
+test "timeline workbench v2: bulk diff Open Diff Dock resolves first patch_path safely" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 800 }, 1);
+    const pad: [1100]u8 = @splat('x');
+    const long_lua = "-- " ++ pad ++ "\nedit{path=\"first.zig\"}\n";
+    var json: std.Io.Writer.Allocating = .init(gpa);
+    defer json.deinit();
+    try json.writer.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"bulk"}},
+        \\ {"id":"c1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":
+    );
+    var jw: std.json.Stringify = .{ .writer = &json.writer };
+    try jw.write(long_lua);
+    try json.writer.writeAll(
+        \\},"output":"ok: true","x-ymir/call_id":"c1",
+        \\   "result":{"nestedCalls":{"calls":[
+        \\     {"id":"c1/1","name":"edit","status":"ok","arguments":{"path":"first.zig"},
+        \\      "details":{"patch":"@@ -1,2 +1,2 @@\n-old1\n+new1\n"}},
+        \\     {"id":"c1/2","name":"edit","status":"ok","arguments":{"path":"second.zig"},
+        \\      "details":{"patch":"@@ -1,2 +1,2 @@\n-old2\n+new2\n"}}
+        \\   ],"complete":true}}
+        \\ }}]}
+    );
+
+    try f.load(json.written());
+    f.view.groups_open.set(1);
+    f.view.set_open(1, true);
+    _ = try f.record();
+    try click(&f, try label_center(&try f.frame(), "Open Diff Dock ↗"));
+    const opened = f.view.take_source() orelse return error.ExpectedOpenedSource;
+    try testing.expectEqualStrings("first.zig", opened.path);
+    try testing.expectEqual(@as(u32, 1), opened.line);
+}

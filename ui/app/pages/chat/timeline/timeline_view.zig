@@ -10044,7 +10044,8 @@ fn draw_inline_diff_box(
     defer diff_scope.end(ctx);
 
     // Recover active file path & hunk line numbers from lines scrolled above `first` within `row`.
-    var file_path: []const u8 = first_line(row.subject);
+    const patch_first = first_patch_path(row.patch);
+    var file_path: []const u8 = if (patch_first.len > 0) patch_first else first_line(row.subject);
     var hunk_title: []const u8 = "";
     var old_ln: u32 = 1;
     var new_ln: u32 = 1;
@@ -10131,7 +10132,7 @@ fn draw_inline_diff_box(
                 div().at(@src()).w(.grow).overflow_x_hidden().items_center().child(cap_txt),
             );
 
-            if (file_path.len > 0) {
+            if (file_path.len > 0 and file_path.len <= view.source_bytes.len) {
                 const open_id = try ctx.make_id(@src(), .{ .number = diff_key });
                 const open_hit = try titan.element.interact(ctx, @src(), open_id, .{ .tab = null });
                 const open_bg = if (open_hit.hovered) tokens.hover else tokens.surface;
@@ -10190,7 +10191,13 @@ fn draw_inline_diff_box(
                     ctx.refresh(@src());
                 },
                 .open_dock => {
-                    try open_path(view, ctx, diff, diff_id, .{ .path = active_path, .line = 1 });
+                    const dock_path = if (patch_first.len > 0) patch_first else active_path;
+                    if (dock_path.len > 0 and dock_path.len <= view.source_bytes.len) {
+                        try open_path(view, ctx, diff, diff_id, .{
+                            .path = dock_path,
+                            .line = 1,
+                        });
+                    }
                 },
             }
             continue;
@@ -10328,12 +10335,13 @@ fn draw_inline_diff_box(
         const num_txt = std.mem.print(&num_buf, "{d}", .{ln_num}) catch "";
         var gtree = elements.open(ctx);
         defer gtree.close();
+        var gwrap = div().at(@src()).flex_row().w(.{ .fixed = gutter_w }).h(.grow).items_center();
         if (is_sel) {
-            try gtree.lower(ctx, kit.ScriptCard.selection_bar(tokens.diff_sel_bar));
+            gwrap = gwrap.child(kit.ScriptCard.selection_bar(tokens.diff_sel_bar));
         }
-        try gtree.lower(ctx, div().with_id(gutter_id).hit(gutter_hit)
+        gwrap = gwrap.child(div().with_id(gutter_id).hit(gutter_hit)
             .semantic(.button).accessible_label("Select diff line")
-            .w(.{ .fixed = if (is_sel) @max(1, gutter_w - 3) else gutter_w }).h(.grow).px(.xs)
+            .w(.grow).h(.grow).px(.xs)
             .justify_end().items_center()
             .border(.thin).border_color(.border).border_override(tokens.border_soft)
             .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
@@ -10341,7 +10349,7 @@ fn draw_inline_diff_box(
             .child(elements.text(num_txt).text_role(.mono)
             .text_color(if (is_sel) .accent_text else ln_color)
             .whitespace_nowrap()));
-
+        try gtree.lower(ctx, gwrap);
         const spans = code_of(view, ln, row);
         if (spans.len == 0) {
             if (from < text.len) {
@@ -15299,8 +15307,19 @@ fn patch_file_count(patch: []const u8) u32 {
     return count;
 }
 
-const PatchStats = struct { files: u32 = 0, add: u32 = 0, del: u32 = 0 };
+fn first_patch_path(patch: []const u8) []const u8 {
+    if (patch.len == 0) return "";
+    var lines: markdown.Lines = .init(patch, false);
+    while (lines.next()) |line| {
+        const bytes = lines.bytes(line);
+        if (patch_line_kind(bytes) == .patch_path and bytes.len > 1) {
+            return std.mem.trim(u8, bytes[1..], " \t\r");
+        }
+    }
+    return "";
+}
 
+const PatchStats = struct { files: u32 = 0, add: u32 = 0, del: u32 = 0 };
 fn patch_stats(patch: []const u8) PatchStats {
     var st: PatchStats = .{};
     var lines: markdown.Lines = .init(patch, false);
