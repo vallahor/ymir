@@ -3,6 +3,7 @@
 const std = @import("std");
 const titan = @import("titan");
 const ymir_client = @import("ymir_client");
+pub const visual_graph = @import("visual_graph.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -275,6 +276,8 @@ tier_filter: u32 = 0,
 form: ?Form = null,
 
 builder: Builder = .{},
+visual: visual_graph.VisualGraph = .{},
+visual_drives_source: bool = false,
 
 /// The newest first.
 runs: std.ArrayList(Run) = .empty,
@@ -302,6 +305,81 @@ pub fn deinit(studio: *Studio, gpa: Allocator) void {
 pub fn show(studio: *Studio) void {
     studio.open = true;
     studio.wanted.insert(.catalog);
+}
+/// Wave 3 hook: opens Workflows Studio directly on the `+ New Workflow` creation flow.
+pub fn open_new_workflow(studio: *Studio) void {
+    studio.show();
+    studio.visual.open_create();
+}
+
+/// Writes the current `visual` graph as valid `.zon` into `builder.source`.
+pub fn apply_visual_to_source(studio: *Studio, gpa: Allocator) error{OutOfMemory}!void {
+    const builder = &studio.builder;
+    if (builder.source.bytes.len == 0) {
+        builder.source.bytes = try gpa.alloc(u8, SOURCE_BYTES_MAX);
+    }
+    var zon_buf: [SOURCE_BYTES_MAX]u8 = undefined;
+    const zon = studio.visual.build_zon(builder.name.get(), &zon_buf);
+    builder.source.set(zon) catch return;
+    builder.source.caret_to = 0;
+    builder.loaded = true;
+    builder.format = .zon;
+    builder.replace_tier = null;
+    studio.visual_drives_source = true;
+}
+
+/// Creates a new workflow from the `+ New Workflow` creation flow and opens it in Builder.
+pub fn create_from_template(studio: *Studio, gpa: Allocator) error{OutOfMemory}!bool {
+    const raw_name = std.mem.trim(u8, studio.visual.create_name.get(), " \t");
+    if (!valid_name(raw_name)) {
+        studio.say(.danger, "Use letters, digits, _ and - (not starting with -) for the name", .{});
+        return false;
+    }
+    studio.visual.seed_template(
+        studio.visual.create_template,
+        studio.visual.create_desc.get(),
+        studio.visual.create_icon,
+    );
+    const builder = &studio.builder;
+    builder.name = .of(raw_name);
+    builder.opened = .of(raw_name);
+    builder.tier = if (studio.visual.create_tier == .bundled)
+        .project
+    else
+        studio.visual.create_tier;
+    builder.format = .zon;
+    builder.saved_version = 0;
+    try studio.apply_visual_to_source(gpa);
+    builder.validated_version = 0;
+    builder.validate_at_ms = 0;
+    studio.visual.create_open = false;
+    studio.select_tab(.builder);
+    studio.say(.success, "Created {s}.zon from {s} template", .{
+        raw_name,
+        studio.visual.create_template.label(),
+    });
+    return true;
+}
+
+/// Duplicates the currently loaded workflow as `<name>_copy` in the Project tier.
+pub fn duplicate_current(studio: *Studio, gpa: Allocator) error{OutOfMemory}!void {
+    const builder = &studio.builder;
+    if (!builder.loaded) return;
+    var name_buf: [NAME_BYTES_MAX]u8 = undefined;
+    const base = builder.name.get();
+    const copy_name = std.mem.print(&name_buf, "{s}_copy", .{
+        base[0..@min(base.len, NAME_BYTES_MAX - 5)],
+    }) catch "workflow_copy";
+    builder.name = .of(copy_name);
+    builder.opened = .of(copy_name);
+    builder.tier = .project;
+    builder.saved_version = 0;
+    if (studio.visual.stage_count > 0) {
+        try studio.apply_visual_to_source(gpa);
+    } else {
+        builder.source.version +%= 1;
+    }
+    studio.say(.success, "Duplicated as {s}.zon (unsaved)", .{copy_name});
 }
 
 pub fn select_tab(studio: *Studio, tab: StudioTab) void {
@@ -671,7 +749,13 @@ pub fn receive(
                 .catalog => Kept(wire.WorkflowCatalogResult).replace(&studio.catalog, kept),
                 .open => try studio.finish_open(gpa, kept),
                 .run => try studio.finish_run(gpa, kept, now_ms),
-                .validate => studio.builder.take_result(kept),
+                .validate => {
+                    studio.builder.take_result(kept);
+                    if (!studio.visual_drives_source) {
+                        if (studio.builder.graph()) |g| studio.visual.sync_from_wire(g);
+                    }
+                    studio.visual_drives_source = false;
+                },
                 .save => studio.finish_save(kept),
                 .start => studio.finish_start(kept),
                 .control => studio.finish_control(kept),
@@ -749,6 +833,12 @@ fn finish_open(
         .diagnostics = file.diagnostics,
         .graph = file.graph,
     } });
+    studio.visual_drives_source = false;
+    if (builder.graph()) |g| {
+        studio.visual.sync_from_wire(g);
+    } else {
+        studio.visual.stage_count = 0;
+    }
 }
 
 fn finish_save(studio: *Studio, kept: Kept(wire.WorkflowSaveResult)) void {

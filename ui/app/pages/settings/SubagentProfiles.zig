@@ -4,6 +4,7 @@ const SubagentProfiles = @This();
 const std = @import("std");
 const titan = @import("titan");
 const controls = @import("settings_controls.zig");
+const icon_picker = @import("icon_picker.zig");
 const RenameField = titan.components.RenameField;
 const SectionHeader = titan.components.SectionHeader;
 const SettingsRow = titan.components.SettingsRow;
@@ -91,6 +92,8 @@ deleting: bool = false,
 name_bytes: [NAME_BYTES_MAX]u8 = undefined,
 name_len: u32 = 0,
 two_lines: bool = false,
+profile_icons: [model.PROFILES_MAX]icon_picker.Choice = @splat(.inherit),
+icon_picker_state: icon_picker.State = .{},
 
 pub fn init(gpa: Allocator) SubagentProfiles {
     return .{ .config = .init(gpa) };
@@ -284,6 +287,7 @@ fn draw_profiles_section(
 
     try profiles.pills(ctx, narrow);
     try profiles.profile_actions(ctx);
+    try profiles.draw_profile_icon_row(ctx);
     if (profiles.renaming) try profiles.rename_row(ctx);
 
     try profiles.scope_rows(ctx, options);
@@ -298,6 +302,29 @@ fn draw_profiles_section(
 
     try profiles.auto_fallback_row(ctx);
     try profiles.draw_route_map(ctx, status);
+}
+fn draw_profile_icon_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
+    if (ctx.metrics.unit != .pixel) return;
+    const selected = @backingInt(profiles.selected);
+    if (selected >= profiles.profile_icons.len) return;
+    const row = try SettingsRow.new("Profile agent icon")
+        .description("Optional icon override shown for this profile in chat and workflows")
+        .dirty(!profiles.profile_icons[selected].eql(.inherit))
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
+    if (row.reset) {
+        profiles.profile_icons[selected] = .inherit;
+        profiles.icon_picker_state.open = false;
+        ctx.refresh(@src());
+    }
+    const icon_ptr = &profiles.profile_icons[selected];
+    _ = try icon_picker.draw(ctx, @src(), icon_ptr, &profiles.icon_picker_state, .{
+        .tag = "subagent_profile_icon",
+        .allow_inherit = true,
+        .inherit_label = "Inherit role icon",
+        .title = "Profile agent icon",
+        .compact = true,
+    });
 }
 
 fn pills(profiles: *SubagentProfiles, ctx: *Context, narrow: bool) Error!void {

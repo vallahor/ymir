@@ -521,3 +521,45 @@ test "workflows: a gate answer goes over the link and its reply comes back" {
     try testing.expect(!studio.busy(.run));
     try testing.expect(std.mem.startsWith(u8, studio.notice.text.get(), "Could not read the run"));
 }
+test "workflows studio v2: sidebar, creation flow, lanes board, inspector, live zon" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+    try screen.open(.catalog);
+    try screen.answer(.catalog, CATALOG);
+
+    // Workflows sidebar rail + `+ New` creation flow
+    try testing.expect(screen.has("workflows_sidebar"));
+    try testing.expect(screen.has("workflows_new_btn"));
+    try screen.click("workflows_new_btn");
+    try testing.expect(studio.visual.create_open);
+    try testing.expect(screen.has("workflows_create_panel"));
+
+    // Pick Fanout template and create workflow
+    try screen.click("workflows_tpl_fanout");
+    try testing.expectEqual(.fanout, studio.visual.create_template);
+    try screen.click("workflows_create_submit");
+    try testing.expect(!studio.visual.create_open);
+    try testing.expectEqual(.builder, studio.tab);
+    try testing.expect(studio.builder.loaded);
+    try testing.expectEqual(@as(usize, 3), studio.visual.stage_count);
+
+    // Visual board, validation banner, stage inspector, and live .zon pane all render
+    try testing.expect(screen.has("workflows_board"));
+    try testing.expect(screen.has("workflows_validation_banner"));
+    try testing.expect(screen.has("workflows_inspector"));
+    try testing.expect(screen.has("workflows_zon_pane"));
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".id = \"workers\"") != null);
+
+    // Add a Gate stage and verify live .zon updates
+    try screen.click("workflows_add_gate");
+    try testing.expectEqual(@as(usize, 4), studio.visual.stage_count);
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".kind = .gate") != null);
+
+    // Zoom controls update zoom percentage and Fit resets to 100%
+    try screen.click("workflows_zoom_in");
+    try testing.expectEqual(@as(u16, 110), studio.visual.zoom_pct);
+    try screen.click("workflows_zoom_fit");
+    try testing.expectEqual(@as(u16, 100), studio.visual.zoom_pct);
+}

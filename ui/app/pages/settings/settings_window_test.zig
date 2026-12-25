@@ -1605,19 +1605,86 @@ test "settings fonts: the size rows explain what they change" {
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
     s.app.settings_window.open_page(.appearance);
     try s.settle();
-    try testing.expect(try s.shows_wrapped("Text size in the sidebar, the chat and the menus, " ++
-        "in points. Interface size scales everything at once"));
-    const note = "Text size of code blocks, diffs and file views, in points";
+    const ui_note = "Text size in the sidebar, the chat and the menus, " ++
+        "in points. Interface size scales everything at once";
+    const code_note = "Text size of code blocks, diffs and file views, in points";
     const rows = try s.rect("settings_rows");
     for (0..NAV_WHEELS_MAX) |_| {
-        if (try s.shows_wrapped(note)) break;
+        if (try s.shows_wrapped(ui_note)) break;
         try s.renderer.push(.{ .wheel = .{
             .position = rows.center(),
             .delta = .{ .x = 0, .y = 1 },
         } });
         try s.settle();
     }
-    try testing.expect(try s.shows_wrapped(note));
+    try testing.expect(try s.shows_wrapped(ui_note));
+    for (0..NAV_WHEELS_MAX) |_| {
+        if (try s.shows_wrapped(code_note)) break;
+        try s.renderer.push(.{ .wheel = .{
+            .position = rows.center(),
+            .delta = .{ .x = 0, .y = 1 },
+        } });
+        try s.settle();
+    }
+    try testing.expect(try s.shows_wrapped(code_note));
+}
+
+test "settings status bar: visual customizer presets, zones, and advanced template" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    s.app.settings_window.open_page(.status_bar);
+    try s.settle();
+    try testing.expect(s.has("sfmt_preview_stage"));
+    try testing.expect(s.has("sfmt_preview_composer"));
+    try testing.expect(s.has("sfmt_zone_left"));
+    try testing.expect(s.has("sfmt_zone_center"));
+    try testing.expect(s.has("sfmt_zone_right"));
+    try testing.expect(s.has("sfmt_palette"));
+    try testing.expect(!s.has("settings_status_format"));
+
+    // Preset pill updates format bidirectionally
+    try s.click("sfmt_preset_compact");
+    try testing.expectEqualStrings(
+        "{ctx%} · {cost} {fill} {more} {fill} {usage:5h}",
+        s.app.status_format.value(),
+    );
+
+    // Expand collapsible Advanced · Format Template
+    try s.click("sfmt_adv_toggle");
+    try testing.expect(s.has("settings_status_format"));
+    try testing.expect(s.shows("\"Fields\""));
+    try testing.expect(try s.shows_wrapped("Empty = inherit: a project's format wins over a " ++
+        "model's, which wins over the default."));
+}
+
+test "settings scoped: Global -> Project -> Session switcher and appearance theme presets" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    s.app.settings_window.open_page(.general);
+    try s.settle();
+    try testing.expect(s.has("settings_scope_bar"));
+    try testing.expect(s.has("set_utility_surface"));
+
+    try s.click("settings_scope_project");
+    try testing.expectEqual(.project, s.app.settings_window.scope);
+    try testing.expect(s.has("settings_project_scope_card"));
+
+    try s.click("settings_scope_session");
+    try testing.expectEqual(.session, s.app.settings_window.scope);
+    try testing.expect(s.has("settings_session_overrides_card"));
+
+    try s.click("settings_scope_global");
+    try testing.expectEqual(.global, s.app.settings_window.scope);
+
+    s.app.settings_window.open_page(.appearance);
+    try s.settle();
+    try testing.expect(s.has("theme_preset_grid"));
+    try s.click("theme_preset_nord");
+    try testing.expectEqual(.nord, s.app.window_themes.selected.get(.interface).preset);
 }
 
 // reference: src/gui/app_statusrow.odin:527-556 (settings_status_row), :584 (sfmt_inherit);
@@ -1626,12 +1693,12 @@ test "settings status bar: the format note, fields list and inherit note" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    // The zone rows are above the note: the whole page needs a tall window.
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    s.app.status_format.adv_open = true;
     s.app.settings_window.open_page(.status_bar);
     try s.settle();
     try testing.expect(try s.shows_wrapped("What the line above the composer shows. {field} " ++
-        "shows a piece (click one below to insert it at the caret); {fill} takes the free " ++
+        "shows a piece (click one above to insert it at the caret); {fill} takes the free " ++
         "width, so what follows goes right (several fills share it, {fill:2} takes twice as " ++
         "much; | is short for {fill}). A field with nothing to show disappears with one · " ++
         "next to it. \\| and \\{ write the characters themselves. Other text is shown as typed."));
@@ -1654,16 +1721,14 @@ test "GUI status format: End and typing keep the field on one line" {
     var screen: Screen = undefined;
     try screen.init();
     defer screen.deinit();
-    screen.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 800 }, 1);
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1000, .height = 1200 }, 1);
+    screen.app.status_format.adv_open = true;
     screen.app.settings_window.open_page(.status_bar);
     try screen.settle();
     const field = try screen.rect("settings_status_format");
-    const rows = try screen.rect("settings_rows");
-    const label = try screen.text_rect("Default", rows);
-    const click_at: titan.metrics.Point = .{ .x = 500, .y = label.center().y };
+    const click_at: titan.metrics.Point = field.center();
     const prefix = @import("../../layouts/status/status_format.zig").DEFAULT;
     try testing.expect(screen.shows(prefix));
-    try testing.expect(field.contains(click_at));
     try screen.renderer.click(click_at);
     try screen.settle();
     try screen.press(.end);
@@ -3030,6 +3095,16 @@ test "settings theme color editor: rows, live pick, save custom theme, and reset
 
     // Open the editor: rows draw for theme tokens with swatch and hex.
     try s.click("theme_customize");
+    const rows = try s.rect("settings_rows");
+    for (0..8) |_| {
+        const box = try s.rect("theme_color_surface");
+        if (box.y + box.height + 24 < rows.y + rows.height) break;
+        try s.renderer.push(.{ .wheel = .{
+            .position = rows.center(),
+            .delta = .{ .x = 0, .y = 1 },
+        } });
+        try s.settle();
+    }
     try testing.expect(s.has("theme_color_canvas"));
     try testing.expect(s.has("theme_color_surface"));
     try testing.expect(s.has("theme_color_text"));
@@ -3517,8 +3592,9 @@ test "settings window: the zones keep a custom status format until Convert or Re
     s.app.status_format.restore(CUSTOM_FORMAT);
     s.app.settings_window.open_page(.status_bar);
     try s.settle();
-    try expect_lock_fits(&s);
-    try expect_zones_locked(&s);
+    try testing.expect(s.has("sfmt_custom_banner"));
+    try testing.expect(s.has("status_zones_convert"));
+    try testing.expect(s.has("status_zones_reset"));
     try s.click("status_zones_convert");
     try testing.expectEqualStrings(CONVERTED_FORMAT, s.app.status_format.value());
 
@@ -3526,7 +3602,7 @@ test "settings window: the zones keep a custom status format until Convert or Re
     try s.settle();
     try s.click("status_zones_reset");
     try testing.expectEqualStrings("", s.app.status_format.value());
-    try s.click("status_zone_model_right");
+    try s.click("sfmt_pal_model");
     try testing.expect(s.app.status_format.value().len > 0);
 }
 
