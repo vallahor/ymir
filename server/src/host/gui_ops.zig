@@ -760,7 +760,7 @@ pub fn serve_worktree_merge(
     });
 }
 
-fn resolve_project_root(h: *Host, project_id: ?[]const u8, known: ?u32) ?[]const u8 {
+pub fn resolve_project_root(h: *Host, project_id: ?[]const u8, known: ?u32) ?[]const u8 {
     const from_id = if (project_id) |pid| host.project_of_id(h, pid) else null;
     const project_index = known orelse from_id orelse return null;
     return h.projects.items[project_index].root;
@@ -1350,7 +1350,7 @@ fn first_worktree_path(porcelain: []const u8) ?[]const u8 {
     return null;
 }
 
-fn reply_json(comptime T: type, h: *Host, ref: Ref, id: []const u8, value: T) void {
+pub fn reply_json(comptime T: type, h: *Host, ref: Ref, id: []const u8, value: T) void {
     const arena = h.arena.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
     codec.encode(&out.writer, value) catch {

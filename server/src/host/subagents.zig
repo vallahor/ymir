@@ -17,6 +17,7 @@ const db_module = @import("../subagent/db.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 const git_exec = @import("../subagent/git_exec.zig");
 const inbox = @import("inbox.zig");
+const workflows = @import("workflows.zig");
 const requests = @import("../subagent/requests.zig");
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const Prep = @import("../subagent/prep.zig");
@@ -623,7 +624,7 @@ fn owns_request_sender(context: *const anyopaque, sender: []const u8, run: []con
 
 /// Answers the open requests and wakes the runs whose mail came. A request may decide a
 /// cleanup: the trees are checked again at once.
-fn serve(project: *Project) void {
+pub fn serve(project: *Project) void {
     const owner_filter: ?db_module.RequestOwnerFilter = if (is_alone(project.h, project))
         null
     else
@@ -886,6 +887,17 @@ pub fn project_of_session(h: *Host, session: []const u8) ?u32 {
 
 pub const StartError = error{NoSubagents} || std.mem.Allocator.Error || Scheduler.Error;
 
+/// A new run id, written in `buffer`.
+pub fn new_run_id(h: *Host, buffer: *[19]u8) []const u8 {
+    var bytes: [8]u8 = undefined;
+    h.io.random(&bytes);
+    return std.mem.print(
+        buffer,
+        "yw_{x:0>16}",
+        .{std.mem.readInt(u64, &bytes, .little)},
+    ) catch unreachable;
+}
+
 /// Admits a run that session `session` starts with `task` (and `model`; empty: the default)
 /// in project `index`. The run id goes in `buffer`. `NoSubagents`: the project has no subagents.
 pub fn start_run(
@@ -901,13 +913,7 @@ pub fn start_run(
 ) StartError![]const u8 {
     if (!open(h, index, .create)) return error.NoSubagents;
     const project = &h.subagents[index];
-    var bytes: [8]u8 = undefined;
-    h.io.random(&bytes);
-    const run_id = std.mem.print(
-        buffer,
-        "yw_{x:0>16}",
-        .{std.mem.readInt(u64, &bytes, .little)},
-    ) catch unreachable;
+    const run_id = new_run_id(h, buffer);
     var run: Run = .{ .plan = plan, .step = step };
     // The scheduler takes the run, on an error too (a run it took then ends failed with cause
     // start); before that, it is freed here.
@@ -976,10 +982,17 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     const arena = arena_state.allocator();
     const depth = depth_in_actor(&project.scheduler.actor, run);
     const plan_summary = load_project_plan_summary(h, arena, run.plan, run.step);
-    const workflow = if (run.role == .workflow)
+    var workflow = if (run.role == .workflow)
         subagent_info.load_workflow_for_run(arena, project.db, run) catch null
     else
         null;
+    if (run.role == .workflow) {
+        if (workflow == null) workflow = .{};
+        workflow.?.graph = workflows.snapshot_of(arena, project, run) catch |err| none: {
+            std.log.warn("subagents: the graph of {s} was not read: {t}", .{ run.id, err });
+            break :none null;
+        };
+    }
     const data: protocol.SubagentUpdatedData =
         subagent_info.from_run(arena, run, depth, plan_summary, workflow);
     if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
@@ -1043,10 +1056,10 @@ fn load_project_plan_summary(
 pub const Action = enum { cancel, pause, @"resume", discard };
 
 /// The run of a subagent session: its project and its index in that project's scheduler.
-const Found = struct { project: u32, index: u32 };
+pub const Found = struct { project: u32, index: u32 };
 
 /// The run whose id is `id`. A project that is not open opens when it has the run's folder.
-fn find_run(h: *Host, id: []const u8) ?Found {
+pub fn find_run(h: *Host, id: []const u8) ?Found {
     const count = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
@@ -1062,7 +1075,7 @@ fn find_run(h: *Host, id: []const u8) ?Found {
 }
 
 /// The run whose id is `id` for a resume: also an ended run that no entry holds.
-fn find_run_for_resume(h: *Host, id: []const u8) ?Found {
+pub fn find_run_for_resume(h: *Host, id: []const u8) ?Found {
     const count = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
@@ -1131,7 +1144,7 @@ fn read_subagents(
 
 /// Finds a run across projects, opening any project that has a `project.db` so cleanup works
 /// even when the run's scratch folder was removed before restart.
-fn find_run_for_cleanup(h: *Host, id: []const u8) ?Found {
+pub fn find_run_for_cleanup(h: *Host, id: []const u8) ?Found {
     if (find_run(h, id)) |found| return found;
     const count = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
@@ -1412,7 +1425,7 @@ pub fn serve_action(
 }
 
 /// Sends `action` on run `index` to the scheduler. Returns why it does not apply, or null.
-fn act(
+pub fn act(
     project: *Project,
     index: u32,
     action: Action,
@@ -1530,7 +1543,7 @@ fn proc_free(h: *Host, proc: *Proc) void {
 }
 
 /// Starts the asked subagent runners, then ends the ones whose start failed.
-fn start_pending(h: *Host) void {
+pub fn start_pending(h: *Host) void {
     var pass: u32 = 0;
     while (pass < START_PASSES) : (pass += 1) {
         var any = false;

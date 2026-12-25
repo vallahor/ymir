@@ -6045,6 +6045,343 @@ test "host worktree lifecycle: base_ref, list, branches, remove guardrail, and m
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
 }
+const WORKFLOW_SOURCE =
+    \\.{
+    \\    .description = "One question",
+    \\    .inputs = .{.{ .name = "task", .required = true }},
+    \\    .stages = .{
+    \\        .{
+    \\            .id = "ask",
+    \\            .kind = .gate,
+    \\            .question = "Ship it?",
+    \\            .options = .{ "ship", "stop" },
+    \\        },
+    \\    },
+    \\}
+    \\
+;
+
+/// One client of a host that serves the `workflow/*` methods.
+const WorkflowClient = struct {
+    line: LineIn,
+    arena: std.mem.Allocator,
+    next_id: u32 = 10,
+
+    fn request(client: *WorkflowClient, method: protocol.WorkflowMethod, params: []const u8) ![]u8 {
+        const buffer = try client.arena.alloc(u8, params.len + 256);
+        client.next_id += 1;
+        const name = @tagName(method);
+        const reply = try send_request(&client.line, buffer, client.next_id, name, params);
+        return client.arena.dupe(u8, reply);
+    }
+
+    fn ok(
+        client: *WorkflowClient,
+        comptime T: type,
+        method: protocol.WorkflowMethod,
+        params: []const u8,
+    ) !T {
+        const reply = try client.request(method, params);
+        const result = result_of(reply) catch |err| {
+            std.debug.print("{s}\n", .{reply});
+            return err;
+        };
+        return codec.decode(T, client.arena, result, null);
+    }
+
+    fn refused(
+        client: *WorkflowClient,
+        method: protocol.WorkflowMethod,
+        params: []const u8,
+        text: []const u8,
+    ) !void {
+        const reply = try client.request(method, params);
+        const failed = std.mem.find(u8, reply, "\"error\":") != null;
+        if (failed and std.mem.find(u8, reply, text) != null) return;
+        std.debug.print("expected \"{s}\" in {s}\n", .{ text, reply });
+        return error.OtherRefusal;
+    }
+
+    fn control(
+        client: *WorkflowClient,
+        run_id: []const u8,
+        action: protocol.WorkflowControlAction,
+    ) !protocol.WorkflowControlResult {
+        return client.ok(
+            protocol.WorkflowControlResult,
+            .@"workflow/control",
+            try client.arena.print(
+                "{{\"run_id\":\"{s}\",\"action\":\"{t}\"}}",
+                .{ run_id, action },
+            ),
+        );
+    }
+
+    /// Reads the snapshot of a run until it has `state`.
+    fn wait_state(
+        client: *WorkflowClient,
+        run_id: []const u8,
+        state: protocol.WorkflowRunState,
+    ) !protocol.WorkflowGraphSnapshot {
+        const reads_max = 500;
+        const params = try client.arena.print("{{\"run_id\":\"{s}\"}}", .{run_id});
+        var last: protocol.WorkflowRunState = .queued;
+        for (0..reads_max) |_| {
+            const got = try client.ok(protocol.WorkflowGetResult, .@"workflow/get", params);
+            last = got.snapshot.?.state;
+            if (last == state) return got.snapshot.?;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        std.debug.print("expected {t}, last {t}\n", .{ state, last });
+        return error.OtherState;
+    }
+};
+
+test "host workflow: the six methods list, check, save, start and control a workflow" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const base = try @import("safe_root").create_host_root(arena, io);
+    defer cwd.deleteTree(io, base) catch |err| {
+        std.log.warn("cannot remove workflow test folder: {t}", .{err});
+    };
+    const root = try paths.real_path(arena, io, base);
+    const home = try paths.join(arena, .native, &.{ root, "home" });
+    try cwd.createDirPath(io, home);
+    const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
+    try cwd.createDirPath(io, records_dir);
+    const resolved = try project.resolve(arena, io, root, true);
+    const project_files = try paths.join(arena, .native, &.{ root, ".ymir", "workflows" });
+    try cwd.createDirPath(io, project_files);
+    try cwd.writeFile(io, .{
+        .sub_path = try paths.join(arena, .native, &.{ project_files, "broken.zon" }),
+        .data = ".{ .stages = ",
+    });
+    {
+        const s_db = try session_module.db_path(arena, root, SESSION);
+        var writer = try session_module.Writer.open(gpa, io, s_db, SESSION, 1);
+        writer.close();
+    }
+    try host.records.write_subagent_roots(io, records_dir, &.{root});
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 2_000 };
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .home = home,
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .subagent_exe = "/usr/bin/true",
+        .records_dir = records_dir,
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: WorkflowClient = .{
+        .line = .{ .fd = try unix_socket.connect(socket_path) },
+        .arena = arena,
+    };
+    defer host.fd_module.close(client.line.fd);
+    var line: [256]u8 = undefined;
+    const hello = "{\"protocol_version\":1}";
+    _ = try result_of(try send_request(&client.line, &line, 1, "initialize", hello));
+    try client.line.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // validate: a graph, or the place and the text of each fault.
+    const source = try std.json.Stringify.valueAlloc(arena, WORKFLOW_SOURCE, .{});
+    const valid = try client.ok(
+        protocol.WorkflowValidateResult,
+        .@"workflow/validate",
+        try arena.print("{{\"project\":\"{s}\",\"source\":{s}}}", .{ resolved.id, source }),
+    );
+    try testing.expect(valid.ok);
+    try testing.expectEqualStrings("ask", valid.graph.?.entry);
+    try testing.expectEqual(0, valid.diagnostics.len);
+    const faulty = try client.ok(
+        protocol.WorkflowValidateResult,
+        .@"workflow/validate",
+        "{\"source\":\".{\\n    .stages = 5,\\n}\"}",
+    );
+    try testing.expect(!faulty.ok);
+    try testing.expect(faulty.graph == null);
+    try testing.expectEqual(2, faulty.diagnostics[0].line);
+    try testing.expect(faulty.diagnostics[0].message.len > 0);
+
+    // save: only a safe name in the project or in the home folder.
+    const save = "{{\"project\":\"{s}\",\"name\":\"{s}\",\"tier\":\"{t}\",\"source\":{s}}}";
+    const Tier = protocol.WorkflowTier;
+    for ([_]struct { []const u8, Tier, []const u8 }{
+        .{ "../ship", .project, "name" },
+        .{ "a/b", .user, "name" },
+        .{ "ship", .bundled, "bundled" },
+    }) |case| try client.refused(
+        .@"workflow/save",
+        try arena.print(save, .{ resolved.id, case[0], case[1], source }),
+        case[2],
+    );
+    for ([_]Tier{ .project, .user }) |tier| {
+        const saved = try client.ok(
+            protocol.WorkflowSaveResult,
+            .@"workflow/save",
+            try arena.print(save, .{ resolved.id, "ship", tier, source }),
+        );
+        try testing.expect(saved.saved);
+        const folder = if (tier == .user) home else root;
+        const path = try paths.join(arena, .native, &.{ folder, ".ymir", "workflows", "ship.zon" });
+        const written = try cwd.readFileAlloc(io, path, arena, .limited(4096));
+        try testing.expectEqualStrings(WORKFLOW_SOURCE, written);
+    }
+
+    // catalog: the saved files, the bundled ones, and the broken file with its fault.
+    const catalog = try client.ok(
+        protocol.WorkflowCatalogResult,
+        .@"workflow/catalog",
+        try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id}),
+    );
+    var tiers: std.EnumSet(Tier) = .empty;
+    var broken = false;
+    for (catalog.workflows) |entry| {
+        tiers.insert(entry.tier);
+        if (!std.mem.eql(u8, entry.name, "broken")) continue;
+        broken = true;
+        try testing.expect(entry.parse_error != null);
+    }
+    try testing.expect(broken);
+    try testing.expect(tiers.contains(.project) and tiers.contains(.bundled));
+
+    // get: the source and the graph of one tier.
+    const got = try client.ok(
+        protocol.WorkflowGetResult,
+        .@"workflow/get",
+        try arena.print(
+            "{{\"project\":\"{s}\",\"name\":\"ship\",\"tier\":\"user\"}}",
+            .{resolved.id},
+        ),
+    );
+    try testing.expectEqual(.user, got.tier.?);
+    try testing.expectEqualStrings(WORKFLOW_SOURCE, got.source);
+    try testing.expectEqual(.gate, got.graph.?.stages[0].kind);
+    try testing.expect(got.graph.?.inputs[0].required);
+    try client.refused(.@"workflow/get", "{\"name\":\"no_such_one\"}", "no such workflow");
+    try client.refused(.@"workflow/get", "{}", "exactly one");
+
+    // start: the contract of the workflow decides on the args.
+    try client.refused(
+        .@"workflow/start",
+        "{\"session\":\"s_1\",\"name\":\"ship\"}",
+        "task",
+    );
+    try client.refused(
+        .@"workflow/start",
+        "{\"session\":\"s_1\",\"name\":\"ship\",\"args\":{\"task\":\"x\"}," ++
+            "\"context\":[{\"key\":\"a\",\"path\":\"../secret\"}]}",
+        "outside the project",
+    );
+    const started = try client.ok(
+        protocol.WorkflowStartResult,
+        .@"workflow/start",
+        "{\"session\":\"s_1\",\"name\":\"ship\",\"args\":{\"task\":\"send it\"}," ++
+            "\"context\":[{\"key\":\"note\",\"value\":{\"a\":1}}]}",
+    );
+    const run_id = started.run_id;
+    const asks = try client.wait_state(run_id, .sleeping);
+    try testing.expectEqualStrings("ship", asks.workflow_name);
+    try testing.expectEqualStrings("ask", asks.active_stage);
+    try testing.expectEqual(.waiting, asks.stages[0].state);
+    try testing.expectEqualStrings("Ship it?", asks.pending_gate.?.question);
+    try testing.expectEqualStrings("ask", asks.pending_gate.?.stage_id);
+
+    // control: pause, resume and patch keep the question open.
+    _ = try client.control(run_id, .pause);
+    _ = try client.wait_state(run_id, .paused);
+    _ = try client.control(run_id, .@"resume");
+    _ = try client.wait_state(run_id, .sleeping);
+    try client.refused(
+        .@"workflow/control",
+        try arena.print("{{\"run_id\":\"{s}\",\"action\":\"patch\"}}", .{run_id}),
+        "code",
+    );
+    try client.refused(
+        .@"workflow/control",
+        try arena.print(
+            "{{\"run_id\":\"{s}\",\"action\":\"patch\",\"code\":\".{{ .stages = \"}}",
+            .{run_id},
+        ),
+        "invalid_params",
+    );
+    _ = try client.ok(
+        protocol.WorkflowControlResult,
+        .@"workflow/control",
+        try arena.print(
+            "{{\"run_id\":\"{s}\",\"action\":\"patch\",\"code\":{s}}}",
+            .{ run_id, source },
+        ),
+    );
+    _ = try client.wait_state(run_id, .sleeping);
+    try client.refused(
+        .@"workflow/control",
+        try arena.print(
+            "{{\"run_id\":\"{s}\",\"action\":\"reject_gate\",\"note\":\"ship\"}}",
+            .{run_id},
+        ),
+        "approves this gate",
+    );
+
+    // The answer of the person wakes the run, and the gate takes it.
+    const approved = try client.control(run_id, .approve_gate);
+    try testing.expectEqual(.approve_gate, approved.action);
+    const ended = try client.wait_state(run_id, .done);
+    try testing.expect(ended.pending_gate == null);
+    try testing.expectEqual(.done, ended.stages[0].state);
+    try client.refused(
+        .@"workflow/control",
+        try arena.print("{{\"run_id\":\"{s}\",\"action\":\"approve_gate\"}}", .{run_id}),
+        "ended",
+    );
+    _ = try client.control(run_id, .cleanup);
+    const rejected = try client.ok(
+        protocol.WorkflowStartResult,
+        .@"workflow/start",
+        "{\"session\":\"s_1\",\"name\":\"ship\",\"args\":{\"task\":\"send more\"}}",
+    );
+    _ = try client.wait_state(rejected.run_id, .sleeping);
+    _ = try client.control(rejected.run_id, .reject_gate);
+    const blocked = try client.wait_state(rejected.run_id, .done);
+    try testing.expectEqual(.failed, blocked.stages[0].state);
+
+    // An inline source starts too; cancel ends its run.
+    const inline_run = try client.ok(
+        protocol.WorkflowStartResult,
+        .@"workflow/start",
+        try arena.print(
+            "{{\"session\":\"s_1\",\"source\":{s},\"args\":{{\"task\":\"again\"}}}}",
+            .{source},
+        ),
+    );
+    _ = try client.wait_state(inline_run.run_id, .sleeping);
+    _ = try client.control(inline_run.run_id, .cancel);
+    _ = try client.wait_state(inline_run.run_id, .cancelled);
+    try client.refused(
+        .@"workflow/control",
+        "{\"run_id\":\"yw_none\",\"action\":\"pause\"}",
+        "no such workflow run",
+    );
+}
 test "host: session/create always starts on ymir and ignores driver and backend" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

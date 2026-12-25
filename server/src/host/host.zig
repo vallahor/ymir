@@ -42,6 +42,7 @@ pub const runners = @import("runners.zig");
 pub const work = @import("work.zig");
 pub const records = @import("records.zig");
 pub const subagents = @import("subagents.zig");
+const workflows = @import("workflows.zig");
 pub const session_index = @import("session_index.zig");
 const inbox = @import("inbox.zig");
 const plans = @import("plans.zig");
@@ -1426,6 +1427,23 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
     }
     if (index == .@"plan/read") return plans.serve(h, ref, id, params, known);
     if (index) |host_index| switch (host_index) {
+        inline .@"workflow/catalog",
+        .@"workflow/get",
+        .@"workflow/validate",
+        .@"workflow/save",
+        .@"workflow/start",
+        .@"workflow/control",
+        => |tag| {
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+            return workflows.serve(
+                h,
+                ref,
+                id,
+                @field(protocol.WorkflowMethod, @tagName(tag)),
+                raw,
+                known,
+            );
+        },
         .@"x-ymir/session/trash",
         .@"x-ymir/session/untrash",
         .@"x-ymir/session/reload",

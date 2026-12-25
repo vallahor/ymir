@@ -259,6 +259,18 @@ pub fn parse_and_compile_with_callbacks(
     display_path: []const u8,
     callbacks_lua: ?[]const u8,
 ) error{OutOfMemory}!CompileResult {
+    var place: Place = .{};
+    return compile_at(gpa, source, display_path, callbacks_lua, &place);
+}
+
+/// The body of `parse_and_compile`; on `.invalid`, `place` names the field with the fault.
+fn compile_at(
+    gpa: Allocator,
+    source: []const u8,
+    display_path: []const u8,
+    callbacks_lua: ?[]const u8,
+    place: *Place,
+) error{OutOfMemory}!CompileResult {
     assert(display_path.len > 0);
     var parse_arena: std.heap.ArenaAllocator = .init(gpa);
     defer parse_arena.deinit();
@@ -269,6 +281,7 @@ pub fn parse_and_compile_with_callbacks(
         .invalid => |msg| return .{ .invalid = msg },
     };
 
+    place.* = .{ .field = "callbacks" };
     if (spec.callbacks != null and callbacks_lua == null) {
         const msg = try std.fmt.allocPrint(
             gpa,
@@ -289,7 +302,7 @@ pub fn parse_and_compile_with_callbacks(
         }
     }
 
-    if (try validate_spec(gpa, spec)) |err_msg| {
+    if (try validate_spec(gpa, spec, place)) |err_msg| {
         return .{ .invalid = err_msg };
     }
 
@@ -312,7 +325,8 @@ pub fn parse_meta(
         .ok => |s| s,
         .invalid => |msg| return .{ .invalid = msg },
     };
-    if (try validate_spec(gpa, spec)) |err_msg| {
+    var place: Place = .{};
+    if (try validate_spec(gpa, spec, &place)) |err_msg| {
         return .{ .invalid = err_msg };
     }
 
@@ -436,7 +450,143 @@ pub fn parse_spec(
     return .{ .ok = spec };
 }
 
-fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
+/// One fault of a `.zon` source: the first byte of `field` (1-based), or of its stage when the
+/// field is absent. `line` 0: the fault has no place.
+pub const Diagnostic = struct {
+    line: u32 = 0,
+    col: u32 = 0,
+    field: []const u8 = "",
+    message: []const u8,
+};
+
+pub const CheckResult = union(enum) {
+    /// `code` is the Lua that the workflow runs.
+    ok: struct { spec: WorkflowSpec, code: []const u8 },
+    invalid: []const Diagnostic,
+};
+
+/// Parses and compiles `source` and starts nothing. The result, and the spec in it, live in
+/// `arena`.
+pub fn check_source(
+    arena: Allocator,
+    source: []const u8,
+    display_path: []const u8,
+    callbacks_lua: ?[]const u8,
+) error{OutOfMemory}!CheckResult {
+    if (std.mem.findScalar(u8, source, 0) != null) {
+        return invalid_at(arena, .{ .message = "NUL byte in .zon source" });
+    }
+    const source_z = try arena.dupeSentinel(u8, source, 0);
+    var faults: std.zon.parse.Diagnostics = undefined;
+    const spec = std.zon.parse.fromSlice(WorkflowSpec, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = source_z,
+        .diagnostics = &faults,
+        .ignore_unknown_fields = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => {
+            const out = try arena.alloc(Diagnostic, faults.errors.len);
+            for (out, faults.errors) |*item, fault| item.* = .{
+                .line = @intCast(fault.loc.line + 1),
+                .col = @intCast(fault.loc.column + 1),
+                .field = field_on_line(source_z, fault.loc.line_start, fault.loc.column),
+                .message = fault.msg,
+            };
+            return .{ .invalid = out };
+        },
+    };
+    var place: Place = .{};
+    const result = try compile_at(arena, source, display_path, callbacks_lua, &place);
+    const message = switch (result) {
+        .ok => |code| return .{ .ok = .{ .spec = spec, .code = code } },
+        .invalid => |text| text,
+    };
+    const offset = place.offset(source_z);
+    const before = source_z[0..offset];
+    const line_start = if (std.mem.findScalarLast(u8, before, '\n')) |at| at + 1 else 0;
+    return invalid_at(arena, .{
+        .line = @intCast(std.mem.countScalar(u8, before, '\n') + 1),
+        .col = @intCast(offset - line_start + 1),
+        .field = place.field,
+        .message = message,
+    });
+}
+
+fn invalid_at(arena: Allocator, item: Diagnostic) error{OutOfMemory}!CheckResult {
+    return .{ .invalid = try arena.dupe(Diagnostic, &.{item}) };
+}
+
+/// The name in the last `.name` that starts at or before `column` of the line, or "".
+fn field_on_line(source: []const u8, line_start: usize, column: usize) []const u8 {
+    const line_end = std.mem.findScalarPos(u8, source, line_start, '\n') orelse source.len;
+    const line = source[line_start..line_end];
+    var at = @min(column + 1, line.len);
+    while (at > 0) {
+        at -= 1;
+        if (line[at] != '.') continue;
+        var end = at + 1;
+        while (end < line.len and (std.ascii.isAlphanumeric(line[end]) or line[end] == '_')) {
+            end += 1;
+        }
+        if (end > at + 1) return line[at + 1 .. end];
+    }
+    return "";
+}
+
+/// The field that the validation reads now, so that a fault has a line and a column.
+const Place = struct {
+    list: List = .root,
+    index: u32 = 0,
+    field: []const u8 = "",
+
+    /// The tag of a list is its field name in the root of the file.
+    const List = enum { root, inputs, stages };
+
+    /// The byte offset of the field; without the field, that of its list item or of the file.
+    fn offset(place: Place, source: [:0]const u8) usize {
+        var tokens: std.zig.Tokenizer = .init(source);
+        var depth: u32 = 0;
+        var items: u32 = 0;
+        var in_list = false;
+        var found: usize = 0;
+        var name: std.zig.Token.Loc = .{ .start = 0, .end = 0 };
+        while (true) {
+            const token = tokens.next();
+            switch (token.tag) {
+                .eof => return found,
+                .identifier => name = token.loc,
+                .l_brace => {
+                    depth += 1;
+                    if (depth == 3 and in_list) {
+                        if (items == place.index) found = token.loc.start;
+                        items += 1;
+                    }
+                },
+                .r_brace => depth -|= 1,
+                .equal => {
+                    const text = source[name.start..name.end];
+                    const is_field = std.mem.eql(u8, text, place.field);
+                    if (depth == 1) {
+                        if (place.list == .root and is_field) return name.start;
+                        in_list = std.mem.eql(u8, text, @tagName(place.list));
+                    } else if (depth == 3 and in_list and items == place.index + 1) {
+                        if (is_field) return name.start;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+};
+
+fn validate_spec(
+    gpa: Allocator,
+    spec: WorkflowSpec,
+    place: *Place,
+) error{OutOfMemory}!?[]u8 {
+    place.* = .{ .field = "stages" };
     if (spec.stages.len == 0) {
         return try gpa.dupe(u8, "workflow must declare at least one stage");
     }
@@ -447,6 +597,7 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
             .{ spec.stages.len, STAGES_MAX },
         );
     }
+    place.field = "max_revisions";
     if (spec.max_revisions > REVISIONS_MAX) {
         return try std.fmt.allocPrint(
             gpa,
@@ -454,11 +605,13 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
             .{ spec.max_revisions, REVISIONS_MAX },
         );
     }
+    place.field = "name";
     if (spec.name) |n| {
         if (!is_valid_id(n)) {
             return try std.fmt.allocPrint(gpa, "invalid workflow name \"{s}\"", .{n});
         }
     }
+    place.field = "callbacks";
     if (spec.callbacks) |cb| {
         if (!is_valid_callbacks_path(cb)) {
             return try std.fmt.allocPrint(
@@ -468,11 +621,13 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
             );
         }
     }
+    place.field = "target";
     if (spec.target) |t| {
         if (!is_valid_host_target(t)) {
             return try std.fmt.allocPrint(gpa, "invalid workflow target \"{s}\"", .{t});
         }
     }
+    place.field = "tags";
     if (spec.tags.len > TAGS_MAX) {
         return try std.fmt.allocPrint(
             gpa,
@@ -485,6 +640,7 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
             return try std.fmt.allocPrint(gpa, "invalid workflow tag \"{s}\"", .{tag});
         }
     }
+    place.field = "inputs";
     if (spec.inputs.len > INPUTS_MAX) {
         return try std.fmt.allocPrint(
             gpa,
@@ -493,6 +649,7 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
         );
     }
     for (spec.inputs, 0..) |inp, ii| {
+        place.* = .{ .list = .inputs, .index = @intCast(ii), .field = "name" };
         if (!is_valid_lua_ident(inp.name)) {
             return try std.fmt.allocPrint(
                 gpa,
@@ -509,6 +666,7 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
             );
         }
         if (inp.example) |example| {
+            place.field = "example";
             if ((try classify_lua_snippet(gpa, example)) != .expr) {
                 return try std.fmt.allocPrint(
                     gpa,
@@ -517,6 +675,7 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
                 );
             }
         }
+        place.field = "name";
         for (spec.inputs[0..ii]) |prev| {
             if (std.mem.eql(u8, prev.name, inp.name)) {
                 return try std.fmt.allocPrint(gpa, "duplicate input name \"{s}\"", .{inp.name});
@@ -525,6 +684,7 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
     }
 
     for (spec.stages, 0..) |stage, i| {
+        place.* = .{ .list = .stages, .index = @intCast(i), .field = "id" };
         if (!is_valid_stage_id(stage.id)) {
             return try std.fmt.allocPrint(
                 gpa,
@@ -539,14 +699,16 @@ fn validate_spec(gpa: Allocator, spec: WorkflowSpec) error{OutOfMemory}!?[]u8 {
         }
     }
 
+    place.* = .{ .field = "entry" };
     if (spec.entry) |entry_id| {
         if (!has_stage_id(spec.stages, entry_id)) {
             return try std.fmt.allocPrint(gpa, "entry stage \"{s}\" does not exist", .{entry_id});
         }
     }
 
-    for (spec.stages) |stage| {
-        if (try validate_stage(gpa, spec.stages, stage)) |err| return err;
+    for (spec.stages, 0..) |stage, i| {
+        place.* = .{ .list = .stages, .index = @intCast(i) };
+        if (try validate_stage(gpa, spec.stages, stage, place)) |err| return err;
     }
     return null;
 }
@@ -555,7 +717,9 @@ fn validate_stage(
     gpa: Allocator,
     stages: []const StageSpec,
     stage: StageSpec,
+    place: *Place,
 ) error{OutOfMemory}!?[]u8 {
+    place.field = "on_ok";
     if (!is_valid_transition(stages, stage.on_ok)) {
         return try std.fmt.allocPrint(
             gpa,
@@ -563,6 +727,7 @@ fn validate_stage(
             .{ stage.id, stage.on_ok },
         );
     }
+    place.field = "on_fail";
     if (!is_valid_transition(stages, stage.on_fail)) {
         return try std.fmt.allocPrint(
             gpa,
@@ -570,6 +735,7 @@ fn validate_stage(
             .{ stage.id, stage.on_fail },
         );
     }
+    place.field = "of";
     if (stage.of) |of_id| {
         if (!has_stage_id(stages, of_id)) {
             return try std.fmt.allocPrint(
@@ -579,6 +745,7 @@ fn validate_stage(
             );
         }
     }
+    place.field = "target";
     if (stage.target) |t| {
         if (!is_valid_host_target(t)) {
             return try std.fmt.allocPrint(
@@ -588,12 +755,16 @@ fn validate_stage(
             );
         }
     }
+    place.field = "before";
     if (try validate_lua_opt(gpa, stage.id, "before", stage.before)) |e| return e;
+    place.field = "validate";
     if (try validate_lua_opt(gpa, stage.id, "validate", stage.validate)) |e| return e;
+    place.field = "next";
     if (try validate_lua_opt(gpa, stage.id, "next", stage.next)) |e| return e;
 
     switch (stage.kind) {
         .agent => {
+            place.field = "role";
             if (stage.role == null) {
                 return try std.fmt.allocPrint(
                     gpa,
@@ -601,6 +772,7 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
+            place.field = "task";
             const task = stage.task orelse "";
             if (std.mem.trim(u8, task, " \t\r\n").len == 0) {
                 return try std.fmt.allocPrint(
@@ -609,6 +781,7 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
+            place.field = "kind";
             if (stage.workflow != null or stage.args != null or stage.script != null) {
                 return try std.fmt.allocPrint(
                     gpa,
@@ -634,6 +807,7 @@ fn validate_stage(
             }
         },
         .workflow => {
+            place.field = "workflow";
             const wf = stage.workflow orelse "";
             if (!is_valid_id(wf)) {
                 return try std.fmt.allocPrint(
@@ -642,7 +816,9 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
+            place.field = "args";
             if (try validate_lua_opt(gpa, stage.id, "args", stage.args)) |e| return e;
+            place.field = "kind";
             if (stage.role != null or stage.task != null or stage.model != null or
                 stage.effort != null or stage.worktree != null or stage.script != null or
                 stage.question != null or stage.options.len > 0 or stage.branches.len > 0 or
@@ -656,6 +832,7 @@ fn validate_stage(
             }
         },
         .check => {
+            place.field = "kind";
             if (stage.role != null or stage.task != null or stage.model != null or
                 stage.effort != null or stage.worktree != null or stage.workflow != null or
                 stage.args != null or stage.script != null)
@@ -678,6 +855,7 @@ fn validate_stage(
             }
         },
         .gate => {
+            place.field = "question";
             const q = stage.question orelse "";
             if (std.mem.trim(u8, q, " \t\r\n").len == 0) {
                 return try std.fmt.allocPrint(
@@ -686,6 +864,7 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
+            place.field = "options";
             if (stage.options.len > DECIDE_OPTIONS_MAX) {
                 return try std.fmt.allocPrint(
                     gpa,
@@ -693,6 +872,7 @@ fn validate_stage(
                     .{ stage.id, stage.options.len, DECIDE_OPTIONS_MAX },
                 );
             }
+            place.field = "kind";
             if (stage.role != null or stage.task != null or stage.of != null or
                 stage.model != null or stage.effort != null or stage.worktree != null or
                 stage.workflow != null or stage.args != null or stage.script != null or
@@ -707,6 +887,7 @@ fn validate_stage(
             }
         },
         .parallel => {
+            place.field = "branches";
             if (stage.branches.len == 0) {
                 return try std.fmt.allocPrint(
                     gpa,
@@ -721,6 +902,7 @@ fn validate_stage(
                     .{ stage.id, stage.branches.len, BRANCHES_MAX },
                 );
             }
+            place.field = "kind";
             if (stage.role != null or stage.task != null or stage.of != null or
                 stage.model != null or stage.effort != null or stage.worktree != null or
                 stage.workflow != null or stage.args != null or stage.script != null or
@@ -734,6 +916,7 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
+            place.field = "branches";
             for (stage.branches, 0..) |br, bi| {
                 if (!is_valid_stage_id(br.id)) {
                     return try std.fmt.allocPrint(
@@ -798,6 +981,7 @@ fn validate_stage(
             }
         },
         .script => {
+            place.field = "script";
             const code = stage.script orelse "";
             if (std.mem.trim(u8, code, " \t\r\n").len == 0) {
                 return try std.fmt.allocPrint(
@@ -806,7 +990,9 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
+            place.field = "script";
             if (try validate_lua_opt(gpa, stage.id, "script", stage.script)) |e| return e;
+            place.field = "kind";
             if (stage.role != null or stage.task != null or stage.workflow != null or
                 stage.question != null or stage.branches.len > 0 or stage.foreach != null or
                 stage.while_expr != null or stage.until_expr != null)
@@ -819,6 +1005,7 @@ fn validate_stage(
             }
         },
         .loop => {
+            place.field = "kind";
             const has_foreach = stage.foreach != null;
             const has_cond = stage.while_expr != null or stage.until_expr != null;
             if (!has_foreach and !has_cond) {
@@ -835,6 +1022,7 @@ fn validate_stage(
                     .{stage.id},
                 );
             }
+            place.field = "max_iterations";
             if (stage.max_iterations) |lim| {
                 if (lim == 0 or lim > ITERATIONS_MAX) {
                     return try std.fmt.allocPrint(
@@ -844,9 +1032,13 @@ fn validate_stage(
                     );
                 }
             }
+            place.field = "foreach";
             if (try validate_lua_opt(gpa, stage.id, "foreach", stage.foreach)) |e| return e;
+            place.field = "while_expr";
             if (try validate_lua_opt(gpa, stage.id, "while_expr", stage.while_expr)) |e| return e;
+            place.field = "until_expr";
             if (try validate_lua_opt(gpa, stage.id, "until_expr", stage.until_expr)) |e| return e;
+            place.field = "kind";
             const has_wf = stage.workflow != null;
             const has_agent = stage.role != null or stage.task != null;
             const has_script = stage.script != null;
@@ -861,6 +1053,7 @@ fn validate_stage(
                 );
             }
             if (has_wf) {
+                place.field = "workflow";
                 if (!is_valid_id(stage.workflow.?)) {
                     return try std.fmt.allocPrint(
                         gpa,
@@ -868,8 +1061,10 @@ fn validate_stage(
                         .{stage.id},
                     );
                 }
+                place.field = "args";
                 if (try validate_lua_opt(gpa, stage.id, "args", stage.args)) |e| return e;
             } else if (has_agent) {
+                place.field = "task";
                 const trim_task = std.mem.trim(u8, stage.task orelse "", " \t\r\n");
                 if (stage.role == null or trim_task.len == 0) {
                     return try std.fmt.allocPrint(
@@ -879,8 +1074,10 @@ fn validate_stage(
                     );
                 }
             } else {
+                place.field = "script";
                 if (try validate_lua_opt(gpa, stage.id, "script", stage.script)) |e| return e;
             }
+            place.field = "kind";
             if (stage.question != null or stage.options.len > 0 or stage.branches.len > 0) {
                 return try std.fmt.allocPrint(
                     gpa,
