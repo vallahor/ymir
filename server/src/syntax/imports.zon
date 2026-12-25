@@ -464,50 +464,50 @@
             .ref_ident_parents = .{"command_name"},
         },
         // Languages with no built-in grammar: approximate text markers only (#1584).
-        .{ .lang = "haskell", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "haskell", .styles = .{}, .extensions = .{ ".hs", ".lhs" }, .lower = .{ .approx = .{
             .line_comments = .{"--"},
             .block_comment_open = "{-",
             .block_comment_close = "-}",
             .string_quotes = "\"",
         } } },
-        .{ .lang = "elixir", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "elixir", .styles = .{}, .extensions = .{ ".ex", ".exs" }, .lower = .{ .approx = .{
             .line_comments = .{"#"},
             .string_quotes = "\"'",
         } } },
-        .{ .lang = "gleam", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "gleam", .styles = .{}, .extensions = .{".gleam"}, .lower = .{ .approx = .{
             .line_comments = .{"//"},
             .string_quotes = "\"",
         } } },
-        .{ .lang = "scala", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "scala", .styles = .{}, .extensions = .{ ".scala", ".sc" }, .lower = .{ .approx = .{
             .line_comments = .{"//"},
             .block_comment_open = "/*",
             .block_comment_close = "*/",
             .string_quotes = "\"",
         } } },
-        .{ .lang = "ocaml", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "ocaml", .styles = .{}, .extensions = .{ ".ml", ".mli" }, .lower = .{ .approx = .{
             .block_comment_open = "(*",
             .block_comment_close = "*)",
             .string_quotes = "\"",
         } } },
-        .{ .lang = "nix", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "nix", .styles = .{}, .extensions = .{".nix"}, .lower = .{ .approx = .{
             .line_comments = .{"#"},
             .block_comment_open = "/*",
             .block_comment_close = "*/",
             .string_quotes = "\"",
         } } },
-        .{ .lang = "kotlin", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "kotlin", .styles = .{}, .extensions = .{ ".kt", ".kts" }, .lower = .{ .approx = .{
             .line_comments = .{"//"},
             .block_comment_open = "/*",
             .block_comment_close = "*/",
             .string_quotes = "\"'",
         } } },
-        .{ .lang = "swift", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "swift", .styles = .{}, .extensions = .{".swift"}, .lower = .{ .approx = .{
             .line_comments = .{"//"},
             .block_comment_open = "/*",
             .block_comment_close = "*/",
             .string_quotes = "\"",
         } } },
-        .{ .lang = "perl", .styles = .{}, .lower = .{ .approx = .{
+        .{ .lang = "perl", .styles = .{}, .extensions = .{ ".pl", ".pm" }, .lower = .{ .approx = .{
             .line_comments = .{"#"},
             .string_quotes = "\"'",
         } } },

@@ -41,7 +41,7 @@ const SCAN_VERSION: u32 = 2;
 pub const Input = struct {
     path: []const u8,
     content: []const u8,
-    /// The language id that keys `imports.zon` (`lang_of(path)`); "" when none is known.
+    /// The language id that keys `imports.zon` (`lang_of(config, path)`); "" when none is known.
     lang: []const u8,
     /// The loaded config with its runtime overrides; null reads the embedded default.
     config: ?*const ImportConfig = null,
@@ -55,9 +55,48 @@ pub const Context = struct {
     flags: CodeIr.HeaderFlags = .{},
 };
 
-/// The language id of `path` for the `imports.zon` lookup ("" when none is known).
-pub fn lang_of(path: []const u8) []const u8 {
-    return universal.language_for_path(path).id;
+/// The language id of `path` for the `imports.zon` lookup ("" when none is known): the id of
+/// the grammar tables when `imports.zon` has a rule for it, else the rule whose `.extensions`
+/// holds the extension of `path`, so a language added in `imports.zon` alone is found.
+pub fn lang_of(config: ?*const ImportConfig, path: []const u8) []const u8 {
+    const known = universal.language_for_path(path).id;
+    if (known.len > 0 and lang_rule(config, known) != null) return known;
+    const extension = std.fs.path.extension(path);
+    if (extension.len == 0) return known;
+    const by_extension = if (config) |loaded|
+        lang_of_extension_loaded(loaded, extension)
+    else
+        lang_of_extension_default(extension);
+    return by_extension orelse known;
+}
+
+fn lang_of_extension_default(extension: []const u8) ?[]const u8 {
+    for (import_config.DEFAULT_CONFIG.languages) |rule| {
+        if (has_extension(rule.extensions, extension)) return rule.lang;
+    }
+    return null;
+}
+
+/// The map order is not fixed: of the rules that hold `extension`, the least lang id wins, so
+/// the result does not depend on the order of the merge.
+fn lang_of_extension_loaded(config: *const ImportConfig, extension: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    var rules = config.rules.valueIterator();
+    while (rules.next()) |rule| {
+        if (!has_extension(rule.extensions, extension)) continue;
+        if (found) |least| {
+            if (std.mem.order(u8, rule.lang, least) != .lt) continue;
+        }
+        found = rule.lang;
+    }
+    return found;
+}
+
+fn has_extension(extensions: []const []const u8, extension: []const u8) bool {
+    for (extensions) |item| {
+        if (std.mem.eql(u8, item, extension)) return true;
+    }
+    return false;
 }
 
 pub fn frontend_vtable() FrontendVTable {
@@ -702,7 +741,7 @@ test "lower_approx: a language with no imports.zon rule reads as code only" {
     const input: Input = .{
         .path = "notes.zzunknown",
         .content = content,
-        .lang = lang_of("notes.zzunknown"),
+        .lang = lang_of(null, "notes.zzunknown"),
     };
     try testing.expectEqualStrings("", input.lang);
     const rule = approx_rule(null, input.lang);
@@ -871,6 +910,56 @@ test "lower_approx: a dot after a number keeps the next word" {
     try testing.expect(has_ref(result.rows.refs, "len"));
     try testing.expect(has_ref(result.rows.refs, "count"));
     try testing.expect(!has_ref(result.rows.refs, "e3"));
+}
+
+test "lower_approx: each language of imports.zon resolves from a path to its markers" {
+    const paths = [_][]const u8{
+        "a.gleam", "a.hs", "a.ex", "a.ml", "a.nix", "a.scala", "a.kt", "a.swift", "a.pl",
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const config = try ImportConfig.load_default(arena_state.allocator());
+    for (paths) |path| {
+        const lang = lang_of(null, path);
+        try testing.expect(lang.len > 0);
+        const rule = approx_rule(null, lang);
+        try testing.expect(rule.string_quotes.len > 0);
+        try testing.expect(rule.line_comments.len > 0 or rule.block_comment_open.len > 0);
+        try testing.expectEqualStrings(lang, lang_of(&config, path));
+    }
+    try testing.expectEqualStrings("gleam", lang_of(null, "src/app.gleam"));
+    try testing.expectEqualStrings("haskell", lang_of(null, "src/Main.hs"));
+    try testing.expectEqualStrings("", lang_of(null, "README"));
+}
+
+test "lower_approx: a language that only an imports.zon override adds gets its markers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("", lang_of(null, "a.mylang"));
+    var config = try ImportConfig.load_default(arena);
+    var faults: std.ArrayList(import_config.Fault) = .empty;
+    const override =
+        \\.{ .languages = .{ .{ .lang = "mylang", .extensions = .{".mylang"},
+        \\    .lower = .{ .approx = .{ .line_comments = .{";;"}, .string_quotes = "\"" } } } } }
+    ;
+    try config.merge_zon(arena, import_config.OVERRIDE_REL_PATH, override, &faults);
+    try testing.expectEqual(0, faults.items.len);
+    const lang = lang_of(&config, "src/a.mylang");
+    try testing.expectEqualStrings("mylang", lang);
+    const content = ";; hidden_note(a)\nrun(\"hidden_text\")\n";
+    const input: Input = .{
+        .path = "src/a.mylang",
+        .content = content,
+        .lang = lang,
+        .config = &config,
+    };
+    const result = try lower_rows(arena, input);
+    try testing.expectEqual(1, result.rows.comments.len);
+    try testing.expectEqual(1, result.rows.strings.len);
+    try testing.expect(has_call(result.rows.calls, "run"));
+    try testing.expect(!has_ref(result.rows.refs, "hidden_note"));
+    try testing.expect(!has_ref(result.rows.refs, "hidden_text"));
 }
 
 test {
