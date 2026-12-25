@@ -3549,3 +3549,139 @@ test "dep_graph: a word after digits is found up to the length of the longest na
     try std.testing.expect(!needles.admits("1e3xy"));
     try std.testing.expect(!needles.admits("0abcd"));
 }
+
+test "dep_graph: into scan keeps where rows in one pass when the cache rows overflow" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base: dep_graph.IntoRecord = .{
+        .path = "app/a.zig",
+        .line = 9,
+        .target = "kit/k.zig",
+        .via = .import,
+        .name = "kit.open",
+        .enclosing = "run",
+        .enclosing_type = "",
+        .text = "kit.open(1)",
+        .test_block = false,
+    };
+    var records: [5]dep_graph.IntoRecord = @splat(base);
+    records[1].test_block = true;
+    records[3].test_block = true;
+    records[4].test_block = true;
+    const table: dep_graph.IntoTable = .of(.calls);
+    const where = try parse_json(arena, "{\"test_block\":false}");
+    const filter: dep_graph.IntoFilter = try .init(arena, table, where);
+    const start: dep_graph.IntoCollect = .{
+        .arena = arena,
+        .table = table,
+        .filter = filter,
+        .where = where,
+        .prechecks = true,
+        .keeps_all = true,
+        .cacheable = true,
+    };
+
+    // More records than the cache holds: the cache stops, and the kept rows stay whole.
+    var overflow = start;
+    overflow.rows_max = 3;
+    for (records) |record| try testing.expect(try overflow.add(record, null));
+    try testing.expect(!overflow.cacheable);
+    try testing.expectEqual(@as(usize, 2), overflow.records.items.len);
+    for (overflow.records.items) |record| {
+        try testing.expectEqual(@as(?bool, false), record.test_block);
+    }
+
+    // Within the limit: one scan gives every record to the cache and the kept rows to the query.
+    var fits = start;
+    fits.rows_max = records.len;
+    for (records) |record| try testing.expect(try fits.add(record, "zig"));
+    try testing.expect(fits.cacheable);
+    try testing.expectEqual(records.len, fits.cache_records().len);
+    try testing.expectEqual(@as(usize, 2), fits.records.items.len);
+    try testing.expectEqual(@as(usize, 2), fits.text.get("zig").?);
+    try testing.expectEqual(records.len, fits.text_all.get("zig").?);
+
+    // More kept rows than the limit: the scan stops, truncated.
+    var full = start;
+    full.rows_max = 1;
+    try testing.expect(try full.add(records[0], null));
+    try testing.expect(!try full.add(records[2], null));
+    try testing.expect(!full.cacheable);
+    try testing.expectEqual(@as(usize, 1), full.records.items.len);
+}
+
+test "dep_graph: refs into skip only the files that cannot reach into" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "kit/ctx.zig",
+        \\pub const Context = struct { w: u32 };
+        \\pub fn make() Context {
+        \\    return .{ .w = 1 };
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "kit/use.zig",
+        \\const ctx = @import("ctx.zig");
+        \\pub fn area(c: ctx.Context) u32 {
+        \\    return c.w;
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "kit/root.zig",
+        \\pub const Context = @import("ctx.zig").Context;
+        \\
+    );
+    try write_file(io, tmp.dir, "app.zig",
+        \\const kit = @import("kit/ctx.zig");
+        \\pub fn run(c: kit.Context) void {
+        \\    _ = c;
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "app2.zig",
+        \\const root = @import("kit/root.zig");
+        \\pub fn run2(c: root.Context) void {
+        \\    _ = c;
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "app3.zig",
+        \\const Context = @import("kit/ctx.zig").Context;
+        \\pub fn run3(c: Context) void {
+        \\    _ = c;
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "far.zig",
+        \\const Context = struct { w: u32 };
+        \\pub fn far(c: Context) void {
+        \\    _ = c;
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "notes.sse", "Context make Context\n");
+
+    const req = try parse_json(arena, "{\"from\":\"refs\",\"into\":\"kit\",\"path\":\".\"}");
+    const res = try dep_graph.execute_json(io, arena, tmp.dir, null, req, .{});
+    try testing.expect(!res.failed);
+    const wanted = [_][]const u8{ "kit/ctx.zig", "kit/use.zig", "app.zig", "app2.zig", "app3.zig" };
+    var seen: [wanted.len]bool = @splat(false);
+    for (res.rows) |row| {
+        const path = if (row.get("path")) |v| (if (v == .string) v.string else "") else "";
+        try testing.expect(!std.mem.eql(u8, path, "far.zig"));
+        try testing.expect(!std.mem.eql(u8, path, "notes.sse"));
+        for (wanted, &seen) |want, *hit| {
+            if (std.mem.eql(u8, path, want)) hit.* = true;
+        }
+    }
+    errdefer std.debug.print("{s}\n", .{res.text});
+    for (seen) |hit| try testing.expect(hit);
+}

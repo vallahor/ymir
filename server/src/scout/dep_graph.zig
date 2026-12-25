@@ -1042,6 +1042,67 @@ const IntoCounts = struct {
     }
 };
 
+/// The records of one scan of `execute_into`. With a cache and a `where`, the scan keeps the
+/// records that `where` keeps and also every record for the cache, until more than `rows_max`
+/// stop the cache: one scan gives both, and a full set of records stays exact.
+pub const IntoCollect = struct {
+    arena: Allocator,
+    table: IntoTable,
+    filter: IntoFilter,
+    where: ?JsonValue,
+    /// A record must pass `filter` to be kept.
+    prechecks: bool,
+    /// Also keep every record, for the cache.
+    keeps_all: bool,
+    /// False when there is no cache, or when the records for it are more than `rows_max`.
+    cacheable: bool,
+    rows_max: usize = INTO_ROWS_MAX,
+    records: std.ArrayList(IntoRecord) = .empty,
+    all_records: std.ArrayList(IntoRecord) = .empty,
+    /// The kept rows with `via="text"`, by language.
+    text: IntoCounts.ByLanguage = .empty,
+    /// All rows with `via="text"`, by language, while `all_records` grows.
+    text_all: IntoCounts.ByLanguage = .empty,
+
+    /// False when `rows_max` records are already kept: the scan stops, truncated.
+    /// `text_language`: the language of a row with `via="text"`; else null.
+    pub fn add(
+        collect: *IntoCollect,
+        record: IntoRecord,
+        text_language: ?[]const u8,
+    ) Allocator.Error!bool {
+        if (collect.keeps_all and collect.cacheable) {
+            if (collect.all_records.items.len >= collect.rows_max) {
+                collect.cacheable = false;
+            } else {
+                try collect.all_records.append(collect.arena, record);
+                if (text_language) |language| {
+                    try IntoCounts.add(collect.arena, &collect.text_all, language);
+                }
+            }
+        }
+        if (collect.prechecks and
+            !try collect.filter.keeps(collect.arena, collect.table, &record, collect.where))
+        {
+            return true;
+        }
+        if (collect.records.items.len >= collect.rows_max) return false;
+        try collect.records.append(collect.arena, record);
+        if (text_language) |language| try IntoCounts.add(collect.arena, &collect.text, language);
+        return true;
+    }
+
+    /// The records that the cache keeps; only when `cacheable`.
+    pub fn cache_records(collect: *const IntoCollect) []const IntoRecord {
+        return if (collect.keeps_all) collect.all_records.items else collect.records.items;
+    }
+
+    /// The rows with `via="text"` of the records that the note tells about.
+    fn text_counts(collect: *const IntoCollect) IntoCounts.ByLanguage {
+        return if (collect.keeps_all and collect.cacheable) collect.text_all else collect.text;
+    }
+};
+
 /// The path that `into` names in the project; null: there is no such folder or file.
 fn into_path(
     io: Io,
@@ -2008,6 +2069,22 @@ const IntoJoin = struct {
         return join.qualified_ref_proof(file, ref.qualifier, ref);
     }
 
+    /// False when no ref of `file` can have a proof: `into` does not cover the file, and no
+    /// import of it and no path of its aliases leads into `into`. Each proof of `ref_proof` needs
+    /// one of these (the declared types take their paths from the aliases).
+    fn may_prove_refs(join: IntoJoin, file: *const IntoFile) Allocator.Error!bool {
+        if (join.index.covers(file.path)) return true;
+        for (file.imported) |imp| {
+            if (join.index.covers(imp.path)) return true;
+        }
+        for (file.extracted.facts.aliases) |alias| {
+            if (alias.resolved_path.len == 0) continue;
+            const path = try join.modules.file_of(join.arena, file.path, alias.resolved_path);
+            if (join.index.covers(path)) return true;
+        }
+        return false;
+    }
+
     fn bare_ref_proof(
         join: IntoJoin,
         file: *const IntoFile,
@@ -2270,6 +2347,18 @@ fn execute_into(
         }
     }
     const files = found.files;
+    const want: ExtractWant = .{
+        .read = if (req.into_kind == .refs) .refs else .calls,
+        .highlighter = &highlighter,
+        .index = &index,
+        .ref_names = if (req.into_kind == .refs) &ref_names else null,
+        .name_filter = if (has_exact_name_filter) &want_name_set else null,
+        .import_cfg = &import_cfg,
+        .ir = req.ir,
+    };
+    // A file outside `into` gives its refs below, only when an import or an alias leads in.
+    var first_want = want;
+    first_want.outside_refs = req.into_kind != .refs;
     const extracted = try extract_calls_parallel(
         io,
         arena,
@@ -2281,15 +2370,7 @@ fn execute_into(
             .word_len_max = word_len_max,
         },
         .{},
-        .{
-            .read = if (req.into_kind == .refs) .refs else .calls,
-            .highlighter = &highlighter,
-            .index = &index,
-            .ref_names = if (req.into_kind == .refs) &ref_names else null,
-            .name_filter = if (has_exact_name_filter) &want_name_set else null,
-            .import_cfg = &import_cfg,
-            .ir = req.ir,
-        },
+        first_want,
         req.stop,
     );
     for (files, extracted) |file, one| {
@@ -2298,121 +2379,136 @@ fn execute_into(
     const join: IntoJoin = .{ .arena = arena, .index = &index, .modules = &modules };
     const resolved_files = try arena.alloc(IntoFile, found.files.len);
     for (found.files, extracted, resolved_files) |source_file, one, *slot| {
-        const imported = try arena.alloc(ResolvedImport, one.facts.imports.len);
-        for (one.facts.imports, imported) |import, *imp_slot| {
-            imp_slot.* = try resolve_import_target(
+        const imported = try resolve_imports(
+            io,
+            arena,
+            root_dir,
+            tree,
+            source_file.path,
+            one.facts.imports,
+            &resolver,
+        );
+        slot.* = try .init(arena, source_file.path, one, imported);
+    }
+    if (!first_want.outside_refs) {
+        var again: std.ArrayList(file_query.DiscoveredFile) = .empty;
+        var again_at: std.ArrayList(usize) = .empty;
+        for (found.files, resolved_files, 0..) |source_file, *file, at| {
+            if (index.covers(file.path) or !try join.may_prove_refs(file)) continue;
+            try again.append(arena, source_file);
+            try again_at.append(arena, at);
+        }
+        const reread = try extract_calls_parallel(
+            io,
+            arena,
+            &worker_arenas,
+            again.items,
+            .{},
+            .{},
+            want,
+            req.stop,
+        );
+        for (again_at.items, reread) |at, one| {
+            const path = found.files[at].path;
+            const imported = try resolve_imports(
                 io,
                 arena,
                 root_dir,
                 tree,
-                source_file.path,
-                import.target,
-                import.kind,
+                path,
+                one.facts.imports,
                 &resolver,
             );
+            extracted[at] = one;
+            resolved_files[at] = try .init(arena, path, one, imported);
         }
-        slot.* = try .init(arena, source_file.path, one, imported);
     }
-    const base_truncated = truncated;
-    var use_precheck = req.into_cache == null;
+    var collect: IntoCollect = .{
+        .arena = arena,
+        .table = table,
+        .filter = filter,
+        .where = req.where,
+        .prechecks = req.into_cache == null or req.where != null,
+        .keeps_all = req.into_cache != null and req.where != null,
+        .cacheable = req.into_cache != null,
+    };
     var counts: IntoCounts = .{};
-    var records: std.ArrayList(IntoRecord) = .empty;
-    while (true) {
-        truncated = base_truncated;
-        counts = .{};
-        records.clearRetainingCapacity();
-        var hit_row_cap = false;
-        scan: for (found.files, resolved_files, extracted) |source_file, file, one| {
-            truncated = truncated or one.truncated;
-            const language = universal.language_for_path(file.path).id;
-            for (file.imported) |imp| {
-                if (imp.path.len == 0) try IntoCounts.add(arena, &counts.no_file, language);
+    scan: for (found.files, resolved_files, extracted) |source_file, file, one| {
+        truncated = truncated or one.truncated;
+        const language = universal.language_for_path(file.path).id;
+        for (file.imported) |imp| {
+            if (imp.path.len == 0) try IntoCounts.add(arena, &counts.no_file, language);
+        }
+        for (one.refs) |ref| {
+            const proof = try join.ref_proof(&file, ref) orelse continue;
+            if (!try collect.add(.of_ref(file.path, ref, proof), null)) {
+                truncated = true;
+                break :scan;
             }
-            for (one.refs) |ref| {
-                const proof = try join.ref_proof(&file, ref) orelse continue;
-                const record: IntoRecord = .of_ref(file.path, ref, proof);
-                if (use_precheck and
-                    !try filter.keeps(arena, table, &record, req.where)) continue;
-                if (records.items.len >= INTO_ROWS_MAX) {
-                    truncated = true;
-                    hit_row_cap = true;
-                    break :scan;
+        }
+        for (one.rows, 0..) |call, at| {
+            if (!file.may_hit(&index, call)) continue;
+            const leaf = universal.split_callee_parts(call.callee).leaf;
+            const places = index.inside.getPtr(leaf);
+            var via: Via = .text;
+            var target: ?[]const u8 = null;
+            if (one.used_fallback) {
+                const known = places orelse continue;
+                if (index.is_complete and
+                    known.items.len == 1 and
+                    !index.outside.contains(leaf))
+                {
+                    target = try target_of(arena, known.items[0], leaf);
                 }
-                try records.append(arena, record);
-            }
-            for (one.rows, 0..) |call, at| {
-                if (!file.may_hit(&index, call)) continue;
-                const leaf = universal.split_callee_parts(call.callee).leaf;
-                const places = index.inside.getPtr(leaf);
-                var via: Via = .text;
-                var target: ?[]const u8 = null;
-                if (one.used_fallback) {
-                    const known = places orelse continue;
-                    if (index.is_complete and
-                        known.items.len == 1 and
-                        !index.outside.contains(leaf))
-                    {
-                        target = try target_of(arena, known.items[0], leaf);
-                    }
-                } else if (try join.proof_of(&file, source_file.content, at)) |proof| {
-                    via = proof.via;
-                    target = try target_of(arena, proof.place, proof.name);
-                } else {
-                    if (places == null) continue;
-                    if (req.into_kind == .callers and
-                        !callers_into_matches(call.callee, leaf, null, req.callee, req.callees))
-                    {
-                        continue;
-                    }
-                    const receiver = receiver_text(source_file.content, call, leaf);
-                    // The file, or a module outside the repository, defines another one.
-                    const is_own = file.defined.contains(leaf) and !index.covers(file.path);
-                    if (receiver.len == 0 and is_own) continue;
-                    const head = if (receiver.len > 0) receiver else leaf;
-                    const resolved_inside = if (file.bindings.get(first_name(head))) |b|
-                        index.covers(file.imported[b.import].path)
-                    else
-                        false;
-                    if (!resolved_inside and
-                        !file.may_reach(head, places.?.items[0].path))
-                    {
-                        continue;
-                    }
-                    const slot = try counts.unproved.getOrPutValue(arena, language, .{});
-                    slot.value_ptr.count += 1;
-                    const names = &slot.value_ptr.names;
-                    if (names.items.len >= INTO_NAMES_SHOWN_MAX) continue;
-                    for (names.items) |name| {
-                        if (std.mem.eql(u8, name, leaf)) break;
-                    } else try names.append(arena, try arena.dupe(u8, leaf));
-                    continue;
-                }
+            } else if (try join.proof_of(&file, source_file.content, at)) |proof| {
+                via = proof.via;
+                target = try target_of(arena, proof.place, proof.name);
+            } else {
+                if (places == null) continue;
                 if (req.into_kind == .callers and
-                    !callers_into_matches(call.callee, leaf, target, req.callee, req.callees))
+                    !callers_into_matches(call.callee, leaf, null, req.callee, req.callees))
                 {
                     continue;
                 }
-                const record: IntoRecord = try .of_call(join, file.path, call, target, via);
-                if (use_precheck and
-                    !try filter.keeps(arena, table, &record, req.where)) continue;
-                if (records.items.len >= INTO_ROWS_MAX) {
-                    truncated = true;
-                    hit_row_cap = true;
-                    break :scan;
+                const receiver = receiver_text(source_file.content, call, leaf);
+                // The file, or a module outside the repository, defines another one.
+                const is_own = file.defined.contains(leaf) and !index.covers(file.path);
+                if (receiver.len == 0 and is_own) continue;
+                const head = if (receiver.len > 0) receiver else leaf;
+                const resolved_inside = if (file.bindings.get(first_name(head))) |b|
+                    index.covers(file.imported[b.import].path)
+                else
+                    false;
+                if (!resolved_inside and
+                    !file.may_reach(head, places.?.items[0].path))
+                {
+                    continue;
                 }
-                try records.append(arena, record);
-                if (via == .text) try IntoCounts.add(arena, &counts.text, language);
+                const slot = try counts.unproved.getOrPutValue(arena, language, .{});
+                slot.value_ptr.count += 1;
+                const names = &slot.value_ptr.names;
+                if (names.items.len >= INTO_NAMES_SHOWN_MAX) continue;
+                for (names.items) |name| {
+                    if (std.mem.eql(u8, name, leaf)) break;
+                } else try names.append(arena, try arena.dupe(u8, leaf));
+                continue;
+            }
+            if (req.into_kind == .callers and
+                !callers_into_matches(call.callee, leaf, target, req.callee, req.callees))
+            {
+                continue;
+            }
+            const record: IntoRecord = try .of_call(join, file.path, call, target, via);
+            if (!try collect.add(record, if (via == .text) language else null)) {
+                truncated = true;
+                break :scan;
             }
         }
-        if (hit_row_cap and !use_precheck and req.where != null) {
-            use_precheck = true;
-            continue;
-        }
-        break;
     }
+    counts.text = collect.text_counts();
     const result = try into_result(
         arena,
-        records.items,
+        collect.records.items,
         table,
         filter,
         found.files.len,
@@ -2443,14 +2539,14 @@ fn execute_into(
     const wanted_sym = wanted_into_symbol(req);
     const zero_computed = result.rows.len == 0 and !truncated and wanted_sym != null;
     if (req.into_cache) |cache| {
-        if (!use_precheck and (!truncated or canon_name.hash != 0)) {
+        if (collect.cacheable and (!truncated or canon_name.hash != 0)) {
             try cache.put(
                 into,
                 req.into_kind,
                 compute_into_scope_hash(req),
                 canon_name.hash,
                 canon_name.names,
-                records.items,
+                collect.cache_records(),
                 found.files.len,
                 truncated,
                 base_note,
@@ -3188,6 +3284,19 @@ const ExtractWant = struct {
     import_cfg: ?*const import_config.ImportConfig = null,
     /// CodeIr buffers that answer instead of a parse; null: every file is parsed.
     ir: ?IrSource = null,
+    /// False: a file that `index` does not cover gives its facts but no refs.
+    outside_refs: bool = true,
+    /// The facts but no refs; `for_file` sets it.
+    no_refs: bool = false,
+
+    /// What to read of the file `path`.
+    fn for_file(want: ExtractWant, path: []const u8) ExtractWant {
+        if (want.outside_refs) return want;
+        const index = want.index orelse return want;
+        var own = want;
+        own.no_refs = !index.covers(path);
+        return own;
+    }
     fn needs_types(want: ExtractWant, calls: []const universal.CallRow) bool {
         const index = want.index orelse return false;
         if (want.read == .refs) return false;
@@ -3444,10 +3553,11 @@ fn extract_calls_with_parser(
     source: []const u8,
     stamp: ?tree_module.FileStamp,
     filter: universal.NameFilter,
-    want: ExtractWant,
+    want_all: ExtractWant,
     stop: ?Stop,
     worker: u32,
 ) Allocator.Error!CallsFallbackResult {
+    const want = want_all.for_file(path);
     if (is_non_code_data_ext(path)) {
         return .{ .rows = &.{}, .used_fallback = false, .parse_failed = false };
     }
@@ -3524,6 +3634,7 @@ fn ir_calls_rows(
             return result;
         },
         .refs => {
+            if (want.no_refs) return result;
             const extra_names = try ref_extra_names(arena, result.facts, want);
             const base_count: u32 = if (want.ref_names) |names| names.count() else 0;
             if (base_count == 0 and extra_names.count() == 0) return result;
@@ -3739,6 +3850,7 @@ fn extract_calls_parsed(
                 }
             }
             if (want.read == .refs) {
+                if (want.no_refs) return result;
                 const base_names = want.ref_names;
                 var extra_names = try ref_extra_names(arena, result.facts, want);
                 const base_count: u32 = if (base_names) |bn| bn.count() else 0;
@@ -4249,6 +4361,32 @@ fn resolve_import_target(
     );
     try state.cache.put(arena, cache_key, resolved);
     return resolved;
+}
+
+/// The file or folder of each of `imports` of the file `path`.
+fn resolve_imports(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    tree: tree_module.Tree,
+    path: []const u8,
+    imports: []const universal.ImportRow,
+    state: *ImportResolverState,
+) Allocator.Error![]ResolvedImport {
+    const imported = try arena.alloc(ResolvedImport, imports.len);
+    for (imports, imported) |import, *slot| {
+        slot.* = try resolve_import_target(
+            io,
+            arena,
+            root_dir,
+            tree,
+            path,
+            import.target,
+            import.kind,
+            state,
+        );
+    }
+    return imported;
 }
 
 fn resolve_import_uncached(
