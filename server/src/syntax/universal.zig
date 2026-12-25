@@ -162,9 +162,9 @@ pub const LangInfo = struct {
 };
 
 pub const SOURCE_BYTES_MAX: u32 = 16 << 20;
-const NODES_MAX: u32 = 1_000_000;
-const NODES_FILTERED_MAX: u32 = 2_000_000;
-const ROWS_PER_FILE_MAX: u32 = 16_384;
+const NODES_MAX: u32 = 4_000_000;
+const NODES_FILTERED_MAX: u32 = 8_000_000;
+const ROWS_PER_FILE_MAX: u32 = 262_144;
 const RECURSION_MAX: u32 = 64;
 
 /// Receiver and leaf parts split from a qualified callee (`a.b.c` -> `a.b` + `c`, `ns::fn` -> `ns` + `fn`).
@@ -2060,6 +2060,28 @@ pub fn extract_refs_filtered_status_with_config(
     filter: NameFilter,
     config: ?*const import_config.ImportConfig,
 ) Allocator.Error!RefsExtract {
+    return extract_refs_filtered_status_limit(
+        arena,
+        path,
+        source,
+        tree,
+        defs,
+        filter,
+        config,
+        ROWS_PER_FILE_MAX,
+    );
+}
+
+fn extract_refs_filtered_status_limit(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+    config: ?*const import_config.ImportConfig,
+    rows_max: u32,
+) Allocator.Error!RefsExtract {
     var rows: std.ArrayList(RefRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
@@ -2072,7 +2094,7 @@ pub fn extract_refs_filtered_status_with_config(
 
     const nodes_limit = if (filter.active()) NODES_FILTERED_MAX else NODES_MAX;
     var visited: u32 = 0;
-    walk: while (visited < nodes_limit and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+    walk: while (visited < nodes_limit and rows.items.len < rows_max) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const k = ts.kind(node);
         var descend = true;
@@ -2111,7 +2133,7 @@ pub fn extract_refs_filtered_status_with_config(
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
         }
     }
-    const truncated = visited >= nodes_limit or rows.items.len >= ROWS_PER_FILE_MAX;
+    const truncated = visited >= nodes_limit or rows.items.len >= rows_max;
     return .{ .rows = rows.items, .truncated = truncated };
 }
 
@@ -5178,10 +5200,24 @@ test "universal: filtered refs/calls extraction finds symbols past ROWS_PER_FILE
     const tree = parse_tree(.zig, src_text) orelse return error.TestUnexpectedResult;
     defer ts.ts_tree_delete(tree);
 
-    // Unfiltered extract_refs hits ROWS_PER_FILE_MAX and misses tail_target.
-    const unfiltered_refs = try extract_refs(arena, "big.zig", src_text, tree, &.{});
-    try testing.expectEqual(@as(usize, ROWS_PER_FILE_MAX), unfiltered_refs.len);
+    // Large files (~21k refs) stay under ROWS_PER_FILE_MAX without silent truncation.
+    const full_refs = try extract_refs_filtered_status(arena, "big.zig", src_text, tree, &.{}, .{});
+    try testing.expect(!full_refs.truncated);
+    try testing.expectEqual(@as(usize, 21005), full_refs.rows.len);
 
+    // Unfiltered walk stops at the per-file row cap and marks truncated=true.
+    const capped = try extract_refs_filtered_status_limit(
+        arena,
+        "big.zig",
+        src_text,
+        tree,
+        &.{},
+        .{},
+        null,
+        100,
+    );
+    try testing.expect(capped.truncated);
+    try testing.expectEqual(@as(usize, 100), capped.rows.len);
     // Filtered extract_refs_filtered pushes the name filter into the walk and finds both hits.
     const filtered_refs = try extract_refs_filtered(
         arena,
