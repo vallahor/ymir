@@ -1,33 +1,63 @@
 # Configuration
 
-ymir reads its settings from JSON files. Each file is one JSON object: a key is a setting name,
-its value is the setting's value. The files have no version field. ymir keeps keys it does not
-know when it writes a file.
+ymir reads its settings from files. Each file is one ZON struct or one JSON object: a key is a
+setting name, its value is the setting's value. The files have no version field. ymir keeps keys
+it does not know when it writes a file.
+
+The SQLite databases hold only the data that ymir queries at run time: sessions, runs, workflows,
+backlog, lessons and usage. A setting is never in a database.
 
 ymir reads the files as JSON5: comments, trailing commas, unquoted keys and single-quoted
 strings are allowed. `Infinity` and `NaN` are refused. ymir writes plain JSON.
+
+### `settings.zon`
+
+Each of the four files (global, project shared, project local and session) can also be a
+`settings.zon` in the same folder, in Zig's own data format:
+
+```zig
+.{
+    // Comments are allowed. `.auto` and "auto" are the same value.
+    .mode = .auto,
+    .effort = "high",
+    .@"x_with-a-dash" = .{ 1, 2, 3 },
+}
+```
+
+- When `settings.zon` is there, it is the layer, and `settings.json` next to it is not read. A
+  `settings.zon` that is not valid does not fall back to `settings.json`: the layer is empty and
+  its policy denies everything until the file is fixed.
+- A write keeps the format of the file that is there. With no file, ymir makes `settings.zon`. A
+  write drops the comments, as it does in a JSON file.
+- `.{}` is the empty object and the empty array. ymir takes the one that is valid for the
+  setting. ymir does not write a value that would not read back, such as an empty array in a key
+  that it does not know: a new file is then `settings.json`, and an existing `settings.zon` stays
+  as it is with an error that names the key.
+- The policy guards protect the two names alike in every layer: no tool of a run writes a
+  settings file.
 
 ## Layers
 
 A setting comes from the most specific layer that sets it, in this order (the last wins):
 
 1. **default**: the value in the table below.
-2. **global**: `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
-   `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`. A session writes this file only
+2. **global**: `~/.ymir/settings.zon`, else `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
+   `--state DIR` or `YMIR_STATE_DIR`: the same two names in `DIR`. A session writes this file only
    when its environment has `YMIR_STATE_DB` (`{"db":"<state>/ymir.db"}`), which the host gives
    each runner and worker; else `settings/write` refuses the global scope with "no global
    settings here: the runner knows no ymir.db (YMIR_STATE_DB)".
-3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It may not
-   set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
-4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git.
-5. **session**: `settings.json` in the session's folder.
+3. **project shared**: `<root>/.ymir/settings.zon`, else `<root>/.ymir/settings.json`, committed
+   with the repository. It may not set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
+4. **project local**: `<root>/.ymir/local/settings.zon`, else `<root>/.ymir/local/settings.json`,
+   ignored by git.
+5. **session**: `settings.zon`, else `settings.json`, in the session's folder.
 
 The project root is the first folder at or above the working folder that has a `.git` entry (a
 folder, or a file in a worktree). Without one, the working folder is the root.
 
 A value that is not valid for its setting, or that sits in a layer the setting does not allow,
 is refused: ymir names the file and the key, and the layer below gives the value. A file that is
-not valid JSON is an empty layer; ymir names the file and the line, and that layer's policy
+not valid JSON or ZON is an empty layer; ymir names the file and the line, and that layer's policy
 denies everything until the file is fixed.
 
 Two settings add up instead of replacing: every layer keeps its `policy` rules (lowest layer
@@ -45,7 +75,7 @@ an edit by hand takes effect there with no reload. A reload (`/reload_settings`,
 `x-ymir/settings/reload`) reads them at once. When an edit by hand is not valid, the old set
 stays and a `status.updated` warning names each bad file and its error.
 
-A reload is atomic. ymir first reads and checks every layer. When a file is not valid JSON, or a
+A reload is atomic. ymir first reads and checks every layer. When a file is not valid, or a
 value is refused, the reload fails: the error names each file and its error, and all the old
 settings stay in force. When every file is good, all the layers change at once. A turn that
 runs during the reload sees the old set or the new set, never a mix.

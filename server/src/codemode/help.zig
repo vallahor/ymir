@@ -824,7 +824,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "receipt). steps: " ++ prompts.PLAN_STEP_FORM },
     .{ "ask_user", "ask_user{questions={{question, options?|kind?}} " ++
         "(1-8 items; optional header, context, multi, allow_other, recommendation, min, " ++
-        "max, unit; kind: \"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"; " ++
+        "max, step, default, unit, input: \"slider\"|\"input\"|\"both\", " ++
+        "presets: number[] (<=6); kind: \"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"; " ++
         "options: {label, description?, recommended?, preview?}[] or string[])} -> " ++
         "string (or {text, metadata?, navigation?} with structured=true): asks the user " ++
         "structured questions." },

@@ -18,6 +18,8 @@ pub const OPTIONS_MAX = 500;
 pub const FILTER_AT = 12;
 /// The refs of one question or option.
 pub const REFS_MAX = 6;
+/// The quick-pick values of one number question (ask_card.PRESETS_MAX).
+pub const PRESETS_MAX = 6;
 /// The questions of one card: the server sends at most this many (ask_card.QUESTIONS_MAX).
 pub const QUESTIONS_MAX = 20;
 /// The bytes of one typed answer.
@@ -36,6 +38,9 @@ const SPACES = " \t\r\n\x0b\x0c";
 /// confirm: Yes / No; number: a value in [number_min, number_max]; rank: the options put in
 /// order; text: typed only.
 pub const Kind = enum { choice, confirm, number, rank, text };
+
+/// How a number is entered: a slider, a typed field, or the two together.
+pub const NumberInputMode = enum { slider, input, both };
 
 pub const PreviewKind = enum { none, code, diff, command, text, image };
 
@@ -94,6 +99,9 @@ pub const Question = struct {
     number_max: f64 = 100,
     number_step: f64 = 1,
     number_default: f64 = 0,
+    input: NumberInputMode = .both,
+    /// Quick picks of a number, each finite and in [number_min, number_max].
+    presets: []const f64 = &.{},
     unit: []const u8 = "",
 };
 
@@ -174,6 +182,9 @@ fn read_question(arena: Allocator, x: Value, earlier: usize) Allocator.Error!Que
     q.number_step = number_of(field(x, "step"), 1);
     if (q.number_max < q.number_min) std.mem.swap(f64, &q.number_min, &q.number_max);
     if (q.number_step <= 0) q.number_step = 1;
+    // The server refuses an unknown mode; a client that still sees one offers both controls.
+    q.input = std.meta.stringToEnum(NumberInputMode, string_of(field(x, "input"))) orelse .both;
+    q.presets = try read_presets(arena, x, &q);
     q.number_default = std.math.clamp(
         number_of(field(x, "default"), q.number_min),
         q.number_min,
@@ -236,6 +247,27 @@ fn read_question(arena: Allocator, x: Value, earlier: usize) Allocator.Error!Que
     }
     q.options = options.items;
     return q;
+}
+
+/// The quick picks of a number question. A bound that the request does not set moves to hold
+/// them; a pick outside a set bound is dropped, as the server refuses it.
+fn read_presets(arena: Allocator, x: Value, q: *Question) Allocator.Error![]const f64 {
+    if (q.kind != .number) return &.{};
+    const list = array_of(field(x, "presets"));
+    const has_min = is_number(field(x, "min"));
+    const has_max = is_number(field(x, "max"));
+    var presets: std.ArrayList(f64) = try .initCapacity(arena, @min(list.len, PRESETS_MAX));
+    for (list) |value| {
+        if (presets.items.len == PRESETS_MAX) break;
+        const preset = number_of(value, std.math.nan(f64));
+        if (!std.math.isFinite(preset)) continue;
+        if (has_min and preset < q.number_min) continue;
+        if (has_max and preset > q.number_max) continue;
+        q.number_min = @min(q.number_min, preset);
+        q.number_max = @max(q.number_max, preset);
+        presets.appendAssumeCapacity(preset);
+    }
+    return presets.items;
 }
 
 fn read_refs(arena: Allocator, value: ?Value) Allocator.Error![]const Ref {
@@ -764,6 +796,11 @@ fn number_of(value: ?Value, default: f64) f64 {
     };
 }
 
+fn is_number(value: ?Value) bool {
+    const given = value orelse return false;
+    return given == .integer or given == .float;
+}
+
 /// The index `number` names when it is below `limit`; null: not an earlier question.
 fn index_below(number: f64, limit: usize) ?u32 {
     assert(number >= 0);
@@ -867,4 +904,30 @@ fn sanitize_text(arena: Allocator, text: []const u8) Allocator.Error![]const u8 
         start += end + @as(usize, if (crlf) 2 else 1);
     }
     return out.items;
+}
+
+const testing = std.testing;
+
+test "ask: a number question reads its input mode and presets" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const questions = (try parse(arena_state.allocator(), TITLE ++
+        \\{"questions":[
+        \\{"question":"Rate?","kind":"number"},
+        \\{"question":"Rate?","kind":"number","input":"slider","min":0,"max":1,"presets":[0.25,2]},
+        \\{"question":"Port?","kind":"number","input":"input","min":1,"presets":[80,8080]},
+        \\{"question":"Rate?","kind":"number","input":"both","presets":[1,2,3,4,5,6,7]},
+        \\{"question":"Rate?","kind":"number","input":"dial","presets":["1",1e999]},
+        \\{"question":"Name?","kind":"text","presets":[1]}]}
+    )) orelse return error.NotAsk;
+    for ([_]NumberInputMode{ .both, .slider, .input, .both, .both, .both }, questions) |mode, q|
+        try testing.expectEqual(mode, q.input);
+    const presets = [_][]const f64{
+        &.{}, &.{0.25}, &.{ 80, 8080 }, &.{ 1, 2, 3, 4, 5, 6 }, &.{}, &.{},
+    };
+    for (presets, questions) |expected, q| try testing.expectEqualSlices(f64, expected, q.presets);
+    // A preset widens a bound that the call did not set, so that the answer can be the preset.
+    try testing.expectEqual(1, questions[2].number_min);
+    try testing.expectEqual(8080, questions[2].number_max);
+    try testing.expectEqual(1, questions[1].number_max);
 }
