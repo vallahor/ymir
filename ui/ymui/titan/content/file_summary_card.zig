@@ -70,6 +70,26 @@ fn split_path(path: []const u8) struct { dir: []const u8, file: []const u8 } {
     return .{ .dir = "", .file = path };
 }
 
+/// Fixed height of the FileSummaryCard header bar (`HTML 428-445`).
+pub fn header_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.sm) * 2));
+}
+
+/// Fixed height of one expanded file row (`HTML 446-468`).
+pub fn row_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.xs) * 2));
+}
+
+/// Exact rendered height for zero-drift timeline virtualization.
+pub fn measure_height(ctx: *const Context, file_count: u32, expanded: bool) f32 {
+    if (file_count == 0) return 0;
+    const hdr = header_height(ctx);
+    if (!expanded) return hdr;
+    return hdr + @as(f32, @floatFromInt(file_count)) * row_height(ctx);
+}
+
 /// Renders one Workbench v2 FileSummaryCard (`HTML 428-468, 8284-8339`) and returns any click.
 pub fn show(
     ctx: *Context,
@@ -108,8 +128,9 @@ pub fn show(
     // Header (`.change-card-hdr`)
     {
         const hdr_open = elements.open(ctx);
-        var hdr = div().at(@src()).flex_row().w(.grow).items_center().gap(.sm);
-        if (pixels) hdr = hdr.px(.md).py(.sm);
+        var hdr = div().at(@src()).flex_row().w(.grow)
+            .h(.{ .fixed = header_height(ctx) }).items_center().gap(.sm);
+        if (pixels) hdr = hdr.px(.md);
         const hdr_tree = try hdr_open.begin_and_close(ctx, hdr);
         defer hdr_tree.end(ctx);
 
@@ -255,9 +276,9 @@ pub fn show(
             const row_open = elements.open(ctx);
             var row = div().with_id(row_id).hit(row_hit).tag("file_summary_row")
                 .semantic(.button).accessible_label(entry.path)
-                .flex_row().w(.grow).items_center().gap(.sm);
+                .flex_row().w(.grow).h(.{ .fixed = row_height(ctx) }).items_center().gap(.sm);
             if (pixels) {
-                row = row.px(.md).py(.xs);
+                row = row.px(.md);
                 if (row_hit.hovered) row = row.bg(.hover).fill_override(tokens.hover);
                 if (!is_last) {
                     row = row.border(.thin).border_color(.border)

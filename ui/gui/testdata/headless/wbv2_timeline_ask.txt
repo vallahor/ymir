@@ -22,7 +22,7 @@ call end_turn
 # Expand turn work and codemode card, verify Enhanced Code Block + FileSummaryCard + bulk diff + structured fx2
 expect "zig"
 expect "2 changed files"
-expect "Open diff"
+expect "Open in Diff ↗"
 click "Show Work"
 wait "Edit 2 files"
 click "Edit 2 files"

@@ -140,6 +140,59 @@ fn icon_el(icon: Icon, color: ColorToken) elements.Element {
         .whitespace_nowrap();
 }
 
+fn hdr_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.sm) * 2));
+}
+
+fn summary_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.sm) * 2));
+}
+
+fn kv_row_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 2;
+    return ctx.metrics.line * 2 + @as(f32, @floatFromInt(ctx.metrics.space(.xs) * 2));
+}
+
+fn finding_row_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.xs) * 2));
+}
+
+/// Exact rendered height of `SubagentEventCard.show` for zero-drift timeline virtualization.
+pub fn measure_height(ctx: *const Context, options: Options) f32 {
+    const pixels = ctx.metrics.unit == .pixel;
+    var total: f32 = hdr_height(ctx);
+    if (options.summary.len > 0) total += summary_height(ctx);
+    if (options.expanded) {
+        const has_kv = options.run_id.len > 0 or options.revision.len > 0 or
+            options.tokens_short.len > 0 or options.cost_short.len > 0;
+        if (has_kv or options.findings.len > 0 or options.next_step.len > 0) {
+            const pad_y: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm) * 2) else 0;
+            const gap_y: f32 = if (pixels) ctx.metrics.gap(.sm) else 0;
+            var parts: u32 = 0;
+            var body_h: f32 = pad_y;
+            if (has_kv) {
+                body_h += kv_row_height(ctx);
+                parts += 1;
+            }
+            for (options.findings) |_| {
+                if (parts > 0) body_h += gap_y;
+                body_h += finding_row_height(ctx);
+                parts += 1;
+            }
+            if (options.next_step.len > 0) {
+                if (parts > 0) body_h += gap_y;
+                body_h += if (pixels) ctx.metrics.line else 1;
+                parts += 1;
+            }
+            total += body_h;
+        }
+    }
+    return total;
+}
+
 /// Renders one Workbench v2 SubagentEventCard (`HTML 274-348, 8340-8398`) and returns any click.
 pub fn show(
     ctx: *Context,
@@ -190,9 +243,10 @@ pub fn show(
     const hdr_bg = if (hdr_hit.hovered) tokens.hover else tokens.surface;
     {
         const hdr_open = elements.open(ctx);
-        var hdr = div().at(@src()).flex_row().w(.grow).items_center().gap(.sm);
+        var hdr = div().at(@src()).flex_row().w(.grow)
+            .h(.{ .fixed = hdr_height(ctx) }).items_center().gap(.sm);
         if (pixels) {
-            hdr = hdr.px(.md).py(.sm).bg(.surface).fill_override(hdr_bg);
+            hdr = hdr.px(.md).bg(.surface).fill_override(hdr_bg);
         }
         const hdr_tree = try hdr_open.begin_and_close(ctx, hdr);
         defer hdr_tree.end(ctx);
@@ -292,9 +346,10 @@ pub fn show(
     // Summary row (`.sa-ev-summary`)
     if (options.summary.len > 0) {
         const sum_open = elements.open(ctx);
-        var sum_box = div().at(@src()).flex_row().w(.grow).items_center().gap(.sm);
+        var sum_box = div().at(@src()).flex_row().w(.grow)
+            .h(.{ .fixed = summary_height(ctx) }).items_center().gap(.sm);
         if (pixels) {
-            sum_box = sum_box.px(.md).py(.sm)
+            sum_box = sum_box.px(.md)
                 .border(.thin).border_color(.border).border_override(tokens.border_soft)
                 .border_sides(.{ .top = true, .left = false, .right = false, .bottom = false })
                 .overlay_border();
@@ -305,7 +360,8 @@ pub fn show(
         var st_tree = elements.open(ctx);
         defer st_tree.close();
         try st_tree.lower(ctx, div().at(@src()).w(.grow).overflow_x_hidden()
-            .child(elements.text(options.summary).text_role(.ui).text_color(.text)));
+            .child(elements.text(options.summary).text_role(.ui).text_color(.text)
+            .whitespace_nowrap()));
 
         const det_id = try ctx.make_id(@src(), options.key);
         const det_hit = try element.interact(ctx, @src(), det_id, .{ .tab = null });
@@ -338,7 +394,7 @@ pub fn show(
                 const kv_open = elements.open(ctx);
                 const kv_tree = try kv_open.begin_and_close(
                     ctx,
-                    div().at(@src()).flex_row().w(.grow).gap(.sm),
+                    div().at(@src()).flex_row().w(.grow).h(.{ .fixed = kv_row_height(ctx) }).gap(.sm),
                 );
                 defer kv_tree.end(ctx);
                 const run_val = if (options.run_id.len > 0) options.run_id else "—";
@@ -353,9 +409,10 @@ pub fn show(
 
             for (options.findings, 0..) |finding, fi| {
                 const f_open = elements.open(ctx);
-                var f_row = div().at(@src()).key(fi).flex_row().w(.grow).items_center().gap(.sm);
+                var f_row = div().at(@src()).key(fi).flex_row().w(.grow)
+                    .h(.{ .fixed = finding_row_height(ctx) }).items_center().gap(.sm);
                 if (pixels) {
-                    f_row = f_row.px(.sm).py(.xs).rounded(.round)
+                    f_row = f_row.px(.sm).rounded(.round)
                         .bg(.bubble).fill_override(tokens.surface_2)
                         .border(.thin).border_color(.border).border_override(tokens.border_soft)
                         .overlay_border();
@@ -388,16 +445,20 @@ pub fn show(
                 var ttree = elements.open(ctx);
                 defer ttree.close();
                 try ttree.lower(ctx, div().at(@src()).w(.grow).overflow_x_hidden()
-                    .child(elements.text(finding.text).text_role(.small).text_color(.text)));
+                    .child(elements.text(finding.text).text_role(.small).text_color(.text)
+                    .whitespace_nowrap()));
             }
 
             if (options.next_step.len > 0) {
                 var ntree = elements.open(ctx);
                 defer ntree.close();
-                try ntree.lower(ctx, div().at(@src()).flex_row().w(.grow).gap(.xs).items_center()
+                try ntree.lower(ctx, div().at(@src()).flex_row().w(.grow)
+                    .h(.{ .fixed = if (pixels) ctx.metrics.line else 1 })
+                    .gap(.xs).items_center().overflow_x_hidden()
                     .child(elements.text("Next:").text_role(.small)
                         .text_color(.strong).whitespace_nowrap())
-                    .child(elements.text(options.next_step).text_role(.small).text_color(.muted)));
+                    .child(elements.text(options.next_step).text_role(.small).text_color(.muted)
+                    .whitespace_nowrap()));
             }
         }
     }

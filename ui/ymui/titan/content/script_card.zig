@@ -303,6 +303,33 @@ pub fn lua_token_rgba(theme: *const command.Theme, token: LuaToken) command.Rgba
     };
 }
 
+/// Maps a tree-sitter `CodeRole` to a Workbench v2 `LuaToken` role.
+pub fn lua_token_for_role(role: command.CodeRole) LuaToken {
+    return switch (role) {
+        .none, .plain, .parameter, .parameter_reference, .text_literal => .plain,
+        .keyword, .keyword_control, .keyword_import, .keyword_operator, .keyword_directive, .tag => .keyword,
+        .function, .tag_tsx => .function,
+        .type, .namespace, .module, .variable_builtin => .type_name,
+        .function_macro, .constant_builtin, .lifetime => .macro,
+        .string, .string_escape, .string_special, .text_uri => .string,
+        .number, .boolean => .number,
+        .property, .attribute, .constant, .macro, .tag_attribute, .label => .property,
+        .comment, .todo, .debug, .punctuation, .punct_bracket, .punct_delimiter, .punct_special, .operator, .tag_delimiter => .comment,
+    };
+}
+
+/// Fixed height of `.cm-bulk-bar` for zero-drift timeline virtualization.
+pub fn bulk_bar_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.xs) * 2));
+}
+
+/// Fixed height of one `.cm-bulk-file-hdr` row for zero-drift timeline virtualization.
+pub fn bulk_file_header_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.xs) * 2));
+}
+
 /// Opens the `.cm-bulk-diffs` container for multi-file edit/refactor calls (`HTML 14988-15036`).
 pub fn begin_bulk_diffs(ctx: *Context, id: Id, width: f32) Error!Scope {
     const open = elements.open(ctx);
@@ -319,7 +346,7 @@ pub fn begin_bulk_diffs(ctx: *Context, id: Id, width: f32) Error!Scope {
 /// Draws the `.cm-bulk-bar` header (`N files modified · +add -del`, expand, open diff).
 pub fn draw_bulk_bar(
     ctx: *Context,
-    src: std.lang.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     file_count: u32,
     total_add: u32,
     total_del: u32,
@@ -329,9 +356,10 @@ pub fn draw_bulk_bar(
     const pixels = ctx.metrics.unit == .pixel;
 
     const bar_open = elements.open(ctx);
-    var bar = div().at(src).tag("cm_bulk_bar").flex_row().w(.grow).items_center().gap(.sm);
+    var bar = div().at(src).tag("cm_bulk_bar").flex_row().w(.grow)
+        .h(.{ .fixed = bulk_bar_height(ctx) }).items_center().gap(.sm);
     if (pixels) {
-        bar = bar.px(.sm).py(.xs).bg(.bubble).fill_override(tokens.surface_2)
+        bar = bar.px(.sm).bg(.bubble).fill_override(tokens.surface_2)
             .border(.thin).border_color(.border).border_override(tokens.border_soft)
             .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
             .overlay_border();
@@ -408,7 +436,7 @@ pub fn draw_bulk_bar(
 /// Draws one collapsible file header row inside `.cm-bulk-diffs` (`HTML 15007-15032`).
 pub fn draw_bulk_file_header(
     ctx: *Context,
-    src: std.lang.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     index: usize,
     path: []const u8,
     lang: []const u8,
@@ -424,10 +452,10 @@ pub fn draw_bulk_file_header(
     const row_hit = try element.interact(ctx, src, row_id, .{ .tab = null });
 
     const open = elements.open(ctx);
-    var hdr = div().at(src).key(index).tag("cm_bulk_file_hdr").flex_row().w(.grow)
-        .items_center().gap(.sm);
+    var hdr = div().at(@src()).key(index).tag("cm_bulk_file_hdr").flex_row().w(.grow)
+        .h(.{ .fixed = bulk_file_header_height(ctx) }).items_center().gap(.sm);
     if (pixels) {
-        hdr = hdr.px(.sm).py(.xs)
+        hdr = hdr.px(.sm)
             .bg(.bubble).fill_override(if (row_hit.hovered) tokens.hover else tokens.surface_2)
             .border(.thin).border_color(.border).border_override(tokens.border_soft)
             .border_sides(.{ .top = true, .left = false, .right = false, .bottom = is_open })
@@ -450,12 +478,12 @@ pub fn draw_bulk_file_header(
 
         var ctree = elements.open(ctx);
         defer ctree.close();
-        try ctree.lower(ctx, elements.text(if (is_open) "▾" else "▸").text_role(.mono)
+        try ctree.lower(ctx, elements.text(if (is_open) "▾" else "▸").at(@src()).text_role(.mono)
             .text_color(.muted).whitespace_nowrap());
         if (lang.len > 0) try draw_lang_badge(ctx, lang);
         var ptree = elements.open(ctx);
         defer ptree.close();
-        try ptree.lower(ctx, elements.text(path).text_role(.mono)
+        try ptree.lower(ctx, elements.text(path).at(@src()).text_role(.mono)
             .text_color(if (row_hit.hovered) .strong else .text).whitespace_nowrap());
         if (row_hit.fired()) action = .toggle;
     }
@@ -472,11 +500,11 @@ pub fn draw_bulk_file_header(
 
     var rtree = elements.open(ctx);
     defer rtree.close();
-    try rtree.lower(ctx, elements.text(add_txt).text_role(.mono)
+    try rtree.lower(ctx, elements.text(add_txt).at(@src()).text_role(.mono)
         .text_color(.success).whitespace_nowrap());
-    try rtree.lower(ctx, elements.text(del_txt).text_role(.mono)
+    try rtree.lower(ctx, elements.text(del_txt).at(@src()).text_role(.mono)
         .text_color(.danger).whitespace_nowrap());
-    try rtree.lower(ctx, elements.text(hunk_txt).text_role(.mono)
+    try rtree.lower(ctx, elements.text(hunk_txt).at(@src()).text_role(.mono)
         .text_color(.faint_text).whitespace_nowrap());
 
     const open_id = try ctx.make_id(@src(), .{ .number = index });

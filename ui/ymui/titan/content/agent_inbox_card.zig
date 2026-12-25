@@ -111,6 +111,38 @@ pub fn count_lines(text: []const u8) u32 {
     return count;
 }
 
+fn hdr_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.sm) * 2));
+}
+
+fn foot_height(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 1;
+    return ctx.metrics.line + @as(f32, @floatFromInt(ctx.metrics.space(.xs) * 2));
+}
+
+/// Exact rendered height of `AgentInboxCard.show` for zero-drift timeline virtualization.
+pub fn measure_height(ctx: *const Context, options: Options) f32 {
+    const pixels = ctx.metrics.unit == .pixel;
+    const line_count = count_lines(options.body);
+    const is_long = line_count > options.folded_preview_lines or options.body.len > 340;
+    const folded = is_long and !options.expanded;
+    var total: f32 = hdr_height(ctx);
+    if (options.body.len > 0) {
+        const max_shown: u32 = if (folded) options.folded_preview_lines else 64;
+        const shown: u32 = @min(line_count, max_shown);
+        const pad_y: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm) * 2) else 0;
+        const gap_y: f32 = if (pixels) ctx.metrics.gap(.xs) else 0;
+        const line_h: f32 = if (pixels) ctx.metrics.line else 1;
+        total += pad_y + @as(f32, @floatFromInt(shown)) * line_h +
+            (if (shown > 1) @as(f32, @floatFromInt(shown - 1)) * gap_y else 0);
+    }
+    if (options.show_actions or is_long) {
+        total += foot_height(ctx);
+    }
+    return total;
+}
+
 /// Renders one Workbench v2 AgentInboxCard (`HTML 349-397, 8399-8450`) and returns any action.
 pub fn show(
     ctx: *Context,
@@ -156,9 +188,10 @@ pub fn show(
     // Header (`.inbox-hdr`)
     {
         const hdr_open = elements.open(ctx);
-        var hdr = div().at(@src()).flex_row().w(.grow).items_center().gap(.sm);
+        var hdr = div().at(@src()).flex_row().w(.grow)
+            .h(.{ .fixed = hdr_height(ctx) }).items_center().gap(.sm);
         if (pixels) {
-            hdr = hdr.px(.md).py(.sm).bg(.surface).fill_override(tokens.surface)
+            hdr = hdr.px(.md).bg(.surface).fill_override(tokens.surface)
                 .border(.thin).border_color(.border).border_override(tokens.border_soft)
                 .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
                 .overlay_border();
@@ -241,8 +274,11 @@ pub fn show(
             if (shown >= max_shown) break;
             var ltree = elements.open(ctx);
             defer ltree.close();
-            try ltree.lower(ctx, div().at(@src()).key(shown).w(.grow).overflow_x_hidden()
-                .child(elements.text(trimmed).text_role(.ui).text_color(.text)));
+            try ltree.lower(ctx, div().at(@src()).key(shown).w(.grow)
+                .h(.{ .fixed = if (pixels) ctx.metrics.line else 1 })
+                .items_center().overflow_x_hidden()
+                .child(elements.text(trimmed).text_role(.ui).text_color(.text)
+                .whitespace_nowrap()));
             shown += 1;
         }
     }
@@ -250,9 +286,10 @@ pub fn show(
     // Footer (`.inbox-foot`: line count meta + quick Reply / Ack / Expand)
     if (options.show_actions or is_long) {
         const foot_open = elements.open(ctx);
-        var foot = div().at(@src()).flex_row().w(.grow).items_center().gap(.sm);
+        var foot = div().at(@src()).flex_row().w(.grow)
+            .h(.{ .fixed = foot_height(ctx) }).items_center().gap(.sm);
         if (pixels) {
-            foot = foot.px(.md).py(.xs).bg(.surface).fill_override(tokens.surface)
+            foot = foot.px(.md).bg(.surface).fill_override(tokens.surface)
                 .border(.thin).border_color(.border).border_override(tokens.border_soft)
                 .border_sides(.{ .top = true, .left = false, .right = false, .bottom = false })
                 .overlay_border();

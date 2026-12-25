@@ -21,6 +21,7 @@ const Clipboard = @import("../controls/clipboard.zig");
 const Gap = @import("../controls/gap.zig");
 const IconButton = @import("../controls/icon_button.zig");
 const OverlayBar = @import("../overlays/overlay_bar.zig");
+const ScriptCard = @import("script_card.zig");
 
 const assert = std.debug.assert;
 const ColorToken = command.ColorToken;
@@ -883,6 +884,33 @@ pub fn draw_code_line(
     color: ColorToken,
     marks: TextMarks,
 ) Error!void {
+    try draw_code_line_impl(ctx, text, from, offset, spans, color, marks, false);
+}
+
+/// Draws a Lua codemode script line using the exact Targino Workbench v2 Lua syntax token palette
+/// (`ScriptCard.lua_token_rgba`).
+pub fn draw_lua_code_line(
+    ctx: *Context,
+    text: []const u8,
+    from: u32,
+    offset: u32,
+    spans: []const CodeSpan,
+    color: ColorToken,
+    marks: TextMarks,
+) Error!void {
+    try draw_code_line_impl(ctx, text, from, offset, spans, color, marks, true);
+}
+
+fn draw_code_line_impl(
+    ctx: *Context,
+    text: []const u8,
+    from: u32,
+    offset: u32,
+    spans: []const CodeSpan,
+    color: ColorToken,
+    marks: TextMarks,
+    lua_palette: bool,
+) Error!void {
     assert(from <= text.len);
     const end = offset + @as(u32, @intCast(text.len));
     var index = std.sort.partitionPoint(CodeSpan, spans, offset, span_ends_at_or_before);
@@ -922,6 +950,12 @@ pub fn draw_code_line(
         }
         assert(span_end <= text.len);
         options.code = span.role;
+        if (lua_palette and ctx.metrics.unit == .pixel and span.role != .none) {
+            const tok = ScriptCard.lua_token_for_role(span.role);
+            if (tok != .plain) {
+                options.ink_override = ScriptCard.lua_token_rgba(&ctx.options.theme, tok);
+            }
+        }
         try draw_code_label(ctx, marks, text[position..span_end], options);
         position = span_end;
     }
@@ -1080,13 +1114,21 @@ pub fn draw_fence_header(
 }
 
 /// Width of the right-aligned line-number gutter for an enhanced code block (`HTML 3590-3880`).
-pub fn code_gutter_width(ctx: *const Context, total_lines: u32) f32 {
-    if (ctx.metrics.unit != .pixel) return 0;
+pub fn code_gutter_width_from(zero_advance: f32, space_md: f32, total_lines: u32) f32 {
     var digits: u32 = 1;
     var n: u32 = @max(1, total_lines);
     while (n >= 10) : (n /= 10) digits += 1;
     const chars: f32 = @floatFromInt(@max(@as(u32, 2), digits));
-    return chars * ctx.text_advance(.mono, "0") + @as(f32, @floatFromInt(ctx.metrics.space(.md)));
+    return chars * zero_advance + space_md;
+}
+
+pub fn code_gutter_width(ctx: *const Context, total_lines: u32) f32 {
+    if (ctx.metrics.unit != .pixel) return 0;
+    return code_gutter_width_from(
+        ctx.text_advance(.mono, "0"),
+        @as(f32, @floatFromInt(ctx.metrics.space(.md))),
+        total_lines,
+    );
 }
 
 /// Draws a single line-number gutter cell in `diff_ln_color` (`.line_number`) with a quiet right
@@ -2534,6 +2576,7 @@ pub const Document = struct {
         var runs_buf: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
         var lines = markdown.Lines.init(body, true);
         var block_start: u32 = 0;
+        var fence_left_pad: f32 = rich.FENCE_PAD_X * scale;
 
         while (lines.next()) |line| {
             if (doc.lines.items.len >= DOC_LINES_MAX) break;
@@ -2547,10 +2590,27 @@ pub const Document = struct {
 
             const runs: []const text_wrap.Run = switch (line.kind) {
                 .fence => {
-                    if (!lines.in_code) continue;
+                    if (!lines.in_code) {
+                        fence_left_pad = rich.FENCE_PAD_X * scale;
+                        continue;
+                    }
                     const language = std.mem.trim(u8, part, " `\t");
                     block_start = line.start;
                     base.block_start = block_start;
+                    fence_left_pad = rich.FENCE_PAD_X * scale;
+                    if (scale > 0 and language.len > 0) {
+                        var fscan = lines;
+                        var code_lines: u32 = 0;
+                        for (0..DOC_LINES_MAX) |_| {
+                            const next = fscan.next() orelse break;
+                            if (next.kind != .code) break;
+                            code_lines += 1;
+                        }
+                        const gw = code_gutter_width(ctx, code_lines);
+                        if (gw > 0 and code_lines > 0) {
+                            fence_left_pad = gw + ctx.metrics.gap(.sm);
+                        }
+                    }
                     if (options.fence_plugin) |plugin| {
                         if (doc.custom_count < CUSTOM_FENCE_MAX) {
                             if (lines.closed_fence(CUSTOM_FENCE_LINES_MAX)) |fence| {
@@ -2653,7 +2713,7 @@ pub const Document = struct {
                     base.block_start = block_start;
                     if (scale > 0 and doc.fence_wraps(block_start, options.wrap_lines)) {
                         const code_runs = doc_plain_runs(content, .mono, &runs_buf);
-                        const inner = @max(1, width - 2 * rich.FENCE_PAD_X * scale);
+                        const inner = @max(1, width - fence_left_pad - rich.FENCE_PAD_X * scale);
                         try doc.append_pieces(gpa, measure, base, content, code_runs, inner);
                         continue;
                     }
@@ -3133,14 +3193,28 @@ pub const Document = struct {
         const key = initial.block_start;
         const scale = rich_scale(ctx);
         const pad_x = rich.FENCE_PAD_X * scale;
-        const has_lang = initial.kind == .language and doc.line_bytes(initial).len > 0;
+        // Scan full fence bounds across `doc.lines` (not viewport-clipped `first..end`) so the
+        // language header, gutter width, and source line numbers remain invariant during scroll.
+        var fence_start = first;
+        while (fence_start > 0) {
+            const prev = doc.lines.items[fence_start - 1];
+            if ((prev.kind != .language and prev.kind != .code) or prev.block_start != key) break;
+            fence_start -= 1;
+        }
+        const fence_head = doc.lines.items[fence_start];
+        const has_lang = fence_head.kind == .language and doc.line_bytes(fence_head).len > 0;
         var code_line_count: u32 = 0;
+        var pre_code_lines: u32 = 0;
         if (has_lang) {
-            var cscan = first;
-            while (cscan < end) : (cscan += 1) {
+            const total_doc_lines: u32 = @intCast(doc.lines.items.len);
+            var cscan = fence_start;
+            while (cscan < total_doc_lines) : (cscan += 1) {
                 const sl = doc.lines.items[cscan];
-                if (cscan != first and (sl.kind != .code or sl.block_start != key)) break;
-                if (sl.kind == .code and sl.piece_start == 0) code_line_count += 1;
+                if (cscan != fence_start and (sl.kind != .code or sl.block_start != key)) break;
+                if (sl.kind == .code and sl.piece_start == 0) {
+                    code_line_count += 1;
+                    if (cscan < first) pre_code_lines += 1;
+                }
             }
         }
         const gutter_w: f32 = if (has_lang and code_line_count > 0)
@@ -3151,7 +3225,7 @@ pub const Document = struct {
         const view_w = @max(width - left_pad - pad_x, 0);
         const cell_w = ctx.text_advance(.mono, " ");
         const wrapped = doc.fence_wraps(key, wrap_lines);
-        const card = try ctx.make_id(@src(), .{ .number = first });
+        const card = try ctx.make_id(@src(), .{ .number = key });
         const card_scope = try begin_fence_card(ctx, card, width);
         const card_target = ctx.target_of(card);
         const hovered = if (card_target) |target| ctx.hovered(target) else false;
@@ -3191,7 +3265,7 @@ pub const Document = struct {
         }
 
         var i = first;
-        var src_line_no: u32 = 0;
+        var src_line_no: u32 = pre_code_lines;
         while (i < end) : (i += 1) {
             const line = doc.lines.items[i];
             if (i != first and (line.kind != .code or line.block_start != key)) break;

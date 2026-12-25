@@ -564,3 +564,37 @@ test "Markdown preview: document draws through kit markdown at s1 and s2" {
         try testing.expect(table.y + table.height <= md_box.y + md_box.height);
     }
 }
+
+test "Markdown preview: scrolled code fence preserves gutter and real source line numbers" {
+    var md: std.Io.Writer.Allocating = .init(gpa);
+    defer md.deinit();
+    try md.writer.writeAll("```zig\n");
+    for (1..35) |n| {
+        if (n == 1) {
+            try md.writer.writeAll("const wrapped_preview_code_line_must_stay_within_fence_bounds_after_gutter_subtraction = 42;\n");
+        } else {
+            try md.writer.print("const row_{d} = {d};\n", .{ n, n });
+        }
+    }
+    try md.writer.writeAll("```\n");
+
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 460, .height = 240 }, 1));
+    defer t.deinit();
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try open_markdown(&files, "long.md", md.written(), &.{});
+    var probe: Probe = .{ .files = &files, .width = 460 };
+    _ = try t.settle(ctx, &probe);
+
+    // Scroll down past the language header via wheel event.
+    try t.push(.{ .wheel = .{
+        .position = .{ .x = 200, .y = 120 },
+        .delta = .{ .x = 0, .y = 10 },
+    } });
+    _ = try t.settle(ctx, &probe);
+    const rec = t.recorded();
+    // Line 15 must appear in the line_number gutter even after scrolling past the header.
+    try testing.expect(std.mem.find(u8, rec, "color=line_number \"15\"") != null);
+}
