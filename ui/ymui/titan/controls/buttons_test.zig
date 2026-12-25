@@ -584,3 +584,80 @@ test "ymui buttons: hover_reveal stays hidden at rest and shows icon and tip on 
     _ = try probe.settle(screen);
     try std.testing.expectEqual(1, fired);
 }
+
+test "ymui buttons: pixel primary keeps focus ring, active fill, and loading disabled look" {
+    var probe: Probe(Pair) = try .init(pixels, .{});
+    defer probe.deinit();
+    var fired: u32 = 0;
+    var second: u32 = 0;
+    var screen: Pair = .{
+        .options = .{ .variant = .primary, .shortcut = "Enter" },
+        .fired = &fired,
+        .second_fired = &second,
+    };
+    const sem = probe.ctx.options.theme;
+    const sem_tok = @import("ymui").themes.tokens_of(&sem);
+
+    // 1. Resting primary paints btn_primary_bg and btn_primary_border.
+    _ = try probe.settle(screen);
+    const rest = try probe.frame_at(100, screen);
+    var saw_rest_fill = false;
+    var saw_rest_border = false;
+    for (rest.commands) |cmd| {
+        if (cmd.kind == .rectangle and
+            std.meta.eql(cmd.kind.rectangle.color, sem_tok.btn_primary_bg))
+        {
+            saw_rest_fill = true;
+        }
+        if (cmd.kind == .border and
+            std.meta.eql(cmd.kind.border.color, sem_tok.btn_primary_border))
+        {
+            saw_rest_border = true;
+        }
+    }
+    try std.testing.expect(saw_rest_fill);
+    try std.testing.expect(saw_rest_border);
+
+    // 2. Keyboard focus ring uses the tinted focus border (.strong), not btn_primary_border.
+    try probe.t.press_key(.tab, .{});
+    _ = try probe.settle(screen);
+    const focused = try probe.frame_at(200, screen);
+    var saw_focus_border = false;
+    for (focused.commands) |cmd| {
+        if (cmd.kind == .border and std.meta.eql(cmd.kind.border.color, sem.rgba(.strong))) {
+            saw_focus_border = true;
+        }
+    }
+    try std.testing.expect(saw_focus_border);
+
+    // 3. Pressing shows the tinted active fill (.accent_active).
+    const box = try probe.box_of("first");
+    const pos = box.center();
+    try probe.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = pos } });
+    _ = try probe.settle(screen);
+    const pressed = try probe.frame_at(300, screen);
+    var saw_active_fill = false;
+    for (pressed.commands) |cmd| {
+        if (cmd.kind == .rectangle and
+            std.meta.eql(cmd.kind.rectangle.color, sem.rgba(.accent_active)))
+        {
+            saw_active_fill = true;
+        }
+    }
+    try std.testing.expect(saw_active_fill);
+    try probe.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = pos } });
+    _ = try probe.settle(screen);
+
+    // 4. Loading primary uses disabled_look (selection fill, never full active btn_primary_bg).
+    screen.options.loading = true;
+    const loading = try probe.frame_at(400, screen);
+    var saw_active_primary_while_loading = false;
+    for (loading.commands) |cmd| {
+        if (cmd.kind == .rectangle and
+            std.meta.eql(cmd.kind.rectangle.color, sem_tok.btn_primary_bg))
+        {
+            saw_active_primary_while_loading = true;
+        }
+    }
+    try std.testing.expect(!saw_active_primary_while_loading);
+}

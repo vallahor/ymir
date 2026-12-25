@@ -58,6 +58,7 @@ look: Look = .{},
 const Target = union(enum) {
     none,
     float: *f32,
+    double: *f64,
     /// Whole numbers: a step of 0 is a step of 1.
     whole: *i32,
     /// Two thumbs on one track.
@@ -92,6 +93,13 @@ pub fn new(key: Key) Slider {
 pub fn value(slider: Slider, number: *f32) Slider {
     var next = slider;
     next.target = .{ .float = number };
+    return next;
+}
+
+/// Double-precision floating-point target in `min`..`max` (for two-way pairing with `NumberInput`).
+pub fn value_f64(slider: Slider, number: *f64) Slider {
+    var next = slider;
+    next.target = .{ .double = number };
     return next;
 }
 
@@ -201,6 +209,10 @@ pub fn show(slider: Slider, ctx: *Context, src: SourceLocation) Error!bool {
             const changed = try slider_value(ctx, src, &wide, range, common);
             number.* = @floatCast(wide);
             return changed;
+        },
+        .double => |number| {
+            const range: Range = .init(bounds.min, bounds.max, bounds.step, bounds.scale);
+            return slider_value(ctx, src, number, range, common);
         },
         .whole => |number| {
             const whole_step = if (bounds.step == 0) 1 else bounds.step;

@@ -15,6 +15,7 @@ const metrics = @import("ymui").metrics;
 const progress = @import("../content/progress.zig");
 const Spinner = @import("../content/spinner.zig");
 const style_file = @import("ymui").style;
+const themes = @import("ymui").themes;
 const tooltip_file = @import("../overlays/tooltip.zig");
 
 const assert = std.debug.assert;
@@ -65,6 +66,9 @@ pub const Options = struct {
     tab_index: u16 = 0,
     /// Underline the text at rest too: a link beside text whose color is near its own.
     underline: bool = false,
+    /// Optional shortcut badge text (`.kbd`), e.g. `"⌘↵"`. On `.primary` buttons, uses the
+    /// high-contrast `btn_primary_kbd_fg` token across all themes (spec 1.1).
+    shortcut: []const u8 = "",
     /// Optional hit from a caller that manages focus. Its ID must be registered in this scope
     /// by `ctx.make_id`; the button does not read events or use `key` in this case.
     interaction: ?element.Interaction = null,
@@ -155,8 +159,33 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const disabled_look = options.disabled or (options.loading and variant != .danger);
     const states = hit.states(options.on, disabled_look);
     const style_id = variant.style();
-    const resolved = try element.resolve_hover(ctx, src, id, style_id, states);
+    var resolved = try element.resolve_hover(ctx, src, id, style_id, states);
     const pixel = ctx.metrics.unit == .pixel;
+    const need_sem = pixel and
+        ((!disabled_look and variant == .primary) or options.shortcut.len > 0);
+    const sem_opt: ?themes.SemanticTokens = if (need_sem)
+        themes.tokens_of(&ctx.options.theme)
+    else
+        null;
+    var border_override: ?command.Rgba = null;
+    var ink_override: ?command.Rgba = null;
+    if (pixel and !disabled_look and variant == .primary) {
+        const sem = sem_opt.?;
+        if (!states.active) {
+            resolved.fill_override = if (states.hover)
+                sem.btn_primary_hover_bg
+            else
+                sem.btn_primary_bg;
+            ink_override = if (states.hover) sem.btn_primary_hover_fg else sem.btn_primary_fg;
+        }
+        if (!states.focus) {
+            resolved.border = .thin;
+            border_override = if (states.hover or states.active)
+                sem.btn_primary_hover_border
+            else
+                sem.btn_primary_border;
+        }
+    }
     const height = ctx.metrics.control_height(size);
     const control_pad: metrics.Space = switch (size) {
         .compact => .sm,
@@ -185,6 +214,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .align_x = .center,
         .align_y = .center,
         .overlay_border = true,
+        .border_override = border_override,
     });
     const icon_size: command.IconSize = if (is_wide) .medium else progress.icon_size_of(size);
     const leading: command.Icon = if (options.loading) .loader_circle else options.icon;
@@ -196,6 +226,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         _ = try element.label(ctx, src, if (face) |f| f.glyph else leading.glyph(), .{
             .key = .{ .text = "leading" },
             .color = resolved.text(),
+            .ink_override = ink_override,
             .opacity = resolved.look.text_opacity,
             .icon = leading,
             .rotation = if (face) |f| f.rotation else 0,
@@ -208,14 +239,51 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     _ = try element.label(ctx, src, text, .{
         .role = options.role,
         .color = resolved.text(),
+        .ink_override = ink_override,
         .opacity = resolved.look.text_opacity,
         .mods = mods,
         .wrap = .none,
     });
+    if (options.shortcut.len > 0) {
+        const on_primary = variant == .primary and !disabled_look;
+        const kbd_bg: ?command.Rgba = if (sem_opt) |sem|
+            (if (on_primary) sem.btn_primary_kbd_bg else sem.badge_neutral_bg)
+        else
+            null;
+        const kbd_border: ?command.Rgba = if (sem_opt) |sem|
+            (if (on_primary) sem.btn_primary_kbd_border else sem.badge_neutral_border)
+        else
+            null;
+        const kbd_fg: ?command.Rgba = if (sem_opt) |sem|
+            (if (on_primary) sem.btn_primary_kbd_fg else sem.badge_neutral_fg)
+        else
+            null;
+        _ = try element.box_begin(ctx, @src(), .{
+            .key = .{ .text = "kbd" },
+            .padding_x = .xs,
+            .radius = .chip,
+            .fill = if (on_primary) .accent_active else .raised,
+            .fill_override = kbd_bg,
+            .border = if (pixel) .thin else .none,
+            .border_color = if (on_primary) .accent else .border,
+            .border_override = kbd_border,
+            .align_y = .center,
+            .overlay_border = true,
+        });
+        _ = try element.label(ctx, @src(), options.shortcut, .{
+            .role = .mono,
+            .color = if (on_primary) .accent_ink else resolved.text(),
+            .ink_override = kbd_fg,
+            .opacity = resolved.look.text_opacity,
+            .wrap = .none,
+        });
+        element.box_end(ctx);
+    }
     if (options.trailing_icon != .none) {
         _ = try element.label(ctx, src, options.trailing_icon.glyph(), .{
             .key = .{ .text = "trailing" },
             .color = resolved.text(),
+            .ink_override = ink_override,
             .opacity = resolved.look.text_opacity,
             .icon = options.trailing_icon,
             .icon_size = icon_size,

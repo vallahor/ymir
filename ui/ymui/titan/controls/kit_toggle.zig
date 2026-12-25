@@ -9,6 +9,7 @@ const element = @import("ymui").element;
 const elements = @import("ymui").elements;
 const id_file = @import("ymui").id;
 const metrics = @import("ymui").metrics;
+const themes = @import("ymui").themes;
 const tooltip = @import("../overlays/tooltip.zig");
 
 const Context = context.Context;
@@ -102,7 +103,7 @@ fn paint(
         .side(.below)
         .show(ctx);
     if (options.label_placement == .before) try label(ctx, src, text, row);
-    const track = element.resolve(ctx, .toggle_track_look, .none, .{
+    var track = element.resolve(ctx, .toggle_track_look, .none, .{
         .hover = hit.hovered,
         .on = on,
         .disabled = options.disabled,
@@ -116,12 +117,34 @@ fn paint(
         .medium => 24,
         .large => 28,
     };
+    // Spec 1.1: active switch track uses theme-appropriate plum-slate / blue-slate
+    // (`toggle_on_*`) with warm ivory/white knob, never green.
+    var track_border_override: ?@import("ymui").command.Rgba = null;
+    var knob_fill_override: ?@import("ymui").command.Rgba = null;
+    if (pixel) {
+        const sem = themes.tokens_of(&ctx.options.theme);
+        track.border = .thin;
+        if (options.disabled) {
+            track.fill_override = sem.toggle_off_bg;
+            track_border_override = sem.toggle_off_border;
+        } else if (on) {
+            track.fill_override = sem.toggle_on_bg;
+            track_border_override = if (hit.hovered) sem.border_focus else sem.toggle_on_border;
+            knob_fill_override = sem.toggle_on_knob;
+        } else {
+            track.fill_override = sem.toggle_off_bg;
+            track_border_override = if (hit.hovered) sem.border_focus else sem.toggle_off_border;
+            knob_fill_override = sem.toggle_off_knob;
+        }
+    }
     try element.styled_open(ctx, track_id, track, .{
         .width = .{ .fixed = if (pixel) (2 * height - 4) * scale else 2 },
         .height = .{ .fixed = if (pixel) height * scale else 1 },
         .padding = .xs,
         .align_x = if (on) .end else .start,
         .align_y = .center,
+        .overlay_border = true,
+        .border_override = track_border_override,
     });
     const knob: element.Sizing = .{ .fixed = if (pixel) (height - 4) * scale else 1 };
     _ = try element.box_begin(ctx, @src(), .{
@@ -129,6 +152,7 @@ fn paint(
         .height = knob,
         .radius = .card,
         .fill = if (options.disabled) .faint else .strong,
+        .fill_override = knob_fill_override,
     });
     ctx.close();
     ctx.close();
