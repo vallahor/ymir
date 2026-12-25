@@ -46,9 +46,11 @@ local w = workflow.start{
 }
 ```
 
-Wait for completion mail (pushed automatically) instead of polling. Management verbs:
-`workflow.wait{ids}`, `workflow.status{id?}`, `workflow.cancel{id}`, `workflow.handoff{id}`,
-`workflow.list{}`, `workflow.cleanup{}`, `workflow.resume{ref}`, `workflow.patch{run, code}`.
+Use `workflow.start{...}` for async runs (completion arrives as pushed mail — do not poll) or
+`workflow.run{name|path|code, args?, inline?, models?}` for synchronous/inline runs (ideal for
+0-LLM validation tests). Management verbs: `workflow.wait{ids}`, `workflow.status{id?}`,
+`workflow.cancel{id}`, `workflow.handoff{id}`, `workflow.list{}`, `workflow.cleanup{}`,
+`workflow.resume{ref}`, `workflow.patch{run, code}`.
 
 ---
 
