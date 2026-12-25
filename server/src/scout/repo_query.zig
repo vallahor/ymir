@@ -729,7 +729,7 @@ const ScanCache = struct {
         for (base.sources) |src| {
             if (roots.len > 0 and !source_in_roots(roots, src.path)) continue;
             if (path_prefix.len > 0 and !std.mem.startsWith(u8, src.path, path_prefix)) continue;
-            if (glob_pat.len > 0 and !glob_match(glob_pat, src.path)) continue;
+            if (glob_pat.len > 0 and !glob_match_rooted(glob_pat, src.root, src.path)) continue;
             if (lang_filter.len > 0) {
                 const lang_info = universal.language_for_path(src.path);
                 if (!lang_matches(lang_info, lang_filter)) continue;
@@ -1478,7 +1478,8 @@ fn run_batch_parallel(
                 if ((mask & bit_mask) != 0) continue;
                 if (!source_in_roots(sp.roots, src.path)) continue;
                 if (sp.path_prefix.len > 0 and !std.mem.startsWith(u8, src.path, sp.path_prefix)) continue;
-                if (sp.glob_pat.len > 0 and !glob_match(sp.glob_pat, src.path)) continue;
+                if (sp.glob_pat.len > 0 and
+                    !glob_match_rooted(sp.glob_pat, src.root, src.path)) continue;
                 if (sp.lang_filter.len > 0 and !lang_matches(lang_info, sp.lang_filter)) continue;
                 if (!path_passes_where(sp.where_val, src.path)) continue;
                 if (src.data.len > 0) {
@@ -6615,7 +6616,7 @@ fn scan_entity(
             return cut.stopped(arena, &gate, &rows);
         }
 
-        if (glob_pat.len > 0 and !glob_match(glob_pat, src.path)) continue;
+        if (glob_pat.len > 0 and !glob_match_rooted(glob_pat, src.root, src.path)) continue;
         if (entity != .files and !path_passes_where(where_prefilter, src.path)) {
             files_skipped_prefilter += 1;
             continue;
@@ -10798,20 +10799,7 @@ fn collect_search_terms(
                         var oit = ops.iterator();
                         while (oit.next()) |oentry| {
                             if (std.meta.stringToEnum(WhereOp, oentry.key_ptr.*)) |op_tag| {
-                                switch (op_tag) {
-                                    .ne,
-                                    .not_in,
-                                    .not,
-                                    .not_like,
-                                    .not_contains,
-                                    .not_icontains,
-                                    .not_prefix,
-                                    .not_starts_with,
-                                    .not_suffix,
-                                    .not_ends_with,
-                                    => continue,
-                                    else => {},
-                                }
+                                if (is_negated_where_op(op_tag)) continue;
                             }
                             switch (oentry.value_ptr.*) {
                                 .string => |s| if (s.len > 0) try terms.append(arena, s),
@@ -10918,6 +10906,55 @@ fn fallback_term_matches(txt: []const u8, term: []const u8) bool {
     return false;
 }
 
+fn is_negated_where_op(op: WhereOp) bool {
+    return switch (op) {
+        .ne,
+        .not_in,
+        .not,
+        .not_like,
+        .not_contains,
+        .not_icontains,
+        .not_prefix,
+        .not_starts_with,
+        .not_suffix,
+        .not_ends_with,
+        .not_match,
+        => true,
+        else => false,
+    };
+}
+
+fn build_negated_where(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+) Allocator.Error!std.json.ObjectMap {
+    var out: std.json.ObjectMap = .empty;
+    const wv = obj.get("where") orelse return out;
+    if (wv != .object) return out;
+    var it = wv.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+        if (std.meta.stringToEnum(WhereLogic, key) == .not) {
+            try out.put(arena, key, val);
+            continue;
+        }
+        if (val != .object) continue;
+        var neg_ops: std.json.ObjectMap = .empty;
+        var oit = val.object.iterator();
+        while (oit.next()) |oe| {
+            const op_tag = std.meta.stringToEnum(WhereOp, oe.key_ptr.*) orelse continue;
+            if (is_negated_where_op(op_tag)) {
+                try neg_ops.put(arena, oe.key_ptr.*, oe.value_ptr.*);
+            }
+        }
+        if (neg_ops.count() > 0) {
+            try out.put(arena, key, .{ .object = neg_ops });
+        }
+    }
+    return out;
+}
+
 fn build_zero_hit_fallback(
     arena: Allocator,
     pool: []Row,
@@ -10926,6 +10963,8 @@ fn build_zero_hit_fallback(
     var terms: std.ArrayList([]const u8) = .empty;
     try collect_search_terms(arena, obj, &terms);
     if (terms.items.len == 0) return .{ .rows = &.{}, .note = "" };
+    const neg_where = try build_negated_where(arena, obj);
+    var dummy_issues: std.ArrayList(Issue) = .empty;
 
     var matched: std.ArrayList(Row) = .empty;
     {
@@ -10934,6 +10973,11 @@ fn build_zero_hit_fallback(
         };
         var total_matched: usize = 0;
         for (pool) |row| {
+            if (neg_where.count() > 0 and
+                !try eval_where(arena, row, .{ .object = neg_where }, &dummy_issues, null))
+            {
+                continue;
+            }
             var hit = false;
             for (search_cols) |col| {
                 const cell = row_cell(row, col);
@@ -11628,38 +11672,74 @@ fn request_glob(
 /// `!excludes` (outside `{...}`) over slash-separated paths.
 /// A pattern without `/` matches either the full path or the basename (like `*.zig`).
 /// A glob whose groups `glob_brace_error` refuses matches no path.
+fn rel_to_root(root: []const u8, path: []const u8) []const u8 {
+    const clean = std.mem.trimEnd(u8, root, "/");
+    if (clean.len == 0 or (clean.len == 1 and clean[0] == '.')) return path;
+    if (path.len > clean.len and path[clean.len] == '/' and std.mem.startsWith(u8, path, clean)) {
+        return path[clean.len + 1 ..];
+    }
+    return path;
+}
+
 pub fn glob_match(pattern: []const u8, path: []const u8) bool {
+    return glob_match_rooted(pattern, "", path);
+}
+
+pub fn glob_match_rooted(pattern: []const u8, root: []const u8, path: []const u8) bool {
     if (pattern.len == 0) return false;
     var has_positive = false;
     var matched_positive = false;
     var patterns: GlobPatterns = .{ .rest = pattern };
     while (patterns.next()) |raw| {
         if (raw[0] == '!') {
-            if (raw.len > 1 and glob_match_single(raw[1..], path)) return false;
+            if (raw.len > 1 and glob_match_single(raw[1..], root, path, true)) return false;
         } else {
             has_positive = true;
-            if (!matched_positive and glob_match_single(raw, path)) matched_positive = true;
+            if (!matched_positive and glob_match_single(raw, root, path, false)) {
+                matched_positive = true;
+            }
         }
     }
     return !has_positive or matched_positive;
 }
 
-fn glob_match_single(pattern: []const u8, path: []const u8) bool {
-    if (std.mem.findScalar(u8, pattern, '{') == null) return glob_match_plain(pattern, path);
+fn glob_match_single(
+    pattern: []const u8,
+    root: []const u8,
+    path: []const u8,
+    match_segments: bool,
+) bool {
+    if (std.mem.findScalar(u8, pattern, '{') == null) {
+        return glob_match_plain(pattern, root, path, match_segments);
+    }
     const braces = GlobBraces.parse(pattern) catch return false;
-    if (braces.group_count == 0) return glob_match_plain(pattern, path);
+    if (braces.group_count == 0) return glob_match_plain(pattern, root, path, match_segments);
     var buffer: [GLOB_PATTERN_BYTES_MAX]u8 = undefined;
     var index: u32 = 0;
     while (index < braces.pattern_count) : (index += 1) {
         const expanded = braces.expand(pattern, index, &buffer) orelse continue;
-        if (glob_match_plain(expanded, path)) return true;
+        if (glob_match_plain(expanded, root, path, match_segments)) return true;
     }
     return false;
 }
 
 /// `./x` and `/x` name `x` at the root, and `x/` names every file below the folder `x`.
-fn glob_match_plain(pattern: []const u8, path: []const u8) bool {
+fn glob_match_plain(
+    pattern: []const u8,
+    root: []const u8,
+    path: []const u8,
+    match_segments: bool,
+) bool {
     if (std.mem.findScalar(u8, pattern, '/') == null) {
+        if (match_segments) {
+            const rel = rel_to_root(root, path);
+            if (rel.len > 0 and rel[0] != '/') {
+                var segs = std.mem.splitScalar(u8, rel, '/');
+                while (segs.next()) |seg| {
+                    if (seg.len > 0 and glob_match_raw(pattern, seg)) return true;
+                }
+            }
+        }
         const base = if (std.mem.findScalarLast(u8, path, '/')) |i| path[i + 1 ..] else path;
         return glob_match_raw(pattern, base) or glob_match_raw(pattern, path);
     }

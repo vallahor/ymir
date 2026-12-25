@@ -639,6 +639,18 @@ test "repo_query: glob_match expands {a,b} groups within the limits" {
     try std.testing.expect(!glob_match(wide, "aaa"));
 }
 
+test "repo_query: negated slash-less glob excludes matching directory segments" {
+    const rooted = repo_query.glob_match_rooted;
+    try std.testing.expect(!glob_match("!*test*,!*Test*", "tests/regression.rs"));
+    try std.testing.expect(!glob_match("!*test*,!*Test*", "crates/matcher/tests/util.rs"));
+    try std.testing.expect(!glob_match("!*test*,!*Test*", "server/src/runner/testdata/a.txt"));
+    try std.testing.expect(glob_match("!*test*,!*Test*", "crates/core/main.rs"));
+    try std.testing.expect(!rooted("!*test*", "/tmp/test_ws", "/tmp/test_ws/tests/a.rs"));
+    try std.testing.expect(rooted("!*test*", "/tmp/test_ws", "/tmp/test_ws/src/main.rs"));
+    // Positive slash-less globs remain basename/path only.
+    try std.testing.expect(!glob_match("main*", "maintenance/app.zig"));
+}
+
 test "repo_query: a glob with a slash is read from path" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1361,6 +1373,23 @@ test "repo_query: forgiving ops, order, partial select, fallback, and TOON fx2" 
         );
         try std.testing.expect(parsed_ne.object.get("fallback_rows") == null);
 
+        // Mixed positive + negative where: fallback must still respect negative predicates.
+        const r_mix = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src/main.zig\"," ++
+                "\"where\":{\"name\":\"start_server\",\"kind\":\"function\"," ++
+                "\"path\":{\"ne\":\"src/main.zig\"}}}",
+            true,
+        );
+        try std.testing.expect(!r_mix.failed);
+        const parsed_mix = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            r_mix.details_json,
+            .{ .allocate = .alloc_always },
+        );
+        try std.testing.expect(parsed_mix.object.get("fallback_rows") == null);
         const r_not = try run_repo_query(
             &fx.scout,
             arena,
