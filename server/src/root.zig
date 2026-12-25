@@ -263,6 +263,7 @@ test {
     _ = @import("lua/support/regex.zig");
     _ = @import("codemode/static_check.zig");
     _ = @import("codemode/codemode_test.zig");
+    _ = @import("codemode/engine_query_test.zig");
     _ = @import("codemode/context_capture_test.zig");
     _ = @import("codemode/fuzz_codemode_test.zig");
     _ = @import("subagent/workflow_context.zig");

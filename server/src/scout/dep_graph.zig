@@ -2511,13 +2511,13 @@ fn join_notes(arena: Allocator, a: []const u8, b: []const u8) Allocator.Error![]
 }
 
 /// The columns of an `into` table and the name of its rows.
-const IntoTable = struct {
+pub const IntoTable = struct {
     label: []const u8,
     columns: []const IntoColumn,
     /// The names of `columns`, in the same order.
     names: []const []const u8,
 
-    fn of(kind: IntoKind) IntoTable {
+    pub fn of(kind: IntoKind) IntoTable {
         return switch (kind) {
             .refs => .{
                 .label = "refs",
@@ -2545,7 +2545,7 @@ const IntoTable = struct {
 
 /// One call or ref into `into`. A `where` and most aggregations read it as it is; only a row
 /// that the query returns becomes a `Row`.
-const IntoRecord = struct {
+pub const IntoRecord = struct {
     path: []const u8,
     line: u32,
     target: ?[]const u8,
@@ -2626,7 +2626,7 @@ const IntoRecord = struct {
     }
 
     /// The row of the record. Its cells outlive the scan, whose workers own the text.
-    fn to_row(
+    pub fn to_row(
         record: *const IntoRecord,
         arena: Allocator,
         table: IntoTable,
@@ -2679,14 +2679,14 @@ const CellTest = union(enum) {
 
 /// The clauses of a `where` that a record answers without a `Row`. Each one gives what
 /// `file_query.run_pipeline` gives for it.
-const IntoFilter = struct {
+pub const IntoFilter = struct {
     const Clause = struct { column: IntoColumn, is_negated: bool, expected: CellTest };
 
     clauses: []const Clause = &.{},
     /// A clause is not in `clauses`, so the general pipeline must read the `where` too.
     has_rest: bool = false,
 
-    fn init(
+    pub fn init(
         arena: Allocator,
         table: IntoTable,
         where: ?JsonValue,
@@ -2806,6 +2806,8 @@ const IntoFilter = struct {
 /// `file_query.run_pipeline` gives for the same records.
 const IntoTally = struct {
     const Op = enum { count, count_if, count_distinct, sum, min, max };
+    /// The argument of `count(*)`.
+    const AllRows = enum { @"*" };
     const Spec = struct {
         name: []const u8,
         op: Op,
@@ -2865,17 +2867,20 @@ const IntoTally = struct {
         const op = std.meta.stringToEnum(Op, std.mem.trim(u8, text[0..open], " \t")) orelse
             return null;
         const field = std.mem.trim(u8, text[open + 1 .. text.len - 1], " \t");
-        if (op == .count and (field.len == 0 or std.mem.eql(u8, field, "*"))) {
-            return .{ .name = name, .op = .count, .column = null };
-        }
-        if (op == .count_if) {
-            const parsed = repo_query.parse_count_if_expr(field) orelse return null;
-            return .{
-                .name = name,
-                .op = op,
-                .column = table.column(parsed.field) orelse return null,
-                .pred = parsed.pred,
-            };
+        switch (op) {
+            .count => if (field.len == 0 or std.meta.stringToEnum(AllRows, field) != null) {
+                return .{ .name = name, .op = op, .column = null };
+            },
+            .count_if => {
+                const parsed = repo_query.parse_count_if_expr(field) orelse return null;
+                return .{
+                    .name = name,
+                    .op = op,
+                    .column = table.column(parsed.field) orelse return null,
+                    .pred = parsed.pred,
+                };
+            },
+            .count_distinct, .sum, .min, .max => {},
         }
         return .{ .name = name, .op = op, .column = table.column(field) orelse return null };
     }
@@ -2979,7 +2984,7 @@ const IntoTally = struct {
 
 /// The result of the query of `req` over `records`: the records that `filter` admits are counted
 /// as they are when the aggregation can be, else they go to the general pipeline as rows.
-fn into_result(
+pub fn into_result(
     arena: Allocator,
     records: []const IntoRecord,
     table: IntoTable,
@@ -5190,175 +5195,4 @@ pub fn join_confined_rel(
 fn is_regular_file(io: Io, root_dir: Io.Dir, rel_path: []const u8) bool {
     const st = root_dir.statFile(io, rel_path, .{}) catch return false;
     return st.kind == .file;
-}
-
-test "dep_graph: records filter and count as the general pipeline does with their rows" {
-    const testing = std.testing;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const base: IntoRecord = .{
-        .path = "app/a.zig",
-        .line = 9,
-        .target = "kit/k.zig",
-        .via = .import,
-        .name = "kit.open",
-        .enclosing = "run",
-        .enclosing_type = "",
-        .text = "kit.open(1)",
-        .test_block = false,
-        .resolved_callee = "kit.open",
-        .resolved_path = "kit/k.zig",
-    };
-    var records: [5]IntoRecord = @splat(base);
-    records[1].line = 100;
-    records[1].test_block = true;
-    records[2].path = "app/b.zig";
-    records[2].name = "close";
-    records[2].resolved_callee = "std.close";
-    records[2].target = null;
-    records[3].path = "z.zig";
-    records[3].enclosing = "12";
-    records[3].enclosing_type = "App";
-    records[3].test_block = null;
-    records[4].path = "app/b.zig";
-    records[4].via = .text;
-    records[4].name = "";
-
-    const table: IntoTable = .of(.calls);
-    const rows = try arena.alloc(Row, records.len);
-    for (&records, rows) |*record, *row| row.* = try record.to_row(arena, table);
-
-    const wheres = [_][]const u8{
-        \\{}
-        ,
-        \\{"leaf":"open"}
-        ,
-        \\{"leaf":["open","close"],"test_block":false}
-        ,
-        \\{"target":{"ne":"kit/k.zig"}}
-        ,
-        \\{"target":{"not_in":["kit/k.zig"]},"path":{"contains":["","b."]}}
-        ,
-        \\{"target":{"not_contains":"kit"}}
-        ,
-        \\{"target":{"contains":"kit"},"path":{"not_prefix":"app/"}}
-        ,
-        \\{"callee":{"prefix":["kit.","clo"]},"path":{"suffix":"b.zig"}}
-        ,
-        \\{"callee":{"not_suffix":["open"]}}
-        ,
-        \\{"test_block":{"ne":true}}
-        ,
-        \\{"is_external":true}
-        ,
-        \\{"line":{"gt":9}}
-        ,
-        \\{"line":9,"leaf":"open"}
-        ,
-        \\{"enclosing":{"match":"^r"}}
-        ,
-        \\{"callee":{"one_of":[]}}
-        ,
-        \\{"leaf":"absent"}
-        ,
-        \\{"no_column":"x"}
-        ,
-        \\{"leaf":{"no_operator":"x"}}
-        ,
-    };
-    const aggs = [_][]const u8{
-        \\{}
-        ,
-        \\{"limit":2,"offset":1,"order":["-line","path"],"select":["path","line"]}
-        ,
-        \\{"group":["leaf"]}
-        ,
-        \\{"group":["target"],"agg":{"n":"count","t":"count(target)"},"order":["-n"]}
-        ,
-        \\{"group":["dir","test_block"],"agg":{"n":"count(*)"},"order":["-n","dir"],"limit":2}
-        ,
-        \\{"agg":{"n":"count","files":"count_distinct(path)","s":"sum(line)"}}
-        ,
-        \\{"agg":{"lo":"min(line)","hi":"max(line)","p":"max(path)","e":"sum(enclosing)"}}
-        ,
-        \\{"group":["path"],"agg":{"t":"count_if(test_block)","o":"count_if(leaf=='open')"}}
-        ,
-        \\{"group":["path"],"agg":{"n":"count"},"select":["n"],"order":["path"],"offset":1}
-        ,
-        \\{"group":["path"],"agg":{"mean":"avg(line)","one":"first(callee)"}}
-        ,
-        \\{"group":["path"],"agg":{"n":"collect_distinct(leaf)"}}
-        ,
-        \\{"group":["no_column"]}
-        ,
-        \\{"agg":{"n":"no_operator(line)"}}
-        ,
-        \\{"agg":{"n":"sum(no_column)"}}
-        ,
-        \\{"group":["path"],"order":["no_column"]}
-        ,
-    };
-    for (wheres) |where_text| for (aggs) |agg_text| {
-        errdefer std.debug.print("where {s}\nquery {s}\n", .{ where_text, agg_text });
-        const where = try std.json.parseFromSliceLeaky(JsonValue, arena, where_text, .{});
-        const query = try std.json.parseFromSliceLeaky(JsonValue, arena, agg_text, .{});
-        const limit: ?u32 = if (query.object.get("limit")) |n| @intCast(n.integer) else null;
-        const offset: u32 = if (query.object.get("offset")) |n| @intCast(n.integer) else 0;
-        const req: QueryRequest = .{
-            .table = .callers,
-            .where = where,
-            .select = try file_query.parse_string_array(arena, query.object.get("select")),
-            .group = try file_query.parse_column_array(arena, query.object.get("group")),
-            .agg = query.object.get("agg"),
-            .order = try file_query.parse_column_array(arena, query.object.get("order")),
-            .limit = limit,
-            .offset = offset,
-        };
-        const filter: IntoFilter = try .init(arena, table, req.where);
-        const got = try into_result(arena, &records, table, filter, 3, false, req, .{});
-        const want = try file_query.run_pipeline(
-            arena,
-            try arena.dupe(Row, rows),
-            table.names,
-            table.label,
-            3,
-            false,
-            .{
-                .where = req.where,
-                .select = req.select,
-                .group = req.group,
-                .agg = req.agg,
-                .order = req.order,
-                .limit = req.limit,
-                .offset = req.offset,
-                .grouped_output = req.group.len == 0,
-            },
-            .{},
-        );
-        try testing.expectEqual(want.failed, got.failed);
-        try testing.expectEqualStrings(want.text, got.text);
-        try testing.expectEqualDeep(want.columns, got.columns);
-        try testing.expectEqual(want.totals_rows, got.totals_rows);
-        try testing.expectEqual(want.totals_files, got.totals_files);
-        try testing.expectEqual(want.rows.len, got.rows.len);
-        for (want.rows, got.rows) |want_row, got_row| {
-            try testing.expectEqualDeep(want_row.keys(), got_row.keys());
-            try testing.expectEqualDeep(want_row.values(), got_row.values());
-        }
-    };
-}
-
-test "dep_graph: a word after digits is found up to the length of the longest name" {
-    const gpa = std.testing.allocator;
-    var words: std.hash_map.String(void) = .empty;
-    defer words.deinit(gpa);
-    try words.put(gpa, "x", {});
-    try words.put(gpa, "abc", {});
-    const needles: Needles = .{ .words = &words, .word_len_max = 3 };
-    try std.testing.expect(needles.admits("1e3x"));
-    try std.testing.expect(needles.admits("0f0abc"));
-    try std.testing.expect(!needles.admits("1e3xy"));
-    try std.testing.expect(!needles.admits("0abcd"));
 }

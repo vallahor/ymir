@@ -1246,6 +1246,33 @@ pub const Store = struct {
         if (self.get(target.plan_id)) |p| p.state = .materialized;
     }
 
+    /// Whether the script asked for all rows of the source, or for a value over all of them. The
+    /// limits that the script set itself, and the db rows, tell of their own cut.
+    fn needs_all_rows(target: *const CompiledTarget) bool {
+        if (target.source.had_explicit_limit) return false;
+        if (target.source.is_sql or target.source.helper == .db) return false;
+        return switch (target.adapt) {
+            // A pushed count sets its own limit of one row.
+            .scalar_count, .scalar_sum => true,
+            .agg_rows, .pluck => !target.explicit_limit,
+            .raw_source, .rows_list, .top_pairs, .first_row, .any_bool, .none_bool => false,
+        };
+    }
+
+    /// A result with `more` and no row left out comes from a scan that stopped at its own row
+    /// limit: its counts are too low. It is marked partial, so that the scan note tells of it.
+    fn mark_cut_scan(ev: *Eval, target: *const CompiledTarget, result: TableId) LuaFailure!void {
+        if (!value.truthy(value.raw_get_str(&ev.o, result, "more"))) return;
+        if (value.truthy(value.raw_get_str(&ev.o, result, "partial"))) return;
+        const count = value.raw_get_str(&ev.o, result, "count");
+        const total = value.raw_get_str(&ev.o, result, "total");
+        if (count.kind != .int or total.kind != .int) return;
+        if (total.u.i -| target.offset > count.u.i) return;
+        try value.raw_set_str(&ev.o, ev.arena, result, "partial", value.bool_value(true));
+        const reason = try value.str_copy(&ev.o, ev.arena, "row limit of the scan");
+        try value.raw_set_str(&ev.o, ev.arena, result, "partial_reason", reason);
+    }
+
     /// Refuses a Lua function over rows that the row limit cut: its result would look complete.
     fn refuse_cut_input(
         ev: *Eval,
@@ -1494,6 +1521,8 @@ pub const Store = struct {
             try check_test_scope(ev, cbs, target, decoded.u.t);
             if (cbs.note_scope) |note_fn| if (!target.source.is_grep)
                 try note_fn(ev, decoded.u.t, target.source.fields_table);
+            const needs_all = needs_all_rows(target);
+            if (needs_all) try mark_cut_scan(ev, target, decoded.u.t);
             if (cbs.note_partial) |note_fn| {
                 const has_post = target.post_steps.len > 0 or target.sink != null;
                 const is_raw = target.adapt == .raw_source;
@@ -1502,7 +1531,8 @@ pub const Store = struct {
                 // rows does not see it.
                 const script_reads = is_raw and !ev.lazy_shows and !has_limit;
                 if (!is_raw or has_post or script_reads) {
-                    const warn_more = script_reads or (has_post and !target.explicit_limit);
+                    const warn_more = script_reads or needs_all or
+                        (has_post and !target.explicit_limit);
                     try note_fn(ev, decoded.u.t, target.source.fields_table, target.source.helper, warn_more, is_raw);
                 }
             }

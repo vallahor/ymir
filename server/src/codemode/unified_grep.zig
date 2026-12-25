@@ -1395,7 +1395,7 @@ pub const TallyGroup = struct {
 };
 
 /// Counts rows in groups as a search gives them, so that no row stays.
-const Tally = struct {
+pub const Tally = struct {
     arena: Allocator,
     spec: TallySpec,
     values_max: u32 = TALLY_VALUES_MAX,
@@ -1417,7 +1417,7 @@ const Tally = struct {
         for (found.rows.content) |*row| try tally.add(row);
     }
 
-    fn add(tally: *Tally, row: *const ContentRow) Allocator.Error!void {
+    pub fn add(tally: *Tally, row: *const ContentRow) Allocator.Error!void {
         const arena = tally.arena;
         tally.key.clearRetainingCapacity();
         for (tally.spec.group) |column| {
@@ -8788,80 +8788,6 @@ test "unified_grep: text_max_rows caps rendered text while scan_max keeps full L
     try testing.expect(!res.rows_truncated);
     try testing.expect(res.truncated);
     try testing.expect(std.mem.find(u8, res.text, "shown: 5 of 25 matches") != null);
-}
-test "unified_grep: a tally counts the rows past the cap of a row scan" {
-    var fx: TestFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var noise: std.ArrayList(u8) = .empty;
-    var line: [100]u8 = @splat(' ');
-    for (0..50) |i| line[2 * i] = 'a';
-    line[99] = '\n';
-    for (0..AGG_SCAN_CAP / 50) |_| try noise.appendSlice(arena, &line);
-    try fx.write("a/noise.txt", noise.items);
-    try fx.write("b/last.txt", "slugify a\nslugify b\n");
-    const ctx = fx.ctx();
-
-    const request: GrepRequest = .{ .pattern = "\\w+", .extract = true, .scan_max = AGG_SCAN_CAP };
-    const cut = try execute(arena, &ctx, request);
-    try testing.expect(cut.rows_truncated);
-    for (cut.rows.content) |row| try testing.expect(!std.mem.eql(u8, row.match, "slugify"));
-
-    var counted = request;
-    counted.tally = .{ .group = &.{.match}, .distinct = &.{ .path, .dir } };
-    const res = try execute(arena, &ctx, counted);
-    try testing.expect(!res.rows_truncated);
-    try testing.expectEqual(@as(usize, 0), res.rows.content.len);
-    try testing.expectEqual(cut.total, res.total);
-    try testing.expectEqual(AGG_SCAN_CAP + 4, res.total);
-    try testing.expectEqual(@as(usize, 2), res.unique_paths.len);
-    try testing.expectEqual(@as(usize, 3), res.tally.len);
-    for (res.tally, [_]struct { []const u8, u64, u32 }{
-        .{ "a", AGG_SCAN_CAP + 1, 2 },
-        .{ "slugify", 2, 1 },
-        .{ "b", 1, 1 },
-    }) |group, want| {
-        const match, const count, const files = want;
-        try testing.expectEqualStrings(match, group.cells[0].?);
-        try testing.expectEqual(count, group.count);
-        for (group.distinct) |set| try testing.expectEqual(files, set.count());
-    }
-
-    // Two patterns share the groups; without a group column all rows are in one.
-    const both = try execute(arena, &ctx, .{
-        .patterns = &.{ "slugify", "last|slugify b" },
-        .tally = .{},
-    });
-    try testing.expectEqual(@as(usize, 1), both.tally.len);
-    try testing.expectEqual(@as(u64, both.total), both.tally[0].count);
-    try testing.expectEqual(@as(u32, 3), both.total);
-}
-
-test "unified_grep: a tally at its limit of values says that it is cut" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var tally: Tally = .{
-        .arena = arena_state.allocator(),
-        .spec = .{ .group = &.{.symbol} },
-        .values_max = 2,
-    };
-    var row: ContentRow = .{ .path = "a", .line = 1, .col = 1, .text = "", .role = .ref };
-    // A null cell and an empty cell are two groups.
-    for ([_]?[]const u8{ null, "", null, "" }) |symbol| {
-        row.symbol = symbol;
-        try tally.add(&row);
-    }
-    try testing.expectEqual(@as(usize, 2), tally.groups.count());
-    try testing.expect(!tally.is_cut);
-    row.symbol = "third";
-    try tally.add(&row);
-    try testing.expect(tally.is_cut);
-    try testing.expectEqual(@as(usize, 2), tally.groups.count());
-    for (tally.groups.values()) |group| try testing.expectEqual(@as(u64, 2), group.count);
 }
 
 test "unified_grep: icase=true parses insensitive mode and matches literal multi-pattern" {
