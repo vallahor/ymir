@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const dep_graph = @import("dep_graph.zig");
+const file_query = @import("file_query.zig");
 const import_config = @import("../syntax/import_config.zig");
 const tree_module = @import("tree.zig");
 const repo_query = @import("repo_query.zig");
@@ -3377,4 +3378,174 @@ test "dep_graph: IntoCache keeps one entry per key across repeated missing symbo
     const evicted = try into_callers_where(io, arena, tmp.dir, &cache, "evict_0");
     try testing.expect(has_outside_hint(evicted));
     try testing.expectEqual(@as(usize, 1), cache.count);
+}
+
+test "dep_graph: records filter and count as the general pipeline does with their rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base: dep_graph.IntoRecord = .{
+        .path = "app/a.zig",
+        .line = 9,
+        .target = "kit/k.zig",
+        .via = .import,
+        .name = "kit.open",
+        .enclosing = "run",
+        .enclosing_type = "",
+        .text = "kit.open(1)",
+        .test_block = false,
+        .resolved_callee = "kit.open",
+        .resolved_path = "kit/k.zig",
+    };
+    var records: [5]dep_graph.IntoRecord = @splat(base);
+    records[1].line = 100;
+    records[1].test_block = true;
+    records[2].path = "app/b.zig";
+    records[2].name = "close";
+    records[2].resolved_callee = "std.close";
+    records[2].target = null;
+    records[3].path = "z.zig";
+    records[3].enclosing = "12";
+    records[3].enclosing_type = "App";
+    records[3].test_block = null;
+    records[4].path = "app/b.zig";
+    records[4].via = .text;
+    records[4].name = "";
+
+    const table: dep_graph.IntoTable = .of(.calls);
+    const rows = try arena.alloc(dep_graph.Row, records.len);
+    for (&records, rows) |*record, *row| row.* = try record.to_row(arena, table);
+
+    const wheres = [_][]const u8{
+        \\{}
+        ,
+        \\{"leaf":"open"}
+        ,
+        \\{"leaf":["open","close"],"test_block":false}
+        ,
+        \\{"target":{"ne":"kit/k.zig"}}
+        ,
+        \\{"target":{"not_in":["kit/k.zig"]},"path":{"contains":["","b."]}}
+        ,
+        \\{"target":{"not_contains":"kit"}}
+        ,
+        \\{"target":{"contains":"kit"},"path":{"not_prefix":"app/"}}
+        ,
+        \\{"callee":{"prefix":["kit.","clo"]},"path":{"suffix":"b.zig"}}
+        ,
+        \\{"callee":{"not_suffix":["open"]}}
+        ,
+        \\{"test_block":{"ne":true}}
+        ,
+        \\{"is_external":true}
+        ,
+        \\{"line":{"gt":9}}
+        ,
+        \\{"line":9,"leaf":"open"}
+        ,
+        \\{"enclosing":{"match":"^r"}}
+        ,
+        \\{"callee":{"one_of":[]}}
+        ,
+        \\{"leaf":"absent"}
+        ,
+        \\{"no_column":"x"}
+        ,
+        \\{"leaf":{"no_operator":"x"}}
+        ,
+    };
+    const aggs = [_][]const u8{
+        \\{}
+        ,
+        \\{"limit":2,"offset":1,"order":["-line","path"],"select":["path","line"]}
+        ,
+        \\{"group":["leaf"]}
+        ,
+        \\{"group":["target"],"agg":{"n":"count","t":"count(target)"},"order":["-n"]}
+        ,
+        \\{"group":["dir","test_block"],"agg":{"n":"count(*)"},"order":["-n","dir"],"limit":2}
+        ,
+        \\{"agg":{"n":"count","files":"count_distinct(path)","s":"sum(line)"}}
+        ,
+        \\{"agg":{"lo":"min(line)","hi":"max(line)","p":"max(path)","e":"sum(enclosing)"}}
+        ,
+        \\{"group":["path"],"agg":{"t":"count_if(test_block)","o":"count_if(leaf=='open')"}}
+        ,
+        \\{"group":["path"],"agg":{"n":"count"},"select":["n"],"order":["path"],"offset":1}
+        ,
+        \\{"group":["path"],"agg":{"mean":"avg(line)","one":"first(callee)"}}
+        ,
+        \\{"group":["path"],"agg":{"n":"collect_distinct(leaf)"}}
+        ,
+        \\{"group":["no_column"]}
+        ,
+        \\{"agg":{"n":"no_operator(line)"}}
+        ,
+        \\{"agg":{"n":"sum(no_column)"}}
+        ,
+        \\{"group":["path"],"order":["no_column"]}
+        ,
+    };
+    for (wheres) |where_text| for (aggs) |agg_text| {
+        errdefer std.debug.print("where {s}\nquery {s}\n", .{ where_text, agg_text });
+        const where = try std.json.parseFromSliceLeaky(std.json.Value, arena, where_text, .{});
+        const query = try std.json.parseFromSliceLeaky(std.json.Value, arena, agg_text, .{});
+        const limit: ?u32 = if (query.object.get("limit")) |n| @intCast(n.integer) else null;
+        const offset: u32 = if (query.object.get("offset")) |n| @intCast(n.integer) else 0;
+        const req: dep_graph.QueryRequest = .{
+            .table = .callers,
+            .where = where,
+            .select = try file_query.parse_string_array(arena, query.object.get("select")),
+            .group = try file_query.parse_column_array(arena, query.object.get("group")),
+            .agg = query.object.get("agg"),
+            .order = try file_query.parse_column_array(arena, query.object.get("order")),
+            .limit = limit,
+            .offset = offset,
+        };
+        const filter: dep_graph.IntoFilter = try .init(arena, table, req.where);
+        const got = try dep_graph.into_result(arena, &records, table, filter, 3, false, req, .{});
+        const want = try file_query.run_pipeline(
+            arena,
+            try arena.dupe(dep_graph.Row, rows),
+            table.names,
+            table.label,
+            3,
+            false,
+            .{
+                .where = req.where,
+                .select = req.select,
+                .group = req.group,
+                .agg = req.agg,
+                .order = req.order,
+                .limit = req.limit,
+                .offset = req.offset,
+                .grouped_output = req.group.len == 0,
+            },
+            .{},
+        );
+        try testing.expectEqual(want.failed, got.failed);
+        try testing.expectEqualStrings(want.text, got.text);
+        try testing.expectEqualDeep(want.columns, got.columns);
+        try testing.expectEqual(want.totals_rows, got.totals_rows);
+        try testing.expectEqual(want.totals_files, got.totals_files);
+        try testing.expectEqual(want.rows.len, got.rows.len);
+        for (want.rows, got.rows) |want_row, got_row| {
+            try testing.expectEqualDeep(want_row.keys(), got_row.keys());
+            try testing.expectEqualDeep(want_row.values(), got_row.values());
+        }
+    };
+}
+
+test "dep_graph: a word after digits is found up to the length of the longest name" {
+    const gpa = std.testing.allocator;
+    var words: std.hash_map.String(void) = .empty;
+    defer words.deinit(gpa);
+    try words.put(gpa, "x", {});
+    try words.put(gpa, "abc", {});
+    const needles: dep_graph.Needles = .{ .words = &words, .word_len_max = 3 };
+    try std.testing.expect(needles.admits("1e3x"));
+    try std.testing.expect(needles.admits("0f0abc"));
+    try std.testing.expect(!needles.admits("1e3xy"));
+    try std.testing.expect(!needles.admits("0abcd"));
 }

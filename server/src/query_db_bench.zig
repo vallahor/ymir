@@ -883,7 +883,88 @@ fn bench_dep_graph_into(
             .{ case.into, case.kind, best_ms, total, files },
         );
     }
+    try bench_into_names(io, gpa, out, root, &scout, runs);
     return shadow_totals(io, out, &store, code_ir);
+}
+
+/// The uses of the names that one folder defines, grouped in the engine: cold with an empty
+/// `IntoCache`, warm with the cache of the cold run. A folder with no code gives no row.
+fn bench_into_names(
+    io: Io,
+    gpa: Allocator,
+    out: *std.Io.Writer,
+    root: Io.Dir,
+    scout: *Scout,
+    runs: u32,
+) !void {
+    var names_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer names_arena.deinit();
+    const names_json = try defined_names_json(names_arena.allocator(), scout, "server/src/scout");
+    const agg_json = ",\"group\":\"name\",\"agg\":{\"uses\":\"count\"," ++
+        "\"files\":\"count_distinct(path)\"},\"limit\":65536}";
+    for ([_][]const u8{ "server/src/scout", "docs/lessons" }) |into| {
+        const request = try names_arena.allocator().print(
+            "{{\"from\":\"refs\",\"path\":\".\",\"into\":\"{s}\"," ++
+                "\"where\":{{\"name\":{{\"one_of\":{s}}}}}{s}",
+            .{ into, names_json, agg_json },
+        );
+        var cold_ms: f64 = std.math.floatMax(f64);
+        var warm_ms: f64 = std.math.floatMax(f64);
+        var groups: usize = 0;
+        for (0..runs) |_| {
+            var cache: dep_graph.IntoCache = .init(gpa);
+            defer cache.deinit();
+            for ([_]*f64{ &cold_ms, &warm_ms }) |best_ms| {
+                var arena_state: std.heap.ArenaAllocator = .init(gpa);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                const json = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{});
+                const start = Io.Timestamp.now(io, .awake);
+                var ir_source = try repo_query.CodeIrSource.init(scout, arena);
+                defer if (ir_source) |*source| source.deinit();
+                const res = try dep_graph.execute_json_ir(
+                    io,
+                    arena,
+                    root,
+                    scout.tree,
+                    json,
+                    .{},
+                    &cache,
+                    if (ir_source) |*source| source.source() else null,
+                );
+                best_ms.* = @min(best_ms.*, elapsed_ms(io, start));
+                if (res.failed) {
+                    try out.print("  FAIL into={s} names+agg\n", .{into});
+                    return error.BenchFailed;
+                }
+                groups = res.total;
+            }
+        }
+        try out.print(
+            "  into={s:<22} names+agg    cold_ms={d:>8.1} warm_ms={d:>8.2} groups={d}\n",
+            .{ into, cold_ms, warm_ms, groups },
+        );
+    }
+}
+
+/// The names of the definitions in `path`, as a JSON list.
+fn defined_names_json(arena: Allocator, scout: *Scout, path: []const u8) ![]const u8 {
+    const request = try arena.print(
+        "{{\"from\":\"symbols\",\"path\":\"{s}\",\"_rows_limit\":65536}}",
+        .{path},
+    );
+    const res = try repo_query.run_repo_query(scout, arena, request, true);
+    if (res.failed) {
+        std.debug.print("names of {s}: {s}\n", .{ path, res.text });
+        return error.BenchFailed;
+    }
+    const Defs = struct { rows: []const struct { name: []const u8 } };
+    const defs = try std.json.parseFromSliceLeaky(Defs, arena, res.details_json, .{
+        .ignore_unknown_fields = true,
+    });
+    var names: std.array_hash_map.String(void) = .empty;
+    for (defs.rows) |def| try names.put(arena, def.name, {});
+    return std.json.Stringify.valueAlloc(arena, names.keys(), .{});
 }
 
 pub fn main(init: std.process.Init) !u8 {
