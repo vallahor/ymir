@@ -2015,7 +2015,8 @@ test "guide single_read: fires once per session after two read-only scripts with
         const fired = try guide.turn(arena, context, &.{script_of(&.{read_b})}, false);
         const head = PREFIX ++
             "The last 2 scripts only read files. Put every read you can name in one script; " ++
-            "read{path={...}} returns each file whole up to 800 lines:\n";
+            "read{path={...}} returns each file whole up to 800 lines " ++
+            "(44 KiB in total, 84 KiB from a 180K window):\n";
         try testing.expectEqualStrings(
             head ++ "text(read{path=\"src/a.zig\"}); text(read{path=\"src/b.zig\"})",
             fired,
@@ -2045,7 +2046,8 @@ test "guide single_read: fires once per session after two read-only scripts with
         const fired = try guide.turn(arena, context, &.{script_of(&.{r2})}, false);
         const head = PREFIX ++
             "The last 2 scripts only read files. Put every read you can name in one script; " ++
-            "read{path={...}} returns each file whole up to 800 lines:\n";
+            "read{path={...}} returns each file whole up to 800 lines " ++
+            "(44 KiB in total, 84 KiB from a 180K window):\n";
         try testing.expectEqualStrings(
             head ++ "text(read{path=\"src/agent/adapter.odin\", " ++
                 "lines={{1530, 1589}, {1589, 1602}}})",
@@ -2076,7 +2078,8 @@ test "guide single_read: fires once per session after two read-only scripts with
         const fired = try guide.turn(arena, context, &.{script_of(&.{ r2, r3 })}, false);
         const head = PREFIX ++
             "The last 2 scripts only read files. Put every read you can name in one script; " ++
-            "read{path={...}} returns each file whole up to 800 lines:\n";
+            "read{path={...}} returns each file whole up to 800 lines " ++
+            "(44 KiB in total, 84 KiB from a 180K window):\n";
         try testing.expectEqualStrings(
             head ++ "text(read{path=\"src/t.zig\", lines={{1, 20}, {40, 60}, {70, 90}}}); " ++
                 "text(read{path=\"src/u.zig\"})",
@@ -2164,6 +2167,29 @@ test "guide sliced_read: fires once on 1st sliced read, skipped after whole read
         const after_whole = try guide.turn(arena, context, &.{script_of(&.{small_1})}, false);
         try testing.expect(std.mem.find(u8, after_whole, want) == null);
 
+        const cut_slice: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/cut.zig\",\"lines\":[101,200]}",
+            .text = "path: src/cut.zig\nlines: 101-200 of 300\n",
+        };
+        const after_cut = try guide.turn(arena, context, &.{script_of(&.{cut_slice})}, false);
+        try testing.expectEqualStrings(try arena.print("{s}{s}", .{ PREFIX, want }), after_cut);
+    }
+
+    // A leading `./` in the header or the cut line names the same file.
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const dotted: Call = .{
+            .name = "read",
+            .args = "{\"path\":[\"./src/small.zig\",\"./src/cut.zig\"]}",
+            .text = "=== ./src/small.zig (300 lines) ===\n1#aa\tfn a() void {}\n" ++
+                "=== ./src/cut.zig (300 lines) ===\n1#bb\tfn b() void {}\n" ++
+                "[truncated: ./src/cut.zig shows lines 1-100 of 300]\n",
+        };
+        _ = try guide.turn(arena, context, &.{script_of(&.{dotted})}, false);
+        const after_whole = try guide.turn(arena, context, &.{script_of(&.{small_1})}, false);
+        try testing.expect(std.mem.find(u8, after_whole, want) == null);
         const cut_slice: Call = .{
             .name = "read",
             .args = "{\"path\":\"src/cut.zig\",\"lines\":[101,200]}",

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const output_cap = @import("../harness/cap.zig");
 const NestedOp = @import("NestedOp.zig");
 
 /// Closed context-window tier used to scale inline output, spill, and scout budgets.
@@ -85,6 +86,29 @@ pub const COMPACT_WINDOW_MAX: u64 = 64 * 1024;
 pub const STANDARD_WINDOW_MAX: u64 = 200 * 1024;
 pub const LARGE_WINDOW_MAX: u64 = 500 * 1024;
 
+/// The least context window (tokens) whose script results get `output_cap.Limits.large`. It is
+/// not a tier edge: a 200K window is `.standard` and has room for the larger result.
+pub const LARGE_RESULT_WINDOW_MIN: u64 = 180_000;
+
+/// The most bytes and lines of one batch read below `LARGE_RESULT_WINDOW_MIN` and with no
+/// scoped budget; under `Limits.standard`, with room for the text around it.
+pub const BATCH_READ_STANDARD: output_cap.Limits = .{ .bytes = 44 * 1024, .lines = 1750 };
+/// The same from `LARGE_RESULT_WINDOW_MIN` up; under `Limits.large`.
+pub const BATCH_READ_LARGE: output_cap.Limits = .{ .bytes = 84 * 1024, .lines = 2800 };
+/// The least room that a batch read leaves in the result that shows it.
+const BATCH_ROOM: output_cap.Limits = .{ .bytes = 4 * 1024, .lines = 200 };
+
+comptime {
+    // A batch read alone never reaches the cut of `AgentTool.capped`.
+    for (
+        [_]output_cap.Limits{ BATCH_READ_STANDARD, BATCH_READ_LARGE },
+        [_]output_cap.Limits{ .standard, .large },
+    ) |batch, result| {
+        assert(batch.bytes + BATCH_ROOM.bytes <= result.bytes);
+        assert(batch.lines + BATCH_ROOM.lines <= result.lines);
+    }
+}
+
 /// Context-window-scaled budgets for inline output, MCP spill thresholds, and scout bounds.
 pub const ContextBudget = struct {
     tier: ContextTier,
@@ -112,6 +136,10 @@ pub const ContextBudget = struct {
     query_body_bytes_max: u32,
     /// Maximum rendered packet bytes for a `query={{clone=qid}}` subagent handoff.
     query_handoff_bytes_max: u32,
+    /// The size limit of a whole script result (`AgentTool.capped`).
+    result_max: output_cap.Limits = .standard,
+    /// The size limit of one batch read (`read{path={...}}`), always under `result_max`.
+    batch_read_max: output_cap.Limits = BATCH_READ_STANDARD,
 
     /// Classifies `context_window` into a closed `ContextTier`. Unknown (`0`) uses `.standard`.
     pub fn tier_for_window(context_window: u64) ContextTier {
@@ -190,7 +218,14 @@ pub const ContextBudget = struct {
 
     /// Computes the context-scaled budget for `context_window` tokens.
     pub fn for_window(context_window: u64) ContextBudget {
-        return for_tier(tier_for_window(context_window));
+        var out = for_tier(tier_for_window(context_window));
+        if (context_window >= LARGE_RESULT_WINDOW_MIN) {
+            out.result_max = .large;
+            out.batch_read_max = BATCH_READ_LARGE;
+        } else {
+            out.batch_read_max.bytes = @min(out.batch_read_max.bytes, out.inline_code_bytes);
+        }
+        return out;
     }
 
     /// The budget for `inputs`: the tier table, or with `.dynamic_headroom` caps scaled from the
@@ -224,6 +259,7 @@ pub const ContextBudget = struct {
         out.query_inline_bytes = query_inline;
         out.query_body_bytes_max = @min(query_inline / 2, @max(2 * 1024, inline_code / 4));
         out.query_handoff_bytes_max = @min(inline_code / 2, 32 * 1024);
+        out.batch_read_max.bytes = @min(base.batch_read_max.bytes, inline_code);
         return out;
     }
 
@@ -274,6 +310,8 @@ pub const ContextBudget = struct {
         out.query_inline_bytes = @min(self.query_inline_bytes, safe_code);
         out.query_body_bytes_max = @min(self.query_body_bytes_max, safe_body);
         out.query_handoff_bytes_max = @min(self.query_handoff_bytes_max, safe_code);
+        out.result_max.bytes = @min(self.result_max.bytes, transport_max);
+        out.batch_read_max.bytes = @min(self.batch_read_max.bytes, safe_code);
         return out;
     }
 };
@@ -425,6 +463,36 @@ test "codemode context_budget: tiers, monotonicity, raw < code, and transport cl
         @as(u32, 40 * 1024),
         huge_1m.clamped_mcp_response_bytes(.code, 0),
     );
+}
+
+test "codemode context_budget: a window of 180K tokens or more lifts the result and batch limits" {
+    const Limits = output_cap.Limits;
+    for ([_]u64{ 0, 32_768, 128_000, LARGE_RESULT_WINDOW_MIN - 1 }) |window| {
+        const small = ContextBudget.for_window(window);
+        try testing.expectEqual(Limits.standard, small.result_max);
+        try testing.expectEqual(small.inline_code_bytes, small.batch_read_max.bytes);
+        try testing.expectEqual(BATCH_READ_STANDARD.lines, small.batch_read_max.lines);
+    }
+    for ([_]u64{ LARGE_RESULT_WINDOW_MIN, 200_000, 400_000, 1_048_576 }) |window| {
+        const large = ContextBudget.for_window(window);
+        try testing.expectEqual(Limits.large, large.result_max);
+        try testing.expectEqual(BATCH_READ_LARGE, large.batch_read_max);
+
+        // A smaller transport limit binds; a larger one does not.
+        const narrow = large.clamp_to_transport(9_200);
+        try testing.expectEqual(9_200, narrow.result_max.bytes);
+        try testing.expectEqual(8_400, narrow.batch_read_max.bytes);
+        const wide = large.clamp_to_transport(200 * 1024);
+        try testing.expectEqual(Limits.large, wide.result_max);
+        try testing.expectEqual(BATCH_READ_LARGE, wide.batch_read_max);
+    }
+    // The headroom policy still binds a batch read near the end of the window.
+    const tight = ContextBudget.for_budget(.{
+        .context_window = 200_000,
+        .ctx_tokens = 190_000,
+        .policy = .dynamic_headroom,
+    });
+    try testing.expectEqual(tight.inline_code_bytes, tight.batch_read_max.bytes);
 }
 
 test "codemode context_budget: WindowGuard nests cleanly and classify_ops separates raw bash" {

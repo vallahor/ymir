@@ -21,6 +21,10 @@ inside Lua costs milliseconds.
 
 ### CM1. Put every read and grep you can name in one script
 
+Turn 1 is ONE parallel call: named files (for example `AGENTS.md`) and `<=800L` files whole via
+`read{path={...}}`, `symbols{body=true}` / `grep{body=true}` for named symbols and events, and the
+`*_test.*` listing. Never spend turn 1 on `files{}` or `grep{}:select{"line","text"}` alone.
+
 Consecutive `read{}`, `grep{}`, `files{}`, and `symbols{}` calls (including inside `return {...}` and `try(...)`) run in
 parallel automatically. Do reads/searches first; `db{}`, effects, and helper callbacks end the parallel
 batch.
@@ -291,6 +295,16 @@ edit{
   },
 }
 ```
+To append to an already-read file (test files too), use `{line="<last>#tag", after=[=e[...]=e]}`,
+never `find`/`with`. Lua drops the first newline after `[=e[`: leave one empty line to separate blocks:
+
+```lua
+edit{path = "src/a_test.zig", edits = {{line = "120#c3", after = [=e[
+
+test "new case" {
+}]=e]}}}
+```
+
 ### CM7b. Single-file anchor & bulk replace (`edit{}` with `find`/`with` or `steps`)
 
 - **Use for unread files, quick 1-line unique edits, or bulk multi-file replacements:** `edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}` or atomic multi-hunk `steps={{find=..., with=...}, ...}` (`expect=N` counts **total** replacements over all steps and files, never a file count: `1` for one unique `find`/`with`, `#steps` when each `find` is unique; a step with 0 matches fails; `path="src", glob="*.zig"` matches at any depth). Updates read-state automatically.
@@ -318,22 +332,30 @@ local plan = edit{
 }
 ```
 
-### CM8. Run `check{}` in the editing call; run narrow tests once after the final edit
+### CM8. Edit + Verify in ONE turn: source, tests, `check{}` and narrow `tests{}`
 
-Wrong: edit in call 1, run full tests in call 2, hit a syntax error.
+Once the source and test files are read, apply the source edits, the test append (when the task needs
+a test), `check{}` and the narrow `tests{}` in the SAME script. If `not c.ok`, return `{check=c}` and
+fix once. Skip `check{}` on docs/copy.
 
-Right (edit + `check{}` in one call; skip `check{}` on docs/copy):
+Wrong: source edits in call 1, test edits + `check{}` + `tests{}` in call 2.
+
+Right:
 
 ```lua
 edit{path = p, edits = {{lines = {10, 10}, replace = [=edit[    const limit: u32 = 8;]=edit]}}}
-return {check = check{paths = {p}}}
-```
+edit{path = t, edits = {{line = "120#c3", after = [=edit[
 
-After the final edit, run narrow tests once (return the tool result so `.text` is emitted):
-
-```lua
+test "limit" {
+}]=edit]}}}
+local c = check{paths = {p, t}}
+if not c.ok then return {check = c} end
 return {tests = tests{names = {"<narrow filter>"}}}
 ```
+
+Decide the exact edits once, without a new explanation of the code that you read, then send the full
+script. Reply in at most 4 short one-line bullets (`<=80` words unless the task asks for a report):
+the fix with `path:line`, the checks run, and what was not checked.
 
 ## Failures and recovery
 
@@ -403,7 +425,7 @@ return {check = check{paths = {p}}}
 
 ### CM15. Large files (>48 KiB) without `io.open`
 
-Whole-file `read{path=p}` and batch `read{path={...}}` cap at `<=800` lines per file (`<=48 KiB` single, `<=44 KiB` / `1750` lines total per batch). Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
+Whole-file `read{path=p}` and batch `read{path={...}}` cap at `<=800` lines per file (`<=48 KiB` single; per batch `<=44 KiB` / `1750` lines total, `84 KiB` / `2800` lines from a 180K-token window). Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
 
 ```lua
 local r = read{path = p}

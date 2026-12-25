@@ -25,6 +25,7 @@ const SpecTests = @import("SpecTests.zig");
 const tree_print = @import("../agent/tree_print.zig");
 const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
+const context_budget = @import("context_budget.zig");
 const trim = @import("trim.zig");
 const loop_brake = @import("loop_brake.zig");
 const path_miss_guard = @import("path_miss_guard.zig");
@@ -1189,7 +1190,7 @@ fn run_script(
     };
     return tool.result_with_details(
         arena,
-        call.id,
+        call,
         noted,
         started.untilNow(tool.io, .awake).toMilliseconds(),
     ) catch .{ .text = OUT_OF_MEMORY, .is_error = true };
@@ -1305,7 +1306,7 @@ fn stream_result(
             recorded.failed,
         );
     };
-    var out: agent_tools.Result = tool.result_with_details(arena, call.id, result, s.run_ms) catch .{
+    var out: agent_tools.Result = tool.result_with_details(arena, call, result, s.run_ms) catch .{
         .text = OUT_OF_MEMORY,
         .is_error = true,
     };
@@ -1316,10 +1317,17 @@ fn stream_result(
 fn result_with_details(
     tool: *AgentTool,
     arena: Allocator,
-    id: []const u8,
+    call: agent_tools.Call,
     result: codemode.Result,
     ms: i64,
 ) Allocator.Error!agent_tools.Result {
+    const id = call.id;
+    // A streamed run can settle outside the caller's scope: the result limit is the call's own.
+    const guard: ?context_budget.WindowGuard = if (call.budget_inputs) |inputs|
+        .enter_with_budget(inputs)
+    else
+        null;
+    defer if (guard) |scope| scope.exit();
     const shown = try tool.capped(arena, id, result.text);
     if (!shown.complete) tool.invalidate_latest_read_dedup();
     const text = shown.text;
@@ -1344,21 +1352,23 @@ fn result_with_details(
     };
 }
 
-/// The result text cut to the tool limit (cap.zig): a quarter from the head, the rest from
-/// the end. The whole text, its secrets masked, goes to a spill file in `log_dir`, which the
-/// cut line names; with no folder or a failed write the line names no file. The cut text
-/// itself is masked with the other results, by the agent.
+/// The result text cut to the limit of the active `ContextBudget` (cap.zig): a quarter from
+/// the head, the rest from the end. The whole text, its secrets masked, goes to a spill file
+/// in `log_dir`, which the cut line names; with no folder or a failed write the line names no
+/// file. The cut text itself is masked with the other results, by the agent.
 pub fn capped(
     tool: *AgentTool,
     arena: Allocator,
     id: []const u8,
     text: []const u8,
 ) Allocator.Error!Shown {
-    if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) {
-        return .{ .text = text, .complete = true };
-    }
+    const limits: cap.Limits = if (context_budget.active()) |active|
+        active.result_max
+    else
+        .standard;
+    if (!limits.exceeded_by(text)) return .{ .text = text, .complete = true };
     const path = try tool.write_spill(arena, id, text);
-    return fit_shown(arena, text, tool.secrets, path);
+    return fit_shown(arena, text, limits, tool.secrets, path);
 }
 
 /// The text a result shows.
@@ -1368,7 +1378,7 @@ pub const Shown = struct {
     complete: bool,
 };
 
-/// `text`, over the tool limit, fit to it; `spill_path` names the whole text ("" none). A JSON
+/// `text`, over `limits`, fit to them; `spill_path` names the whole text ("" none). A JSON
 /// result keeps whole items in a valid envelope (trim.zig), or shows whole as compact JSON.
 /// Its secrets are masked inside its strings first: a cut never keeps part of a secret, and
 /// the agent's mask finds nothing to add a line to, which would end the JSON. Other text is
@@ -1376,14 +1386,15 @@ pub const Shown = struct {
 pub fn fit_shown(
     arena: Allocator,
     text: []const u8,
+    limits: cap.Limits,
     secrets: ?*secret_mask.Known,
     spill_path: []const u8,
 ) Allocator.Error!Shown {
-    const budget: trim.Budget = .{ .bytes = cap.CAP, .lines = cap.OUT_LINES };
+    const budget: trim.Budget = .{ .bytes = limits.bytes, .lines = limits.lines };
     if (trim.maybe_json(text)) {
         const masked = try secret_mask.mask_json(arena, text, secrets);
         if (try trim.fit_json(arena, masked.text, budget, spill_path)) |trimmed| switch (trimmed) {
-            .whole => |whole| if (!cap.over(.of_text(whole), cap.CAP, cap.OUT_LINES)) {
+            .whole => |whole| if (!limits.exceeded_by(whole)) {
                 return .{ .text = whole, .complete = true };
             },
             .cut => |cut| return .{ .text = cut.json, .complete = false },
@@ -1392,7 +1403,10 @@ pub fn fit_shown(
     if (try trim.fit_sections(arena, text, budget, spill_path)) |sectioned| {
         return .{ .text = sectioned, .complete = false };
     }
-    return .{ .text = try cap.cap_text(arena, text, spill_path), .complete = false };
+    return .{
+        .text = try cap.cap_text_to(arena, text, limits, spill_path),
+        .complete = false,
+    };
 }
 
 /// A standalone tool's result text over the tool limit, fit as a script's JSON result is: a

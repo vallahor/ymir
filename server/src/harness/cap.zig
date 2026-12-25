@@ -10,6 +10,10 @@ const assert = std.debug.assert;
 pub const OUT_MAX: u32 = 50 * 1024;
 /// Lines of one tool's text.
 pub const OUT_LINES: u32 = 2000;
+/// Bytes of one script result for a model with a large context window (`Limits.large`).
+pub const LARGE_OUT_MAX: u32 = 96 * 1024;
+/// Lines of one script result for a model with a large context window.
+pub const LARGE_OUT_LINES: u32 = 3200;
 /// Bytes a cut text keeps.
 pub const CAP: u32 = OUT_MAX;
 /// Of CAP, the bytes a cut text keeps from its head; the rest come from its end.
@@ -19,7 +23,27 @@ pub const READ_CAP: u32 = OUT_MAX;
 
 comptime {
     assert(CAP_HEAD == 12800);
+    assert(Limits.standard.head_bytes() == CAP_HEAD);
+    assert(LARGE_OUT_MAX > OUT_MAX and LARGE_OUT_LINES > OUT_LINES);
 }
+
+/// The size limit of one text: a quarter of a cut text comes from its head.
+pub const Limits = struct {
+    bytes: u32,
+    lines: u32,
+
+    pub const standard: Limits = .{ .bytes = CAP, .lines = OUT_LINES };
+    pub const large: Limits = .{ .bytes = LARGE_OUT_MAX, .lines = LARGE_OUT_LINES };
+
+    pub fn head_bytes(limits: Limits) u32 {
+        return limits.bytes / 4;
+    }
+
+    /// Whether `text` is longer than the limit.
+    pub fn exceeded_by(limits: Limits, text: []const u8) bool {
+        return over(.of_text(text), limits.bytes, limits.lines);
+    }
+};
 
 /// A text as it is kept in memory: whole (`head` and `tail` are the text), or the first and
 /// the last bytes of a longer one. A cut keeps at most the bytes that are here: the head and
@@ -147,8 +171,21 @@ pub fn cap_text(
     text: []const u8,
     spill: []const u8,
 ) error{OutOfMemory}![]const u8 {
+    return cap_text_to(arena, text, .standard, spill);
+}
+
+/// `cap_text` with the limit of the caller.
+pub fn cap_text_to(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    limits: Limits,
+    spill: []const u8,
+) error{OutOfMemory}![]const u8 {
+    assert(limits.bytes > 0 and limits.lines > 0);
     const parts: Parts = .of_text(text);
-    const result = try cut(arena, parts, CAP, CAP_HEAD, OUT_LINES, spill, 0) orelse return text;
+    const head = limits.head_bytes();
+    const result = try cut(arena, parts, limits.bytes, head, limits.lines, spill, 0) orelse
+        return text;
     return std.mem.concat(arena, u8, &.{ result.head, result.note, result.tail });
 }
 
@@ -304,6 +341,31 @@ test "harness cap: the line cap keeps a quarter of OUT_LINES from the head" {
     try testing.expect(std.mem.find(u8, out, " bytes cut (lines 501–3500)]\n3501\n") != null);
     try testing.expect(std.mem.endsWith(u8, out, "\n5000\n"));
     try testing.expectEqual(@as(usize, OUT_LINES + 1), std.mem.count(u8, out, "\n"));
+}
+
+test "harness cap: the large limit keeps a longer text whole and cuts it in the same shape" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fits = try arena.alloc(u8, 60 * 1024);
+    @memset(fits, 'x');
+    try testing.expect(Limits.standard.exceeded_by(fits));
+    try testing.expect(!Limits.large.exceeded_by(fits));
+    try testing.expectEqualStrings(fits, try cap_text_to(arena, fits, .large, ""));
+    try testing.expect((try cap_text(arena, fits, "")).len < fits.len);
+
+    const long = try arena.alloc(u8, 2 * LARGE_OUT_MAX);
+    @memset(long, 'x');
+    const out = try cap_text_to(arena, long, .large, "");
+    try testing.expectEqual(Limits.large.head_bytes(), std.mem.find(u8, out, "\n[… ").?);
+    try testing.expect(out.len > LARGE_OUT_MAX and out.len < LARGE_OUT_MAX + 256);
+
+    var rows: std.ArrayList(u8) = .empty;
+    for (0..LARGE_OUT_LINES) |_| try rows.appendSlice(arena, "r\n");
+    try testing.expect(Limits.standard.exceeded_by(rows.items));
+    try testing.expect(!Limits.large.exceeded_by(rows.items));
+    try rows.appendSlice(arena, "r\nr\n");
+    try testing.expect(Limits.large.exceeded_by(rows.items));
 }
 
 test "harness cap: a head and a tail of a longer text cut like the whole text" {

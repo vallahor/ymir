@@ -42,9 +42,9 @@ pub const BATCH_FILES_MAX: usize = 64;
 /// Default total rendered output byte cap when no `ContextBudget` is active (under 50 KiB OUT_MAX).
 pub const DEFAULT_OUTPUT_BYTES: usize = 48 * 1024;
 /// Default byte budget for `.batch` mode (under `cap.OUT_MAX` with headroom for tool framing).
-pub const DEFAULT_BATCH_OUTPUT_BYTES: usize = 44 * 1024;
+pub const DEFAULT_BATCH_OUTPUT_BYTES: usize = context_budget.BATCH_READ_STANDARD.bytes;
 /// Default total rendered line cap across `.batch` mode (under `cap.OUT_LINES` with headroom).
-pub const DEFAULT_BATCH_TOTAL_LINES: u32 = 1750;
+pub const DEFAULT_BATCH_TOTAL_LINES: u32 = context_budget.BATCH_READ_STANDARD.lines;
 /// Minimum lines reserved per file when splitting a `.batch` wave line budget.
 const BATCH_FILE_LINES_MIN: usize = 8;
 
@@ -2473,13 +2473,15 @@ fn resolve_output_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
     const chosen = if (req_cap) |r| @min(base, r) else base;
     return @max(chosen, 128);
 }
+/// The active bytes and lines of one batch read, always under the limit of the result.
+fn batch_read_max() output_cap.Limits {
+    const active = context_budget.active() orelse return context_budget.BATCH_READ_STANDARD;
+    return active.batch_read_max;
+}
+
 fn resolve_batch_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
-    const base = if (ctx.max_output_bytes) |b|
-        @min(b, DEFAULT_BATCH_OUTPUT_BYTES)
-    else if (context_budget.active()) |cb|
-        @min(@as(usize, cb.inline_code_bytes), DEFAULT_BATCH_OUTPUT_BYTES)
-    else
-        DEFAULT_BATCH_OUTPUT_BYTES;
+    const ceiling: usize = batch_read_max().bytes;
+    const base = if (ctx.max_output_bytes) |b| @min(b, ceiling) else ceiling;
     const chosen = if (req_cap) |r| @min(base, r) else base;
     return @max(chosen, 128);
 }
@@ -4077,7 +4079,7 @@ fn run_batch(
     const reserve: usize = 192;
     const soft_cap = budget -| reserve;
     const line_reserve: usize = 4;
-    const line_soft_cap: usize = DEFAULT_BATCH_TOTAL_LINES -| line_reserve;
+    const line_soft_cap: usize = batch_read_max().lines -| line_reserve;
     var rendered_lines: usize = 0;
     var truncated = raw_paths.len > BATCH_FILES_MAX;
     const files_limit = @min(raw_paths.len, BATCH_FILES_MAX);

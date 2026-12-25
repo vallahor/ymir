@@ -970,7 +970,7 @@ fn batch_header_total(text: []const u8, path: []const u8) ?u32 {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         if (!std.mem.startsWith(u8, line, "=== ")) continue;
-        const after_prefix = line["=== ".len..];
+        const after_prefix = relative(line["=== ".len..], "");
         if (!std.mem.startsWith(u8, after_prefix, path)) continue;
         const after_path = after_prefix[path.len..];
         if (!std.mem.startsWith(u8, after_path, " (")) continue;
@@ -989,7 +989,7 @@ fn batch_cut_range(text: []const u8, path: []const u8) ?LineSpan {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         if (!std.mem.startsWith(u8, line, "[truncated: ")) continue;
-        const after_prefix = line["[truncated: ".len..];
+        const after_prefix = relative(line["[truncated: ".len..], "");
         if (!std.mem.startsWith(u8, after_prefix, path)) continue;
         const after_path = after_prefix[path.len..];
         if (!std.mem.startsWith(u8, after_path, " shows lines ")) continue;
