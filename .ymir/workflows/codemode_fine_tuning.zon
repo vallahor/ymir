@@ -1,0 +1,477 @@
+.{
+    .name = "codemode_fine_tuning",
+    .description = "Deterministic codemode fine-tuning: baseline/mine -> multi-model probes -> Fable 5.2 scoring -> implement -> red/blue hardening -> check -> eval suites -> natural real tasks -> replay/peer bench -> Fable 5.2 review",
+    .when = "Run any codemode prompt, helper, runtime, result-format, or payload fine-tuning round with zero skipped gates",
+    .tags = .{ "codemode", "fine-tuning", "eval", "bench", "adversarial", "review" },
+    .inputs = .{
+        .{
+            .name = "task",
+            .description = "Fine-tuning scope, target failure class, or prompt/helper goal",
+            .required = true,
+        },
+        .{
+            .name = "mode",
+            .description = "Execution mode: full | probe_only | verify_only",
+            .default = "full",
+        },
+        .{
+            .name = "base",
+            .description = "Base git commit for diff_lint, verify_table, and final review",
+            .default = "HEAD",
+        },
+        .{
+            .name = "existing",
+            .description = "Optional commit, branch, or yw_... run id (skips implement)",
+        },
+        .{
+            .name = "probe_rounds",
+            .description = "Max probe/score rounds before coding (1..10; 2 targeted, 10 de-bloat)",
+            .default = "2",
+        },
+        .{
+            .name = "eval_suites",
+            .description = "Comma-separated codemode_eval suites: ymir,natural,edit[,oss]",
+            .default = "ymir,natural,edit",
+        },
+        .{
+            .name = "replay_repeats",
+            .description = "Repeats for --suite replay in Debug on Opus 5.5 high (0..3)",
+            .default = "1",
+        },
+        .{
+            .name = "peer_repeats",
+            .description = "Repeats for final peer bench in Debug on Opus 5.5 high (0..3)",
+            .default = "2",
+        },
+        .{
+            .name = "accept",
+            .description = "Optional extra acceptance criteria forwarded to every stage",
+        },
+    },
+    .max_revisions = 6,
+    .entry = "init",
+    .stages = .{
+        .{
+            .id = "init",
+            .kind = .script,
+            .before =
+                \\local m = args.mode or "full"
+                \\local pr = tonumber(args.probe_rounds or "2")
+                \\local rr = tonumber(args.replay_repeats or "1")
+                \\local pp = tonumber(args.peer_repeats or "2")
+                \\ctx.mode = m
+                \\ctx.base = (args.base and args.base ~= "") and args.base or "HEAD"
+                \\ctx.probe_rounds = pr or 2
+                \\ctx.probe_round = 0
+                \\ctx.eval_suites = (args.eval_suites and args.eval_suites ~= "")
+                \\  and args.eval_suites or "ymir,natural,edit"
+                \\ctx.replay_repeats = rr or 1
+                \\ctx.peer_repeats = pp or 2
+                \\local work = args.existing
+                \\if work and work ~= "" and work:find("^yw_%x+$") then
+                \\  ctx.runs.implement = work
+                \\end
+                \\local hdr = "\n\n--- FINE-TUNING CONTRACT (NON-NEGOTIABLE) ---\n" ..
+                \\  "- mode=" .. m .. " | base=" .. ctx.base ..
+                \\  " | probe_rounds=" .. ctx.probe_rounds ..
+                \\  " | eval_suites=" .. ctx.eval_suites ..
+                \\  " | replay_repeats=" .. ctx.replay_repeats ..
+                \\  " | peer_repeats=" .. ctx.peer_repeats .. "\n" ..
+                \\  "- Priority order: CORRECTNESS > SPEED > TOKENS (no arbitrary bloat cap).\n" ..
+                \\  "- Preserve closed-world ->{...} contracts, method-call-only : helpers (no\n" ..
+                \\  "  list metatable), try(expr), and sync .agents/skills/codemode-style/SKILL.md.\n" ..
+                \\  "- Never write Lua tostring in prompts, examples, scripts, or new/edited Lua\n" ..
+                \\  "  tests. Never use gemini-4-carbon. Never put local/personal paths in git.\n" ..
+                \\  "- Read EVERY failed script before editing wording (P1205): fix runtime bugs\n" ..
+                \\  "  and text-vs-runtime mismatches in Zig; never add a warning to work around\n" ..
+                \\  "  a runtime defect; never drop an existing guard without checking the failure\n" ..
+                \\  "  it prevents.\n" ..
+                \\  "- Model benchmarks run in Debug via isolated /tmp/ymir-eval-arm (never\n" ..
+                \\  "  overwrite running binaries); host speed uses ReleaseFast bench_query_db.\n" ..
+                \\  "- Critical reviews and blind-spot scoring use claude-fable-5-2 at high.\n"
+                \\if work and work ~= "" then
+                \\  hdr = hdr .. "- existing=" .. work ..
+                \\    " (harden/verify this work; do not re-implement from scratch).\n"
+                \\end
+                \\return ctx.task .. hdr
+            ,
+            .script =
+                \\local m = ctx.mode
+                \\if m ~= "full" and m ~= "probe_only" and m ~= "verify_only" then
+                \\  return { ok = false, output = "invalid mode (expected full|probe_only|verify_only): " .. m }
+                \\end
+                \\local pr = tonumber(args.probe_rounds or "2")
+                \\if not pr or pr < 1 or pr > 10 then
+                \\  return { ok = false, output = "invalid probe_rounds (expected 1..10)" }
+                \\end
+                \\local rr = tonumber(args.replay_repeats or "1")
+                \\if not rr or rr < 0 or rr > 3 then
+                \\  return { ok = false, output = "invalid replay_repeats (expected 0..3)" }
+                \\end
+                \\local pp = tonumber(args.peer_repeats or "2")
+                \\if not pp or pp < 0 or pp > 3 then
+                \\  return { ok = false, output = "invalid peer_repeats (expected 0..3)" }
+                \\end
+                \\return { ok = true, output = "validated mode=" .. m .. " base=" .. ctx.base }
+            ,
+            .next = "if not ok then return 'block' end; return ctx.mode == 'verify_only' and 'eval_gate' or 'baseline_mine'",
+            .on_ok = "baseline_mine",
+            .on_fail = "block",
+        },
+        .{
+            .id = "baseline_mine",
+            .kind = .agent,
+            .role = .investigate,
+            .worktree = false,
+            .effort = .medium,
+            .instructions =
+                \\PHASE 1 — BASELINE, SURFACE INVENTORY & REAL-ERROR MINING (READ-ONLY).
+                \\Do NOT edit repository files. Complete every step before done{}:
+                \\1. Capture baseline payload stats: `zig build codemode_eval -- --prompt-stats`.
+                \\2. Inventory ground-truth code (never rely on memory):
+                \\   - `server/src/prompts/*.zon` and `.ymir/prompts/*.zon`
+                \\   - `server/src/codemode/{description,help,surface,static_check,schema_check,lazy_collection}.zig`
+                \\   - `server/src/workflow/runtime.zig` (globals/helpers parity)
+                \\   - Relevant decisions in `docs/lessons/decisions/` and `db{from="lessons"}`.
+                \\3. Mine real script failures & high-boilerplate turns from recent runs via
+                \\   `db{from="runs"}` and run `session.db` (`isError = 1` via `json_each`),
+                \\   grouped by exact error message (P1205: same message across tasks = 1 defect).
+                \\4. Classify each finding into 3 buckets:
+                \\   - Bucket 1: Zig runtime/VM defect or text-vs-runtime mismatch (fix runtime!)
+                \\   - Bucket 2: Prompt/snippet/guard edit (only for observed model errors)
+                \\   - Bucket 3: Micro-contract to preserve or restore
+                \\5. Output in your done{} summary:
+                \\   (a) baseline `--prompt-stats` table,
+                \\   (b) grouped real-error findings + 3-bucket table,
+                \\   (c) self-contained CANDIDATE REFERENCE (`v1`) for blind probes,
+                \\   (d) 5 high-signal, non-trivial probe tasks targeting the riskiest edges.
+            ,
+            .task = "Run Phase 1 (baseline, surface inventory, real-error mining, candidate v1, 5 probe tasks) for:\n{task}",
+            .on_ok = "probe_fanout",
+            .on_fail = "block",
+        },
+        .{
+            .id = "probe_fanout",
+            .kind = .parallel,
+            .policy = .all_ok,
+            .branches = .{
+                .{
+                    .id = "sonnet55_low",
+                    .role = .investigate,
+                    .model = "claude-subscription/claude-sonnet-5-5",
+                    .effort = .low,
+                    .worktree = false,
+                    .instructions =
+                        \\PURE READ-ONLY BLIND PROMPT PROBE.
+                        \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
+                        \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
+                        \\  any open backlog/plan items injected into system context).
+                        \\- Using ONLY the candidate reference in the brief, write the exact minimal
+                        \\  idiomatic Lua codemode script for EACH of the 5 tasks, then immediately
+                        \\  call done{status="pass", summary=...} with all 5 labeled Lua blocks plus
+                        \\  a concise list of anything ambiguous, awkward, or bug-prone.
+                    ,
+                    .task = "Blind codegen probe (sonnet-5-5 low).\n\nLatest candidate & 5 tasks:\n{prev}\n\nBaseline reference:\n{stage.baseline_mine}",
+                },
+                .{
+                    .id = "sonnet55_med",
+                    .role = .investigate,
+                    .model = "claude-subscription/claude-sonnet-5-5",
+                    .effort = .medium,
+                    .worktree = false,
+                    .instructions =
+                        \\PURE READ-ONLY BLIND PROMPT PROBE.
+                        \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
+                        \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
+                        \\  any open backlog/plan items injected into system context).
+                        \\- Using ONLY the candidate reference in the brief, write the exact minimal
+                        \\  idiomatic Lua codemode script for EACH of the 5 tasks, then immediately
+                        \\  call done{status="pass", summary=...} with all 5 labeled Lua blocks plus
+                        \\  a concise list of anything ambiguous, awkward, or bug-prone.
+                    ,
+                    .task = "Blind codegen probe (sonnet-5-5 medium).\n\nLatest candidate & 5 tasks:\n{prev}\n\nBaseline reference:\n{stage.baseline_mine}",
+                },
+                .{
+                    .id = "opus55_med",
+                    .role = .investigate,
+                    .model = "claude-subscription/claude-opus-5-5",
+                    .effort = .medium,
+                    .worktree = false,
+                    .instructions =
+                        \\PURE READ-ONLY BLIND PROMPT PROBE.
+                        \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
+                        \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
+                        \\  any open backlog/plan items injected into system context).
+                        \\- Using ONLY the candidate reference in the brief, write the exact minimal
+                        \\  idiomatic Lua codemode script for EACH of the 5 tasks, then immediately
+                        \\  call done{status="pass", summary=...} with all 5 labeled Lua blocks plus
+                        \\  a concise list of anything ambiguous, awkward, or bug-prone.
+                    ,
+                    .task = "Blind codegen probe (opus-5-5 medium).\n\nLatest candidate & 5 tasks:\n{prev}\n\nBaseline reference:\n{stage.baseline_mine}",
+                },
+                .{
+                    .id = "neon_med",
+                    .role = .investigate,
+                    .model = "antigravity/gemini-4-neon",
+                    .effort = .medium,
+                    .worktree = false,
+                    .instructions =
+                        \\PURE READ-ONLY BLIND PROMPT PROBE.
+                        \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
+                        \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
+                        \\  any open backlog/plan items injected into system context).
+                        \\- Using ONLY the candidate reference in the brief, write the exact minimal
+                        \\  idiomatic Lua codemode script for EACH of the 5 tasks, then immediately
+                        \\  call done{status="pass", summary=...} with all 5 labeled Lua blocks plus
+                        \\  a concise list of anything ambiguous, awkward, or bug-prone.
+                    ,
+                    .task = "Blind codegen probe (gemini-4-neon medium).\n\nLatest candidate & 5 tasks:\n{prev}\n\nBaseline reference:\n{stage.baseline_mine}",
+                },
+            },
+            .on_ok = "probe_score",
+            .on_fail = "block",
+        },
+        .{
+            .id = "probe_score",
+            .kind = .agent,
+            .role = .eval,
+            .model = "claude-subscription/claude-fable-5-2",
+            .effort = .high,
+            .worktree = false,
+            .before = "ctx.probe_round = (ctx.probe_round or 0) + 1",
+            .instructions =
+                \\PHASE 2B — BLIND-SPOT SCORING & 3-BUCKET TRIAGE (FABLE 5.2 HIGH).
+                \\Grade all 4 parallel probe outputs against the ground-truth codebase on:
+                \\1. Correctness: valid Lua 5.4, exact closed-world args/enums/return keys.
+                \\2. Boilerplate: manual for/ipairs/pairs loops, redundant reads, byte size.
+                \\3. Relapses: Lua tostring, shell-outs, deprecated verbs, unclosed raw brackets,
+                \\   unparenthesized table literals before :, try() on run/git.
+                \\4. Ambiguities & 11-dimension blind spots (JSON/JSONL, ORM pushdown/SQLite,
+                \\   large-file AST/edits, unified git, run/expect/jobs, try/pcall, regex/raw
+                \\   strings, workflows/mail, error recovery, result formats).
+                \\Rule: restore immediately any micro-contract that caused even 1 model to guess.
+                \\Prefer Zig runtime fixes (Bucket 1) over prompt warnings (Bucket 2).
+                \\- If another probe round is needed (round < probe_rounds) to test a tightened
+                \\  candidate vN+1 + 5 fresh tasks, output the updated vN+1 + tasks and call
+                \\  done{status="issues", verdict="fail", summary=...}.
+                \\- Once converged (or on final round), output the locked Bucket 1/2/3 spec and
+                \\  concrete acceptance criteria, and call done{status="pass", verdict="pass", ...}.
+            ,
+            .task = "Score probe round and produce locked implementation spec (or next candidate vN+1) for:\n{task}\n\nProbe outputs:\n{stage.probe_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
+            .next =
+                \\if not ok and (ctx.probe_round or 0) < (ctx.probe_rounds or 2) then
+                \\  return "probe_fanout"
+                \\end
+                \\if not ok then return "block" end
+                \\if ctx.mode == "probe_only" then return "done" end
+                \\if args.existing and args.existing ~= "" then return "red_team" end
+                \\return "implement"
+            ,
+            .on_ok = "implement",
+            .on_fail = "block",
+        },
+        .{
+            .id = "implement",
+            .kind = .agent,
+            .role = .code,
+            .worktree = true,
+            .effort = .high,
+            .skills = .{ "zig-lang", "codemode-style" },
+            .instructions =
+                \\PHASE 3A — SURGICAL IMPLEMENTATION IN ISOLATED WORKTREE.
+                \\1. Load zig-lang skill rules before editing .zig files.
+                \\2. Apply Bucket 1 (Zig runtime/VM/helper/switch/schema_check fixes) BEFORE
+                \\   Bucket 2 (prompt text edits in server/src/prompts/*.zon and matching
+                \\   .ymir/prompts/*.zon overrides + server/src/codemode/description.zig).
+                \\3. Sync .agents/skills/codemode-style/SKILL.md on any contract change.
+                \\4. Add focused regression tests covering EVERY promise of the text (optional
+                \\   args, no-throw contracts, return fields, fixed failure scripts) using
+                \\   std.testing.allocator (0 leaks). Keep every added .zig line <= 100 bytes.
+                \\   Zero Lua tostring, zero hardcoded local paths.
+                \\5. Iterate with `zig build check -Dui=none` only while editing; once done,
+                \\   run `zig fmt --check`, `zig build codemode_eval -- --prompt-stats`,
+                \\   focused `test_server_unit -Dfixtures=false` filters, and
+                \\   `zig build diff_lint -Dbase=<base>` (0 fail / 0 review).
+                \\6. If `.ymir/prompts/*.zon` changed, note `prompts trust` requirement.
+                \\   Commit cleanly (ASD-STE100 message) on the worktree branch before done{}.
+            ,
+            .task = "Implement all locked Bucket 1/2/3 changes and regression tests for:\n{task}\n\nLocked spec:\n{stage.probe_score}\n\nFeedback (if rework):\n{feedback}",
+            .on_ok = "red_team",
+            .on_fail = "block",
+        },
+        .{
+            .id = "red_team",
+            .kind = .agent,
+            .role = .review,
+            .of = "implement",
+            .model = "claude-subscription/claude-fable-5-2",
+            .effort = .high,
+            .instructions =
+                \\PHASE 3B — ADVERSARIAL RED-TEAM AUDIT (FABLE 5.2 HIGH, READ-ONLY).
+                \\Actively try to break the diff against Zig runtime, static checker, and lint:
+                \\1. Canonical ORM switch parity in server/src/codemode/lazy_collection.zig
+                \\   (no legacy-only switch arms causing silent truncation or missed batching).
+                \\2. Static schema checker parity in server/src/codemode/schema_check.zig and
+                \\   static_check.zig (no no-op arms for canonical verbs).
+                \\3. Text-vs-runtime audit: verify EVERY optional arg, enum, no-throw promise,
+                \\   and return field in prompts/*.zon matches actual Zig code.
+                \\4. Guard regression audit: verify no removed guard re-opens a known failure.
+                \\5. Hygiene: LINE_BYTES_MAX (100B), local_path_leak, zero Lua tostring, zero
+                \\   memory leaks, SKILL.md sync, server/src/prompts/*.zon <-> .ymir/prompts/*.zon
+                \\   sync, and closed-world enum/switch rules.
+                \\Report concrete blockers with path:line (verdict="changes") or approve.
+            ,
+            .task = "Red-team audit the fine-tuning diff against runtime, checker, and lint rules for:\n{task}",
+            .on_ok = "verify_check",
+            .on_fail = "blue_team",
+        },
+        .{
+            .id = "blue_team",
+            .kind = .agent,
+            .role = .fix,
+            .of = "implement",
+            .worktree = true,
+            .effort = .high,
+            .skills = .{ "zig-lang", "codemode-style" },
+            .instructions =
+                \\PHASE 3C — BLUE-TEAM FIX & REGRESSION HARDENING.
+                \\1. Read ALL findings, failed scripts, and error messages from feedback first
+                \\   (P1205: group by root cause; fix runtime/text mismatches in Zig before
+                \\   touching prompt wording).
+                \\2. Write failing regression test(s) reproducing each valid blocker/failure.
+                \\3. Apply minimal surgical root-cause patches (<= 100B lines, 0 Lua tostring,
+                \\   0 local paths, 0 leaks, SKILL.md & .ymir/prompts/*.zon synced).
+                \\4. Re-run `zig fmt --check`, `zig build check -Dui=none`, focused unit tests,
+                \\   and `zig build diff_lint -Dbase=<base>`, then commit cleanly before done{}.
+            ,
+            .task = "Fix all red-team / check / eval / bench / review findings for:\n{task}\n\nLatest feedback:\n{feedback}\n\nPrevious stage output:\n{prev}",
+            .next = "ctx.runs.implement = ctx.runs.implement or ctx.runs.blue_team",
+            .on_ok = "verify_check",
+            .on_fail = "block",
+        },
+        .{
+            .id = "verify_check",
+            .kind = .check,
+            .of = "implement",
+            .validate = "result.status == 'passed'",
+            .on_ok = "eval_gate",
+            .on_fail = "blue_team",
+        },
+        .{
+            .id = "eval_gate",
+            .kind = .agent,
+            .role = .eval,
+            .of = "implement",
+            .effort = .high,
+            .instructions =
+                \\PHASE 4B — FULL VERIFICATION LADDER, RELEASEFAST ORM & LIVE CODEMODE_EVAL.
+                \\Run EVERY check below (never skip, never overwrite a running binary):
+                \\1. `zig fmt --check` on changed .zig files, `zig build check` (all targets),
+                \\   `zig build doc_check`, `zig build diff_lint -Dbase=<base>` (0 fail/review),
+                \\   and `zig build verify_table -Dbase=<base>`.
+                \\2. `zig build codemode_eval -- --prompt-stats` (compare against Phase 1).
+                \\3. Focused unit & contract tests (0 memory leaks via std.testing.allocator):
+                \\   `zig build test_server_unit -Dfixtures=false -Dfilter=<f>` for:
+                \\   "codemode description:", "contract parity", "prompts", "codemode lazy",
+                \\   "codemode ORM", "vm_golden", "capability", "coordination tools".
+                \\4. Host ORM speed benchmark in ReleaseFast (0 PARTIAL):
+                \\   `zig build bench_query_db -Doptimize=ReleaseFast -- 2 --orm-only`.
+                \\5. Build isolated Debug arm (NEVER overwrite running binaries):
+                \\   `zig build bench_arm -- /tmp/ymir-eval-arm` (and run `prompts trust` if
+                \\   `.ymir/prompts/*.zon` changed).
+                \\6. Run EVERY live `codemode_eval` suite listed in `eval_suites` (default:
+                \\   `ymir`, `natural`, `edit`, plus `oss` when listed) against the Debug arm
+                \\   `/tmp/ymir-eval-arm/bin/ymir-server` (never use gemini-4-carbon).
+                \\7. MANDATORY P1205 AUDIT: read EVERY failed script across all suites and
+                \\   group by root cause. If any unit/lint/leak fails OR any runtime/text
+                \\   mismatch script error occurs, fail (verdict="fail") with exact scripts &
+                \\   error messages so blue_team fixes them. Otherwise verdict="pass".
+            ,
+            .task = "Run full Phase 4B verification ladder and live codemode_eval suites for:\n{task}",
+            .on_ok = "natural_real",
+            .on_fail = "blue_team",
+        },
+        .{
+            .id = "natural_real",
+            .kind = .agent,
+            .role = .eval,
+            .of = "implement",
+            .effort = .high,
+            .instructions =
+                \\PHASE 4C — NATURAL HUMAN-STYLE REAL TASKS & FULL TRANSCRIPT AUDIT (LESSON 416).
+                \\Explicit eval suites are not enough: audit how models behave on real human
+                \\requests phrased by concept & goal only (NO tool hints!):
+                \\1. Run (or inspect from eval_gate if all 3 archetypes already ran fresh on
+                \\   this commit) 3 short natural tasks against `/tmp/ymir-eval-arm/bin/ymir-server`:
+                \\   (a) small feature, (b) small refactor, (c) small bugfix/investigation.
+                \\2. Inspect the ENTIRE transcript of each run (never only done{}):
+                \\   - Over-written boilerplate (manual loops, redundant reads)
+                \\   - Under-used discovery or skipped verification
+                \\   - Runtime errors, truncations, retries, and model-noted friction
+                \\3. Clean up any throwaway worktrees (`workflow.cleanup{..., discard=true}`).
+                \\4. If any recurring runtime or prompt flaw surfaces, return verdict="fail"
+                \\   with exact transcript evidence so blue_team fixes it; else verdict="pass".
+            ,
+            .task = "Run/audit natural human-style real tasks and full transcripts for:\n{task}\n\nEval gate summary:\n{stage.eval_gate}",
+            .on_ok = "replay_peer_bench",
+            .on_fail = "blue_team",
+        },
+        .{
+            .id = "replay_peer_bench",
+            .kind = .agent,
+            .role = .eval,
+            .of = "implement",
+            .effort = .high,
+            .instructions =
+                \\PHASE 4D — REPLAY BENCHMARK & FINAL PEER BENCH (DEBUG, OPUS 5.5 HIGH).
+                \\Always run at the end of the loop; ANY regression fails back to blue_team
+                \\to start a new fix cycle:
+                \\1. If replay_repeats > 0:
+                \\   - `zig build codemode_eval -- --suite replay --verify-graders --out /tmp/cm_replay_verify`
+                \\     (0 LLM tokens; confirm graders reproduce base bugs).
+                \\   - `zig build codemode_eval -- --suite replay --repeats <replay_repeats>`
+                \\     `--bin /tmp/ymir-eval-arm/bin/ymir-server`
+                \\     `--model claude-subscription/claude-opus-5-5 --thinking high`
+                \\     `--out /tmp/cm_replay_after`.
+                \\2. If peer_repeats > 0 and `.ymir/local/runs/task-bench-v2/run-v4.sh` exists:
+                \\   - Run `peer_repeats` repeats (Debug arm `/tmp/ymir-eval-arm/bin/ymir-server`,
+                \\     Opus 5.5 high) via `run-v4.sh zig <label>-rN /tmp/ymir-eval-arm/bin/ymir-server`
+                \\     using background=true + wait_for (seconds <= 110 per wait).
+                \\   - Audit `metrics.md` AND full `s_bench-messages.jsonl` transcripts vs prior
+                \\     baseline (`task_pass`, `parent_pass`, `calls`, `tool_errs`, `provider_s`,
+                \\     `post_stream_s`, `ctx_max`, `cost_usd`, `token-files = 0`).
+                \\   - If the local peer harness is absent, record explicitly in Not Checked.
+                \\3. Clean up `/tmp/ymir-eval-arm`, `/tmp/cm_eval_*`, `/tmp/cm_replay_*`, and
+                \\   `/tmp/ymir-bv2.*` scratch directories once metrics are captured.
+                \\4. Return verdict="fail" with root-cause failure scripts on ANY regression
+                \\   (loops back to blue_team); otherwise return verdict="pass" with the full
+                \\   comparison table.
+            ,
+            .task = "Run replay suite and final peer bench in Debug (Opus 5.5 high) and audit transcripts for:\n{task}\n\nPrior gates:\n{stage.eval_gate}\n\nNatural audit:\n{stage.natural_real}",
+            .on_ok = "final_review",
+            .on_fail = "blue_team",
+        },
+        .{
+            .id = "final_review",
+            .kind = .agent,
+            .role = .review,
+            .of = "implement",
+            .model = "claude-subscription/claude-fable-5-2",
+            .effort = .high,
+            .instructions =
+                \\PHASE 5 — INDEPENDENT FINAL DIFF REVIEW & SIGN-OFF (FABLE 5.2 HIGH).
+                \\Independent read-only audit of the complete diff (`<base>..HEAD`) and all
+                \\evidence from eval_gate, natural_real, and replay_peer_bench:
+                \\1. Verify 0 blockers, 0 memory leaks, 0 local/personal paths, 0 Lua tostring,
+                \\   0 gemini-4-carbon, 0 deprecated syntax, SKILL.md & prompts/*.zon synced.
+                \\2. Verify temporary arms/scratch dirs are cleaned and worktree is clean.
+                \\3. Produce final concise report listing: commit(s), before/after metrics,
+                \\   every check run, and explicitly what was not checked (e.g. full zig build
+                \\   test at merge time). Approve (verdict="approve") or request changes.
+            ,
+            .task = "Independent final diff review and merge-readiness sign-off for:\n{task}\n\nBench & replay metrics:\n{stage.replay_peer_bench}",
+            .on_ok = "done",
+            .on_fail = "blue_team",
+        },
+    },
+}

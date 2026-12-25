@@ -1,14 +1,38 @@
 # Codemode prompt and helper fine-tuning playbook
 
+> **Mandatory executable orchestration:** do **not** run fine-tuning steps ad hoc from memory.
+> Always orchestrate fine-tuning through the declarative workflow
+> [`.ymir/workflows/codemode_fine_tuning.zon`](../.ymir/workflows/codemode_fine_tuning.zon):
+> ```lua
+> workflow.start{
+>   name = "codemode_fine_tuning",
+>   args = {
+>     task = "Describe target failure class, prompt/helper change, or payload goal",
+>     mode = "full", -- "full" | "probe_only" | "verify_only"
+>     base = "<base_commit>",
+>     probe_rounds = "2", -- 1..10 (2 for targeted fixes, up to 10 for payload de-bloat)
+>     eval_suites = "ymir,natural,edit", -- add ",oss" for cross-language OSS gate
+>     replay_repeats = "1", -- 0..3 (Debug arm, Opus 5.5 high)
+>     peer_repeats = "2", -- 0..3 (Debug arm, Opus 5.5 high)
+>   },
+> }
+> ```
+> The `.zon` state machine enforces every stage in order (`init` -> `baseline_mine` ->
+> `probe_fanout` -> `probe_score` -> `implement` -> `red_team` -> `blue_team` -> `verify_check` ->
+> `eval_gate` -> `natural_real` -> `replay_peer_bench` -> `final_review`) and loops regressions
+> back to `blue_team`. This document serves as the human/reference companion explaining the
+> rationale, anti-regression rules, 11 edge-case dimensions, and historical case studies.
+
 This document defines the repeatable, multi-model probe workflow for testing and improving the
-codemode prompt (`server/src/prompts/codemode.zig`), recipes/snippets, and data helper ergonomics
-(`server/src/codemode/data_helpers.zig`, `server/src/lua/host.zig`).
+codemode prompts (`server/src/prompts/*.zon` and `.ymir/prompts/*.zon`), recipes/snippets, and
+data helper ergonomics (`server/src/codemode/`, `server/src/lua/`).
 
 Priority order (lesson 409): **CORRECTNESS > SPEED > TOKENS**.
 
 Read-only prompt-eval probes are fast (~$0.25–$0.40 per round across 4–5 models) and catch
 API ambiguities, syntax traps, and prompt gaps **before** writing server code. They complement —
-and never replace — end-to-end execution benchmarks (`zig build bench` / Opus 5.5 high bench).
+and never replace — end-to-end execution benchmarks (`zig build codemode_eval` / Opus 5.5 high
+peer bench).
 
 ---
 

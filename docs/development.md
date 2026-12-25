@@ -3,8 +3,9 @@
 This guide holds the operational rules for coding, handoff, review, builds, gates, and worktree
 caches. See [AGENTS.md](../AGENTS.md) for the always-on pointer index,
 [docs/testing.md](testing.md) for testing policy, [docs/gate.md](gate.md) for gate and
-preview build internals, and [docs/codemode-fine-tuning.md](codemode-fine-tuning.md) for
-multi-model codemode prompt and helper fine-tuning.
+preview build internals, and [docs/codemode-fine-tuning.md](codemode-fine-tuning.md) plus
+[`.ymir/workflows/codemode_fine_tuning.zon`](../.ymir/workflows/codemode_fine_tuning.zon) for
+orchestrated multi-model codemode prompt and helper fine-tuning.
 
 ## Coding rules
 
@@ -47,7 +48,7 @@ multi-model codemode prompt and helper fine-tuning.
   docs, scripts, or new/edited Lua test snippets (except tests specifically verifying VM `tostring`
   compatibility). Return tables directly for TOON rendering or inspect fields directly so scripts
   stay simple for models (user decision 2026-12-16, lesson 414).
-- **Codemode contracts & anti-regression ([docs/codemode-fine-tuning.md](codemode-fine-tuning.md)):**
+- **Codemode contracts & anti-regression ([docs/codemode-fine-tuning.md](codemode-fine-tuning.md), run via `workflow.start{name="codemode_fine_tuning", ...}`):**
   - Priority order is **CORRECTNESS > SPEED > TOKENS** with no arbitrary prompt bloat cap
     (lessons 409, 426). Keep closed-world signatures, finite enums, and return fields (`->{...}`)
     inline; move only cold topics to `help{load="..."}`.
